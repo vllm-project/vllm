@@ -87,8 +87,8 @@ type NodeId = u32;
 struct Node {
     parent: Option<NodeId>,
     token_id: u32,
-    /// The step's top-k with this token first, kept only when the request
-    /// asked for logprobs: ranking needs no more than the cumulative logprob.
+    /// This token, then the step's top-k, cut to what the response returns:
+    /// ranking needs no more than the cumulative logprob.
     logprobs: Option<PositionLogprobs>,
 }
 
@@ -132,7 +132,9 @@ struct BeamSearch {
     eos_token_ids: Vec<u32>,
     ignore_eos: bool,
     include_stop_str_in_output: bool,
-    keep_logprobs: bool,
+    /// Logprob entries kept per generated token (the token and the requested
+    /// top-k), or `None` when the request asked for no logprobs.
+    kept_logprobs: Option<usize>,
     nodes: Vec<Node>,
     live: Vec<Hypothesis>,
     /// At most `beam_width`, best first, ties in finishing order. A finished
@@ -156,7 +158,7 @@ impl BeamSearch {
         eos_token_ids: Vec<u32>,
         ignore_eos: bool,
         include_stop_str_in_output: bool,
-        keep_logprobs: bool,
+        kept_logprobs: Option<usize>,
     ) -> Self {
         Self {
             beam_width,
@@ -164,7 +166,7 @@ impl BeamSearch {
             eos_token_ids,
             ignore_eos,
             include_stop_str_in_output,
-            keep_logprobs,
+            kept_logprobs,
             nodes: Vec::new(),
             live: vec![Hypothesis::ROOT],
             finished: Vec::with_capacity(beam_width),
@@ -191,9 +193,12 @@ impl BeamSearch {
         entry: usize,
     ) -> NodeId {
         let chosen = &position.entries[entry];
-        let logprobs = self.keep_logprobs.then(|| PositionLogprobs {
+        let logprobs = self.kept_logprobs.map(|kept| PositionLogprobs {
             // The chosen token replaces the step's sampled token.
-            entries: std::iter::once(chosen).chain(&position.entries[1..]).cloned().collect(),
+            entries: (std::iter::once(chosen).chain(&position.entries[1..]))
+                .take(kept)
+                .cloned()
+                .collect(),
         });
         let id = NodeId::try_from(self.nodes.len()).expect("beam search tree overflow");
         self.nodes.push(Node {
@@ -287,7 +292,7 @@ impl BeamSearch {
     fn beam(&self, hypothesis: &Hypothesis) -> FinishedBeam {
         let mut token_ids = Vec::with_capacity(hypothesis.len as usize);
         self.extend_with_path(hypothesis.leaf, &mut token_ids);
-        let logprobs = self.keep_logprobs.then(|| {
+        let logprobs = self.kept_logprobs.is_some().then(|| {
             let mut positions = Vec::with_capacity(token_ids.len());
             let mut next = hypothesis.leaf;
             while let Some(id) = next {
@@ -508,7 +513,8 @@ impl TextLlm {
             eos_token_ids,
             ignore_eos,
             text_request.decode_options.include_stop_str_in_output,
-            requested_logprobs.is_some(),
+            // `-1` returns every entry.
+            requested_logprobs.map(|n| usize::try_from(n).map_or(usize::MAX, |n| n + 1)),
         );
 
         for _ in 0..max_tokens {
@@ -525,12 +531,7 @@ impl TextLlm {
                 };
                 return Ok((
                     sampling,
-                    vec![self.beam_output_stream(
-                        &text_request,
-                        error_beam,
-                        &prompt_token_ids,
-                        requested_logprobs,
-                    )],
+                    vec![self.beam_output_stream(&text_request, error_beam, &prompt_token_ids)],
                 ));
             }
             if step_outputs.iter().any(|output| output.finish_reason.is_abort()) {
@@ -551,9 +552,7 @@ impl TextLlm {
         }
 
         let beams = (search.into_beams().into_iter())
-            .map(|beam| {
-                self.beam_output_stream(&text_request, beam, &prompt_token_ids, requested_logprobs)
-            })
+            .map(|beam| self.beam_output_stream(&text_request, beam, &prompt_token_ids))
             .collect();
         Ok((sampling, beams))
     }
@@ -588,21 +587,15 @@ impl TextLlm {
         text_request: &TextRequest,
         beam: FinishedBeam,
         prompt_token_ids: &Arc<[u32]>,
-        requested_logprobs: Option<i32>,
     ) -> impl TextOutputStream + use<> {
         let FinishedBeam {
             token_ids,
             logprobs,
             finish_reason,
         } = beam;
-        // Like Python: one position per returned token, `requested` top-k each.
+        // One position per returned token: a dropped EOS has none.
         let logprobs = logprobs.map(|mut positions| {
             positions.truncate(token_ids.len());
-            if let Some(requested) = requested_logprobs.and_then(|n| usize::try_from(n).ok()) {
-                for position in &mut positions {
-                    position.entries.truncate(requested + 1);
-                }
-            }
             Logprobs { positions }
         });
         let output = GenerateOutput {
@@ -663,7 +656,7 @@ mod tests {
 
     /// A search with EOS token 0 that keeps logprobs.
     fn search(beam_width: usize) -> BeamSearch {
-        BeamSearch::new(beam_width, 1.0, vec![0], false, false, true)
+        BeamSearch::new(beam_width, 1.0, vec![0], false, false, Some(usize::MAX))
     }
 
     fn tokens(search: &BeamSearch, hypothesis: &Hypothesis) -> Vec<u32> {
@@ -860,18 +853,23 @@ mod tests {
     }
 
     #[test]
-    fn logprobs_are_kept_only_when_requested() {
-        let mut search = BeamSearch {
-            keep_logprobs: false,
-            ..search(2)
-        };
-        search.step(&[Some(position(&[(1, -0.5), (1, -0.5), (2, -1.0)]))]);
-        search.step(&[
-            Some(position(&[(3, -0.5), (3, -0.5), (0, -1.0)])),
-            Some(position(&[(4, -0.5), (4, -0.5), (0, -1.0)])),
-        ]);
-        assert!(search.nodes.iter().all(|node| node.logprobs.is_none()));
-        assert!(search.into_beams().iter().all(|beam| beam.logprobs.is_none()));
+    fn nodes_keep_only_the_returned_logprobs() {
+        for (kept, entries) in [(None, None), (Some(2), Some(2))] {
+            let mut search = BeamSearch {
+                kept_logprobs: kept,
+                ..search(2)
+            };
+            search.step(&[Some(position(&[(1, -0.5), (1, -0.5), (2, -1.0)]))]);
+            search.step(&[
+                Some(position(&[(3, -0.5), (3, -0.5), (0, -1.0)])),
+                Some(position(&[(4, -0.5), (4, -0.5), (0, -1.0)])),
+            ]);
+            for node in &search.nodes {
+                assert_eq!(node.logprobs.as_ref().map(|lp| lp.entries.len()), entries);
+            }
+            let beams = search.into_beams();
+            assert!(beams.iter().all(|beam| beam.logprobs.is_some() == kept.is_some()));
+        }
     }
 
     #[test]
