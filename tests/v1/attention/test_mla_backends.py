@@ -1109,7 +1109,7 @@ class MockMLAAttentionLayer(MLAAttention):
         raise NotImplementedError
 
     # test replica takes only the arguments the test passes
-    def forward_impl(  # ty: ignore[incompatible-method-override]
+    def forward_impl(  # type: ignore[override]
         self,
         q: torch.Tensor,
         kv_c: torch.Tensor,

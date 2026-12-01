@@ -328,7 +328,7 @@ class PrithviMultimodalDataProcessor(IOProcessor[ImagePrompt, ImageRequestOutput
                 }
             )
 
-        return prompts  # ty: ignore[invalid-explicit-return]
+        return prompts  # type: ignore[return-value]
 
     def post_process(
         self,

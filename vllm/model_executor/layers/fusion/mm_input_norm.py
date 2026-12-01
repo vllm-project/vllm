@@ -196,7 +196,7 @@ def _validate_layout(layout: str) -> InputLayout:
     """
     if layout not in _INPUT_LAYOUTS:
         raise ValueError(f"invalid layout {layout!r}; expected one of {_INPUT_LAYOUTS}")
-    return layout  # ty: ignore[invalid-explicit-return]
+    return layout  # type: ignore[return-value]
 
 
 class IdentityInputNorm(nn.Module):

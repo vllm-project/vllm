@@ -327,7 +327,7 @@ class DeepseekV32Attention(MLAAttention):
         if self.indexer is not None:
             self.indexer.process_weights_after_loading()
 
-    def forward(  # ty: ignore[incompatible-method-override]
+    def forward(  # type: ignore[override]
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,

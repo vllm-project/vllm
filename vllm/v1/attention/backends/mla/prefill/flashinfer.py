@@ -141,7 +141,7 @@ class FlashInferPrefillBackend(MLAPrefillBackend):
             get_per_layer_parameters(
                 self.vllm_config,
                 layer_names,
-                MLACommonImpl,  # ty: ignore[invalid-argument-type]
+                MLACommonImpl,  # type: ignore[type-abstract]
             )
         )
         return self._global_hyperparameters

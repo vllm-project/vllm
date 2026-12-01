@@ -1365,7 +1365,7 @@ class AnthropicServingMessages(OpenAIServingChat):
         _, engine_inputs = result
 
         input_tokens = sum(
-            len(engine_input["prompt_token_ids"])  # ty: ignore[invalid-argument-type]
+            len(engine_input["prompt_token_ids"])  # type: ignore[typeddict-item, misc]
             for engine_input in engine_inputs
             if "prompt_token_ids" in engine_input
         )

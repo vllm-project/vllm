@@ -910,7 +910,7 @@ class BaseRenderer(ABC, Generic[_T]):
         params: TokenizeParams,
     ) -> TokPrompt:
         if "encoder_prompt" in prompt:
-            return self._tokenize_enc_dec_prompt(prompt, params)  # ty: ignore[invalid-argument-type]
+            return self._tokenize_enc_dec_prompt(prompt, params)  # type: ignore[arg-type]
 
         return self._tokenize_singleton_prompt(prompt, params)
 
@@ -927,7 +927,7 @@ class BaseRenderer(ABC, Generic[_T]):
         params: TokenizeParams,
     ) -> TokPrompt:
         if "encoder_prompt" in prompt:
-            return await self._tokenize_enc_dec_prompt_async(prompt, params)  # ty: ignore[invalid-argument-type]
+            return await self._tokenize_enc_dec_prompt_async(prompt, params)  # type: ignore[arg-type]
 
         return await self._tokenize_singleton_prompt_async(prompt, params)
 
@@ -1251,7 +1251,7 @@ class BaseRenderer(ABC, Generic[_T]):
         tok_params: TokenizeParams | None = None,
     ) -> SingletonInput:
         if "prompt_embeds" in prompt:
-            return self._process_embeds(prompt)  # ty: ignore[invalid-argument-type]
+            return self._process_embeds(prompt)  # type: ignore[arg-type]
 
         engine_input = self._process_tokens(  # type: ignore[arg-type]
             prompt,  # type: ignore[arg-type]
@@ -1268,7 +1268,7 @@ class BaseRenderer(ABC, Generic[_T]):
         tok_params: TokenizeParams | None = None,
     ) -> SingletonInput:
         if "prompt_embeds" in prompt:
-            return self._process_embeds(prompt)  # ty: ignore[invalid-argument-type]
+            return self._process_embeds(prompt)  # type: ignore[arg-type]
 
         engine_input = await self._process_tokens_async(  # type: ignore[arg-type]
             prompt,  # type: ignore[arg-type]
@@ -1323,9 +1323,9 @@ class BaseRenderer(ABC, Generic[_T]):
             decoder_prompt = enc_dec_prompt["decoder_prompt"]
             if decoder_prompt is not None:
                 copied["decoder_prompt"] = dict(decoder_prompt)
-            return copied  # ty: ignore[invalid-explicit-return]
+            return copied  # type: ignore[return-value]
 
-        return dict(prompt)  # ty: ignore[invalid-explicit-return]
+        return dict(prompt)  # type: ignore[return-value]
 
     def _iter_media_io_targets(
         self,
@@ -1424,7 +1424,7 @@ class BaseRenderer(ABC, Generic[_T]):
     ) -> EngineInput:
         engine_input: EngineInput
         if "encoder_prompt" in prompt:
-            engine_input = self._process_enc_dec(prompt, skip_mm_cache=skip_mm_cache)  # ty: ignore[invalid-argument-type]
+            engine_input = self._process_enc_dec(prompt, skip_mm_cache=skip_mm_cache)  # type: ignore[arg-type]
         else:
             engine_input = self._process_singleton(
                 prompt, skip_mm_cache=skip_mm_cache, tok_params=tok_params
@@ -1445,7 +1445,7 @@ class BaseRenderer(ABC, Generic[_T]):
         engine_input: EngineInput
         if "encoder_prompt" in prompt:
             engine_input = await self._process_enc_dec_async(
-                prompt,  # ty: ignore[invalid-argument-type]
+                prompt,  # type: ignore[arg-type]
                 skip_mm_cache=skip_mm_cache,
             )
         else:

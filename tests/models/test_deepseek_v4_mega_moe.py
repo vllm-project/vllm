@@ -147,7 +147,7 @@ def test_deepseek_v41_moe_routes_without_hash_table(
     bias = moe.gate.e_score_correction_bias
     if vision:
         image_mask = input_ids == IMAGE_SENTINEL_BASE_ID
-        bias = torch.where(image_mask[:, None], moe.gate.bias_vl, bias)  # ty: ignore[not-subscriptable]
+        bias = torch.where(image_mask[:, None], moe.gate.bias_vl, bias)  # type: ignore[index]
     expected_ids = (scores + bias).topk(top_k, dim=-1).indices
     expected_weights = scores.gather(1, expected_ids)
     expected_weights *= config.routed_scaling_factor / expected_weights.sum(

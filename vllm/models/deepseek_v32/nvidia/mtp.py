@@ -297,7 +297,7 @@ class DeepseekV32MTP(nn.Module, DeepseekV2MixtureOfExperts, SupportsPP):
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
 
-    def forward(  # ty: ignore[incompatible-method-override]
+    def forward(  # type: ignore[override]
         self,
         input_ids: torch.Tensor | None,
         positions: torch.Tensor,
@@ -450,7 +450,7 @@ class DeepseekV32MTP(nn.Module, DeepseekV2MixtureOfExperts, SupportsPP):
                             continue
                         if name.endswith(".bias") and name not in params_dict:
                             continue
-                        name = maybe_remap_kv_scale_name(name, params_dict)  # ty: ignore[invalid-argument-type]
+                        name = maybe_remap_kv_scale_name(name, params_dict)  # type: ignore[assignment]
                         if name is None:
                             continue
                         if (

@@ -302,7 +302,7 @@ def _validate_enc_input(enc_input: SingletonInput) -> EncoderInput:
             "for encoder-decoder models."
         )
 
-    return enc_input  # ty: ignore[invalid-explicit-return]
+    return enc_input  # type: ignore[return-value]
 
 
 def _validate_dec_input(dec_input: SingletonInput) -> DecoderEngineInput:

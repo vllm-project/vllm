@@ -192,7 +192,7 @@ def get_token_prompt(
             mm_counts,
             mm_options=MultiModalDummyOptions(),
             # Assume all Mistral models define this extra argument
-            mm_data=mm_data,  # ty: ignore[unknown-argument]
+            mm_data=mm_data,  # type: ignore[call-arg]
         )
     else:
         inputs = processor.get_dummy_inputs(

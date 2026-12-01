@@ -668,7 +668,7 @@ class RandomDataset(BenchmarkDataset):
                 batch = requests[i : i + batchsize]
                 batch_requests.append(
                     SampleRequest(
-                        prompt=[req.prompt for req in batch],  # ty: ignore[invalid-argument-type]
+                        prompt=[req.prompt for req in batch],  # type: ignore[arg-type]
                         prompt_len=sum(req.prompt_len for req in batch),
                         request_id=request_id_prefix + str(i // batchsize),
                     )
@@ -4205,7 +4205,7 @@ class MLPerfDataset(HuggingFaceDataset):
                 {"role": "user", "content": question},
             ]
             prompt_formatted = tokenizer.apply_chat_template(
-                messages,  # ty: ignore[invalid-argument-type]
+                messages,  # type: ignore[arg-type]
                 add_generation_prompt=True,
                 tokenize=False,
             )

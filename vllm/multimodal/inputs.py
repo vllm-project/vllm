@@ -1022,7 +1022,7 @@ class MultiModalKwargsItems(UserDict[str, Sequence[_I]]):
                 if item is None:
                     raise RuntimeError(f"Found empty mm_items[{modality}][{i}]")
 
-        return self  # ty: ignore[invalid-explicit-return]
+        return self  # type: ignore[return-value]
 
     def get_data(
         self,

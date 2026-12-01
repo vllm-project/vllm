@@ -40,7 +40,7 @@ def _positive_float(name: str, value: object) -> float:
     if isinstance(value, bool):
         raise ValueError(message)
     try:
-        result = float(value)  # ty: ignore[invalid-argument-type]
+        result = float(value)  # type: ignore[arg-type]
     except (TypeError, ValueError) as error:
         raise ValueError(message) from error
     if not math.isfinite(result) or result <= 0:

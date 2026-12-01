@@ -1481,7 +1481,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
                     self.indexer(index_query)
         if out_q is not None:
             assert out_scale is not None
-            self.impl.forward_decode_mxfp8(  # ty: ignore[missing-union-attribute]
+            self.impl.forward_decode_mxfp8(  # type: ignore[attr-defined]
                 self, query, self.kv_cache, out_q, out_scale
             )
             return None

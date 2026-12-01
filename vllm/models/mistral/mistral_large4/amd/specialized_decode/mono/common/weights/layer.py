@@ -168,12 +168,12 @@ def linear_bf16(
         scale = getattr(linear, "weight_scale", None)
         _need(scale is not None, f"{name} per_Token weight_scale is missing")
         _need(
-            scale.shape == (storage_rows, 1),  # ty: ignore[missing-union-attribute]
-            f"{name} weight_scale shape {tuple(scale.shape)}, expected {(storage_rows, 1)}",  # ty: ignore[missing-union-attribute]
+            scale.shape == (storage_rows, 1),  # type: ignore[union-attr]
+            f"{name} weight_scale shape {tuple(scale.shape)}, expected {(storage_rows, 1)}",  # type: ignore[union-attr]
         )
         _need(
-            scale.dtype == torch.float32,  # ty: ignore[missing-union-attribute]
-            f"{name} weight_scale must be FP32, got {scale.dtype}",  # ty: ignore[missing-union-attribute]
+            scale.dtype == torch.float32,  # type: ignore[union-attr]
+            f"{name} weight_scale must be FP32, got {scale.dtype}",  # type: ignore[union-attr]
         )
         if shuffled:
             _need(
@@ -182,7 +182,7 @@ def linear_bf16(
             )
             weight = _unshuffle_linear_weight(weight)
         weight = weight.narrow(0, row_start, row_count)
-        scale = scale.narrow(0, row_start, row_count)  # ty: ignore[missing-union-attribute]
+        scale = scale.narrow(0, row_start, row_count)  # type: ignore[union-attr]
         return (weight.float() * scale.float()).to(torch.bfloat16).contiguous()
 
     fp4_dtype = getattr(torch, "float4_e2m1fn_x2", None)
@@ -214,12 +214,12 @@ def linear_bf16(
     expected_scale_shape = (padded_rows, padded_groups)
     _need(scale is not None, f"{name} per_1x32 weight_scale is missing")
     _need(
-        scale.element_size() == 1,  # ty: ignore[missing-union-attribute]
+        scale.element_size() == 1,  # type: ignore[union-attr]
         f"{name} weight_scale must use one-byte E8M0 values",
     )
     _need(
-        scale.shape == expected_scale_shape,  # ty: ignore[missing-union-attribute]
-        f"{name} weight_scale shape {tuple(scale.shape)}, expected {expected_scale_shape}",  # ty: ignore[missing-union-attribute]
+        scale.shape == expected_scale_shape,  # type: ignore[union-attr]
+        f"{name} weight_scale shape {tuple(scale.shape)}, expected {expected_scale_shape}",  # type: ignore[union-attr]
     )
     packed = _unshuffle_linear_weight(weight).narrow(0, row_start, row_count)
     native_scale = _unshuffle_linear_scale(

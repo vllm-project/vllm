@@ -444,7 +444,7 @@ class SpeculativeConfig:
     enforce_eager: bool | None = None
     """Override the default enforce_eager from model_config"""
     # General speculative decoding control
-    num_speculative_tokens: int = Field(default=None, gt=0)  # ty: ignore[invalid-assignment]
+    num_speculative_tokens: int = Field(default=None, gt=0)  # type: ignore[assignment]
     """The number of speculative tokens, if provided. It will default to the
     number in the draft model config if present, otherwise, it is required."""
     model: str | None = None
@@ -556,9 +556,9 @@ class SpeculativeConfig:
     parallel, and no other method supports it."""
 
     # required configuration params passed from engine
-    target_model_config: SkipValidation[ModelConfig] = None  # type: ignore
+    target_model_config: SkipValidation[ModelConfig] = None
     """The configuration of the target model."""
-    target_parallel_config: SkipValidation[ParallelConfig] = None  # type: ignore
+    target_parallel_config: SkipValidation[ParallelConfig] = None
     """The parallel configuration for the target model."""
 
     # dynamic speculative decoding control
@@ -570,9 +570,9 @@ class SpeculativeConfig:
     """
 
     # params generated in the post-init stage
-    draft_model_config: SkipValidation[ModelConfig] = None  # type: ignore
+    draft_model_config: SkipValidation[ModelConfig] = None
     """The configuration of the draft model initialized internal."""
-    draft_parallel_config: SkipValidation[ParallelConfig] = None  # type: ignore
+    draft_parallel_config: SkipValidation[ParallelConfig] = None
     """The parallel configuration for the draft model initialized internal."""
 
     # Suffix decoding configuration

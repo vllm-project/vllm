@@ -122,7 +122,7 @@ class MultiModalCache:
             leaf,
             (MultiModalKwargsItems, MultiModalKwargsItem, MultiModalFieldElem),
         ):
-            return cls.get_item_size(leaf.data)  # type: ignore
+            return cls.get_item_size(leaf.data)
 
         # sys.getsizeof doesn't work for tensors
         if isinstance(leaf, torch.Tensor):

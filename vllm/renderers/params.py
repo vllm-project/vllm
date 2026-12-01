@@ -632,7 +632,7 @@ class TokenizeParams:
                 prompt["prompt_token_ids"],
             )
         if "prompt_embeds" in prompt:
-            prompt["prompt_embeds"] = self._validate_tokens(  # ty: ignore[invalid-typed-dict-key]
+            prompt["prompt_embeds"] = self._validate_tokens(  # type: ignore[typeddict-unknown-key]
                 tokenizer,
                 prompt["prompt_embeds"],  # type: ignore[typeddict-item]
             )

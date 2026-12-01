@@ -424,7 +424,7 @@ class InputProcessor:
             if arrival_time is None:
                 arrival_time = prompt.get("arrival_time", time.time())  # type: ignore[assignment]
 
-            engine_input: EngineInput = prompt  # ty: ignore[invalid-assignment]
+            engine_input: EngineInput = prompt  # type: ignore[assignment]
         else:
             if self.lora_config is not None and isinstance(params, SamplingParams):
                 self.lora_config.validate_prompt_logprobs(params)

@@ -223,7 +223,7 @@ class XPUPlatform(Platform):
             )
 
             invalid_reasons = XPUFlashAttnMLABackend.validate_configuration(
-                device_capability=cls.get_device_capability(),  # ty: ignore[invalid-argument-type]
+                device_capability=cls.get_device_capability(),  # type: ignore[arg-type]
                 **attn_selector_config._asdict(),
             )
             if invalid_reasons:

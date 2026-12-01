@@ -45,7 +45,7 @@ class _ConcreteConn(ControlConnection):
 
 def test_control_connection_abc_cannot_be_instantiated_directly():
     with pytest.raises(TypeError):
-        ControlConnection()  # ty: ignore[abstract-class-instantiation]
+        ControlConnection()  # type: ignore[abstract]
 
 
 def test_concrete_connection_send_recv():

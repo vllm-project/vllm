@@ -188,7 +188,7 @@ class ServingTokenization(BaseServing):
             TokensPrompt(prompt_token_ids=request.tokens),
             tok_params,
         )
-        prompt_text = tok_prompt["prompt"]  # ty: ignore[invalid-typed-dict-key]
+        prompt_text = tok_prompt["prompt"]  # type: ignore[typeddict-item]
 
         return DetokenizeResponse(prompt=prompt_text)
 

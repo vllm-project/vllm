@@ -122,12 +122,12 @@ class PackedLoRALayerWeights(LoRALayerWeights):
             lora_alpha=0,
             lora_a=lora_a,
             lora_b=lora_b,
-            scaling=scaling,  # type: ignore
+            scaling=scaling,
         )
         self.lora_alphas = lora_alphas
         if scaling is None:
             self.scaling = [
-                lora_alpha / self.rank  # type: ignore # noqa
+                lora_alpha / self.rank  # noqa
                 for lora_alpha in self.lora_alphas
             ]
 
@@ -220,8 +220,8 @@ class PackedLoRALayerWeights(LoRALayerWeights):
         # Use each projection's own scaling (e.g. alpha/sqrt(r) for rsLoRA, or
         # per-module values from rank_pattern / alpha_pattern) instead of
         # alpha/rank.
-        w1_scaling = loras[0].scaling  # ty: ignore[missing-union-attribute]
-        w2_scaling = loras[1].scaling  # ty: ignore[missing-union-attribute]
+        w1_scaling = loras[0].scaling  # type: ignore[union-attr]
+        w2_scaling = loras[1].scaling  # type: ignore[union-attr]
         last_scaling = loras[2].scaling if loras[2] is not None else w1_scaling
 
         if is_non_gated_moe:
@@ -281,10 +281,10 @@ class PackedLoRALayerWeights(LoRALayerWeights):
     def optimize(self) -> "PackedLoRALayerWeights":
         """Optimize the LoRA by merging the scaling into lora_b."""
         for i in range(len(self.lora_b)):
-            if self.scaling[i] == 1 or self.lora_b[i] is None:  # type: ignore
+            if self.scaling[i] == 1 or self.lora_b[i] is None:
                 continue
-            self.lora_b[i] *= self.scaling[i]  # type: ignore
-            self.scaling[i] = 1  # type: ignore
+            self.lora_b[i] *= self.scaling[i]
+            self.scaling[i] = 1
         return self
 
     @property

@@ -2290,7 +2290,7 @@ class _DummyTrainerEngine(TrainerWeightTransferEngine):
     """Minimal concrete trainer engine to exercise base-class + factory."""
 
     @classmethod
-    def trainer_init(cls, init_info, *, client, source):  # ty: ignore[incompatible-method-override]
+    def trainer_init(cls, init_info, *, client, source):  # type: ignore[override]
         return cls(client=client, source=source)
 
     def send_weights(self):
@@ -2827,7 +2827,7 @@ def test_nccl_trainer_init_dispatches_subclass_hooks_only_on_sender(rank):
 
     class Trainer(NCCLTrainerWeightTransferEngine):
         @classmethod
-        def _build_worker_init_payload(cls, init_info):  # ty: ignore[incompatible-method-override]
+        def _build_worker_init_payload(cls, init_info):  # type: ignore[override]
             calls.append(("payload", cls, init_info))
             payload = super()._build_worker_init_payload(init_info)
             payload["master_port"] += 1

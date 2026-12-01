@@ -147,9 +147,9 @@ def json_reduce_leaves(
     sequence to a single value.
     """
     if initial is ...:
-        return reduce(func, json_iter_leaves(value))  # type: ignore
+        return reduce(func, json_iter_leaves(value))
 
-    return reduce(func, json_iter_leaves(value), initial)  # type: ignore
+    return reduce(func, json_iter_leaves(value), initial)
 
 
 def json_count_leaves(value: JSONTree[_T]) -> int:

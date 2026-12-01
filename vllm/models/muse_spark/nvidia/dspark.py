@@ -133,7 +133,7 @@ class MuseSparkDSparkDecoderLayer(MuseSparkDecoderLayer):
                 "Muse Spark DSpark layers must share their positional mode"
             )
 
-    def forward(  # ty: ignore[incompatible-method-override]
+    def forward(  # type: ignore[override]
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,

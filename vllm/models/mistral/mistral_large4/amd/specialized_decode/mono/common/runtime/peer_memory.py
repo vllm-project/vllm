@@ -182,9 +182,9 @@ class SymmetricPeerBuffer:
             readiness = [None] * npes
             dist.all_gather_object(readiness, (local_error, mine), group=group)
             failed = [
-                (peer, status[0])  # ty: ignore[not-subscriptable]
+                (peer, status[0])  # type: ignore[index]
                 for peer, status in enumerate(readiness)
-                if status[0] is not None  # ty: ignore[not-subscriptable]
+                if status[0] is not None  # type: ignore[index]
             ]
             if failed:
                 detail = "; ".join(f"rank {peer}: {error}" for peer, error in failed)
@@ -199,7 +199,7 @@ class SymmetricPeerBuffer:
 
             addresses = []
             open_error = None
-            for peer_rank, (_, peer) in enumerate(readiness):  # ty: ignore[not-iterable]
+            for peer_rank, (_, peer) in enumerate(readiness):  # type: ignore[misc]
                 handle, offset = peer  # type: ignore[has-type]
                 if peer_rank == rank:
                     addresses.append(self.local_address)

@@ -636,7 +636,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             indexer=indexer,
             **extra_impl_args,
         )
-        self.impl = impl  # ty: ignore[invalid-assignment]
+        self.impl = impl  # type: ignore[assignment]
         # ShardQ (see vllm.v1.attention.ops.shardq), if the impl supports it.
         self.use_shardq = shardq_eligible and getattr(impl, "use_shardq", False)
         # Indexer cache bytes per token, for DCP ShardQ (0: no indexer).
@@ -1015,11 +1015,11 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             attn_metadata_raw = forward_context.attn_metadata
             attn_metadata: MLACommonMetadata
             if isinstance(attn_metadata_raw, dict):
-                attn_metadata = attn_metadata_raw[self.layer_name]  # ty: ignore[invalid-assignment]
+                attn_metadata = attn_metadata_raw[self.layer_name]  # type: ignore[assignment]
             elif isinstance(attn_metadata_raw, list):
                 # list[dict[str, AttentionMetadata]]: used in speculative decoding
                 # where [0] is the base-model (non-speculative) metadata dict.
-                attn_metadata = attn_metadata_raw[0][self.layer_name]  # ty: ignore[invalid-assignment]
+                attn_metadata = attn_metadata_raw[0][self.layer_name]  # type: ignore[assignment]
             else:
                 attn_metadata = attn_metadata_raw
             self_kv_cache = self.kv_cache
@@ -1984,9 +1984,9 @@ class _DecodeConcatQuantFP8(QuantFP8):
 
         return forward
 
-    forward_native = _make_forward(QuantFP8.forward_native)  # ty: ignore[invalid-argument-type]
-    forward_cuda = _make_forward(QuantFP8.forward_cuda)  # ty: ignore[invalid-argument-type]
-    forward_hip = _make_forward(QuantFP8.forward_hip)  # ty: ignore[invalid-argument-type]
+    forward_native = _make_forward(QuantFP8.forward_native)  # type: ignore[arg-type]
+    forward_cuda = _make_forward(QuantFP8.forward_cuda)  # type: ignore[arg-type]
+    forward_hip = _make_forward(QuantFP8.forward_hip)  # type: ignore[arg-type]
 
 
 class MLACommonBackend(AttentionBackend):
@@ -3013,7 +3013,7 @@ class MLACommonMetadataBuilder(AttentionMetadataBuilder[M]):
             decode=decode_metadata,
         )
 
-        return attn_metadata  # ty: ignore[invalid-explicit-return]
+        return attn_metadata  # type: ignore[return-value]
 
 
 def reorg_kvcache(
@@ -3532,7 +3532,7 @@ class MLACommonBaseImpl(MLAAttentionImpl[A], Generic[A]):
 
         return output, output_lse
 
-    def forward_mha(  # ty: ignore[incompatible-method-override]
+    def forward_mha(  # type: ignore[override]
         self,
         q: torch.Tensor,
         kv_c_normed: torch.Tensor,

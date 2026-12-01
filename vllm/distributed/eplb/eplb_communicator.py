@@ -415,7 +415,7 @@ class NixlEplbCommunicator(EplbCommunicator):
     @staticmethod
     def _init_step(name: str, fn: object, *args: object, **kwargs: object) -> None:
         try:
-            fn(*args, **kwargs)  # ty: ignore[not-callable]
+            fn(*args, **kwargs)  # type: ignore[operator]
         except Exception as exc:
             raise RuntimeError(f"NIXL EPLB init failed: {name}") from exc
 

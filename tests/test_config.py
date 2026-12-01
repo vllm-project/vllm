@@ -91,7 +91,7 @@ DEVICE_TYPE = current_platform.device_type
 
 def validate_mamba_cached_kernel(config: VllmConfig) -> None:
     # mypy sees the @model_validator as a descriptor proxy, not a callable
-    VllmConfig.validate_mamba_cached_kernel(config)  # ty: ignore[not-callable]
+    VllmConfig.validate_mamba_cached_kernel(config)  # type: ignore[operator]
 
 
 def test_nested_rope_validation_patch_preserves_flat_rope_parameters(monkeypatch):

@@ -114,7 +114,7 @@ class MTPMixin(CausalMixin):
             self.has_own_embed_tokens = any(n.startswith(embed_prefix) for n in loaded)
         return loaded
 
-    def forward(  # ty: ignore[incompatible-method-override]
+    def forward(  # type: ignore[override]
         self,
         input_ids: torch.Tensor | None,
         positions: torch.Tensor,

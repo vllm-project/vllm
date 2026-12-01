@@ -40,7 +40,7 @@ class ForwardPipelineExecutor(ExecutorWithExternalLauncher):
 
     supports_pp = True
 
-    def collective_rpc(  # ty: ignore[incompatible-method-override]
+    def collective_rpc(  # type: ignore[override]
         self,
         method: str | Callable,
         timeout: float | None = None,

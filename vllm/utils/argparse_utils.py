@@ -310,7 +310,7 @@ class FlexibleArgumentParser(ArgumentParser):
         # determine help from format above
         return formatter.format_help()
 
-    def parse_args(  # ty: ignore[incompatible-method-override]
+    def parse_args(  # type: ignore[override]
         self,
         args: list[str] | None = None,
         namespace: Namespace | None = None,
