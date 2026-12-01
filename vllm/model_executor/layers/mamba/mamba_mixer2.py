@@ -430,8 +430,9 @@ class MambaMixer2(MambaBase, PluggableLayer):
         self.in_proj_groups = mamba2_in_proj_groups(quant_config, prefix, self.low_rank)
         if len(self.in_proj_groups) > 1 and n_groups % self.tp_size != 0:
             raise ValueError(
-                "Mamba2 in_proj slices with different weight formats require the "
-                "tensor parallel size to divide n_groups."
+                "Splitting Mamba2 in_proj (slices with different weight formats or "
+                "low-rank slices) requires the tensor parallel size to divide "
+                f"n_groups, got n_groups={n_groups} and tp_size={self.tp_size}."
             )
 
         if n_groups % self.tp_size == 0:
