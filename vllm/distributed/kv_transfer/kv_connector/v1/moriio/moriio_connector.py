@@ -235,7 +235,7 @@ class _WriteRecvTimerScheduler:
         }
         for req_id in expired:
             recvs[req_id].phase = _WriteRecvPhase.TIMED_OUT
-            logger.error(
+            logger.warning(
                 "MoRI-IO WRITE: no write_done for request %s after %.0fs "
                 "(write_recv_timeout); failing it if it is still waiting. Its "
                 "blocks stay allocated because the producer may still write them.",
