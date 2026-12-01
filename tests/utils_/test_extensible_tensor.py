@@ -58,7 +58,7 @@ def test_views_survive_shared_pycapsule_new_restype_change() -> None:
 
     _skip_unless_vmm()
     ctypes.pythonapi.PyCapsule_New.restype = ctypes.c_void_p
-    buffer = ExtensibleTensor(4096, device="cuda")
+    buffer = ExtensibleTensor(4096, device=DEVICE)
     try:
         buffer.resize_per_segment_(1024)
         assert buffer.full_view().numel() == 4096
