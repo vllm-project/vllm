@@ -69,6 +69,13 @@ group must share `weight_scale_2` (one amax across them); vLLM rejects
 checkpoints where they differ. Per-slice checkpoints need a tensor parallel size
 that divides `n_groups`.
 
+A slice can also be low rank, set by the config's `mamba_<slice>_rank` (for
+example `mamba_x_rank`, or `mamba_out_rank` for `out_proj`). It is stored as two
+factors, `mixer.<slice>_a_proj` (the projection's input size to rank) and
+`mixer.<slice>_b_proj` (rank to its output size), for example `mixer.x_a_proj` and `mixer.x_b_proj`,
+or `mixer.out_a_proj` and `mixer.out_b_proj`. Each factor takes its own
+`quantized_layers` entry, and a low-rank slice runs as its own group.
+
 !!! note
     For NVFP4 checkpoints, vLLM selects a GEMM kernel automatically at load
     time from the backends available on the current platform (CUTLASS,
