@@ -35,6 +35,11 @@ class DummyConfig:
     vision_config: DummyVisionConfig = field(default_factory=DummyVisionConfig)
 
 
+@dataclass(slots=True)
+class DummyProjector:
+    merge_kernel_size: tuple[int, int]
+
+
 def make_model(
     config: DummyConfig | None = None,
 ) -> PaddleOCRVLForConditionalGeneration:
@@ -42,6 +47,8 @@ def make_model(
         PaddleOCRVLForConditionalGeneration  # type: ignore[type-abstract]  # protocol attrs unset
     )
     model.config = config or DummyConfig()
+    merge = model.config.vision_config.spatial_merge_size
+    model.mlp_AR = DummyProjector(merge_kernel_size=(merge, merge))
     return model
 
 

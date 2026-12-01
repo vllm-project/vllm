@@ -334,7 +334,9 @@ class Projector(nn.Module):
         super().__init__()
         self.text_config = text_config
         self.vision_config = vision_config
-        self.merge_kernel_size = (2, 2)
+        # Keep in sync with get_mm_lora_token_counts / processing (not hard-coded 2).
+        merge = int(getattr(vision_config, "spatial_merge_size", 2))
+        self.merge_kernel_size = (merge, merge)
 
         self.hidden_size = (
             self.vision_config.hidden_size
@@ -1234,5 +1236,7 @@ class PaddleOCRVLForConditionalGeneration(
         num_mm_embeds: int,
     ) -> tuple[int, int | None]:
         del modality, mm_kwargs
-        merge_size = self.config.vision_config.spatial_merge_size
+        # Prefer the Projector's merge kernel so token counts cannot drift from
+        # the connector forward when spatial_merge_size changes.
+        merge_size = self.mlp_AR.merge_kernel_size[0]
         return num_mm_embeds * merge_size**2, num_mm_embeds
