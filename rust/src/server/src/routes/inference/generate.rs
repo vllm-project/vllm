@@ -1704,8 +1704,10 @@ mod tests {
                 r#""prompt_tokens":1,"total_tokens":2,"completion_tokens":1,"#,
                 r#""completion_tokens_details":null},"output_mode":"tokens","#,
                 r#""choices":[{"index":0,"logprobs":{"#,
-                r#""content":null,"top_k":{"num_positions":1,"k":1,"#,
-                r#""token_ids":"AwAAAA==","logprobs":"AACAvw=="}},"#,
+                r#""content":null,"top_k":{"#,
+                // numpy2base64(np.array([[3]], "<i4")), (np.array([[-1.0]], "<f4"))
+                r#""token_ids":"k05VTVBZAQB2AHsnZGVzY3InOiAnPGk0JywgJ2ZvcnRyYW5fb3JkZXInOiBGYWxzZSwgJ3NoYXBlJzogKDEsIDEpLCB9ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIAoDAAAA","#,
+                r#""logprobs":"k05VTVBZAQB2AHsnZGVzY3InOiAnPGY0JywgJ2ZvcnRyYW5fb3JkZXInOiBGYWxzZSwgJ3NoYXBlJzogKDEsIDEpLCB9ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIAoAAIC/"}},"#,
                 r#""finish_reason":"length","stop_reason":null,"token_ids":[7],"#,
                 r#""routed_experts":null,"sampling_mask":null,"weight_versions":null}],"#,
                 r#""prompt_logprobs":null,"prompt_token_id_logprobs":null,"#,
@@ -1723,8 +1725,10 @@ mod tests {
         .expect("top-k response");
         assert!(
             body.contains(concat!(
-                r#""logprobs":{"content":null,"top_k":{"num_positions":1,"k":1,"#,
-                r#""token_ids":"AwAAAA==","logprobs":"AACA/w=="}},"#
+                r#""logprobs":{"content":null,"top_k":{"#,
+                r#""token_ids":"k05VTVBZAQB2AHsnZGVzY3InOiAnPGk0JywgJ2ZvcnRyYW5fb3JkZXInOiBGYWxzZSwgJ3NoYXBlJzogKDEsIDEpLCB9ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIAoDAAAA","#,
+                // numpy2base64(np.array([[-np.inf]], "<f4"))
+                r#""logprobs":"k05VTVBZAQB2AHsnZGVzY3InOiAnPGY0JywgJ2ZvcnRyYW5fb3JkZXInOiBGYWxzZSwgJ3NoYXBlJzogKDEsIDEpLCB9ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIAoAAID/"}},"#
             )),
             "{body}"
         );
@@ -1783,9 +1787,7 @@ mod tests {
             assert_eq!(choice["token_ids"], default["choices"][0]["token_ids"]);
             assert_eq!(choice["finish_reason"], "abort");
             let top_k = &logprobs["top_k"];
-            assert_eq!(top_k["num_positions"], 300);
-            assert_eq!(top_k["k"], 3);
-            let (token_ids, bits) = decode_top_k(top_k);
+            let (token_ids, bits) = decode_top_k(top_k, [300, 3]);
             assert_eq!((token_ids.clone(), bits.clone()), engine_top_k(&rows, 3));
             let packed_top: Vec<(i32, f32)> =
                 token_ids.into_iter().zip(bits.into_iter().map(f32::from_bits)).collect();

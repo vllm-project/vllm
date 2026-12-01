@@ -27,12 +27,31 @@ pub(crate) fn validate_request(request: &GenerateRequest) -> Result<(), ApiError
                 "packed_top_k_logprobs is not supported with stream=true"
             );
         }
+        if request.output_mode.unwrap_or_default() != GenerateOutputMode::Tokens {
+            bail_invalid_request!(
+                param = "packed_top_k_logprobs",
+                "packed_top_k_logprobs requires output_mode='tokens'"
+            );
+        }
         let logprobs = request.sampling_params.inner.logprobs;
         if logprobs.is_none_or(|k| k < 1) {
             bail_invalid_request!(
                 param = "packed_top_k_logprobs",
                 "packed_top_k_logprobs requires sampling_params.logprobs >= 1, got {}",
                 logprobs.map_or("None".to_string(), |k| k.to_string())
+            );
+        }
+        if request.sampling_params.inner.prompt_logprobs.is_some() {
+            bail_invalid_request!(
+                param = "packed_top_k_logprobs",
+                "packed_top_k_logprobs is not supported with sampling_params.prompt_logprobs"
+            );
+        }
+        // These ids overwrite the engine's slots 1..=k, so the block would not be a top-k.
+        if request.sampling_params.inner.logprob_token_ids.is_some() {
+            bail_invalid_request!(
+                param = "packed_top_k_logprobs",
+                "packed_top_k_logprobs is not supported with sampling_params.logprob_token_ids"
             );
         }
     }
@@ -158,25 +177,39 @@ mod tests {
 
     #[test]
     fn validate_request_packed_top_k_logprobs() {
-        for (stream, sampling_params, ok) in [
-            (false, json!({"logprobs": 1}), true),
-            (false, json!({"logprobs": 128}), true),
-            (true, json!({"logprobs": 5}), false),
-            (false, json!({}), false),
-            (false, json!({"logprobs": 0}), false),
-            (false, json!({"logprobs": -1}), false),
+        for (stream, output_mode, sampling_params, ok) in [
+            (false, "tokens", json!({"logprobs": 1}), true),
+            (false, "tokens", json!({"logprobs": 128}), true),
+            (true, "tokens", json!({"logprobs": 5}), false),
+            (false, "text", json!({"logprobs": 5}), false),
+            (
+                false,
+                "tokens",
+                json!({"logprobs": 5, "prompt_logprobs": 1}),
+                false,
+            ),
+            (
+                false,
+                "tokens",
+                json!({"logprobs": 2, "logprob_token_ids": [7, 8]}),
+                false,
+            ),
+            (false, "tokens", json!({}), false),
+            (false, "tokens", json!({"logprobs": 0}), false),
+            (false, "tokens", json!({"logprobs": -1}), false),
         ] {
             let request: GenerateRequest = serde_json::from_value(json!({
                 "token_ids": [11, 22],
                 "packed_top_k_logprobs": true,
                 "stream": stream,
+                "output_mode": output_mode,
                 "sampling_params": sampling_params
             }))
             .expect("parse request");
             match validate_request(&request) {
-                Ok(()) => assert!(ok, "{sampling_params}"),
+                Ok(()) => assert!(ok, "{output_mode} {sampling_params}"),
                 Err(error) => {
-                    assert!(!ok, "{sampling_params}");
+                    assert!(!ok, "{output_mode} {sampling_params}");
                     assert_eq!(
                         axum::response::IntoResponse::into_response(error).status(),
                         axum::http::StatusCode::BAD_REQUEST

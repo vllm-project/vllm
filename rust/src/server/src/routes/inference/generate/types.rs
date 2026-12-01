@@ -238,17 +238,15 @@ pub(super) struct GenerateLogProbs {
 }
 
 /// Mirrors the Python vLLM `PackedTopK` class: the top-k candidates of every
-/// generated position (engine slots `1..=k`, in engine order), each array
-/// `num_positions x k` in row-major order as standard padded base64. In a
-/// response, `token_ids` and `logprobs` hold placeholders that
+/// generated position (engine slots `1..=k`, in engine order), each array a
+/// base64 `.npy` of shape `(num_positions, k)`, as `numpy2base64` writes it.
+/// In a response, `token_ids` and `logprobs` hold placeholders that
 /// `top_k_response` replaces with the encoded arrays.
 #[derive(Debug, Clone, Serialize)]
 pub(super) struct PackedTopK {
-    pub num_positions: usize,
-    pub k: usize,
-    /// Little-endian `int32` token ids.
+    /// `<i4` token ids.
     pub token_ids: String,
-    /// Little-endian `float32` raw engine logprobs (not clamped).
+    /// `<f4` raw engine logprobs (not clamped).
     pub logprobs: String,
 }
 

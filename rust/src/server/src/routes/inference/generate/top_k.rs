@@ -2,9 +2,9 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 //! `packed_top_k_logprobs` encoding of raw generate output logprobs (the
-//! `PackedTopK` layout). Every engine step is encoded as it arrives, and the
-//! encoded segments are sent in the response body without being copied into
-//! one buffer.
+//! `PackedTopK` layout, base64 `.npy` arrays). Every engine step is encoded as
+//! it arrives, and the encoded segments are sent in the response body without
+//! being copied into one buffer.
 
 use std::convert::Infallible;
 use std::io::Write as _;
@@ -12,6 +12,7 @@ use std::io::Write as _;
 use axum::body::Body;
 use axum::http::{HeaderValue, header};
 use axum::response::{IntoResponse, Response};
+use base64::Engine as _;
 use base64::engine::GeneralPurpose;
 use base64::engine::general_purpose::STANDARD;
 use base64::write::EncoderWriter;
@@ -20,6 +21,7 @@ use vllm_text::DecodedLogprobs;
 
 use super::types::{GenerateChoiceLogProbs, GenerateLogProbs, GenerateResponse, PackedTopK};
 use crate::error::ApiError;
+use crate::utils::npy_header;
 
 /// Upper bound on one encoded segment handed to the HTTP body.
 const TARGET_BYTES: usize = 1 << 20;
@@ -68,14 +70,55 @@ fn finish_encoder(mut encoder: Encoder) -> Vec<Bytes> {
     segments.done
 }
 
+/// Base64 of one `.npy` array whose data is written before its header is known.
+///
+/// The header length does not depend on the first dimension, so the first data
+/// bytes that share a base64 group with the header's tail are held back and
+/// encoded with the header at the end; the rest is encoded as it arrives.
+struct NpyEncoder {
+    descr: &'static str,
+    /// Data bytes held back to complete the header's last base64 group.
+    lead: Vec<u8>,
+    lead_len: usize,
+    data: Encoder,
+}
+
+impl NpyEncoder {
+    fn new(descr: &'static str, k: usize) -> Self {
+        let header_len = npy_header(descr, &[0, k]).len();
+        Self {
+            descr,
+            lead: Vec::new(),
+            lead_len: (3 - header_len % 3) % 3,
+            data: EncoderWriter::new(Segments::default(), &STANDARD),
+        }
+    }
+
+    fn write(&mut self, mut bytes: &[u8]) {
+        let held = bytes.len().min(self.lead_len - self.lead.len());
+        self.lead.extend_from_slice(&bytes[..held]);
+        bytes = &bytes[held..];
+        self.data.write_all(bytes).expect("encoding into memory cannot fail");
+    }
+
+    /// The base64 segments of the whole `.npy` file of `shape`.
+    fn finish(self, shape: &[usize]) -> Vec<Bytes> {
+        let mut head = npy_header(self.descr, shape);
+        head.extend_from_slice(&self.lead);
+        let mut segments = vec![Bytes::from(STANDARD.encode(head))];
+        segments.extend(finish_encoder(self.data));
+        segments
+    }
+}
+
 /// Accumulates sample logprobs directly into the `top_k` encoding.
 pub(super) struct TopKLogprobsAccumulator {
     /// Engine row width `k + 1`. Wider (padded) rows are truncated to it;
     /// narrower rows are an error.
     width: usize,
     num_positions: usize,
-    token_ids: Encoder,
-    logprobs: Encoder,
+    token_ids: NpyEncoder,
+    logprobs: NpyEncoder,
     row: Vec<u8>,
     error: Option<String>,
 }
@@ -86,8 +129,8 @@ impl TopKLogprobsAccumulator {
         Self {
             width: k + 1,
             num_positions: 0,
-            token_ids: EncoderWriter::new(Segments::default(), &STANDARD),
-            logprobs: EncoderWriter::new(Segments::default(), &STANDARD),
+            token_ids: NpyEncoder::new("<i4", k),
+            logprobs: NpyEncoder::new("<f4", k),
             row: Vec::new(),
             error: None,
         }
@@ -134,10 +177,10 @@ impl TopKLogprobsAccumulator {
         }
         self.row.clear();
         self.row.extend(top_k().flat_map(|e| e.token_id.to_le_bytes()));
-        self.token_ids.write_all(&self.row).expect("encoding into memory cannot fail");
+        self.token_ids.write(&self.row);
         self.row.clear();
         self.row.extend(top_k().flat_map(|e| e.logprob.to_le_bytes()));
-        self.logprobs.write_all(&self.row).expect("encoding into memory cannot fail");
+        self.logprobs.write(&self.row);
         self.num_positions += positions;
         Ok(())
     }
@@ -147,11 +190,10 @@ impl TopKLogprobsAccumulator {
         if let Some(error) = self.error {
             return Err(error);
         }
+        let shape = [self.num_positions, self.width - 1];
         Ok(TopKLogprobs {
-            num_positions: self.num_positions,
-            k: self.width - 1,
-            token_ids: finish_encoder(self.token_ids),
-            logprobs: finish_encoder(self.logprobs),
+            token_ids: self.token_ids.finish(&shape),
+            logprobs: self.logprobs.finish(&shape),
         })
     }
 }
@@ -159,8 +201,6 @@ impl TopKLogprobsAccumulator {
 /// Finished `packed_top_k_logprobs` output for one choice, with the arrays as
 /// base64 segments.
 pub(super) struct TopKLogprobs {
-    pub num_positions: usize,
-    pub k: usize,
     pub token_ids: Vec<Bytes>,
     pub logprobs: Vec<Bytes>,
 }
@@ -179,8 +219,6 @@ pub(super) fn top_k_response(mut response: GenerateResponse, top_k: Vec<TopKLogp
         let logprobs_placeholder = format!("vllm-top-k-{index}-logprobs-{tag}");
         choice.logprobs = Some(GenerateChoiceLogProbs::Tokens(GenerateLogProbs {
             top_k: Some(PackedTopK {
-                num_positions: logprobs.num_positions,
-                k: logprobs.k,
                 token_ids: ids_placeholder.clone(),
                 logprobs: logprobs_placeholder.clone(),
             }),
@@ -228,26 +266,30 @@ fn serialize_error() -> Response {
 
 #[cfg(test)]
 pub(super) mod tests {
-    use base64::Engine as _;
     use vllm_text::DecodedPositionLogprobs;
 
     use super::super::tests::position;
     use super::*;
 
     /// Decoded `top_k` arrays: (token_ids, logprob bits).
-    pub(crate) fn decode_top_k(block: &serde_json::Value) -> (Vec<i32>, Vec<u32>) {
-        let words = |key: &str| {
+    pub(crate) fn decode_top_k(
+        block: &serde_json::Value,
+        shape: [usize; 2],
+    ) -> (Vec<i32>, Vec<u32>) {
+        let words = |key: &str, descr: &str| {
             let bytes = STANDARD
                 .decode(block[key].as_str().expect("base64 string"))
                 .expect("valid base64");
-            assert_eq!(bytes.len() % 4, 0);
-            bytes
-                .chunks_exact(4)
+            let header = npy_header(descr, &shape);
+            assert_eq!(bytes[..header.len()], header);
+            let data = &bytes[header.len()..];
+            assert_eq!(data.len(), 4 * shape[0] * shape[1]);
+            data.chunks_exact(4)
                 .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
                 .collect::<Vec<_>>()
         };
-        let ids = words("token_ids").into_iter().map(|w| w as i32).collect();
-        (ids, words("logprobs"))
+        let ids = words("token_ids", "<i4").into_iter().map(|w| w as i32).collect();
+        (ids, words("logprobs", "<f4"))
     }
 
     /// Engine slots `1..=k` of each row: (ids, logprob bits).
@@ -264,22 +306,27 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn segments_are_bounded_and_concatenate_to_one_shot_encoding() {
-        let data: Vec<u8> = (0..7_000_003_u32).map(|i| (i * 31 + 7) as u8).collect();
-        let mut encoder = EncoderWriter::new(Segments::default(), &STANDARD);
-        let mut offset = 0;
-        // Tiny writes (carry across groups) and writes several segments long.
-        for size in [1_usize, 2, 300_000, 5, 3_000_001, 700_000, 1].iter().cycle() {
-            if offset >= data.len() {
-                break;
+    fn segments_are_bounded_and_concatenate_to_one_shot_npy_encoding() {
+        // Empty, one position, and several segments long.
+        for positions in [0_usize, 1, 1_750_001] {
+            let data: Vec<u8> = (0..4 * positions as u32).map(|i| (i * 31 + 7) as u8).collect();
+            let mut encoder = NpyEncoder::new("<i4", 1);
+            let mut offset = 0;
+            // Tiny writes (carry across groups) and writes several segments long.
+            for size in [1_usize, 2, 300_000, 5, 3_000_001, 700_000, 1].iter().cycle() {
+                if offset >= data.len() {
+                    break;
+                }
+                let end = (offset + size).min(data.len());
+                encoder.write(&data[offset..end]);
+                offset = end;
             }
-            let end = (offset + size).min(data.len());
-            encoder.write_all(&data[offset..end]).unwrap();
-            offset = end;
+            let segments = encoder.finish(&[positions, 1]);
+            assert!(segments.iter().all(|s| !s.is_empty() && s.len() <= TARGET_BYTES));
+            let mut npy = npy_header("<i4", &[positions, 1]);
+            npy.extend_from_slice(&data);
+            assert!(segments.concat() == STANDARD.encode(&npy).into_bytes());
         }
-        let segments = finish_encoder(encoder);
-        assert!(segments.iter().all(|s| !s.is_empty() && s.len() <= TARGET_BYTES));
-        assert!(segments.concat() == STANDARD.encode(&data).into_bytes());
     }
 
     #[test]
@@ -305,12 +352,11 @@ pub(super) mod tests {
         push_rows(&mut accumulator, rows[..1].to_vec());
         push_rows(&mut accumulator, rows[1..].to_vec());
         let logprobs = accumulator.finish().unwrap();
-        assert_eq!((logprobs.num_positions, logprobs.k), (2, 3));
         let value = serde_json::json!({
             "token_ids": String::from_utf8(logprobs.token_ids.concat()).unwrap(),
             "logprobs": String::from_utf8(logprobs.logprobs.concat()).unwrap(),
         });
-        let (token_ids, bits) = decode_top_k(&value);
+        let (token_ids, bits) = decode_top_k(&value, [2, 3]);
         assert_eq!((token_ids.clone(), bits.clone()), engine_top_k(&rows, 3));
         // Top-k slots only, in engine order.
         assert_eq!(token_ids, vec![9, 7, 5, 1, 2, 3]);

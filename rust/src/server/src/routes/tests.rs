@@ -16835,10 +16835,12 @@ async fn raw_generate_top_k_http_framing_through_production_serve_loop() {
     let json: serde_json::Value = serde_json::from_slice(&body).expect("json");
     let logprobs = &json["choices"][0]["logprobs"];
     assert!(logprobs["content"].is_null());
-    assert_eq!(logprobs["top_k"]["num_positions"], 20_000);
-    let ids = BASE64
+    let npy = BASE64
         .decode(logprobs["top_k"]["token_ids"].as_str().expect("token_ids"))
         .expect("base64");
+    let ids = npy
+        .strip_prefix(crate::utils::npy_header("<i4", &[20_000, 1]).as_slice())
+        .expect("npy header");
     assert_eq!(ids.len(), 4 * 20_000);
     assert_eq!(ids[..4], 101_i32.to_le_bytes());
 
