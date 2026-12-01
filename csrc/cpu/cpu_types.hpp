@@ -20,7 +20,7 @@
   #elif defined(CPU_CAPABILITY_SVE128)
     #include "sve/cpu_types_sve128.hpp"
   #else
-    #include "simd/cpu_types_neon.hpp"
+    #include "neon/cpu_types_neon.hpp"
   #endif
 #elif defined(__riscv_v)
   // riscv implementation
