@@ -42,7 +42,7 @@ from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request
 from vllm.v1.structured_output import StructuredOutputManager
 
-from .utils import create_requests, new_kv_cache_group
+from .utils import create_requests, create_scheduler, new_kv_cache_group
 
 pytestmark = pytest.mark.cpu_test
 
@@ -1023,3 +1023,64 @@ def test_mamba_prefill_split_declarative_matrix(
                 < blk.block_hash_num_tokens
                 <= (slot + 1) * spec.block_size
             )
+
+
+def test_draft_slot_does_not_stall_block_aligned_prefill(tmp_path) -> None:
+    """The draft model reserves one slot per request, so a prefill chunk gets
+    one token less than the batch budget. When the budget equals the Mamba
+    block, aligning that chunk down to a block boundary leaves zero tokens on
+    every step, so a waiting request is never admitted and a running one never
+    finishes its prefill."""
+    (tmp_path / "config.json").write_text(
+        '{"architectures": ["OPTForCausalLM"], "model_type": "opt"}'
+    )
+    block_size = 64
+    base = create_scheduler(
+        model=str(tmp_path),
+        max_num_batched_tokens=block_size,
+        enable_chunked_prefill=True,
+        enable_prefix_caching=True,
+        block_size=block_size,
+        num_speculative_tokens=3,
+        mamba_layer_config=MambaManager.layer_config(
+            MambaSpec(block_size=block_size, shapes=((1, 1),), dtypes=(torch.float32,)),
+            enable_prefix_caching=True,
+        ),
+        skip_tokenizer_init=True,
+    )
+    # The draft model needs a resolvable checkpoint, so switch the ngram config
+    # in place and redo the config step.
+    vllm_config = base.vllm_config
+    spec = vllm_config.speculative_config
+    assert spec is not None
+    object.__setattr__(spec, "method", "draft_model")
+    object.__setattr__(
+        spec,
+        "draft_model_config",
+        SimpleNamespace(hf_config=SimpleNamespace(), architectures=[]),
+    )
+    vllm_config._set_max_num_scheduled_tokens()
+    scheduler = Scheduler(
+        vllm_config=vllm_config,
+        kv_cache_config=base.kv_cache_config,
+        structured_output_manager=base.structured_output_manager,
+        block_size=base.block_size,
+    )
+    assert spec.max_num_new_slots_for_drafting == 1
+    assert scheduler.need_mamba_block_aligned_split
+    (request,) = create_requests(num_requests=1, num_tokens=160, block_size=block_size)
+    scheduler.add_request(request)
+
+    chunks: list[int] = []
+    while request.num_computed_tokens < request.num_prompt_tokens:
+        output = scheduler.schedule()
+        chunks.append(output.num_scheduled_tokens.get(request.request_id, 0))
+        assert chunks[-1] > 0, f"prefill stalled after chunks {chunks}"
+        scheduler.update_from_output(
+            output,
+            ModelRunnerOutput(req_ids=[request.request_id], sampled_token_ids=[[]]),
+        )
+
+    # Each cached state must still sit on a block boundary.
+    chunk_ends = {sum(chunks[: i + 1]) for i in range(len(chunks))}
+    assert set(range(block_size, request.num_prompt_tokens, block_size)) <= chunk_ends
