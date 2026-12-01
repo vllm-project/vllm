@@ -2431,7 +2431,7 @@ class rocm_aiter_ops:
 
     @classmethod
     def _is_fused_moe_supported_on_current_arch(cls) -> bool:
-        return is_aiter_found_and_supported() or is_aiter_found_and_supported_on_rdna4()
+        return is_aiter_found_and_supported() or is_aiter_found_and_supported_on_rdna()
 
     @classmethod
     def get_moe_dispatch_policy(cls) -> int:
@@ -2580,9 +2580,7 @@ class rocm_aiter_ops:
     @classmethod
     def _is_cdna_fused_moe_enabled(cls) -> bool:
         return (
-            is_aiter_found_and_supported()
-            and cls._AITER_ENABLED
-            and cls._FMOE_ENABLED
+            is_aiter_found_and_supported() and cls._AITER_ENABLED and cls._FMOE_ENABLED
         )
 
     @classmethod
