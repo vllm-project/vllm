@@ -1097,7 +1097,7 @@ def test_init_parameters_keeps_declared_dtype_and_requires_grad():
 
 
 class _LoadPathStub(nn.Module):
-    """A module with the `Base` methods that its weight loading calls."""
+    """A module with the `Base` methods that its weight and LoRA loading call."""
 
     _apply_conversion_mapping = Base._apply_conversion_mapping
     _drop_ignored_unexpected = Base._drop_ignored_unexpected
@@ -1107,12 +1107,14 @@ class _LoadPathStub(nn.Module):
     lora_split_rows = Base.lora_split_rows
 
 
-def _stub_for(model: nn.Module, *conversions) -> _LoadPathStub:
+def _stub_for(
+    model: nn.Module, *conversions, base_model_prefix: str = "model"
+) -> _LoadPathStub:
     """A stub whose `self.model` is `model`, loading with `conversions`."""
     stub = _LoadPathStub()
     stub.config = PreTrainedConfig()
     stub.model = model
-    model.base_model_prefix = "model"
+    model.base_model_prefix = base_model_prefix
     if not hasattr(model, "_keys_to_ignore_on_load_unexpected"):
         model._keys_to_ignore_on_load_unexpected = None
     stub._weight_conversions = lambda: list(conversions)
@@ -1487,11 +1489,12 @@ def test_convert_weights_rejects_quantized_tensors_that_dont_split(
 def test_lora_is_split_like_converted_weights(
     source, tmp_path, monkeypatch, dist_init, default_vllm_config
 ):
-    """A LoRA for a fused checkpoint module (Molmo2's `att_proj` and `ff_proj`) loads
-    into the modules its weight is split into: `lora_B` by rows, with its `lora_A`,
-    rank and scaling (here from `alpha_pattern` and `rank_pattern`). A renamed module's
-    LoRA loads as before, a split module's on another pipeline rank isn't split, and
-    one without the pieces' rows is rejected."""
+    """A LoRA for a fused checkpoint module (Molmo2's `att_proj` and `ff_proj`, here
+    under a base model prefix other than `model`) loads into the modules its weight is
+    split into: `lora_B` by rows, with its `lora_A`, rank and scaling (here from
+    `alpha_pattern` and `rank_pattern`). A renamed module's LoRA loads as before, a
+    split module's on another pipeline rank isn't split, and one without the pieces'
+    rows is rejected."""
     model = nn.Module()
     model.language_model = text = nn.Module()
     text.layers = nn.ModuleList([nn.Module(), PPMissingLayer()])
@@ -1515,12 +1518,12 @@ def test_lora_is_split_like_converted_weights(
         operations=[core_model_loading.Chunk(dim=0)],
     )
     for converter in (split, chunk):
-        converter.scope_prefix, converter.base_model_prefix = "language_model", "model"
+        converter.scope_prefix, converter.base_model_prefix = "language_model", "llm"
     renamings = [
         WeightRenaming(r"transformer\.", "language_model."),
         WeightRenaming(r"attn_out", "o_proj"),
     ]
-    stub = _stub_for(model, *renamings, split, chunk)
+    stub = _stub_for(model, *renamings, split, chunk, base_model_prefix="llm")
     stacked: dict[str, tuple[str, ShardId]] = {
         f".{p}_proj": (".qkv_proj", p) for p in "qkv"
     }
@@ -1538,7 +1541,7 @@ def test_lora_is_split_like_converted_weights(
     tensors = {}
     for i in range(2):
         for module, (lora_a, lora_b) in lora.items():
-            prefix = f"base_model.model.model.transformer.layers.{i}.{module}"
+            prefix = f"base_model.model.llm.transformer.layers.{i}.{module}"
             tensors[f"{prefix}.lora_A.weight"] = lora_a.clone()
             tensors[f"{prefix}.lora_B.weight"] = lora_b.clone()
     peft_helper = PEFTHelper.from_dict(
@@ -1596,7 +1599,7 @@ def test_lora_is_split_like_converted_weights(
     # A `lora_B` without the pieces' rows, e.g. from an adapter for another size. The
     # split runs in `from_lora_tensors` for every source, so one source checks it.
     if source == "memory":
-        key = "base_model.model.model.transformer.layers.0.att_proj.lora_B.weight"
+        key = "base_model.model.llm.transformer.layers.0.att_proj.lora_B.weight"
         tensors[key] = torch.rand(7, 2)
         with pytest.raises(ValueError, match="Cannot split the LoRA of '.*att_proj'"):
             LoRAModel.from_lora_tensors(
