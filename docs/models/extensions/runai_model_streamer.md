@@ -110,8 +110,8 @@ vllm serve /path/to/sharded/model --load-format runai_streamer_sharded
 For example, to stream a pre-sharded checkpoint from Azure Blob Storage (the same applies to `s3://` and `gs://`):
 
 ```bash
-AZURE_STORAGE_ACCOUNT_NAME=<account> \
-vllm serve az://<container>/<sharded-model-path> \
+AZURE_STORAGE_ACCOUNT_NAME=myaccount \
+vllm serve az://core-llm/Llama-3-8b-sharded \
     --load-format runai_streamer_sharded
 ```
 
