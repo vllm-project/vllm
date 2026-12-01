@@ -109,7 +109,9 @@ class FlashInferPrefillBackend(MLAPrefillBackend):
             for _ in range(len(self._prefill_chunks), num_chunks):
                 self._prefill_chunks.append(
                     BatchPrefillWithRaggedKVCacheWrapper(
-                        workspace_buffer, "NHD", backend="cutlass"
+                        workspace_buffer,  # ty: ignore[too-many-positional-arguments]
+                        "NHD",
+                        backend="cutlass",
                     )
                 )
 
@@ -159,7 +161,9 @@ class FlashInferPrefillBackend(MLAPrefillBackend):
             or self._wrapper_workspace_ptr != workspace_buffer.data_ptr()
         ):
             self._prefill_main = BatchPrefillWithRaggedKVCacheWrapper(
-                workspace_buffer, "NHD", backend="cutlass"
+                workspace_buffer,  # ty: ignore[too-many-positional-arguments]
+                "NHD",
+                backend="cutlass",
             )
             self._prefill_chunks = []
             self._ensure_chunks(_DEFAULT_NUM_CHUNKS, workspace_buffer)

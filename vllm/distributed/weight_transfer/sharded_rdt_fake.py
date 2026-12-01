@@ -214,7 +214,7 @@ class FakeRDTTensor(torch.Tensor):
         cls,
         func,
         types,
-        args=(),
+        args: tuple = (),
         kwargs=None,
     ):
         kwargs = kwargs or {}

@@ -356,7 +356,7 @@ def as_seq_cls_model(cls: type[_T]) -> type[_T]:
 
     from .utils import maybe_prefix
 
-    class ModelForSequenceClassification(
+    class ModelForSequenceClassification(  # ty: ignore[shadowed-type-variable]
         _create_pooling_model_cls(cls),  # ty: ignore[unsupported-base]
         SupportsCrossEncoding,
     ):

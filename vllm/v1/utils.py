@@ -17,7 +17,6 @@ from multiprocessing.queues import Queue
 from typing import (
     TYPE_CHECKING,
     Any,
-    Generic,
     TypeVar,
     Union,
     overload,
@@ -46,7 +45,7 @@ logger = init_logger(__name__)
 T = TypeVar("T")
 
 
-class ConstantList(Generic[T], Sequence):
+class ConstantList(Sequence[T]):
     def __init__(self, x: list[T]) -> None:
         self._x = x
 

@@ -132,7 +132,7 @@ class ServingPooling(PoolingBaseServing):
                 endianness,
             )
 
-        assert_never(encoding_format)
+        assert_never(encoding_format)  # ty: ignore[type-assertion-failure]
 
     def request_output_to_pooling_json_response(
         self,

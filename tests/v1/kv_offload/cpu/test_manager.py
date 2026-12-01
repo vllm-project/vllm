@@ -2608,11 +2608,15 @@ def test_store_trigger_and_success_are_keyword_only():
     keys = to_keys([1])
     with pytest.raises(TypeError):
         manager.prepare_store(  # ty: ignore[missing-argument]
-            keys, _EMPTY_REQ_CTX, StoreTrigger.ON_COMPUTE
+            keys,
+            _EMPTY_REQ_CTX,
+            StoreTrigger.ON_COMPUTE,  # ty: ignore[too-many-positional-arguments]
         )
     assert manager.prepare_store(keys, _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE)
     with pytest.raises(TypeError):
         manager.complete_store(  # ty: ignore[missing-argument]
-            keys, _EMPTY_REQ_CTX, StoreTrigger.ON_COMPUTE
+            keys,
+            _EMPTY_REQ_CTX,
+            StoreTrigger.ON_COMPUTE,  # ty: ignore[too-many-positional-arguments]
         )
     manager.complete_store(keys, _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE)
