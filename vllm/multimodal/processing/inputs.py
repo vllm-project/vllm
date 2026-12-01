@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from vllm.config.multimodal import MMHasherAlgorithm
 from vllm.inputs import MultiModalHashes
 
+from ..cache import BaseMultiModalProcessorCache
 from ..hasher import MultiModalHasher
 from ..parse import MultiModalDataItems, MultiModalUUIDItems
 
@@ -15,11 +16,21 @@ _HF_MODALITY_PROCESSOR_KWARGS = {
     "audio": "audio_kwargs",
 }
 
+# Domain tags for multimodal cache keys. Content-addressed digests and
+# caller-chosen UUIDs share one string keyspace downstream
+# (MultiModalProcessorCache, EncoderCacheManager, prefix-cache block keys),
+# so every hash is prefixed with its source domain. Without the tags, a
+# caller could set `uuid` to the content digest of a target media item and
+# poison the cache for later callers that omit `uuid` (see #66422).
+_MM_HASH_TAG_CONTENT = "content:"
+_MM_HASH_TAG_UUID = "uuid:"
 
-@dataclass
+EPD_VIDEO_PARTITION_KEY = "_epd_video_partition"
+
+
+@dataclass(slots=True)
 class ProcessorInputs:
-    """
-    Represents the keyword arguments to
+    """Represents the keyword arguments to
     [`vllm.multimodal.processing.BaseMultiModalProcessor.apply`][].
     """
 
@@ -28,6 +39,9 @@ class ProcessorInputs:
     mm_uuid_items: MultiModalUUIDItems | None = None
     hf_processor_mm_kwargs: Mapping[str, object] = field(default_factory=dict)
     media_io_kwargs: Mapping[str, Mapping[str, object]] = field(default_factory=dict)
+
+    cache: BaseMultiModalProcessorCache | None = None
+    mm_hashes_override: MultiModalHashes | None = None
 
     def get_mm_hashes(
         self,
@@ -91,7 +105,8 @@ class ProcessorInputs:
                     # if available for better performance.
                     item = uuid_item if uuid_item is not None else item
                     hashes.append(
-                        hasher.hash_kwargs(
+                        _MM_HASH_TAG_CONTENT
+                        + hasher.hash_kwargs(
                             hash_algorithm,
                             model_id=model_id,
                             **{modality: item},
@@ -100,7 +115,7 @@ class ProcessorInputs:
                     )
                 else:
                     # If there are no extra kwargs, use the client-provided UUID.
-                    hashes.append(uuid_item)
+                    hashes.append(_MM_HASH_TAG_UUID + uuid_item)
 
             mm_hashes[modality] = hashes
 
