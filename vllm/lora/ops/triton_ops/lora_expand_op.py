@@ -264,11 +264,7 @@ def _lora_expand(
     NUM_CTAS = kernel_config["num_ctas"]
     NUM_STAGES = kernel_config["num_stages"]
 
-    # For small decode batches (HBM bandwidth bound), masked loads avoid
-    # fetching padded zero-rank sectors; for larger prefill batches (M >= 128),
-    # keep vectorized unmasked loads when physical K is divisible by BLOCK_K
-    # and zero out-of-rank lanes in registers via MASK_K_TAIL.
-    EVEN_K = (K % BLOCK_K == 0) and (not has_lora_ranks or M >= 128)
+    EVEN_K = K % BLOCK_K == 0
 
     if inputs.dtype == torch.float32 and lora_b_weights[0].dtype in [
         torch.float16,

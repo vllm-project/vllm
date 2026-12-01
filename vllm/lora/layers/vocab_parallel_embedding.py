@@ -53,9 +53,7 @@ class VocabParallelEmbeddingWithLoRA(BaseLayerWithLoRA):
             self.lora_a_stacked.shape[0] * self.lora_a_stacked.shape[1],
             self.lora_a_stacked.shape[2],
         )
-        self._init_lora_rank_buffers(
-            1, max_loras, self.base_layer.weight.device, track_a=False
-        )
+        self._init_lora_rank_buffers(1, max_loras, device, track_a=False)
 
     def reset_lora(self, index: int):
         self.lora_a_stacked[index] = 0

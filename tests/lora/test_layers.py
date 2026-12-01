@@ -34,6 +34,7 @@ from vllm.lora.layers import (
     RowParallelLinearWithShardedLoRA,
     VocabParallelEmbeddingWithLoRA,
 )
+from vllm.lora.layers.base_linear import BaseLinearLayerWithLoRA
 from vllm.lora.layers.fused_moe import FusedMoEWithLoRA
 from vllm.lora.lora_weights import LoRALayerWeights, PackedLoRALayerWeights
 from vllm.lora.punica_wrapper import get_punica_wrapper
@@ -1205,6 +1206,37 @@ def test_column_parallel_packed(
 
         rtol, atol = TOLERANCES[lora_result.dtype]
         torch.testing.assert_close(lora_result, expected_result, rtol=rtol, atol=atol)
+
+
+@pytest.mark.parametrize(
+    ("layer_cls", "n_slices"),
+    [(BaseLinearLayerWithLoRA, 1), (MergedColumnParallelLinearWithLoRA, 2)],
+)
+def test_lora_weights_without_rank_buffers(layer_cls, n_slices) -> None:
+    layer = layer_cls.__new__(layer_cls)
+    layer.n_slices = n_slices
+    layer.tp_size = 1
+    with torch.device("cpu"):
+        layer.lora_a_stacked = tuple(torch.zeros(1, 1, 2, 3) for _ in range(n_slices))
+        layer.lora_b_stacked = tuple(torch.zeros(1, 1, 4, 2) for _ in range(n_slices))
+        lora_a = [torch.full((1, 3), float(i + 1)) for i in range(n_slices)]
+        lora_b = [torch.full((4, 1), float(i + 2)) for i in range(n_slices)]
+
+    if n_slices == 1:
+        layer.set_lora(0, lora_a[0], lora_b[0])
+    else:
+        layer.set_lora(0, lora_a, lora_b)
+    layer.clear_lora_ranks(0)
+
+    for i in range(n_slices):
+        assert torch.equal(
+            layer.lora_a_stacked[i][0, 0], F.pad(lora_a[i], (0, 0, 0, 1))
+        )
+        assert torch.equal(layer.lora_b_stacked[i][0, 0], F.pad(lora_b[i], (0, 1)))
+
+    layer.reset_lora(0)
+    for weights in (*layer.lora_a_stacked, *layer.lora_b_stacked):
+        assert torch.count_nonzero(weights) == 0
 
 
 @pytest.mark.parametrize(
@@ -2607,6 +2639,8 @@ def test_layer_submax_rank_tracking_and_torch_compile(default_vllm_config, dist_
         )
         layer.set_mapping(punica)
 
+        assert layer._has_submax_a_ranks_cpu is not None
+        assert layer._has_submax_b_ranks_cpu is not None
         assert not layer._has_submax_a_ranks_cpu.item()
         assert not layer._has_submax_b_ranks_cpu.item()
 
@@ -2704,6 +2738,7 @@ def test_layer_submax_rank_tracking_and_torch_compile(default_vllm_config, dist_
             torch.randn(max_rank, 64, dtype=torch.bfloat16),
             torch.randn(hidden_size, max_rank, dtype=torch.bfloat16),
         )
+        assert emb_lora._has_submax_b_ranks_cpu is not None
         assert not emb_lora._has_submax_b_ranks_cpu.item()
         emb_lora.set_lora(
             1,

@@ -861,6 +861,49 @@ def test_lora_shrink_expand_per_adapter_ranks(
         assert_close(y_opt, y_base)
 
 
+@pytest.mark.parametrize("add_inputs", [False, True])
+@pytest.mark.parametrize("device", DEVICES)
+def test_lora_expand_decode_mixed_ranks(add_inputs: bool, device: str):
+    """Exercise full K tiles and partial tails in one decode launch."""
+    torch.accelerator.set_device_index(device)
+    set_random_seed(0)
+
+    max_lora_rank, hidden_size = 256, 128
+    ranks = torch.tensor(
+        [256, 64, 128, 40, 100, 8, 0], dtype=torch.int32, device=device
+    )
+    num_tokens = ranks.numel()
+    inputs = torch.randint(0, 2, (1, num_tokens, max_lora_rank), device=device).float()
+    weights = torch.randint(
+        0, 2, (num_tokens, 1, hidden_size, max_lora_rank), device=device
+    ).half()
+
+    tail = torch.arange(max_lora_rank, device=device) >= ranks[:, None]
+    products = inputs[0, :, None, :] * weights[:, 0]
+    expected = products.masked_fill(tail[:, None, :], 0).sum(dim=-1).half()
+    output = torch.full_like(expected, 3)
+    if add_inputs:
+        expected += output
+    inputs.masked_fill_(tail, float("nan"))
+    weights.masked_fill_(tail[:, None, None, :], float("nan"))
+
+    mapping = torch.arange(num_tokens, dtype=torch.int32, device=device)
+    meta = LoRAKernelMeta.make(num_tokens, num_tokens, device)
+    meta.prepare_tensors(mapping)
+    with _dict_lock:
+        _LORA_B_PTR_DICT.clear()
+        triton_ops.lora_expand(
+            inputs,
+            [weights],
+            output,
+            *meta.meta_args(num_tokens, specialize_active_lora=False),
+            add_inputs=add_inputs,
+            lora_ranks=ranks,
+        )
+
+    torch.testing.assert_close(output, expected, atol=0, rtol=0)
+
+
 @pytest.mark.parametrize("device", DEVICES)
 def test_lora_shrink_batch_invariant_per_adapter_ranks(
     monkeypatch: pytest.MonkeyPatch, device: str
