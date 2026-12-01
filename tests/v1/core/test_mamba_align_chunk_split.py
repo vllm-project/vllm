@@ -22,6 +22,7 @@ from vllm.config import (
     ModelConfig,
     ParallelConfig,
     SchedulerConfig,
+    SpeculativeConfig,
     VllmConfig,
 )
 from vllm.sampling_params import SamplingParams
@@ -1035,38 +1036,27 @@ def test_draft_slot_does_not_stall_block_aligned_prefill(tmp_path) -> None:
         '{"architectures": ["OPTForCausalLM"], "model_type": "opt"}'
     )
     block_size = 64
-    base = create_scheduler(
+    speculative_config = SpeculativeConfig(
+        method="draft_model",
+        model=str(tmp_path),
+        num_speculative_tokens=3,
+        target_model_config=ModelConfig(model=str(tmp_path), skip_tokenizer_init=True),
+        target_parallel_config=ParallelConfig(),
+    )
+    scheduler = create_scheduler(
         model=str(tmp_path),
         max_num_batched_tokens=block_size,
         enable_chunked_prefill=True,
         enable_prefix_caching=True,
         block_size=block_size,
-        num_speculative_tokens=3,
         mamba_layer_config=MambaManager.layer_config(
             MambaSpec(block_size=block_size, shapes=((1, 1),), dtypes=(torch.float32,)),
             enable_prefix_caching=True,
         ),
         skip_tokenizer_init=True,
+        speculative_config=speculative_config,
     )
-    # The draft model needs a resolvable checkpoint, so switch the ngram config
-    # in place and redo the config step.
-    vllm_config = base.vllm_config
-    spec = vllm_config.speculative_config
-    assert spec is not None
-    object.__setattr__(spec, "method", "draft_model")
-    object.__setattr__(
-        spec,
-        "draft_model_config",
-        SimpleNamespace(hf_config=SimpleNamespace(), architectures=[]),
-    )
-    vllm_config._set_max_num_scheduled_tokens()
-    scheduler = Scheduler(
-        vllm_config=vllm_config,
-        kv_cache_config=base.kv_cache_config,
-        structured_output_manager=base.structured_output_manager,
-        block_size=base.block_size,
-    )
-    assert spec.max_num_new_slots_for_drafting == 1
+    assert speculative_config.max_num_new_slots_for_drafting == 1
     assert scheduler.need_mamba_block_aligned_split
     (request,) = create_requests(num_requests=1, num_tokens=160, block_size=block_size)
     scheduler.add_request(request)
