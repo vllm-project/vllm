@@ -35,15 +35,16 @@ def _new_cache(num_blocks, block_size, num_kv_heads):
 @pytest.mark.parametrize("num_heads,num_kv_heads", [(16, 1), (16, 2), (32, 4)])
 @pytest.mark.parametrize("num_tokens", [1, 17, 300])
 @pytest.mark.parametrize("rope_theta", [1e4, 1e7])
+@pytest.mark.parametrize("block_size", [16, 64])
 @torch.inference_mode()
 def test_matches_unfused_path(
-    default_vllm_config, num_heads, num_kv_heads, num_tokens, rope_theta
+    default_vllm_config, num_heads, num_kv_heads, num_tokens, rope_theta, block_size
 ):
     from vllm.models.mimo_v2.amd.rope_kv import rope_and_kv_cache_update
 
     torch.manual_seed(0)
     torch.set_default_device("cuda")
-    block_size, num_blocks = 64, 32
+    num_blocks = 32
     rope = get_rope(
         head_size=HEAD_SIZE,
         max_position=16384,
