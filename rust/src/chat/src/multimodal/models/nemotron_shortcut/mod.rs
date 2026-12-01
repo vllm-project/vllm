@@ -172,15 +172,13 @@ impl VideoWorkPermit {
     ) -> Result<T> {
         let permit = self.clone();
         tokio::spawn(
-            async move {
-                let result = work.await;
-                drop(permit);
-                result
-            }
-            .instrument(tracing::Span::current()),
+            // If the caller cancelled, discard decoded buffers before releasing
+            // admission when Tokio drops the detached task's result.
+            async move { (work.await, permit) }.instrument(tracing::Span::current()),
         )
         .await
         .map_err(|error| multimodal!("video preprocessing task failed: {error}"))?
+        .0
     }
 }
 

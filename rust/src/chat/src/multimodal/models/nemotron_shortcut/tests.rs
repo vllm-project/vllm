@@ -266,7 +266,23 @@ async fn video_admission_survives_cancelled_waiters_and_releases_failed_work() {
     use std::time::Duration;
     use tokio::sync::oneshot;
 
+    struct DecodedDropProbe {
+        budget: Arc<VideoWorkBudget>,
+        freed: Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl Drop for DecodedDropProbe {
+        fn drop(&mut self) {
+            assert_eq!(self.budget.permits.available_permits(), 0);
+            self.freed.store(true, Ordering::Release);
+        }
+    }
+
     let budget = Arc::new(VideoWorkBudget::new(1, 1));
+    let freed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let decoded = DecodedDropProbe {
+        budget: Arc::clone(&budget),
+        freed: Arc::clone(&freed),
+    };
     let worker_budget = Arc::clone(&budget);
     let (started, ready) = oneshot::channel();
     let (finish, blocked) = std::sync::mpsc::channel();
@@ -276,7 +292,7 @@ async fn video_admission_survives_cancelled_waiters_and_releases_failed_work() {
             tokio::task::spawn_blocking(move || {
                 started.send(()).unwrap();
                 blocked.recv().unwrap();
-                Ok(())
+                Ok(decoded)
             })
             .await
             .unwrap()
@@ -285,13 +301,14 @@ async fn video_admission_survives_cancelled_waiters_and_releases_failed_work() {
     });
     ready.await.unwrap();
     waiter.abort();
-    assert!(waiter.await.unwrap_err().is_cancelled());
+    assert!(waiter.await.is_err_and(|error| error.is_cancelled()));
     assert_eq!(budget.permits.available_permits(), 0);
     finish.send(()).unwrap();
     let work = tokio::time::timeout(Duration::from_secs(5), budget.acquire())
         .await
         .unwrap()
         .unwrap();
+    assert!(freed.load(Ordering::Acquire));
     assert!(work.run(async { Err::<(), _>(multimodal!("invalid video")) }).await.is_err());
     drop(work);
     let valid = budget.acquire().await.unwrap();
