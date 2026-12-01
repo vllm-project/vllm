@@ -14,7 +14,7 @@ def validate_integer_input(value: object, field_name: str) -> object:
         return value
 
     raise VLLMValidationError(
-        f"{field_name} must be an integer.",
+        f"`{field_name}` must be an integer.",
         parameter=field_name,
         value=value,
     )

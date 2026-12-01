@@ -5,7 +5,7 @@ import math
 
 import pytest
 
-from vllm.entrypoints.openai.protocol_utils import validate_integer_input
+from vllm.entrypoints.openai.utils import validate_integer_input
 from vllm.exceptions import VLLMValidationError
 
 
@@ -22,6 +22,6 @@ def test_validate_integer_input_rejects_non_integer_values(value):
         validate_integer_input(value, "field")
 
     error = exc_info.value
-    assert error.args[0] == "field must be an integer."
+    assert error.args[0] == "`field` must be an integer."
     assert error.parameter == "field"
     assert error.value is value
