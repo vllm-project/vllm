@@ -10,7 +10,7 @@
 //! blocks. It is closer to vLLM's internal chat-rendering flow than to a full
 //! OpenAI-compatible surface.
 
-use std::sync::Once;
+use std::sync::{Arc, Once};
 
 pub use backend::hf::HfChatBackend;
 pub use backend::{
@@ -43,8 +43,9 @@ pub use renderer::{
     MediaPartSource, RenderedPrompt, RendererSelection,
 };
 pub use request::{
-    AllowedToolsMode, ChatContent, ChatContentPart, ChatMessage, ChatOptions, ChatRequest,
-    ChatRole, ChatTool, ChatToolChoice, GenerationPromptMode, ResolvedToolContext, SamplingParams,
+    AllowedToolsMode, ChatContent, ChatContentPart, ChatDocument, ChatMessage, ChatOptions,
+    ChatRequest, ChatRole, ChatTool, ChatToolChoice, GenerationPromptMode, ResolvedToolContext,
+    SamplingParams,
 };
 pub use stream::{ChatEventStream, ChatEventStreamTrait, CollectedAssistantMessage};
 pub use vllm_engine_core_client::protocol::multimodal::MmFeatures;
@@ -91,6 +92,10 @@ pub struct ChatRequestProcessor {
     /// Whether request-level tools are left out of the prompt when
     /// `tool_choice` is `none`.
     exclude_tools_when_tool_choice_none: bool,
+    /// Shm multimodal processor cache shared with the engine's workers, from
+    /// `--mm-processor-cache-type shm`. Only requests submitted to that
+    /// engine use it, since only its workers consume the shm handles.
+    mm_processor_cache: Option<Arc<multimodal::MmProcessorCache>>,
 }
 
 static OUTPUT_GRAMMAR_SKIPPED_ONCE: Once = Once::new();
@@ -111,6 +116,7 @@ impl ChatRequestProcessor {
             tool_strict_level: None,
             reasoning_effort_map: HashMap::new(),
             exclude_tools_when_tool_choice_none: false,
+            mm_processor_cache: None,
         }
     }
 
@@ -150,6 +156,7 @@ impl ChatRequestProcessor {
         &self,
         request: &ChatRequest,
         rendered: RenderedPrompt,
+        mm_cache: Option<&multimodal::MmProcessorCache>,
     ) -> Result<(Prompt, Option<MmFeatures>)> {
         let media_is_empty = match &rendered.media_order {
             Some(media_order) => media_order.is_empty(),
@@ -163,6 +170,7 @@ impl ChatRequestProcessor {
                     self.backend.multimodal_model_info(),
                     model_dtype,
                     self.max_model_len,
+                    mm_cache,
                 )
                 .await
             }
@@ -194,6 +202,7 @@ impl ChatRequestProcessor {
                 token_ids,
                 model_dtype,
                 self.max_model_len,
+                self.mm_processor_cache.as_deref(),
             )
             .await?;
         }
@@ -206,6 +215,7 @@ impl ChatRequestProcessor {
     async fn prepare_text_request(
         &self,
         mut request: ChatRequest,
+        mm_cache: Option<&multimodal::MmProcessorCache>,
     ) -> Result<(TextRequest, Option<String>)> {
         // Stamp before rendering so render and tokenize count toward TTFT/e2e.
         let arrival_time = vllm_llm::current_unix_timestamp_secs();
@@ -226,7 +236,8 @@ impl ChatRequestProcessor {
         // Taken before media placeholders are expanded, like Python.
         let prompt_text =
             request.return_prompt_text.then(|| rendered.prompt.as_text().cloned()).flatten();
-        let (prompt, mm_features) = self.finalize_rendered_prompt(&request, rendered).await?;
+        let (prompt, mm_features) =
+            self.finalize_rendered_prompt(&request, rendered, mm_cache).await?;
         let text_request = TextRequest {
             request_id: request.request_id,
             prompt,
@@ -264,10 +275,16 @@ impl ChatRequestProcessor {
     }
 
     /// Prepare one chat request for tokenization without constructing an output processor.
+    ///
+    /// Tokenization never submits to the engine, so it bypasses the shm
+    /// multimodal processor cache: no worker would read the shm chunks, and
+    /// cached puts would leak writer references. Python uses a separate
+    /// processor-only cache for tokenize.
     pub async fn prepare_for_tokenization(&self, mut request: ChatRequest) -> Result<TextRequest> {
         request.validate()?;
         self.map_reasoning_effort(&mut request);
-        let (text_request, _) = self.prepare_text_request(request).await?;
+        request.chat_options.normalize_template_kwargs()?;
+        let (text_request, _) = self.prepare_text_request(request, None).await?;
         Ok(text_request)
     }
 
@@ -278,14 +295,49 @@ impl ChatRequestProcessor {
     /// any, is applied to the request before it is handed to `text_processor`
     /// again for lowering. The prompt is rendered once; each of the `n`
     /// samples gets its own output processor, since parsing is stateful.
+    ///
+    /// Media goes through the shm multimodal processor cache, if any, so the
+    /// prepared request must be submitted to the engine whose workers consume
+    /// its shm handles.
     pub async fn prepare(
+        &self,
+        request: ChatRequest,
+        n: NonZeroU32,
+        text_processor: &TextRequestProcessor,
+    ) -> Result<PreparedChatRequest> {
+        self.prepare_with_mm_cache(
+            request,
+            n,
+            text_processor,
+            self.mm_processor_cache.as_deref(),
+        )
+        .await
+    }
+
+    /// Like [`Self::prepare`], for a request returned to the client rather
+    /// than submitted to the engine.
+    ///
+    /// It bypasses the shm multimodal processor cache, whose handles only the
+    /// engine's workers can consume, so the media features carry their tensors.
+    pub async fn prepare_for_render(
+        &self,
+        request: ChatRequest,
+        n: NonZeroU32,
+        text_processor: &TextRequestProcessor,
+    ) -> Result<PreparedChatRequest> {
+        self.prepare_with_mm_cache(request, n, text_processor, None).await
+    }
+
+    async fn prepare_with_mm_cache(
         &self,
         mut request: ChatRequest,
         n: NonZeroU32,
         text_processor: &TextRequestProcessor,
+        mm_cache: Option<&multimodal::MmProcessorCache>,
     ) -> Result<PreparedChatRequest> {
         request.validate()?;
         self.map_reasoning_effort(&mut request);
+        request.chat_options.normalize_template_kwargs()?;
 
         let mut output_processors = (0..n.get())
             .map(|_| {
@@ -297,7 +349,7 @@ impl ChatRequestProcessor {
                 )
             })
             .collect::<Result<Vec<_>>>()?;
-        let (mut text_request, prompt_text) = self.prepare_text_request(request).await?;
+        let (mut text_request, prompt_text) = self.prepare_text_request(request, mm_cache).await?;
 
         // Initialize the output processors from the final prompt token IDs and
         // apply the output grammar to the request, if any. The processors of
@@ -399,6 +451,21 @@ impl ChatLlm {
     pub fn with_exclude_tools_when_tool_choice_none(mut self, exclude: bool) -> Self {
         self.processor.exclude_tools_when_tool_choice_none = exclude;
         self
+    }
+
+    /// Set the shm multimodal processor cache shared with the engine's
+    /// workers, which requests submitted to the engine use.
+    pub fn with_mm_processor_cache(
+        mut self,
+        mm_processor_cache: Option<Arc<multimodal::MmProcessorCache>>,
+    ) -> Self {
+        self.processor.mm_processor_cache = mm_processor_cache;
+        self
+    }
+
+    /// The shm multimodal processor cache, when enabled.
+    pub fn mm_processor_cache(&self) -> Option<&multimodal::MmProcessorCache> {
+        self.processor.mm_processor_cache.as_deref()
     }
 
     /// Override the effective model dtype used for multimodal tensor encoding.
