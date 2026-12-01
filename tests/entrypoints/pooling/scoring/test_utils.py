@@ -7,6 +7,7 @@ from transformers import PythonBackend, TokenizersBackend
 
 from vllm.entrypoints.pooling.scoring.types import ScoreInput
 from vllm.entrypoints.pooling.scoring.utils import (
+    _FALLBACK_SCAN_LIMIT,
     _truncate_text_to_tokens,
     truncate_text_to_tokens,
     validate_score_input,
@@ -389,3 +390,97 @@ def test_truncate_text_to_tokens_preserves_merged_trailing_whitespace_ids():
             "foo",
             1,
         )
+
+
+def test_truncate_text_to_tokens_slow_tokenizer_bounded_fallback_contract():
+    """Verify the bounded fallback contract for pathological non-monotonic slow
+    tokenizers.
+
+    When decoded-prefix alignment misses and shorter over-budget probes already
+    start with `target_ids`, character binary search narrows `search_high` left.
+    If the only fitting merged prefix lies beyond `_FALLBACK_SCAN_LIMIT`, the
+    helper intentionally trades pathological underfill (down to `("", 0)`) for
+    strict `O(log N)` `encode` complexity instead of scanning linearly. Any
+    fitting candidate that is probed is still preserved.
+    """
+
+    class _LongMergeSlowTokenizer(PythonBackend):
+        def __init__(self) -> None:
+            self._vocab = {"merged": 1, "extra": 2, "tail": 3}
+            self._ids = {v: k for k, v in self._vocab.items()}
+            self.encode_calls = 0
+            super().__init__()
+
+        @property
+        def vocab_size(self) -> int:
+            return len(self._vocab)
+
+        def get_vocab(self) -> dict[str, int]:
+            return dict(self._vocab)
+
+        def _tokenize(self, text: str, **kwargs) -> list[str]:
+            if not text:
+                return []
+            if len(text) == 40:
+                return ["merged"]
+            if len(text) > 40:
+                return ["merged", "tail"]
+            # Shorter prefixes exceed the budget while starting with target ID.
+            return ["merged", "extra"]
+
+        def _convert_token_to_id(self, token: str) -> int:
+            return self._vocab[token]
+
+        def _convert_id_to_token(self, index: int) -> str:
+            return self._ids[index]
+
+        def convert_tokens_to_string(self, tokens: list[str]) -> str:
+            return "<unaligned>"
+
+        def encode(self, text, *args, **kwargs):
+            self.encode_calls += 1
+            return super().encode(text, *args, **kwargs)
+
+    tokenizer = _LongMergeSlowTokenizer()
+    assert not tokenizer.is_fast
+    assert _FALLBACK_SCAN_LIMIT < 40
+
+    sample = "a" * 40 + "b"
+    assert tokenizer.encode(sample, add_special_tokens=False) == [1, 3]
+    assert tokenizer.encode(sample[:40], add_special_tokens=False) == [1]
+    assert tokenizer.encode(sample[:20], add_special_tokens=False) == [1, 2]
+
+    tokenizer.encode_calls = 0
+    truncated, num_tokens = _truncate_text_to_tokens(sample, tokenizer, max_tokens=1)
+    encode_calls = tokenizer.encode_calls
+
+    assert sample.startswith(truncated)
+    assert num_tokens == len(tokenizer.encode(truncated, add_special_tokens=False)) <= 1
+    assert (truncated, num_tokens) == ("", 0)
+    assert encode_calls <= _FALLBACK_SCAN_LIMIT + 16
+
+    # On very long unspaced inputs, the same bounded fallback stays O(log N)
+    # rather than falling back to an O(N) linear scan.
+    long_sample = "a" * 50_000 + "b"
+    tokenizer.encode_calls = 0
+    long_truncated, long_num_tokens = _truncate_text_to_tokens(
+        long_sample, tokenizer, max_tokens=1
+    )
+    long_encode_calls = tokenizer.encode_calls
+
+    assert long_sample.startswith(long_truncated)
+    assert (
+        long_num_tokens
+        == len(tokenizer.encode(long_truncated, add_special_tokens=False))
+        <= 1
+    )
+    assert (long_truncated, long_num_tokens) == ("", 0)
+    assert long_encode_calls <= _FALLBACK_SCAN_LIMIT + 24
+
+    # When binary search does probe the 40-char prefix, that valid candidate is
+    # preserved and never overwritten by later probes.
+    probed_sample = "a" * 40 + "b" * 40
+    assert _truncate_text_to_tokens(probed_sample, tokenizer, max_tokens=1) == (
+        probed_sample[:40],
+        1,
+    )

@@ -55,6 +55,7 @@ def truncate_text_to_tokens(
 
 
 _NON_WHITESPACE_RE = re.compile(r"\S+")
+# Bounded right-to-left rescue window for non-monotonic slow-tokenizer spans.
 _FALLBACK_SCAN_LIMIT = 32
 
 
@@ -124,7 +125,20 @@ def _truncate_text_without_offsets(
     tokenizer,
     max_tokens: int,
 ) -> tuple[str, int]:
-    """Truncate text without `offset_mapping`, returning `(prefix, num_tokens)`."""
+    """Truncate text without `offset_mapping`, returning `(prefix, num_tokens)`.
+
+    Always returns an exact prefix of `text` whose `encode` length is
+    `<= max_tokens`, preserving token IDs when trimming trailing whitespace, in
+    `O(log len(text))` `encode` calls (avoiding linear `O(N)` rescans on long
+    unspaced strings).
+
+    The bounded fallback (`_FALLBACK_SCAN_LIMIT`) is best-effort for arbitrary
+    non-monotonic slow tokenizers: if decoded-prefix alignment misses and a
+    shorter over-budget probe already starts with `token_ids[:max_tokens]`
+    before a longer non-monotonic merge outside the bounded scan window, this
+    helper may underfill the token budget (returning as little as `("", 0)` in
+    pathological cases) rather than falling back to an `O(N)` scan.
+    """
     token_ids = tokenizer.encode(text, add_special_tokens=False)
     num_tokens = len(token_ids)
     if num_tokens <= max_tokens:
@@ -211,6 +225,8 @@ def _truncate_text_without_offsets(
     elif len(low_ids) < max_tokens and low + 1 < span_high:
         # Still under budget: probe a bounded window right-to-left in case a
         # partial prefix matched `target_ids` before merging into fewer tokens.
+        # Longer merges beyond `_FALLBACK_SCAN_LIMIT` intentionally underfill
+        # rather than falling back to an O(N) linear scan.
         scan_high = min(span_high, low + _FALLBACK_SCAN_LIMIT + 1)
 
     for pos in range(scan_high - 1, low, -1):
