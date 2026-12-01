@@ -300,3 +300,13 @@ def test_rocm_symmetric_linear_falls_back(group_size: int, monkeypatch):
         f"Expected AutoAWQLinearMethod fallback on ROCm for group_size="
         f"{group_size} without zero points, got {type(quant_method)}"
     )
+
+
+def test_rocm_batch_invariant_linear_falls_back(monkeypatch):
+    """Batch invariant mode must keep using AutoAWQLinearMethod on ROCm."""
+    from vllm.model_executor.layers.quantization.auto_awq import AutoAWQLinearMethod
+
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    quant_method = _rocm_linear_quant_method(monkeypatch, 128, zero_point=True)
+
+    assert isinstance(quant_method, AutoAWQLinearMethod)
