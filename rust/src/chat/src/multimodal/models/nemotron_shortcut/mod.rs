@@ -21,9 +21,7 @@ use vllm_engine_core_client::protocol::multimodal::{
 };
 
 use crate::error::{Result, bail_multimodal, multimodal};
-use crate::multimodal::{
-    MultimodalModelContext, PreparedItem, PreparedMedia, VisionModalitySupport,
-};
+use crate::multimodal::{MultimodalModelContext, PreparedItem};
 
 mod resize;
 #[cfg(test)]
@@ -495,13 +493,12 @@ impl Processor {
     pub(in crate::multimodal) async fn prepare_images(
         &self,
         frames: Vec<Arc<ImageFrame>>,
-        uuids: Vec<Option<String>>,
+        mm_hashes: Vec<String>,
         context: &MultimodalModelContext,
-        support: &VisionModalitySupport,
         dtype: ModelDtype,
-    ) -> Result<PreparedMedia> {
-        if frames.len() != uuids.len() {
-            bail_multimodal!("Nemotron4 image UUID count does not match the image count");
+    ) -> Result<(Vec<PromptReplacement>, Vec<PreparedItem>)> {
+        if frames.len() != mm_hashes.len() {
+            bail_multimodal!("Nemotron4 image hash count does not match the image count");
         }
         let processor = self.clone();
         let processed = tokio::task::spawn_blocking(move || {
@@ -522,35 +519,25 @@ impl Processor {
         let tokens = ImageTokens::new(&context.metadata())?;
         let mut replacements = Vec::with_capacity(processed.len());
         let mut items = Vec::with_capacity(processed.len());
-        for (((height, width), pixels, hash), uuid) in izip!(processed, uuids) {
+        for (((height, width), pixels, _hash), mm_hash) in izip!(processed, mm_hashes) {
             replacements.push(replacement(
                 Modality::Image,
                 &tokens.marker,
                 tokens.for_image(height, width, self.multiple),
             ));
-            items.push(item("pixel_values", pixels, hash, uuid));
+            items.push(item("pixel_values", pixels, mm_hash));
         }
-        Ok(PreparedMedia {
-            modality: Modality::Image,
-            placeholder: support.placeholder.clone(),
-            replacements,
-            items,
-        })
+        Ok((replacements, items))
     }
 
-    pub(in crate::multimodal) async fn prepare_videos(
+    pub(in crate::multimodal) async fn prepare_video(
         &self,
-        clips: Vec<Arc<VideoClip>>,
-        uuids: Vec<Option<String>>,
+        clip: Arc<VideoClip>,
+        mm_hash: String,
         context: &MultimodalModelContext,
-        support: &VisionModalitySupport,
         dtype: ModelDtype,
-    ) -> Result<PreparedMedia> {
-        if clips.len() != 1 || uuids.len() != 1 {
-            bail_multimodal!("Nemotron4 supports one video per request");
-        }
+    ) -> Result<(PromptReplacement, PreparedItem)> {
         let processor = self.clone();
-        let clip = Arc::clone(&clips[0]);
         let processed = tokio::task::spawn_blocking(move || {
             let rgb_frames = clip
                 .rgb_video()
@@ -641,12 +628,7 @@ impl Processor {
         }
         prompt.extend(context.tokenizer().encode("\n", false)?.into_iter().map(|n| n as TokenId));
         let pixels = processed.into_iter().map(|(_, pixels, _)| pixels).collect();
-        let mut item = item(
-            "pixel_values_videos",
-            MmKwargValue::List(pixels),
-            clips[0].hash.clone(),
-            uuids.into_iter().next().unwrap(),
-        );
+        let mut item = item("pixel_values_videos", MmKwargValue::List(pixels), mm_hash);
         let timestamps = vllm_engine_core_client::protocol::tensor::WireTensor::from_raw(
             vllm_engine_core_client::protocol::dtype::TensorDtype::F64,
             vec![times.len()],
@@ -659,16 +641,14 @@ impl Processor {
                 field: MmField::Batched(MmBatchedField { keep_on_cpu: false }),
             },
         );
-        Ok(PreparedMedia {
-            modality: Modality::Video,
-            placeholder: support.placeholder.clone(),
-            replacements: vec![replacement(
+        Ok((
+            replacement(
                 Modality::Video,
-                &support.placeholder.token,
+                &media_token(&context.metadata(), "video_token"),
                 prompt,
-            )],
-            items: vec![item],
-        })
+            ),
+            item,
+        ))
     }
 
     fn video_size(&self, height: usize, width: usize) -> Result<(usize, usize)> {
@@ -710,7 +690,7 @@ impl Processor {
     }
 }
 
-fn item(key: &str, value: MmKwargValue, hash: String, uuid: Option<String>) -> PreparedItem {
+fn item(key: &str, value: MmKwargValue, mm_hash: String) -> PreparedItem {
     let data = MmKwargsItem::from([(
         key.to_owned(),
         MmFieldElem {
@@ -718,5 +698,5 @@ fn item(key: &str, value: MmKwargValue, hash: String, uuid: Option<String>) -> P
             field: MmField::Batched(MmBatchedField { keep_on_cpu: false }),
         },
     )]);
-    PreparedItem { data, hash, uuid }
+    PreparedItem { data, mm_hash }
 }

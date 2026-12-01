@@ -58,7 +58,7 @@ async fn video_prompt_and_features_match_python_for_both_temporal_sizes() {
     for t in [1, 2] {
         let info = info(t, 56);
         let prepared = info
-            .prepare_videos(vec![clip(2)], vec![None], ModelDtype::Float32)
+            .prepare_videos(vec![clip(2)], vec![None], ModelDtype::Float32, None)
             .await
             .unwrap();
         let ids: Vec<u32> = prepared.replacements[0].tokens.iter().map(|&n| n as u32).collect();
@@ -117,7 +117,7 @@ async fn video_pads_short_clips_and_caps_long_clips() {
     let info = info(2, 56);
     for (n, expected) in [(1, 2), (3, 2), (35, 16)] {
         let prepared = info
-            .prepare_videos(vec![clip(n)], vec![None], ModelDtype::BFloat16)
+            .prepare_videos(vec![clip(n)], vec![None], ModelDtype::BFloat16, None)
             .await
             .unwrap();
         let Some(MmKwargValue::List(frames)) =
@@ -130,6 +130,44 @@ async fn video_pads_short_clips_and_caps_long_clips() {
             panic!()
         };
         assert_eq!(frame.dtype.as_str(), "bfloat16");
+    }
+}
+
+/// Cached ragged frame lists must retain their timestamped prompt and media identity.
+#[tokio::test]
+async fn video_cache_hit_preserves_frame_prompt_and_reuses_payload_address() {
+    use crate::multimodal::cache::{is_address_item, test_shm_cache};
+
+    for t in [1, 2] {
+        let info = info(t, 56);
+        let cache = test_shm_cache();
+        let prepare = async |cache: Option<&crate::multimodal::MmProcessorCache>| {
+            info.prepare_videos(vec![clip(2)], vec![None], ModelDtype::BFloat16, cache)
+                .await
+                .unwrap()
+        };
+        let inline = prepare(None).await;
+        let cold = prepare(Some(&cache)).await;
+        let hot = prepare(Some(&cache)).await;
+        assert!(is_address_item(&cold.items[0].data));
+        assert_eq!(hot.items[0].data, cold.items[0].data);
+        assert_eq!(hot.items[0].mm_hash, inline.items[0].mm_hash);
+        assert_eq!(hot.replacements[0].tokens, inline.replacements[0].tokens);
+        assert_eq!(cache.cached_len(), 1);
+        let error = info
+            .prepare_videos(
+                vec![clip(2), clip(2)],
+                vec![None, None],
+                ModelDtype::BFloat16,
+                Some(&cache),
+            )
+            .await
+            .err()
+            .expect("cache hits must not bypass the model's one-video limit");
+        assert!(
+            error.kind().is_invalid_request(),
+            "unsupported video counts must return a request error"
+        );
     }
 }
 
@@ -175,7 +213,12 @@ async fn parallel_video_preprocessing_preserves_serial_frame_payloads() {
             })),
         );
         let results = futures::future::join_all((0..4).map(|_| {
-            info.prepare_videos(vec![Arc::clone(&clip)], vec![None], ModelDtype::BFloat16)
+            info.prepare_videos(
+                vec![Arc::clone(&clip)],
+                vec![None],
+                ModelDtype::BFloat16,
+                None,
+            )
         }))
         .await;
         for result in results {
@@ -251,10 +294,11 @@ async fn images_preserve_ragged_shapes_and_checkpoint_resize() {
                 detail: None,
             }
         })
-        .collect();
+        .collect::<Vec<_>>();
+    let original_parts = parts.clone();
     let mut prompt = vec![42, 1000, 43, 1000];
     let features = info
-        .prepare_multimodal(parts, &mut prompt, ModelDtype::Float32, None)
+        .prepare_multimodal(parts, &mut prompt, ModelDtype::Float32, None, None)
         .await
         .unwrap();
     assert_eq!(features.len(), 2);
@@ -274,6 +318,30 @@ async fn images_preserve_ragged_shapes_and_checkpoint_resize() {
         })
         .collect();
     assert_eq!(shapes, [vec![3, 56, 56], vec![3, 28, 28]]);
+
+    let cache = crate::multimodal::cache::test_shm_cache();
+    let prepare_cached = async || {
+        let mut prompt = vec![42, 1000, 43, 1000];
+        let features = info
+            .prepare_multimodal(
+                original_parts.clone(),
+                &mut prompt,
+                ModelDtype::Float32,
+                None,
+                Some(&cache),
+            )
+            .await
+            .unwrap();
+        (prompt, features)
+    };
+    let cold = prepare_cached().await;
+    let hot = prepare_cached().await;
+    assert_eq!(hot, cold);
+    assert_eq!(hot.0, prompt);
+    assert!(hot.1.iter().all(|feature| {
+        crate::multimodal::cache::is_address_item(feature.data.as_ref().unwrap())
+    }));
+    assert_eq!(cache.cached_len(), 2);
 }
 
 #[test]
@@ -373,7 +441,10 @@ async fn borrowed_rgb_video_matches_materialized_frames() {
                 ModelDtype::Float16,
             ] {
                 let prepare = async |clip| {
-                    model.prepare_videos(vec![Arc::new(clip)], vec![None], dtype).await.unwrap()
+                    model
+                        .prepare_videos(vec![Arc::new(clip)], vec![None], dtype, None)
+                        .await
+                        .unwrap()
                 };
                 let borrowed = prepare(rgb.clone()).await;
                 let materialized = prepare(images.clone()).await;
