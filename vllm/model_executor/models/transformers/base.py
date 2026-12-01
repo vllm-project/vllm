@@ -1070,6 +1070,10 @@ class Base(
         converters = self.weight_converters
         mapper = replace(self.hf_to_vllm_mapper, orig_to_new_renaming=[])
         pattern_to_converter = {p: c for c in converters for p in c.source_patterns}
+        if converters and self.quant_config is not None:
+            # Before splitting, so that GPTQ's `g_idx` is dropped and CSF scales are
+            # decoded. The loader applies it again, which leaves them as they are.
+            weights = self.quant_config.get_checkpoint_weight_mapper().apply(weights)
 
         def loaded_by(name: str) -> tuple[nn.Module, ShardIds | None] | None:
             if (result := mapper._map_name_with_shard(name)) is None:
@@ -1126,10 +1130,11 @@ class Base(
             targets = pattern_to_converter[pattern].target_patterns
             if len(targets) < 2:
                 return None
-            if (param := getattr(loader[0], param_name, None)) is None:
-                return None
             weight_names = [weight.replace(targets[0], t) for t in targets]
             names = [w.removesuffix("weight") + param_name for w in weight_names]
+            if (param := getattr(loader[0], param_name, None)) is None:
+                # The loader skips a bias the module lacks (e.g. GPTQ's zero bias)
+                return dict.fromkeys(names, tensor) if param_name == "bias" else None
             dim = getattr(param, "output_dim", None)
             if dim is None or isinstance(param, PerTensorScaleParameter):
                 return dict.fromkeys(names, tensor)

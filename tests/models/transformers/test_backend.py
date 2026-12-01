@@ -41,6 +41,7 @@ from vllm.model_executor.layers.linear import (
     QKVParallelLinear,
     ReplicatedLinear,
 )
+from vllm.model_executor.layers.quantization.auto_gptq import AutoGPTQConfig
 from vllm.model_executor.models.interfaces import SupportsMultiModal
 from vllm.model_executor.models.transformers.base import Base
 from vllm.model_executor.models.transformers.fusers import AttentionFuser
@@ -59,7 +60,6 @@ from vllm.model_executor.parameter import (
     ChannelQuantScaleParameter,
     PackedvLLMParameter,
     PerTensorScaleParameter,
-    RowvLLMParameter,
 )
 
 from ...conftest import HfRunner, VllmRunner
@@ -1093,6 +1093,7 @@ def test_init_parameters_keeps_declared_dtype_and_requires_grad():
 class _LoadPathStub(nn.Module):
     """A module with the `Base` methods that its weight loading calls."""
 
+    quant_config = None
     _apply_conversion_mapping = Base._apply_conversion_mapping
     _drop_ignored_unexpected = Base._drop_ignored_unexpected
 
@@ -1139,7 +1140,9 @@ def test_convert_weights_splits_fused_gqa_qkv(dist_init, default_vllm_config):
     """A checkpoint that fuses GQA `[q|k|v]` into one tensor (Sarvam-30B) is split
     into each projection's size, after the renamings, also into a quantized module
     unless it's stored unquantized (in another dtype than the module's weight). The
-    fused tensor of a skipped module is left for the loader to drop."""
+    fused tensor of a skipped module, or a bias the module doesn't have (GPTQ's zero
+    bias), is left for the loader, and GPTQ's `g_idx` is dropped by the quantization
+    config's mapper before the split."""
     model = _LoadPathStub()
     model.config = PreTrainedConfig()
     model.self_attn = nn.Module()
@@ -1181,6 +1184,14 @@ def test_convert_weights_splits_fused_gqa_qkv(dist_init, default_vllm_config):
     unquantized = (fused_weight[0], fused.bfloat16())
     with pytest.raises(ValueError, match="split of a tensor stored like its weight"):
         list(weights([unquantized]))
+    bias = ("attention.query_key_value.bias", torch.zeros(12, dtype=torch.float16))
+    assert list(weights([bias])) == [
+        (f"self_attn.{p}_proj.bias", bias[1]) for p in "qkv"
+    ]
+    gptq = {"bits": 4, "group_size": 2, "desc_act": False, "sym": True}
+    model.quant_config = AutoGPTQConfig.from_config(gptq)
+    g_idx = ("attention.query_key_value.g_idx", torch.zeros(8, dtype=torch.int32))
+    assert list(weights([g_idx])) == []
     model.self_attn.q_proj.quant_method.uses_meta_device = True
     assert len(list(weights([unquantized]))) == 3
 
@@ -1276,7 +1287,8 @@ def test_joining_into_a_quantized_module_is_rejected():
 
 def test_converted_weight_with_no_module_is_left_to_the_loader():
     """A converted weight that no module on this rank loads (e.g. an MTP layer the
-    loader ignores) is passed on unconverted for the loader to drop or report."""
+    loader ignores) is passed on unconverted for the loader to drop or report, and a
+    bias the module doesn't have (GPTQ's zero bias) is passed on for it to skip."""
     model = nn.Module()
     model.layers = nn.ModuleList([nn.Module()])
     layer = model.layers[0]
@@ -1291,6 +1303,7 @@ def test_converted_weight_with_no_module_is_left_to_the_loader():
     stub.ignore_unexpected_prefixes = ["model.layers.1."]
     ff_proj = torch.rand(4, 2)
     checkpoint = [(f"model.layers.{i}.ff_proj.weight", ff_proj) for i in range(2)]
+    checkpoint.append(("model.layers.0.ff_proj.bias", torch.zeros(4)))
 
     Base.load_weights(stub, checkpoint)
 
@@ -1409,12 +1422,6 @@ _SPLIT_CASES = {
         ),
         (1, 2),
         [(1, 1), (1, 1)],
-    ),
-    "gptq_g_idx_same_length": (
-        "mlp.ff_proj.g_idx",
-        _param(RowvLLMParameter, input_dim=0),
-        (8,),
-        None,
     ),
 }
 
