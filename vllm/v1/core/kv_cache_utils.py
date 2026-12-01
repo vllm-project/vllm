@@ -700,7 +700,7 @@ def generate_block_hash_extra_keys(
     if start_token_idx == 0:
         if request.cache_salt:
             first_block_keys.append(("cache_salt", request.cache_salt))
-        if request.kv_provenance:
+        if request.kv_provenance is not None:
             first_block_keys.append(("kv_provenance", request.kv_provenance))
     prompt_embeds_keys = _gen_prompt_embeds_extra_hash_keys(
         request, start_token_idx, end_token_idx

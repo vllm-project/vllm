@@ -1223,6 +1223,8 @@ def test_to_event_extra_keys_keeps_untagged_event_format():
     assert tagged_keys == extra_keys + (("kv_provenance", "translated:a"),)
     assert to_event_extra_keys([tagged_keys]) == [event_keys]
     assert to_event_extra_keys([(("kv_provenance", "translated:a"),)]) == [None]
+    # Like `cache_salt`, it keys only the first block; later ones chain from it.
+    assert generate_block_hash_extra_keys(request, 5, 10, 1)[0] == extra_keys[:1]
 
 
 @pytest.mark.parametrize("hash_fn", [sha256, sha256_cbor])
