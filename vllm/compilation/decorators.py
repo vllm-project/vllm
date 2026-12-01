@@ -363,6 +363,7 @@ def _support_torch_compile(
     cls.__bases__ = cls.__bases__ + (TorchCompileWithNoGuardsWrapper,)
 
     old_init = cls.__init__
+    old_call = cls.__call__
 
     setattr(cls, IGNORE_COMPILE_KEY, False)
 
@@ -523,6 +524,9 @@ def _support_torch_compile(
                             )
 
     def __call__(self: type[_T], *args: Any, **kwargs: Any) -> Any:
+        if "do_not_compile" not in self.__dict__:
+            # Not built by the decorated `__init__`.
+            return old_call(self, *args, **kwargs)
         # torch.compiler.is_compiling() means we are inside the compilation
         # e.g. TPU has the compilation logic in model runner, so we don't
         # need to compile the model inside.
