@@ -88,14 +88,16 @@ class FlashInferPcieIpcAllReduce:
             )
             return
         # The IPC workspace maps every peer's buffer, so all ranks need P2P.
+        # Agreed across ranks so every rank raises, rather than some ranks
+        # failing later inside the workspace with a CUDART error.
         if not _all_ranks_true(tune_group, _can_p2p(self.rank, self.world_size)):
-            logger.warning_once(
-                "FlashInfer PCIe IPC all-reduce requires CUDA peer access "
-                "between all %d TP ranks, which this platform does not "
-                "provide; falling back to another all-reduce backend.",
-                self.world_size,
+            raise ValueError(
+                "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC=1 requires CUDA peer "
+                f"access between all {self.world_size} TP ranks, which this "
+                "platform does not provide. Unset "
+                "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC to use another "
+                "all-reduce backend."
             )
-            return
 
         # Setup is deferred until kernel_warmup, where the model hidden size and
         # exact CUDA Graph buckets are known. Until then dispatch falls through.

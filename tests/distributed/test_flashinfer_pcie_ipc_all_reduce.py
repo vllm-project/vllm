@@ -148,18 +148,18 @@ def test_group_destroy_releases_communicator_before_process_groups(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("missing_local_peer", "other_rank_ok", "expected_disabled"),
+    ("missing_local_peer", "other_rank_ok", "expect_error"),
     [
         (None, True, False),  # full peer access: keep PCIe IPC
         (2, True, True),  # this rank cannot reach rank 2 (P2P only per switch pair)
-        (None, False, True),  # another rank lacks peer access: all ranks fall back
+        (None, False, True),  # another rank lacks peer access: every rank raises
     ],
 )
-def test_init_falls_back_without_peer_access(
-    monkeypatch, missing_local_peer, other_rank_ok, expected_disabled
+def test_init_requires_peer_access(
+    monkeypatch, missing_local_peer, other_rank_ok, expect_error
 ):
-    """Hosts that expose P2P only within a PCIe-switch pair must fall back to
-    another all-reduce backend instead of failing in the IPC workspace."""
+    """Without full peer access the opt-in backend must raise a clear error
+    naming the env var instead of failing later in the IPC workspace."""
     monkeypatch.setattr(pcie_ipc, "_pcie_ipc_available", True)
     monkeypatch.setattr(pcie_ipc.current_platform, "is_cuda", lambda: True)
     monkeypatch.setattr(pcie_ipc.dist, "get_world_size", lambda group: 4)
@@ -178,8 +178,15 @@ def test_init_falls_back_without_peer_access(
 
     monkeypatch.setattr(pcie_ipc.dist, "all_reduce", fake_all_reduce)
 
-    comm = pcie_ipc.FlashInferPcieIpcAllReduce(
-        group=object(), tune_group=object(), device="cuda:0"
-    )
+    def make():
+        return pcie_ipc.FlashInferPcieIpcAllReduce(
+            group=object(), tune_group=object(), device="cuda:0"
+        )
 
-    assert comm.disabled is expected_disabled
+    if expect_error:
+        with pytest.raises(
+            ValueError, match="VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC=1 requires"
+        ):
+            make()
+    else:
+        assert make().disabled is False
