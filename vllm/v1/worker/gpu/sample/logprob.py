@@ -17,6 +17,7 @@ _MAX_TOPK_BLOCK = 1024
 @triton.jit
 def _topk_log_softmax_kernel(
     output_ptr,
+    ranks_ptr,
     logits_ptr,
     logits_stride,
     topk_ids_ptr,
@@ -29,11 +30,21 @@ def _topk_log_softmax_kernel(
     req_idx = tl.program_id(0).to(tl.int64)
     row_ptr = logits_ptr + req_idx * logits_stride
 
+    rank = 0
+    if ranks_ptr is not None:
+        sampled_id = tl.load(topk_ids_ptr + req_idx * topk_ids_stride)
+        sampled_logit = tl.load(row_ptr + sampled_id)
     max_val = float("-inf")
     for i in range(0, vocab_size, BLOCK_SIZE):
         block = i + tl.arange(0, BLOCK_SIZE)
         logits = tl.load(row_ptr + block, mask=block < vocab_size, other=float("-inf"))
         max_val = tl.max(tl.maximum(logits, max_val))
+        if ranks_ptr is not None:
+            rank += tl.sum(
+                ((logits >= sampled_logit) & (block < vocab_size)).to(tl.int32)
+            )
+    if ranks_ptr is not None:
+        tl.store(ranks_ptr + req_idx, rank)
     max_val = max_val.to(tl.float32)  # type: ignore
 
     se = 0.0
@@ -78,12 +89,12 @@ def _ranks_kernel(
     for i in range(0, vocab_size, BLOCK_SIZE):
         block = i + tl.arange(0, BLOCK_SIZE)
         logits = tl.load(row_ptr + block, mask=block < vocab_size, other=float("-inf"))
-        n += tl.sum((logits >= x).to(tl.int32))
+        n += tl.sum(((logits >= x) & (block < vocab_size)).to(tl.int32))
     tl.store(output_ptr + req_idx, n)
 
 
 def compute_token_logprobs(
-    logits: torch.Tensor, token_ids: torch.Tensor
+    logits: torch.Tensor, token_ids: torch.Tensor, ranks: torch.Tensor | None = None
 ) -> torch.Tensor:
     # NOTE(woosuk): To save GPU memory, we do not materialize the full
     # [batch_size, vocab_size] logprobs tensor. The kernel computes
@@ -97,6 +108,7 @@ def compute_token_logprobs(
     topk_block_size = min(triton.next_power_of_2(num_logprobs), _MAX_TOPK_BLOCK)
     _topk_log_softmax_kernel[(batch_size,)](
         logprobs,
+        ranks,
         logits,
         logits.stride(0),
         token_ids,
@@ -122,6 +134,8 @@ def compute_topk_scores(
     assert num_logprobs >= 0
     batch_size, vocab_size = logits.shape
 
+    token_ranks = torch.empty(batch_size, dtype=torch.int64, device=logits.device)
+
     if max_per_req_token_ids == 0:
         # Fast path: no request asked for custom logprob_token_ids.
         logprob_token_ids = sampled_token_ids.unsqueeze(-1)
@@ -131,7 +145,7 @@ def compute_topk_scores(
         if logits_mode:
             scores = logits.gather(-1, logprob_token_ids).to(torch.float32)
         else:
-            scores = compute_token_logprobs(logits, logprob_token_ids)
+            scores = compute_token_logprobs(logits, logprob_token_ids, token_ranks)
     else:
         # Some requests specified logprob_token_ids. Build the [batch_size,
         # 1 + max_cols] token_ids matrix and validity mask on the GPU via a
@@ -168,18 +182,18 @@ def compute_topk_scores(
         if logits_mode:
             scores = logits.gather(-1, logprob_token_ids).to(torch.float32)
         else:
-            scores = compute_token_logprobs(logits, logprob_token_ids)
+            scores = compute_token_logprobs(logits, logprob_token_ids, token_ranks)
         scores = scores.masked_fill(~valid_mask, float("-inf"))
 
-    token_ranks = torch.empty(batch_size, dtype=torch.int64, device=logits.device)
-    _ranks_kernel[(batch_size,)](
-        token_ranks,
-        logits,
-        logits.stride(0),
-        sampled_token_ids,
-        vocab_size,
-        BLOCK_SIZE=8192,  # type: ignore
-    )
+    if logits_mode:
+        _ranks_kernel[(batch_size,)](
+            token_ranks,
+            logits,
+            logits.stride(0),
+            sampled_token_ids,
+            vocab_size,
+            BLOCK_SIZE=8192,  # type: ignore
+        )
     is_tensor = isinstance(cu_num_logits, torch.Tensor)
     return LogprobsTensors(
         logprob_token_ids=logprob_token_ids,
