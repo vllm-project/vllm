@@ -102,6 +102,14 @@ class ECCPUScheduler:
             if isinstance(raw_p2p, bool)
             else str(raw_p2p).strip().lower() in ("true", "1", "yes")
         )
+        self._publication_reuse_enabled = (
+            self._nixl_enabled
+            and self._is_producer
+            and not self._is_consumer
+            and vllm_config.is_mm_encoder_only
+            and ec_config.ec_connector == "ECCPUConnector"
+        )
+        self._publication_pins: dict[str, set[str]] = {}
         # NIXL fields default to None/empty so the gate-off path is untouched.
         self._data: Any = None
         # Set at teardown if the data transport may still write into the
@@ -238,6 +246,27 @@ class ECCPUScheduler:
             return False
         entry = self._cache.get(identifier)
         return entry is not None and entry.ready
+
+    def reserve_cache_for_publication(self, request: "Request", input_id: int) -> bool:
+        if not self._publication_reuse_enabled:
+            return False
+        feature = request.mm_features[input_id]
+        mm_hash = feature.identifier
+        entry = self._cache.get(mm_hash)
+        if entry is None or not entry.ready or entry.shape is None:
+            return False
+        if entry.shape[0] != feature.mm_position.get_num_embeds():
+            return False
+        pins = self._publication_pins.setdefault(request.request_id, set())
+        if mm_hash not in pins:
+            self._cache.pin(mm_hash)
+            pins.add(mm_hash)
+        return True
+
+    def reset(self) -> None:
+        # CPU entries currently survive an encoder reset; their weights may
+        # have changed, so stop using them to bypass encoder computation.
+        self._publication_reuse_enabled = False
 
     def bind_encoder_cache_query(
         self, query: Callable[["Request", int], int | None]
@@ -730,8 +759,14 @@ class ECCPUScheduler:
         if not request.mm_features:
             return False, None
 
-        items = collect_ec_item_metadata(request.mm_features, self._metadata_resolver)
+        try:
+            return False, self._build_transfer_params(request)
+        finally:
+            for mm_hash in self._publication_pins.pop(request.request_id, ()):
+                self._cache.unpin(mm_hash)
 
+    def _build_transfer_params(self, request: "Request") -> dict[str, Any]:
+        items = collect_ec_item_metadata(request.mm_features, self._metadata_resolver)
         for feature in request.mm_features:
             mm_hash = feature.identifier
             entry = self._cache.get(mm_hash)
@@ -767,10 +802,11 @@ class ECCPUScheduler:
             request.request_id,
             items,
         )
-        return False, items
+        return items
 
     def shutdown(self) -> None:
         self._pending_saves.clear()
+        self._publication_pins.clear()
         self._republish_candidates.clear()
         self._pending_loads.clear()
         self._load_acks.clear()

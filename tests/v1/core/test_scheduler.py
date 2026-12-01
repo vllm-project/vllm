@@ -30,7 +30,10 @@ from vllm.distributed.aux_output_connector.connector import (
     retained_objects,
 )
 from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorRole
-from vllm.distributed.ec_transfer.ec_connector.cpu.common import ECCPUWorkerMetadata
+from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
+    ECCPUConnectorMetadata,
+    ECCPUWorkerMetadata,
+)
 from vllm.distributed.ec_transfer.ec_connector.cpu.connector import ECCPUConnector
 from vllm.distributed.ec_transfer.ec_connector.example_connector import (
     ECExampleConnectorMetadata,
@@ -9245,6 +9248,86 @@ def test_ec_producer_republishes_runner_hit_after_cpu_eviction(ec_role):
         metadata = output.ec_connector_metadata
         assert metadata.saves == {}
         assert metadata.loads == {}
+    finally:
+        connector.shutdown()
+
+
+@pytest.mark.parametrize("outcome", ["publish", "abort", "reset"])
+def test_ec_encoder_producer_reuses_ready_cpu_entry(monkeypatch, outcome):
+    """A ready producer CPU hit needs no runner-cache entry or transfer to HBM."""
+    from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler import ECCPUScheduler
+
+    monkeypatch.setenv("VLLM_EC_SIDE_CHANNEL_HOST", "127.0.0.1")
+    monkeypatch.setenv("VLLM_EC_SIDE_CHANNEL_PORT", "0")
+    data = Mock()
+    data.get_new_notifs.return_value = {}
+    data.region_in_use.return_value = False
+    monkeypatch.setattr(ECCPUScheduler, "_create_data_transport", lambda *_: data)
+    config = ECTransferConfig(
+        ec_connector="ECCPUConnector",
+        ec_role="ec_producer",
+        ec_connector_extra_config={"ec_cpu_bytes": 8192, "ec_enable_p2p": True},
+    )
+    config.mm_encoder_output_widths = {"image": 4096}
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        use_ec_connector=config,
+        mm_encoder_only=True,
+    )
+    connector = scheduler.ec_connector
+    assert isinstance(connector, ECCPUConnector)
+    cached, repeat, cold = create_requests(
+        num_requests=3,
+        num_tokens=8,
+        mm_hashes_list=[["cached"], ["cached"], ["cold"]],
+        mm_positions=[[PlaceholderRange(offset=0, length=1)]] * 3,
+    )
+    try:
+        # Simulate the completed D2H save with no copy resident in the runner.
+        connector.update_state_after_alloc(cached, 0)
+        assert connector.build_connector_meta(SchedulerOutput.make_empty()).saves
+        connector.update_connector_output(
+            ECConnectorOutput(
+                ec_connector_worker_meta=ECCPUWorkerMetadata(completed_saves=["cached"])
+            )
+        )
+        if outcome == "reset":
+            scheduler.reset_encoder_cache()
+        scheduler.add_request(repeat)
+        output = scheduler.schedule()
+        metadata = output.ec_connector_metadata
+        assert isinstance(metadata, ECCPUConnectorMetadata)
+        assert metadata.loads == {}
+        assert metadata.saves == {}
+        if outcome == "reset":
+            assert output.scheduled_encoder_inputs == {repeat.request_id: [0]}
+            return
+
+        assert output.scheduled_encoder_inputs == {}
+        assert (
+            scheduler.encoder_cache_manager.get_cached_num_encoder_embeds(repeat, 0)
+            is None
+        )
+        # Force CPU eviction pressure before the first request can publish.
+        connector.update_state_after_alloc(cold, 0)
+        assert connector.build_connector_meta(SchedulerOutput.make_empty()).saves == {}
+        if outcome == "abort":
+            scheduler.finish_requests(repeat.request_id, RequestStatus.FINISHED_ABORTED)
+        else:
+            outputs = scheduler.update_from_output(
+                output, make_empty_encoder_model_runner_output(output)
+            )
+            assert repeat.is_finished()
+            [result] = outputs[repeat.client_index].outputs
+            assert result.ec_transfer_params is not None
+            descriptor = result.ec_transfer_params["cached"]
+            assert descriptor["size_bytes"] == 8192
+            assert descriptor["peer_port"] > 0
+
+        connector.update_state_after_alloc(cold, 0)
+        assert (
+            "cold" in connector.build_connector_meta(SchedulerOutput.make_empty()).saves
+        )
     finally:
         connector.shutdown()
 
