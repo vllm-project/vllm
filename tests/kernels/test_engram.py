@@ -444,6 +444,12 @@ def test_engram_ahead_matches_inline(tp_size, num_tokens, part_heads, n_hash_col
     table = SimpleNamespace(
         part_n_hash_cols=part_heads, dim=head_dim, n_hash_cols=n_hash_cols
     )
+
+    def slow_wkv(x, weight):
+        # Still running when the main stream reaches the Engram layer.
+        torch.cuda._sleep(100_000_000)
+        return x @ weight.T
+
     aheads = []
     for rank in range(tp_size):
         engram = SimpleNamespace(
@@ -451,13 +457,17 @@ def test_engram_ahead_matches_inline(tp_size, num_tokens, part_heads, n_hash_col
             staged_rows=rows[rank],
             _prefetch_done=None,
             _ahead_kv=None,
-            wkv=lambda x, w=weights[rank]: x @ w.T,
+            wkv=lambda x, w=weights[rank]: slow_wkv(x, w),
         )
         peer = SimpleNamespace(bytes=bufs[rank].view(torch.uint8), addresses=addresses)
         aheads.append(
             EngramAhead(engram, layer_idx, max_tokens, 1, rank, tp_size, peer)
         )
 
+    # The last rank pushes after the others' GEMMs would start without the
+    # barrier wait.
+    with torch.cuda.stream(aheads[-1].stream):
+        torch.cuda._sleep(300_000_000)
     for ahead in aheads:
         ahead.start(num_tokens)
     for idx in range(layer_idx):
