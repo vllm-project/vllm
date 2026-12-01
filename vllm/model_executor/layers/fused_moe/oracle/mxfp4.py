@@ -609,8 +609,8 @@ def _warn_on_bf16_fallback(
 
 def _log_bf16_fallback(backend: Mxfp4MoeBackend, requested_key: QuantKey) -> None:
     logger.warning_once(
-        "No Mxfp4 MoE backend supports activation=%s for the deployment "
-        "configuration. Falling back to '%s' with BF16 activations. Set "
+        "Requested MXFP4 MoE activation=%s. Falling back to '%s' with BF16 "
+        "activations. Set "
         "VLLM_STRICT_QUANT_SCHEME=1 to forbid this fallback.",
         requested_key,
         backend.value,
@@ -734,6 +734,8 @@ def _get_requested_backends(
 def select_mxfp4_moe_backend(
     config: FusedMoEConfig,
     activation_key: QuantKey | None = None,
+    *,
+    prefer_native_bf16: bool = False,
 ) -> tuple[Mxfp4MoeBackend, type[mk.FusedMoEExperts]]:
     """Select the primary MXFP4 MoE backend.
 
@@ -743,6 +745,8 @@ def select_mxfp4_moe_backend(
             the checkpoint. Backends that match it are preferred, with BF16
             activation backends as a fallback.
             Use kFp8StaticTensorSym for W4A8 scheme.
+        prefer_native_bf16: Try native BF16 kernels before emulation for
+            checkpoint-default MXFP4 activations in non-strict auto selection.
 
     Note: Shape-specific fallbacks may still occur at runtime.
     Returns `NONE` and a placeholder experts class for requantization sources.
@@ -803,6 +807,15 @@ def select_mxfp4_moe_backend(
     AVAILABLE_BACKENDS = _filter_by_activation(
         _get_priority_backends_for_gpt_oss(), requested_activation_key
     )
+    if (
+        prefer_native_bf16
+        and requested_activation_key == kMxfp4Dynamic
+        and not envs.VLLM_STRICT_QUANT_SCHEME
+        and not _user_moe_activation_override_is_set()
+    ):
+        AVAILABLE_BACKENDS.sort(
+            key=lambda backend: backend == Mxfp4MoeBackend.EMULATION
+        )
 
     unsupported_reasons: list[tuple[Mxfp4MoeBackend, str | None]] = []
     oracle = Mxfp4MoEKernelOracle(config, kMxfp4Static, requested_activation_key)

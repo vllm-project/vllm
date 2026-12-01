@@ -48,7 +48,7 @@ from vllm.model_executor.layers.quantization.inc.schemes.inc_wna16_linear import
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 from vllm.model_executor.models.utils import WeightsMapper
 from vllm.platforms import current_platform
-from vllm.utils.import_utils import has_humming
+from vllm.utils.import_utils import has_humming, has_quark
 
 MODELS = [
     pytest.param(
@@ -155,20 +155,36 @@ MODEL_RUNNER_KWARGS: dict[str, dict[str, Any]] = {
 )
 @pytest.mark.parametrize("model", MODELS + QWEN3_AUTOROUND_MODELS)
 def test_auto_round_model(vllm_runner, model, monkeypatch):
-    check_xpu_mxfp4_moe = (
-        current_platform.is_xpu() and model == "INCModel/Qwen3-30B-A3B-12L-MXFP4-test"
+    is_mxfp4_moe = model == "INCModel/Qwen3-30B-A3B-12L-MXFP4-test"
+    check_xpu_mxfp4_moe = is_mxfp4_moe and current_platform.is_xpu()
+    check_hopper_mxfp4_moe = (
+        is_mxfp4_moe
+        and current_platform.is_cuda()
+        and current_platform.is_device_capability(90)
+        and has_quark()
+        and not has_humming()
     )
-    if check_xpu_mxfp4_moe:
+    if check_xpu_mxfp4_moe or check_hopper_mxfp4_moe:
         monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    if check_hopper_mxfp4_moe:
+        monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", "0")
 
-    def check_xpu_activations(model):
+    def check_mxfp4_activations(model):
         from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
         from vllm.model_executor.layers.quantization.inc.schemes.inc_mxfp4_moe import (
             INCMxfp4MoEMethod,
         )
 
-        unquantized = torch.ops._xpu_C.is_xe2_arch() or torch.ops._xpu_C.is_xe3_arch()
-        expected_dtype = None if unquantized else "mxfp4"
+        expected_dtype = None
+        if check_xpu_mxfp4_moe:
+            expected_backends = {Mxfp4MoeBackend.XPU}
+            if not (torch.ops._xpu_C.is_xe2_arch() or torch.ops._xpu_C.is_xe3_arch()):
+                expected_dtype = "mxfp4"
+        else:
+            expected_backends = {
+                Mxfp4MoeBackend.MARLIN,
+                Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_BF16,
+            }
         methods = [
             layer.quant_method
             for layer in model.modules()
@@ -177,14 +193,14 @@ def test_auto_round_model(vllm_runner, model, monkeypatch):
         ]
         assert methods
         for method in methods:
-            assert method.mxfp4_backend == Mxfp4MoeBackend.XPU
+            assert method.mxfp4_backend in expected_backends
             config = method.moe_quant_config
             assert config is not None and config.weight_quant_dtype == "mxfp4"
             assert config.quant_dtype == expected_dtype
 
     with vllm_runner(model, **MODEL_RUNNER_KWARGS.get(model, {})) as llm:
-        if check_xpu_mxfp4_moe:
-            llm.apply_model(check_xpu_activations)
+        if check_xpu_mxfp4_moe or check_hopper_mxfp4_moe:
+            llm.apply_model(check_mxfp4_activations)
         output = llm.generate_greedy(["The capital of France is"], max_tokens=8)
 
     assert output

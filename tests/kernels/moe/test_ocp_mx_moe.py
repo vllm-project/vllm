@@ -2650,17 +2650,34 @@ def test_moe_activation_override_wins_over_checkpoint(monkeypatch, override):
 
 
 @pytest.mark.parametrize(
-    "moe_backend,w4a4,supported,expected",
+    "moe_backend,w4a4,supported,expected,packed,strict",
     [
         # The checkpoint's activation wins over BF16 backends listed first.
-        ("auto", True, {"CUTLASS_MXFP4_MXFP4", "MARLIN"}, "CUTLASS_MXFP4_MXFP4"),
+        (
+            "auto",
+            True,
+            {"CUTLASS_MXFP4_MXFP4", "MARLIN", "EMULATION"},
+            "CUTLASS_MXFP4_MXFP4",
+            True,
+            False,
+        ),
         # No W4A4 kernel: run at BF16 rather than another quantized activation.
-        ("auto", True, {"FLASHINFER_TRTLLM_MXFP4_MXFP8", "MARLIN"}, "MARLIN"),
-        ("marlin", True, {"MARLIN"}, "MARLIN"),
+        (
+            "auto",
+            True,
+            {"FLASHINFER_TRTLLM_MXFP4_MXFP8", "MARLIN"},
+            "MARLIN",
+            False,
+            False,
+        ),
+        ("marlin", True, {"MARLIN"}, "MARLIN", False, False),
         # A BF16 checkpoint never gets its activations quantized.
-        ("auto", False, {"CUTLASS_MXFP4_MXFP4", "MARLIN"}, "MARLIN"),
-        ("auto", False, {"EMULATION", "MARLIN"}, "MARLIN"),
-        ("auto", True, {"EMULATION", "MARLIN"}, "EMULATION"),
+        ("auto", False, {"CUTLASS_MXFP4_MXFP4", "MARLIN"}, "MARLIN", False, False),
+        ("auto", False, {"EMULATION", "MARLIN"}, "MARLIN", True, False),
+        ("auto", True, {"EMULATION", "MARLIN"}, "EMULATION", False, False),
+        ("auto", True, {"EMULATION", "MARLIN"}, "MARLIN", True, False),
+        ("auto", True, {"EMULATION", "MARLIN"}, "EMULATION", True, True),
+        ("auto", True, {"EMULATION"}, "EMULATION", True, False),
     ],
 )
 def test_select_mxfp4_moe_backend_respects_checkpoint_activation(
@@ -2669,10 +2686,12 @@ def test_select_mxfp4_moe_backend_respects_checkpoint_activation(
     w4a4: bool,
     supported: set[str],
     expected: str,
+    packed: bool,
+    strict: bool,
 ):
-    """Activations run at the checkpoint's precision when a backend supports
-    it and fall back to BF16 otherwise, never to a lower precision."""
+    """Packed checkpoints prefer native BF16 to emulation outside strict mode."""
     import vllm.model_executor.layers.fused_moe.oracle.mxfp4 as mxfp4_oracle
+    from vllm.model_executor.layers.quantization.mxfp4 import PackedMxfp4MoEMethod
     from vllm.model_executor.layers.quantization.utils.quant_utils import (
         kMxfp4Dynamic,
     )
@@ -2687,12 +2706,15 @@ def test_select_mxfp4_moe_backend_respects_checkpoint_activation(
 
     monkeypatch.setattr(mxfp4_oracle, "backend_to_kernel_cls", backend_to_kernel_cls)
     monkeypatch.setattr(mxfp4_oracle, "_user_moe_activation_override", lambda: None)
+    monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", str(int(strict)))
     moe_config = make_dummy_moe_config()
     moe_config.moe_backend = moe_backend
 
-    backend, _ = mxfp4_oracle.select_mxfp4_moe_backend(
-        moe_config, activation_key=kMxfp4Dynamic if w4a4 else None
-    )
+    activation_key = kMxfp4Dynamic if w4a4 else None
+    if packed:
+        backend = PackedMxfp4MoEMethod(moe_config, activation_key).mxfp4_backend
+    else:
+        backend, _ = mxfp4_oracle.select_mxfp4_moe_backend(moe_config, activation_key)
 
     assert backend.name == expected
 
