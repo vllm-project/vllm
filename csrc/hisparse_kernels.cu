@@ -49,27 +49,25 @@ static_assert(sizeof(vec16_t) == 16, "vec16_t must be a 16-byte vector");
 // Empty key in the shared open-addressing table of host rows.
 constexpr int32_t kHashEmpty = -1;
 
-bool is_pinned_cpu_tensor(const torch::stable::Tensor& tensor) {
+// Device address of a pinned CPU tensor, or nullptr if it is not pinned.
+// CUDA UVA uses the host pointer as is; ROCm needs the mapping of the
+// registered range, which the same attribute query returns.
+const char* pinned_host_device_pointer(const torch::stable::Tensor& tensor) {
+  if (!tensor.device().is_cpu()) {
+    return nullptr;
+  }
   cudaPointerAttributes attributes{};
   const auto status =
       cudaPointerGetAttributes(&attributes, tensor.const_data_ptr());
   if (status != cudaSuccess) {
     cudaGetLastError();
-    return false;
+    return nullptr;
   }
-  return attributes.type == cudaMemoryTypeHost;
-}
-
-// Device address of the pinned host pool. CUDA UVA uses the host pointer
-// as is; ROCm needs the mapping of the registered range.
-const char* host_device_pointer(const torch::stable::Tensor& tensor) {
+  if (attributes.type != cudaMemoryTypeHost) {
+    return nullptr;
+  }
 #ifdef USE_ROCM
-  void* device_ptr = nullptr;
-  const auto status = cudaHostGetDevicePointer(
-      &device_ptr, const_cast<void*>(tensor.const_data_ptr()), 0);
-  STD_TORCH_CHECK(status == cudaSuccess, "Failed to map HiSparse host cache: ",
-                  cudaGetErrorString(status));
-  return static_cast<const char*>(device_ptr);
+  return static_cast<const char*>(attributes.devicePointer);
 #else
   return static_cast<const char*>(tensor.const_data_ptr());
 #endif
@@ -1370,9 +1368,8 @@ void hisparse_gather_plan(torch::stable::Tensor const& host_cache,
                           torch::stable::Tensor const& global_indices,
                           torch::stable::Tensor const& hot_indices,
                           torch::stable::Tensor const& miss_mask) {
-  STD_TORCH_CHECK(
-      host_cache.device().is_cpu() && is_pinned_cpu_tensor(host_cache),
-      "host_cache must be pinned CPU memory");
+  const char* host_ptr = pinned_host_device_pointer(host_cache);
+  STD_TORCH_CHECK(host_ptr != nullptr, "host_cache must be pinned CPU memory");
   STD_TORCH_CHECK(hot_cache.is_cuda(), "hot_cache must be on CUDA");
   STD_TORCH_CHECK(
       global_indices.is_cuda() && hot_indices.is_cuda() && miss_mask.is_cuda(),
@@ -1423,7 +1420,7 @@ void hisparse_gather_plan(torch::stable::Tensor const& host_cache,
       hot_cache.get_device_index());
   const cudaStream_t stream = get_current_cuda_stream();
   hisparse_gather_plan_kernel<<<grid, kBlockSize, 0, stream>>>(
-      host_device_pointer(host_cache),
+      host_ptr,
       static_cast<char*>(hot_cache.mutable_data_ptr()),
       global_indices.const_data_ptr<int32_t>(),
       hot_indices.const_data_ptr<int32_t>(),
@@ -1436,9 +1433,8 @@ void hisparse_gather_compact(torch::stable::Tensor const& host_cache,
                              torch::stable::Tensor const& miss_global_indices,
                              torch::stable::Tensor const& miss_hot_indices,
                              torch::stable::Tensor const& miss_counts) {
-  STD_TORCH_CHECK(
-      host_cache.device().is_cpu() && is_pinned_cpu_tensor(host_cache),
-      "host_cache must be pinned CPU memory");
+  const char* host_ptr = pinned_host_device_pointer(host_cache);
+  STD_TORCH_CHECK(host_ptr != nullptr, "host_cache must be pinned CPU memory");
   STD_TORCH_CHECK(hot_cache.is_cuda(), "hot_cache must be on CUDA");
   STD_TORCH_CHECK(
       miss_global_indices.is_cuda() && miss_hot_indices.is_cuda() &&
@@ -1481,7 +1477,7 @@ void hisparse_gather_compact(torch::stable::Tensor const& host_cache,
       hot_cache.get_device_index());
   const cudaStream_t stream = get_current_cuda_stream();
   hisparse_gather_compact_kernel<<<grid, kBlockSize, 0, stream>>>(
-      host_device_pointer(host_cache),
+      host_ptr,
       static_cast<char*>(hot_cache.mutable_data_ptr()),
       miss_global_indices.const_data_ptr<int32_t>(),
       miss_hot_indices.const_data_ptr<int32_t>(),
