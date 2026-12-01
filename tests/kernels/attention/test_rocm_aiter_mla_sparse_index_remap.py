@@ -642,3 +642,38 @@ def test_compact_topk_to_ragged_packs_valid_prefixes():
     assert indptr.tolist() == [0, 2, 3, 3, 7]
     assert out[:7].tolist() == [5, 7, 1, 9, 8, 6, 4]
     assert out[7:].tolist() == [-7] * (topk.numel() - 7)
+
+
+@pytest.mark.parametrize("num_tokens", [2000, 2500])
+def test_compact_topk_to_ragged_scans_across_blocks(num_tokens: int):
+    # Up to 2048 rows sum their offsets in-kernel over 1024-row blocks; more
+    # rows take a separate cumsum.
+    generator = torch.Generator(device="cuda").manual_seed(0)
+    width = 64
+    topk = torch.randint(
+        0,
+        1 << 20,
+        (num_tokens, width),
+        dtype=torch.int32,
+        device="cuda",
+        generator=generator,
+    )
+    counts = torch.randint(
+        0,
+        width + 1,
+        (num_tokens,),
+        dtype=torch.int32,
+        device="cuda",
+        generator=generator,
+    )
+    indptr = torch.empty(num_tokens + 1, dtype=torch.int32, device="cuda")
+    out = torch.empty(topk.numel(), dtype=torch.int32, device="cuda")
+
+    sparse_mod.compact_topk_to_ragged(topk, counts, indptr, out)
+
+    expected_indptr = torch.zeros_like(indptr)
+    torch.cumsum(counts, dim=0, out=expected_indptr[1:])
+    torch.testing.assert_close(indptr, expected_indptr)
+    mask = torch.arange(width, device="cuda") < counts[:, None]
+    total = int(expected_indptr[-1])
+    torch.testing.assert_close(out[:total], topk[mask])

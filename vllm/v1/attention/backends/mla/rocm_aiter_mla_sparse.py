@@ -562,6 +562,9 @@ def generate_sparse_seqlen_triton(
     return out
 
 
+_COMPACT_SCAN_MAX_TOKENS = 2048
+
+
 @triton.jit
 def _compact_topk_to_ragged_kernel(
     topk_ptr,  # int32 [num_tokens, topk_stride], valid entries first
@@ -569,17 +572,32 @@ def _compact_topk_to_ragged_kernel(
     indptr_ptr,  # int32 [num_tokens + 1]
     out_ptr,  # int32 [>= indptr[num_tokens]]
     topk_stride,
+    num_tokens,
     WIDTH: tl.constexpr,
     BLOCK: tl.constexpr,
+    SCAN_BLOCK: tl.constexpr,
+    SCAN: tl.constexpr,
 ):
     token_id = tl.program_id(0)
-    offsets = tl.arange(0, BLOCK)
     count = tl.load(counts_ptr + token_id)
+    if SCAN:
+        # Each row sums the counts before it, saving the prefix-sum launches.
+        row_start = 0
+        for scan_start in range(0, token_id, SCAN_BLOCK):
+            scan = scan_start + tl.arange(0, SCAN_BLOCK)
+            row_start += tl.sum(
+                tl.load(counts_ptr + scan, mask=scan < token_id, other=0)
+            )
+        tl.store(indptr_ptr + token_id, row_start)
+        if token_id == num_tokens - 1:
+            tl.store(indptr_ptr + num_tokens, row_start + count)
+    else:
+        row_start = tl.load(indptr_ptr + token_id)
+    offsets = tl.arange(0, BLOCK)
     indices = tl.load(
         topk_ptr + token_id * topk_stride + offsets,
         mask=offsets < tl.minimum(count, WIDTH),
     )
-    row_start = tl.load(indptr_ptr + token_id)
     tl.store(out_ptr + row_start + offsets, indices, mask=offsets < count)
 
 
@@ -591,16 +609,23 @@ def compact_topk_to_ragged(
 ) -> None:
     """Pack each row's first valid_counts entries into a ragged index stream."""
     num_tokens, width = topk_indices.shape
-    indptr[:1].zero_()
-    torch.cumsum(valid_counts, dim=0, out=indptr[1 : num_tokens + 1])
+    # The in-kernel scan is quadratic in num_tokens; past a few thousand rows
+    # a separate cumsum is cheaper.
+    scan = num_tokens <= _COMPACT_SCAN_MAX_TOKENS
+    if not scan:
+        indptr[:1].zero_()
+        torch.cumsum(valid_counts, dim=0, out=indptr[1 : num_tokens + 1])
     _compact_topk_to_ragged_kernel[(num_tokens,)](
         topk_indices,
         valid_counts,
         indptr,
         out,
         topk_indices.stride(0),
+        num_tokens,
         WIDTH=width,
         BLOCK=triton.next_power_of_2(width),
+        SCAN_BLOCK=1024,
+        SCAN=scan,
     )
 
 
