@@ -634,9 +634,9 @@ class MuseSparkAiterExperts(_RouteOutputHandoff, AiterMxfp4Experts):
 
 
 def _use_w4a16_mxfp4_experts() -> bool:
-    from vllm.platforms.rocm import on_gfx942
+    from vllm.platforms.rocm import get_cdna_version
 
-    return on_gfx942() and rocm_aiter_ops.is_enabled()
+    return get_cdna_version() == 3 and rocm_aiter_ops.is_enabled()
 
 
 class MuseSparkAiterW4A16Experts(_RouteOutputHandoff, mk.FusedMoEExpertsModular):
@@ -829,10 +829,15 @@ class MuseSparkQuarkOCPMXFusedMoE(QuarkOCP_MX_MoEMethod):
             )
         if self.mxfp4_backend is Mxfp4MoeBackend.AITER_MXFP4_MXFP4:
             self.experts_cls = MuseSparkAiterExperts
-        elif _use_w4a16_mxfp4_experts() and moe.moe_backend in (
-            "auto",
-            "aiter",
-            "aiter_triton_mxfp4_bf16",
+        elif (
+            _use_w4a16_mxfp4_experts()
+            and not envs.VLLM_STRICT_QUANT_SCHEME
+            and moe.moe_backend
+            in (
+                "auto",
+                "aiter",
+                "aiter_triton_mxfp4_bf16",
+            )
         ):
             if moe.moe_parallel_config.use_ep:
                 raise NotImplementedError(

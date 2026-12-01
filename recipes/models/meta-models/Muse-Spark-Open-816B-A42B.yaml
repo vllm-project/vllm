@@ -297,7 +297,7 @@ guide: |
 
   | Variant | Checkpoint | AMD hardware | Experts / attention |
   | --- | --- | --- | --- |
-  | MXFP4 | `amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4` | MI350X, MI355X | AITER MXFP4 MoE / AITER FA |
+  | MXFP4 | `amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4` | MI300X, MI325X, MI350X, MI355X | AITER MXFP4 MoE (gfx950), AITER Triton W4A16 (gfx942) / AITER FA |
   | BF16 → MXFP4 | `meta-models/Muse-Spark-Open-816B-A42B` | MI350X, MI355X | experts of layers 1-60 rounded to MXFP4 at load, AITER MXFP4 MoE / AITER FA |
   | BF16 | `meta-models/Muse-Spark-Open-816B-A42B` | MI350X, MI355X | Triton BF16 MoE / AITER FA |
 

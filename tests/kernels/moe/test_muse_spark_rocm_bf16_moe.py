@@ -310,6 +310,11 @@ def test_muse_mxfp4_method_requires_w4a4_aiter(monkeypatch) -> None:
     assert method.mxfp4_backend is Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16
     assert method.experts_cls is MuseSparkAiterW4A16Experts
 
+    monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", "1")
+    with pytest.raises(NotImplementedError, match="AITER_MXFP4_MXFP4"):
+        MuseSparkQuarkOCPMXFusedMoE(auto_config, kMxfp4Static, kMxfp4Dynamic)
+    monkeypatch.delenv("VLLM_STRICT_QUANT_SCHEME")
+
     ep_config = _moe_config(
         parallel_config=_parallel_config(tp_size=8, ep_size=8),
         moe_backend="auto",
