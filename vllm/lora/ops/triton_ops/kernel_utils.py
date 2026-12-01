@@ -50,8 +50,8 @@ def mm_k(
         b_dtype: datatype of the B matrix
         USE_GDC: Whether to use PDL. True indicates use.
         base_k: Base offset along K dimension for current SPLIT_K group
-        MASK_K_TAIL: If True alongside EVEN_K, zero out lanes >= K in registers
-            after vectorized loads (for dynamic per-adapter ranks < padded K).
+        MASK_K_TAIL: If True, handle a partial tile after the full tiles for
+            dynamic per-adapter ranks with SPLIT_K == 1.
         SINGLE_K_ITER: If True when MASK_K_TAIL and (not EVEN_K) and
             SPLIT_K == 1 (max_K <= BLOCK_K), execute a single unlooped masked
             step instead of a dynamic loop.
@@ -62,14 +62,10 @@ def mm_k(
     # Step size along K for each iteration
     STEP_K = BLOCK_K * SPLIT_K
 
-    if MASK_K_TAIL and (not EVEN_K) and SPLIT_K == 1:
-        # Single-dot, branchless masked path for dynamic per-adapter ranks in
-        # decode (M < 128) or unaligned K: avoids 2 tl.dot live ranges on SM86,
-        # and unloops entirely when physical max rank <= BLOCK_K.
-        if SINGLE_K_ITER:
+    if MASK_K_TAIL and SPLIT_K == 1:
+        if not EVEN_K and SINGLE_K_ITER:
             if K > 0:
-                k_offsets = tl.arange(0, BLOCK_K)
-                mask = k_offsets < K
+                mask = offset_k < K
                 tiled_b = tl.load(b_ptr, mask=mask[:, None], other=0.0)
                 if USE_GDC:
                     tl.extra.cuda.gdc_wait()
@@ -78,22 +74,42 @@ def mm_k(
                     tiled_a = tiled_a.to(b_dtype)
                 accumulator += tl.dot(tiled_a, tiled_b)
             return accumulator
-        num_iters = tl.cdiv(K, BLOCK_K)
-        k_offsets = tl.arange(0, BLOCK_K)
-        for k in range(num_iters):
-            mask = k * BLOCK_K + k_offsets < K
-            tiled_b = tl.load(b_ptr, mask=mask[:, None], other=0.0)
+
+        full_iters = K // BLOCK_K
+        for _ in range(full_iters):
+            # pre-fetch lora weight
+            tiled_b = tl.load(b_ptr)
             if USE_GDC:
                 tl.extra.cuda.gdc_wait()
-            tiled_a = tl.load(a_ptr, mask=mask[None, :], other=0.0)
+            tiled_a = tl.load(a_ptr)
             if CAST_TYPE:
                 tiled_a = tiled_a.to(b_dtype)
             accumulator += tl.dot(tiled_a, tiled_b)
-            a_ptr += BLOCK_K * ak_stride
-            b_ptr += BLOCK_K * bk_stride
+            a_ptr += STEP_K * ak_stride
+            b_ptr += STEP_K * bk_stride
+
+        rem_k = K - full_iters * BLOCK_K
+        if rem_k > 0:
+            mask = offset_k < rem_k
+            if EVEN_K:
+                # Physical K is tile-aligned, so the tail loads stay in bounds.
+                tiled_b = tl.load(b_ptr)
+                if USE_GDC:
+                    tl.extra.cuda.gdc_wait()
+                tiled_a = tl.load(a_ptr)
+                tiled_b = tl.where(mask[:, None], tiled_b, 0.0)
+                tiled_a = tl.where(mask[None, :], tiled_a, 0.0)
+            else:
+                tiled_b = tl.load(b_ptr, mask=mask[:, None], other=0.0)
+                if USE_GDC:
+                    tl.extra.cuda.gdc_wait()
+                tiled_a = tl.load(a_ptr, mask=mask[None, :], other=0.0)
+            if CAST_TYPE:
+                tiled_a = tiled_a.to(b_dtype)
+            accumulator += tl.dot(tiled_a, tiled_b)
         return accumulator
 
-    # Total number of iterations
+    # Total number of iterations (compile-time constant)
     num_iters = tl.cdiv(K, STEP_K)
 
     for k in range(num_iters):
@@ -104,17 +120,12 @@ def mm_k(
         block_end = iter_k + BLOCK_K
 
         if EVEN_K:
-            # Physical K is divisible by BLOCK_K: keep 128-bit vectorized loads.
+            # K is divisible by BLOCK_K, no masking ever needed
             # pre-fetch lora weight
             tiled_b = tl.load(b_ptr)
             if USE_GDC:
                 tl.extra.cuda.gdc_wait()
             tiled_a = tl.load(a_ptr)
-            if MASK_K_TAIL:
-                k_offsets = tl.arange(0, BLOCK_K)
-                mask = iter_k + k_offsets < K
-                tiled_b = tl.where(mask[:, None], tiled_b, 0.0)
-                tiled_a = tl.where(mask[None, :], tiled_a, 0.0)
             if CAST_TYPE:
                 tiled_a = tiled_a.to(b_dtype)
             accumulator += tl.dot(tiled_a, tiled_b)
