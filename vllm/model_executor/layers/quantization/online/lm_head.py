@@ -38,11 +38,15 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 from vllm.model_executor.model_loader.reload.layerwise import get_layerwise_info
 from vllm.model_executor.utils import replace_parameter, set_weight_attrs
+from vllm.platforms import current_platform
 from vllm.scalar_type import ScalarType
 from vllm.utils.torch_utils import set_default_torch_dtype
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.model_executor.layers.quantization.online.base import (
+        OnlineQuantizationConfig,
+    )
 
 logger = init_logger(__name__)
 
@@ -237,12 +241,22 @@ class LMHeadCopySpec:
     method_cls: type[OnlineLinearBase]
     activation_quant_key: QuantKey | None
     name: str
+    explicit_activation: bool = False
 
     def build(self) -> OnlineLinearBase:
         method_cls = cast(Any, self.method_cls)
-        if method_cls.accepts_activation_override:
-            return method_cls(activation_quant_key=self.activation_quant_key)
-        return method_cls()
+        if not method_cls.accepts_activation_override:
+            return method_cls()
+        activation_quant_key = self.activation_quant_key
+        if (
+            issubclass(method_cls, Fp8PtpcOnlineLinearMethod)
+            and not self.explicit_activation
+            and not current_platform.supports_fp8()
+        ):
+            # No FP8 GEMM (e.g. SM80/SM86): keep the FP8 weights, which carry
+            # the bandwidth saving when decoding, and run weight-only (W8A16).
+            activation_quant_key = None
+        return method_cls(activation_quant_key=activation_quant_key)
 
 
 def _check_copy_method(method_cls: type, name: str) -> None:
@@ -263,11 +277,33 @@ def _check_copy_method(method_cls: type, name: str) -> None:
         )
 
 
+def _copy_spec(
+    online_config: "OnlineQuantizationConfig",
+) -> tuple[LMHeadCopySpec, str] | None:
+    """The copy `online_config` selects for `DRAFT_LM_HEAD_PREFIX`, and the
+    `targets` pattern that selects it."""
+    if online_config.args.targets is None:
+        return None
+    resolved = online_config.resolve_quant_method_cls(
+        ParallelLMHead, DRAFT_LM_HEAD_PREFIX, lm_head_copy=True
+    )
+    if resolved is None:
+        return None
+    _, key, pattern, spec, method_cls = resolved
+    assert pattern is not None
+    _check_copy_method(method_cls, f"quantization_config.targets[{pattern!r}]")
+    target = online_config.args.targets[pattern]
+    explicit = not isinstance(target, str) and "activation" in target.fields_set
+    return LMHeadCopySpec(method_cls, spec.activation, key, explicit), pattern
+
+
 def _alias_copy_spec(quantization: str) -> LMHeadCopySpec:
+    """The copy a `draft_lm_head_quantization` value selects: the same as its
+    `targets` key."""
     # Imported here: online/base.py imports this module.
-    from vllm.config.quantization import _ONLINE_SHORTHANDS
+    from vllm.config.quantization import QuantizationConfigArgs
     from vllm.model_executor.layers.quantization.online.base import (
-        _ONLINE_LINEAR_METHODS,
+        OnlineQuantizationConfig,
     )
 
     shorthand = _DRAFT_LM_HEAD_ALIASES.get(quantization)
@@ -276,18 +312,13 @@ def _alias_copy_spec(quantization: str) -> LMHeadCopySpec:
             f"Unsupported draft_lm_head_quantization {quantization!r}; supported "
             f"formats: {sorted(_DRAFT_LM_HEAD_ALIASES)}"
         )
-    weight_spec = _ONLINE_SHORTHANDS[shorthand].linear
-    assert weight_spec is not None and weight_spec.weight is not None
-    method_cls = cast(
-        type[OnlineLinearBase], _ONLINE_LINEAR_METHODS[weight_spec.weight]
+    resolved = _copy_spec(
+        OnlineQuantizationConfig(
+            QuantizationConfigArgs(targets={DRAFT_LM_HEAD_PREFIX: shorthand})
+        )
     )
-    return LMHeadCopySpec(
-        method_cls,
-        method_cls.resolve_activation_quant_key(
-            getattr(method_cls, "activation_quant_key", None), explicit=False
-        ),
-        shorthand,
-    )
+    assert resolved is not None
+    return resolved[0]
 
 
 def resolve_draft_lm_head_copy(
@@ -324,24 +355,16 @@ def resolve_draft_lm_head_copy(
         args = getattr(vllm_config.model_config, "quantization_config", None)
         if isinstance(args, QuantizationConfigArgs) and args.targets is not None:
             online_config = OnlineQuantizationConfig(args)
-    resolved = (
-        online_config.resolve_quant_method_cls(
-            ParallelLMHead, DRAFT_LM_HEAD_PREFIX, lm_head_copy=True
-        )
-        if online_config is not None and online_config.args.targets is not None
-        else None
-    )
+    resolved = _copy_spec(online_config) if online_config is not None else None
     if resolved is None:
         return alias
     assert online_config is not None
-    _, key, pattern, spec, method_cls = resolved
-    _check_copy_method(method_cls, f"quantization_config.targets[{pattern!r}]")
+    from_targets, pattern = resolved
     if envs.VLLM_RELOAD_MODE == "direct":
         raise ValueError(
             f"quantization_config.targets[{pattern!r}] asks for a quantized "
             "drafter lm_head copy, which does not support VLLM_RELOAD_MODE=direct."
         )
-    from_targets = LMHeadCopySpec(method_cls, spec.activation, key)
     if alias is not None:
         if (alias.method_cls, alias.activation_quant_key) != (
             from_targets.method_cls,
@@ -350,7 +373,7 @@ def resolve_draft_lm_head_copy(
             raise ValueError(
                 f"draft_lm_head_quantization={alias_name!r} ({alias.name}) "
                 f"disagrees with quantization_config.targets[{pattern!r}] "
-                f"({key}) for the drafter lm_head; set one."
+                f"({from_targets.name}) for the drafter lm_head; set one."
             )
         return from_targets
     if target_lm_head is not None and not isinstance(

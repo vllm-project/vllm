@@ -301,8 +301,8 @@ vllm serve amd/Qwen3.6-35B-A3B-Quark-UINT4-G128 \
 
   The key is this exact name for every drafter; a shell-style pattern such as
   `*draft_model.*.lm_head` does not match it. The copy takes `fp8_per_channel`
-  (add `"activation": null` for weight-only FP8 on GPUs without FP8 GEMMs),
-  `nvfp4_weight_only`, or the lm_head-only weight above. It needs an
+  (weight-only on GPUs without FP8 GEMMs such as SM80/SM86, or anywhere with
+  `"activation": null`), `nvfp4_weight_only`, or the lm_head-only weight above. It needs an
   unquantized target lm_head, so a pattern that also names the target head
   (such as `re:.*lm_head$`) quantizes the target head and the drafter shares it.
   `draft_lm_head_quantization` in `--speculative-config` (`"fp8"`,
