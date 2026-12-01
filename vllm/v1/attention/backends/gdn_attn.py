@@ -176,6 +176,10 @@ class GDNAttentionMetadata:
 
     num_accepted_tokens: torch.Tensor | None = None  # shape: [batch,]
     uniform_spec_sequence_length: int | None = None  # None for ragged batches
+    # Mixed spec + prefill batch whose spec rows are all in front: spec tokens
+    # are `[:num_spec_decode_tokens]` and non-spec tokens follow, so layers can
+    # slice instead of gathering by spec_token_indx/non_spec_token_indx.
+    is_spec_prefix_contiguous: bool = False
 
     # ReplaySSM standard decode: per-row ring cursor and flush flag. The first
     # layer of each cache group fills them on the GPU from per-slot ring
@@ -448,7 +452,9 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             )
 
         uniform_spec_sequence_length = None
+        is_spec_prefix_contiguous = False
         spec_sequence_masks_cpu: torch.Tensor | None = None
+        non_spec_rows: slice | torch.Tensor = slice(None)
         if not self.use_spec_decode or num_decode_draft_tokens_cpu is None:
             spec_sequence_masks = None
             num_spec_decodes = 0
@@ -506,7 +512,6 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             non_spec_query_start_loc_cpu = query_start_loc_cpu
             num_accepted_tokens = None
         else:
-            query_lens = query_start_loc[1:] - query_start_loc[:-1]
             assert spec_sequence_masks_cpu is not None
             non_spec_sequence_masks_cpu = ~spec_sequence_masks_cpu
             query_lens_cpu = query_start_loc_cpu[1:] - query_start_loc_cpu[:-1]
@@ -542,6 +547,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 num_decodes = 0
                 num_decode_tokens = 0
 
+            spec_rows: slice | torch.Tensor = slice(None, num_spec_decodes)
             if num_prefills == 0 and num_decodes == 0:
                 spec_token_size = min(
                     num_spec_decodes * (self.num_spec + 1),
@@ -558,7 +564,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 # Padded sequences trail the spec decodes, so slice them off
                 # rather than gather with the host mask (an H2D copy + a kernel).
                 spec_state_indices_tensor = block_table_tensor[
-                    :num_spec_decodes, : self.num_spec + 1
+                    spec_rows, : self.num_spec + 1
                 ]
                 non_spec_state_indices_tensor = None
                 # Padded sequences are always at the back, so the first
@@ -567,7 +573,34 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 spec_query_start_loc = query_start_loc[: num_spec_decodes + 1]
                 non_spec_query_start_loc = None
                 non_spec_query_start_loc_cpu = None
+            elif bool(spec_sequence_masks_cpu[:num_spec_decodes].all()):
+                # Spec rows lead the batch: slice instead of repeat_interleave/argsort.
+                is_spec_prefix_contiguous = True
+                non_spec_rows = slice(num_spec_decodes, None)
+                token_indx = torch.arange(
+                    int(query_start_loc_cpu[-1]),
+                    dtype=torch.int64,
+                    device=query_start_loc.device,
+                )
+                spec_token_indx = token_indx[:num_spec_decode_tokens]
+                non_spec_token_indx = token_indx[num_spec_decode_tokens:]
+                # Contiguous like the masked gather: the CUDA MTP kernel
+                # requires it.
+                spec_state_indices_tensor = block_table_tensor[
+                    spec_rows, : self.num_spec + 1
+                ].contiguous()
+                non_spec_state_indices_tensor = block_table_tensor[non_spec_rows, 0]
+                spec_query_start_loc = query_start_loc[: num_spec_decodes + 1]
+                non_spec_query_start_loc = (
+                    query_start_loc[num_spec_decodes:] - num_spec_decode_tokens
+                )
+                non_spec_query_start_loc_cpu = (
+                    query_start_loc_cpu[num_spec_decodes:] - num_spec_decode_tokens
+                )
             else:
+                spec_rows = spec_sequence_masks_cpu
+                non_spec_rows = non_spec_sequence_masks_cpu
+                query_lens = query_start_loc[1:] - query_start_loc[:-1]
                 spec_token_masks = torch.repeat_interleave(
                     spec_sequence_masks,
                     query_lens,
@@ -579,11 +612,9 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 spec_token_indx = index[num_non_spec_tokens:]
 
                 spec_state_indices_tensor = block_table_tensor[
-                    spec_sequence_masks_cpu, : self.num_spec + 1
+                    spec_rows, : self.num_spec + 1
                 ]
-                non_spec_state_indices_tensor = block_table_tensor[
-                    non_spec_sequence_masks_cpu, 0
-                ]
+                non_spec_state_indices_tensor = block_table_tensor[non_spec_rows, 0]
 
                 spec_query_start_loc = torch.zeros(
                     num_spec_decodes + 1,
@@ -591,7 +622,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                     device=query_start_loc.device,
                 )
                 torch.cumsum(
-                    query_lens[spec_sequence_masks_cpu],
+                    query_lens[spec_rows],
                     dim=0,
                     out=spec_query_start_loc[1:],
                 )
@@ -601,7 +632,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                     device=query_start_loc.device,
                 )
                 torch.cumsum(
-                    query_lens[non_spec_sequence_masks_cpu],
+                    query_lens[non_spec_rows],
                     dim=0,
                     out=non_spec_query_start_loc[1:],
                 )
@@ -610,16 +641,13 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                     dtype=torch.int32,
                 )
                 torch.cumsum(
-                    query_lens_cpu[non_spec_sequence_masks_cpu],
+                    query_lens_cpu[non_spec_rows],
                     dim=0,
                     out=non_spec_query_start_loc_cpu[1:],
                 )
 
             assert num_accepted_tokens is not None
-            if num_prefills == 0 and num_decodes == 0:
-                num_accepted_tokens = num_accepted_tokens[:num_spec_decodes]
-            else:
-                num_accepted_tokens = num_accepted_tokens[spec_sequence_masks_cpu]
+            num_accepted_tokens = num_accepted_tokens[spec_rows]
 
         chunk_indices: torch.Tensor | None = None
         chunk_offsets: torch.Tensor | None = None
@@ -670,11 +698,8 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 )
 
         if num_prefills > 0:
-            context_lens_tensor = m.compute_num_computed_tokens()
-            has_initial_state = context_lens_tensor > 0
-            if spec_sequence_masks_cpu is not None:
-                has_initial_state = has_initial_state[~spec_sequence_masks_cpu]
-                assert non_spec_query_start_loc_cpu is not None
+            has_initial_state = (m.compute_num_computed_tokens() > 0)[non_spec_rows]
+            assert non_spec_query_start_loc_cpu is not None
             nums_dict, batch_ptr, token_chunk_offset_ptr = (
                 compute_causal_conv1d_metadata(
                     non_spec_query_start_loc_cpu,
@@ -690,9 +715,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
 
         checkpoint: MambaPrefillCheckpointMetadata | None = None
         if num_prefills > 0:
-            request_rows = list(range(m.num_reqs))
-            if spec_sequence_masks_cpu is not None:
-                request_rows = (~spec_sequence_masks_cpu).nonzero().flatten().tolist()
+            request_rows = torch.arange(m.num_reqs)[non_spec_rows].tolist()
             checkpoint = self.checkpoint_builder.build(m, request_rows)
             if checkpoint is not None and self.gdn_prefill_backend == "aiter_flydsl":
                 # FlyDSL cannot store checkpoints, so this step runs the
@@ -840,6 +863,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             non_spec_token_indx=non_spec_token_indx,
             num_accepted_tokens=num_accepted_tokens,
             uniform_spec_sequence_length=uniform_spec_sequence_length,
+            is_spec_prefix_contiguous=is_spec_prefix_contiguous,
             write_pos_d=write_pos_d,
             is_flush_d=is_flush_d,
             replayssm_seq_lens_d=replayssm_seq_lens_d,
@@ -903,6 +927,11 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         elif m.num_prefills == 0:
             # Same as build(): padded sequences trail the spec decodes.
             spec_indices = blk_table[: m.num_spec_decodes, : self.num_spec + 1]
+        elif m.is_spec_prefix_contiguous:
+            spec_indices = blk_table[
+                : m.num_spec_decodes, : self.num_spec + 1
+            ].contiguous()
+            non_spec_indices = prefill_indices = blk_table[m.num_spec_decodes :, 0]
         else:
             spec_indices = blk_table[masks, : self.num_spec + 1]
             non_spec_indices = prefill_indices = blk_table[~masks, 0]
