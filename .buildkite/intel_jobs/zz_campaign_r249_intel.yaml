@@ -1,0 +1,23 @@
+group: Campaign R249 Intel
+steps:
+- label: ":campaign: r249 intel gpu capability probe"
+  key: campaign-r249-intel-capability
+  timeout_in_minutes: 15
+  device: intel_gpu
+  agent_tags:
+    label: production
+    gpu: 1+
+    mem: 16+
+  no_plugin: true
+  working_dir: "."
+  source_file_dependencies:
+  - ".buildkite/intel_jobs/"
+  commands:
+    - >-
+      date -u; id; hostname;
+      lspci -nn | grep -i -E 'intel|vga|display' | head -20;
+      ls -l /dev/dri 2>/dev/null;
+      xpu-smi discovery -l 2>&1 | head -80;
+      sycl-ls 2>&1 | head -40;
+      nvidia-smi -L 2>&1 | head -5;
+      echo R249_END
