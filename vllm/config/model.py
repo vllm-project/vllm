@@ -104,6 +104,7 @@ TokenizerMode = Literal[
     "mistral",
     "deepseek_v32",
     "deepseek_v4",
+    "ergo",
     "inkling",
     "kimi_k3",
     "cohere",
@@ -195,6 +196,8 @@ class ModelConfig:
     - "deepseek_v32" will always use the tokenizer from `deepseek_v32`.
     - "deepseek_v4" will always use the tokenizer from `deepseek_v4`.
     - "deepseek_v41" will use the DeepSeek V4.1 prompt encoder.
+    - "ergo" uses the SentencePiece Ergo tokenizer and its native chat
+      encoder; selected automatically for `ErgoForCausalLM`.
     - "kimi_k3" requires a tokenizer with native Kimi K3 XTML chat encoding.
       It rejects the generic Hugging Face Jinja fallback.
     - "glm5_next" uses the "hf" tokenizer and renderer on the Python frontend;
@@ -831,6 +834,8 @@ class ModelConfig:
                 self.tokenizer_mode = "deepseek_v4"
             elif arch == "DeepseekV41ForCausalLM":
                 self.tokenizer_mode = "deepseek_v41"
+            elif arch == "ErgoForCausalLM":
+                self.tokenizer_mode = "ergo"
             elif arch in (
                 "InklingForCausalLM",
                 "InklingForConditionalGeneration",

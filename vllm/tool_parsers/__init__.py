@@ -54,6 +54,10 @@ _TOOL_PARSERS_TO_REGISTER = {
         "cohere_command_tool_parser",
         "CohereCommand4ToolParser",
     ),
+    "ergo": (
+        "ergo_engine_tool_parser",
+        "ErgoEngineToolParser",
+    ),
     "ernie45": (
         "ernie45_tool_parser",
         "Ernie45ToolParser",

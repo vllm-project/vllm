@@ -162,7 +162,7 @@ class AnthropicTool(BaseModel):
         if not isinstance(v, dict):
             raise ValueError("input_schema must be a dictionary")
         if "type" not in v:
-            v["type"] = "object"  # Default to object type
+            v = {"type": "object", **v}  # Default to object type first
         return v
 
 

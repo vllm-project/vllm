@@ -8,6 +8,7 @@ pub(crate) mod error;
 mod arguments;
 mod deepseek_dsml;
 pub(crate) mod deepseek_json;
+pub(crate) mod fix_arg_types;
 mod glm_xml;
 mod hy;
 pub(crate) mod json;
@@ -41,7 +42,10 @@ pub use mimo::MiMoToolParser;
 pub use minimax_m2::MinimaxM2ToolParser;
 pub use minimax_m3::MinimaxM3ToolParser;
 pub use mistral::MistralToolParser;
-pub(crate) use parameters::{ToolSchemas, convert_integer_text, convert_number_text};
+pub(crate) use parameters::{
+    ToolSchemas, convert_integer_text, convert_number_text, convert_whole_number_text,
+    try_convert_boolean,
+};
 pub use qwen_coder::Qwen3CoderToolParser;
 pub use seed_oss::SeedOssToolParser;
 use serde::{Deserialize, Serialize};

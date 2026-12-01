@@ -30,6 +30,7 @@ from vllm.model_executor.layers.quantization.utils.mxfp6_utils import (
     quant_dequant_mxfp6,
 )
 from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+    mxfp8_e4m3_quant_dequant,
     mxfp8_e4m3_quantize,
     xpu_mxfp8_quantize,
 )
@@ -424,6 +425,21 @@ def _mxfp8_e4m3_quantize(
     return mxfp8_e4m3_quantize(A, is_sf_swizzled_layout, mx_alignment)
 
 
+def _mxfp8_e4m3_quant_dequant(
+    A: torch.Tensor,
+    A_scale: torch.Tensor | None,
+    per_act_token_quant: bool,
+    block_shape: list[int] | None = None,
+) -> torch.Tensor:
+    """Round BF16 `A` to MXFP8 values (E4M3, one UE8M0 scale per 32 along the
+    last dim, scale = amax / 448 rounded up to a power of two), returned in
+    BF16."""
+    assert A_scale is None and not per_act_token_quant
+    assert block_shape is None or block_shape == [1, 32]
+    assert A.dtype == torch.bfloat16
+    return mxfp8_e4m3_quant_dequant(A)
+
+
 def _mxfp6_e3m2_quantize(
     A: torch.Tensor,
     A_scale: torch.Tensor | None,
@@ -639,9 +655,9 @@ def moe_kernel_quantize_input(
         # TODO: `quant_dtype == "mxfp8"` is ambiguous,
         # should be fp8_e4m3. OCP MX also defines `fp8_e5m2`.
         if not current_platform.is_xpu() and quantization_emulation:
-            raise NotImplementedError(
-                "moe_kernel_quantize_input does not support quant_dtype='mxfp8' MOE "
-                "quantization emulation. Please open an issue."
+            return (
+                _mxfp8_e4m3_quant_dequant(A, A_scale, per_act_token_quant, block_shape),
+                None,
             )
         # Non-swizzled (M, K/32) uint8 UE8M0 scales; deepgemm_moe_permute packs
         # them for DeepGEMM, TRTLLM takes them as-is.

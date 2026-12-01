@@ -5,6 +5,7 @@
 
 mod beam;
 mod combined;
+mod ergo;
 mod gemma4;
 mod hf;
 mod hy;
@@ -14,6 +15,7 @@ mod muse;
 
 pub use beam::BeamUnifiedParser;
 pub use combined::CombinedParser;
+pub use ergo::ErgoUnifiedParser;
 pub use gemma4::Gemma4UnifiedParser;
 pub use hf::{HfPosition, HfTemplateError, HfUnifiedParser, ResponseTemplate};
 pub use hy::{HyV3UnifiedParser, HyV4UnifiedParser};
