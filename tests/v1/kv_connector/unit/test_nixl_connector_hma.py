@@ -1850,6 +1850,31 @@ def test_mamba_checkpoint_cut(num_tokens, expected, push):
 
 
 @pytest.mark.cpu_test
+@pytest.mark.parametrize("push", [False, True], ids=["pull", "push"])
+@pytest.mark.parametrize(
+    "limit,num_tokens,expected",
+    [(None, 50, 48), (1, 50, 48), (0, 50, 49), (0, 49, 48)],
+    ids=["no_limit", "within_limit", "past_limit", "n1_is_checkpoint"],
+)
+def test_mamba_checkpoint_cut_limit(limit, num_tokens, expected, push):
+    """`max_mamba_checkpoint_backoff` bounds how many tokens P and D widen the
+    backoff by to reach a Mamba checkpoint; past it both cut at the plain
+    backoff, so D recomputes no more than that."""
+    make = make_nixl_push_scheduler if push else make_nixl_scheduler
+    p_sched, d_sched = make(has_mamba=True), make(has_mamba=True)
+    for sched in (p_sched, d_sched):
+        _bind_mamba_checkpoints(sched)
+        sched.max_mamba_checkpoint_backoff = limit
+
+    p_req = create_request(num_tokens=num_tokens, do_remote_decode=True)
+    p_sched.on_new_request(p_req)
+    assert p_req.num_prompt_tokens == expected
+
+    d_req = create_request(num_tokens=num_tokens, do_remote_prefill=True)
+    assert d_sched.get_num_new_matched_tokens(d_req, 0) == (expected, True)
+
+
+@pytest.mark.cpu_test
 @pytest.mark.parametrize(
     "remote_num_tokens,expected",
     [(48, 48), (32, 32), (49, 49), (50, 0)],

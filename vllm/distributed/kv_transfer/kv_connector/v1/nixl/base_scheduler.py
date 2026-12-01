@@ -175,6 +175,15 @@ class NixlBaseConnectorScheduler:
                 "kv_recompute_threshold", 64
             )
         )
+        # The most tokens `_num_prefill_backoff_tokens` widens the backoff by to
+        # reach a Mamba prefix-cache checkpoint (None: no limit). The decoder
+        # recomputes them inside its decode steps, so a model whose checkpoints
+        # sit a whole large block apart can bound that prefill. P and D must use
+        # the same value.
+        limit = vllm_config.kv_transfer_config.get_from_extra_config(
+            "max_mamba_checkpoint_backoff", None
+        )
+        self.max_mamba_checkpoint_backoff = None if limit is None else int(limit)
 
         # Bi-directional KV transfer feature supports KV block
         # transfers from D node to P node
@@ -430,7 +439,10 @@ class NixlBaseConnectorScheduler:
         checkpoint = self._kv_cache_manager.get_state_checkpoint_tokens(
             num_prompt_tokens - backoff + 1
         )
-        if checkpoint > 0:
+        limit = self.max_mamba_checkpoint_backoff
+        if checkpoint > 0 and (
+            limit is None or num_prompt_tokens - checkpoint - backoff <= limit
+        ):
             return num_prompt_tokens - checkpoint
         return backoff
 
