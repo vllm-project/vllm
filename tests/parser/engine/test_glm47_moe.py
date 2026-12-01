@@ -344,3 +344,65 @@ class TestStreamedToolArguments:
     )
     def test_no_value_extender_unless_open_value_is_last(self, raw_args):
         assert _glm47_arg_value_extender(raw_args) is None
+
+
+class TestMarkerInsideCodeIsQuotation:
+    """GLM emits its call marker as one ordinary-vocab token even inside a
+    code fence or span quoting the wire format; only prose positions are
+    calls."""
+
+    def _call(self, name="bash", key="command", value="true"):
+        lt, gt = chr(60), chr(62)
+        return (
+            TOOL_CALL_START
+            + name
+            + "\n"
+            + f"{lt}arg_key{gt}{key}{lt}/arg_key{gt}"
+            + f"{lt}arg_value{gt}{value}{lt}/arg_value{gt}"
+            + TOOL_CALL_END
+        )
+
+    def test_marker_inside_fenced_block_is_content(self, parser, mock_request):
+        text = (
+            THINK_END
+            + "Here it is:\n\n```text\n=== TRAP ===\nLine 1: the marker:\n"
+            + self._call()
+            + "\n=== END ===\n```\n"
+        )
+        result = parser.extract_tool_calls(text, mock_request)
+        content = result.content or ""
+
+        assert result.tool_calls == []
+        assert "Line 1: the marker:" in content
+        assert "bash" in content
+
+    def test_streaming_fenced_quotation_emits_no_call(self, mock_request):
+        parser = Glm47MoeParser(make_mock_tokenizer(VOCAB))
+        text = THINK_END + "Here:\n```text\n" + self._call() + "\n```\n"
+
+        assert _stream_arguments(parser, mock_request, _pieces(text, 7)) == ""
+
+    def test_marker_after_unmatched_backtick_is_content(self, parser, mock_request):
+        text = THINK_END + "the agent wrote: `" + self._call() + "\n"
+        result = parser.extract_tool_calls(text, mock_request)
+
+        assert result.tool_calls == []
+        assert "bash" in (result.content or "")
+
+    def test_call_after_prose_still_parses(self, parser, mock_request):
+        text = THINK_END + "I'll check that now.\n" + self._call()
+        result = parser.extract_tool_calls(text, mock_request)
+
+        assert len(result.tool_calls) == 1
+        assert result.tool_calls[0].function.name == "bash"
+
+    def test_call_at_response_start_still_parses(self, parser, mock_request):
+        result = parser.extract_tool_calls(THINK_END + self._call(), mock_request)
+
+        assert len(result.tool_calls) == 1
+
+    def test_call_after_balanced_inline_code_parses(self, parser, mock_request):
+        text = THINK_END + "Run `od -c` and then:\n" + self._call()
+        result = parser.extract_tool_calls(text, mock_request)
+
+        assert len(result.tool_calls) == 1

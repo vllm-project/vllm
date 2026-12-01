@@ -138,6 +138,14 @@ class ParserEngineConfig:
     # Reject tool calls whose names are absent from the request tools.
     validate_tool_names: bool = False
 
+    # Recognize a tool-opening terminal only outside markdown code (an open
+    # fenced block or inline backtick span). GLM emits its call marker as one
+    # ordinary-vocab token even when quoting the wire format inside code, so
+    # the spelling cannot distinguish a call from a quotation; in code
+    # context the marker is literal text. Opt-in: configs that leave this
+    # False are unchanged.
+    tool_start_requires_prose: bool = False
+
     def __post_init__(self) -> None:
         if self.arg_value_extender is not None and (
             self.arg_converter is None or not self.stream_arg_deltas

@@ -222,6 +222,17 @@ class StreamingParserEngine:
         self._in_skipped_tool_span = False
         self._reset_args_state()
         self._reset_json_collection_state()
+        self._reset_code_context()
+
+    def _reset_code_context(self) -> None:
+        # Markdown code context for `tool_start_requires_prose`: the open
+        # fenced block's backtick-run length, the open inline span's run
+        # length, and whether only whitespace has been seen since the last
+        # newline. Tracked from plain-state text only and reset at
+        # reasoning/content boundaries (each block is its own document).
+        self._md_fence_len = 0
+        self._md_inline_len = 0
+        self._md_at_line_start = True
 
     def feed(
         self,
@@ -424,6 +435,18 @@ class StreamingParserEngine:
                 self._in_skipped_tool_span = False
             return self._emit_for_state(value, token_count)
 
+        # A tool-opening terminal inside markdown code is a quotation, not a
+        # call: the model emits the same token for both, so only the code
+        # context distinguishes them. Emit the marker as literal text.
+        if (
+            self.config.tool_start_requires_prose
+            and self.state in self._PLAIN_STATES
+            and transition.next_state in self._TOOL_STATES
+            and (self._md_fence_len or self._md_inline_len)
+        ):
+            literal = value or self.config.terminal_literal(terminal) or ""
+            return self._emit_for_state(literal, token_count)
+
         if self.skip_reasoning_parsing and terminal in self._reasoning_markup_terminals:
             return self._emit_for_state(value, token_count)
 
@@ -484,7 +507,49 @@ class StreamingParserEngine:
 
         return self._apply_transition(transition, value, token_count)
 
+    def _track_code_context(self, text: str) -> None:
+        """Update markdown code state from plain-state text.
+
+        A fenced block opens with a backtick run of 3+ at line start and
+        closes at line start with a run at least as long; elsewhere a
+        backtick run opens an inline span that the next equal-length run
+        closes. Inline spans reset at a newline so an unclosed one cannot
+        outlive its line and hide a real call.
+        """
+        i = 0
+        n = len(text)
+        while i < n:
+            c = text[i]
+            if c == "\n":
+                self._md_inline_len = 0
+                self._md_at_line_start = True
+                i += 1
+                continue
+            if c == "`":
+                j = i
+                while j < n and text[j] == "`":
+                    j += 1
+                run = j - i
+                if self._md_fence_len:
+                    if self._md_at_line_start and run >= self._md_fence_len:
+                        self._md_fence_len = 0
+                elif self._md_at_line_start and run >= 3:
+                    self._md_fence_len = run
+                elif self._md_inline_len:
+                    if run == self._md_inline_len:
+                        self._md_inline_len = 0
+                else:
+                    self._md_inline_len = run
+                self._md_at_line_start = False
+                i = j
+                continue
+            if c not in " \t":
+                self._md_at_line_start = False
+            i += 1
+
     def _emit_for_state(self, text: str, token_count: int = 0) -> list[SemanticEvent]:
+        if self.config.tool_start_requires_prose and self.state in self._PLAIN_STATES:
+            self._track_code_context(text)
         if self.state == ParserState.MESSAGE_HEADER:
             self._message_header_buffer += text
             self._message_header_token_count += token_count
@@ -529,6 +594,16 @@ class StreamingParserEngine:
         previous_state = self.state
         message_header = ""
         message_header_token_count = 0
+
+        # Reasoning and content are separate markdown documents: a fence left
+        # open in one must not hide (or reveal) a call in the other.
+        if (
+            self.config.tool_start_requires_prose
+            and previous_state in self._PLAIN_STATES
+            and transition.next_state in self._PLAIN_STATES
+            and previous_state is not transition.next_state
+        ):
+            self._reset_code_context()
 
         if (
             self.state == ParserState.TOOL_ARGS
