@@ -59,6 +59,7 @@ from vllm.v1.kv_offload.base import (
     ReqContext,
     RequestOffloadingContext,
     ScheduleEndContext,
+    StepEndContext,
     StepResult,
     StoreTrigger,
     TierFilter,
@@ -188,8 +189,8 @@ class _ManagerResults:
     events: list[OffloadingEvent] = field(default_factory=list)
     stats: OffloadingConnectorStats | None = None
     # Whether take_events() / get_stats() has drained every StepResult so far,
-    # or the step that followed has ended, so what is left predates it. A
-    # reader that sees True asks the manager for a new one first.
+    # or a schedule() has run since, so what is left predates it. A reader
+    # that sees True asks the manager for a new one first.
     events_drained: bool = True
     stats_drained: bool = True
 
@@ -1595,9 +1596,9 @@ class OffloadingConnectorScheduler:
         self._current_batch_jobs_to_flush = set()
         self._current_batch_write_candidate_block_ids = set()
 
-        # Last manager call of the step, after every prepare_store and
+        # Last manager call of schedule(), after every prepare_store and
         # on_request_finished above. on_schedule_end is documented as running at
-        # the end of the step, and callers rely on that to bound the step's
+        # the end of schedule(), and callers rely on that to bound the step's
         # exclusive access to the manager.
         self._manager_results.pending = self.manager.on_schedule_end(
             schedule_end_context
@@ -1681,8 +1682,8 @@ class OffloadingConnectorScheduler:
             self._connector_stats.aggregate(transfer_stats)
 
         transfers: list[CompletedTransfer] = []
-        # Removed only after complete_transfers(): an unfrozen ReqContext reads
-        # its counters from _req_status.
+        # Removed only after on_step_end(): an unfrozen ReqContext reads its
+        # counters from _req_status.
         done_req_ids: list[ReqId] = []
         for job_id, count in meta.completed_jobs.items():
             assert count > 0
@@ -1764,7 +1765,9 @@ class OffloadingConnectorScheduler:
             if req_status.finished_signaled and not req_status.transfer_jobs:
                 done_req_ids.append(job_status.req_id)
 
-        self._manager_results.add(self.manager.complete_transfers(transfers))
+        self._manager_results.add(
+            self.manager.on_step_end(StepEndContext(transfers=transfers))
+        )
         for req_id in done_req_ids:
             self._remove_request(req_id)
 
@@ -1772,7 +1775,7 @@ class OffloadingConnectorScheduler:
         """Get a StepResult when the step reported no transfers, or its result
         was already drained."""
         with self._manager_locked():
-            self._manager_results.add(self.manager.complete_transfers(()))
+            self._manager_results.add(self.manager.on_step_end(StepEndContext()))
 
     def get_stats(self) -> OffloadingConnectorStats | None:
         stats: OffloadingConnectorStats | None = None
@@ -1936,7 +1939,7 @@ class OffloadingConnectorScheduler:
 
         # The reset can end the manager's pending work, e.g. by draining the
         # cascades in flight, so refresh the flag has_pending_push_work() reads.
-        self._manager_results.add(self.manager.complete_transfers(()))
+        self._manager_results.add(self.manager.on_step_end(StepEndContext()))
 
     def shutdown(self) -> None:
         self.manager.shutdown()

@@ -17,6 +17,7 @@ from vllm.v1.kv_offload.base import (
     OffloadKey,
     PrepareStoreOutput,
     ReqContext,
+    StepEndContext,
     StoreTrigger,
     make_offload_key,
 )
@@ -174,14 +175,16 @@ def test_cpu_stored_event_carries_request_context():
     assert event.req_context is req_context
 
 
-def test_complete_transfers_reports_the_stored_events_and_stats():
+def test_on_step_end_reports_the_stored_events_and_stats():
     manager = CPUOffloadingManager(num_chunks=2, enable_events=True)
     req_context = make_req_context("writer")
     keys = to_keys([1])
     manager.prepare_store(keys, req_context, trigger=StoreTrigger.ON_COMPUTE)
 
-    result = manager.complete_transfers(
-        [CompletedTransfer(keys, req_context, trigger=StoreTrigger.ON_COMPUTE)]
+    result = manager.on_step_end(
+        StepEndContext(
+            [CompletedTransfer(keys, req_context, trigger=StoreTrigger.ON_COMPUTE)]
+        )
     )
 
     assert manager.lookup(keys[0], req_context) == LookupResult.HIT
@@ -190,7 +193,34 @@ def test_complete_transfers_reports_the_stored_events_and_stats():
     assert not event.removed
     assert result.stats is not None
     assert not result.pending
-    assert manager.complete_transfers(()).events == []
+    assert manager.on_step_end(StepEndContext()).events == []
+
+
+def test_on_step_end_completes_loads_and_failed_stores():
+    manager = make_cpu_manager(num_chunks=4)
+    loaded, failed = to_keys([1]), to_keys([2])
+    manager.prepare_store(loaded, _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE)
+    manager.complete_store(loaded, _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE)
+    manager.prepare_load(loaded, _EMPTY_REQ_CTX)
+    manager.prepare_store(failed, _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE)
+    check_split_usage_stats(manager, write=0.25, read=0.25, total=0.5)
+
+    manager.on_step_end(
+        StepEndContext(
+            [
+                CompletedTransfer(loaded, _EMPTY_REQ_CTX, trigger=None),
+                CompletedTransfer(
+                    failed,
+                    _EMPTY_REQ_CTX,
+                    trigger=StoreTrigger.ON_COMPUTE,
+                    success=False,
+                ),
+            ]
+        )
+    )
+
+    check_split_usage_stats(manager, write=0.0, read=0.0, total=0.0)
+    assert manager.lookup(failed[0], _EMPTY_REQ_CTX) is LookupResult.MISS
 
 
 def test_cpu_eviction_removed_precedes_stored():

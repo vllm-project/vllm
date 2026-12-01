@@ -33,7 +33,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
 )
 from vllm.logger import init_logger
 from vllm.v1.kv_offload.base import (
-    CompletedTransfer,
     ConfigInfoMapping,
     LoadStoreSpec,
     LookupResult,
@@ -45,6 +44,7 @@ from vllm.v1.kv_offload.base import (
     ReqContext,
     RequestOffloadingContext,
     ScheduleEndContext,
+    StepEndContext,
     StepResult,
     StoreTrigger,
 )
@@ -127,7 +127,7 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
     """CPUOffloadingManager with a primary/secondary transfer interface.
 
     The inherited prepare_store/complete_store/prepare_load/complete_load are the
-    GPU-facing OffloadingManager interface. These aliases expose the same operations
+    GPU-facing operations. These aliases expose the same operations
     from the secondary tier perspective, where read/write refers to secondary
     accessing primary. This avoids confusion when reading TieringOffloadingManager
     code (e.g. calling prepare_load inside a cascade/store path would be misleading).
@@ -968,7 +968,6 @@ class TieringOffloadingManager(OffloadingManager):
         """
         return self.primary_tier.prepare_load(keys, req_context)
 
-    @override
     def complete_load(self, keys: Collection[OffloadKey], req_context: ReqContext):
         """Mark chunks as done loading from primary tier to GPU.
 
@@ -1113,7 +1112,6 @@ class TieringOffloadingManager(OffloadingManager):
             )
             self._maybe_finalize_request(req_id)
 
-    @override
     def complete_store(
         self,
         keys: Collection[OffloadKey],
@@ -1267,8 +1265,17 @@ class TieringOffloadingManager(OffloadingManager):
         del self._req_state[req_id]
 
     @override
-    def complete_transfers(self, transfers: Sequence[CompletedTransfer]) -> StepResult:
-        super().complete_transfers(transfers)
+    def on_step_end(self, context: StepEndContext) -> StepResult:
+        for transfer in context.transfers:
+            if transfer.trigger is None:
+                self.complete_load(transfer.keys, transfer.req_context)
+            else:
+                self.complete_store(
+                    transfer.keys,
+                    transfer.req_context,
+                    trigger=transfer.trigger,
+                    success=transfer.success,
+                )
         return StepResult(
             pending=self.has_pending_work(),
             events=list(self.take_events()),

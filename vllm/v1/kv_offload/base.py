@@ -241,8 +241,16 @@ class CompletedTransfer:
 
 
 @dataclass(frozen=True, slots=True)
+class StepEndContext:
+    """Completion info passed to on_step_end()."""
+
+    # The jobs workers finished since the previous call, in report order.
+    transfers: Sequence[CompletedTransfer] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class StepResult:
-    """What complete_transfers() reports to the connector."""
+    """What on_step_end() reports to the connector."""
 
     # Whether the engine must keep stepping with no requests scheduled.
     pending: bool = False
@@ -264,15 +272,11 @@ The class provides the following primitives:
         The given blocks will be protected from eviction.
         This function returns a LoadSpec which encapsulates
         information required for performing the load.
-    complete_load() - mark blocks which were previously prepared to be
-        loaded as done loading. This is to re-allow their eviction.
     prepare_store() - prepare the given blocks to be written.
         Returns a StoreSpec encapsulating offloading information,
         as well as a list of blocks that were evicted as a result.
-    complete_store() - marks a previous store as completed.
-        Following this call, the given blocks will become loadable.
-    complete_transfers() - completes the step's finished loads and stores,
-        and returns the manager's pending work, events and stats.
+    on_step_end() - completes the loads and stores workers finished, and
+        returns the manager's pending work, events and stats.
 
 Exclusion:
     lock is a context manager guarding a manager's whole state subtree: the
@@ -425,7 +429,7 @@ class OffloadingManager(ABC):
     ) -> LoadStoreSpec:
         """Prepare the given blocks to be read.
         The given blocks will be protected from eviction until
-        complete_load is called.
+        on_step_end() completes the load.
         It assumes all given blocks are offloaded.
 
         Args:
@@ -439,16 +443,6 @@ class OffloadingManager(ABC):
         """
         pass
 
-    def complete_load(self, keys: Collection[OffloadKey], req_context: ReqContext):
-        """Marks previous blocks that were prepared to load as done loading.
-
-        Args:
-            keys: the keys identifying the blocks.
-            req_context: per-request context (e.g. kv_transfer_params).
-
-        """
-        return
-
     @abstractmethod
     def prepare_store(
         self,
@@ -459,7 +453,7 @@ class OffloadingManager(ABC):
     ) -> PrepareStoreOutput | None:
         """Prepare the given blocks to be offloaded.
         The given blocks will be protected from eviction until
-        complete_store is called.
+        on_step_end() completes the store.
 
         Args:
             keys: the keys identifying the blocks.
@@ -476,28 +470,6 @@ class OffloadingManager(ABC):
 
         """
         pass
-
-    def complete_store(
-        self,
-        keys: Collection[OffloadKey],
-        req_context: ReqContext,
-        *,
-        trigger: StoreTrigger,
-        success: bool = True,
-    ):
-        """Marks blocks which were previously prepared to be stored, as stored.
-        Following this call, the blocks become loadable.
-        If success is False, blocks that were not marked as stored will be
-        removed.
-
-        Args:
-            keys: the keys identifying the blocks.
-            req_context: per-request context (e.g. kv_transfer_params).
-            trigger: the trigger given to the matching prepare_store.
-            success: whether the blocks were stored successfully.
-
-        """
-        return
 
     @abstractmethod
     def on_new_request(self, req_context: ReqContext) -> RequestOffloadingContext:
@@ -517,8 +489,8 @@ class OffloadingManager(ABC):
 
         By the time this is called, the scheduler will issue no more
         submit-side calls for this request, such as prepare_store() and
-        prepare_load(). Completion callbacks for already-submitted transfers
-        (complete_store() and complete_load()) may still arrive afterward.
+        prepare_load(). on_step_end() may still complete transfers already
+        submitted for it afterward.
 
         This hook does NOT imply the data has been persisted. Asynchronous
         transfers already submitted for this request may still be in flight.
@@ -532,43 +504,36 @@ class OffloadingManager(ABC):
         """
         return
 
-    def complete_transfers(self, transfers: Sequence[CompletedTransfer]) -> StepResult:
+    @abstractmethod
+    def on_step_end(self, context: StepEndContext) -> StepResult:
         """Complete the transfers workers finished since the previous call.
 
-        The connector calls this when workers report finished jobs, and with no
-        transfers when it needs a newer result, such as on a step whose output
-        carried none. The default passes each transfer to complete_load() or
-        complete_store().
+        A completed load re-allows eviction of its blocks. A completed store
+        makes its blocks loadable, or removes the ones not stored if it failed.
+
+        The connector calls this after each worker report. It also calls it
+        with no transfers when it needs a newer result: on a step whose output
+        carried no report, and outside a step, such as on a cache reset.
 
         A tier manager reports only events for storage state it owns. A
         composing manager may aggregate child event streams, but should not
         synthesize events on behalf of a child tier.
 
         Args:
-            transfers: the finished jobs, in the order workers reported them.
+            context: the transfers to complete.
 
         Returns:
             The pending work, events and stats that follow these completions.
 
         """
-        for transfer in transfers:
-            if transfer.trigger is None:
-                self.complete_load(transfer.keys, transfer.req_context)
-            else:
-                self.complete_store(
-                    transfer.keys,
-                    transfer.req_context,
-                    trigger=transfer.trigger,
-                    success=transfer.success,
-                )
-        return StepResult()
+        pass
 
     def on_schedule_end(self, context: ScheduleEndContext) -> bool:
-        """Called once at the end of each scheduler step.
+        """Called once at the end of each schedule().
 
-        This is the last manager call of a step: every lookup(), prepare_load(),
-        prepare_store() and on_request_finished() for the step has already been
-        issued.
+        This is the last manager call of schedule(): every lookup(),
+        prepare_load(), prepare_store() and on_request_finished() for the step
+        has already been issued.
 
         Managers may override this to flush deferred work accumulated
         during the step (e.g., batched promotions).

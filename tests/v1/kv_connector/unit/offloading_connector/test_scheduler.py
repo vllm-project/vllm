@@ -22,6 +22,7 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
     generate_store_output,
     make_kv_cache_group,
     mamba_layer,
+    record_transfers,
     sliding_window_layer,
     to_keys,
 )
@@ -118,6 +119,7 @@ from vllm.v1.kv_offload.base import (
     OffloadPolicy,
     ReqContext,
     RequestOffloadingContext,
+    StepEndContext,
     StepResult,
     StoreTrigger,
     get_offload_block_hash,
@@ -1539,6 +1541,7 @@ def test_pending_attention_outside_hit_keeps_shared_prefix_junction():
     ready = [keys[0][0], keys[0][1], keys[1][0], keys[1][2], keys[2][0], keys[2][1]]
     pending = [keys[0][2]]
     manager = spec.get_manager()
+    assert isinstance(manager, CPUOffloadingManager)
     producer = ReqContext("producer")
     assert (
         manager.prepare_store(ready, producer, trigger=StoreTrigger.ON_COMPUTE)
@@ -1575,6 +1578,7 @@ def test_unconfirmed_attention_does_not_register_junction():
     pending = [make_offload_key(first_hash, 0)]
     ready = [make_offload_key(first_hash, 1)]
     manager = spec.get_manager()
+    assert isinstance(manager, CPUOffloadingManager)
     producer = ReqContext("producer")
     assert (
         manager.prepare_store(pending, producer, trigger=StoreTrigger.ON_COMPUTE)
@@ -2343,6 +2347,7 @@ def test_partial_lookup_keeps_tail_below_longer_attention_prefix(
     pending_boundary = 16 if expected_hit < 16 else 32
     pending_key = make_offload_key(request.block_hashes[pending_boundary // 4 - 1], 0)
     ready_keys = [key for key in keys if not pending_anchor or key != pending_key]
+    assert isinstance(scheduler.manager, CPUOffloadingManager)
     store = scheduler.manager.prepare_store(
         ready_keys, context, trigger=StoreTrigger.ON_COMPUTE
     )
@@ -2526,13 +2531,13 @@ def _store_in_flight(scheduler) -> set[int]:
 def _report_raw_events(manager: MagicMock, raw_events: list[OffloadingEvent]) -> None:
     """Make the mocked manager report, and clear, raw_events in each StepResult."""
 
-    def complete_transfers(transfers):
-        OffloadingManager.complete_transfers(manager, transfers)
+    def on_step_end(context: StepEndContext) -> StepResult:
+        record_transfers(manager, context)
         events = list(raw_events)
         raw_events.clear()
         return StepResult(events=events)
 
-    manager.complete_transfers.side_effect = complete_transfers
+    manager.on_step_end.side_effect = on_step_end
 
 
 def _report_jobs(scheduler, output, job_ids: set[int]) -> None:
@@ -2634,11 +2639,11 @@ def test_cascade_from_the_last_store_keeps_engine_stepping():
         stored = _store_in_flight(scheduler)
         output = scheduler.schedule()
         with patch.object(
-            manager, "complete_transfers", wraps=manager.complete_transfers
-        ) as complete_transfers:
+            manager, "on_step_end", wraps=manager.on_step_end
+        ) as on_step_end:
             _report_jobs(scheduler, output, stored)
-        [(transfers,)] = [c.args for c in complete_transfers.call_args_list]
-        assert len(transfers) == len(stored)
+        [(context,)] = [c.args for c in on_step_end.call_args_list]
+        assert len(context.transfers) == len(stored)
         assert manager.has_pending_work()
         assert scheduler.has_requests()
 
@@ -3140,8 +3145,8 @@ def test_has_pending_push_work_follows_the_manager_report(request_runner):
     runner.scheduler.schedule()
     assert scheduler.has_pending_push_work() is False
 
-    runner.manager.complete_transfers.side_effect = None
-    runner.manager.complete_transfers.return_value = StepResult(pending=True)
+    runner.manager.on_step_end.side_effect = None
+    runner.manager.on_step_end.return_value = StepResult(pending=True)
     scheduler.update_connector_output(KVConnectorOutput())
     entered = lock.__enter__.call_count
     assert scheduler.has_pending_push_work() is True
@@ -3157,12 +3162,12 @@ def test_results_reported_before_a_read_add_up(request_runner):
         async_scheduling=False,
     )
     scheduler = runner.connector_scheduler
-    runner.manager.complete_transfers.side_effect = None
+    runner.manager.on_step_end.side_effect = None
     for i in range(2):
         stats = OffloadingConnectorStats()
         stats.increase_counter(_ConnectorMetricName.ALLOCATION_FAILURE)
         key = make_offload_key(bytes([i]) * 32, 0)
-        runner.manager.complete_transfers.return_value = StepResult(
+        runner.manager.on_step_end.return_value = StepResult(
             events=[OffloadingEvent(keys=[key], medium=Medium.CPU, removed=True)],
             stats=stats,
         )
@@ -3172,7 +3177,7 @@ def test_results_reported_before_a_read_add_up(request_runner):
     reported = scheduler.get_stats()
     assert reported is not None
     assert reported.reduce()[_ConnectorMetricName.ALLOCATION_FAILURE] == 2
-    assert runner.manager.complete_transfers.call_count == 2
+    assert runner.manager.on_step_end.call_count == 2
 
 
 def test_step_without_transfers_asks_the_manager_once(request_runner):
@@ -3187,8 +3192,8 @@ def test_step_without_transfers_asks_the_manager_once(request_runner):
     key = make_offload_key(b"\x01" * 32, 0)
     stats = OffloadingConnectorStats()
     stats.increase_counter(_ConnectorMetricName.ALLOCATION_FAILURE)
-    runner.manager.complete_transfers.side_effect = None
-    runner.manager.complete_transfers.return_value = StepResult(
+    runner.manager.on_step_end.side_effect = None
+    runner.manager.on_step_end.return_value = StepResult(
         events=[OffloadingEvent(keys=[key], medium=Medium.CPU, removed=True)],
         stats=stats,
     )
@@ -3196,39 +3201,38 @@ def test_step_without_transfers_asks_the_manager_once(request_runner):
     reported = scheduler.get_stats()
     events = list(scheduler.take_events())
 
-    runner.manager.complete_transfers.assert_called_once_with(())
+    runner.manager.on_step_end.assert_called_once_with(StepEndContext())
     assert reported is not None
     assert reported.reduce()[_ConnectorMetricName.ALLOCATION_FAILURE] == 1
     assert [type(event) for event in events] == [BlockRemoved]
-    runner.manager.complete_transfers.return_value = StepResult()
+    runner.manager.on_step_end.return_value = StepResult()
     assert list(scheduler.take_events()) == []
-    assert runner.manager.complete_transfers.call_count == 2
+    assert runner.manager.on_step_end.call_count == 2
 
 
 def test_step_after_an_event_drain_asks_the_manager_again(request_runner):
-    """A take_events() between steps, as an idle event drain makes, does not
-    leave the next step's get_stats() with a result from before its schedule().
-    """
+    """A take_events() between steps does not leave the next step's
+    get_stats() with a result from before its schedule()."""
     runner = request_runner(
         block_size=4,
         num_gpu_blocks=10,
         async_scheduling=False,
     )
     scheduler = runner.connector_scheduler
-    runner.manager.complete_transfers.side_effect = None
-    runner.manager.complete_transfers.return_value = StepResult()
+    runner.manager.on_step_end.side_effect = None
+    runner.manager.on_step_end.return_value = StepResult()
     assert list(scheduler.take_events()) == []
 
     stats = OffloadingConnectorStats()
     stats.increase_counter(_ConnectorMetricName.ALLOCATION_FAILURE)
-    runner.manager.complete_transfers.return_value = StepResult(stats=stats)
+    runner.manager.on_step_end.return_value = StepResult(stats=stats)
     runner.scheduler.schedule()
     reported = scheduler.get_stats()
     assert list(scheduler.take_events()) == []
 
     assert reported is not None
     assert reported.reduce().get(_ConnectorMetricName.ALLOCATION_FAILURE) == 1
-    assert runner.manager.complete_transfers.call_count == 2
+    assert runner.manager.on_step_end.call_count == 2
 
 
 def test_scheduler_reports_lookup_async_delay_on_resolve(request_runner):
