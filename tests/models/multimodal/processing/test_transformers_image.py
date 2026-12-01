@@ -278,35 +278,15 @@ def test_spliced_prompt_matches_hf_expansion(model_id, prompt):
     assert result["prompt_token_ids"] == hf_ids
 
 
-def test_nested_image_fields_split_per_image():
-    """Idefics3 returns image fields with a leading batch dimension, putting the rows
-    belonging to each image one dimension further in. Slicing the batch dimension
-    instead handed the first image every row and the second an empty tensor."""
-    model_id = "HuggingFaceTB/SmolVLM-256M-Instruct"
-    mm_processor = MULTIMODAL_REGISTRY.create_processor(
-        ModelConfig(model=model_id, model_impl="transformers")
-    )
-    image = ImageAsset("cherry_blossom").pil_image
-    result = mm_processor(
-        prompt="<image> and <image>",
-        mm_items=mm_processor.info.parse_mm_data({"image": [image, image]}),
-        hf_processor_mm_kwargs={},
-    )
-
-    items = result["mm_kwargs"]["image"]
-    assert len(items) == 2
-    for item in items:
-        assert item is not None
-        pixel_values = item["pixel_values"].data
-        num_image_patches = item["num_image_patches"].data
-        assert isinstance(pixel_values, torch.Tensor)
-        assert isinstance(num_image_patches, torch.Tensor)
-        assert pixel_values.shape[1] == int(num_image_patches)
-
-
 @pytest.mark.parametrize(
     ("model_id", "image_sizes", "shapes"),
     [
+        # Idefics3 nests the rows of each image under a batch dimension
+        (
+            "HuggingFaceTB/SmolVLM-256M-Instruct",
+            [(100, 120), (130, 100)],
+            {"pixel_values": [(1, 17, 3, 512, 512), (1, 17, 3, 512, 512)]},
+        ),
         # Molmo2: one grid per image and one pooling row per image token, beside a
         # row per crop. Two two-crop images make the grids' 4 columns match 4 crops
         (
