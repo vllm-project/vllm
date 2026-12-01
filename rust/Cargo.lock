@@ -5681,6 +5681,7 @@ dependencies = [
  "image",
  "itertools 0.14.0",
  "llm-multimodal",
+ "memchr",
  "minijinja",
  "minijinja-contrib",
  "ndarray",
