@@ -1,0 +1,38 @@
+group: Intel
+steps:
+  - label: ":campaign: a1296-gpu-probe"
+    key: a1296-gpu-probe
+    device: intel_gpu
+    agent_tags:
+      label: production
+      gpu: 1+
+      mem: 16+
+    no_plugin: true
+    timeout_in_minutes: 45
+    source_file_dependencies:
+      - .buildkite/intel_jobs/campaign_a1296.yaml
+    commands:
+      - |-
+        set +e
+        echo A1296BEGIN
+        date -u
+        id
+        hostname
+        nproc
+        ls -l /dev/dri 2>&1 || true
+        ls -l /dev/dri/by-path 2>&1 || true
+        lspci -nn 2>/dev/null | grep -Ei 'nvidia|intel' || true
+        if command -v sycl-ls >/dev/null 2>&1; then echo "--- sycl-ls"; sycl-ls 2>&1 | head -60; else echo "sycl-ls: absent"; fi
+        if command -v xpu-smi >/dev/null 2>&1; then echo "--- xpu-smi discovery"; xpu-smi discovery 2>&1 | head -120; else echo "xpu-smi: absent"; fi
+        if command -v nvidia-smi >/dev/null 2>&1; then echo "--- nvidia-smi -L"; nvidia-smi -L 2>&1; echo "--- nvidia-smi query"; nvidia-smi --query-gpu=index,uuid,name,memory.total --format=csv,noheader 2>&1; else echo "nvidia-smi: absent"; fi
+        T0=$(date +%s)
+        sleep 240
+        echo A1296MID
+        date -u
+        ls -l /dev/dri 2>&1 || true
+        if command -v sycl-ls >/dev/null 2>&1; then echo "--- sycl-ls"; sycl-ls 2>&1 | head -60; else echo "sycl-ls: absent"; fi
+        if command -v xpu-smi >/dev/null 2>&1; then echo "--- xpu-smi discovery"; xpu-smi discovery 2>&1 | head -120; else echo "xpu-smi: absent"; fi
+        if command -v nvidia-smi >/dev/null 2>&1; then echo "--- nvidia-smi -L"; nvidia-smi -L 2>&1; echo "--- nvidia-smi query"; nvidia-smi --query-gpu=index,uuid,name,memory.total --format=csv,noheader 2>&1; else echo "nvidia-smi: absent"; fi
+        echo held=$(($(date +%s)-T0))
+        echo A1296END
+        exit 0
