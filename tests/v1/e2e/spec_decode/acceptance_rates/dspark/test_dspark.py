@@ -5,12 +5,54 @@ from dataclasses import dataclass
 
 import pytest
 
-from vllm.config import CompilationConfig
+from vllm import SamplingParams
+from vllm.config import CompilationConfig, CUDAGraphMode
 from vllm.platforms import current_platform
+from vllm.v1.worker.gpu.spec_decode.dflash import speculator as dflash
 
 from ...utils import assert_spec_decode_metrics, evaluate_llm_for_gsm8k
 
 REGRESSION_TOLERANCE = 0.95
+
+
+def test_dspark_replays_scheduled_width_as_batch_shrinks(vllm_runner, monkeypatch):
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    with vllm_runner(
+        QWEN3_DSPARK_DEEPSPEC.model,
+        max_model_len=256,
+        max_num_seqs=2,
+        max_num_batched_tokens=256,
+        enable_chunked_prefill=True,
+        enable_flashinfer_autotune=False,
+        enable_prefix_caching=False,
+        compilation_config=CompilationConfig(
+            cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+            decode_cudagraph_capture_request_sizes=[1, 2],
+        ),
+        speculative_config={
+            "method": "dspark",
+            "model": QWEN3_DSPARK_DEEPSPEC.draft_model,
+            "num_speculative_tokens": 3,
+            "num_speculative_tokens_per_batch_size": [(1, 1, 3), (2, 2, 1)],
+        },
+    ) as runner:
+        observed = set()
+        dispatch = dflash.dispatch_cg_and_sync_dp
+
+        def observe(manager, num_reqs, num_tokens, **kwargs):
+            desc, sync = dispatch(manager, num_reqs, num_tokens, **kwargs)
+            observed.add((num_reqs, desc.uniform_token_count, desc.cg_mode))
+            return desc, sync
+
+        monkeypatch.setattr(dflash, "dispatch_cg_and_sync_dp", observe)
+        lengths = [4, 16]
+        params = [
+            SamplingParams(temperature=0, max_tokens=n, ignore_eos=True)
+            for n in lengths
+        ]
+        results = runner.llm.generate(["One plus one is", "Count to ten"], params)
+        assert [len(r.outputs[0].token_ids) for r in results] == lengths
+        assert observed == {(2, 1, CUDAGraphMode.FULL), (1, 3, CUDAGraphMode.FULL)}
 
 
 @dataclass(frozen=True, slots=True)
