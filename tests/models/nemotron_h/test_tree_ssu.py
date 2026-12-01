@@ -43,6 +43,7 @@ from vllm.models.nemotron_h.nvidia.ops.cute_dsl.tree_ssu import (  # noqa: E402
     _TREE_SSU_KERNEL,
     TreeSelectiveStateUpdateKernel,
 )
+from vllm.platforms import current_platform  # noqa: E402
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID  # noqa: E402
 from vllm.v1.worker.gpu.spec_decode.treeflash.tree import (  # noqa: E402
     MAX_NUM_NODES,
@@ -240,7 +241,15 @@ def _assert_matches_chain(step: TreeStep, trees: list[tuple[int, ...]]) -> None:
             pytest.param(random_tree(seed, 12), seed, id=f"random12_{seed}")
             for seed in range(0, 13, 3)
         ),
-        pytest.param(random_tree(0, MAX_NUM_NODES), 30, id="random_max"),
+        pytest.param(
+            random_tree(0, MAX_NUM_NODES),
+            30,
+            id="random_max",
+            marks=pytest.mark.skipif(
+                current_platform.is_device_capability_family(120),
+                reason="31 nodes need 143 KB of shared memory, 12.x has 99 KB",
+            ),
+        ),
     ],
 )
 @pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32], ids=str)
@@ -432,3 +441,18 @@ def test_replay_of_a_padded_request_writes_nothing():
     assert torch.equal(step.state, pool)
     for ring, before in zip(rings, rings_before):
         assert torch.equal(ring, before)
+
+
+def test_tree_beyond_shared_memory_is_refused_at_warmup():
+    """A tree whose parked states do not fit the shared memory of a block is
+    refused at start-up: 15 parked rows of 256 fp32 values per thread."""
+    layer = dict(
+        num_heads=NUM_HEADS,
+        head_dim=HEAD_DIM,
+        state_size=256,
+        num_groups=NUM_GROUPS,
+        num_nodes=MAX_NUM_NODES,
+        state_dtype=DTYPE,
+    )
+    with pytest.raises(ValueError, match="bytes of shared memory per block"):
+        TreeSelectiveStateUpdateKernel().warmup(**layer)

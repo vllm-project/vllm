@@ -1,10 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""TreeFlash attention: the stock call over the prefix plus the window kernel.
+"""TreeFlash attention: on trtllm-gen decode (10.x) the stock call over the
+prefix plus the window kernel, on XQA decode (12.x) the stock call with the
+tree as its row mask.
 
-A tree row is not bit-identical to a chain row: the kernel is compared with a
-float32 torch form of its formula, tree rows with chain rows and with exact
-float64 attention, and one test counts how often a key at the seam is used.
+A tree row is not bit-identical to a chain row: the window kernel is compared
+with a float32 torch form of its formula, tree rows with chain rows and with
+exact float64 attention, and one test counts how often a key at the seam is
+used. On XQA a chain-shaped tree is the stock causal verify bit for bit.
 """
 
 import math
@@ -32,6 +35,7 @@ from tests.models.nemotron_h.utils import (
     SKIP_REASON,
     SPLIT,
     STAR,
+    XQA_DECODE,
     VerifyStep,
     assert_within_bf16_rounding,
     differing,
@@ -50,7 +54,16 @@ from vllm.config import VllmConfig  # noqa: E402
 from vllm.models.nemotron_h.nvidia.ops.cute_dsl.tree_attention_window import (  # noqa: E402
     _TREE_ATTENTION_WINDOW_KERNEL,
 )
+from vllm.v1.attention.backends.flashinfer import (  # noqa: E402
+    _make_xqa_draft_block_mask,
+    _pack_draft_block_bool_mask,
+)
 from vllm.v1.attention.backends.registry import AttentionBackendEnum  # noqa: E402
+
+requires_window_kernel = pytest.mark.skipif(
+    XQA_DECODE, reason="the window kernel serves trtllm-gen decode (10.x) only"
+)
+requires_xqa = pytest.mark.skipif(not XQA_DECODE, reason="XQA decode (12.x) only")
 
 # (tree, committed tokens), each with what it is there for.
 CASES = [
@@ -193,6 +206,7 @@ def _assert_kernel_matches_torch_form(
     assert_within_bf16_rounding(output, expected.to(torch.bfloat16), 1e-3)
 
 
+@requires_window_kernel
 @pytest.mark.parametrize(
     "parents", [[SPLIT, BUSHY], [SIX_CARRIES, random_tree(4, 12)]], ids=["8", "12"]
 )
@@ -212,6 +226,7 @@ def test_window_kernel_other_geometry(parents: list[tuple[int, ...]]) -> None:
     _assert_kernel_matches_torch_form(12, kv_cache, block_tables, [300, 13], parents)
 
 
+@requires_window_kernel
 @torch.inference_mode()
 def test_window_kernel_reads_pages_beyond_32_bit_offsets() -> None:
     """A cache larger than 2^31 bytes with the request's pages at its end: the
@@ -247,6 +262,13 @@ def test_tree_rows_are_as_exact_as_chain_rows(
     window has no weight; hence 2 % of slack. Tree and chain rows are the
     stock fp8 kernel's result for two splits of the keys: 1.1e-2 rms apart on
     these data, 2.3e-2 where the window has less weight.
+
+    On XQA tree and chain rows are one kernel over the same keys. They differ
+    only where the chain step puts the path across other page or block
+    boundaries, so that XQA sums the keys in another order: by at most 2.2e-3
+    rms on these data, below one bf16 step (3.9e-3 to 7.8e-3 relative); a row
+    that sees a wrong key moves by far more. Both are at most 3.3e-3 rms from
+    exact attention here.
     """
     step = VerifyStep(parent, prefix_len)
     step_rows, step_exact = step.tree_rows(), exact_rows(step)
@@ -254,6 +276,10 @@ def test_tree_rows_are_as_exact_as_chain_rows(
         path = root_path(parent, leaf)
         tree_rows, exact = step_rows[path], step_exact[path]
         chain_rows = step.chain_rows(path)
+        if XQA_DECODE:
+            assert rel_rms(tree_rows, chain_rows) <= 4e-3
+            assert rel_rms(tree_rows, exact) <= 5e-3
+            continue
         assert rel_rms(tree_rows, exact) <= 1.02 * rel_rms(chain_rows, exact)
         assert rel_rms(tree_rows, chain_rows) <= 3e-2
 
@@ -291,12 +317,14 @@ def test_every_visible_key_is_counted_once(
     `P` and to `P + n` for every node `n` on its root path, and to no other.
 
     Two equal keys hold the whole weight of a row (every other key is 34 below
-    them): position 0, which every row sees, and a position `p` that runs over
-    the nodes and the context around the seam. Their values are two unit
-    vectors, so a row holds their weights, `1 / (1 + c)` and `c / (1 + c)`,
-    where `c` is how often it counted the key at `p`. A key dropped or counted
+    them, 17 with XQA's unscaled queries): position 0, which every row sees,
+    and a position `p` that runs over the nodes and the context around the
+    seam. Their values are two unit vectors, so a row holds their weights,
+    `1 / (1 + c)` and `c / (1 + c)`, where `c` is how often it counted the key
+    at `p`. A key dropped or counted
     twice moves `c` by 1 or more, the prefix weight merged twice moves `c` or
-    the sum of the weights by a third or more; the other keys add below 1e-10.
+    the sum of the weights by a third or more; the other keys add below 1e-10
+    (2e-3 with XQA).
     """
     step = VerifyStep(parent, prefix_len)
     # Every query and the two keys are one vector; every other key of the
@@ -305,7 +333,7 @@ def test_every_visible_key_is_counted_once(
     step.kv_cache[PAGES_PER_BLOCK:, :, :, :HEAD_SIZE] = fp8_bytes(
         -torch.ones(HEAD_SIZE)
     )
-    step.query.view(torch.uint8).copy_(hot)
+    step.query.copy_(torch.ones(HEAD_SIZE))
     tokens = [torch.cat([hot, fp8_bytes(unit)]) for unit in torch.eye(HEAD_SIZE)[:2]]
     step.write(torch.tensor([0], device=DEVICE), tokens[0])
     num_nodes = len(parent)
@@ -325,6 +353,38 @@ def test_every_visible_key_is_counted_once(
         assert ((weights.sum(-1) - 1).abs() <= 0.15).all()
 
 
+@requires_xqa
+@pytest.mark.parametrize("parent", [CHAIN, BUSHY, SIX_CARRIES, random_tree(5, 12)])
+@torch.inference_mode()
+def test_xqa_mask_is_the_packing_of_the_root_paths(parent: tuple[int, ...]) -> None:
+    """Row `j` of the mask sets bit `n` iff node `n` is on the root path of
+    node `j`, in the packing of the stock builder."""
+    visible = torch.zeros((len(parent), 32), dtype=torch.bool, device=DEVICE)
+    for node in range(len(parent)):
+        visible[node, root_path(parent, node)] = True
+    step = VerifyStep(parent, 60)
+    assert torch.equal(step.impl.tree_mask[0], _pack_draft_block_bool_mask(visible, 1))
+
+
+@requires_xqa
+@pytest.mark.parametrize("num_nodes", [N_NODES, 12])
+@pytest.mark.parametrize("prefix_len", [1, 60, 2 * BLOCK_TOKENS + 3])
+@torch.inference_mode()
+def test_xqa_chain_tree_is_the_stock_causal_verify(
+    num_nodes: int, prefix_len: int
+) -> None:
+    """A chain-shaped tree passes the bytes of the stock causal mask, so its
+    rows are those of the stock causal verify bit for bit."""
+    step = VerifyStep((-1, *range(num_nodes - 1)), prefix_len)
+    stock_mask = _make_xqa_draft_block_mask(num_nodes, True, DEVICE)
+    assert torch.equal(step.impl.tree_mask[0], stock_mask)
+    tree_rows = step.tree_rows()
+    step.tree.active = False
+    step.forward()
+    assert differing(tree_rows, step.output) == 0
+
+
+@requires_window_kernel
 @torch.inference_mode()
 def test_step_without_usable_keys_stores_zeros() -> None:
     """A capture or dummy run has no request behind it: zero lengths and page
@@ -377,6 +437,11 @@ UNSUPPORTED = {
         {},
         {"attention_config.disable_flashinfer_q_quantization": True},
     ),
+    "no-xqa-or-trtllm-gen": (
+        "XQA decode",
+        {},
+        {"attention_config.use_trtllm_attention": False},
+    ),
     "fused-output-quant": (
         "no fused attention output quantization",
         {},
@@ -384,6 +449,11 @@ UNSUPPORTED = {
     ),
     "window": ("no sliding window", {"sliding_window": 4096}, {}),
 }
+
+
+# XQA decode (12.x) takes bf16 queries.
+if XQA_DECODE:
+    del UNSUPPORTED["bf16-queries"]
 
 
 @pytest.mark.parametrize(

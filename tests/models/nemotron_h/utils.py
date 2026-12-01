@@ -20,13 +20,19 @@ from vllm.platforms import current_platform
 from vllm.utils.import_utils import has_cutedsl
 from vllm.v1.worker.gpu.spec_decode.treeflash.tree import TreeState
 
-# The tree kernels are CuTe DSL kernels for compute capability 10.x.
+# The tree kernels are CuTe DSL kernels for compute capability 10.x and 12.x.
 HAS_TREE_KERNELS = (
     current_platform.is_cuda()
-    and current_platform.is_device_capability_family(100)
+    and (
+        current_platform.is_device_capability_family(100)
+        or current_platform.is_device_capability_family(120)
+    )
     and has_cutedsl()
 )
-SKIP_REASON = "requires CUDA compute capability 10.x and CuTe DSL"
+SKIP_REASON = "requires CUDA compute capability 10.x or 12.x and CuTe DSL"
+# Decode attention runs on XQA (12.x), with bf16 queries and a row mask, or
+# on trtllm-gen (10.x), with fp8 queries and the window kernel.
+XQA_DECODE = HAS_TREE_KERNELS and current_platform.is_device_capability_family(120)
 requires_tree_kernels = pytest.mark.skipif(not HAS_TREE_KERNELS, reason=SKIP_REASON)
 requires_cuda = pytest.mark.skipif(
     not current_platform.is_cuda(), reason="Triton kernels require CUDA"
@@ -146,7 +152,9 @@ BLOCKS = [2, 3, 1]
 MAX_SEQ_LEN = 49152
 # Scales other than 1, so that a scale applied in the wrong place shows.
 Q_SCALE, K_SCALE, V_SCALE = 2.0, 0.75, 0.5
-BMM1 = HEAD_SIZE**-0.5 * Q_SCALE * K_SCALE
+# Queries are fp8 with the layer's q scale, or bf16 (XQA) without one.
+QUERY_DTYPE = torch.bfloat16 if XQA_DECODE else FP8
+BMM1 = HEAD_SIZE**-0.5 * (1.0 if XQA_DECODE else Q_SCALE) * K_SCALE
 BMM2 = V_SCALE
 
 
@@ -200,6 +208,7 @@ class VerifyStep:
             FlashInferDecodeKernel,
             FlashInferMetadata,
             FlashInferTrtllmAPIDecode,
+            _make_xqa_draft_block_mask,
         )
         from vllm.v1.kv_cache_interface import KVCacheLayout
 
@@ -219,7 +228,7 @@ class VerifyStep:
         self.seq_lens = torch.zeros(1, dtype=torch.int32, device=DEVICE)
         self.num_nodes = num_nodes = len(parent)
         self.query = torch.zeros(
-            (num_nodes, NUM_HEADS, HEAD_SIZE), dtype=FP8, device=DEVICE
+            (num_nodes, NUM_HEADS, HEAD_SIZE), dtype=QUERY_DTYPE, device=DEVICE
         )
         self.output = torch.zeros_like(self.query, dtype=torch.bfloat16)
         self.layer = SimpleNamespace(
@@ -236,7 +245,7 @@ class VerifyStep:
             num_actual_tokens=num_nodes,
             slot_mapping=torch.zeros(num_nodes, dtype=torch.int64, device=DEVICE),
             q_data_type_prefill=FP8,
-            q_data_type_decode=FP8,
+            q_data_type_decode=QUERY_DTYPE,
             num_decodes=1,
             num_decode_tokens=num_nodes,
             num_prefills=0,
@@ -244,11 +253,17 @@ class VerifyStep:
             causal=True,
             prefill=None,
             decode=FlashInferTrtllmAPIDecode(
-                kernel=FlashInferDecodeKernel.TRTLLM_GEN,
+                kernel=FlashInferDecodeKernel.XQA
+                if XQA_DECODE
+                else FlashInferDecodeKernel.TRTLLM_GEN,
                 block_tables=self.block_tables,
                 seq_lens=self.seq_lens,
                 max_seq_len=MAX_SEQ_LEN,
                 q_len_per_req=num_nodes,
+                # The causal mask of the stock builder.
+                mask=_make_xqa_draft_block_mask(num_nodes, True, DEVICE)[None]
+                if XQA_DECODE
+                else None,
             ),
         )
         self.stage(parent, prefix_len)
@@ -264,8 +279,7 @@ class VerifyStep:
         self.positions = prefix_len + torch.arange(self.num_nodes, device=DEVICE)
         pages, offsets = self.slots(self.positions)
         self.metadata.slot_mapping.copy_(pages * PAGE_TOKENS + offsets)
-        query = random_fp8(tuple(self.query.shape), 2.0, seed=prefix_len)
-        self.query.view(torch.uint8).copy_(query.view(torch.uint8))
+        self.query.copy_(random_fp8(tuple(self.query.shape), 2.0, seed=prefix_len))
         window = torch.arange(
             max(prefix_len - self.num_nodes + 1, 0),
             prefix_len + self.num_nodes,

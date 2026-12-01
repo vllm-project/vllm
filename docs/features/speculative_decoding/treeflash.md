@@ -12,8 +12,8 @@ accepted per step from the same number of target rows.
 The [SoloSpec](solospec.md#tree-head) drafter can use the tree head too.
 
 TreeFlash is opt-in; the default stays the chain. It is implemented for one
-model family and platform, Nemotron-H on NVIDIA GPUs with compute capability
-10.x: see [Requirements](#requirements) and [Limitations](#limitations).
+model family, Nemotron-H on NVIDIA GPUs with compute capability 10.x or 12.x
+(GB10): see [Requirements](#requirements) and [Limitations](#limitations).
 
 ## Usage
 
@@ -111,7 +111,12 @@ from exact (float64) attention, and the tree row is no farther from exact
 attention than the chain row. The unit tests hold the Mamba layers to the chain
 within bfloat16 rounding; on live servers, against the stock kernels on the
 same inputs, an output row differed by at most 6.2e-3 (relative L2) and a
-stored state by at most 2.8e-3. Sampling is exact (see
+stored state by at most 2.8e-3. On compute capability 12.x the XQA decode
+kernel reads the committed context and the tree in one call, with the tree's
+root paths as its row mask: a chain-shaped tree is the chain step bit for bit,
+and a tree row differs from the chain row on its path only where XQA sums the
+keys in another order (at most 2.2e-3 relative rms in the unit tests).
+Sampling is exact (see
 [Sample-and-match](#sample-and-match)). On MMLU (7,021 test questions,
 reasoning enabled, at most 8,192 new tokens, temperature 1.0, top-p 0.95;
 Nemotron 3.5 Super NVFP4 on GB300) TreeFlash answers 86.83 % of the questions
@@ -150,12 +155,14 @@ on Model Runner V1.
   adaptive verification and no
   `num_speculative_tokens_per_batch_size`.
 - A Nemotron-H target whose model dtype is bfloat16, on a GPU with compute
-  capability 10.x, and `--max-num-seqs 1`.
+  capability 10.x or 12.x, and `--max-num-seqs 1`.
 - The FlashInfer attention backend with an fp8 KV cache on every attention
   layer (`--kv-cache-dtype fp8`, or `auto` where it resolves to fp8, as it does
-  for Nemotron 3.5 Super NVFP4) and quantized queries, which select the
-  trtllm-gen decode kernel (the default on compute capability 10.x); no
-  sliding-window attention and no fused attention output quantization.
+  for Nemotron 3.5 Super NVFP4); on compute capability 10.x quantized queries,
+  which select the trtllm-gen decode kernel (the default), on 12.x the XQA
+  decode kernel (the default there); no sliding-window attention and no fused
+  attention output quantization. On 12.x a block has 99 KB of shared memory,
+  which bounds the tree of Nemotron 3.5 Super's Mamba2 layers to 21 nodes.
 - `--mamba-backend flashinfer` with `--mamba-ssu-algorithm auto` (the default),
   a bfloat16 Mamba conv state, a bfloat16 or float32 SSM state and no Mamba
   cache stochastic rounding. ReplaySSM (`--use-replayssm`) only with
@@ -178,11 +185,12 @@ on Model Runner V1.
 ## Limitations
 
 - One request in flight; further requests wait in the queue.
-- One model family and one attention path. The tree layers are written for
-  Nemotron-H's Mamba2 and for FlashInfer's trtllm-gen decode; other models need
-  their own tree layers. Only Nemotron 3.5 Super has been validated: another
-  Nemotron-H model must also have the layer sizes the tree kernels are written
-  for, and the kernels raise an error for other sizes when they are compiled.
+- One model family and one attention backend. The tree layers are written for
+  Nemotron-H's Mamba2 and for FlashInfer's trtllm-gen and XQA decode; other
+  models need their own tree layers. Only Nemotron 3.5 Super has been
+  validated: another Nemotron-H model must also have the layer sizes the tree
+  kernels are written for, and the kernels raise an error for other sizes when
+  they are compiled.
 - Requests that set `presence_penalty`, `frequency_penalty`,
   `repetition_penalty`, `bad_words`, `min_tokens`, `allowed_token_ids`,
   `logprobs`, `prompt_logprobs`, `logprob_token_ids`,

@@ -15,6 +15,7 @@ from vllm.models.nemotron_h.nvidia.ops.cute_dsl.tree_causal_conv1d import (
     _TREE_CAUSAL_CONV1D_KERNEL,
 )
 from vllm.models.nemotron_h.nvidia.ops.cute_dsl.tree_ssu import _TREE_SSU_KERNEL
+from vllm.platforms import current_platform
 from vllm.v1.attention.backends.mamba2_attn import Mamba2AttentionMetadata
 
 if TYPE_CHECKING:
@@ -67,7 +68,10 @@ class TreeMambaMixer2(MambaMixer2):
         speculative_config = get_current_vllm_config().speculative_config
         requirements = {
             # The tree state update uses packed fp32 instructions.
-            "a GPU with compute capability 10.x": self.is_blackwell,
+            "a GPU with compute capability 10.x or 12.x": (
+                current_platform.is_device_capability_family(100)
+                or current_platform.is_device_capability_family(120)
+            ),
             # The tree kernels hold the math of this backend's kernels for "auto".
             "--mamba-backend flashinfer": (
                 mamba_config.backend == MambaBackendEnum.FLASHINFER

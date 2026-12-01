@@ -58,7 +58,7 @@ class TreeSelectiveStateUpdateKernel(
     The nodes are visited in node order with the running state in fp32
     registers. A state reaches a child in fp32 and, in a bf16 pool, is
     rounded to bf16, to nearest even, only where it is stored. Compute
-    capability 10.x.
+    capability 10.x or 12.x.
     """
 
     @dataclass(frozen=True)
@@ -105,6 +105,21 @@ class TreeSelectiveStateUpdateKernel(
         # 16-byte chunks of a row of B or C, and of the output rows of a block.
         row_chunks = state_size // 8
         out_chunks = _ROWS_PER_BLOCK // 8
+        # Shared memory of a block, as `device_kernel` allocates it: the
+        # parked states, B and C of every node, x and y of the block's rows
+        # and five words per node, each array 16-byte aligned.
+        smem_bytes = (
+            4 * _THREADS * values * num_carry_slots
+            + 2 * 2 * state_size * num_nodes
+            + 2 * 4 * _ROWS_PER_BLOCK * num_nodes
+            + 5 * 16 * -(-4 * num_nodes // 16)
+        )
+        capacity = cutlass.memory.get_smem_capacity_in_bytes()
+        if smem_bytes > capacity:
+            raise ValueError(
+                f"TreeSelectiveStateUpdateKernel requires {smem_bytes} bytes of "
+                f"shared memory per block for {compile_key}, this GPU has {capacity}"
+            )
 
         @cute.kernel
         def device_kernel(

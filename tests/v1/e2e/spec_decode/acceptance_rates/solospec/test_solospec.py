@@ -7,7 +7,7 @@ import pytest
 import torch
 
 from tests.evals.gsm8k.gsm8k_eval import evaluate_gsm8k_offline
-from tests.models.nemotron_h.utils import HEAD_SERVED_SIZES, head_state
+from tests.models.nemotron_h.utils import HEAD_SERVED_SIZES, XQA_DECODE, head_state
 from tests.utils import single_gpu_only
 from vllm.config import CompilationConfig
 
@@ -364,8 +364,10 @@ def test_solospec_correctness(
                 if name.startswith("kernel_cutlass_device_kernel")
                 or "ComputeLSEFromMD" in name
             }
-            # Tree conv, tree state update, window attention, prefix LSE.
-            assert len(tree_kernels) == 4, sorted(tree_kernels)
+            # Tree conv and tree state update, and on compute capability 10.x
+            # the window attention and the prefix LSE. On 12.x the stock XQA
+            # decode kernel verifies the tree with the tree's mask.
+            assert len(tree_kernels) == (2 if XQA_DECODE else 4), sorted(tree_kernels)
             assert tree_kernels.isdisjoint(draft["draft_kernels"]), sorted(
                 tree_kernels & set(draft["draft_kernels"])
             )
