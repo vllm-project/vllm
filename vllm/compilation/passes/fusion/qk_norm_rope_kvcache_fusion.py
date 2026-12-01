@@ -940,6 +940,16 @@ class QkNormRopeKvCacheFusionPass(VllmPatternMatcherPass):
 
         attn_layers = get_layers_from_vllm_config(config, Attention)
 
+        # A pattern with opaque layer names serves every layer of its shape.
+        # Register V-norm only when none of those layers reads V directly.
+        v_norm_supported_by_shape: dict[tuple[int, int, int], bool] = {}
+        for layer in attn_layers.values():
+            shape = (layer.num_heads, layer.num_kv_heads, layer.head_size)
+            v_norm_supported_by_shape[shape] = (
+                v_norm_supported_by_shape.get(shape, True)
+                and layer.impl.fused_v_norm_kvcache_supported()
+            )
+
         for _, layer in attn_layers.items():
             supports_rope = (
                 layer.impl.fused_qk_norm_rope_kvcache_supported()
@@ -981,7 +991,7 @@ class QkNormRopeKvCacheFusionPass(VllmPatternMatcherPass):
             )
             if supports_rope:
                 v_norms = [False]
-                if layer.impl.fused_v_norm_kvcache_supported():
+                if v_norm_supported_by_shape[shape]:
                     v_norms.append(True)
                 for epsilon in [1e-5, 1e-6]:
                     for neox in [True, False]:

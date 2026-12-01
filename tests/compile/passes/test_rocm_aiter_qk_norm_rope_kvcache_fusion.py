@@ -43,7 +43,7 @@ from vllm.config import (
 )
 from vllm.config.cache import CacheDType
 from vllm.forward_context import get_forward_context, set_forward_context
-from vllm.model_executor.layers.attention import Attention
+from vllm.model_executor.layers.attention import Attention, EncoderOnlyAttention
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.quantization.quark.quark import QuarkConfig
 from vllm.model_executor.layers.quantization.utils.quant_utils import GroupShape
@@ -53,6 +53,7 @@ from vllm.platforms import current_platform
 from vllm.utils.torch_utils import _USE_LAYERNAME, _encode_layer_name
 from vllm.v1.attention.backend import (
     AttentionBackend,
+    AttentionType,
     CommonAttentionMetadata,
 )
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
@@ -107,6 +108,7 @@ class QKNormRoPEKVCacheTestModel(torch.nn.Module):
         prefix: str = "model.layers.0.self_attn.attn",
         expected_query_quant_group_shape: GroupShape | None = None,
         has_v_norm: bool = False,
+        attn_type: str = AttentionType.DECODER,
     ):
         super().__init__()
         self.num_heads = num_heads
@@ -139,7 +141,12 @@ class QKNormRoPEKVCacheTestModel(torch.nn.Module):
             dtype=self.dtype,
         )
 
-        self.attn = Attention(
+        attention_cls = (
+            EncoderOnlyAttention
+            if attn_type == AttentionType.ENCODER_ONLY
+            else Attention
+        )
+        self.attn = attention_cls(
             num_heads=num_heads,
             head_size=head_size,
             scale=1.0 / head_size**0.5,
@@ -148,6 +155,7 @@ class QKNormRoPEKVCacheTestModel(torch.nn.Module):
             quant_config=vllm_config.quant_config,
             prefix=prefix,
             attn_backend=attn_backend.get_class(),
+            attn_type=attn_type,
         )
         self.attn_backend: type[AttentionBackend] = self.attn.get_attn_backend()
         if expected_query_quant_group_shape is not None:
@@ -505,6 +513,8 @@ def _run_qk_norm_rope_kvcache_fusion_test(
     has_v_norm: bool = False,
     observe_v_norm: bool = False,
     extra_layer_shape: tuple[int, int, int] | None = None,
+    extra_layer_backend: AttentionBackendEnum | None = None,
+    attn_type: str = AttentionType.DECODER,
     expect_fusion: bool = True,
     use_quark_scalar_query_scale: bool = False,
 ) -> None:
@@ -577,10 +587,10 @@ def _run_qk_norm_rope_kvcache_fusion_test(
             "dtype": dtype,
             "device": torch.get_default_device(),
             "expected_query_quant_group_shape": expected_query_quant_group_shape,
+            "attn_type": attn_type,
         }
         if extra_layer_shape is not None:
-            # A second attention shape in the model (e.g. Gemma4's sliding and
-            # full layers), created first so its patterns are tried first.
+            # Create the additional layer first so its patterns register first.
             extra_heads, extra_kv_heads, extra_head_size = extra_layer_shape
             QKNormRoPEKVCacheTestModel(
                 **{
@@ -590,6 +600,7 @@ def _run_qk_norm_rope_kvcache_fusion_test(
                     "head_size": extra_head_size,
                     "rotary_dim": extra_head_size,
                     "has_v_norm": has_v_norm,
+                    "attn_backend": extra_layer_backend or attn_backend,
                 }
             )
             model_kwargs["prefix"] = "model.layers.1.self_attn.attn"
@@ -650,9 +661,11 @@ def _run_qk_norm_rope_kvcache_fusion_test(
         with set_forward_context(None, vllm_config):
             forward_context = get_forward_context()
             attn_metadata = model.build_attn_metadata(num_tokens, kv_layout)
-            forward_context.slot_mapping = {
-                model.layer_name: attn_metadata.slot_mapping
-            }
+            forward_context.slot_mapping = (
+                {}
+                if attn_type == AttentionType.ENCODER_ONLY
+                else {model.layer_name: attn_metadata.slot_mapping}
+            )
             q_unfused, k_unfused, v_unfused, dummy = model(qkv_unfused, pos_unfused)
             attn_layer = forward_context.no_compile_layers[model.layer_name]
             kv_cache_unfused = attn_layer.kv_cache
@@ -665,9 +678,11 @@ def _run_qk_norm_rope_kvcache_fusion_test(
             model_fused = torch.compile(model, backend=backend)
             forward_context = get_forward_context()
             attn_metadata = model_fused.build_attn_metadata(num_tokens, kv_layout)
-            forward_context.slot_mapping = {
-                model.layer_name: attn_metadata.slot_mapping
-            }
+            forward_context.slot_mapping = (
+                {}
+                if attn_type == AttentionType.ENCODER_ONLY
+                else {model.layer_name: attn_metadata.slot_mapping}
+            )
             q_fused, k_fused, v_fused, dummy = model_fused(qkv, pos)
             attn_layer = forward_context.no_compile_layers[model.layer_name]
             kv_cache_fused = attn_layer.kv_cache
@@ -982,13 +997,33 @@ def test_qk_norm_rope_kvcache_fusion_gemma4_v_norm(
 # The fused graph keeps un-normed V, so V-norm must not fuse when anything but
 # cache-reading attention consumes the normed V.
 @pytest.mark.parametrize(
-    "attn_backend, observe_v_norm",
+    "attn_backend, observe_v_norm, attn_type",
     [
         # Their prefill paths read the V argument directly.
-        pytest.param(AttentionBackendEnum.ROCM_AITER_FA, False, id="fa"),
-        pytest.param(AttentionBackendEnum.ROCM_ATTN, False, id="rocm_attn"),
         pytest.param(
-            AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN, True, id="observable_v"
+            AttentionBackendEnum.ROCM_AITER_FA,
+            False,
+            AttentionType.DECODER,
+            id="fa",
+        ),
+        pytest.param(
+            AttentionBackendEnum.ROCM_ATTN,
+            False,
+            AttentionType.DECODER,
+            id="rocm_attn",
+        ),
+        pytest.param(
+            AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN,
+            True,
+            AttentionType.DECODER,
+            id="observable_v",
+        ),
+        # Unified encoder-only attention also reads V directly and has no cache.
+        pytest.param(
+            AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN,
+            False,
+            AttentionType.ENCODER_ONLY,
+            id="encoder_only",
         ),
     ],
 )
@@ -999,6 +1034,7 @@ def test_qk_norm_rope_kvcache_fusion_gemma4_v_norm(
 def test_v_norm_fusion_rejects_uncached_v_consumers(
     attn_backend: AttentionBackendEnum,
     observe_v_norm: bool,
+    attn_type: str,
     monkeypatch: pytest.MonkeyPatch,
 ):
     _run_qk_norm_rope_kvcache_fusion_test(
@@ -1020,6 +1056,37 @@ def test_v_norm_fusion_rejects_uncached_v_consumers(
         monkeypatch=monkeypatch,
         has_v_norm=True,
         observe_v_norm=observe_v_norm,
+        attn_type=attn_type,
+        expect_fusion=False,
+    )
+
+
+@pytest.mark.skipif(not _USE_LAYERNAME, reason="requires opaque LayerName")
+def test_v_norm_fusion_rejects_mixed_backends_in_shape(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    # The unified layer registers first; its support must not permit V-norm
+    # fusion for the FA layer with the identical attention shape.
+    _run_qk_norm_rope_kvcache_fusion_test(
+        attn_backend=AttentionBackendEnum.ROCM_AITER_FA,
+        enable_aiter_triton_rope=False,
+        num_tokens=5,
+        num_heads=8,
+        num_kv_heads=2,
+        head_size=256,
+        rotary_dim=256,
+        block_size=16,
+        is_neox=True,
+        use_shuffle_kv_layout="0",
+        kv_layout=KVCacheLayout.LBHNC,
+        dtype=torch.bfloat16,
+        kv_cache_dtype="auto",
+        rms_norm_eps=1e-6,
+        custom_op="+rotary_embedding",
+        monkeypatch=monkeypatch,
+        has_v_norm=True,
+        extra_layer_shape=(8, 2, 256),
+        extra_layer_backend=AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN,
         expect_fusion=False,
     )
 

@@ -429,7 +429,7 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
 
     def fused_v_norm_kvcache_supported(self) -> bool:
         # Decoder attention reads V only from the cache, never the V argument.
-        return True
+        return self.attn_type == AttentionType.DECODER
 
     def set_interleaved_v_cache(self):
         # No-op override of RocmAttentionImpl: this backend
