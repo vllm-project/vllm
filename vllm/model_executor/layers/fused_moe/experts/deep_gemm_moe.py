@@ -138,19 +138,6 @@ def _valid_deep_gemm(
     return True
 
 
-def _expanded_expert_ends(
-    metadata: mk.ExpertTokensMetadata | None, alignment: int
-) -> torch.Tensor:
-    assert metadata is not None and metadata.expert_num_tokens is not None
-    counts = metadata.expert_num_tokens.to(torch.int32)
-    aligned_counts = (
-        torch.div(counts + alignment - 1, alignment, rounding_mode="floor") * alignment
-    )
-    return (
-        torch.cumsum(aligned_counts, dim=0, dtype=torch.int32) - aligned_counts + counts
-    )
-
-
 class DeepGemmExperts(mk.FusedMoEExpertsModular):
     """DeepGemm-based fused MoE expert implementation."""
 
