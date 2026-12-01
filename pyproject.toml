@@ -36,12 +36,12 @@ dynamic = [ "version", "dependencies"]
 
 [project.optional-dependencies]
 # AMD Zen CPU optimizations via zentorch
-zen = ["zentorch==2.14.0.1"]
+zen = ["zentorch==2.14.0.2"]
 bench = ["pandas", "matplotlib", "seaborn", "datasets", "scipy", "plotly"]
-tensorizer = ["tensorizer==2.10.1"]
+tensorizer = ["tensorizer==2.12.1"]
 fastsafetensors = ["fastsafetensors >= 0.3.3"]
 instanttensor = ["instanttensor >= 0.2.2"]
-runai = ["runai-model-streamer[s3,gcs,azure] >= 0.15.7"]
+runai = ["runai-model-streamer[s3,gcs,azure] >= 0.17.1"]
 # Required for audio processing
 audio = [
     "av",
@@ -54,8 +54,10 @@ video = []  # Kept for backwards compatibility
 # NVIDIA DeepStream (NVDEC) GPU video-decode backend. Linux x86-64
 # only; also needs system GStreamer + libv4l (see docs).
 deepstream = ["nvidia-deepstream-videodecode-cu13>=9.0.2"]
+# Nemotron VL image and video frame resize on the GPU (device_resize)
+cvcuda = ["cvcuda-cu13==0.19.0; sys_platform == 'linux'"]
 flashinfer = []  # Kept for backwards compatibility
-b12x = ["b12x==1.5.1"]
+b12x = []  # Kept for backwards compatibility
 # Optional deps for Helion kernel development
 # NOTE: When updating helion version, also update CI files:
 #   - .buildkite/test_areas/kernels.yaml
@@ -97,6 +99,8 @@ include = ["vllm*"]
 "!vllm/**" = ["INP"]
 "vllm/third_party/**" = ["ALL"]
 "vllm/version.py" = ["F401"]
+# packages re-export their submodules
+"vllm/**/__init__.py" = ["F403"]
 "vllm/_version.py" = ["ALL"]
 # test args are mostly pytest fixtures, which don't benefit from descriptions
 "tests/**" = ["D417"]
@@ -131,18 +135,10 @@ ignore = [
     "D205", "D209", "D301", "D400", "D401", "D404", "D415",
     # incompatible pydocstyle pairs; pin the half `ruff` already picks
     "D203", "D213",
-    # star imports
-    "F405", "F403",
     # lambda expression assignment
     "E731",
     # zip without `strict=`
     "B905",
-    # Loop control variable not used within loop body
-    "B007",
-    # f-string format
-    "UP032",
-    # `StrEnum` changes `str()` and `format()` output of members
-    "UP042",
 ]
 
 [tool.ruff.lint.pydocstyle]
@@ -265,8 +261,15 @@ FoPE = "FoPE"
 k_ot = "k_ot"
 view_seperator = "view_seperator"
 inverse_std_variences = "inverse_std_variences"
+# Muse Spark K3 monokernel: threads an expert
+TPE = "TPE"
+stride_bse = "stride_bse"
 
 [tool.typos.default.extend-words]
+# Muse Spark monokernel: shuffled-weight / scale tags, o_proj flag region
+shs = "shs"
+shw = "shw"
+opf = "opf"
 certifi = "certifi"
 MoNE = "MoNE"
 mone = "mone"
@@ -293,10 +296,15 @@ pard = "pard"
 AKS = "AKS"
 ba = "ba"
 fo = "fo"
+ot = "ot"
 nd = "nd"
 eles = "eles"
 datas = "datas"
 ser = "ser"
+# numpy flags.writeable
+writeable = "writeable"
+# HF CLIP weight name
+layrnorm = "layrnorm"
 ure = "ure"
 VALU = "VALU"
 # Walsh-Hadamard Transform
