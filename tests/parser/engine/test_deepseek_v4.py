@@ -1087,18 +1087,21 @@ class TestStreamingWrapperConsistency:
     """Streamed arg deltas must stay consistent with final extraction
     when wrapper params like 'arguments' are unwrapped."""
 
-    def test_streaming_wrapper_unwrap_consistency(self, mock_tokenizer, mock_request):
+    @pytest.mark.parametrize("is_str", ["false", "true"])
+    @pytest.mark.parametrize("chunk_size", [3, None])
+    def test_streaming_wrapper_unwrap_consistency(
+        self, mock_tokenizer, mock_request, is_str, chunk_size
+    ):
         tool = _make_tool("get_weather", {"location": {"type": "string"}})
         tools = [tool]
         parser = DeepSeekV4Parser(mock_tokenizer, tools=tools)
         mock_request.tools = tools
 
+        invoke = _invoke("get_weather", ("arguments", is_str, '{"location": "NYC"}'))
+        step = chunk_size or len(invoke)
         chunks = [
             DSML_TOOL_START,
-            _invoke(
-                "get_weather",
-                ("arguments", "false", '{"location": "NYC"}'),
-            ),
+            *(invoke[i : i + step] for i in range(0, len(invoke), step)),
             DSML_TOOL_END,
         ]
 
