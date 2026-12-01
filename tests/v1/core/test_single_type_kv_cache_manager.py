@@ -224,13 +224,8 @@ def test_mamba_checkpoint_admission_matches_allocation(
     allocation_estimate = estimate(prompt_tokens, computed_tokens, False)
 
     free_before = pool.get_num_free_blocks()
-    manager.allocate_new_blocks(
-        request_id,
-        prompt_tokens,
-        prompt_tokens,
-        total_computed_tokens=computed_tokens,
-    )
-    ckpt = manager.allocate_prefill_checkpoint(
+    manager.allocate_new_blocks(request_id, prompt_tokens, prompt_tokens)
+    ckpt = manager.prepare_prefill_checkpoint(
         None,
         computed_tokens,
         prompt_tokens,
@@ -279,14 +274,14 @@ def test_mamba_checkpoint_hash_maps_only_to_checkpoint_block(
     def step(start, end):
         estimate = manager.get_num_blocks_to_allocate("r", end, [], start, start, end)
         free_before = pool.get_num_free_blocks()
-        manager.allocate_new_blocks("r", end, end, total_computed_tokens=start)
+        manager.allocate_new_blocks("r", end, end)
+        ckpt = manager.prepare_prefill_checkpoint(request, start, end)
         manager.cache_blocks(
             request,
             end,
             retention_interval=retention_interval,
             replay_boundaries=(5 * block_size,),
         )
-        ckpt = manager.allocate_prefill_checkpoint(request, start, end)
         assert free_before - pool.get_num_free_blocks() == estimate
         request.num_computed_tokens = end
         return ckpt

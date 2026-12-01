@@ -2311,13 +2311,7 @@ class MambaManager(SingleTypeKVCacheManager):
             return num_new_blocks + num_evictable_computed_blocks
 
     def allocate_new_blocks(
-        self,
-        request_id: str,
-        num_tokens: int,
-        num_tokens_main_model: int,
-        total_computed_tokens: int = 0,
-        prefill_end: int = 0,
-        num_prompt_tokens: int | None = None,
+        self, request_id: str, num_tokens: int, num_tokens_main_model: int
     ) -> list[KVCacheBlock]:
         if not self.prefix_caching:
             # Allocate extra `num_speculative_blocks` blocks for
@@ -2334,24 +2328,6 @@ class MambaManager(SingleTypeKVCacheManager):
             # We can ignore lookahead tokens because current draft models don't have
             # mamba layers.
             num_tokens = num_tokens_main_model
-            if (
-                total_computed_tokens % self.block_size != 0
-                and num_tokens
-                > (total_computed_tokens // self.block_size + 1) * self.block_size
-                and self._is_prefill_chunk(
-                    total_computed_tokens, num_tokens, prefill_end, num_prompt_tokens
-                )
-            ):
-                # This prefill chunk reads the mid-block input state in
-                # `start_idx` and jumps past its block end, so `start_idx` will
-                # never hold its full block-end state. Skip it in `cache_blocks`
-                # and `cache_blocks_on_free`.
-                start_idx = total_computed_tokens // self.block_size
-                self.num_cached_block[request_id] = max(
-                    self.num_cached_block.get(request_id, 0), start_idx + 1
-                )
-                self._mid_block_states.setdefault(request_id, set()).add(start_idx)
-
             req_blocks: list[KVCacheBlock] = self.req_to_blocks[request_id]
             # NOTE(tdouble): this is an over-estimate of how many blocks we need because
             # num_tokens can include draft tokens that will later be rejected.
@@ -2457,7 +2433,7 @@ class MambaManager(SingleTypeKVCacheManager):
             returned_blocks.extend(new_blocks)
             return returned_blocks
 
-    def allocate_prefill_checkpoint(
+    def prepare_prefill_checkpoint(
         self,
         request: Request | None,
         total_computed_tokens: int,
@@ -2466,13 +2442,29 @@ class MambaManager(SingleTypeKVCacheManager):
         num_prompt_tokens: int | None = None,
         retention_interval: int | None = None,
     ) -> tuple[int, KVCacheBlock] | None:
-        """Allocate and cache a detached interior prefill checkpoint block,
-        returning `(query_offset, block)` to the caller (or `None`)."""
-        if not self.prefix_caching:
-            return None
+        """Skip any mid-block input slot crossed by this prefill chunk and
+        allocate/cache its detached checkpoint, returning `(offset, block)`."""
         prompt_tokens = (
             request.num_prompt_tokens if request is not None else num_prompt_tokens
         )
+        if not self.prefix_caching or not self._is_prefill_chunk(
+            total_computed_tokens, num_tokens_main_model, prefill_end, prompt_tokens
+        ):
+            return None
+        if (
+            request is not None
+            and total_computed_tokens % self.block_size != 0
+            and num_tokens_main_model
+            > (total_computed_tokens // self.block_size + 1) * self.block_size
+        ):
+            # This chunk reads the mid-block input state in `start_idx` and
+            # jumps past its block end, so `start_idx` never holds block-end
+            # state; skip it in `cache_blocks` and `cache_blocks_on_free`.
+            start_idx = total_computed_tokens // self.block_size
+            self.num_cached_block[request.request_id] = max(
+                self.num_cached_block.get(request.request_id, 0), start_idx + 1
+            )
+            self._mid_block_states.setdefault(request.request_id, set()).add(start_idx)
         ckpt_pos = self._select_prefill_checkpoint(
             total_computed_tokens,
             num_tokens_main_model,
@@ -2637,7 +2629,6 @@ class MambaManager(SingleTypeKVCacheManager):
             if (
                 idx is not None
                 and idx < len(blocks)
-                and not blocks[idx].is_null
                 and blocks[idx].block_hash is None
                 and num_hashed_tokens >= (idx + 1) * self.block_size
             ):

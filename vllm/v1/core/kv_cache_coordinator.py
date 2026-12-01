@@ -291,9 +291,6 @@ class KVCacheCoordinator(ABC):
         num_tokens: int,
         num_tokens_main_model: int,
         num_encoder_tokens: int = 0,
-        total_computed_tokens: int = 0,
-        prefill_end: int = 0,
-        num_prompt_tokens: int | None = None,
     ) -> tuple[list[KVCacheBlock], ...]:
         """Allocate new blocks for the request to give it at least `num_tokens`
         token slots.
@@ -307,62 +304,21 @@ class KVCacheCoordinator(ABC):
                 with spec decode, it is num_tokens - num_lookahead_tokens.
             num_encoder_tokens: The number of encoder tokens for allocating
                 blocks for cross-attention.
-            total_computed_tokens: Tokens already computed before this step.
-            prefill_end: The token index the request's prefill ends at.
-            num_prompt_tokens: Prompt token count of the request.
 
         Returns:
             The new allocated blocks.
 
         """
-        new_blocks: list[list[KVCacheBlock]] = []
-        for manager in self.single_type_managers:
-            if isinstance(manager, CrossAttentionManager):
-                new_blocks.append(
-                    manager.allocate_new_blocks(
-                        request_id, num_encoder_tokens, num_tokens_main_model
-                    )
-                )
-            elif isinstance(manager, MambaManager):
-                new_blocks.append(
-                    manager.allocate_new_blocks(
-                        request_id,
-                        num_tokens,
-                        num_tokens_main_model,
-                        total_computed_tokens=total_computed_tokens,
-                        prefill_end=prefill_end,
-                        num_prompt_tokens=num_prompt_tokens,
-                    )
-                )
-            else:
-                new_blocks.append(
-                    manager.allocate_new_blocks(
-                        request_id, num_tokens, num_tokens_main_model
-                    )
-                )
-        return tuple(new_blocks)
-
-    def allocate_mamba_prefill_checkpoints(
-        self,
-        request: Request,
-        total_computed_tokens: int,
-        num_tokens_main_model: int,
-        prefill_end: int = 0,
-    ) -> dict[int, tuple[int, KVCacheBlock]] | None:
-        """Allocate and cache detached prefill checkpoints for Mamba groups."""
-        checkpoints: dict[int, tuple[int, KVCacheBlock]] = {}
-        for group_id, manager in enumerate(self.single_type_managers):
-            if isinstance(manager, MambaManager):
-                ckpt = manager.allocate_prefill_checkpoint(
-                    request=request,
-                    total_computed_tokens=total_computed_tokens,
-                    num_tokens_main_model=num_tokens_main_model,
-                    prefill_end=prefill_end,
-                    retention_interval=self.retention_interval,
-                )
-                if ckpt is not None:
-                    checkpoints[group_id] = ckpt
-        return checkpoints or None
+        return tuple(
+            manager.allocate_new_blocks(
+                request_id,
+                num_encoder_tokens
+                if isinstance(manager, CrossAttentionManager)
+                else num_tokens,
+                num_tokens_main_model,
+            )
+            for manager in self.single_type_managers
+        )
 
     def get_num_cacheable_tokens(self, num_computed_tokens: int) -> int:
         """Return the prefix eligible for hashing."""

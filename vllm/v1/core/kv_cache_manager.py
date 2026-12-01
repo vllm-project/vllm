@@ -676,16 +676,29 @@ class KVCacheManager:
             num_tokens_need_slot,
             num_tokens_main_model,
             num_encoder_tokens,
-            total_computed_tokens=num_local_computed_tokens
-            + num_external_computed_tokens,
-            prefill_end=prefill_end,
-            num_prompt_tokens=request.num_prompt_tokens,
         )
 
         # P/D: delay caching blocks if we have to recv from
         # remote. Update state for locally cached blocks.
         if delay_cache_blocks:
             return self.create_kv_cache_blocks(new_blocks)
+
+        mamba_prefill_checkpoints = {
+            group_id: ckpt
+            for group_id, mgr in enumerate(self.coordinator.single_type_managers)
+            if isinstance(mgr, MambaManager)
+            and (
+                ckpt := mgr.prepare_prefill_checkpoint(
+                    request=request,
+                    total_computed_tokens=num_local_computed_tokens
+                    + num_external_computed_tokens,
+                    num_tokens_main_model=num_tokens_main_model,
+                    prefill_end=prefill_end,
+                    retention_interval=self.coordinator.retention_interval,
+                )
+            )
+            is not None
+        } or None
 
         # NOTE(woosuk): We want to commit (cache) up to num_local_computed_tokens
         # + num_external_computed_tokens + num_new_tokens, but must exclude
@@ -697,13 +710,6 @@ class KVCacheManager:
             request.num_tokens,
         )
         self.coordinator.cache_blocks(request, num_tokens_to_cache)
-        mamba_prefill_checkpoints = self.coordinator.allocate_mamba_prefill_checkpoints(
-            request=request,
-            total_computed_tokens=num_local_computed_tokens
-            + num_external_computed_tokens,
-            num_tokens_main_model=num_tokens_main_model,
-            prefill_end=prefill_end,
-        )
 
         return self.create_kv_cache_blocks(
             new_blocks, mamba_prefill_checkpoints=mamba_prefill_checkpoints
