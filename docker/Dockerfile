@@ -373,9 +373,9 @@ RUN --mount=type=cache,target=/root/.cargo/registry,sharing=locked \
 FROM scratch AS rust-frontend-binary
 COPY --from=rust-build /workspace/vllm/vllm-rs /vllm-rs
 
-FROM debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc AS vllm-rust-frontend
+FROM ubuntu:${UBUNTU_VERSION} AS vllm-rust-frontend
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        ca-certificates ffmpeg libstdc++6 libturbojpeg0 libwebp7 \
+        ca-certificates ffmpeg libstdc++6 libturbojpeg libwebp7 \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --uid 2000 --gid 0 --create-home vllm \
     && install -d -o vllm -g root -m 0775 /home/vllm/.cache/huggingface \
