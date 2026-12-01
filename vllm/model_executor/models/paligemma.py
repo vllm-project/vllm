@@ -10,6 +10,7 @@ from transformers import BatchFeature, PaliGemmaConfig
 from vllm.config import VllmConfig
 from vllm.config.multimodal import MultiModalDummyOptions
 from vllm.inputs import MultiModalDataDict, MultiModalInput
+from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import (
     MultiModalFieldConfig,
@@ -254,6 +255,7 @@ class PaliGemmaForConditionalGeneration(
     )
 
     supports_tower_connector_lora = True
+    supports_mm_device_do_normalize = True
 
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int) -> str | None:
@@ -276,6 +278,7 @@ class PaliGemmaForConditionalGeneration(
                 config.vision_config,
                 quant_config,
                 prefix=maybe_prefix(prefix, "vision_tower"),
+                input_norm=build_mm_input_norm(vllm_config.model_config, layout="bchw"),
             )
             self.multi_modal_projector = PaliGemmaMultiModalProjector(
                 vision_hidden_size=config.vision_config.hidden_size,
@@ -332,10 +335,7 @@ class PaliGemmaForConditionalGeneration(
         vision_tower: SiglipVisionModel,
         pixel_values: torch.Tensor,
     ) -> torch.Tensor:
-        target_dtype = vision_tower.get_input_embeddings().weight.dtype
-        image_features = vision_tower(pixel_values.to(dtype=target_dtype))
-
-        return image_features
+        return vision_tower(pixel_values)
 
     def _process_image_input(
         self,
