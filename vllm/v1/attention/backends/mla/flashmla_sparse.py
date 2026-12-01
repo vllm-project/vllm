@@ -799,6 +799,7 @@ class FlashMLASparseMetadataBuilder(
 
 class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
     supports_shardq: ClassVar[bool] = True
+    supports_dcp_shardq: ClassVar[bool] = True
     can_return_lse_for_decode: bool = True
     supports_dcp: bool = True
     supports_mtp_with_cp_non_trivial_interleave_size: bool = True
@@ -1402,7 +1403,7 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
             kv_c_and_k_pe_cache, attn_metadata.block_size
         )
         topk_length: torch.Tensor | None = None
-        if self.dcp_world_size > 1:
+        if self.dcp_world_size > 1 and not attn_metadata.kv_gathered:
             # The indexer emits global token ids; keep this rank's shard and
             # convert to local slots. Without compaction the fp8 kernel masks
             # the scattered -1s natively. req_id is sliced to topk_indices rows
@@ -1494,7 +1495,7 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
                 _lse[:, start:end] = chunk_lse[0]
                 del chunk_out, chunk_lse
 
-        if not self.need_to_return_lse_for_decode:
+        if not self.need_to_return_lse_for_decode or attn_metadata.kv_gathered:
             return out, None
 
         # Kernel LSE is (H, T); the DCP merge consumes (T, H).

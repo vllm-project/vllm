@@ -4,9 +4,9 @@
 
 Each DCP rank's paged MLA and indexer caches are built from one replicated
 copy; pushing every rank's KV shard must rebuild that copy in the workspace byte
-for byte, and the indexer and the FlashInfer sparse MLA kernels (trtllm-gen and
-prims_ts) must read it exactly as the TP ShardQ path reads the replicated
-caches.
+for byte, and the indexer and the FlashInfer (trtllm-gen and prims_ts) and
+FlashMLA sparse MLA kernels must read it exactly as the TP ShardQ path reads the
+replicated caches.
 """
 
 import dataclasses
@@ -34,7 +34,7 @@ INDEX_HEAD_DIM = 128
 INDEX_ENTRY = INDEX_HEAD_DIM + 4
 TOPK = 2048
 NUM_HEADS = 96
-MLA_TOKEN_BYTES = {"fp8": 576, "nvfp4_ds_mla": 352}
+MLA_TOKEN_BYTES = {"fp8": 576, "fp8_ds_mla": 656, "nvfp4_ds_mla": 352}
 FILL = 0xA5
 _needs_prims_ts = pytest.mark.skipif(
     not has_flashinfer_prims_ts_sparse_mla(),
@@ -461,6 +461,72 @@ def test_attention_over_workspace_matches_replicated_cache(cache_dtype, kernel):
     out = attend(ws_mla)
     assert torch.isfinite(out).all()
     assert torch.equal(out, attend(rep.mla))
+
+
+def _flashmla_impl(cache_dtype: str, topk: torch.Tensor, dcp_world_size: int):
+    from vllm.v1.attention.backends.mla.flashmla_sparse import FlashMLASparseImpl
+
+    impl = object.__new__(FlashMLASparseImpl)
+    impl.dcp_world_size, impl.dcp_rank = dcp_world_size, 0
+    impl.need_to_return_lse_for_decode = dcp_world_size > 1
+    impl.num_heads, impl.q_head_size = NUM_HEADS, 576
+    impl.kv_cache_dtype = cache_dtype
+    impl.softmax_scale = 192**-0.5
+    impl.fp8_supports_topk_length = True
+    impl.topk_indices_buffer = topk
+    return impl
+
+
+@pytest.mark.parametrize("cache_dtype", ["fp8_ds_mla", "nvfp4_ds_mla"])
+def test_flashmla_attends_every_rank_of_the_workspace_under_dcp(cache_dtype):
+    from vllm import _custom_ops as ops
+    from vllm.v1.attention.backends.mla.flashmla_sparse import FlashMLASparseMetadata
+    from vllm.v1.attention.ops.flashmla import get_mla_metadata
+
+    lens, world = SCENARIOS["page_tails"], 8
+    rep = Replicated(lens, MLA_TOKEN_BYTES[cache_dtype], fill_random=False)
+    kv_c, k_pe, scale = _real_kv(rep, cache_dtype)
+    workspaces, plans = _push_all(rep, world, num_dst=1)
+    ws_mla = workspaces[0][1]
+    ops.concat_and_cache_mla(
+        kv_c, k_pe, ws_mla, plans[0].slot_mapping, cache_dtype, scale
+    )
+
+    topk, req_id = _random_topk(lens)
+    q = torch.randn(topk.shape[0], NUM_HEADS, 576, device="cuda").bfloat16()
+    step = _common_metadata(lens, plans[0].block_table)
+
+    def attend(cache, dcp_world_size):
+        metadata = FlashMLASparseMetadata(
+            num_reqs=step.num_reqs,
+            max_query_len=step.max_query_len,
+            max_seq_len=step.max_seq_len,
+            num_actual_tokens=step.num_actual_tokens,
+            query_start_loc=step.query_start_loc,
+            slot_mapping=step.slot_mapping,
+            num_decodes=0,
+            num_decode_tokens=0,
+            num_prefills=step.num_reqs,
+            block_table=step.block_table_tensor,
+            req_id_per_token=req_id,
+            seq_lens=step.seq_lens,
+            block_size=PAGE,
+            kv_gathered=dcp_world_size > 1,
+            fp8_use_mixed_batch=True,
+            fp8_extra_metadata=FlashMLASparseMetadata.FP8KernelMetadata(
+                scheduler_metadata=get_mla_metadata()[0],
+                dummy_block_table=step.block_table_tensor.new_zeros(1, 1),
+                cache_lens=step.seq_lens.max().view(1),
+            ),
+        )
+        impl = _flashmla_impl(cache_dtype, topk, dcp_world_size)
+        return impl.forward_mqa(q, cache, metadata, layer=None)
+
+    out, lse = attend(ws_mla, world)
+    out = out.clone()
+    assert torch.isfinite(out).all()
+    assert torch.equal(out, attend(rep.mla, 1)[0])
+    assert lse is None
 
 
 # A Kimi K3.1 DSA layer at DeepSeek-V2-Lite's MLA sizes (16 heads, NoPE latent
