@@ -2617,8 +2617,7 @@ class EngineCoreProc(EngineCore):
         try:
             args: tuple[str, ...] = ()
             if (kv_transfer_config := self.vllm_config.kv_transfer_config) is not None:
-                # Peers cache what they learn by KV engine id, so take a new one.
-                # Suffixing the startup id keeps repeated restores from growing it.
+                # New KV engine to avoid caching on peers
                 engine_id = f"{self._startup_kv_engine_id}_{random_uuid()}"
                 kv_transfer_config.engine_id = engine_id
                 args = (engine_id,)
