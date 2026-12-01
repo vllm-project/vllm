@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""DecodeBenchConnector: A KV connector for prefill and decode benchmarking.
+"""DecodeBenchConnector: A KV Connector for decode instance performance testing.
 
 This connector emulates a prefill-decode disaggregated setting by filling
-the KV cache with dummy values so either stage can be measured in isolation
-at long input sequence lengths.
+the KV cache with dummy values, allowing measurement of decoder performance
+under larger input sequence lengths (ISL) in resource-limited environments.
 
 Usage:
     To use this connector for benchmarking, configure it in the kv_transfer_config:
@@ -25,10 +25,6 @@ Example:
             --random-output-len 100 --max-concurrency 10
 
     Configuration options (via kv_connector_extra_config):
-        - uncached_prompt_tokens (int): Number of trailing prompt tokens to
-          compute in prefill mode. Requires `--no-enable-prefix-caching`.
-          Prompts at or below this length are computed in full. Omit this
-          option to leave one uncached token per request for decode benchmarks.
         - fill_mean (float): Mean value for random normal fill (default: 0.015)
         - fill_std (float): Standard deviation for random fill (default: 0.0)
           Set to 0 for constant values, >0 for random sampling
@@ -140,7 +136,12 @@ class DecodeBenchConnectorMetadata(KVConnectorMetadata):
 
 
 class DecodeBenchConnector(KVConnectorBase_V1, SupportsHMA):
-    """Supply synthetic prefix KV for prefill or decode benchmarks."""
+    """A KV Connector for decode instance performance testing.
+
+    This connector fills the KV cache with dummy values to emulate a
+    prefill-decode disaggregated setting, enabling performance testing of the
+    decoder with larger input sequence lengths.
+    """
 
     def __init__(
         self,
@@ -154,13 +155,18 @@ class DecodeBenchConnector(KVConnectorBase_V1, SupportsHMA):
         self.connector_worker: DecodeBenchConnectorWorker | None = None
 
         if role == KVConnectorRole.SCHEDULER:
-            self.connector_scheduler = DecodeBenchConnectorScheduler(
+            self.connector_scheduler = self._make_scheduler(
                 vllm_config, kv_cache_config
             )
         elif role == KVConnectorRole.WORKER:
             self.connector_worker = DecodeBenchConnectorWorker(
                 vllm_config, kv_cache_config
             )
+
+    def _make_scheduler(
+        self, vllm_config: "VllmConfig", kv_cache_config: "KVCacheConfig"
+    ) -> "DecodeBenchConnectorScheduler":
+        return DecodeBenchConnectorScheduler(vllm_config, kv_cache_config)
 
     # ==============================
     # Worker-side methods
@@ -251,21 +257,6 @@ class DecodeBenchConnectorScheduler:
     def __init__(self, vllm_config: "VllmConfig", kv_cache_config: "KVCacheConfig"):
         kv_transfer_config = vllm_config.kv_transfer_config
         assert kv_transfer_config is not None
-        uncached_prompt_tokens = kv_transfer_config.get_from_extra_config(
-            "uncached_prompt_tokens", None
-        )
-        if uncached_prompt_tokens is not None:
-            if (
-                not isinstance(uncached_prompt_tokens, int)
-                or isinstance(uncached_prompt_tokens, bool)
-                or uncached_prompt_tokens < 1
-            ):
-                raise ValueError("uncached_prompt_tokens must be a positive integer")
-            if vllm_config.cache_config.enable_prefix_caching:
-                raise ValueError(
-                    "uncached_prompt_tokens requires --no-enable-prefix-caching"
-                )
-        self.uncached_prompt_tokens: int | None = uncached_prompt_tokens
         self.startup_fill = kv_transfer_config.get_from_extra_config(
             "startup_fill", False
         )
@@ -302,35 +293,57 @@ class DecodeBenchConnectorScheduler:
         request: "Request",
         num_computed_tokens: int,
     ) -> tuple[int, bool]:
-        """Return the synthetic prefix length and synchronous load mode."""
-        if self.uncached_prompt_tokens is not None:
-            return max(
-                0, request.num_prompt_tokens - self.uncached_prompt_tokens
-            ), False
+        """For new requests, return the number of tokens that should be filled
+        with dummy KV cache values.
+
+        Returns:
+            (num_tokens_to_fill, is_async)
+            - num_tokens_to_fill: number of uncomputed tokens minus 1
+                (we fill everything except the last token for decode)
+            - is_async: False (synchronous filling)
+
+        """
+        req_id = request.request_id
 
         # Only fill once per request on first scheduling
-        if request.request_id in self._filled_requests:
+        if req_id in self._filled_requests:
             return 0, False
 
+        # Calculate how many tokens we need to fill
+        # Fill all uncomputed tokens except the last one (which will be decoded)
+        # This simulates having processed a long prefill
         num_uncomputed_tokens = request.num_tokens - num_computed_tokens
-        return max(0, num_uncomputed_tokens - 1), False
+        num_tokens_to_fill = max(0, num_uncomputed_tokens - 1)
+
+        if num_tokens_to_fill == 0:
+            return 0, False
+
+        # Return False for synchronous operation - the fill is fast enough
+        # that async overhead isn't worth it
+        return num_tokens_to_fill, False
 
     def update_state_after_alloc(
         self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int
     ):
-        """Called after blocks are allocated. Store the block IDs so we can
-        fill them with dummy values.
-
-        Supports both single- and multi-group KV cache configurations.
-        """
-        req_id = request.request_id
-
         if num_external_tokens == 0:
             return
+        self._queue_fill(
+            request.request_id,
+            blocks,
+            num_external_tokens,
+            num_local_computed_tokens=request.num_tokens - 1 - num_external_tokens,
+        )
+        self._filled_requests.add(request.request_id)
 
-        num_local_computed_tokens = 0
-        if self.uncached_prompt_tokens is None:
-            num_local_computed_tokens = request.num_tokens - 1 - num_external_tokens
+    def _queue_fill(
+        self,
+        req_id: str,
+        blocks: "KVCacheBlocks",
+        num_external_tokens: int,
+        *,
+        num_local_computed_tokens: int,
+    ) -> None:
+        """Record allocated block IDs for the synthetic KV fill."""
         total_computed_tokens = num_local_computed_tokens + num_external_tokens
         block_ids_per_group_list: list[list[int]] = []
         for group_idx, (
@@ -382,8 +395,6 @@ class DecodeBenchConnectorScheduler:
                 )
             block_ids_per_group_list.append(block_ids)
         block_ids_per_group = tuple(block_ids_per_group_list)
-        if self.uncached_prompt_tokens is None:
-            self._filled_requests.add(req_id)
         if self.startup_fill and not any(block_ids_per_group):
             return
 

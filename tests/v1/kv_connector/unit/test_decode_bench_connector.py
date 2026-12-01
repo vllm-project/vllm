@@ -15,6 +15,7 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
     sliding_window_layer,
 )
 from vllm import SamplingParams
+from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorRole
 
 # ruff: noqa: E501
@@ -63,6 +64,7 @@ class DecodeBenchTestRunner:
         num_gpu_blocks: int,
         kv_connector_extra_config: dict | None = None,
         *,
+        kv_connector: str = "DecodeBenchConnector",
         enable_prefix_caching: bool = True,
     ):
         self.block_size = block_size
@@ -70,11 +72,10 @@ class DecodeBenchTestRunner:
 
         self.req_id = -1
 
-        # Create vllm config with DecodeBenchConnector
         vllm_config = create_vllm_config(
             block_size=block_size,
             max_num_batched_tokens=1000,
-            kv_connector="DecodeBenchConnector",
+            kv_connector=kv_connector,
             kv_connector_extra_config=kv_connector_extra_config,
         )
 
@@ -85,7 +86,7 @@ class DecodeBenchTestRunner:
         )
 
         # Create worker-side connector
-        self.worker_connector = DecodeBenchConnector(
+        self.worker_connector = KVConnectorFactory.create_connector(
             vllm_config,
             KVConnectorRole.WORKER,
             self.scheduler.kv_cache_config,
@@ -108,8 +109,7 @@ class DecodeBenchTestRunner:
         # Extract scheduler-side connector
         scheduler_connector = self.scheduler.connector
         assert scheduler_connector is not None
-        assert isinstance(scheduler_connector, DecodeBenchConnector)
-        self.scheduler_connector: DecodeBenchConnector = scheduler_connector
+        self.scheduler_connector = scheduler_connector
 
         init_none_hash(sha256)
         self._block_hasher = get_request_block_hasher(block_size, sha256)
@@ -211,15 +211,16 @@ def test_decode_bench_connector_basic():
 
 @pytest.mark.parametrize(
     ("prompt_tokens", "cached_tokens", "startup_fill"),
-    [(48, 32, False), (48, 32, True), (16, 0, False), (8, 0, False)],
+    [(48, 32, False), (48, 32, True), (49, 33, False), (16, 0, False), (8, 0, False)],
 )
-def test_decode_bench_connector_schedules_uncached_prompt_suffix(
+def test_prefill_bench_connector_schedules_uncached_prompt_suffix(
     prompt_tokens, cached_tokens, startup_fill
 ):
     block_size = 16
     runner = DecodeBenchTestRunner(
         block_size=block_size,
         num_gpu_blocks=8,
+        kv_connector="PrefillBenchConnector",
         kv_connector_extra_config={
             "uncached_prompt_tokens": 16,
             "startup_fill": startup_fill,
@@ -236,32 +237,55 @@ def test_decode_bench_connector_schedules_uncached_prompt_suffix(
     }
     expected_fills = {}
     if cached_tokens and not startup_fill:
-        prefix_blocks = scheduled_req.block_ids[0][: cached_tokens // block_size]
+        num_prefix_blocks = (cached_tokens + block_size - 1) // block_size
+        prefix_blocks = scheduled_req.block_ids[0][:num_prefix_blocks]
         expected_fills[req.request_id] = ((prefix_blocks,), cached_tokens)
+        for kv_cache in runner.kv_caches.values():
+            torch.testing.assert_close(
+                kv_cache[prefix_blocks], torch.full_like(kv_cache[prefix_blocks], 0.015)
+            )
     assert metadata.reqs_to_fill == expected_fills
 
 
 @pytest.mark.parametrize(
-    ("uncached_prompt_tokens", "enable_prefix_caching", "error"),
+    ("extra_config", "enable_prefix_caching", "error"),
     [
-        (0, False, "positive integer"),
-        (True, False, "positive integer"),
-        (0.95, False, "positive integer"),
-        (16, True, "--no-enable-prefix-caching"),
+        ({}, False, "positive integer"),
+        ({"uncached_prompt_tokens": 0}, False, "positive integer"),
+        ({"uncached_prompt_tokens": True}, False, "positive integer"),
+        ({"uncached_prompt_tokens": 0.95}, False, "positive integer"),
+        ({"uncached_prompt_tokens": 16}, True, "--no-enable-prefix-caching"),
     ],
 )
-def test_decode_bench_connector_rejects_invalid_prefill_config(
-    uncached_prompt_tokens, enable_prefix_caching, error
+def test_prefill_bench_connector_rejects_invalid_config(
+    extra_config, enable_prefix_caching, error
 ):
     with pytest.raises(ValueError, match=error):
         DecodeBenchTestRunner(
             block_size=16,
             num_gpu_blocks=8,
-            kv_connector_extra_config={
-                "uncached_prompt_tokens": uncached_prompt_tokens
-            },
+            kv_connector="PrefillBenchConnector",
+            kv_connector_extra_config=extra_config,
             enable_prefix_caching=enable_prefix_caching,
         )
+
+
+def test_prefill_bench_connector_refills_preempted_request():
+    runner = DecodeBenchTestRunner(
+        block_size=16,
+        num_gpu_blocks=8,
+        kv_connector="PrefillBenchConnector",
+        kv_connector_extra_config={"uncached_prompt_tokens": 16},
+        enable_prefix_caching=False,
+    )
+    req = runner.new_request(list(range(48)))
+    runner.run_single_step()
+    assert runner.scheduler.reset_prefix_cache(reset_running_requests=True)
+
+    output, metadata = runner.run_single_step()
+    # The resumed request also recomputes the token sampled in the first step.
+    assert output.num_scheduled_tokens == {req.request_id: 17}
+    assert metadata.reqs_to_fill[req.request_id][1] == 32
 
 
 def test_decode_bench_connector_prefix_hit_fills_only_suffix_blocks():
