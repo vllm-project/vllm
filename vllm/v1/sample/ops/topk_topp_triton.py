@@ -679,6 +679,26 @@ def _topk_topp_kernel(
                 # max so the search converges to -inf (no masking).
                 min_logit = tl.minimum(min_logit, max_logit)
 
+                # If the reference exceeded every logit, all exponentials
+                # underflowed to zero, so sum_exp_logits is 0 and the pivot
+                # below becomes NaN, which the final-pivot guard turns into
+                # "keep the whole row". Fall back to the row maximum as the
+                # reference and recompute the sum. Probabilities are
+                # invariant to the reference, so this only restores the
+                # values that underflowed. The all -inf row is excluded:
+                # its max is -inf and the search must stay a no-op.
+                if sum_exp_logits == 0.0 and max_logit > -float("inf"):
+                    max_sample = max_logit
+                    sum_exp_logits = 0.0
+                    for i in range(0, NUM_TILES):
+                        offs_n = i * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+                        mask_n = offs_n < VOCAB_SIZE
+                        logits_blk = tl.load(
+                            LOGITS_ROW + offs_n, mask=mask_n, other=-float("inf")
+                        )
+                        probs_blk = tl.exp(logits_blk - max_sample)
+                        probs_blk = tl.where(mask_n, probs_blk, 0.0)
+                        sum_exp_logits += tl.sum(probs_blk)
                 idx = tl.cast(p * 200, tl.int32)
                 idx = tl.maximum(0, tl.minimum(idx, 199))
                 sigma = tl.load(NORMAL_CDF_TO_SIGMA_TABLE + idx)
