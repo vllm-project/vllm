@@ -6307,6 +6307,7 @@ def test_rocm_fused_v32_dense_prefill_matches_mqa(
             )
 
 
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm backend")
 @pytest.mark.parametrize(
     "head_size,kv_cache_dtype,has_sink,rejected",
     [
