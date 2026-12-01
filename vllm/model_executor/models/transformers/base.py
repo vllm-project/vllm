@@ -62,6 +62,7 @@ from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
     QKVParallelLinear,
     UnquantizedLinearMethod,
+    adjust_block_scale_shard,
 )
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     UnquantizedEmbeddingMethod,
@@ -110,6 +111,10 @@ from vllm.model_executor.models.utils import (
     spec_decode_needs_target_embed,
 )
 from vllm.model_executor.offloader import BaseOffloader, NoopOffloader, get_offloader
+from vllm.model_executor.parameter import (
+    BlockQuantScaleParameter,
+    PerTensorScaleParameter,
+)
 from vllm.sequence import IntermediateTensors
 
 if TYPE_CHECKING:
@@ -1106,36 +1111,40 @@ class Base(
             name: str, tensor: torch.Tensor
         ) -> dict[str, torch.Tensor] | None:
             """Split another tensor of a module whose weight a converter splits (e.g. a
-            quantized checkpoint's `weight_scale`) like the weight: by its rows or by
-            blocks of them, and copy a single value or a 1-D tensor of another length
-            (e.g. `weight_shape`) to every piece. `None` if `name` is no such tensor."""
-            module, _, param = name.rpartition(".")
-            if param == "weight":
+            quantized checkpoint's `weight_scale`) like the weight, as the vLLM
+            parameter it loads into lays it out, or copy it to every piece if that
+            parameter has no output dim (e.g. a per-tensor scale). `None` if `name` is
+            no such tensor."""
+            module, _, param_name = name.rpartition(".")
+            if param_name == "weight":
                 return None
             weight, pattern = rename_source_key(
                 f"{module}.weight", renamings, converters
             )
-            if pattern is None or loaded_by(weight) is None:
+            if pattern is None or (loader := loaded_by(weight)) is None:
                 return None
             targets = pattern_to_converter[pattern].target_patterns
             if len(targets) < 2:
                 return None
+            if (param := getattr(loader[0], param_name, None)) is None:
+                return None
             weight_names = [weight.replace(targets[0], t) for t in targets]
-            rows = [get_parameter(w).shape[0] for w in weight_names]
-            if tensor.dim() <= 1 and tensor.shape[:1] != (sum(rows),):
-                pieces = (tensor,) * len(rows)
-            else:
-                block, rest = divmod(sum(rows), tensor.shape[0])
-                if rest or any(r % block for r in rows):
-                    raise ValueError(
-                        f"Cannot split {name!r} of shape {tuple(tensor.shape)} like "
-                        f"its weight, into {rows} rows."
-                    )
-                pieces = tensor.split([r // block for r in rows])
-            return {
-                w.removesuffix("weight") + param: piece
-                for w, piece in zip(weight_names, pieces)
-            }
+            names = [w.removesuffix("weight") + param_name for w in weight_names]
+            dim = getattr(param, "output_dim", None)
+            if dim is None or isinstance(param, PerTensorScaleParameter):
+                return dict.fromkeys(names, tensor)
+            sizes = [get_parameter(w).shape[0] for w in weight_names]
+            if isinstance(param, BlockQuantScaleParameter):
+                block_size = loader[0].weight_block_size
+                sizes = [adjust_block_scale_shard(block_size, s, 0)[0] for s in sizes]
+            elif getattr(param, "packed_dim", None) == dim:
+                sizes = [param.adjust_shard_indexes_for_packing(s, 0)[0] for s in sizes]
+            if sum(sizes) != tensor.shape[dim]:
+                raise ValueError(
+                    f"Cannot split {name!r} of shape {tuple(tensor.shape)} like its "
+                    f"weight, into {sizes} along dim {dim}."
+                )
+            return dict(zip(names, tensor.split(sizes, dim)))
 
         # Stands in for the model whose parameters `Split` reads the sizes of
         unfused = SimpleNamespace(get_parameter=get_parameter)

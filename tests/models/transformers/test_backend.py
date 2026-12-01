@@ -53,6 +53,14 @@ from vllm.model_executor.models.utils import (
     WeightsMapper,
     _model_to_pp_missing_layer_names,
 )
+from vllm.model_executor.parameter import (
+    BasevLLMParameter,
+    BlockQuantScaleParameter,
+    ChannelQuantScaleParameter,
+    PackedvLLMParameter,
+    PerTensorScaleParameter,
+    RowvLLMParameter,
+)
 
 from ...conftest import HfRunner, VllmRunner
 from ...utils import create_new_process_for_each_test, multi_gpu_test, prep_prompts
@@ -1121,9 +1129,12 @@ def test_ignored_unexpected_patterns_match_renamed_keys():
     assert loaded == {"model.layers.0.mlp.post_norm.weight"}
 
 
-@pytest.mark.skipif(
+requires_split = pytest.mark.skipif(
     not hasattr(core_model_loading, "Split"), reason="`Split` needs Transformers 5.20"
 )
+
+
+@requires_split
 def test_convert_weights_splits_fused_gqa_qkv(dist_init, default_vllm_config):
     """A checkpoint that fuses GQA `[q|k|v]` into one tensor (Sarvam-30B) is split
     into each projection's size, after the renamings, also into a quantized module
@@ -1214,9 +1225,7 @@ def test_converters_apply_to_renamed_weights():
     torch.testing.assert_close(text.embed_tokens.weight, torch.cat(wte))
 
 
-@pytest.mark.skipif(
-    not hasattr(core_model_loading, "Split"), reason="`Split` needs Transformers 5.20"
-)
+@requires_split
 @pytest.mark.parametrize("lora", [False, True])
 def test_split_into_vllm_fused_qkv(lora, dist_init, default_vllm_config):
     """`Split` sizes targets that vLLM fused into a `QKVParallelLinear` by its full
@@ -1298,6 +1307,7 @@ def _quantized_split_stub() -> _LoadPathStub:
     model.self_attn.qkv_proj = QKVParallelLinear(
         6, head_size=2, total_num_heads=4, total_num_kv_heads=1
     )
+    model.self_attn.qkv_proj.weight_block_size = [2, 2]
     model.mlp = nn.Module()
     model.mlp.gate_up_proj = MergedColumnParallelLinear(6, [4, 4])
     stacked: dict[str, tuple[str, ShardId]] = {
@@ -1321,55 +1331,140 @@ def _quantized_split_stub() -> _LoadPathStub:
     return model
 
 
-@pytest.mark.skipif(
-    not hasattr(core_model_loading, "Split"), reason="`Split` needs Transformers 5.20"
-)
+def _param(cls: type[BasevLLMParameter], **kwargs) -> partial[BasevLLMParameter]:
+    """A vLLM parameter of `cls`, built in the test, which has the TP group."""
+    return partial(cls, data=torch.empty(0), weight_loader=lambda *_: None, **kwargs)
+
+
+_SPLIT_CASES = {
+    # (checkpoint name, vLLM parameter it loads into, shape, pieces or `None` = copy)
+    "fp8_per_tensor": (
+        "self_attn.att_proj.weight_scale",
+        _param(PerTensorScaleParameter),
+        (1,),
+        None,
+    ),
+    "modelopt_0_dim": (
+        "mlp.ff_proj.input_scale",
+        _param(PerTensorScaleParameter),
+        (),
+        None,
+    ),
+    "weight_shape": (
+        "mlp.ff_proj.weight_shape",
+        _param(BasevLLMParameter),
+        (2,),
+        None,
+    ),
+    "per_channel": (
+        "self_attn.att_proj.weight_scale",
+        _param(ChannelQuantScaleParameter, output_dim=0),
+        (12, 1),
+        [(8, 1), (2, 1), (2, 1)],
+    ),
+    "per_channel_1d_same_length": (
+        "mlp.ff_proj.weight_scale",
+        _param(ChannelQuantScaleParameter, output_dim=0),
+        (8,),
+        [(4,), (4,)],
+    ),
+    "block": (
+        "self_attn.att_proj.weight_scale",
+        _param(BlockQuantScaleParameter, output_dim=0, input_dim=1),
+        (6, 3),
+        [(4, 3), (1, 3), (1, 3)],
+    ),
+    "packed_along_input": (
+        "mlp.ff_proj.weight_packed",
+        _param(
+            PackedvLLMParameter,
+            input_dim=1,
+            output_dim=0,
+            packed_dim=1,
+            packed_factor=8,
+        ),
+        (8, 3),
+        [(4, 3), (4, 3)],
+    ),
+    "gptq_qweight_transposed": (
+        "self_attn.att_proj.qweight",
+        _param(
+            PackedvLLMParameter,
+            input_dim=0,
+            output_dim=1,
+            packed_dim=0,
+            packed_factor=8,
+        ),
+        (2, 12),
+        [(2, 8), (2, 2), (2, 2)],
+    ),
+    "gptq_qzeros_packed_along_output": (
+        "mlp.ff_proj.qzeros",
+        _param(
+            PackedvLLMParameter,
+            input_dim=0,
+            output_dim=1,
+            packed_dim=1,
+            packed_factor=4,
+        ),
+        (1, 2),
+        [(1, 1), (1, 1)],
+    ),
+    "gptq_g_idx_same_length": (
+        "mlp.ff_proj.g_idx",
+        _param(RowvLLMParameter, input_dim=0),
+        (8,),
+        None,
+    ),
+}
+
+
+@requires_split
 @pytest.mark.parametrize(
-    ("name", "shape", "pieces"),
-    [
-        ("self_attn.att_proj.weight_scale", (1,), None),  # FP8 per tensor
-        ("mlp.ff_proj.input_scale", (1,), None),
-        ("self_attn.att_proj.input_scale", (), None),  # modelopt FP8
-        ("mlp.ff_proj.weight_shape", (2,), None),  # int4 pack-quantized
-        ("self_attn.att_proj.weight_scale", (12, 1), [(8, 1), (2, 1), (2, 1)]),
-        ("mlp.ff_proj.weight_packed", (8, 3), [(4, 3), (4, 3)]),
-        ("self_attn.att_proj.weight_scale", (6, 3), [(4, 3), (1, 3), (1, 3)]),
-        ("mlp.ff_proj.weight_scale", (8,), [(4,), (4,)]),  # 1-D, the weight's rows
-    ],
+    ("name", "param", "shape", "pieces"),
+    list(_SPLIT_CASES.values()),
+    ids=list(_SPLIT_CASES),
 )
 def test_convert_weights_splits_quantized_tensors(
-    name, shape, pieces, dist_init, default_vllm_config
+    name, param, shape, pieces, dist_init, default_vllm_config
 ):
     """The other tensors a quantized checkpoint stores with a weight that a converter
     splits (Molmo2's and Sarvam-30B's quantized checkpoints) are split like the weight,
-    by rows or blocks of rows (here per channel, packed and in blocks of 2), or copied
-    to every piece (`None`) if they're a single value or 1-D of another length."""
-    convert = _quantized_split_stub()._apply_conversion_mapping
-    tensor = torch.rand(shape)
-    module, param = name.rsplit(".", 1)
+    along the output dim of the vLLM parameter they load into and in its units (rows,
+    blocks or packed values), or copied to every piece (`None`) if that parameter has
+    none, whatever their shape."""
+    model = _quantized_split_stub()
+    param = param()
+    module, param_name = name.rsplit(".", 1)
     prefix = module.rpartition(".")[0]
+    fused = {"self_attn": "qkv_proj", "mlp": "gate_up_proj"}[prefix]
+    model.get_submodule(f"{prefix}.{fused}").register_parameter(param_name, param)
+    tensor = torch.rand(shape)
     targets = {"self_attn": ["q", "k", "v"], "mlp": ["up", "gate"]}[prefix]
 
-    converted = dict(convert([(name, tensor)]))
+    converted = dict(model._apply_conversion_mapping([(name, tensor)]))
 
-    assert list(converted) == [f"{prefix}.{t}_proj.{param}" for t in targets]
+    assert list(converted) == [f"{prefix}.{t}_proj.{param_name}" for t in targets]
     if pieces is None:
         assert all(piece is tensor for piece in converted.values())
     else:
         assert [tuple(piece.shape) for piece in converted.values()] == pieces
-        torch.testing.assert_close(torch.cat(list(converted.values())), tensor)
+        joined = torch.cat(list(converted.values()), dim=param.output_dim)
+        torch.testing.assert_close(joined, tensor)
 
 
-@pytest.mark.skipif(
-    not hasattr(core_model_loading, "Split"), reason="`Split` needs Transformers 5.20"
-)
+@requires_split
 @pytest.mark.parametrize("module", ["self_attn.att_proj", "mlp.ff_proj"])
 def test_convert_weights_rejects_quantized_tensors_that_dont_split(
     module, dist_init, default_vllm_config
 ):
-    """A tensor of a split module that divides neither like the weight nor as a single
-    value fails by name, for a module's converter and a weight's."""
-    convert = _quantized_split_stub()._apply_conversion_mapping
+    """A tensor of a split module that doesn't divide like the parameter it loads
+    into fails by name, for a module's converter and a weight's."""
+    model = _quantized_split_stub()
+    for fused in (model.self_attn.qkv_proj, model.mlp.gate_up_proj):
+        scale = _param(ChannelQuantScaleParameter, output_dim=0)
+        fused.register_parameter("weight_scale", scale())
+    convert = model._apply_conversion_mapping
 
     with pytest.raises(ValueError, match=f"Cannot split '{module}.weight_scale'"):
         list(convert([(f"{module}.weight_scale", torch.rand(5, 1))]))
