@@ -258,6 +258,7 @@ class InklingConvModelState(DefaultModelState):
         self._sconv_owners: list[InklingConvState] = []
         for m in model.modules():
             cands = [m] if isinstance(m, InklingConvState) else []
+            # Loop passes > 0 live in a plain tuple (layer.conv_states).
             extra = getattr(m, "conv_states", None)
             if isinstance(extra, (tuple, list, nn.ModuleList)):
                 cands.extend(c for c in extra if isinstance(c, InklingConvState))
@@ -436,9 +437,7 @@ class InklingConvModelState(DefaultModelState):
                 self._sconv_block_table[:num_reqs_padded].fill_(0)
                 if not inline_write:
                     self._sconv_query_start_loc[: max_reqs_bound + 1].fill_(0)
-                self._sconv_slot_mapping[:num_padded_tokens].fill_(
-                    -1
-                )
+                self._sconv_slot_mapping[:num_padded_tokens].fill_(-1)
                 self._sconv_seq_idx[:num_padded_tokens].fill_(0)
                 self._sconv_query_start[:num_padded_tokens].fill_(0)
         else:

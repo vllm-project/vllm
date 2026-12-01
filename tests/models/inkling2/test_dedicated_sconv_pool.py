@@ -12,6 +12,8 @@ import pytest
 import torch
 from torch import nn
 
+from tests.models.inkling2.test_model import TINY_CONFIG, TINY_LOOP_CONFIG
+from vllm import LLM, SamplingParams
 from vllm.config import (
     CacheConfig,
     CompilationConfig,
@@ -40,8 +42,14 @@ from vllm.platforms import current_platform
 from vllm.v1.attention.backend import AttentionCGSupport
 from vllm.v1.worker.utils import clear_layer_kv_caches
 
+if not (
+    current_platform.is_device_capability_family(100)
+    or current_platform.is_device_capability(90)
+    or current_platform.is_device_capability_family(120)
+):
+    pytest.skip("Inkling2 requires Hopper or Blackwell", allow_module_level=True)
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+
 @pytest.mark.parametrize("stream_offset,stream_width", [(0, 128), (256, 288)])
 def test_dedicated_sconv_ring_pool_full_chunked_decode_parity(
     stream_offset: int, stream_width: int
@@ -228,7 +236,6 @@ def test_dedicated_sconv_ring_pool_full_chunked_decode_parity(
             )
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize(
     "max_reqs,graph_tokens",
     [
@@ -467,12 +474,9 @@ def test_dedicated_sconv_piecewise_cudagraph_replay_parity(
             )
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_dedicated_sconv_gating_and_profiling_rebind(tmp_path) -> None:
     """Dedicated pool must turn off for prefix caching, speculative decoding,
     DBO, and context parallelism, and re-bind cleanly after profiling teardown."""
-    from tests.models.inkling2.test_model import TINY_CONFIG
-
     (tmp_path / "config.json").write_text(json.dumps(TINY_CONFIG))
     fd, dist_file = tempfile.mkstemp()
     os.close(fd)
@@ -620,7 +624,6 @@ def test_dedicated_sconv_gating_and_profiling_rebind(tmp_path) -> None:
             os.unlink(dist_file)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("inline_write", [False, True])
 def test_dedicated_sconv_dp_dummy_and_negative_idx_preserve_live_state(
     inline_write: bool,
@@ -756,39 +759,32 @@ def test_dedicated_sconv_dp_dummy_and_negative_idx_preserve_live_state(
     assert torch.equal(cache[4], saved_live[3])
 
 
-@pytest.mark.skipif(
-    not (
-        current_platform.is_device_capability_family(100)
-        or current_platform.is_device_capability(90)
-        or current_platform.is_device_capability_family(120)
-    ),
-    reason="Inkling2 requires Hopper or Blackwell",
-)
 def test_tiny_looped_dedicated_pool_piecewise_and_spec_decode_e2e(
     tmp_path,
 ) -> None:
     """End-to-end verification on default FULL_AND_PIECEWISE CUDA graphs (both
     `capture_tokens <= max_num_seqs` and `capture_tokens > max_num_seqs` with
-    queued prompts) and speculative decoding fallback."""
-    from tests.models.inkling2.test_model import TINY_LOOP_CONFIG
-    from vllm import LLM, SamplingParams
-    from vllm.distributed import cleanup_dist_env_and_memory
-
+    queued prompts), FULL downgrade, and speculative decoding fallback."""
     (tmp_path / "config.json").write_text(json.dumps(TINY_LOOP_CONFIG))
     prompts: list[list[int]] = [
         list(range(2, 2 + 19 + (i * 11) % 97)) for i in range(12)
     ]
+    capture_sizes = [1, 2, 4, 8, 16]
 
     def _run_llm(**kwargs: Any) -> list[tuple[int, ...]]:
+        comp_cfg = dict(kwargs.pop("compilation_config", {}))
+        comp_cfg.setdefault("cudagraph_capture_sizes", capture_sizes)
         llm = LLM(
             model=str(tmp_path),
             load_format="dummy",
             skip_tokenizer_init=True,
             tokenizer_mode="hf",
-            gpu_memory_utilization=0.08,
+            gpu_memory_utilization=0.04,
             max_model_len=2048,
             max_num_batched_tokens=256,
+            max_num_seqs=4,
             enable_prefix_caching=False,
+            compilation_config=comp_cfg,
             limit_mm_per_prompt={"image": 0},
             seed=0,
             **kwargs,
@@ -809,28 +805,22 @@ def test_tiny_looped_dedicated_pool_piecewise_and_spec_decode_e2e(
             cleanup_dist_env_and_memory()
 
     # 1. Reference eager run.
-    eager_tokens = _run_llm(max_num_seqs=16, enforce_eager=True)
-    # 2. Default FULL_AND_PIECEWISE at max_num_seqs=16 (exercises T <= max_num_seqs).
-    pw_16_tokens = _run_llm(max_num_seqs=16)
-    # 3. Default FULL_AND_PIECEWISE at max_num_seqs=4 < 12 prompts & < 256 tokens
-    #    (exercises T > max_num_seqs capture + queued multi-wave execution).
-    pw_4_tokens = _run_llm(max_num_seqs=4)
+    eager_tokens = _run_llm(enforce_eager=True)
+    # 2. Default FULL_AND_PIECEWISE at max_num_seqs=4 with capture_sizes=[1,2,4,8,16]
+    #    (exercises both T <= max_num_seqs and T > max_num_seqs + queued waves).
+    pw_tokens = _run_llm()
+    assert pw_tokens == eager_tokens
 
-    assert pw_16_tokens == eager_tokens
-    assert pw_4_tokens == eager_tokens
-
-    # 4. Explicit cudagraph_mode="FULL" must cleanly downgrade to
+    # 3. Explicit cudagraph_mode="FULL" must cleanly downgrade to
     #    FULL_AND_PIECEWISE via get_additional_cg_support() == UNIFORM_BATCH.
     full_downgraded_tokens = _run_llm(
-        max_num_seqs=4,
         compilation_config={"cudagraph_mode": "FULL"},
     )
     assert full_downgraded_tokens == eager_tokens
 
-    # 5. Speculative decoding with enable_prefix_caching=False must fall back to
+    # 4. Speculative decoding with enable_prefix_caching=False must fall back to
     #    SlidingWindowManager and match greedy target-only generation.
     spec_tokens = _run_llm(
-        max_num_seqs=4,
         speculative_config={
             "method": "dspark",
             "num_speculative_tokens": 7,
