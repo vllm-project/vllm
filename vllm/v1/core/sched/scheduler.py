@@ -756,6 +756,7 @@ class Scheduler(SchedulerInterface):
             iteration_details = IterationDetails()
 
         req_to_new_blocks: dict[str, KVCacheBlocks] = {}
+        req_to_prefill_checkpoints: dict[str, dict[int, tuple[int, KVCacheBlock]]] = {}
         num_scheduled_tokens: dict[str, int] = {}
         token_budget = self.max_num_scheduled_tokens
         spec = self.vllm_config.speculative_config
@@ -973,9 +974,12 @@ class Scheduler(SchedulerInterface):
                             input_budget += restored + draft_slots
                             req_to_new_blocks.pop(preempted_req_id)
                             scheduled_spec_decode_tokens.pop(preempted_req_id, None)
-                            self.kv_cache_manager.rollback_pending_mamba_prefill_checkpoints(
-                                preempted_req_id
-                            )
+                            if rolled_ckpts := req_to_prefill_checkpoints.pop(
+                                preempted_req_id, None
+                            ):
+                                self.kv_cache_manager.rollback_mamba_prefill_checkpoints(
+                                    rolled_ckpts
+                                )
                             if preempted_encoder_inputs:
                                 del scheduled_encoder_inputs[preempted_req_id]
                                 # Restore encoder compute budget if the preempted
@@ -1021,6 +1025,10 @@ class Scheduler(SchedulerInterface):
             prefill_scheduled |= request.is_prefill_chunk
             request_id = request.request_id
             req_to_new_blocks[request_id] = new_blocks
+            if new_blocks.mamba_prefill_checkpoints:
+                req_to_prefill_checkpoints[request_id] = (
+                    new_blocks.mamba_prefill_checkpoints
+                )
             num_scheduled_tokens[request_id] = num_new_tokens
             token_budget -= num_new_tokens
             input_budget -= num_new_tokens + draft_slots
@@ -1651,6 +1659,10 @@ class Scheduler(SchedulerInterface):
                 req_to_new_blocks[request_id] = self.kv_cache_manager.get_blocks(
                     request_id
                 )
+                if new_blocks.mamba_prefill_checkpoints:
+                    req_to_prefill_checkpoints[request_id] = (
+                        new_blocks.mamba_prefill_checkpoints
+                    )
                 num_scheduled_tokens[request_id] = num_new_tokens
                 token_budget -= num_new_tokens
                 input_budget -= num_new_tokens + draft_slots
@@ -1778,9 +1790,15 @@ class Scheduler(SchedulerInterface):
         kv_cache_block_copies, cow_retained_blocks = (
             self.kv_cache_manager.take_kv_cache_block_copies()
         )
-        mamba_prefill_checkpoints, checkpoint_retained_blocks = (
-            self.kv_cache_manager.take_mamba_prefill_checkpoints()
-        )
+        mamba_prefill_checkpoints: dict[int, dict[str, tuple[int, int]]] = {}
+        checkpoint_retained_blocks: list[KVCacheBlock] = []
+        for req_id, group_ckpts in req_to_prefill_checkpoints.items():
+            for group_id, (offset, blk) in group_ckpts.items():
+                mamba_prefill_checkpoints.setdefault(group_id, {})[req_id] = (
+                    offset,
+                    blk.block_id,
+                )
+                checkpoint_retained_blocks.append(blk)
         step_retained_blocks = cow_retained_blocks + checkpoint_retained_blocks
         if step_retained_blocks:
             # The copies and checkpoints run with this step's execution; the

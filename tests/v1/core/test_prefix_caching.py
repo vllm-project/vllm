@@ -4932,18 +4932,20 @@ def test_lookahead_checkpoint_has_available_hash(
         assert manager.allocate_slots(request, expected_boundary) is not None
         request.num_computed_tokens = expected_boundary
         manager.new_step_starts()
-    assert manager.allocate_slots(request, len(tokens) - request.num_computed_tokens)
+    new_blocks = manager.allocate_slots(
+        request, len(tokens) - request.num_computed_tokens
+    )
+    assert new_blocks is not None
     checkpoint_hash = request.block_hashes[expected_boundary // 64 - 1]
     blocks = manager.block_pool.get_cached_block(checkpoint_hash, [1])
     assert blocks is not None
     assert blocks[0].block_hash_num_tokens == expected_boundary
     if checkpoint_blocks:
-        checkpoints, retained = manager.take_mamba_prefill_checkpoints()
-        assert checkpoints == {
-            1: {request.request_id: (expected_boundary, blocks[0].block_id)}
+        assert new_blocks.mamba_prefill_checkpoints == {
+            1: (expected_boundary, blocks[0])
         }
         assert blocks[0].block_id not in manager.get_block_ids(request.request_id)[1]
-        manager.block_pool.free_blocks(retained)
+        manager.block_pool.free_blocks([blocks[0]])
 
     request.num_computed_tokens = len(tokens)
     manager.free(request)
