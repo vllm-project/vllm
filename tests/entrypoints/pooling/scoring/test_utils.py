@@ -7,6 +7,7 @@ from transformers import PythonBackend, TokenizersBackend
 
 from vllm.entrypoints.pooling.scoring.types import ScoreInput
 from vllm.entrypoints.pooling.scoring.utils import (
+    _truncate_text_to_tokens,
     truncate_text_to_tokens,
     validate_score_input,
 )
@@ -125,12 +126,19 @@ def test_truncate_text_to_tokens_with_siglip_slow_tokenizer():
         ("   a    photo    of    a    cat   ", 4, "   a    photo    of"),
         ("   日本語テスト", 5, "   日"),
         ("   😀🎉   breakfast", 5, "   😀"),
+        ('"breakfast🍕', 1, '"breakfast'),
+        ("(breakfast)🍕", 1, "(breakfast"),
+        ('"Breakfast"🍕', 1, '"Breakfast'),
+        ('hello"breakfast🍕', 2, 'hello"break'),
+        ('"🍕', 1, '"'),
     ]
     for sample, limit, expected in cases:
         truncated = truncate_text_to_tokens(sample, tokenizer, max_tokens=limit)
         assert truncated == expected
         assert sample.startswith(truncated)
         assert len(tokenizer.encode(truncated, add_special_tokens=False)) <= limit
+
+    assert _truncate_text_to_tokens('"breakfast🍕', tokenizer, 1) == ('"breakfast', 1)
 
 
 def test_truncate_text_to_tokens_slow_tokenizer_handles_expanded_decode():
@@ -204,10 +212,25 @@ def test_truncate_text_to_tokens_slow_tokenizer_non_monotonic_fallback():
 
         def _tokenize(self, text: str, **kwargs) -> list[str]:
             tokens: list[str] = []
-            for word in text.split():
-                if word in ("breakfast", "today"):
-                    tokens.append(word)
-                elif len(word) >= 2 and word.startswith("breakf"):
+            for raw_word in text.split():
+                word = raw_word.lstrip('"')
+                if not word:
+                    continue
+                if word == "breakfast!":
+                    # Re-segmenting suffix that shares the partial prefix token
+                    # ID with mid-word spikes, exercising the bounded fallback
+                    # rescue when `target_ids` alone would narrow `high`.
+                    tokens.extend(["sub", "sub", "x"])
+                elif word.startswith("breakfast"):
+                    tokens.append("breakfast")
+                    rest = word[len("breakfast") :]
+                    if rest == "today":
+                        tokens.append("today")
+                    elif rest:
+                        tokens.extend(["x"] * len(rest))
+                elif word == "today":
+                    tokens.append("today")
+                elif "breakfast".startswith(word):
                     # Mid-word prefix takes 2 tokens while "breakfast" takes 1.
                     tokens.extend(["sub", "sub"])
                 else:
@@ -238,6 +261,12 @@ def test_truncate_text_to_tokens_slow_tokenizer_non_monotonic_fallback():
     truncated = truncate_text_to_tokens("   breakfast today", tokenizer, max_tokens=1)
     assert truncated == "   breakfast"
     assert len(tokenizer.encode(truncated, add_special_tokens=False)) == 1
+
+    # Unspaced spans where token counts drop once a word completes must not
+    # discard the word even when decoded-prefix alignment misses.
+    assert _truncate_text_to_tokens('"breakfast🍕', tokenizer, 1) == ('"breakfast', 1)
+    assert _truncate_text_to_tokens("breakfasttoday", tokenizer, 1) == ("breakfast", 1)
+    assert _truncate_text_to_tokens("breakfast!", tokenizer, 1) == ("breakfast", 1)
 
     # Single long unspaced word stays O(log N) in encode calls.
     long_unspaced = "a" * 50_000

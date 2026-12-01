@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import re
+import string
 import unicodedata
 from collections.abc import Iterable
 from itertools import groupby
@@ -54,6 +55,7 @@ def truncate_text_to_tokens(
 
 
 _NON_WHITESPACE_RE = re.compile(r"\S+")
+_FALLBACK_SCAN_LIMIT = 32
 
 
 def _normalize_for_alignment(text: str) -> str:
@@ -64,9 +66,14 @@ def _normalize_for_alignment(text: str) -> str:
     )
 
 
+def _is_skippable_punctuation(ch: str) -> bool:
+    return ch in string.punctuation or unicodedata.category(ch).startswith("P")
+
+
 def _align_decoded_prefix(text: str, prefix: str) -> int | None:
     """Map a decoded prefix back to an end index in `text`, tolerating
-    whitespace folding, case folding, and Unicode NFKD normalization."""
+    whitespace folding, case folding, NFKD normalization, and stripped
+    punctuation."""
     if not prefix:
         return None
     if text.startswith(prefix):
@@ -84,11 +91,14 @@ def _align_decoded_prefix(text: str, prefix: str) -> int | None:
         norm = ch.lower() if ch.isascii() else _normalize_for_alignment(ch)
         if not norm:
             continue
-        if not target.startswith(norm, pos):
+        if target.startswith(norm, pos):
+            pos += len(norm)
+            if pos == target_len:
+                return idx + 1
+        elif _is_skippable_punctuation(ch):
+            continue
+        else:
             return None
-        pos += len(norm)
-        if pos == target_len:
-            return idx + 1
 
     return None
 
@@ -164,14 +174,51 @@ def _truncate_text_without_offsets(
                 w_high = w_mid
                 high = pos
 
-    while low + 1 < high:
-        mid = (low + high) // 2
-        mid_tokens = len(tokenizer.encode(text[:mid], add_special_tokens=False))
+    # Refine within the remaining unspaced span `[low, high)`. Token counts can
+    # decrease inside a span when a partial word splits into more tokens than
+    # the completed word, so only narrow `search_high` when `text[:mid]` has
+    # already reproduced `token_ids[:max_tokens]`.
+    span_high = high
+    target_ids = token_ids[:max_tokens]
+    search_low = low
+    search_high = span_high
+    while search_low + 1 < search_high:
+        mid = (search_low + search_high) // 2
+        mid_ids = tokenizer.encode(text[:mid], add_special_tokens=False)
+        mid_tokens = len(mid_ids)
         if mid_tokens <= max_tokens:
             low = mid
             low_tokens = mid_tokens
+            search_low = mid
+        elif mid_ids[:max_tokens] == target_ids:
+            search_high = mid
         else:
-            high = mid
+            search_low = mid
+
+    scan_high = 0
+    if low < search_low:
+        # Target-prefix search stepped past `(low, search_low)` (e.g. boundary
+        # re-segmentation); narrow that bracket and scan right-to-left.
+        scan_high = search_low
+        while scan_high - low > _FALLBACK_SCAN_LIMIT:
+            mid = (low + scan_high) // 2
+            mid_tokens = len(tokenizer.encode(text[:mid], add_special_tokens=False))
+            if mid_tokens <= max_tokens:
+                low = mid
+                low_tokens = mid_tokens
+            else:
+                scan_high = mid
+    elif low_tokens < max_tokens and low + 1 < span_high:
+        # Still under budget: probe a bounded window right-to-left in case a
+        # partial prefix matched `target_ids` before merging into fewer tokens.
+        scan_high = min(span_high, low + _FALLBACK_SCAN_LIMIT + 1)
+
+    for pos in range(scan_high - 1, low, -1):
+        pos_tokens = len(tokenizer.encode(text[:pos], add_special_tokens=False))
+        if pos_tokens <= max_tokens:
+            low = pos
+            low_tokens = pos_tokens
+            break
 
     return _trim_zero_token_trailing_whitespace(text[:low], low_tokens, tokenizer)
 
