@@ -434,11 +434,9 @@ def test_finer_prefix_match_unit_moves_checkpoint_to_hash_grid() -> None:
 
 
 def test_checkpoint_metadata_skips_unaligned_offset() -> None:
-    # The scheduler declines a boundary off the published alignment and
-    # reserves nothing, so the builder has to reach the same verdict or it
-    # writes a block nobody hashed.
     # Block 192, unit 96: a 700-token prompt's last hash boundary is 672, which
-    # is 32 tokens off the chunk grid.
+    # is 32 tokens off the chunk grid. The scheduler omits unaligned boundaries
+    # from `mamba_prefill_checkpoints`, so the builder emits no checkpoint.
     md = _build(
         BatchSpec(seq_lens=[700], query_lens=[700]),
         block_size=192,

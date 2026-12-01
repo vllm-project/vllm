@@ -314,9 +314,10 @@ class SingleTypeKVCacheManager(ABC):
                 `max_admission_blocks_per_request`for recycling-aware specs
                 (SWA, chunked-local).
             prefill_end: The token index the request's prefill ends at, the
-                same value the scheduler splits chunks against. Mamba reserves
-                a prefill checkpoint only on the chunk reaching it; 0 (dense
-                retention) reserves one on every chunk.
+                same value the scheduler splits chunks against. Mamba uses it
+                to exclude decode/spec-verify steps from prefill checkpoint
+                selection (while `retention_interval` controls sparse vs dense
+                retention).
 
         Returns:
             The number of blocks to allocate.
@@ -631,7 +632,7 @@ class SingleTypeKVCacheManager(ABC):
             retention_interval: Sparse local-checkpoint granularity. `None`
                 keeps dense checkpointing; `0` keeps only the latest replay
                 boundary; a positive multiple of `scheduler_block_size` keeps
-                a tail once per that-sized segment. Only SWA acts on it.
+                a tail once per that-sized segment. Acts on SWA and Mamba.
             replay_boundaries: Positions a later request replaying this prompt
                 can resume at, from `replay_boundaries`.
 
