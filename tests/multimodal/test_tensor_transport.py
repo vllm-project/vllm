@@ -402,15 +402,10 @@ AZURE_CONFIG = MMTensorRefsConfig(
 )
 
 
-class _FakeBlobProperties:
-    def __init__(self, size: int | None):
-        self.size = size
-
-
 class FakeAzureStream:
     def __init__(self, payload: bytes, size: int | None):
         self._payload = payload
-        self.properties = _FakeBlobProperties(size)
+        self.properties = type("_Props", (), {"size": size})()
         self.closed = False
 
     def chunks(self):
@@ -494,10 +489,18 @@ def test_azure_reader_reads_and_decodes():
     assert client.download_kwargs == [
         {"offset": 0, "length": len(payload) + 1, "max_concurrency": 1}
     ]
-    assert client.stream is not None
-    assert client.stream.closed
+    assert client.stream is not None and client.stream.closed
     assert tensors.keys() == expected.keys()
     assert all(torch.equal(tensors[k], v) for k, v in expected.items())
+
+    # Container-only prefix allows any blob in that container.
+    container_only = MMTensorRefsConfig(
+        azure_allowed_uri_prefix="az://tensor-container"
+    )
+    assert _azure_reader(config=container_only).validate(_azure_reference(b"x")) == (
+        "tensor-container",
+        "tenant/mm/request/image-0",
+    )
 
 
 @pytest.mark.parametrize(
@@ -515,14 +518,6 @@ def test_azure_reference_outside_allowed_prefix_is_rejected(uri):
         _azure_reader().validate(_azure_reference(b"x", uri=uri))
 
 
-def test_azure_container_only_prefix_allows_any_blob():
-    config = MMTensorRefsConfig(azure_allowed_uri_prefix="az://tensor-container")
-    assert _azure_reader(config=config).validate(_azure_reference(b"x")) == (
-        "tensor-container",
-        "tenant/mm/request/image-0",
-    )
-
-
 @pytest.mark.parametrize(
     ("status", "expected"),
     [
@@ -534,10 +529,10 @@ def test_azure_container_only_prefix_allows_any_blob():
 def test_azure_reader_maps_http_errors_by_status(status, expected):
     error = HttpResponseError(message=f"HTTP {status}")
     error.status_code = status
-    reader = _azure_reader(FakeAzureBlobServiceClient(None, error=error))
-
     with pytest.raises(expected, match="Could not load"):
-        reader.read(_azure_reference(b"x"))
+        _azure_reader(FakeAzureBlobServiceClient(None, error=error)).read(
+            _azure_reference(b"x")
+        )
 
 
 @pytest.mark.parametrize(
@@ -581,7 +576,6 @@ def test_azure_reader_without_sdk_fails_at_startup_not_per_request(monkeypatch):
         "BlobServiceClient",
         PlaceholderModule("azure_blob_missing").placeholder_attr("BlobServiceClient"),
     )
-
     with pytest.raises(ValueError, match="configured prefix"):
         _azure_reader().read(_azure_reference(b"x", uri="az://other-container/k"))
     with pytest.raises(ImportError):
