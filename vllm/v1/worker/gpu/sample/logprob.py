@@ -103,7 +103,7 @@ def compute_token_logprobs(
         token_ids.stride(0),
         num_logprobs,
         vocab_size,
-        BLOCK_SIZE=1024,  # type: ignore
+        BLOCK_SIZE=1024,
         TOPK_BLOCK_SIZE=topk_block_size,
     )
     return logprobs
@@ -178,7 +178,7 @@ def compute_topk_scores(
         logits.stride(0),
         sampled_token_ids,
         vocab_size,
-        BLOCK_SIZE=8192,  # type: ignore
+        BLOCK_SIZE=8192,
     )
     is_tensor = isinstance(cu_num_logits, torch.Tensor)
     return LogprobsTensors(

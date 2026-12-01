@@ -126,7 +126,7 @@ class PackedLoRALayerWeights(LoRALayerWeights):
         )
         self.lora_alphas = lora_alphas
         if scaling is None:
-            self.scaling = [  # type: ignore
+            self.scaling = [
                 lora_alpha / self.rank  # type: ignore # noqa
                 for lora_alpha in self.lora_alphas
             ]
@@ -152,10 +152,7 @@ class PackedLoRALayerWeights(LoRALayerWeights):
             [lora.lora_alpha if lora is not None else None for lora in loras],
             [lora.lora_a if lora is not None else None for lora in loras],
             [lora.lora_b if lora is not None else None for lora in loras],
-            scaling=[
-                1 if lora is not None else None  # type: ignore
-                for lora in loras
-            ],
+            scaling=[1 if lora is not None else None for lora in loras],
         )
         return obj
 
@@ -223,8 +220,8 @@ class PackedLoRALayerWeights(LoRALayerWeights):
         # Use each projection's own scaling (e.g. alpha/sqrt(r) for rsLoRA, or
         # per-module values from rank_pattern / alpha_pattern) instead of
         # alpha/rank.
-        w1_scaling = loras[0].scaling  # type: ignore[union-attr]
-        w2_scaling = loras[1].scaling  # type: ignore[union-attr]
+        w1_scaling = loras[0].scaling  # ty: ignore[missing-union-attribute]
+        w2_scaling = loras[1].scaling  # ty: ignore[missing-union-attribute]
         last_scaling = loras[2].scaling if loras[2] is not None else w1_scaling
 
         if is_non_gated_moe:

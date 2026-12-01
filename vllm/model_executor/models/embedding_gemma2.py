@@ -491,7 +491,7 @@ class EmbeddingGemma2ProcessingInfo(Gemma4ProcessingInfo):
         tokens["video"] = max_frames * (video_max_soft + 2 + ts_slack)
         return tokens
 
-    def get_image_repl(  # type: ignore[override]
+    def get_image_repl(  # ty: ignore[incompatible-method-override]
         self,
         *,
         image_width: int,

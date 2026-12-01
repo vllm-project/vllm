@@ -338,7 +338,7 @@ class _HostCopy:
     def _views(self, name: str) -> list[tuple["Box", torch.Tensor]]:
         parts = self.parts.get(name, ())
         flat = self.buffers[self.catalog[name][1]] if parts else None
-        return [(box, flat[o : o + _numel(box)]) for box, o in parts]  # type: ignore[index]
+        return [(box, flat[o : o + _numel(box)]) for box, o in parts]  # ty: ignore[not-subscriptable]
 
     def _index_geometry(self) -> None:
         """Device tensors to map patch elements in bulk: per checkpoint name,

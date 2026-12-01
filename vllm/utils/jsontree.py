@@ -86,9 +86,9 @@ def json_map_leaves(
 ) -> "BatchedTensorInputs" | _JSONTree[_U]:
     """Apply a function to each leaf in a nested JSON structure."""
     if isinstance(value, dict):
-        return {k: json_map_leaves(func, v) for k, v in value.items()}  # type: ignore
+        return {k: json_map_leaves(func, v) for k, v in value.items()}
     elif isinstance(value, list):
-        return [json_map_leaves(func, v) for v in value]  # type: ignore
+        return [json_map_leaves(func, v) for v in value]
     elif isinstance(value, tuple):
         return tuple(json_map_leaves(func, v) for v in value)
     else:
@@ -139,7 +139,7 @@ def json_reduce_leaves(
 def json_reduce_leaves(
     func: Callable[[_T, _T], _T] | Callable[[_U, _T], _U],
     value: _JSONTree[_T],
-    initial: _U = ...,  # type: ignore[assignment]
+    initial: _U = ...,  # ty: ignore[invalid-parameter-default]
     /,
 ) -> _T | _U:
     """Apply a function of two arguments cumulatively to each leaf in a

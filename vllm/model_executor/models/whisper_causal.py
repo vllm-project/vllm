@@ -131,7 +131,7 @@ def create_whisper_attention_backend_with_block_pooling(
     underlying_builder = underlying_attn_backend.get_builder_cls()
     underlying_impl = underlying_attn_backend.get_impl_cls()
 
-    class WhisperCausalAttentionWithBlockPoolingBuilder(underlying_builder):  # type: ignore
+    class WhisperCausalAttentionWithBlockPoolingBuilder(underlying_builder):
         # Full cudagraphs only for uniform single-token decode: capture bakes in
         # tensor addresses, so `build` writes metadata into persistent buffers
         # (below). Prefill/mixed batches fall back to piecewise.
@@ -263,7 +263,7 @@ def create_whisper_attention_backend_with_block_pooling(
     # computed by `WhisperCausalAttentionWithBlockPoolingBuilder` instead of
     # the one from `forward_context.slot_mapping` (model runner).
     # This follows the same pattern as CrossAttentionImpl.
-    class WhisperCausalAttentionWithBlockPoolingImpl(underlying_impl):  # type: ignore[valid-type,misc]
+    class WhisperCausalAttentionWithBlockPoolingImpl(underlying_impl):  # ty: ignore[unsupported-base]
         def forward(
             self,
             layer: torch.nn.Module,

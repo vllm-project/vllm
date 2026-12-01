@@ -4,7 +4,7 @@
 from vllm.parser.engine.registered_adapters import MinimaxM3ParserToolAdapter
 
 
-class MinimaxM3ToolParser(MinimaxM3ParserToolAdapter):  # type: ignore[valid-type, misc]
+class MinimaxM3ToolParser(MinimaxM3ParserToolAdapter):  # ty: ignore[unsupported-base]
     # Required and named tool choices parse the native M3 syntax instead of
     # forcing JSON output.
     supports_required_and_named = False

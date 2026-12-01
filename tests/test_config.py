@@ -91,7 +91,7 @@ DEVICE_TYPE = current_platform.device_type
 
 def validate_mamba_cached_kernel(config: VllmConfig) -> None:
     # mypy sees the @model_validator as a descriptor proxy, not a callable
-    VllmConfig.validate_mamba_cached_kernel(config)  # type: ignore[operator]
+    VllmConfig.validate_mamba_cached_kernel(config)  # ty: ignore[not-callable]
 
 
 def test_nested_rope_validation_patch_preserves_flat_rope_parameters(monkeypatch):
@@ -5031,7 +5031,7 @@ def test_scheduler_config_init():
     with pytest.raises(ValidationError):
         # Positional InitVars missing
         # (InitVars cannot have defaults otherwise they will become attributes)
-        SchedulerConfig()  # type: ignore[call-arg]
+        SchedulerConfig()  # ty: ignore[missing-argument]
 
     with pytest.raises(AttributeError):
         # InitVar does not become an attribute
@@ -5666,14 +5666,14 @@ def test_invalid_watermark_key_file_is_rejected_without_quoting_it(tmp_path, con
     key_file.write_text(content)
 
     with pytest.raises(ValidationError, match="decimal integer") as error:
-        WatermarkConfig(key_file=str(key_file))  # type: ignore[call-arg]
+        WatermarkConfig(key_file=str(key_file))  # ty: ignore[missing-argument]
 
     assert content not in str(error.value).replace(str(key_file), "")
 
 
 def test_missing_watermark_key_file_is_rejected(tmp_path):
     with pytest.raises(ValidationError, match="Cannot read watermark key file"):
-        WatermarkConfig(key_file=str(tmp_path / "missing"))  # type: ignore[call-arg]
+        WatermarkConfig(key_file=str(tmp_path / "missing"))  # ty: ignore[missing-argument]
 
 
 @patch("vllm.config.ModelConfig")

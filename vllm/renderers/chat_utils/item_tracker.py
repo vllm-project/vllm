@@ -321,7 +321,7 @@ class BaseMultiModalItemTracker(ABC, Generic[_T]):
 
         # Track original modality for vision_chunk items
         if use_vision_chunk:
-            self._items_by_modality[input_modality].append(item)  # type: ignore
+            self._items_by_modality[input_modality].append(item)
             self._modality_order["vision_chunk"].append(original_modality)
         else:
             self._items_by_modality[original_modality].append(item)
@@ -407,7 +407,7 @@ def _resolve_vision_chunk_items(
                     VisionChunkImage(type="image", image=image_data, uuid=uuid)
                 )
             else:
-                processed_chunks.append(data)  # type: ignore[arg-type]
+                processed_chunks.append(data)  # ty: ignore[invalid-argument-type]
         elif inner_modality == "video":
             # For video, we may need to split into chunks
             # if processor supports it
@@ -434,9 +434,9 @@ def _resolve_vision_chunk_items(
                     video_idx += 1
                 except Exception as e:
                     logger.warning("Failed to split video chunks: %s", e)
-                    processed_chunks.append(data)  # type: ignore[arg-type]
+                    processed_chunks.append(data)  # ty: ignore[invalid-argument-type]
             else:
-                processed_chunks.append(data)  # type: ignore[arg-type]
+                processed_chunks.append(data)  # ty: ignore[invalid-argument-type]
     return processed_chunks, vision_chunks_uuids
 
 

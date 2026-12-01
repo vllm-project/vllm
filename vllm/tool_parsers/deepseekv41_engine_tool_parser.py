@@ -4,5 +4,5 @@
 from vllm.parser.engine.registered_adapters import DeepSeekV41ParserToolAdapter
 
 
-class DeepSeekV41EngineToolParser(DeepSeekV41ParserToolAdapter):  # type: ignore[valid-type, misc]
+class DeepSeekV41EngineToolParser(DeepSeekV41ParserToolAdapter):  # ty: ignore[unsupported-base]
     structural_tag_model = "deepseek_v4_1"
