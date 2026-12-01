@@ -16,6 +16,7 @@ from .param_sweep import ParameterSweep, ParameterSweepItem
 from .serve import (
     SweepServeArgs,
     _get_comb_base_path,
+    _ServerResetError,
     run_comb,
     server_ctx,
     server_error_handler,
@@ -126,71 +127,15 @@ def explore_comb_workloads(
 
     print(f"Dataset size: {dataset_size}")
 
-    serial_workload_data = run_comb_workload(
-        server,
-        bench_cmd,
-        serve_comb=serve_comb,
-        bench_comb=bench_comb | {"max_concurrency": 1},
-        link_vars=link_vars,
-        experiment_dir=experiment_dir,
-        num_runs=num_runs,
-        dry_run=dry_run,
-        warmup_num_prompts=warmup_num_prompts,
-        continue_on_error=continue_on_error,
-        workload_var=workload_var,
-        workload_value=1,
-    )
-    batch_workload_data = run_comb_workload(
-        server,
-        bench_cmd,
-        serve_comb=serve_comb,
-        bench_comb=bench_comb | {"max_concurrency": dataset_size},
-        link_vars=link_vars,
-        experiment_dir=experiment_dir,
-        num_runs=num_runs,
-        dry_run=dry_run,
-        warmup_num_prompts=warmup_num_prompts,
-        continue_on_error=continue_on_error,
-        workload_var=workload_var,
-        workload_value=dataset_size,
-    )
-
-    if not serial_workload_data or not batch_workload_data:
-        if dry_run:
-            print("Omitting intermediate Workload iterations.")
-        else:
-            print(
-                "Unable to establish both Workload Explorer endpoints; "
-                "skipping intermediate workload levels."
-            )
-        print("[WL END]")
-        return []
-
-    serial_workload_value = math.ceil(
-        _estimate_workload_avg(serial_workload_data, workload_var)
-    )
-    print(f"Serial inference: {workload_var}={serial_workload_value}")
-
-    batch_workload_value = math.floor(
-        _estimate_workload_avg(batch_workload_data, workload_var)
-    )
-    print(f"Batch inference: {workload_var}={batch_workload_value}")
-
-    # Avoid duplicated runs for intermediate values if the range between
-    # `serial_workload_value` and `batch_workload_value` is small
-    inter_workload_values = np.linspace(
-        serial_workload_value, batch_workload_value, workload_iters
-    )[1:-1]
-    inter_workload_values = sorted(set(map(round, inter_workload_values)))
-
+    serial_workload_data: list[dict[str, object]] | None = None
+    batch_workload_data: list[dict[str, object]] | None = None
     inter_workloads_data: list[dict[str, object]] = []
-    for inter_workload_value in inter_workload_values:
-        print(f"Exploring: {workload_var}={inter_workload_value}")
-        inter_workload_data = run_comb_workload(
+    try:
+        serial_workload_data = run_comb_workload(
             server,
             bench_cmd,
             serve_comb=serve_comb,
-            bench_comb=bench_comb,
+            bench_comb=bench_comb | {"max_concurrency": 1},
             link_vars=link_vars,
             experiment_dir=experiment_dir,
             num_runs=num_runs,
@@ -198,14 +143,81 @@ def explore_comb_workloads(
             warmup_num_prompts=warmup_num_prompts,
             continue_on_error=continue_on_error,
             workload_var=workload_var,
-            workload_value=inter_workload_value,
+            workload_value=1,
         )
-        if inter_workload_data is not None:
-            inter_workloads_data.extend(inter_workload_data)
+        batch_workload_data = run_comb_workload(
+            server,
+            bench_cmd,
+            serve_comb=serve_comb,
+            bench_comb=bench_comb | {"max_concurrency": dataset_size},
+            link_vars=link_vars,
+            experiment_dir=experiment_dir,
+            num_runs=num_runs,
+            dry_run=dry_run,
+            warmup_num_prompts=warmup_num_prompts,
+            continue_on_error=continue_on_error,
+            workload_var=workload_var,
+            workload_value=dataset_size,
+        )
 
-    print("[WL END]")
+        if not serial_workload_data or not batch_workload_data:
+            if dry_run:
+                print("Omitting intermediate Workload iterations.")
+            else:
+                print(
+                    "Unable to establish both Workload Explorer endpoints; "
+                    "skipping intermediate workload levels."
+                )
+            print("[WL END]")
+            return []
 
-    return serial_workload_data + inter_workloads_data + batch_workload_data
+        serial_workload_value = math.ceil(
+            _estimate_workload_avg(serial_workload_data, workload_var)
+        )
+        print(f"Serial inference: {workload_var}={serial_workload_value}")
+
+        batch_workload_value = math.floor(
+            _estimate_workload_avg(batch_workload_data, workload_var)
+        )
+        print(f"Batch inference: {workload_var}={batch_workload_value}")
+
+        # Avoid duplicated runs for intermediate values if the range between
+        # `serial_workload_value` and `batch_workload_value` is small
+        inter_workload_values = np.linspace(
+            serial_workload_value, batch_workload_value, workload_iters
+        )[1:-1]
+        inter_workload_values = sorted(set(map(round, inter_workload_values)))
+
+        for inter_workload_value in inter_workload_values:
+            print(f"Exploring: {workload_var}={inter_workload_value}")
+            inter_workload_data = run_comb_workload(
+                server,
+                bench_cmd,
+                serve_comb=serve_comb,
+                bench_comb=bench_comb,
+                link_vars=link_vars,
+                experiment_dir=experiment_dir,
+                num_runs=num_runs,
+                dry_run=dry_run,
+                warmup_num_prompts=warmup_num_prompts,
+                continue_on_error=continue_on_error,
+                workload_var=workload_var,
+                workload_value=inter_workload_value,
+            )
+            if inter_workload_data is not None:
+                inter_workloads_data.extend(inter_workload_data)
+
+        print("[WL END]")
+
+        return serial_workload_data + inter_workloads_data + batch_workload_data
+    except _ServerResetError as exc:
+        exc.completed_runs = (
+            (serial_workload_data or [])
+            + inter_workloads_data
+            + exc.completed_runs
+            + (batch_workload_data or [])
+        )
+        raise
 
 
 def explore_combs_workloads(
@@ -239,6 +251,7 @@ def explore_combs_workloads(
                 serve_comb=serve_comb,
                 experiment_dir=experiment_dir,
                 continue_on_error=continue_on_error,
+                all_data=all_data,
             ),
             server_ctx(
                 serve_cmd,

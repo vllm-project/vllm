@@ -24,6 +24,15 @@ except ImportError:
     pd = PlaceholderModule("pandas")
 
 
+class _ServerResetError(RuntimeError):
+    def __init__(
+        self, error: Exception, completed_runs: list[dict[str, object]]
+    ) -> None:
+        super().__init__(str(error))
+        self.error = error
+        self.completed_runs = list(completed_runs)
+
+
 @contextlib.contextmanager
 def run_server(
     serve_cmd: list[str],
@@ -270,9 +279,14 @@ def run_comb(
             if server is not None:
                 try:
                     server.after_bench(bench_overrides.apply_to_cmd(bench_cmd))
-                except Exception:
+                except Exception as reset_error:
                     if not server.after_bench_cmd:
-                        raise
+                        if comb_data:
+                            with _get_comb_run_path(base_path, run_number=None).open(
+                                "w"
+                            ) as f:
+                                json.dump(comb_data, f, indent=4)
+                        raise _ServerResetError(reset_error, comb_data) from reset_error
             return None
 
     if warmup_num_prompts > 0:
@@ -311,12 +325,16 @@ def server_error_handler(
     serve_comb: ParameterSweepItem,
     experiment_dir: Path,
     continue_on_error: bool,
+    all_data: list[dict[str, object]],
 ):
     try:
         yield
     except Exception as exc:
         if not continue_on_error:
             raise
+        if isinstance(exc, _ServerResetError):
+            all_data.extend(exc.completed_runs)
+            exc = exc.error
         failure_name = sanitize_filename(
             f"SERVE-{serve_comb.name or 'default'}-failure.json"
         )
@@ -365,6 +383,7 @@ def run_combs(
                 serve_comb=serve_comb,
                 experiment_dir=experiment_dir,
                 continue_on_error=continue_on_error,
+                all_data=all_data,
             ),
             server_ctx(
                 serve_cmd,

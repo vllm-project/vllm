@@ -96,6 +96,9 @@ Run results become complete only after the benchmark and its cleanup succeed.
 Failed attempts do not publish a new final result file. With `--resume`, runs
 marked by `.failure.json` are retried even if an older result file exists;
 successful retries clear that marker. Partial summaries do not prevent retries.
+If a later reset and its recovery both fail, earlier completed runs remain in
+the combination summary and aggregate output. Failed and unattempted runs remain
+retryable with `--resume`.
 
 Both options are also supported by `vllm bench sweep serve_workload`.
 In either sweep mode, an unrecovered built-in reset failure stops measurements
