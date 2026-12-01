@@ -845,3 +845,112 @@ def test_autotune_cache_key_separates_moe_routed_tuning_under_dp(monkeypatch):
     assert key(2, "1", routed=False) == key(2, "0", routed=False)
     sim = "uniform_random"
     assert key(2, "1", routed=True, sim=sim) == key(2, "0", routed=True, sim=sim)
+
+
+def test_autotune_cache_key_normalizes_non_shape_eplb_fields():
+    """EPLB runtime/logging knobs (window_size, step_interval, log_balancedness,
+    communicator, etc.) do not change FlashInfer kernel shapes and must not
+    invalidate the autotune cache. Only num_redundant_experts and
+    draft_num_redundant_experts (when > 0) may affect local physical expert
+    counts."""
+    from vllm.config.parallel import EPLBConfig, ParallelConfig
+    from vllm.model_executor.warmup.flashinfer_autotune_cache import (
+        _normalize_parallel_config_for_hash,
+    )
+
+    def key(parallel_config: ParallelConfig) -> str:
+        return hash_config(_normalize_parallel_config_for_hash(parallel_config))
+
+    static = ParallelConfig(
+        data_parallel_size=2,
+        enable_expert_parallel=True,
+        enable_eplb=False,
+    )
+    eplb_zero = ParallelConfig(
+        data_parallel_size=2,
+        enable_expert_parallel=True,
+        enable_eplb=True,
+        eplb_config=EPLBConfig(
+            num_redundant_experts=0,
+            window_size=1,
+            step_interval=10**9,
+            log_balancedness=True,
+            log_balancedness_interval=1,
+        ),
+    )
+    # Negative control: the raw compile factors still distinguish them.
+    assert hash_config(eplb_zero) != hash_config(static)
+    assert key(eplb_zero) == key(static)
+    assert _normalize_parallel_config_for_hash(static) is static
+
+    eplb_a = ParallelConfig(
+        data_parallel_size=2,
+        enable_expert_parallel=True,
+        enable_eplb=True,
+        eplb_config=EPLBConfig(
+            num_redundant_experts=4,
+            window_size=1000,
+            step_interval=512,
+            log_balancedness=False,
+        ),
+    )
+    eplb_b = ParallelConfig(
+        data_parallel_size=2,
+        enable_expert_parallel=True,
+        enable_eplb=True,
+        eplb_config=EPLBConfig(
+            num_redundant_experts=4,
+            window_size=200,
+            step_interval=2048,
+            log_balancedness=True,
+            log_balancedness_interval=50,
+            communicator="torch_gloo",
+            enable_migration_batching=True,
+        ),
+    )
+    eplb_more = ParallelConfig(
+        data_parallel_size=2,
+        enable_expert_parallel=True,
+        enable_eplb=True,
+        eplb_config=EPLBConfig(num_redundant_experts=8),
+    )
+    eplb_draft = ParallelConfig(
+        data_parallel_size=2,
+        enable_expert_parallel=True,
+        enable_eplb=True,
+        eplb_config=EPLBConfig(num_redundant_experts=4, draft_num_redundant_experts=8),
+    )
+    assert key(eplb_a) == key(eplb_b)
+    assert key(eplb_a) != key(eplb_more)
+    assert key(eplb_a) != key(eplb_draft)
+    assert key(eplb_a) != key(static)
+
+    # Elastic EP requires enable_eplb=True (and use_async=False without NIXL).
+    elastic_a = ParallelConfig(
+        data_parallel_size=2,
+        enable_expert_parallel=True,
+        enable_eplb=True,
+        enable_elastic_ep=True,
+        eplb_config=EPLBConfig(
+            num_redundant_experts=0,
+            step_interval=256,
+            use_async=False,
+        ),
+    )
+    elastic_b = ParallelConfig(
+        data_parallel_size=2,
+        enable_expert_parallel=True,
+        enable_eplb=True,
+        enable_elastic_ep=True,
+        eplb_config=EPLBConfig(
+            num_redundant_experts=0,
+            window_size=200,
+            step_interval=9999,
+            log_balancedness=True,
+            use_async=False,
+        ),
+    )
+    norm_elastic_a = _normalize_parallel_config_for_hash(elastic_a)
+    assert norm_elastic_a.enable_eplb is True
+    assert norm_elastic_a.eplb_config.num_redundant_experts == 0
+    assert key(elastic_a) == key(elastic_b)
