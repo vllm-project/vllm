@@ -10,6 +10,9 @@ from vllm.third_party.flash_linear_attention.ops import (
     fused_recurrent_gated_delta_rule,
     fused_sigmoid_gating_delta_rule_update,
 )
+from vllm.third_party.flash_linear_attention.ops.fused_sigmoid_gating import (
+    deferred_spec_state_fits,
+)
 from vllm.utils.torch_utils import set_random_seed
 
 DEVICE = current_platform.device_type
@@ -275,3 +278,17 @@ def test_fused_sigmoid_gating_delta_rule_update_defer_spec_state(
             atol=1e-4,
             rtol=1e-4,
         )
+
+
+@pytest.mark.parametrize(
+    "num_speculative_tokens,head_k_dim,head_v_dim,fits",
+    [(1, 128, 128, True), (14, 128, 128, True), (15, 128, 128, False)],
+)
+def test_deferred_spec_state_fits(
+    num_speculative_tokens: int, head_k_dim: int, head_v_dim: int, fits: bool
+) -> None:
+    """The deferred spec state mode is enabled only if the records of all
+    draft tokens fit in one state slot, e.g. not for a 16-token draft block."""
+    assert (
+        deferred_spec_state_fits(num_speculative_tokens, head_k_dim, head_v_dim) == fits
+    )
