@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import json
 import tempfile
 from collections import OrderedDict
 from importlib import reload
@@ -10,7 +9,6 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 import torch.nn as nn
-from safetensors.torch import save_file
 
 from vllm.distributed import (
     cleanup_dist_env_and_memory,
