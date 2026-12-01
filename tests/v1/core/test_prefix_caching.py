@@ -7481,3 +7481,68 @@ def test_mamba_deprioritize_preserves_shared_fork_fallback():
     pool.get_new_blocks(num_uncached + 1)
     assert pool.get_cached_block(branch_b.block_hashes[4], [1]) is None
     assert pool.get_cached_block(root_a.block_hashes[1], [1]) is not None
+
+
+def test_mamba_deprioritize_external_hit_tracks_predecessor():
+    """An externally loaded Mamba state (e.g. from CPU offload) is recorded as
+    the request's resumed hit rather than a new tip, preserving the tip chain."""
+    block_size = 16
+    manager = make_kv_cache_manager(
+        _make_hybrid_kv_cache_config(block_size, 60, ["full", "mamba"]),
+        max_model_len=8192,
+        enable_caching=True,
+        hash_block_size=block_size,
+        retention_interval=None,
+    )
+    pool = manager.block_pool
+    mamba_mgr = manager.coordinator.single_type_managers[1]
+    assert isinstance(mamba_mgr, MambaManager)
+
+    older = make_request("o", [9] * 40, block_size, sha256)
+    assert _run_mamba_finished_request(manager, older, [32, 40]) == 0
+    turn1 = make_request("t1", [1] * 40, block_size, sha256)
+    assert _run_mamba_finished_request(manager, turn1, [32, 40]) == 0
+
+    # Evict turn1's tip from GPU (simulating reload from CPU tier on turn2).
+    t1_blocks = pool.get_cached_block(turn1.block_hashes[1], [1])
+    assert t1_blocks is not None
+    pool.evict_blocks({t1_blocks[0].block_id})
+    assert pool.get_cached_block(turn1.block_hashes[1], [1]) is None
+
+    # Turn 2 loads turn1's 32-token prefix asynchronously from an external tier,
+    # re-caches the loaded block on GPU on completion, then computes up to 80.
+    turn2 = make_request("t2", [1] * 40 + [2] * 40, block_size, sha256)
+    manager.new_step_starts()
+    assert manager.allocate_slots(
+        turn2,
+        num_new_tokens=0,
+        num_external_computed_tokens=32,
+        delay_cache_blocks=True,
+    )
+    turn2.num_computed_tokens = 32
+    manager.cache_blocks(turn2, 32)
+    assert pool.get_cached_block(turn1.block_hashes[1], [1]) is not None
+    assert mamba_mgr._req_hit.get(turn2.request_id) == turn1.block_hashes[1]
+    assert turn2.request_id not in mamba_mgr._req_tip
+
+    manager.new_step_starts()
+    assert manager.allocate_slots(turn2, num_new_tokens=32)
+    turn2.num_computed_tokens = 64
+    manager.new_step_starts()
+    assert manager.allocate_slots(turn2, num_new_tokens=16)
+    turn2.num_computed_tokens = 80
+    turn2.status = RequestStatus.FINISHED_STOPPED
+    manager.free(turn2)
+
+    # Turn 3 hits turn2 locally and advances to 120, deprioritizing the reloaded
+    # turn1 state on GPU ahead of older's blocks.
+    turn3 = make_request("t3", [1] * 40 + [2] * 40 + [3] * 40, block_size, sha256)
+    assert _run_mamba_finished_request(manager, turn3, [112, 120]) == 80
+
+    num_uncached = pool.get_num_uncached_free_blocks(pool.num_gpu_blocks)
+    pool.get_new_blocks(num_uncached)
+    assert pool.get_cached_block(turn1.block_hashes[1], [1]) is not None
+    pool.get_new_blocks(1)
+    assert pool.get_cached_block(turn1.block_hashes[1], [1]) is None
+    assert pool.get_cached_block(turn2.block_hashes[4], [1]) is not None
+    assert pool.get_cached_block(older.block_hashes[1], [0, 1]) is not None
