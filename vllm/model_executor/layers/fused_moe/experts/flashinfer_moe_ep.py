@@ -43,6 +43,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kNvfp4Static,
     require_finite_positive_scales,
 )
+from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
@@ -57,7 +58,7 @@ _supported_weight_quant_schemes: frozenset[QuantKey] = frozenset(
 _supported_activations: frozenset[MoEActivation] = frozenset((MoEActivation.SILU,))
 
 
-class FlashInferMoeEpExperts(mk.FusedMoEExpertsModular):
+class FlashInferMoeEpExperts(mk.FusedMoEExpertsModular, WeightReloadValidator):
     @staticmethod
     def prepare_fp8_weights(
         layer: RoutedExperts,
@@ -83,6 +84,10 @@ class FlashInferMoeEpExperts(mk.FusedMoEExpertsModular):
     ) -> None:
         super().__init__(moe_config, quant_config)
         self._adapter: FlashInferMoeEp | None = None
+
+    def validate_weight_reload(self) -> None:
+        if self._adapter is not None:
+            self._adapter.validate_weight_reload()
 
     @staticmethod
     def is_supported_config(
