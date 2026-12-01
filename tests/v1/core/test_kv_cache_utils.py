@@ -887,11 +887,17 @@ def test_free_kv_cache_block_queue_insert_before_cached():
 
     # Inserting before any append places blocks at the tail without setting
     # _cached_head, so subsequent appends still follow them.
+    assert queue.deprioritized_head is None
+    assert queue.cached_head is None
     queue.insert_before_cached([blocks[2]])
     assert [b.block_id for b in queue.get_all_free_blocks()] == [0, 1, 2]
+    assert queue.deprioritized_head is blocks[2]
+    assert queue.cached_head is None
 
     queue.append_n([blocks[3], blocks[4]])
     assert [b.block_id for b in queue.get_all_free_blocks()] == [0, 1, 2, 3, 4]
+    assert queue.deprioritized_head is blocks[2]
+    assert queue.cached_head is blocks[3]
 
     # Repeated middle-tier inserts preserve FIFO order before _cached_head (3).
     queue.insert_before_cached([blocks[5], blocks[6]])
@@ -907,6 +913,14 @@ def test_free_kv_cache_block_queue_insert_before_cached():
         4,
     ]
     assert queue.num_free_blocks == 8
+    assert queue.deprioritized_head is blocks[2]
+    assert queue.cached_head is blocks[3]
+
+    # Removing deprioritized_head (2) advances it to 5.
+    queue.remove(blocks[2])
+    assert queue.deprioritized_head is blocks[5]
+    queue.insert_before_cached([blocks[2]])
+    assert queue.deprioritized_head is blocks[5]
 
     # Removing _cached_head (3) advances it to 4.
     queue.remove(blocks[3])
@@ -915,26 +929,31 @@ def test_free_kv_cache_block_queue_insert_before_cached():
         7,
         0,
         1,
-        2,
         5,
         6,
+        2,
         3,
         4,
     ]
+    assert queue.deprioritized_head is blocks[5]
+    assert queue.cached_head is blocks[4]
 
     # Removing the last appended block (4) clears _cached_head to None.
     queue.remove(blocks[4])
+    assert queue.cached_head is None
+    assert queue.deprioritized_head is blocks[5]
     queue.append(blocks[4])
     assert [b.block_id for b in queue.get_all_free_blocks()] == [
         7,
         0,
         1,
-        2,
         5,
         6,
+        2,
         3,
         4,
     ]
+    assert queue.cached_head is blocks[4]
 
 
 @pytest.mark.parametrize("pop_mode", ["popleft", "popleft_1", "popleft_n"])
@@ -956,25 +975,47 @@ def test_free_kv_cache_block_queue_cached_head_across_pops(pop_mode):
     # Remaining queue is [2, 3] with _cached_head at 2.
     queue.insert_before_cached([blocks[4]])
     assert [b.block_id for b in queue.get_all_free_blocks()] == [4, 2, 3]
+    assert queue.deprioritized_head is blocks[4]
+    assert queue.cached_head is blocks[2]
 
-    # Draining the queue clears _cached_head cleanly.
+    # Popping the single deprioritized block clears deprioritized_head while
+    # preserving cached_head.
+    if pop_mode == "popleft":
+        assert queue.popleft() is blocks[4]
+    else:
+        assert queue.popleft_n(1) == [blocks[4]]
+    assert queue.deprioritized_head is None
+    assert queue.cached_head is blocks[2]
+
+    # Re-insert and drain all remaining blocks across both heads.
+    queue.insert_before_cached([blocks[4]])
     drained = queue.popleft_n(queue.num_free_blocks)
     assert [b.block_id for b in drained] == [4, 2, 3]
+    assert queue.deprioritized_head is None
+    assert queue.cached_head is None
     queue.insert_before_cached([blocks[0]])
     queue.append(blocks[1])
     assert [b.block_id for b in queue.get_all_free_blocks()] == [0, 1]
+    assert queue.deprioritized_head is blocks[0]
+    assert queue.cached_head is blocks[1]
 
 
 def test_free_kv_cache_block_queue_reset_cached_head():
     blocks = [KVCacheBlock(block_id=i) for i in range(4)]
     queue = FreeKVCacheBlockQueue([])
     queue.append_n([blocks[0], blocks[1]])
+    queue.insert_before_cached([blocks[2]])
     queue.reset_cached_head()
+    assert queue.deprioritized_head is None
+    assert queue.cached_head is None
     # After reset, all existing blocks act as uncached; middle-tier inserts go
     # after them and before new appends.
+    queue.remove(blocks[2])
     queue.insert_before_cached([blocks[2]])
     queue.append(blocks[3])
     assert [b.block_id for b in queue.get_all_free_blocks()] == [0, 1, 2, 3]
+    assert queue.deprioritized_head is blocks[2]
+    assert queue.cached_head is blocks[3]
 
 
 def test_generate_block_hash_extra_keys():

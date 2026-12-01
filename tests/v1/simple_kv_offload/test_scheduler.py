@@ -3971,7 +3971,8 @@ def _run_mamba_offload_request(
     req_id: str,
     token_ids: list[int],
     hash_block_size: int,
-) -> Request:
+) -> tuple[Request, bool]:
+    """Run a request to completion and return `(request, loaded_from_cpu)`."""
     req = Request(
         req_id,
         token_ids,
@@ -3980,10 +3981,13 @@ def _run_mamba_offload_request(
         block_hasher=get_request_block_hasher(hash_block_size, sha256),
     )
     engine.add_request(req)
+    loaded_from_cpu = False
     for _ in range(16):
         step = engine.schedule()
         meta = step.kv_connector_metadata
         assert isinstance(meta, SimpleCPUOffloadMetadata)
+        if meta.load_event >= 0:
+            loaded_from_cpu = True
         finished_recving = (
             set(meta.load_event_to_reqs.get(meta.load_event, ()))
             if meta.load_event >= 0
@@ -4030,7 +4034,7 @@ def _run_mamba_offload_request(
         if meta.store_event >= 0:
             simulate_store_completion(sched, meta.store_event)
     assert not sched.has_pending_stores()
-    return req
+    return req, loaded_from_cpu
 
 
 @pytest.mark.cpu_test
@@ -4046,13 +4050,14 @@ def test_mamba_deprioritize_superseded_state_in_cpu_pool(
     )
     cpu_pool = sched.cpu_block_pool
 
-    older = _run_mamba_offload_request(engine, sched, "o", [9] * 40, BLOCK_SIZE)
-    turn1 = _run_mamba_offload_request(engine, sched, "t1", [1] * 40, BLOCK_SIZE)
+    older, _ = _run_mamba_offload_request(engine, sched, "o", [9] * 40, BLOCK_SIZE)
+    turn1, _ = _run_mamba_offload_request(engine, sched, "t1", [1] * 40, BLOCK_SIZE)
     if reset_gpu_between_turns:
         assert engine.kv_cache_manager.reset_prefix_cache()
-    turn2 = _run_mamba_offload_request(
+    turn2, t2_loaded = _run_mamba_offload_request(
         engine, sched, "t2", [1] * 40 + [2] * 40, BLOCK_SIZE
     )
+    assert t2_loaded is reset_gpu_between_turns
 
     # After turn2, turn1 is the t-1 fallback and stays behind older in normal LRU.
     free_blocks = cpu_pool.free_block_queue.get_all_free_blocks()
@@ -4063,12 +4068,12 @@ def test_mamba_deprioritize_superseded_state_in_cpu_pool(
 
     if reset_gpu_between_turns:
         assert engine.kv_cache_manager.reset_prefix_cache()
-    _run_mamba_offload_request(
+    _, t3_loaded = _run_mamba_offload_request(
         engine, sched, "t3", [1] * 40 + [2] * 40 + [3] * 40, BLOCK_SIZE
     )
+    assert t3_loaded is reset_gpu_between_turns
 
-    free_blocks = cpu_pool.free_block_queue.get_all_free_blocks()
-    num_uncached = sum(b.block_hash is None for b in free_blocks)
+    num_uncached = cpu_pool.get_num_uncached_free_blocks(cpu_pool.num_gpu_blocks)
     assert num_uncached > 0
 
     # Consuming uncached CPU blocks leaves deprioritized turn1 states readable.
@@ -4102,25 +4107,29 @@ def test_mamba_deprioritize_partial_tail_in_cpu_pool(
     )
     cpu_pool = sched.cpu_block_pool
 
-    older = _run_mamba_offload_request(engine, sched, "o", [9] * 25, hbs)
+    older, _ = _run_mamba_offload_request(engine, sched, "o", [9] * 25, hbs)
     # Prompt lengths 25 -> 41 -> 57 place prompt boundaries at 24, 40, 56
     # (all non-multiples of BLOCK_SIZE=16).
-    turn1 = _run_mamba_offload_request(engine, sched, "t1", [1] * 25, hbs)
+    turn1, _ = _run_mamba_offload_request(engine, sched, "t1", [1] * 25, hbs)
     if reset_gpu_between_turns:
         assert engine.kv_cache_manager.reset_prefix_cache()
-    turn2 = _run_mamba_offload_request(engine, sched, "t2", [1] * 25 + [2] * 16, hbs)
+    turn2, t2_loaded = _run_mamba_offload_request(
+        engine, sched, "t2", [1] * 25 + [2] * 16, hbs
+    )
+    assert t2_loaded is reset_gpu_between_turns
     if reset_gpu_between_turns:
         assert engine.kv_cache_manager.reset_prefix_cache()
-    _run_mamba_offload_request(engine, sched, "t3", [1] * 25 + [2] * 16 + [3] * 16, hbs)
+    _, t3_loaded = _run_mamba_offload_request(
+        engine, sched, "t3", [1] * 25 + [2] * 16 + [3] * 16, hbs
+    )
+    assert t3_loaded is reset_gpu_between_turns
 
     t1_idx = 24 // hbs - 1
     t2_idx = 40 // hbs - 1
     o_idx = 24 // hbs - 1
     assert cpu_pool.get_cached_block(turn1.block_hashes[t1_idx], [1]) is not None
 
-    num_uncached = sum(
-        b.block_hash is None for b in cpu_pool.free_block_queue.get_all_free_blocks()
-    )
+    num_uncached = cpu_pool.get_num_uncached_free_blocks(cpu_pool.num_gpu_blocks)
     cpu_pool.get_new_blocks(num_uncached + 1)
     assert cpu_pool.get_cached_block(turn1.block_hashes[t1_idx], [1]) is None
     assert cpu_pool.get_cached_block(turn2.block_hashes[t2_idx], [1]) is not None
@@ -4140,7 +4149,7 @@ def test_lazy_offload_skips_gpu_deprioritized_mamba_and_deprioritizes_cpu() -> N
     # Part 1: Run 3 hot turns on GPU so GPU deprioritizes turn1's Mamba state.
     # Flushing uncached blocks puts turn1's deprioritized Mamba block at the
     # front of the lazy scan window; the lazy scan must not offload it to CPU.
-    t1 = _run_mamba_offload_request(engine, sched, "g1", [1] * 40, BLOCK_SIZE)
+    t1, _ = _run_mamba_offload_request(engine, sched, "g1", [1] * 40, BLOCK_SIZE)
     _run_mamba_offload_request(engine, sched, "g2", [1] * 40 + [2] * 40, BLOCK_SIZE)
     _run_mamba_offload_request(
         engine, sched, "g3", [1] * 40 + [2] * 40 + [3] * 40, BLOCK_SIZE
@@ -4149,9 +4158,7 @@ def test_lazy_offload_skips_gpu_deprioritized_mamba_and_deprioritizes_cpu() -> N
     assert t1_gpu_mamba is not None
     assert cpu_pool.get_cached_block(t1.block_hashes[1], [1]) is None
 
-    num_uncached_gpu = sum(
-        b.block_hash is None for b in gpu_pool.free_block_queue.get_all_free_blocks()
-    )
+    num_uncached_gpu = gpu_pool.get_num_uncached_free_blocks(gpu_pool.num_gpu_blocks)
     fillers = gpu_pool.get_new_blocks(num_uncached_gpu)
     meta = sched.build_connector_meta(make_scheduler_output({}))
     assert t1_gpu_mamba[0].block_id not in meta.store_gpu_blocks
@@ -4166,10 +4173,7 @@ def test_lazy_offload_skips_gpu_deprioritized_mamba_and_deprioritizes_cpu() -> N
     assert sched.reset()
 
     def offload_all_gpu_normal_lru() -> None:
-        uncached = sum(
-            b.block_hash is None
-            for b in gpu_pool.free_block_queue.get_all_free_blocks()
-        )
+        uncached = gpu_pool.get_num_uncached_free_blocks(gpu_pool.num_gpu_blocks)
         pinned = gpu_pool.get_new_blocks(uncached)
         for _ in range(4):
             m = sched.build_connector_meta(make_scheduler_output({}))
@@ -4178,27 +4182,35 @@ def test_lazy_offload_skips_gpu_deprioritized_mamba_and_deprioritizes_cpu() -> N
             simulate_store_completion(sched, m.store_event)
         gpu_pool.free_blocks(pinned)
 
-    older = _run_mamba_offload_request(engine, sched, "lo", [8] * 40, BLOCK_SIZE)
+    older, _ = _run_mamba_offload_request(engine, sched, "lo", [8] * 40, BLOCK_SIZE)
     offload_all_gpu_normal_lru()
-    c1 = _run_mamba_offload_request(engine, sched, "lc1", [4] * 40, BLOCK_SIZE)
+    c1, _ = _run_mamba_offload_request(engine, sched, "lc1", [4] * 40, BLOCK_SIZE)
+    offload_all_gpu_normal_lru()
+    c1_cpu = cpu_pool.get_cached_block(c1.block_hashes[1], [1])
+    assert c1_cpu is not None
+    # c1's GPU block is now before cached_head via evict_first=True (not
+    # deprioritized); evicting its CPU copy must allow lazy offload to copy it
+    # back to CPU.
+    cpu_pool.evict_blocks({c1_cpu[0].block_id})
+    assert cpu_pool.get_cached_block(c1.block_hashes[1], [1]) is None
     offload_all_gpu_normal_lru()
     assert cpu_pool.get_cached_block(c1.block_hashes[1], [1]) is not None
     assert engine.kv_cache_manager.reset_prefix_cache()
 
-    c2 = _run_mamba_offload_request(
+    c2, c2_loaded = _run_mamba_offload_request(
         engine, sched, "lc2", [4] * 40 + [5] * 40, BLOCK_SIZE
     )
+    assert c2_loaded
     offload_all_gpu_normal_lru()
     assert cpu_pool.get_cached_block(c2.block_hashes[4], [1]) is not None
     assert engine.kv_cache_manager.reset_prefix_cache()
 
-    _run_mamba_offload_request(
+    _, c3_loaded = _run_mamba_offload_request(
         engine, sched, "lc3", [4] * 40 + [5] * 40 + [6] * 40, BLOCK_SIZE
     )
+    assert c3_loaded
 
-    num_uncached_cpu = sum(
-        b.block_hash is None for b in cpu_pool.free_block_queue.get_all_free_blocks()
-    )
+    num_uncached_cpu = cpu_pool.get_num_uncached_free_blocks(cpu_pool.num_gpu_blocks)
     cpu_pool.get_new_blocks(num_uncached_cpu + 1)
     assert cpu_pool.get_cached_block(c1.block_hashes[1], [1]) is None
     assert cpu_pool.get_cached_block(c2.block_hashes[4], [1]) is not None
@@ -4216,9 +4228,9 @@ def test_mamba_deprioritize_cpu_preserves_forks_aborts_and_resets() -> None:
     mamba_mgr = sched.cpu_coordinator.single_type_managers[1]
     assert isinstance(mamba_mgr, MambaManager)
 
-    older = _run_mamba_offload_request(engine, sched, "o", [9] * 40, BLOCK_SIZE)
-    root_a = _run_mamba_offload_request(engine, sched, "a", [1] * 40, BLOCK_SIZE)
-    branch_b = _run_mamba_offload_request(
+    older, _ = _run_mamba_offload_request(engine, sched, "o", [9] * 40, BLOCK_SIZE)
+    root_a, _ = _run_mamba_offload_request(engine, sched, "a", [1] * 40, BLOCK_SIZE)
+    branch_b, _ = _run_mamba_offload_request(
         engine, sched, "b", [1] * 40 + [2] * 40, BLOCK_SIZE
     )
     _run_mamba_offload_request(engine, sched, "c", [1] * 40 + [3] * 40, BLOCK_SIZE)
@@ -4261,23 +4273,101 @@ def test_mamba_deprioritize_cpu_preserves_forks_aborts_and_resets() -> None:
     assert "aborted" not in mamba_mgr._req_tip
     assert "aborted" not in sched._pending_local_mamba_hits
 
-    num_uncached = sum(
-        b.block_hash is None for b in cpu_pool.free_block_queue.get_all_free_blocks()
-    )
-    # branch_b was not deprioritized by the aborted request.
+    # branch_b was not deprioritized by the aborted request and stays behind
+    # older in normal LRU.
+    free_blocks = cpu_pool.free_block_queue.get_all_free_blocks()
     b_block = cpu_pool.get_cached_block(branch_b.block_hashes[4], [1])
     assert b_block is not None
-    assert (
-        cpu_pool.free_block_queue.get_all_free_blocks().index(b_block[0])
-        >= num_uncached
-    )
-    # Specifically, b_block is behind older_block in normal LRU.
-    assert cpu_pool.free_block_queue.get_all_free_blocks().index(
-        b_block[0]
-    ) > cpu_pool.free_block_queue.get_all_free_blocks().index(older_block[0])
+    assert free_blocks.index(b_block[0]) > free_blocks.index(older_block[0])
 
     assert sched.reset()
     assert not mamba_mgr._tips
     assert not mamba_mgr._req_hit
     assert not mamba_mgr._req_tip
     assert not sched._pending_local_mamba_hits
+    assert not sched._pending_deprioritize_hashes
+
+
+@pytest.mark.cpu_test
+def test_mamba_deprioritize_eager_out_of_order_store_completions() -> None:
+    """Advancing CPU tip lineage in request-finish order keeps `t-2`
+    deprioritization intact even when worker store completions arrive out of
+    chronological order or after later turns have already finished."""
+    engine, sched = _make_mamba_offload_engine(
+        num_gpu_blocks=80, num_cpu_blocks=80, num_mamba_groups=1, lazy=False
+    )
+    cpu_pool = sched.cpu_block_pool
+
+    older, _ = _run_mamba_offload_request(engine, sched, "o", [9] * 40, BLOCK_SIZE)
+
+    def run_without_completing_stores(
+        req_id: str, token_ids: list[int]
+    ) -> tuple[Request, list[int]]:
+        req = Request(
+            req_id,
+            token_ids,
+            SamplingParams(max_tokens=1),
+            None,
+            block_hasher=get_request_block_hasher(BLOCK_SIZE, sha256),
+        )
+        engine.add_request(req)
+        store_events: list[int] = []
+        for _ in range(16):
+            step = engine.schedule()
+            meta = step.kv_connector_metadata
+            assert isinstance(meta, SimpleCPUOffloadMetadata)
+            if meta.store_event >= 0:
+                store_events.append(meta.store_event)
+            scheduled_ids = list(step.num_scheduled_tokens)
+            sampled = [
+                [99] if req.num_computed_tokens == req.num_tokens else []
+                for _ in scheduled_ids
+            ]
+            engine.update_from_output(
+                step,
+                ModelRunnerOutput(
+                    req_ids=scheduled_ids,
+                    sampled_token_ids=sampled,
+                ),
+            )
+            if req.is_finished():
+                break
+        assert req.is_finished()
+        return req, store_events
+
+    turn1, evs1 = run_without_completing_stores("t1", [1] * 40)
+    turn2, evs2 = run_without_completing_stores("t2", [1] * 40 + [2] * 40)
+    assert evs1 and evs2
+
+    # Complete turn2's store events BEFORE turn1's.
+    for ev in reversed(evs2):
+        simulate_store_completion(sched, ev)
+
+    # Run turn3 to completion while turn1's store is still in flight.
+    _, evs3 = run_without_completing_stores("t3", [1] * 40 + [2] * 40 + [3] * 40)
+    # Issue any finish-time store queued for turn3.
+    step = engine.schedule()
+    meta = step.kv_connector_metadata
+    assert isinstance(meta, SimpleCPUOffloadMetadata)
+    if meta.store_event >= 0:
+        evs3.append(meta.store_event)
+
+    # Report remaining completions in reversed event order in one batch.
+    remaining = [*evs1, *evs3]
+    sched.update_connector_output(
+        KVConnectorOutput(
+            kv_connector_worker_meta=SimpleCPUOffloadWorkerMetadata(
+                completed_store_events={ev: 1 for ev in reversed(remaining)}
+            )
+        )
+    )
+    assert not sched.has_pending_stores()
+    assert not sched._pending_deprioritize_hashes
+
+    num_uncached = cpu_pool.get_num_uncached_free_blocks(cpu_pool.num_gpu_blocks)
+    cpu_pool.get_new_blocks(num_uncached)
+    assert cpu_pool.get_cached_block(turn1.block_hashes[1], [1]) is not None
+    cpu_pool.get_new_blocks(1)
+    assert cpu_pool.get_cached_block(turn1.block_hashes[1], [1]) is None
+    assert cpu_pool.get_cached_block(turn2.block_hashes[4], [1]) is not None
+    assert cpu_pool.get_cached_block(older.block_hashes[1], [0, 1]) is not None

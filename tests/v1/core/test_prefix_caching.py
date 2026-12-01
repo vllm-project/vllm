@@ -7483,16 +7483,20 @@ def test_mamba_deprioritize_preserves_shared_fork_fallback():
     assert pool.get_cached_block(root_a.block_hashes[1], [1]) is not None
 
 
-def test_mamba_deprioritize_external_hit_tracks_predecessor():
-    """An externally loaded Mamba state (e.g. from CPU offload) is recorded as
-    the request's resumed hit rather than a new tip, preserving the tip chain."""
+@pytest.mark.parametrize("retention_interval", [None, 0])
+def test_mamba_deprioritize_external_hit_tracks_predecessor(
+    retention_interval: int | None,
+):
+    """Externally loaded Mamba hits preserve the GPU tip chain both when
+    re-cached (`retention_interval=None`) and when sparse retention (`0`) skips
+    re-caching the loaded block."""
     block_size = 16
     manager = make_kv_cache_manager(
         _make_hybrid_kv_cache_config(block_size, 60, ["full", "mamba"]),
         max_model_len=8192,
         enable_caching=True,
         hash_block_size=block_size,
-        retention_interval=None,
+        retention_interval=retention_interval,
     )
     pool = manager.block_pool
     mamba_mgr = manager.coordinator.single_type_managers[1]
@@ -7503,46 +7507,72 @@ def test_mamba_deprioritize_external_hit_tracks_predecessor():
     turn1 = make_request("t1", [1] * 40, block_size, sha256)
     assert _run_mamba_finished_request(manager, turn1, [32, 40]) == 0
 
-    # Evict turn1's tip from GPU (simulating reload from CPU tier on turn2).
-    t1_blocks = pool.get_cached_block(turn1.block_hashes[1], [1])
-    assert t1_blocks is not None
-    pool.evict_blocks({t1_blocks[0].block_id})
-    assert pool.get_cached_block(turn1.block_hashes[1], [1]) is None
+    if retention_interval is None:
+        # Evict turn1 from GPU; turn2 reloads and re-caches it as a hit (not a tip).
+        t1_blocks = pool.get_cached_block(turn1.block_hashes[1], [1])
+        assert t1_blocks is not None
+        pool.evict_blocks({t1_blocks[0].block_id})
+        assert pool.get_cached_block(turn1.block_hashes[1], [1]) is None
 
-    # Turn 2 loads turn1's 32-token prefix asynchronously from an external tier,
-    # re-caches the loaded block on GPU on completion, then computes up to 80.
-    turn2 = make_request("t2", [1] * 40 + [2] * 40, block_size, sha256)
-    manager.new_step_starts()
-    assert manager.allocate_slots(
-        turn2,
-        num_new_tokens=0,
-        num_external_computed_tokens=32,
-        delay_cache_blocks=True,
-    )
-    turn2.num_computed_tokens = 32
-    manager.cache_blocks(turn2, 32)
-    assert pool.get_cached_block(turn1.block_hashes[1], [1]) is not None
-    assert mamba_mgr._req_hit.get(turn2.request_id) == turn1.block_hashes[1]
-    assert turn2.request_id not in mamba_mgr._req_tip
+        turn2 = make_request("t2", [1] * 40 + [2] * 40, block_size, sha256)
+        manager.new_step_starts()
+        assert manager.allocate_slots(
+            turn2,
+            num_new_tokens=0,
+            num_external_computed_tokens=32,
+            delay_cache_blocks=True,
+        )
+        turn2.num_computed_tokens = 32
+        manager.cache_blocks(turn2, 32)
+        assert pool.get_cached_block(turn1.block_hashes[1], [1]) is not None
+        assert mamba_mgr._req_hit.get(turn2.request_id) == turn1.block_hashes[1]
+        assert turn2.request_id not in mamba_mgr._req_tip
 
-    manager.new_step_starts()
-    assert manager.allocate_slots(turn2, num_new_tokens=32)
-    turn2.num_computed_tokens = 64
-    manager.new_step_starts()
-    assert manager.allocate_slots(turn2, num_new_tokens=16)
-    turn2.num_computed_tokens = 80
-    turn2.status = RequestStatus.FINISHED_STOPPED
-    manager.free(turn2)
+        for target in (64, 80):
+            manager.new_step_starts()
+            assert manager.allocate_slots(
+                turn2, num_new_tokens=target - turn2.num_computed_tokens
+            )
+            turn2.num_computed_tokens = target
+        turn2.status = RequestStatus.FINISHED_STOPPED
+        manager.free(turn2)
 
-    # Turn 3 hits turn2 locally and advances to 120, deprioritizing the reloaded
-    # turn1 state on GPU ahead of older's blocks.
-    turn3 = make_request("t3", [1] * 40 + [2] * 40 + [3] * 40, block_size, sha256)
-    assert _run_mamba_finished_request(manager, turn3, [112, 120]) == 80
+        turn3 = make_request("t3", [1] * 40 + [2] * 40 + [3] * 40, block_size, sha256)
+        assert _run_mamba_finished_request(manager, turn3, [112, 120]) == 80
+    else:
+        # Sparse retention (0): turn2 is evicted while turn1 stays on GPU; turn3
+        # reloads turn2 without re-caching it and still deprioritizes turn1.
+        turn2 = make_request("t2", [1] * 40 + [2] * 40, block_size, sha256)
+        assert _run_mamba_finished_request(manager, turn2, [64, 80]) == 32
+        t2_blocks = pool.get_cached_block(turn2.block_hashes[4], [1])
+        assert t2_blocks is not None
+        pool.evict_blocks({t2_blocks[0].block_id})
+
+        turn3 = make_request("t3", [1] * 40 + [2] * 40 + [3] * 40, block_size, sha256)
+        manager.new_step_starts()
+        assert manager.allocate_slots(
+            turn3,
+            num_new_tokens=0,
+            num_external_computed_tokens=80,
+            delay_cache_blocks=True,
+        )
+        turn3.num_computed_tokens = 80
+        manager.cache_blocks(turn3, 80)
+        assert pool.get_cached_block(turn2.block_hashes[4], [1]) is None
+        for target in (112, 120):
+            manager.new_step_starts()
+            assert manager.allocate_slots(
+                turn3, num_new_tokens=target - turn3.num_computed_tokens
+            )
+            turn3.num_computed_tokens = target
+        turn3.status = RequestStatus.FINISHED_STOPPED
+        manager.free(turn3)
 
     num_uncached = pool.get_num_uncached_free_blocks(pool.num_gpu_blocks)
     pool.get_new_blocks(num_uncached)
     assert pool.get_cached_block(turn1.block_hashes[1], [1]) is not None
     pool.get_new_blocks(1)
     assert pool.get_cached_block(turn1.block_hashes[1], [1]) is None
-    assert pool.get_cached_block(turn2.block_hashes[4], [1]) is not None
+    if retention_interval is None:
+        assert pool.get_cached_block(turn2.block_hashes[4], [1]) is not None
     assert pool.get_cached_block(older.block_hashes[1], [0, 1]) is not None
