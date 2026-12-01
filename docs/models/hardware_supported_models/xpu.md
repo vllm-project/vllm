@@ -48,7 +48,7 @@ Reflection Beam 1.0 (`BeamForCausalLM`, with its DFlash2 drafter) is
 experimental on XPU: its kernels are tested, and BF16 / FP8 models initialize
 and generate with dummy weights; accuracy is not validated yet. Its ModelOpt
 NVFP4 experts run a W4A16 Triton kernel (BF16 activations), tested at the layer
-level only.
+level only. LoRA builds and generates with dummy BF16 weights.
 
 ### Multimodal Language Models
 

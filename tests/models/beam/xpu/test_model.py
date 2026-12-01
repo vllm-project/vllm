@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Beam on XPU at model level: the platform dispatch and its import isolation."""
+"""Beam on XPU at model level: the platform dispatch and its import isolation,
+and LoRA."""
 
 import json
 import subprocess
@@ -8,6 +9,8 @@ import sys
 
 import pytest
 
+from tests.models.test_beam_construction import TINY_CONFIG
+from vllm import LLM, SamplingParams
 from vllm.platforms import current_platform
 
 pytestmark = pytest.mark.skipif(not current_platform.is_xpu(), reason="Beam XPU")
@@ -51,3 +54,26 @@ def test_xpu_dispatch_imports_no_vendor_package():
         if any(name == m or name.startswith(m + ".") for m in _FORBIDDEN_MODULES)
     ]
     assert not loaded, loaded
+
+
+@pytest.mark.usefixtures("enable_pickle")
+def test_beam_generates_with_lora(tmp_path):
+    """The XPU model supports LoRA: it builds with `enable_lora` (graph mode,
+    dummy weights) and generates."""
+    (tmp_path / "config.json").write_text(json.dumps(TINY_CONFIG))
+    llm = LLM(
+        model=str(tmp_path),
+        load_format="dummy",
+        skip_tokenizer_init=True,
+        max_model_len=256,
+        max_num_seqs=1,
+        max_num_batched_tokens=256,
+        kv_cache_memory_bytes=16 * 1024**2,
+        gpu_memory_utilization=0.25,
+        enable_lora=True,
+    )
+    outputs = llm.generate(
+        {"prompt_token_ids": [5, 6, 7, 8]},
+        SamplingParams(max_tokens=8, ignore_eos=True),
+    )
+    assert len(outputs[0].outputs[0].token_ids) == 8
