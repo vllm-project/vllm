@@ -13,12 +13,15 @@ the value dimension, so a small batch still fills the GPU; every tile writes its
 their sum of squares. The epilogue then applies the gated RMSNorm, the only step that needs
 the whole value dimension, and writes the out_proj input.
 
-With `defer_spec_state` the update kernel stores the full state only after a request's
-first token (slot 0 of its `state_indices` row). For the other tokens it records the
-normalized k, the v tile, the decay and beta in slot 1; the next step replays the
-`num_accepted_tokens - 1` accepted records onto slot 0 before its own tokens. That is one
-state store per step instead of one per token. Every spec step of a request must use this
-mode, and nothing else may read the per-token slots.
+With `defer_spec_state` the update kernel uses the deferred layout of
+`fused_sigmoid_gating_delta_rule_update(defer_spec_state=True)`: it stores the full state
+only after a request's first token (slot 0 of its `state_indices` row) and records the raw
+k, v tile, a and b of the other tokens in slot 1, as fp32 with a value tile of
+`DEFER_SPEC_STATE_BV`. The next step replays the `num_accepted_tokens - 1` accepted records
+onto slot 0 before its own tokens. That is one state store per step instead of one per
+token. Both kernels read and write the same records, so a request may move between them
+from step to step, but every spec step of a request must defer, and nothing else may read
+the per-token slots.
 """
 
 import torch
@@ -26,15 +29,20 @@ import torch
 from vllm.triton_utils import tl, triton
 from vllm.utils.platform_utils import num_compute_units
 
-
-# The value tile size of the deferred state mode; the records depend on it.
-DEFER_SPEC_STATE_BV = 16
+from .fused_sigmoid_gating import DEFER_SPEC_STATE_BV, deferred_spec_state_fits
 
 
-def deferred_spec_state_fits(num_spec: int, K: int, V: int) -> bool:
-    """Whether the records of `num_spec` draft tokens fit in one state slot."""
-    BV = DEFER_SPEC_STATE_BV
-    return num_spec * (V // BV) * (K + BV + 2) <= V * K
+@triton.jit
+def _gdn_mtp_step(b_h, b_k, b_v, b_a, b_b, neg_A, bias):
+    """One gated delta-rule update from the raw k, v, a and b of a token."""
+    x = b_a + bias
+    decay = tl.exp(neg_A * tl.where(x <= 20.0, tl.log(1 + tl.exp(x)), x))
+    beta = tl.sigmoid(b_b)
+    b_k = b_k * tl.rsqrt(tl.sum(b_k * b_k) + 1e-6)
+    b_h *= decay
+    b_v = (b_v - tl.sum(b_h * b_k[None, :], 1)) * beta
+    b_h += b_v[:, None] * b_k[None, :]
+    return b_h
 
 
 @triton.jit
@@ -66,7 +74,7 @@ def _gdn_mtp_update_kernel(
 ):
     i_v, i_n, i_hv = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     NV: tl.constexpr = V // BV
-    # One deferred-state record: normalized k, the v tile, decay and beta.
+    # One deferred-state record: raw k, the v tile, a and b.
     RECORD: tl.constexpr = K + BV + 2
     i_h = i_hv // (HV // H)
     bos = tl.load(cu_seqlens + i_n).to(tl.int64)
@@ -96,17 +104,23 @@ def _gdn_mtp_update_kernel(
     neg_A = -tl.exp(tl.load(A_log + i_hv).to(tl.float32))
     bias = tl.load(dt_bias + i_hv).to(tl.float32)
     if DEFER_SPEC_STATE:
-        # Each program owns its records, so BV must be the same in every step.
+        # Record r of program (i_hv, i_v) sits at the same address as in
+        # `fused_sigmoid_gating_delta_rule_update`, so BV must be the same in
+        # every step and in both kernels.
         record_slot = tl.load(state_indices + i_n * stride_indices_row + 1).to(tl.int64)
         p_records = state + record_slot * stride_state_slot + (i_hv * NV + i_v) * RECORD
         o_bv = tl.arange(0, BV)
-        for r in range(tl.minimum(accepted, num_indices_per_row) - 1):
+        for r in range(accepted - 1):
             p_record = p_records + r * HV * NV * RECORD
-            b_k = tl.load(p_record + o_k)
-            b_v = tl.load(p_record + K + o_bv)
-            b_h *= tl.load(p_record + K + BV)
-            b_v = (b_v - tl.sum(b_h * b_k[None, :], 1)) * tl.load(p_record + K + BV + 1)
-            b_h += b_v[:, None] * b_k[None, :]
+            b_h = _gdn_mtp_step(
+                b_h,
+                tl.load(p_record + o_k),
+                tl.load(p_record + K + o_bv),
+                tl.load(p_record + K + BV),
+                tl.load(p_record + K + BV + 1),
+                neg_A,
+                bias,
+            )
         # The records are read before this step overwrites them.
         tl.debug_barrier()
     for t in range(num_tokens):
@@ -115,21 +129,17 @@ def _gdn_mtp_update_kernel(
         b_q = tl.load(p_qkv + i_h * K + o_k).to(tl.float32)
         b_k = tl.load(p_qkv + (H + i_h) * K + o_k).to(tl.float32)
         b_v = tl.load(p_qkv + 2 * H * K + i_hv * V + o_v).to(tl.float32)
-        x = tl.load(a + row * stride_a_row + i_hv).to(tl.float32) + bias
-        decay = tl.exp(neg_A * tl.where(x <= 20.0, tl.log(1 + tl.exp(x)), x))
-        beta = tl.sigmoid(tl.load(b + row * stride_b_row + i_hv).to(tl.float32))
-
-        b_q = b_q * tl.rsqrt(tl.sum(b_q * b_q) + 1e-6) * scale
-        b_k = b_k * tl.rsqrt(tl.sum(b_k * b_k) + 1e-6)
+        b_a = tl.load(a + row * stride_a_row + i_hv).to(tl.float32)
+        b_b = tl.load(b + row * stride_b_row + i_hv).to(tl.float32)
         if DEFER_SPEC_STATE and t > 0:
             p_record = p_records + (t - 1) * HV * NV * RECORD
             tl.store(p_record + o_k, b_k)
             tl.store(p_record + K + o_bv, b_v)
-            tl.store(p_record + K + BV, decay)
-            tl.store(p_record + K + BV + 1, beta)
-        b_h *= decay
-        b_v = (b_v - tl.sum(b_h * b_k[None, :], 1)) * beta
-        b_h += b_v[:, None] * b_k[None, :]
+            tl.store(p_record + K + BV, b_a)
+            tl.store(p_record + K + BV + 1, b_b)
+
+        b_q = b_q * tl.rsqrt(tl.sum(b_q * b_q) + 1e-6) * scale
+        b_h = _gdn_mtp_step(b_h, b_k, b_v, b_a, b_b, neg_A, bias)
         # Rounded like the unfused path, whose recurrent kernel stores it first.
         b_o = tl.sum(b_h * b_q[None, :], 1).to(out.dtype.element_ty)
         tl.store(p_out + t * HV * V, b_o)
