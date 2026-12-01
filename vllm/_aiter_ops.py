@@ -2901,11 +2901,14 @@ class rocm_aiter_ops:
     @functools.cache
     def _kda_gluon_prefill_importable() -> bool:
         try:
+            from aiter.ops.triton._triton_kernels.kimi_delta_attn.flash_kda import (
+                AITER_FDA_ENABLE,
+            )
             from aiter.ops.triton.kimi_delta_attn import chunk_kimi_delta_attn
         except ImportError:
             return False
         params = inspect.signature(chunk_kimi_delta_attn).parameters
-        return "cu_seqlens_cpu" in params
+        return AITER_FDA_ENABLE and "cu_seqlens_cpu" in params
 
     @classmethod
     @if_aiter_supported
