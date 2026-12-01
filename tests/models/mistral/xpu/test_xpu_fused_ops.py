@@ -211,6 +211,9 @@ def test_indexer_q_unfused(rope, use_rope: bool):
     )
     weights = torch.randn(num_tokens, num_heads, device=DEVICE, dtype=torch.bfloat16)
     weights_scale = head_dim**-0.5 * num_heads**-0.5
+    softmax_scale, head_scale = (
+        (head_dim**-0.5, num_heads**-0.5) if use_rope else (weights_scale, 1.0)
+    )
     q_fp8_ref, w_ref = fused_indexer_q_ssmax_rope_quant(
         positions,
         q,
@@ -219,7 +222,8 @@ def test_indexer_q_unfused(rope, use_rope: bool):
         log_positions,
         s,
         b,
-        *((head_dim**-0.5, num_heads**-0.5) if use_rope else (weights_scale, 1.0)),
+        softmax_scale,
+        head_scale,
         is_neox=False,
     )
     q_fp8, w = unfused_q_rope_quant(

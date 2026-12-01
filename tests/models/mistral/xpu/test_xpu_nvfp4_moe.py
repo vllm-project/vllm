@@ -101,7 +101,7 @@ def _gemm_problem(n, k, tokens, a_div, experts=EXPERTS):
 
 
 def _run_gemm(a, weights, ids, a_div, tokens, use_td=None):
-    values = weights[0]
+    values, block_scale, global_scale = weights
     n, experts = values.shape[1], values.shape[0]
     config, split = nvfp4_moe.nvfp4_moe_config(
         tokens, TOPK, experts, experts, a.shape[1], nvfp4_moe.use_nvfp4_moe_td(values)
@@ -110,8 +110,20 @@ def _run_gemm(a, weights, ids, a_div, tokens, use_td=None):
     out = torch.full(
         (a.shape[0], a_div, n), float("nan"), dtype=torch.bfloat16, device=DEVICE
     )
+    sorted_token_ids, expert_ids, num_tokens_post_padded = alignment
     nvfp4_moe.nvfp4_moe_w4a16(
-        a, *weights, out, *alignment, a_div, config, split, use_td=use_td
+        a,
+        values,
+        block_scale,
+        global_scale,
+        out,
+        sorted_token_ids,
+        expert_ids,
+        num_tokens_post_padded,
+        a_div,
+        config,
+        split,
+        use_td=use_td,
     )
     return out.view(-1, n), split
 
@@ -291,5 +303,6 @@ def test_routed_experts_match_reference(tokens):
         w = dequant_nvfp4(w2[e], w2_scale[e]) * w2_gs[e]
         down = (h @ w.T) * topk_weights.flatten()[slots, None]
         ref.index_add_(0, rows, down)
+    assert isinstance(out, torch.Tensor)
     rel = (out.float() - ref).norm() / ref.norm()
     assert rel < 1e-2, rel
