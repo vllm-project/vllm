@@ -180,6 +180,7 @@ def test_indexer_build_survives_next_build(monkeypatch):
     device = torch.device("cuda")
     config = create_vllm_config(max_model_len=8192)
     config.model_config.hf_text_config.index_topk = 2048
+    config.attention_config.sparse_mla_shard_q_min_tokens = 1024
     config.compilation_config.static_forward_context = {
         "indexer": SimpleNamespace(use_shardq=True)
     }
