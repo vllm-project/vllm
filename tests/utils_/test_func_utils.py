@@ -4,7 +4,21 @@
 
 import pytest
 
-from vllm.utils.func_utils import supports_kw
+from vllm.utils.func_utils import safely, supports_kw
+
+
+def test_safely_warns_and_returns_the_fallback_instead_of_raising(caplog_vllm):
+    @safely(warning="Could not divide.", return_val=-1)
+    def divide(a: int, b: int) -> float:
+        return a / b
+
+    assert divide(6, 3) == 2
+    assert caplog_vllm.messages == []
+
+    assert divide(1, 0) == -1
+    assert caplog_vllm.messages == [
+        "Could not divide. (ZeroDivisionError('division by zero'))"
+    ]
 
 
 @pytest.mark.parametrize(
