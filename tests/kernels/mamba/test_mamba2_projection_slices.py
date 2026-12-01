@@ -201,3 +201,14 @@ def test_modelopt_wildcard_exclusions_cover_fused_groups(bf16_cuda):
     assert mixer.in_proj_groups == [("z", "x"), ("B", "C", "dt")]
     assert isinstance(mixer.z_x_proj.quant_method, UnquantizedLinearMethod)
     assert not isinstance(mixer.B_C_dt_proj.quant_method, UnquantizedLinearMethod)
+
+
+@pytest.mark.parametrize("groups", GROUPINGS, ids=str)
+def test_fused_slice_groups_require_a_shared_nvfp4_global_scale(bf16_cuda, groups):
+    mixer = make_mixer(FormatConfig(groups))
+    for group in groups:
+        layer = getattr(mixer, mamba2_in_proj_group_name(group))
+        assert getattr(layer, "requires_shared_weight_global_scale", False) == (
+            len(group) > 1
+        )
+

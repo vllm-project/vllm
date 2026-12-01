@@ -34,8 +34,11 @@ from vllm.model_executor.kernels.linear import (
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+from vllm.model_executor.layers.quantization import modelopt
 from vllm.model_executor.layers.quantization.modelopt import (
     LINEAR_ALGOS,
+    WEIGHT,
+    KNvfp4Static,
     ModelOptFp8Config,
     ModelOptInt8Config,
     ModelOptLinearMethod,
@@ -2022,3 +2025,47 @@ def test_modelopt_block_quant_loads_expert_blocks_with_aligned_tp_slices(
             "w2",
             0,
         )
+
+
+def _nvfp4_fused_layer(scales: list[float], strict: bool) -> torch.nn.Module:
+    layer = torch.nn.Module()
+    layer.prefix = "model.layers.0.self_attn.qkv_proj"
+    for name, value in (
+        ("weight_scale", torch.ones(4, 1).to(torch.float8_e4m3fn)),
+        ("weight_scale_2", torch.tensor(scales)),
+    ):
+        layer.register_parameter(name, torch.nn.Parameter(value, requires_grad=False))
+    if strict:
+        layer.requires_shared_weight_global_scale = True
+    return layer
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_nvfp4_fused_shards_with_a_shared_global_scale_load(monkeypatch, strict):
+    warn = Mock()
+    monkeypatch.setattr(modelopt.logger, "warning_once", warn)
+    layer = _nvfp4_fused_layer([0.5, 0.5, 0.5], strict)
+    KNvfp4Static().process(layer, WEIGHT)
+    assert layer.weight_global_scale.item() == 0.5
+    warn.assert_not_called()
+
+
+def test_nvfp4_fused_shards_with_different_global_scales_warn(monkeypatch):
+    # Existing fused checkpoints keep loading with the max scale, as before.
+    warn, debug = Mock(), Mock()
+    monkeypatch.setattr(modelopt.logger, "warning_once", warn)
+    monkeypatch.setattr(modelopt.logger, "debug", debug)
+    layer = _nvfp4_fused_layer([0.5, 1.0, 1.0], strict=False)
+    KNvfp4Static().process(layer, WEIGHT)
+    assert layer.weight_global_scale.item() == 1.0
+    warn.assert_called_once()
+    (message,), _ = debug.call_args
+    assert "model.layers.0.self_attn.qkv_proj" in message
+    assert "50.00%" in message
+
+
+def test_nvfp4_strict_fused_shards_reject_different_global_scales():
+    layer = _nvfp4_fused_layer([0.5, 1.0, 1.0], strict=True)
+    with pytest.raises(ValueError, match=r"qkv_proj.*differ by up to 50\.00%"):
+        KNvfp4Static().process(layer, WEIGHT)
+

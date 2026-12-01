@@ -690,6 +690,10 @@ class MambaMixer2(MambaBase, PluggableLayer):
                 quant_config=quant_config,
                 prefix=f"{prefix}.{name}",
             )
+            # Per-slice checkpoints have no fused-layer convention, so reject
+            # slices quantized with different NVFP4 global scales instead of
+            # running them with the group's max scale.
+            layer.requires_shared_weight_global_scale = True
         setattr(self, name, layer)
 
     def _project_in(self, hidden_states: torch.Tensor) -> torch.Tensor:
