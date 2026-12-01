@@ -33,8 +33,8 @@ from vllm.model_executor.models.transformers.multimodal import (
     MultiModalProcessor,
 )
 from vllm.model_executor.models.transformers.pooling import (
+    DebertaEncoderMixin,
     EmbeddingMixin,
-    PaddedEncoder,
     SequenceClassificationMixin,
 )
 from vllm.model_executor.models.transformers.transcription import (
@@ -175,7 +175,7 @@ class TransformersMultiModalMoEForCausalLM(MoEMixin, MultiModalMixin, CausalMixi
 class TransformersEmbeddingModel(EmbeddingMixin, LegacyMixin): ...
 
 
-class TransformersPaddedEmbeddingModel(PaddedEncoder, EmbeddingMixin):
+class TransformersPaddedEmbeddingModel(DebertaEncoderMixin, EmbeddingMixin):
     def __init__(self, *, vllm_config, prefix: str = ""):
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         # Don't load sibling .bin files (e.g. a tokenizer or pretraining generator).
