@@ -139,6 +139,7 @@ class SpecializedQwen3DSparkForCausalLM(Qwen3DSparkForCausalLM):
     of `Qwen3DSparkForCausalLM` (`model.register`). Same weights and names."""
 
     model_cls = SpecializedQwen3DSparkModel
+    supports_scheduled_width = False
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__(vllm_config=vllm_config, prefix=prefix)
