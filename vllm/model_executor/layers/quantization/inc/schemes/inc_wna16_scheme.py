@@ -175,7 +175,7 @@ class INCWna16Scheme(INCScheme):
                 ark_moe_error = ark_error or "ARK MoE kernels are unavailable"
                 method_cls: type[INCARKWNA16MoEMethod] | None = None
 
-                if backend == "ark" and envs.VLLM_XPU_INC_WNA16_MOE_W4A8 == "1":
+                if backend == "ark":
                     from .inc_w4a8_moe import (
                         INCARKW4A8MoEMethod,
                         check_xpu_moe_w4a8_supported,
@@ -200,31 +200,28 @@ class INCWna16Scheme(INCScheme):
                                 exc,
                             )
                         else:
-                            vllm_config = get_current_vllm_config_or_none()
-                            if (
-                                vllm_config is not None
-                                and vllm_config.model_config is not None
-                                and vllm_config.model_config.enable_sleep_mode
-                            ):
-                                raise NotImplementedError(
-                                    "ARK W4A8 MoE does not support sleep mode. "
-                                    "Disable sleep mode or set "
-                                    "VLLM_XPU_INC_WNA16_BACKEND=w4a16 "
-                                    "to bypass ARK."
-                                )
-
                             from vllm.model_executor.offloader.base import (
                                 NoopOffloader,
                                 get_offloader,
                             )
 
-                            if not isinstance(get_offloader(), NoopOffloader):
-                                raise NotImplementedError(
-                                    "ARK W4A8 MoE does not support CPU weight "
-                                    "offloading. Unset "
-                                    "VLLM_XPU_INC_WNA16_MOE_W4A8 to use W4A16."
+                            vllm_config = get_current_vllm_config_or_none()
+                            sleep_enabled = (
+                                vllm_config is not None
+                                and vllm_config.model_config is not None
+                                and vllm_config.model_config.enable_sleep_mode
+                            )
+                            if sleep_enabled or not isinstance(
+                                get_offloader(), NoopOffloader
+                            ):
+                                logger.debug(
+                                    "ARK W4A8 MoE is unavailable with sleep mode "
+                                    "or CPU weight offloading; falling back to "
+                                    "ARK WNA16 MoE for layer %s.",
+                                    prefix,
                                 )
-                            method_cls = INCARKW4A8MoEMethod
+                            else:
+                                method_cls = INCARKW4A8MoEMethod
 
                 if (
                     method_cls is None

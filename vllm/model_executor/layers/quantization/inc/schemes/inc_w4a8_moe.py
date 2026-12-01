@@ -74,17 +74,6 @@ def _w4a8_eager_prepack_enabled() -> bool:
     return False
 
 
-def _moe_auto_decode_max_total_tokens() -> int:
-    value = envs.ARK_MOE_AUTO_DECODE_MAX_TOKENS
-    try:
-        threshold = int(value.strip())
-    except ValueError:
-        return _MOE_AUTO_DECODE_MAX_TOTAL_TOKENS
-    if threshold <= 0:
-        return _MOE_AUTO_DECODE_MAX_TOTAL_TOKENS
-    return threshold
-
-
 def _first_attention_metadata():
     if not is_forward_context_available():
         return None
@@ -122,7 +111,7 @@ def _moe_phase_rows(num_rows: int, top_k: int) -> tuple[tuple[int, int, bool], .
                 )
                 if end > start
             )
-    return ((0, num_rows, num_rows * top_k > _moe_auto_decode_max_total_tokens()),)
+    return ((0, num_rows, num_rows * top_k > _MOE_AUTO_DECODE_MAX_TOTAL_TOKENS),)
 
 
 def _effective_moe_group_size(

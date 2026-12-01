@@ -356,10 +356,9 @@ def make_ark_triton_metadata(num_rows):
 
 
 @pytest.mark.parametrize("num_rows, use_w4a8", [(16, False), (17, True)])
-def test_ark_moe_triton_workload_fallback(monkeypatch, num_rows, use_w4a8):
+def test_ark_moe_triton_workload_fallback(num_rows, use_w4a8):
     from vllm.forward_context import ForwardContext, override_forward_context
 
-    monkeypatch.delenv("ARK_MOE_AUTO_DECODE_MAX_TOKENS", raising=False)
     context = ForwardContext(
         no_compile_layers={},
         attn_metadata={"attn": make_ark_triton_metadata(num_rows)},
@@ -389,9 +388,7 @@ def apply_ark_moe_batch(layer: RoutedExperts, rows) -> torch.Tensor:
 @torch.no_grad()
 def test_ark_moe_real_triton_dispatch(monkeypatch) -> None:
     monkeypatch.setenv(_BACKEND_ENV, "ark")
-    monkeypatch.setenv(_BACKEND_MOE_W4A8_ENV, "1")
     monkeypatch.delenv("ARK_MOE_W4A8_EAGER_PREPACK", raising=False)
-    monkeypatch.delenv("ARK_MOE_AUTO_DECODE_MAX_TOKENS", raising=False)
     layer = make_real_ark_moe_layer()
     method = layer.quant_method
     assert isinstance(method, inc_w4a8_moe.INCARKW4A8MoEMethod)
@@ -412,12 +409,9 @@ def test_ark_moe_real_triton_dispatch(monkeypatch) -> None:
 @pytest.mark.parametrize("checkpoint", [True, False], ids=["checkpoint", "kernel"])
 @torch.no_grad()
 def test_ark_moe_real_pack_reload_before_graph_replay(monkeypatch, checkpoint) -> None:
-    from vllm.utils.torch_utils import supports_xpu_graph
-
-    if not supports_xpu_graph():
+    if not current_platform.support_static_graph_mode():
         pytest.skip("XPU graph support is unavailable")
     monkeypatch.setenv(_BACKEND_ENV, "ark")
-    monkeypatch.setenv(_BACKEND_MOE_W4A8_ENV, "1")
     monkeypatch.setenv("ARK_MOE_W4A8_EAGER_PREPACK", "force")
     layer = make_real_ark_moe_layer()
     method = layer.quant_method
@@ -1612,23 +1606,17 @@ def test_wna16_xpu_moe_prefers_ark_when_moe_kernel_available(monkeypatch) -> Non
 
 
 @pytest.mark.parametrize(
-    "backend, moe_w4a8, w4a8_available, intermediate_size, expected_method",
+    "backend, w4a8_available, intermediate_size, expected_method",
     [
-        # W4A8 MoE is a separate opt-in (VLLM_XPU_INC_WNA16_MOE_W4A8=1);
-        # the default "ark" backend keeps the memory-light W4A16 MoE path.
-        ("ark", "auto", True, 768, inc_wna16_moe.INCARKWNA16MoEMethod),
-        ("ark", "1", True, 768, inc_w4a8_moe.INCARKW4A8MoEMethod),
-        ("ark", "1", False, 768, inc_wna16_moe.INCARKWNA16MoEMethod),
-        ("ark", "1", True, 800, inc_wna16_moe.INCARKWNA16MoEMethod),
-        ("ark", "0", True, 768, inc_wna16_moe.INCARKWNA16MoEMethod),
-        ("auto", "1", True, 768, inc_wna16_moe.INCARKWNA16MoEMethod),
+        ("ark", True, 768, inc_w4a8_moe.INCARKW4A8MoEMethod),
+        ("ark", False, 768, inc_wna16_moe.INCARKWNA16MoEMethod),
+        ("ark", True, 800, inc_wna16_moe.INCARKWNA16MoEMethod),
+        ("auto", True, 768, inc_wna16_moe.INCARKWNA16MoEMethod),
     ],
     ids=[
-        "ark-default-wna16",
-        "opt-in-w4a8",
-        "opt-in-missing-w4a8",
-        "opt-in-unsupported-shape",
-        "forced-off",
+        "ark-mixed-w4a8",
+        "ark-missing-w4a8",
+        "ark-unsupported-shape",
         "auto-wna16",
     ],
 )
@@ -1636,7 +1624,6 @@ def test_wna16_xpu_moe_ark_backend_selection(
     monkeypatch,
     ark_moe_backend,
     backend,
-    moe_w4a8,
     w4a8_available,
     intermediate_size,
     expected_method,
@@ -1644,7 +1631,6 @@ def test_wna16_xpu_moe_ark_backend_selection(
     from vllm.model_executor.layers.fused_moe.experts.xpu_moe import XPUExpertsWNA16
 
     monkeypatch.setenv(_BACKEND_ENV, backend)
-    monkeypatch.setenv(_BACKEND_MOE_W4A8_ENV, moe_w4a8)
     if not w4a8_available:
         monkeypatch.delattr(ark_moe_backend, "moe_gemm_w4a8")
     layer = make_xpu_wna16_moe_layer(intermediate_size)
@@ -1661,6 +1647,29 @@ def test_wna16_xpu_moe_ark_backend_selection(
     assert method.quant_config.weight_bits == 4
     assert method.quant_config.group_size == 32
     assert method.moe is layer.moe_config
+
+
+def test_wna16_xpu_moe_ark_backend_falls_back_with_cpu_offload(
+    monkeypatch, ark_moe_backend
+) -> None:
+    from vllm.model_executor.offloader.base import get_offloader, set_offloader
+    from vllm.model_executor.offloader.uva import UVAOffloader
+
+    monkeypatch.setenv(_BACKEND_ENV, "ark")
+    layer = make_xpu_wna16_moe_layer(768)
+    previous_offloader = get_offloader()
+    set_offloader(UVAOffloader(cpu_offload_max_bytes=1024**3))
+    try:
+        method = INCWna16Scheme().get_moe_method(
+            make_config(),
+            layer,
+            "model.layers.0.mlp",
+            make_layer_config(group_size=32),
+        )
+    finally:
+        set_offloader(previous_offloader)
+
+    assert type(method) is inc_wna16_moe.INCARKWNA16MoEMethod
 
 
 def test_wna16_xpu_moe_falls_back_when_ark_lacks_moe_kernel(monkeypatch) -> None:
@@ -1756,10 +1765,10 @@ def test_wna16_xpu_moe_onednn_backends_skip_ark(
 
 
 @pytest.mark.parametrize(
-    "method_cls",
+    "backend, method_cls",
     [
-        inc_wna16_moe.INCARKWNA16MoEMethod,
-        inc_w4a8_moe.INCARKW4A8MoEMethod,
+        ("auto", inc_wna16_moe.INCARKWNA16MoEMethod),
+        ("ark", inc_w4a8_moe.INCARKW4A8MoEMethod),
     ],
     ids=["wna16", "w4a8"],
 )
@@ -1767,14 +1776,10 @@ def test_wna16_xpu_moe_onednn_backends_skip_ark(
 @pytest.mark.usefixtures("require_ark_moe")
 @torch.no_grad()
 def test_wna16_xpu_moe_weight_loading_preserves_activation_config(
-    monkeypatch, method_cls, layer_overrides: bool
+    monkeypatch, backend, method_cls, layer_overrides: bool
 ) -> None:
     monkeypatch.delenv("ARK_MOE_W4A8_EAGER_PREPACK", raising=False)
-    monkeypatch.setenv(_BACKEND_ENV, "ark")
-    monkeypatch.setenv(
-        _BACKEND_MOE_W4A8_ENV,
-        "1" if method_cls is inc_w4a8_moe.INCARKW4A8MoEMethod else "0",
-    )
+    monkeypatch.setenv(_BACKEND_ENV, backend)
     overrides = (
         {"swiglu_alpha": 2.0, "swiglu_beta": 1.0, "swiglu_limit": 3.0}
         if layer_overrides
@@ -2636,7 +2641,6 @@ class TestGetLayerConfigFusedQKV:
 # ---------------------------------------------------------------------------
 
 _BACKEND_ENV = "VLLM_XPU_INC_WNA16_BACKEND"
-_BACKEND_MOE_W4A8_ENV = "VLLM_XPU_INC_WNA16_MOE_W4A8"
 _ARK_STATE = (
     "vllm.model_executor.layers.quantization.inc.schemes.inc_ark_ops.get_ark_state"
 )
@@ -3230,10 +3234,21 @@ def test_e2e_selects_w4a8_for_every_linear(vllm_runner, monkeypatch) -> None:
 
 
 @pytest.mark.usefixtures("require_ark_moe")
-def test_e2e_ark_moe_generation(vllm_runner, monkeypatch) -> None:
+@pytest.mark.parametrize(
+    "sleep_mode, method_cls",
+    [
+        (False, inc_w4a8_moe.INCARKW4A8MoEMethod),
+        (True, inc_wna16_moe.INCARKWNA16MoEMethod),
+    ],
+    ids=["mixed", "sleep-mode-w4a16"],
+)
+def test_e2e_ark_moe_generation(
+    vllm_runner, monkeypatch, sleep_mode: bool, method_cls
+) -> None:
     monkeypatch.setenv(_BACKEND_ENV, "ark")
-    monkeypatch.setenv(_BACKEND_MOE_W4A8_ENV, "1")
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    if sleep_mode:
+        monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
 
     def check_model(model):
         methods = [
@@ -3242,9 +3257,7 @@ def test_e2e_ark_moe_generation(vllm_runner, monkeypatch) -> None:
             if isinstance(module, RoutedExperts)
         ]
         assert methods
-        assert all(
-            isinstance(method, inc_w4a8_moe.INCARKW4A8MoEMethod) for method in methods
-        )
+        assert all(type(method) is method_cls for method in methods)
 
     with vllm_runner(
         "INCModel/Qwen3-30B-A3B-12L-W4A16-test",
@@ -3253,6 +3266,7 @@ def test_e2e_ark_moe_generation(vllm_runner, monkeypatch) -> None:
         enforce_eager=True,
         attention_backend="TRITON_ATTN",
         gpu_memory_utilization=0.6,
+        enable_sleep_mode=sleep_mode,
     ) as vllm_model:
         vllm_model.apply_model(check_model)
         output = vllm_model.generate_greedy(["The capital of France is"], max_tokens=8)
@@ -3260,28 +3274,3 @@ def test_e2e_ark_moe_generation(vllm_runner, monkeypatch) -> None:
     token_ids, text = output[0]
     assert len(token_ids) > 1
     assert text.strip()
-
-
-@pytest.mark.usefixtures("require_ark_moe")
-def test_e2e_ark_moe_rejects_sleep_mode(vllm_runner, monkeypatch) -> None:
-    monkeypatch.setenv(_BACKEND_ENV, "ark")
-    monkeypatch.setenv(_BACKEND_MOE_W4A8_ENV, "1")
-    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
-
-    with (
-        pytest.raises(
-            NotImplementedError,
-            match=r"ARK W4A8 MoE does not support sleep mode\..*"
-            r"VLLM_XPU_INC_WNA16_BACKEND=w4a16 to bypass ARK",
-        ),
-        vllm_runner(
-            "INCModel/Qwen3-30B-A3B-12L-W4A16-test",
-            dtype="bfloat16",
-            max_model_len=512,
-            enforce_eager=True,
-            attention_backend="TRITON_ATTN",
-            gpu_memory_utilization=0.6,
-            enable_sleep_mode=True,
-        ),
-    ):
-        pass
