@@ -4635,6 +4635,7 @@ async fn derender_stream_emits_sse_events_and_the_finished_sequence() {
                         num_cached_tokens: Some(
                             3,
                         ),
+                        weight_versions: None,
                         stop_reason: Some(
                             EosTokenId(
                                 61456,
