@@ -149,9 +149,7 @@ class RocmAttentionMetadataBuilder(AttentionMetadataBuilder[RocmAttentionMetadat
             block_table_tensor.shape[1],
             max(block_table_tensor.shape[0], seq_lens.shape[0]),
         )
-        cascade.maybe_fill_step(
-            st, block_table_tensor, seq_lens, max_query_len
-        )
+        cascade.maybe_fill_step(st, block_table_tensor, seq_lens, max_query_len)
         return attn_metadata
 
 

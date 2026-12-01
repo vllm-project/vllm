@@ -434,9 +434,7 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
             )
             return True
         dec_req, dec_q_map, chk_req, chk_tok, chk_cu, chk_len_k = (
-            cascade.decode_rows_maps(
-                m.query_start_loc, m.seq_lens, m.num_actual_tokens
-            )
+            cascade.decode_rows_maps(m.query_start_loc, m.seq_lens, m.num_actual_tokens)
         )
         if dec_req.numel() == 0:
             return False

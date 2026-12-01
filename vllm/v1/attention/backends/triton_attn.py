@@ -297,9 +297,13 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
             attn_metadata.rswa_prefix_lens = persistent_prefix_lens
             attn_metadata.rswa_window = self.rswa_window
 
-        attn_metadata.query_start_loc_cpu = common_attn_metadata.query_start_loc_cpu
-        attn_metadata.seq_lens_cpu_ub = common_attn_metadata.seq_lens_cpu_upper_bound
-        attn_metadata.num_reqs = num_reqs
+        attn_metadata.query_start_loc_cpu = (  # type: ignore[attr-defined]
+            common_attn_metadata.query_start_loc_cpu
+        )
+        attn_metadata.seq_lens_cpu_ub = (  # type: ignore[attr-defined]
+            common_attn_metadata.seq_lens_cpu_upper_bound
+        )
+        attn_metadata.num_reqs = num_reqs  # type: ignore[attr-defined]
 
         # Cascade (shared-prefix) decode: one planner fill per step for the
         # group's cascade-enabled impls; they skip their own fills. Entirely
@@ -319,9 +323,7 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
             block_table_tensor.shape[1],
             max(block_table_tensor.shape[0], seq_lens.shape[0]),
         )
-        cascade.maybe_fill_step(
-            st, block_table_tensor, seq_lens, max_query_len
-        )
+        cascade.maybe_fill_step(st, block_table_tensor, seq_lens, max_query_len)
         return attn_metadata
 
     def update_draft_decode_metadata(self, _metadata: TritonAttentionMetadata) -> None:
@@ -837,9 +839,7 @@ class TritonAttentionImpl(AttentionImpl):
             )
             return True
         dec_req, dec_q_map, chk_req, chk_tok, chk_cu, chk_len_k = (
-            cascade.decode_rows_maps(
-                m.query_start_loc, m.seq_lens, m.num_actual_tokens
-            )
+            cascade.decode_rows_maps(m.query_start_loc, m.seq_lens, m.num_actual_tokens)
         )
         if dec_req.numel() == 0:
             return False

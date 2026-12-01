@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Cascade (shared-prefix) decode attention glue for ROCm backends.
 
 Sibling requests in agentic traffic share long block-aligned prefixes.
@@ -11,8 +12,8 @@ The kernels and the planner live in AITER
 per-batch-bucket workspaces, the plain-4D layout mapping from vLLM
 paged caches, and the decode-row routing for mixed steps.
 
-Enabled with ``VLLM_ROCM_CASCADE_DECODE=1`` (pure-decode steps) and
-``VLLM_ROCM_CASCADE_MIXED=1`` (decode rows of mixed prefill/decode
+Enabled with `VLLM_ROCM_CASCADE_DECODE=1` (pure-decode steps) and
+`VLLM_ROCM_CASCADE_MIXED=1` (decode rows of mixed prefill/decode
 steps). Both default to off while the path is validated. Nothing runs
 -- at all, including buffer allocation -- with the flags off.
 """
@@ -65,9 +66,7 @@ class CascadeState:
     ):
         fns = _cascade_aiter()
         if fns is None:
-            raise RuntimeError(
-                "aiter.pa_decode_cascade ops not importable"
-            )
+            raise RuntimeError("aiter.pa_decode_cascade ops not importable")
         (
             self.pa_decode_cascade,
             plan,
@@ -129,8 +128,8 @@ class CascadeState:
             t0 = time.perf_counter()
         self.ensure_filled(block_table, seq_lens, ring=ring)
         if prof:
-            torch.cuda.synchronize()
-            print(f"[cascade-prof] fill={(time.perf_counter()-t0)*1000:6.2f}")
+            torch.accelerator.synchronize()
+            print(f"[cascade-prof] fill={(time.perf_counter() - t0) * 1000:6.2f}")
         self.pa_decode_cascade(
             output,
             query,
@@ -214,16 +213,16 @@ def eligible(
         return False
     if mixed and not envs.VLLM_ROCM_CASCADE_MIXED:
         return False
-    if not mixed and not envs.VLLM_ROCM_CASCADE_DECODE:
-        return False
-    return True
+    return mixed or envs.VLLM_ROCM_CASCADE_DECODE
 
 
 def describe_blocked_call() -> str:
     return _GATE_REASON or "not attempted"
 
 
-def _state_for(state_key, device, heads, kv_heads, dim, width, max_reqs) -> CascadeState:
+def _state_for(
+    state_key, device, heads, kv_heads, dim, width, max_reqs
+) -> CascadeState:
     # Geometry-only key: every attention instance of one KV-cache group
     # shares one cascade state. Planner metadata is layer-independent;
     # each layer folds its own query through it in stream order.
@@ -270,10 +269,14 @@ def decode_rows_maps(
     if num_actual_tokens is not None:
         total_tokens = min(total_tokens, int(num_actual_tokens))
     tok_of_req = (
-        torch.searchsorted(qsl, torch.arange(total_tokens, device=qsl.device), right=True)
+        torch.searchsorted(
+            qsl, torch.arange(total_tokens, device=qsl.device), right=True
+        )
         - 1
     )
-    chk_tok = torch.nonzero(~is_dec[tok_of_req], as_tuple=False).squeeze(1).to(torch.int32)
+    chk_tok = (
+        torch.nonzero(~is_dec[tok_of_req], as_tuple=False).squeeze(1).to(torch.int32)
+    )
     chk_len_k = seq_lens[chk_req.long()]
     return dec_req, dec_q_map, chk_req, chk_tok, chk_cu, chk_len_k
 
@@ -286,19 +289,28 @@ _ring_i = 0
 
 
 def _ring_record(bt, lens, q_map=None):
-    keep = bt.to("cpu", non_blocking=True), lens.to("cpu", non_blocking=True), (
-        None if q_map is None else q_map.to("cpu", non_blocking=True)
+    keep = (
+        bt.to("cpu", non_blocking=True),
+        lens.to("cpu", non_blocking=True),
+        (None if q_map is None else q_map.to("cpu", non_blocking=True)),
     )
     global _ring_i
     _ring_buf.append((keep[1], keep[0], keep[2], torch.cuda.Event()))
     if len(_ring_buf) > _RING_KEEP:
         _ring_buf.pop(0)
     import os
+
     path = os.environ.get("VLLM_ROCM_CASCADE_RING_PATH", "/tmp/cascade_ring")
     os.makedirs(path, exist_ok=True)
     # fire-and-forget append
-    torch.save((keep[1].to("cpu"), keep[0].to("cpu"), None if keep[2] is None else keep[2].to("cpu")),
-               f"{path}/ring_{_ring_i:06d}.pt")
+    torch.save(
+        (
+            keep[1].to("cpu"),
+            keep[0].to("cpu"),
+            None if keep[2] is None else keep[2].to("cpu"),
+        ),
+        f"{path}/ring_{_ring_i:06d}.pt",
+    )
     _ring_i += 1
 
 
@@ -339,9 +351,13 @@ def maybe_fill_step(
     st.fill(st.ws, st.pl, block_table, seq_lens)
     st.mark_consumed_with(gen)
     if prof:
-        torch.cuda.synchronize()
+        torch.accelerator.synchronize()
         c = st.ws.counts.cpu().tolist()
-        print(f"[cascade-prof] builder fill gen={gen} time={(time.perf_counter()-t0)*1000:5.2f} items={c[0]} members={c[1]} singles={c[2]}")
+        print(
+            f"[cascade-prof] builder fill gen={gen} "
+            f"time={(time.perf_counter() - t0) * 1000:5.2f} "
+            f"items={c[0]} members={c[1]} singles={c[2]}"
+        )
     prof = os.environ.get("AITER_CASCADE_PROF")
     if prof:
         import time
