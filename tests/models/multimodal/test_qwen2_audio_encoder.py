@@ -9,12 +9,10 @@ helpers have to put each item's frames in the right place.
 
 import pytest
 import torch
-from torch import nn
 
 from vllm.model_executor.models.qwen2_audio import (
     Qwen2AudioEncoder,
     lengths_to_cu_seqlens,
-    pack_conv_frames,
     packed_position_ids,
     unpack_hidden_states,
 )
@@ -33,37 +31,6 @@ def test_packed_position_ids_restart_per_item():
     # Item lengths 3, 0, 2 in a time extent of 4.
     ids = packed_position_ids([3, 0, 2], 4, torch.device("cpu"))
     assert ids.tolist() == [0, 1, 2, 0, 1]
-
-
-def test_pack_conv_frames_matches_padded_conv():
-    torch.manual_seed(0)
-    lengths = [7, 4, 9]
-    mel, hidden = 4, 8
-    input_features = torch.randn(len(lengths), mel, 16)
-    for index, length in enumerate(lengths):
-        input_features[index, :, length:] = 0.0
-
-    frames, frame_mask, keep, token_lengths = pack_conv_frames(
-        input_features, lengths, stride=2, halo=1
-    )
-    conv1 = nn.Conv1d(mel, hidden, kernel_size=3, padding=1)
-    conv2 = nn.Conv1d(hidden, hidden, kernel_size=3, stride=2, padding=1)
-    with torch.no_grad():
-        packed = conv2(nn.functional.gelu(conv1(frames.unsqueeze(0))) * frame_mask)
-        packed = packed[0].transpose(0, 1).index_select(0, keep)
-        # The reference is the padded batch the encoder sees today: each row is
-        # zero-padded, and the valid tokens are the row's prefix.
-        padded = conv2(nn.functional.gelu(conv1(input_features)))
-        expected = torch.cat(
-            [
-                padded[index, :, :tokens].transpose(0, 1)
-                for index, tokens in enumerate(token_lengths)
-            ],
-            0,
-        )
-
-    assert token_lengths == [(length - 1) // 2 + 1 for length in lengths]
-    torch.testing.assert_close(packed, expected)
 
 
 def test_unpack_hidden_states_zero_pads():

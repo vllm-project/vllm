@@ -156,66 +156,6 @@ def packed_position_ids(
     ]
 
 
-def pack_conv_frames(
-    input_features: torch.Tensor,
-    lengths: Sequence[int] | torch.Tensor,
-    *,
-    stride: int,
-    halo: int,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, list[int]]:
-    """Pack a padded batch for a strided conv front end.
-
-    Items are concatenated with zero gaps. Each gap is at least ``halo + 1``
-    frames and is widened until the next item starts on a multiple of
-    ``stride``, so the strided conv grid keeps one phase per item. The frame
-    right after an item is kept (the strided conv reads one position past the
-    item, exactly as it does in the padded batch); every other gap frame is
-    zeroed. The gaps then reproduce the per-item zero padding of the padded
-    batch.
-
-    Assumes a front end of ``kernel_size=3, padding=1`` convs whose last conv
-    has ``stride``. The caller runs the first conv over the packed frames,
-    multiplies its output by ``frame_mask``, then runs the strided conv.
-
-    Returns:
-        frames: ``[num_mel_bins, total_frames]`` packed frames.
-        frame_mask: ``[total_frames]`` 1 for frames the first conv must keep.
-        keep: indices into the strided conv output holding the valid tokens.
-        token_lengths: per-item valid token count after the strided conv.
-    """
-    if isinstance(lengths, torch.Tensor):
-        lengths = lengths.tolist()
-    lengths = [int(length) for length in lengths]
-
-    min_gap = halo + 1
-    starts: list[int] = []
-    cursor = 0
-    for length in lengths:
-        starts.append(cursor)
-        cursor += length
-        gap = (-cursor) % stride
-        while gap < min_gap:
-            gap += stride
-        cursor += gap
-
-    frames = input_features.new_zeros((input_features.size(1), cursor))
-    frame_mask = torch.zeros(
-        cursor, dtype=input_features.dtype, device=input_features.device
-    )
-    keep: list[int] = []
-    token_lengths: list[int] = []
-    for index, (start, length) in enumerate(zip(starts, lengths)):
-        if length > 0:
-            frames[:, start : start + length] = input_features[index, :, :length]
-            frame_mask[start : start + length + 1] = 1.0
-        tokens = (length - 1) // stride + 1 if length > 0 else 0
-        token_lengths.append(tokens)
-        keep.extend(range(start // stride, start // stride + tokens))
-
-    keep_index = torch.tensor(keep, dtype=torch.long, device=input_features.device)
-    return frames, frame_mask, keep_index, token_lengths
-
-
 def unpack_hidden_states(
     packed: torch.Tensor,
     lengths: Sequence[int] | torch.Tensor,
@@ -345,30 +285,26 @@ class Qwen2AudioEncoder(nn.Module):
         if not length_list or max(length_list) <= 0:
             return input_features.new_empty((0, self.embed_dim))
 
-        # Pack the valid mel frames with zero gaps so the convolutions run once
-        # over exactly the audio the batch contains. The gaps recreate the
-        # per-item zero padding the reference conv sees; zeroing the first conv
-        # output on them makes the strided conv exact at every boundary.
-        frames, frame_mask, keep, token_lengths = pack_conv_frames(
-            input_features,
-            length_list,
-            stride=self.conv2.stride[0],
-            halo=1,
-        )
-        hidden_states = F.gelu(self.conv1(frames.unsqueeze(0)))
-        hidden_states = hidden_states * frame_mask
-        hidden_states = F.gelu(self.conv2(hidden_states))[0].transpose(0, 1)
-        packed = hidden_states.index_select(0, keep)
-
-        feat_lengths = torch.tensor(
-            token_lengths, dtype=torch.long, device=input_features.device
-        )
-        time_extent = max(token_lengths)
+        # The conv runs on the batch's longest valid crop. Keep two extra frames:
+        # conv2's last valid output uses conv1 one index past the last valid mel
+        # frame, and conv1 there reads one more mel frame. The transformer (and
+        # the pooling below) run over the packed valid tokens instead.
+        max_length = max(length_list)
+        hidden_states = F.gelu(self.conv1(input_features[:, :, : max_length + 2]))
+        hidden_states = F.gelu(self.conv2(hidden_states)).permute(0, 2, 1)
+        time_extent = hidden_states.size(1)
         if time_extent > self.max_source_positions:
             raise ValueError(
                 f"Qwen2-Audio expects at most {self.max_source_positions * 2} "
-                f"mel frames, got {max(length_list)}"
+                f"mel frames, got {max_length}"
             )
+        feat_lengths = torch.tensor(
+            [(length - 1) // 2 + 1 for length in length_list],
+            dtype=torch.long,
+            device=input_features.device,
+        )
+        keep = _valid_rows(feat_lengths, time_extent, input_features.device)
+        packed = hidden_states.reshape(-1, hidden_states.size(-1)).index_select(0, keep)
         cu_seqlens = lengths_to_cu_seqlens(feat_lengths, input_features.device)
         position_ids = packed_position_ids(
             feat_lengths, time_extent, input_features.device

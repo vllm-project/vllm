@@ -514,14 +514,15 @@ length: a fixed 30 s window, or the longest clip in the batch. A 2 s clip then
 computes up to 15x more frames than it has, so both TTFT and encoder throughput
 are gated by the padding rather than by the audio in the batch.
 
-Qwen2-Audio's audio tower packs the batch instead. The valid mel frames of
-every item are concatenated into one sequence, the conv and transformer stack
-run once over it, and attention uses `cu_seqlens` so no token attends across
-items. Every valid frame gets exactly the computation it would get on its own,
-and frames past a clip's end are never computed. Packing is always on for the
-affected tower and needs no configuration. Attention goes through
-`MMEncoderAttention`, so the platform's backend is used: FlashAttention when
-the build provides it, torch SDPA otherwise.
+Qwen2-Audio's audio tower packs the batch instead. The conv runs on the
+batch's longest valid crop, the valid conv tokens are concatenated into one
+sequence, and the transformer stack runs over it with `cu_seqlens`, so no
+token attends across items. Every valid token gets exactly the transformer
+computation it would get on its own, and frames past a clip's end are never
+computed. Packing is always on for the affected tower and needs no
+configuration. Attention goes through `MMEncoderAttention`, so the platform's
+backend is used: FlashAttention when the build provides it, torch SDPA
+otherwise.
 
 ### Applicability
 
