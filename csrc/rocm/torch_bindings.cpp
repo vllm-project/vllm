@@ -13,7 +13,7 @@
 
 TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
   // vLLM custom ops for rocm. The skinny GEMMs (LLMM1, wvSplitK*, swmmacGEMM)
-  // are registered into this namespace by skinny_gemms_torch_bindings.cpp.
+  // are registered into this namespace by torch_bindings_stable.cpp.
 
 #ifdef VLLM_ROCM_GFX1100
   // MXFP4 weights x int8 activations GEMV for RDNA3/RDNA3.5 (gfx11) decode,

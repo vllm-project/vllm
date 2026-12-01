@@ -11,7 +11,7 @@
 #include <cstdint>
 #include <optional>
 
-// Skinny GEMMs, registered by skinny_gemms_torch_bindings.cpp.
+// Skinny GEMMs, registered by torch_bindings_stable.cpp.
 
 torch::stable::Tensor LLMM1(torch::stable::Tensor& in_a,
                             torch::stable::Tensor& in_b,

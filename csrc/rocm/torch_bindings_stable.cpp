@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 //
-// Registers the skinny GEMMs from _C_stable_libtorch into the _rocm_C
-// namespace; the rest of _rocm_C is registered in rocm/torch_bindings.cpp.
-// This unit is only built with the skinny GEMMs themselves, which are excluded
-// on gfx1250.
+// Registers the ROCm ops built into _C_stable_libtorch (declared in
+// ops_stable.h) into the _rocm_C namespace; the rest of _rocm_C is registered
+// in rocm/torch_bindings.cpp.
 #include <torch/csrc/stable/library.h>
 
 #include "ops_stable.h"
 
 STABLE_TORCH_LIBRARY_FRAGMENT(_rocm_C, rocm_ops) {
+// The skinny GEMM sources (csrc/rocm/skinny_gemms*.cu) are excluded on gfx1250
+// (gfx9/gfx11 ISA, unsupported there); skip these registrations to avoid
+// undefined symbols. vLLM uses default/Triton GEMM for these ops on gfx1250.
+#ifndef VLLM_SKIP_SKINNY_GEMMS
   // Custom gemm op for matrix-vector multiplication
   rocm_ops.def(
       "LLMM1(Tensor in_a, Tensor in_b, int rows_per_block) -> "
@@ -42,13 +45,16 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_rocm_C, rocm_ops) {
   rocm_ops.def(
       "swmmacGEMM(Tensor in_a, Tensor in_b, "
       "Tensor? in_bias, int logical_M, int CuCount) -> Tensor");
+#endif  // VLLM_SKIP_SKINNY_GEMMS
 }
 
 STABLE_TORCH_LIBRARY_IMPL(_rocm_C, CUDA, rocm_ops) {
+#ifndef VLLM_SKIP_SKINNY_GEMMS
   rocm_ops.impl("LLMM1", TORCH_BOX(&LLMM1));
   rocm_ops.impl("wvSplitK", TORCH_BOX(&wvSplitK));
   rocm_ops.impl("wvSplitK_int4_g", TORCH_BOX(&wvSplitK_int4_g));
   rocm_ops.impl("wvSplitKrc", TORCH_BOX(&wvSplitKrc));
   rocm_ops.impl("wvSplitKQ", TORCH_BOX(&wvSplitKQ));
   rocm_ops.impl("swmmacGEMM", TORCH_BOX(&swmmacGEMM));
+#endif  // VLLM_SKIP_SKINNY_GEMMS
 }

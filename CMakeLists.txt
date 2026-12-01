@@ -1352,6 +1352,10 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
       message(STATUS
         "Building fused KDA chunk for HIP archs: ${FUSED_KDA_CHUNK_HIP_ARCHS}")
     endif()
+
+    # Registrations of the ROCm ops built into _C_stable_libtorch, in the
+    # _rocm_C namespace.
+    list(APPEND VLLM_STABLE_EXT_SRC "csrc/rocm/torch_bindings_stable.cpp")
   endif()
 
   message(STATUS "Enabling C_stable extension.")
@@ -1725,10 +1729,9 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
     "csrc/rocm/skinny_gemms_int4_n6.cu"
     "csrc/rocm/skinny_gemms_int4_n7.cu"
     "csrc/rocm/skinny_gemms_int4_n8.cu")
-  # Both families are built into _rocm_C_skinny below, with their op
-  # registrations.
-  list(APPEND VLLM_SKINNY_SRC ${VLLM_SKINNY_INT4_SRC}
-    "csrc/rocm/skinny_gemms_torch_bindings.cpp")
+  # Both families are built into _rocm_C_skinny below. Their op registrations
+  # are in rocm/torch_bindings_stable.cpp, built into _C_stable_libtorch.
+  list(APPEND VLLM_SKINNY_SRC ${VLLM_SKINNY_INT4_SRC})
 
   # The paged attention instantiations are split over one generated translation
   # unit per (dtype, kv-cache dtype, head size, block size); compiling them in a
@@ -1833,9 +1836,9 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
   set(VLLM_ROCM_EXT_FLAGS ${VLLM_GPU_FLAGS} --offload-compress)
 
   # skinny_gemms*.cu are built on gfx9/gfx11 ISA (MFMA, dot2/dot4, legacy
-  # s_waitcnt asm) that gfx1250 (gfx12) does not provide. Exclude them, and
-  # their op registrations, from the gfx1250 build; vLLM falls back to
-  # default/Triton GEMM for those ops on gfx1250.
+  # s_waitcnt asm) that gfx1250 (gfx12) does not provide. Exclude them from the
+  # gfx1250 build and disable their op registrations (VLLM_SKIP_SKINNY_GEMMS);
+  # vLLM falls back to default/Triton GEMM for those ops on gfx1250.
   set(VLLM_SKINNY_ARCHES ${VLLM_GPU_ARCHES})
   list(FILTER VLLM_SKINNY_ARCHES EXCLUDE REGEX "gfx1250")
   if(VLLM_SKINNY_ARCHES)
@@ -1859,6 +1862,7 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
     target_link_libraries(_C_stable_libtorch PRIVATE _rocm_C_skinny)
   else()
     message(STATUS "Only gfx1250, skipping skinny_gemms")
+    target_compile_definitions(_C_stable_libtorch PRIVATE VLLM_SKIP_SKINNY_GEMMS)
   endif()
 
   set(VLLM_ROCM_HAS_GFX1100 OFF)
