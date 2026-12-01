@@ -1271,6 +1271,11 @@ class Worker(WorkerBase):
 
             trigger_inductor_lazy_init(self.device)
 
+        if current_platform.is_rocm():
+            from vllm._aiter_ops import rocm_aiter_ops
+
+            rocm_aiter_ops.log_untuned_gemm_shapes()
+
         # All warmup is done — start monitoring for unexpected JIT
         # compilations that would cause latency spikes during inference.
         self._maybe_activate_jit_monitor()
