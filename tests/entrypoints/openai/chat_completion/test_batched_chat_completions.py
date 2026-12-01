@@ -619,7 +619,7 @@ async def test_batched_parser_receives_each_prompt_prefix() -> None:
     serving.enable_prompt_tokens_details = False
     serving._include_reasoning_tokens_details = False
     serving.enable_log_outputs = False
-    serving.online_renderer = MagicMock(reasoning_effort_map={})
+    serving.online_renderer = MagicMock()
     serving.renderer = HfRenderer(
         MockVllmConfig(MockModelConfig(), parallel_config=MockParallelConfig()),
         tokenizer=None,

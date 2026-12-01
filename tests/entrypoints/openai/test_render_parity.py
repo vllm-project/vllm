@@ -459,7 +459,7 @@ class TestReasoningRenderParity:
 
     async def test_effort_map_applies_to_harmony(self, online_renderer):
         """Harmony renders the mapped effort instead of rejecting "none"."""
-        online_renderer.reasoning_effort_map = {"none": "low"}
+        online_renderer.chat_template_config.reasoning_effort_map = {"none": "low"}
 
         def render(effort: str):
             request = ChatCompletionRequest(

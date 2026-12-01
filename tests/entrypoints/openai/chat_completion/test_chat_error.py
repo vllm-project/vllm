@@ -21,6 +21,7 @@ from vllm.entrypoints.scale_out.render.serving import ServingRender
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
 from vllm.exceptions import GenerationError, VLLMValidationError
 from vllm.outputs import CompletionOutput, RequestOutput
+from vllm.renderers import BaseRenderer
 from vllm.renderers.hf import HfRenderer
 from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.renderers.types import MultiModalRequestPolicy
@@ -553,13 +554,23 @@ def test_json_schema_response_format_missing_schema():
         )
 
 
+def _mock_renderer_with_mm_policy(*, trust: bool = False) -> MagicMock:
+    renderer = MagicMock(
+        mm_request_policy=MultiModalRequestPolicy(trust_request_mm_kwargs=trust)
+    )
+    renderer.validate_request_mm_kwargs = (
+        BaseRenderer.validate_request_mm_kwargs.__get__(renderer)
+    )
+    return renderer
+
+
 @pytest.mark.asyncio
 async def test_online_renderer_rejects_mm_processor_kwargs_by_default():
     model_config = MockModelConfig()
     model_config.multimodal_config = MultiModalConfig()
     online_renderer = OnlineRenderer(
         model_config=model_config,
-        renderer=MagicMock(mm_request_policy=MultiModalRequestPolicy()),
+        renderer=_mock_renderer_with_mm_policy(),
         request_logger=None,
     )
 
@@ -588,7 +599,7 @@ async def test_online_renderer_rejects_media_io_kwargs_by_default():
     model_config.multimodal_config = MultiModalConfig()
     online_renderer = OnlineRenderer(
         model_config=model_config,
-        renderer=MagicMock(mm_request_policy=MultiModalRequestPolicy()),
+        renderer=_mock_renderer_with_mm_policy(),
         request_logger=None,
     )
 
@@ -609,12 +620,10 @@ async def test_online_renderer_rejects_media_io_kwargs_by_default():
 
 
 def test_trust_request_mm_kwargs_opt_in_allows_overrides():
-    from vllm.entrypoints.generate.base.protocol import validate_request_mm_kwargs
-
-    validate_request_mm_kwargs(
+    renderer = _mock_renderer_with_mm_policy(trust=True)
+    renderer.validate_request_mm_kwargs(
         mm_processor_kwargs={"use_audio_in_video": True},
         media_io_kwargs={"video": {"num_frames": 4}},
-        trust_request_mm_kwargs=True,
     )
 
 

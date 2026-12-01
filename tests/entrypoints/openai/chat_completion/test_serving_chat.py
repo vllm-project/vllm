@@ -983,7 +983,7 @@ async def test_chat_full_generator_gives_each_choice_parser_the_prompt():
     serving = _build_minimal_metrics_serving_chat(enable_per_request_metrics=False)
     serving.parser_cls = RecordingParser
     serving.model_config = None
-    serving.online_renderer = MagicMock(reasoning_effort_map={})
+    serving.online_renderer = MagicMock()
     serving.renderer = MagicMock(chat_template_config=None)
     serving.renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(
         serving.renderer

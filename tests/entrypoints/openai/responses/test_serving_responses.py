@@ -96,7 +96,6 @@ def _new_online_renderer() -> OnlineRenderer:
     renderer.renderer.validate_chat_template = (
         BaseRenderer.validate_chat_template.__get__(renderer.renderer)
     )
-    renderer.reasoning_effort_map = {}
     return renderer
 
 

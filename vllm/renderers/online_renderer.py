@@ -12,7 +12,6 @@ from openai_harmony import Message as OpenAIMessage
 from openai_harmony import ToolNamespaceConfig
 
 from vllm.config import ModelConfig
-from vllm.entrypoints.generate.base.protocol import validate_request_mm_kwargs
 from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionNamedToolChoiceParam,
     ChatCompletionRequest,
@@ -178,7 +177,6 @@ class OnlineRenderer:
         tool_parser: str | None = None,
         reasoning_parser: str | None = None,
         tool_strict_level: str | None = None,
-        reasoning_effort_map: dict[str, str] | None = None,
         log_error_stack: bool = False,
     ) -> None:
         self.model_config = model_config
@@ -198,8 +196,6 @@ class OnlineRenderer:
             tokenizer=renderer.tokenizer,
         )
 
-        self.reasoning_effort_map: dict[str, str] = reasoning_effort_map or {}
-
         self.log_error_stack = log_error_stack
         self.supports_browsing = False
         self.supports_code_interpreter = False
@@ -215,7 +211,7 @@ class OnlineRenderer:
         self, request: ChatCompletionRequest | ResponsesRequest
     ) -> dict[str, Any]:
         chat_params = request.build_chat_params(
-            reasoning_effort_map=self.reasoning_effort_map,
+            reasoning_effort_map=self.chat_template_config.reasoning_effort_map,
         )
         return self.renderer.resolve_chat_params(chat_params).chat_template_kwargs
 
@@ -453,7 +449,7 @@ class OnlineRenderer:
                     tools=request.tools if with_custom_tools else None,
                     reasoning_effort=map_reasoning_effort(
                         request.reasoning.effort if request.reasoning else None,
-                        self.reasoning_effort_map,
+                        self.chat_template_config.reasoning_effort_map,
                     ),
                     with_custom_tools=with_custom_tools,
                     **descriptions,
@@ -596,7 +592,7 @@ class OnlineRenderer:
         assert not self.supports_browsing
         assert not self.supports_code_interpreter
         reasoning_effort = map_reasoning_effort(
-            request.reasoning_effort, self.reasoning_effort_map
+            request.reasoning_effort, self.chat_template_config.reasoning_effort_map
         )
         if reasoning_effort == "none":
             raise VLLMValidationError(
@@ -769,10 +765,9 @@ class OnlineRenderer:
         """Copied from GenerateBaseServing._preprocess_cmpl."""
         renderer = self.renderer
         model_config = self.model_config
-        validate_request_mm_kwargs(
+        renderer.validate_request_mm_kwargs(
             mm_processor_kwargs=getattr(request, "mm_processor_kwargs", None),
             media_io_kwargs=getattr(request, "media_io_kwargs", None),
-            trust_request_mm_kwargs=renderer.mm_request_policy.trust_request_mm_kwargs,
         )
 
         parsed_prompts = [
@@ -812,20 +807,22 @@ class OnlineRenderer:
         renderer.validate_request_chat_template_kwargs(
             getattr(request, "chat_template_kwargs", None)
         )
-        validate_request_mm_kwargs(
+        renderer.validate_request_mm_kwargs(
             mm_processor_kwargs=getattr(request, "mm_processor_kwargs", None),
             media_io_kwargs=getattr(request, "media_io_kwargs", None),
-            trust_request_mm_kwargs=renderer.mm_request_policy.trust_request_mm_kwargs,
         )
         if tok_params is None:
             tok_params = request.build_tok_params(self.model_config)
-        build_kwargs: dict[str, Any] = {}
         if isinstance(
             request, (ChatCompletionRequest, ResponsesRequest, TokenizeChatRequest)
         ):
-            build_kwargs["reasoning_effort_map"] = self.reasoning_effort_map
+            chat_params = request.build_chat_params(
+                reasoning_effort_map=self.chat_template_config.reasoning_effort_map,
+            )
+        else:
+            chat_params = request.build_chat_params()
         chat_params = renderer.resolve_chat_params(
-            request.build_chat_params(**build_kwargs),
+            chat_params,
             template_kwargs={
                 "tools": tool_dicts,
                 "tokenize": (

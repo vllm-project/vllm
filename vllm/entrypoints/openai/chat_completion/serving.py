@@ -190,9 +190,10 @@ class OpenAIServingChat(GenerateBaseServing):
     def _effective_chat_template_kwargs(
         self, request: ChatCompletionRequest
     ) -> dict[str, Any]:
+        config = self.renderer.chat_template_config
         return self.renderer.resolve_chat_params(
             request.build_chat_params(
-                reasoning_effort_map=self.online_renderer.reasoning_effort_map,
+                reasoning_effort_map=config.reasoning_effort_map if config else None,
             ),
         ).chat_template_kwargs
 

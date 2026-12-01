@@ -84,7 +84,6 @@ class OnlineDerenderer:
         tool_parser: str | None = None,
         reasoning_parser: str | None = None,
         tool_strict_level: str | None = None,
-        reasoning_effort_map: dict[str, str] | None = None,
         log_error_stack: bool = False,
         return_tokens_as_token_ids: bool = False,
     ) -> None:
@@ -122,7 +121,6 @@ class OnlineDerenderer:
         # `usage.completion_tokens_details` only when a reasoning parser
         # is configured.
         self.include_reasoning_tokens_details = bool(reasoning_parser)
-        self.reasoning_effort_map: dict[str, str] = reasoning_effort_map or {}
 
         self.log_error_stack = log_error_stack
         self.supports_browsing = False
@@ -553,8 +551,9 @@ class OnlineDerenderer:
     ) -> dict[str, Any]:
         if self.use_harmony:
             return {}
+        config = self.renderer.chat_template_config
         chat_params = chat_request.build_chat_params(
-            reasoning_effort_map=self.reasoning_effort_map,
+            reasoning_effort_map=config.reasoning_effort_map if config else None,
         )
         return self.renderer.resolve_chat_params(chat_params).chat_template_kwargs
 

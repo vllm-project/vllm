@@ -17,6 +17,7 @@ class ChatTemplateConfig:
     trust_request_chat_template: bool = False
     default_chat_template_kwargs: dict[str, Any] | None = None
     tool_dicts: list[dict[str, Any]] | None = None
+    reasoning_effort_map: dict[str, str] | None = None
 
     def to_chat_params(self) -> ChatParams:
         return ChatParams(
