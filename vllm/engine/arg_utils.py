@@ -706,7 +706,7 @@ class EngineArgs:
 
     scheduler_reserve_full_isl: bool = SchedulerConfig.scheduler_reserve_full_isl
     prefill_schedule_interval: int = SchedulerConfig.prefill_schedule_interval
-    prefill_hold_ttft_target: float | None = SchedulerConfig.prefill_hold_ttft_target
+    prefill_hold_max_delay: float | None = SchedulerConfig.prefill_hold_max_delay
     prefill_hold_ttft_weight: float = SchedulerConfig.prefill_hold_ttft_weight
     cache_aware_admission_window: int = SchedulerConfig.cache_aware_admission_window
     cache_aware_admission_threshold: float = (
@@ -1830,8 +1830,8 @@ class EngineArgs:
             **scheduler_kwargs["prefill_schedule_interval"],
         )
         scheduler_group.add_argument(
-            "--prefill-hold-ttft-target",
-            **scheduler_kwargs["prefill_hold_ttft_target"],
+            "--prefill-hold-max-delay",
+            **scheduler_kwargs["prefill_hold_max_delay"],
         )
         scheduler_group.add_argument(
             "--prefill-hold-ttft-weight",
@@ -2736,7 +2736,7 @@ class EngineArgs:
             scheduler_reserve_full_isl=self.scheduler_reserve_full_isl,
             watermark=self.watermark,
             prefill_schedule_interval=self.prefill_schedule_interval,
-            prefill_hold_ttft_target=self.prefill_hold_ttft_target,
+            prefill_hold_max_delay=self.prefill_hold_max_delay,
             prefill_hold_ttft_weight=self.prefill_hold_ttft_weight,
             cache_aware_admission_window=self.cache_aware_admission_window,
             cache_aware_admission_threshold=self.cache_aware_admission_threshold,

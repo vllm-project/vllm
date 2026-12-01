@@ -11,7 +11,7 @@ together without extra RPCs.
 The hold fits an online non-negative 3-parameter mixed-step overhead model
 `extra_ms(M, S) = F + a * M + b * S` (fixed overhead, slowest-rank tokens `M`,
 total tokens `S`), then applies Online Ski-Rental against the amortizable waste
-`(F, a)` while bounding each request's hold time by the TTFT target `T`.
+`(F, a)` while bounding the time each request spends held by `T`.
 """
 
 import heapq
@@ -235,10 +235,10 @@ class PrefillHold:
     def __init__(self, scheduler: "Scheduler") -> None:
         config = scheduler.scheduler_config
         spec = scheduler.vllm_config.speculative_config
-        assert config.prefill_hold_ttft_target is not None
+        assert config.prefill_hold_max_delay is not None
         self._scheduler = scheduler
-        # TTFT target `T` in seconds.
-        self.ttft_target = config.prefill_hold_ttft_target
+        # Most seconds `T` a request spends held before its first token.
+        self.max_delay = config.prefill_hold_max_delay
         self.ttft_weight = config.prefill_hold_ttft_weight
         # Max scheduled and model-input tokens per step per rank.
         self.token_budget = scheduler.max_num_scheduled_tokens
@@ -265,7 +265,14 @@ class PrefillHold:
         self._mix_rejects = 0
         self._num_ranks: int | None = None
         self._clock = 0.0
+        # Time requests have spent held: periods that ran no prefill on any
+        # rank and began under a hold or with a released step still to run.
+        self._hold_clock = 0.0
+        # `_hold_clock` when the current hold started.
         self._hold_start: float | None = None
+        # Whether each of the last `lag_steps + 1` decisions released prefill;
+        # the oldest one scheduled the step that runs until the next sync.
+        self._released: deque[bool] = deque()
         self._rent = 0.0
         self._prev_queued = 0.0
         self._skip_sample = True
@@ -275,6 +282,8 @@ class PrefillHold:
         # Local state.
         self._last_sync: float | None = None
         self._cached_tokens: dict[str, int] = {}
+        # `_hold_clock` when each queued request was first scanned.
+        self._hold_seen: dict[str, float] = {}
         # `(output, prefill_tokens)` of scheduled steps awaiting their output,
         # and the prefill tokens of the last finished step not yet reported.
         self._pending: deque[tuple[SchedulerOutput, int]] = deque()
@@ -289,6 +298,7 @@ class PrefillHold:
     def reset(self) -> None:
         """Called when all ranks go idle."""
         self._clear_hold()
+        self._released.clear()
         self._skip_sample = True
         self._pending.clear()
         self._done_tokens = None
@@ -344,7 +354,7 @@ class PrefillHold:
         """This rank's row for the next all-gather."""
         sched = self._scheduler
         now = time.monotonic()
-        held = self._held(now)
+        hold_clock = self._hold_clock_at(now)
         period = 0.0 if self._last_sync is None else now - self._last_sync
         self._last_sync = now
 
@@ -366,41 +376,58 @@ class PrefillHold:
                 for r in self._startable_waiting()
                 if r.request_id in self._cached_tokens
             }
+        if len(self._hold_seen) > 2 * (num_waiting + len(chunks)) + 256:
+            queued_ids = {r.request_id for r in chunks}
+            queued_ids.update(r.request_id for r in self._startable_waiting())
+            self._hold_seen = {
+                req_id: at
+                for req_id, at in self._hold_seen.items()
+                if req_id in queued_ids
+            }
         decodes = float(max(0, len(sched.running) - len(chunks)))
         if not chunks and next(self._startable_waiting(), None) is None:
             return _RankRow(
-                done, period, done_tokens, 0.0, 0.0, decodes, 0.0, self.ttft_target
+                done, period, done_tokens, 0.0, 0.0, decodes, 0.0, self.max_delay
             )
 
         budget = self._prefill_budget(decodes)
         if budget <= 0:
             return _RankRow(
-                done, period, done_tokens, 1.0, 0.0, decodes, 0.0, self.ttft_target
+                done, period, done_tokens, 1.0, 0.0, decodes, 0.0, self.max_delay
             )
 
         cap = sched._effective_long_prefill_threshold(num_running + num_waiting)
-        x, queued, slack = self._scan_queue(chunks, budget, cap, held)
+        x, queued, slack = self._scan_queue(chunks, budget, cap, hold_clock)
         return _RankRow(
             done, period, done_tokens, 1.0, float(x), decodes, float(queued), slack
         )
 
-    def _held(self, at: float) -> float:
-        """How long the current hold has lasted at monotonic time `at`."""
-        if self._hold_start is None:
-            return 0.0
-        since_sync = 0.0 if self._last_sync is None else at - self._last_sync
-        return self._clock - self._hold_start + since_sync
+    def _hold_clock_at(self, at: float) -> float:
+        """`_hold_clock` at monotonic time `at`, between syncs.
+
+        The step a release scheduled is not held time, though with async
+        scheduling it runs after the next hold has started.
+        """
+        waiting = self._hold_start is not None or (
+            bool(self._released) and self._released[-1]
+        )
+        if not waiting or self._last_sync is None:
+            return self._hold_clock
+        if len(self._released) > self.lag_steps and self._released[0]:
+            return self._hold_clock
+        return self._hold_clock + at - self._last_sync
 
     def _scan_queue(
-        self, chunks: list["Request"], budget: int, cap: int, held: float
+        self, chunks: list["Request"], budget: int, cap: int, hold_clock: float
     ) -> tuple[int, int, float]:
         """Scan the prefill queue under the per-request prefill token cap `cap`
         (0 = uncapped)."""
-        wall = time.time()
-        target = self.ttft_target
+        target = self.max_delay
+        held = 0.0 if self._hold_start is None else hold_clock - self._hold_start
+        seen = self._hold_seen
         x = queued = queue_tokens = 0
         slack = target
-        for arrival, remaining, in_progress in self._prefill_queue(chunks):
+        for req, remaining in self._prefill_queue(chunks):
             if x < budget:
                 step_cap = min(remaining, cap) if cap > 0 else remaining
                 x += min(step_cap, budget - x)
@@ -409,22 +436,22 @@ class PrefillHold:
             k = -(-queue_tokens // budget)
             if cap > 0:
                 k = max(k, -(-remaining // cap))
-            age = wall - arrival
-            if not in_progress and age >= target:
-                age = min(age, held)
-            slack = min(slack, (target - age - (k - 1) * min(held, age)) / k)
+            req_held = hold_clock - seen.setdefault(req.request_id, hold_clock)
+            # Spread the time left over the `k` releases the request needs.
+            left = target - req_held - (k - 1) * min(held, req_held)
+            slack = min(slack, left / k)
             if slack <= 0.0:
                 break
         return x, queued, slack
 
     def _prefill_queue(
         self, chunks: list["Request"]
-    ) -> Iterator[tuple[float, int, bool]]:
-        """Yield `(arrival_time, uncached_tokens, in_progress)` in admission order."""
+    ) -> Iterator[tuple["Request", int]]:
+        """Yield `(request, uncached_tokens)` in admission order."""
         for req in sorted(chunks, key=lambda r: r.arrival_time):
             remaining = req.num_tokens - req.num_computed_tokens
             if remaining > 0:
-                yield req.arrival_time, remaining, True
+                yield req, remaining
         sched = self._scheduler
         cached_tokens = self._cached_tokens
         probe = sched.kv_cache_manager.get_num_cached_tokens
@@ -451,7 +478,7 @@ class PrefillHold:
                     return
             # Full prefix hits leave 1 token, which the scheduler never defers.
             if req.num_tokens - cached > 1:
-                yield req.arrival_time, req.num_tokens - cached, False
+                yield req, req.num_tokens - cached
 
     def _startable_waiting(self) -> Iterator["Request"]:
         """Waiting requests that can start now, in the order `schedule` admits
@@ -506,14 +533,23 @@ class PrefillHold:
         self._clock += period
         self._learn(parsed, period)
 
-        if self._hold_start is not None:
-            self._rent += self.ttft_weight * self._prev_queued * period
+        # A period that ran prefill on any rank is service, not hold.
+        if not any(r.done_tokens > 0.0 for r in parsed):
+            if self._hold_start is not None:
+                self._hold_clock += period
+                self._rent += self.ttft_weight * self._prev_queued * period
+            elif self._released and self._released[-1]:
+                # A released step still waits behind the one in flight.
+                self._hold_clock += period
 
         reason = self._decide(parsed)
         self.hold = reason in ("wait", "idle")
+        self._released.append(not self.hold and any(r.x > 0.0 for r in parsed))
+        while len(self._released) > self.lag_steps + 1:
+            self._released.popleft()
         if reason == "wait":
             if self._hold_start is None:
-                self._hold_start = self._clock
+                self._hold_start = self._hold_clock
             self._prev_queued = sum(r.queued for r in parsed)
         else:
             self._hold_start = None
@@ -604,13 +640,12 @@ class PrefillHold:
         if sum(r.x for r in rows) == 0.0:
             return "blocked"
 
-        held = 0.0 if self._hold_start is None else self._clock - self._hold_start
+        held = 0.0 if self._hold_start is None else self._hold_clock - self._hold_start
         slack = min(r.slack for r in rows)
         m_ktok = max(r.x for r in rows) / 1e3
         s_ktok = sum(r.x for r in rows) / 1e3
-        t_mix = t_dec + c.predict_ms(m_ktok, s_ktok) / 1e3
         lag = self.lag_steps * t_dec
-        h = min(self.ttft_target - held, slack - t_mix) - lag
+        h = min(self.max_delay - held, slack) - lag
         if h <= 0.0:
             return "deadline"
 

@@ -151,24 +151,24 @@ In the above diagram, each of the dotted boxes corresponds to a separate launch 
 
 ## Cross-DP Prefill Hold
 
-In MoE DP attention + EP deployments, all DP ranks execute forward passes in lockstep, so a prefill scheduled on a single rank stalls running decodes across every rank. Cross-DP prefill hold coordinates all ranks to briefly hold prefills and release them together in aligned mixed steps, improving decode interactivity (ITL) while bounding TTFT.
+In MoE DP attention + EP deployments, all DP ranks execute forward passes in lockstep, so a prefill scheduled on a single rank stalls running decodes across every rank. Cross-DP prefill hold coordinates all ranks to briefly hold prefills and release them together in aligned mixed steps, improving decode interactivity (ITL) while bounding the delay added to each request.
 
-Disabled by default (`--prefill-hold-ttft-target` is `None`). Enable it by setting a TTFT target in seconds (for example, `5`):
+Disabled by default (`--prefill-hold-max-delay` is `None`). Enable it by setting the most time a request may spend held, in seconds (for example, `60`):
 
 ```bash
 vllm serve $MODEL --data-parallel-size 8 --enable-expert-parallel \
-                  --prefill-hold-ttft-target 5
+                  --prefill-hold-max-delay 60
 ```
 
-`--prefill-hold-ttft-target` (`T`) is the wall-clock budget that holding may spend out of each request's TTFT: a hold ends with a `deadline` release once some held request is projected to miss `T`. It bounds the delay added by holding and is not a TTFT guarantee. A prompt that needs `k` releases splits the budget across them (about `T / k` per hold), so a few very long uncached prompts can end holds long before any hold has lasted `T`.
+`--prefill-hold-ttft-weight` (default `1.0`) is the main control: it sets when a hold ends with a `cost` release. Higher values hold less (favouring TTFT), lower values hold longer (favouring ITL).
 
-`--prefill-hold-ttft-weight` (default `1.0`) sets when a hold ends with a `cost` release instead: higher values hold less (favouring TTFT), lower values hold longer (favouring ITL).
+`--prefill-hold-max-delay` (`T`) is a backstop: the most time a request spends held before its first token, summed over every hold it sits through. Only time held counts, not the request's own prefill steps or time queued behind other prefills, so it is not a TTFT guarantee. A prompt that needs `k` releases spreads `T` across them (about `T / k` per hold), and a hold ends with a `deadline` release once some request would overrun its share. A request that has spent `T` is not held again.
 
 Tuning:
 
-- **Raising `T`** lengthens the TTFT tail but barely moves the median, and lowers ITL and raises throughput at high load. The gain flattens once `deadline` releases are rare.
-- **Raise `T` before lowering the weight.** While `T` is binding, a lower weight has little effect and can worsen ITL by forcing more releases. Avoid weights close to zero, which reduce throughput under closed-loop load.
-- **Check whether `T` is binding** in the summary DP rank 0 logs every 30 s (`DP prefill hold: cost=... deadline=... wait=... | ...`): it is when `deadline` is a sizeable share of `cost + deadline`. TTFT p99 is a poor indicator, since `deadline` releases usually come from a small fraction of requests and p99 can sit well below `T`.
+- **Tune the weight first.** With `T` large enough that `deadline` releases are rare, the weight alone trades TTFT against ITL.
+- **Lowering `T` shortens every hold while a very long uncached prompt is prefilling**, since `T / k` is then small. This lowers TTFT at the cost of ITL and, at high load, throughput; raising the weight usually buys the same TTFT for less ITL.
+- **Check whether `T` is binding** in the summary DP rank 0 logs every 30 s (`DP prefill hold: cost=... deadline=... wait=... | ...`): it is when `deadline` is a sizeable share of `cost + deadline`. TTFT p99 is a poor indicator, since `deadline` releases usually come from a small fraction of requests.
 
 Notes and limitations:
 
