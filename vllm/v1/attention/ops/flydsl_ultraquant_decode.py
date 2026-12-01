@@ -15,23 +15,9 @@ import torch
 
 from vllm.logger import init_logger
 from vllm.triton_utils import triton
+from vllm.v1.attention.ops.flydsl_kernels import _run_compiled
 
 logger = init_logger(__name__)
-
-
-def _run_ultraquant(launcher, waves_per_eu: int, *args) -> None:
-    """Compile the launcher once. ``waves_per_eu`` is a gfx950 occupancy hint."""
-    compiled = getattr(launcher, "_cf", None)
-    if compiled is not None:
-        compiled(*args)
-        return
-    if _FLYC is None:
-        raise RuntimeError("FlyDSL is not loaded")
-    if waves_per_eu > 0:
-        launcher._cf = _FLYC.compile[{"waves_per_eu": waves_per_eu}](launcher, *args)
-    else:
-        launcher._cf = _FLYC.compile(launcher, *args)
-
 
 _FLYDSL_AVAILABLE: bool | None = None
 _ULTRAQUANT_MOD: Any = None
@@ -898,14 +884,8 @@ def flydsl_ultraquant_decode_attention(
             num_partitions * tile_groups_per_partition * kv_compute_block,
             worst_case_max_seq_len,
         )
-    # Single-token decode allocates 136 accumulator registers. Requesting
-    # two waves per EU makes the compiler fit in 128. At 12 requests and
-    # 131k context that measured 0.56 -> 0.45 ms (3.0 -> 3.8 TB/s). Width 6
-    # uses 384 accumulator registers; the compiler cannot reach two waves.
-    _waves = 2 if num_verify_tokens == 1 else 0
-    _run_ultraquant(
+    _run_compiled(
         launch,
-        _waves,
         segm_out,
         segm_sum,
         segm_max,
