@@ -67,23 +67,24 @@ def _decoder_strips_marker(config: dict, marker: str) -> bool:
     """Whether decode() turns the marker into a space and strips the first one.
 
     A Prepend normalizer only describes encoding. Without such a decoder,
-    decode() keeps the marker, so no space was dropped.
+    decode() keeps the marker, so no space was dropped. The Strip step must
+    come after the Replace step: before it, there is no space to strip yet.
     """
     decoder = config.get("decoder") or {}
     steps = decoder.get("decoders", [decoder])
-    replaces = any(
-        step.get("type") == "Replace"
-        and (step.get("pattern") or {}).get("String") == marker
-        and step.get("content") == " "
-        for step in steps
-    )
-    strips = any(
-        step.get("type") == "Strip"
-        and step.get("content") == " "
-        and step.get("start", 0) >= 1
-        for step in steps
-    )
-    return replaces and strips
+    for i, step in enumerate(steps):
+        if (
+            step.get("type") == "Replace"
+            and (step.get("pattern") or {}).get("String") == marker
+            and step.get("content") == " "
+        ):
+            return any(
+                later.get("type") == "Strip"
+                and later.get("content") == " "
+                and later.get("start", 0) >= 1
+                for later in steps[i + 1 :]
+            )
+    return False
 
 
 def get_leading_space_marker(tokenizer: TokenizerLike) -> str | None:
@@ -197,10 +198,14 @@ def convert_ids_list_to_tokens(
     if marker is None:
         return [tokenizer.decode([tid]) or "" for tid in token_ids]
     raw_tokens = tokenizer.convert_ids_to_tokens(token_ids)
-    return [
-        _restore_leading_spaces(raw, tokenizer.decode([tid]) or "", marker)
-        for tid, raw in zip(token_ids, raw_tokens)
-    ]
+    tokens = []
+    for tid, raw in zip(token_ids, raw_tokens):
+        token_str = tokenizer.decode([tid]) or ""
+        # An id outside the tokenizer's vocabulary has no raw piece.
+        if raw is not None:
+            token_str = _restore_leading_spaces(raw, token_str, marker)
+        tokens.append(token_str)
+    return tokens
 
 
 # Based on
