@@ -60,12 +60,13 @@ def decode_token_ids_with_offsets(
         return decode_with_offsets(token_ids)
 
     backend = getattr(tokenizer, "backend_tokenizer", None)
-    if backend is None or backend.decoder is None:
+    decoder = getattr(backend, "decoder", None)
+    if decoder is None:
         return None
 
     byte_fallback_config = None
-    if not isinstance(backend.decoder, ByteLevel):
-        config = get_tokenizer_component_config(backend.decoder)
+    if not isinstance(decoder, ByteLevel):
+        config = get_tokenizer_component_config(decoder)
         if config is None:
             config = get_fastokens_decoder_config(backend)
         if config is None:
@@ -80,7 +81,10 @@ def decode_token_ids_with_offsets(
                 return None
             byte_fallback_config = config
 
-    tokens = [backend.id_to_token(token_id) for token_id in token_ids]
+    id_to_token = getattr(backend, "id_to_token", None)
+    if not callable(id_to_token):
+        return None
+    tokens = [id_to_token(token_id) for token_id in token_ids]
     if any(token is None for token in tokens):
         return None
     if byte_fallback_config is not None:

@@ -148,7 +148,7 @@ def hf_singleton_text_mismatch(
     ):
         return False
     backend = tokenizer.backend_tokenizer
-    config = get_tokenizer_component_config(backend.decoder)
+    config = get_tokenizer_component_config(getattr(backend, "decoder", None))
     if config is None:
         return False
     steps = [config]
@@ -188,7 +188,10 @@ def batch_decode_singleton_tokens(
     """Batch HF singleton decodes without bypassing custom decoding policies."""
     if _has_standard_hf_decode(tokenizer):
         backend = tokenizer.backend_tokenizer
-        pieces = backend.decode_batch(
+        decode_batch = getattr(backend, "decode_batch", None)
+        if not callable(decode_batch):
+            return None
+        pieces = decode_batch(
             [[token_id] for token_id in token_ids], skip_special_tokens=False
         )
         if tokenizer.clean_up_tokenization_spaces and (
