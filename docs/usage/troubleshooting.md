@@ -59,16 +59,10 @@ To read it, copy the JSON into a file and query it, e.g. with `jq`:
 
 ```bash
 grep -o 'Resolved config after model load: .*' server.log | sed 's/^[^{]*//' > resolved.json
-jq '.generation_config' resolved.json
+jq 'keys' resolved.json
 ```
 
-The JSON has three keys:
-
-- `vllm_config`: every config that vLLM resolved from the arguments, the checkpoint and the hardware, e.g. `model_config`, `cache_config` and `parallel_config`. With speculative decoding, the draft model's settings are under `speculative_config.draft_model_config`, so you can check that the draft got the target's settings (e.g. `revision`, or `hf_text_config.rope_parameters`).
-- `generation_config`: the default sampling parameters and their `source`. vLLM falls back to the model config when `generation_config.json` is missing or cannot be read (e.g. because of a typo in the JSON), and the `source` then names the reason.
-- `backends`: the backends from the [table above](#check-which-backends-a-model-runs-on), with the number of layers instead of their names, for the `target` and the `draft` model.
-
-Secrets such as `--hf-token` and the watermarking config are left out.
+It covers the configs of the engine (including the draft model's with speculative decoding), the default sampling parameters with the source they were loaded from, and the backends the layers selected. Secrets such as `--hf-token` are left out.
 
 ## Enable more logging
 
