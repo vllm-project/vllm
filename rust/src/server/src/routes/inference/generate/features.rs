@@ -39,6 +39,10 @@ pub struct MultiModalFeatures {
     /// connector. Unset for `mm_payload: "none"` or when a modality has none.
     #[serialize_always]
     pub mm_metadata: Option<HashMap<MmModality, Vec<Option<String>>>>,
+    /// Python's object-store references to processed tensors, which the Rust
+    /// frontend does not load (it refuses `--mm-tensor-refs-config`). Modeled
+    /// only so that a reference is rejected instead of ignored.
+    pub kwargs_refs: Option<HashMap<MmModality, Vec<Option<serde_json::Value>>>>,
 }
 
 /// Which multimodal payload render returns, mirroring Python's `MMPayload`.
@@ -107,6 +111,7 @@ impl MultiModalFeatures {
             mm_placeholders,
             kwargs_data,
             mm_metadata,
+            kwargs_refs: None,
         })
     }
 
@@ -136,7 +141,14 @@ impl MultiModalFeatures {
             mut mm_placeholders,
             mut kwargs_data,
             mut mm_metadata,
+            kwargs_refs,
         } = self;
+        if kwargs_refs.iter().flat_map(HashMap::values).flatten().any(Option::is_some) {
+            bail_invalid_request!(
+                param = "features",
+                "features.kwargs_refs is not supported; send kwargs_data or mm_metadata instead."
+            );
+        }
         if kwargs_data.is_none() && mm_metadata.is_none() {
             bail_invalid_request!(
                 param = "features",
@@ -508,6 +520,27 @@ mod tests {
 
         assert!(mixed(true));
         assert!(!mixed(false));
+    }
+
+    /// A tensor reference is rejected rather than ignored, which would turn
+    /// its item into a metadata-only one; `null` entries are accepted.
+    #[test]
+    fn kwargs_refs_are_rejected() {
+        let with_refs = |reference: serde_json::Value| {
+            let prepared = vec![metadata_feature(MmModality::Image, 1, true)];
+            let mut json = serde_json::to_value(
+                MultiModalFeatures::from_prepared(prepared, MmPayload::Metadata).unwrap(),
+            )
+            .unwrap();
+            json["kwargs_refs"] = serde_json::json!({"image": [reference]});
+            serde_json::from_value::<MultiModalFeatures>(json).unwrap().into_prepared()
+        };
+
+        let error = with_refs(serde_json::json!({"uri": "s3://bucket/item"})).unwrap_err();
+        let response = error.to_error_response();
+        assert_eq!(response.error.param.as_deref(), Some("features"));
+        assert!(response.error.message.contains("kwargs_refs"), "{error:?}");
+        assert!(with_refs(serde_json::Value::Null).is_ok());
     }
 
     #[test]
