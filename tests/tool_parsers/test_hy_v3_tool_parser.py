@@ -273,3 +273,97 @@ class TestHYV3ExtractToolCallsStreaming:
         tc = _collect_streaming_tool_calls(results)
         assert len(tc) == 1 and tc[0]["name"] == "get_current_date"
         assert json.loads(tc[0]["arguments"]) == {}
+
+
+_SCHEMA_DEFS = {
+    "Address": {"type": "object", "properties": {"city": {"type": "string"}}},
+    "Count": {"type": "integer"},
+    "Home": {"allOf": [{"$ref": "#/$defs/Address"}]},
+    "Label": {"type": "string"},
+}
+
+# (argument schema, raw value the model writes, decoded value the client gets)
+_SCHEMA_TYPE_CASES = [
+    # A plain `$ref` to a definition.
+    ({"$ref": "#/$defs/Address"}, '{"city": "Tokyo"}', {"city": "Tokyo"}),
+    # A `$ref` wrapped in `allOf` so that it can carry a description, which is
+    # how pydantic < 2.9 writes a nested model field with a description.
+    (
+        {"allOf": [{"$ref": "#/$defs/Address"}], "description": "Where to"},
+        '{"city": "Tokyo"}',
+        {"city": "Tokyo"},
+    ),
+    ({"allOf": [{"type": "boolean"}]}, "true", True),
+    # A `$ref` as one branch of an `Optional[...]` union.
+    ({"anyOf": [{"$ref": "#/$defs/Count"}, {"type": "null"}]}, "7", 7),
+    # A branch without type information does not narrow the type.
+    ({"allOf": [{"type": "integer"}, {"minimum": 1}]}, "7", 7),
+    # A reference to a definition that is itself an `allOf`.
+    ({"$ref": "#/$defs/Home"}, '{"city": "Tokyo"}', {"city": "Tokyo"}),
+    # Resolved string types still keep the raw text.
+    ({"$ref": "#/$defs/Label"}, "7", "7"),
+    ({"allOf": [{"description": "Free text"}]}, "7", "7"),
+]
+
+
+def _schema_request(arg_schema: dict) -> ChatCompletionRequest:
+    return ChatCompletionRequest(
+        model=MODEL,
+        messages=[],
+        tools=[
+            ChatCompletionToolsParam(
+                function=FunctionDefinition(
+                    name="send",
+                    parameters={
+                        "type": "object",
+                        "properties": {"arg": arg_schema},
+                        "$defs": _SCHEMA_DEFS,
+                    },
+                ),
+            ),
+        ],
+        tool_choice="auto",
+    )
+
+
+class TestHYV3SchemaTypes:
+    @pytest.mark.parametrize(("arg_schema", "raw", "expected"), _SCHEMA_TYPE_CASES)
+    def test_ref_and_all_of_resolve_value_type(
+        self, hy_v3_tool_parser, arg_schema, raw, expected
+    ):
+        out = (
+            f"<tool_calls><tool_call>send<tool_sep><arg_key>arg</arg_key>"
+            f"<arg_value>{raw}</arg_value></tool_call></tool_calls>"
+        )
+        r = hy_v3_tool_parser.extract_tool_calls(
+            out, request=_schema_request(arg_schema)
+        )
+        assert r.tools_called
+        assert json.loads(r.tool_calls[0].function.arguments) == {"arg": expected}
+
+    @pytest.mark.parametrize(("arg_schema", "raw", "expected"), _SCHEMA_TYPE_CASES)
+    def test_ref_and_all_of_resolve_value_type_streaming(
+        self, hy_v3_tool_parser, arg_schema, raw, expected
+    ):
+        # The value arrives in two deltas, so a schema wrongly read as a
+        # string would stream the raw text as a partial string instead.
+        half = len(raw) // 2
+        deltas = [
+            "<tool_calls>",
+            "\n<tool_call>",
+            "send",
+            "<tool_sep>",
+            "\n<arg_key>arg</arg_key>",
+            "\n<arg_value>",
+            raw[:half],
+            raw[half:],
+            "</arg_value>",
+            "\n</tool_call>",
+            "\n</tool_calls>",
+        ]
+        results = _simulate_streaming(
+            hy_v3_tool_parser, deltas, _schema_request(arg_schema)
+        )
+        tc = _collect_streaming_tool_calls(results)
+        assert len(tc) == 1 and tc[0]["name"] == "send"
+        assert json.loads(tc[0]["arguments"]) == {"arg": expected}
