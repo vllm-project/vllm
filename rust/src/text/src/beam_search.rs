@@ -16,7 +16,6 @@ use std::time::Instant;
 
 use futures::future::try_join_all;
 use futures::stream;
-use uuid::Uuid;
 use vllm_engine_core_client::protocol::output::StopReason;
 use vllm_llm::{
     CollectedGenerateOutput, FinishReason, GenerateOutput, GenerateOutputStreamExt as _,
@@ -602,23 +601,30 @@ impl TextLlm {
         template: &GenerateRequest,
         search: &BeamSearch,
     ) -> Result<Vec<CollectedGenerateOutput>> {
-        let step_id = format!("{}-{}", template.request_id, Uuid::new_v4().simple());
-        try_join_all(search.live.iter().enumerate().map(|(index, beam)| {
-            let mut prompt_token_ids =
-                Vec::with_capacity(template.prompt_token_ids.len() + beam.len as usize);
-            prompt_token_ids.extend_from_slice(&template.prompt_token_ids);
-            search.extend_with_path(beam.leaf, &mut prompt_token_ids);
-            let request = GenerateRequest {
-                request_id: format!("{step_id}-beam-{index}"),
-                prompt_token_ids,
-                // Stamped at submission, like Python.
-                arrival_time: None,
-                // Like Python, steps keep the request's `data_parallel_rank`, so
-                // a routed request stays on its rank and reuses its prefix cache.
-                ..template.clone()
-            };
-            async move { Ok(self.llm.generate(request).await?.collect_output().await?) }
-        }))
+        let prompts = (search.live.iter())
+            .map(|beam| {
+                let mut prompt =
+                    Vec::with_capacity(template.prompt_token_ids.len() + beam.len as usize);
+                prompt.extend_from_slice(&template.prompt_token_ids);
+                search.extend_with_path(beam.leaf, &mut prompt);
+                prompt
+            })
+            .collect();
+        // The steps keep the request's external ID, so an abort by that ID
+        // reaches every in-flight step.
+        let request = GenerateRequest {
+            // Stamped at submission, like Python.
+            arrival_time: None,
+            // Like Python, steps keep the request's `data_parallel_rank`, so
+            // a routed request stays on its rank and reuses its prefix cache.
+            ..template.clone()
+        };
+        let streams = self.llm.generate_prompts(request, prompts).await?;
+        try_join_all(
+            streams
+                .into_iter()
+                .map(|stream| async move { Ok(stream.collect_output().await?) }),
+        )
         .await
     }
 

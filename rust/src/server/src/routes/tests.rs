@@ -16763,16 +16763,23 @@ mod beam_search {
         let chat =
             ChatLlm::from_shared_backend(test_llm(client), Arc::new(BeamTestBackend(backend)))
                 .with_mm_processor_cache(mm_processor_cache);
-        let app = build_router(Arc::new(AppState::new(
-            vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()],
-            chat,
-        )));
+        // Dev mode serves `/abort_requests`.
+        let app = build_router_with_gates(
+            Arc::new(
+                AppState::new(vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()], chat)
+                    .with_engine_core_client(),
+            ),
+            RouteGates {
+                dev_mode: true,
+                ..RouteGates::default()
+            },
+        );
         (app, engine_task, events_rx)
     }
 
     /// The step requests the engine received, as `(prompt suffix, max_tokens,
-    /// logprobs, beam index in the request ID)`, by step and then by suffix,
-    /// since the requests of a step race to the engine.
+    /// logprobs, beam index in the internal request ID)`, by step and then by
+    /// suffix, since the requests of a step race to the engine.
     fn step_requests(
         events: &mut mpsc::UnboundedReceiver<EngineEvent>,
         prompt_len: usize,
@@ -16789,12 +16796,7 @@ mod beam_search {
                     prompt[prompt_len..].iter().map(|&id| id as u8 as char).collect::<String>(),
                     params.max_tokens,
                     params.logprobs,
-                    request
-                        .request_id
-                        .rsplit_once("-beam-")
-                        .expect("beam request ID")
-                        .1
-                        .to_string(),
+                    request.request_id.split_once('_').expect("beam request ID").0.to_string(),
                 )
             })
             .collect();
@@ -17230,11 +17232,83 @@ mod beam_search {
             }
         }
         // The first step finished; both second-step requests are aborted.
-        assert!(aborted.iter().all(|id| id.ends_with("-beam-0") || id.ends_with("-beam-1")));
+        assert!(aborted.iter().all(|id| id.starts_with("0_") || id.starts_with("1_")));
         assert!(
             aborted.is_subset(&in_flight),
             "{aborted:?} not in {in_flight:?}"
         );
+        engine_task.abort_and_join().await;
+    }
+
+    /// Every step keeps the request's external ID, so the dev-mode
+    /// `/abort_requests` by that ID cancels each in-flight step, as it cancels
+    /// each sample of a parallel request.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn abort_by_request_id_cancels_in_flight_beam_steps() {
+        fn script(generated: &str) -> Step {
+            match generated {
+                "" => two_step_script(generated),
+                _ => Step::Hang,
+            }
+        }
+        let (app, engine_task, mut events) = beam_test_app(script).await;
+        let mut request_app = app.clone();
+        let request = tokio::spawn(async move {
+            post_json(
+                &mut request_app,
+                "/v1/completions",
+                json!({"prompt": "hi", "max_tokens": 2, "n": 2, "use_beam_search": true,
+                    "request_id": "beam-1"}),
+            )
+            .await
+        });
+
+        let mut external_ids = BTreeSet::new();
+        let mut in_flight = BTreeSet::new();
+        while in_flight.len() < 3 {
+            match events.recv().await.expect("engine event") {
+                EngineEvent::Add(request) => {
+                    external_ids.insert(request.external_req_id.expect("external request ID"));
+                    in_flight.insert(request.request_id);
+                }
+                EngineEvent::Abort(_) => panic!("aborted before the abort request"),
+            }
+        }
+        let request_id = "cmpl-beam-1";
+        assert_eq!(external_ids, BTreeSet::from([request_id.to_string()]));
+        let (status, body) = post_json(
+            &mut app.clone(),
+            "/abort_requests",
+            json!({"request_ids": [request_id]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let mut aborted = BTreeSet::new();
+        while aborted.len() < 2 {
+            match tokio::time::timeout(Duration::from_secs(5), events.recv())
+                .await
+                .expect("abort timeout")
+                .expect("engine event")
+            {
+                EngineEvent::Abort(ids) => aborted.extend(ids),
+                EngineEvent::Add(request) => panic!("unexpected step {}", request.request_id),
+            }
+        }
+        // The first step finished; both second-step requests are aborted.
+        assert!(
+            aborted.is_subset(&in_flight),
+            "{aborted:?} not in {in_flight:?}"
+        );
+        assert!(aborted.iter().any(|id| id.starts_with(&format!("0_{request_id}-"))));
+        assert!(aborted.iter().any(|id| id.starts_with(&format!("1_{request_id}-"))));
+        let (status, body) = request.await.expect("request task");
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let finish_reasons = (body["choices"].as_array().unwrap().iter())
+            .map(|choice| choice["finish_reason"].clone())
+            .collect::<Vec<_>>();
+        assert_eq!(finish_reasons, [json!("abort"), json!("abort")], "{body}");
         engine_task.abort_and_join().await;
     }
 
