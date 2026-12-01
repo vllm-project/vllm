@@ -10,11 +10,11 @@ from transformers import DebertaV2Config
 from vllm.config import VllmConfig
 from vllm.model_executor.layers.pooler import SelectedTokenScorePooler
 from vllm.model_executor.models.interfaces_base import VllmModelForPooling
-from vllm.model_executor.models.transformers.pooling import PaddedEncoder
+from vllm.model_executor.models.transformers.pooling import DebertaEncoderMixin
 from vllm.model_executor.models.utils import WeightsMapper
 
 
-class Gliner2ForSchemaExtraction(PaddedEncoder, VllmModelForPooling):
+class Gliner2ForSchemaExtraction(DebertaEncoderMixin, VllmModelForPooling):
     """Serve the Decide classifier, not the checkpoint's extraction heads."""
 
     default_seq_pooling_type = "CLS"
