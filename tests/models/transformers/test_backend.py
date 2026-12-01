@@ -1593,11 +1593,12 @@ def test_lora_is_split_like_converted_weights(
                 loras[f"0.{target}"].lora_b, piece, rtol=0, atol=0
             )
 
-    # A `lora_B` without the pieces' rows, e.g. from an adapter for another size
-    tensors["base_model.model.model.transformer.layers.0.att_proj.lora_B.weight"] = (
-        torch.rand(7, 2)
-    )
-    with pytest.raises(ValueError, match="Cannot split the LoRA of '.*att_proj'"):
-        LoRAModel.from_lora_tensors(
-            1, tensors, expected_lora_modules=expected, **kwargs
-        )
+    # A `lora_B` without the pieces' rows, e.g. from an adapter for another size. The
+    # split runs in `from_lora_tensors` for every source, so one source checks it.
+    if source == "memory":
+        key = "base_model.model.model.transformer.layers.0.att_proj.lora_B.weight"
+        tensors[key] = torch.rand(7, 2)
+        with pytest.raises(ValueError, match="Cannot split the LoRA of '.*att_proj'"):
+            LoRAModel.from_lora_tensors(
+                1, tensors, expected_lora_modules=expected, **kwargs
+            )
