@@ -123,6 +123,62 @@ def test_sliding_window_spec_unifies_without_padding(primary_block_size):
 
 
 @pytest.mark.parametrize(
+    "is_draft,shared_page,expected_block,expected_padded",
+    [
+        # Draft SWA never inherits target skip_page_size_padded, whether target's
+        # shared_page is smaller (32 KiB < 128 * 1 KiB = 128 KiB) or larger
+        # (256 KiB > 64 * 1 KiB = 64 KiB): it keeps native pages so unify scales.
+        (True, 32768, 128, None),
+        (True, 262144, 128, None),
+        # Non-draft SWA whose minimum kernel block (64 * 1 KiB = 64 KiB) exceeds
+        # shared_page (32 KiB) drops the undersized padding instead of asserting.
+        (False, 32768, 128, None),
+        # Non-draft SWA that fits shared_page (128 * 1 KiB <= 196608) keeps it.
+        (False, 196608, 128, 196608),
+    ],
+)
+def test_sliding_window_skip_page_size_padded_draft_and_undersized_fallback(
+    is_draft: bool,
+    shared_page: int,
+    expected_block: int,
+    expected_padded: int | None,
+):
+    backend = SimpleNamespace(
+        is_mla=lambda: False,
+        customize_spec=lambda spec: spec,
+        get_supported_kernel_block_sizes=lambda kv_cache_spec=None: [64, 128],
+        get_supported_kernel_block_sizes_for_layers=lambda *_: [64, 128],
+    )
+    layer = SimpleNamespace(
+        attn_type=AttentionType.DECODER,
+        kv_cache_dtype="auto",
+        kv_cache_torch_dtype=torch.bfloat16,
+        sliding_window=1024,
+        attn_backend=backend,
+        num_kv_heads=2,
+        head_size=128,
+        head_size_v=128,
+        layer_name="layer.0",
+        is_draft_layer=is_draft,
+    )
+    vllm_config = SimpleNamespace(
+        cache_config=SimpleNamespace(
+            block_size=256,
+            skip_page_size_padded=shared_page,
+        ),
+        speculative_config=None,
+    )
+
+    sw_config = Attention.get_kv_cache_config(layer, vllm_config)
+    assert sw_config is not None
+    assert sw_config.spec.block_size == expected_block
+    assert sw_config.spec.page_size_padded == expected_padded
+    assert sw_config.spec.page_size_bytes == (
+        expected_padded or expected_block * 2 * 2 * 128 * 2
+    )
+
+
+@pytest.mark.parametrize(
     "signals,expected",
     [
         (dict(use_mla=False, has_sliding_window=False), "full"),
