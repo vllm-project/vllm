@@ -275,6 +275,6 @@ def test_llm_native_request_misses_kv_loaded_under_a_provenance(monkeypatch):
     assert isinstance(client, InprocClient)
     native, _ = client.engine_core.preprocess_add_request(engine_core_request(None))
     tagged, _ = client.engine_core.preprocess_add_request(
-        engine_core_request({"provenance": "translated:a"}, native.block_hashes)
+        engine_core_request({"provenance": "translated:a"}, list(native.block_hashes))
     )
     assert tagged.block_hashes[0] != native.block_hashes[0]
