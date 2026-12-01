@@ -263,7 +263,7 @@ def test_output_head_fallback(
 
     monkeypatch.setattr(causal._OpaqueBaseModel, "forward", forward)
     with vllm_runner("jhu-clsp/ettin-decoder-17m", **OUTPUT_HEAD_KWARGS) as model_test:
-        has_head = model_test.apply_model(lambda model: model.output_head is not None)
+        has_head = model_test.apply_model(lambda model: model.opaque_head is not None)
         assert has_head == [False]
 
 
@@ -1081,7 +1081,7 @@ OUTPUT_HEADS = [
             "decoder.weight": "lm_head.weight",
             "decoder.bias": "lm_head.bias",
             "decoder": "lm_head",
-            "lm_head.dense": "output_head.lm_head.dense",
+            "lm_head.dense": "opaque_head.lm_head.dense",
         },
     ),
     # The output embeddings are nested inside the module which transforms first,
@@ -1096,7 +1096,7 @@ OUTPUT_HEADS = [
             "lm_head.decoder.bias": "lm_head.bias",
             "lm_head.bias": "lm_head.bias",
             "lm_head.decoder": "lm_head",
-            "lm_head.dense": "output_head.lm_head.dense",
+            "lm_head.dense": "opaque_head.lm_head.dense",
         },
     ),
 ]
