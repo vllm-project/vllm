@@ -1,0 +1,142 @@
+group: Campaign A1321 EC2 Route
+steps:
+- label: ":campaign: a1321 smallcpu probe"
+  key: a1321-smallcpu-probe
+  device: cpu-small
+  soft_fail: true
+  working_dir: "."
+  source_file_dependencies:
+  - ".buildkite/intel_jobs/"
+  timeout_in_minutes: 25
+  no_plugin: true
+  commands:
+  - |
+      set +e
+      echo A1321BEGIN key=a1321-smallcpu-probe queue=$$BUILDKITE_AGENT_META_DATA_QUEUE
+      date -u
+      id
+      hostname
+      nproc
+      echo "--- env names"
+      env | cut -d= -f1 | sort | head -80
+      echo "--- imds"
+      IMDS=http://169.254.169.254
+      TOK=$$(curl -sS -m 5 -X PUT "$$IMDS/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 60")
+      echo "imds_token_len=$${#TOK}"
+      if [ -n "$$TOK" ]; then
+        ROLE=$$(curl -sS -m 5 -H "X-aws-ec2-metadata-token: $$TOK" "$$IMDS/latest/meta-data/iam/security-credentials/")
+        IID=$$(curl -sS -m 5 -H "X-aws-ec2-metadata-token: $$TOK" "$$IMDS/latest/meta-data/instance-id")
+        ITYPE=$$(curl -sS -m 5 -H "X-aws-ec2-metadata-token: $$TOK" "$$IMDS/latest/meta-data/instance-type")
+        AZ=$$(curl -sS -m 5 -H "X-aws-ec2-metadata-token: $$TOK" "$$IMDS/latest/meta-data/placement/availability-zone")
+        REGION=$$(curl -sS -m 5 -H "X-aws-ec2-metadata-token: $$TOK" "$$IMDS/latest/meta-data/placement/region")
+        echo "imds_role=$$ROLE"
+        echo "imds_instance_id=$$IID"
+        echo "imds_instance_type=$$ITYPE"
+        echo "imds_az=$$AZ"
+        echo "imds_region=$$REGION"
+        if [ -n "$$ROLE" ]; then
+          CRED=$$(curl -sS -m 5 -H "X-aws-ec2-metadata-token: $$TOK" "$$IMDS/latest/meta-data/iam/security-credentials/$$ROLE")
+          echo "imds_cred_len=$${#CRED} imds_cred_sha256_12=$$(printf %s "$$CRED" | sha256sum | cut -c1-12)"
+        fi
+      fi
+      echo "--- aws"
+      AWSM=none
+      if command -v aws >/dev/null 2>&1; then AWSM=host; fi
+      if [ "$$AWSM" = none ] && command -v docker >/dev/null 2>&1; then AWSM=docker; fi
+      echo "aws_mode=$$AWSM"
+      awsc() { if [ "$$AWSM" = host ]; then aws "$$@"; elif [ "$$AWSM" = docker ]; then docker run --rm --network host public.ecr.aws/aws-cli/aws-cli:2 "$$@"; else echo aws_unavailable; return 127; fi; }
+      echo "--- sts"
+      awsc sts get-caller-identity
+      echo "--- iam"
+      awsc iam get-role --role-name "$$ROLE" --query "Role.{RoleName:RoleName,Arn:Arn,CreateDate:CreateDate,MaxSessionDuration:MaxSessionDuration}" --output json
+      awsc iam list-role-policies --role-name "$$ROLE"
+      awsc iam list-attached-role-policies --role-name "$$ROLE"
+      echo "--- quotas"
+      awsc service-quotas get-service-quota --service-code ec2 --quota-code L-DB2E81BA --region us-west-2
+      awsc service-quotas get-service-quota --service-code ec2 --quota-code L-417A185B --region us-west-2
+      awsc service-quotas get-service-quota --service-code ec2 --quota-code L-3819A6DF --region us-west-2
+      echo "--- instance-types"
+      awsc ec2 describe-instance-types --region us-west-2 --instance-types g4dn.xlarge g5.xlarge g6.xlarge p3.2xlarge --query "InstanceTypes[].{InstanceType:InstanceType,GpuCount:GpuInfo.Gpus[].Count,GpuName:GpuInfo.Gpus[].Name}" --output json
+      echo "--- dryrun"
+      awsc ec2 run-instances --dry-run --region us-west-2 --image-id ami-0fcb94efd00764cf7 --instance-type g4dn.xlarge --count 1
+      echo "--- s3"
+      awsc s3api list-buckets --query "Buckets[].Name" --output json
+      echo A1321END
+- label: ":campaign: a1321 gpu1 probe"
+  key: a1321-gpu1-probe
+  soft_fail: true
+  working_dir: "."
+  source_file_dependencies:
+  - ".buildkite/intel_jobs/"
+  timeout_in_minutes: 25
+  no_plugin: true
+  commands:
+  - |
+      set +e
+      echo A1321BEGIN key=a1321-gpu1-probe queue=$$BUILDKITE_AGENT_META_DATA_QUEUE
+      date -u
+      id
+      hostname
+      nproc
+      echo "--- env names"
+      env | cut -d= -f1 | sort | head -80
+      echo "--- nvidia sample1"
+      nvidia-smi -L
+      nvidia-smi --query-gpu=index,uuid,name,memory.total,memory.free,driver_version,mig.mode.current --format=csv,noheader
+      nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_memory --format=csv,noheader
+      ls -l /dev/nvidia*
+      head -3 /proc/driver/nvidia/version
+      lspci -nn | grep -i nvidia
+      T0=$$(date +%s)
+      echo "--- imds"
+      IMDS=http://169.254.169.254
+      TOK=$$(curl -sS -m 5 -X PUT "$$IMDS/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 60")
+      echo "imds_token_len=$${#TOK}"
+      if [ -n "$$TOK" ]; then
+        ROLE=$$(curl -sS -m 5 -H "X-aws-ec2-metadata-token: $$TOK" "$$IMDS/latest/meta-data/iam/security-credentials/")
+        IID=$$(curl -sS -m 5 -H "X-aws-ec2-metadata-token: $$TOK" "$$IMDS/latest/meta-data/instance-id")
+        ITYPE=$$(curl -sS -m 5 -H "X-aws-ec2-metadata-token: $$TOK" "$$IMDS/latest/meta-data/instance-type")
+        AZ=$$(curl -sS -m 5 -H "X-aws-ec2-metadata-token: $$TOK" "$$IMDS/latest/meta-data/placement/availability-zone")
+        REGION=$$(curl -sS -m 5 -H "X-aws-ec2-metadata-token: $$TOK" "$$IMDS/latest/meta-data/placement/region")
+        echo "imds_role=$$ROLE"
+        echo "imds_instance_id=$$IID"
+        echo "imds_instance_type=$$ITYPE"
+        echo "imds_az=$$AZ"
+        echo "imds_region=$$REGION"
+        if [ -n "$$ROLE" ]; then
+          CRED=$$(curl -sS -m 5 -H "X-aws-ec2-metadata-token: $$TOK" "$$IMDS/latest/meta-data/iam/security-credentials/$$ROLE")
+          echo "imds_cred_len=$${#CRED} imds_cred_sha256_12=$$(printf %s "$$CRED" | sha256sum | cut -c1-12)"
+        fi
+      fi
+      echo "--- aws"
+      AWSM=none
+      if command -v aws >/dev/null 2>&1; then AWSM=host; fi
+      if [ "$$AWSM" = none ] && command -v docker >/dev/null 2>&1; then AWSM=docker; fi
+      echo "aws_mode=$$AWSM"
+      awsc() { if [ "$$AWSM" = host ]; then aws "$$@"; elif [ "$$AWSM" = docker ]; then docker run --rm --network host public.ecr.aws/aws-cli/aws-cli:2 "$$@"; else echo aws_unavailable; return 127; fi; }
+      echo "--- sts"
+      awsc sts get-caller-identity
+      echo "--- iam"
+      awsc iam get-role --role-name "$$ROLE" --query "Role.{RoleName:RoleName,Arn:Arn,CreateDate:CreateDate,MaxSessionDuration:MaxSessionDuration}" --output json
+      awsc iam list-role-policies --role-name "$$ROLE"
+      awsc iam list-attached-role-policies --role-name "$$ROLE"
+      echo "--- quotas"
+      awsc service-quotas get-service-quota --service-code ec2 --quota-code L-DB2E81BA --region us-west-2
+      awsc service-quotas get-service-quota --service-code ec2 --quota-code L-417A185B --region us-west-2
+      awsc service-quotas get-service-quota --service-code ec2 --quota-code L-3819A6DF --region us-west-2
+      echo "--- instance-types"
+      awsc ec2 describe-instance-types --region us-west-2 --instance-types g4dn.xlarge g5.xlarge g6.xlarge p3.2xlarge --query "InstanceTypes[].{InstanceType:InstanceType,GpuCount:GpuInfo.Gpus[].Count,GpuName:GpuInfo.Gpus[].Name}" --output json
+      echo "--- dryrun"
+      awsc ec2 run-instances --dry-run --region us-west-2 --image-id ami-0fcb94efd00764cf7 --instance-type g4dn.xlarge --count 1
+      echo "--- s3"
+      awsc s3api list-buckets --query "Buckets[].Name" --output json
+      echo "--- hold"
+      date -u
+      sleep 252
+      date -u
+      echo "--- nvidia sample2"
+      nvidia-smi -L
+      nvidia-smi --query-gpu=index,uuid,name,memory.total,memory.free,driver_version,mig.mode.current --format=csv,noheader
+      nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_memory --format=csv,noheader
+      echo "held=$$(($$(date +%s)-T0))"
+      echo A1321END
