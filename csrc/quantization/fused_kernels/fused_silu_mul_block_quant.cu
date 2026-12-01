@@ -23,8 +23,9 @@ __global__ void silu_and_mul_per_block_quant_kernel(
     float const* scale_ub,               // Optional scale upper bound
     int32_t const hidden_size  // Output hidden size (input is 2x this)
 ) {
-  static_assert((group_size & (group_size - 1)) == 0,
-                "group_size must be a power of 2 for correct reduction");
+  constexpr int kWarpSize = 32;
+  static_assert(group_size % kWarpSize == 0);
+  constexpr int kNumWarps = group_size / kWarpSize;
 
   // Grid: (num_tokens, num_groups)
   int64_t const token_idx = blockIdx.x;
@@ -48,8 +49,8 @@ __global__ void silu_and_mul_per_block_quant_kernel(
                                ? scales + group_idx * num_tokens + token_idx
                                : scales + token_idx * num_groups + group_idx;
 
-  // Shared memory for reduction (compile-time sized)
-  __shared__ float shared_max[group_size];
+  __shared__ float warp_maxima[kNumWarps];
+  __shared__ float shared_scale;
 
   // Step 1: Each thread loads one element, computes SiLU, stores in register
   float gate = static_cast<float>(token_input_gate[tid]);
@@ -60,22 +61,24 @@ __global__ void silu_and_mul_per_block_quant_kernel(
   float silu_gate = gate * sigmoid_gate;
   float result = silu_gate * up;  // Keep in register
 
-  // Step 2: Reduce to find group max
-  shared_max[tid] = fabsf(result);
+  // Use logical 32-lane warps on both CUDA and ROCm.
+  float warp_max = fabsf(result);
+#pragma unroll
+  for (int offset = kWarpSize / 2; offset > 0; offset >>= 1) {
+    warp_max = fmaxf(warp_max,
+                     VLLM_SHFL_XOR_SYNC_WIDTH(warp_max, offset, kWarpSize));
+  }
+  if (tid % kWarpSize == 0) {
+    warp_maxima[tid / kWarpSize] = warp_max;
+  }
   __syncthreads();
 
-// Power-of-2 reduction (group_size guaranteed to be power of 2)
-#pragma unroll
-  for (int stride = group_size / 2; stride > 0; stride >>= 1) {
-    if (tid < stride) {
-      shared_max[tid] = fmaxf(shared_max[tid], shared_max[tid + stride]);
-    }
-    __syncthreads();
-  }
-
-  // Step 3: Compute scale (thread 0), broadcast via shared memory
   if (tid == 0) {
-    float group_max = shared_max[0];
+    float group_max = warp_maxima[0];
+#pragma unroll
+    for (int i = 1; i < kNumWarps; ++i) {
+      group_max = fmaxf(group_max, warp_maxima[i]);
+    }
 
     float const quant_range = quant_type_max_v<scalar_out_t>;
     float group_scale = group_max / quant_range;
@@ -91,12 +94,11 @@ __global__ void silu_and_mul_per_block_quant_kernel(
     // Store scale to global memory
     *group_scale_ptr = group_scale;
 
-    // Reuse shared_max[0] to broadcast scale
-    shared_max[0] = group_scale;
+    shared_scale = group_scale;
   }
   __syncthreads();
 
-  float group_scale = shared_max[0];
+  float group_scale = shared_scale;
 
   // Step 4: Quantize and write output
   token_output[tid] =
