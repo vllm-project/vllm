@@ -566,8 +566,7 @@ class CopyEngineBroadcast(PPBroadcast):
     """
 
     def __init__(self, setup: _ChainSetup, specs: dict[str, BroadcastSpec]) -> None:
-        """Part of a `CopyEngineTransport`'s collective setup, after it has
-        checked the GPUs."""
+        """Part of a `CopyEngineTransport`'s collective setup."""
         rank, last = setup.pp_group.rank_in_group, setup.pp_group.world_size - 1
         self.is_last_rank = rank == last
         self.layout = _layout(
