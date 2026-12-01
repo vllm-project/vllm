@@ -479,6 +479,8 @@ inputs. Like the other `/inference` routes, `--api-key` protects it:
   set of tokenizer, template and config files by the hash of their bytes
   (`null` when absent), and `flags` holds the flags that change rendering.
   Two servers with the same files and flags report the same digest.
+- `reasoning_parser` is the parser the operator set. A parser a model selects
+  by default (`openai_gptoss` for gpt-oss) is left out, so it is `null` there.
 - The renderer tag after the digest names the implementation, the renderer
   that ran and the tokenizer library. It is outside the digest.
 - `presence` is `hub` when the file list came from the Hugging Face Hub, and

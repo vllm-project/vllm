@@ -566,8 +566,8 @@ def validate_parsed_serve_args(args: argparse.Namespace):
     # The engine config later resolves a model's default parser into
     # `args.structured_outputs_config`. The render fingerprint records the
     # parser as the operator set it, so keep that value here.
-    if not hasattr(args, "configured_reasoning_parser"):
-        args.configured_reasoning_parser = (
+    if not hasattr(args, "_configured_reasoning_parser"):
+        args._configured_reasoning_parser = (
             args.reasoning_parser or args.structured_outputs_config.reasoning_parser
         )
 

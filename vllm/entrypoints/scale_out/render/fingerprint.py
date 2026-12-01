@@ -118,7 +118,7 @@ def _configured_reasoning_parser(args: Namespace) -> str | None:
     `validate_parsed_serve_args` keeps it, because a model's default parser is
     later resolved into `args.structured_outputs_config` and must stay out.
     """
-    configured = getattr(args, "configured_reasoning_parser", args.reasoning_parser)
+    configured = getattr(args, "_configured_reasoning_parser", args.reasoning_parser)
     return configured or None
 
 
