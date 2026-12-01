@@ -202,4 +202,4 @@ def mark_sp_region(
             type(boundary).__name__,
             type(linear.quant_method).__name__,
         )
-        linear.register_sp_hooks(boundary, sp_num_tokens)
+        linear.configure_sp(boundary, sp_num_tokens)
