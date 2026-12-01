@@ -17,7 +17,6 @@ from collections.abc import Sequence
 import torch
 from torch import nn
 
-import vllm.envs as envs
 from vllm.distributed import get_pp_group, tensor_model_parallel_all_reduce
 from vllm.distributed.utils import get_pp_indices
 from vllm.sequence import IntermediateTensors
@@ -39,69 +38,25 @@ from .sconv import conv_metadata
 LOOP_STREAMS = ("attn", "k", "v", "mlp")
 
 
-def _split_range(start: int, stop: int, num_stages: int) -> list[tuple[int, int]]:
-    total = stop - start
-    base, rem = divmod(total, num_stages)
-    ranges: list[tuple[int, int]] = []
-    cur = start
-    for idx in range(num_stages):
-        nxt = cur + base + (1 if idx < rem else 0)
-        ranges.append((cur, nxt))
-        cur = nxt
-    return ranges
-
-
 def _get_loop_pp_indices(
     num_hidden_layers: int, core: range, pp_rank: int, pp_size: int
 ) -> tuple[int, int]:
-    """Partition a looped Inkling2 model into `pp_size` contiguous stages
-    without splitting the recurrent `core` across stages."""
-    if pp_size == 1:
-        return 0, num_hidden_layers
+    """Return the standard PP range after validating the recurrent core.
 
-    if envs.VLLM_PP_LAYER_PARTITION is not None:
-        ranges = [get_pp_indices(num_hidden_layers, r, pp_size) for r in range(pp_size)]
-        if not any(s <= core.start and core.stop <= e for s, e in ranges):
-            raise ValueError(
-                f"VLLM_PP_LAYER_PARTITION={envs.VLLM_PP_LAYER_PARTITION!r} splits "
-                f"the Inkling2 loop core layers [{core.start}, {core.stop}) across "
-                "pipeline stages; the recurrent core must stay on a single stage."
-            )
-        return ranges[pp_rank]
-
-    prelude = core.start
-    coda = num_hidden_layers - core.stop
-    max_stages = prelude + 1 + coda
-    if pp_size > max_stages:
+    Each pass restarts from the prelude state and reads the previous pass's
+    messages. The current pipeline keeps these states on one stage, so the
+    entire core must fit in one stage. The prelude and coda can span stages.
+    """
+    ranges = [
+        get_pp_indices(num_hidden_layers, rank, pp_size) for rank in range(pp_size)
+    ]
+    if not any(start <= core.start and core.stop <= end for start, end in ranges):
+        layer_counts = [end - start for start, end in ranges]
         raise ValueError(
-            f"pipeline_parallel_size={pp_size} exceeds the maximum {max_stages} "
-            f"stages for Inkling2 loop core [{core.start}, {core.stop}) "
-            f"(prelude={prelude}, coda={coda}); the recurrent core must stay on "
-            "a single stage."
+            f"PP layer counts {layer_counts} split the Inkling2 recurrent core "
+            f"layers [{core.start}, {core.stop}). Set VLLM_PP_LAYER_PARTITION "
+            "so one pipeline stage contains the entire core."
         )
-
-    if pp_size == 2:
-        cut = core.stop if coda > prelude else core.start
-        ranges = [(0, cut), (cut, num_hidden_layers)]
-        return ranges[pp_rank]
-
-    rem_stages = pp_size - 1
-    p_stages = 1 if prelude > 0 else 0
-    c_stages = 1 if coda > 0 else 0
-    while p_stages + c_stages < rem_stages:
-        p_load = prelude / p_stages if 0 < p_stages < prelude else -1.0
-        c_load = coda / c_stages if 0 < c_stages < coda else -1.0
-        if p_load >= c_load:
-            p_stages += 1
-        else:
-            c_stages += 1
-
-    ranges = []
-    if p_stages > 0:
-        ranges.extend(_split_range(0, core.start, p_stages))
-    ranges.append((core.start, core.stop))
-    if c_stages > 0:
-        ranges.extend(_split_range(core.stop, num_hidden_layers, c_stages))
     return ranges[pp_rank]
 
 

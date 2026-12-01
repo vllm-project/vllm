@@ -120,3 +120,38 @@ steps:
   - tests/models/utils.py
   commands:
   - VLLM_TRITON_FORCE_FIRST_CONFIG=1 pytest -v -s models/test_pp_equivalence.py -m 'distributed(num_gpus=4)'
+
+- label: ":nvidia: (B200) Inkling 2 PP Equivalence"
+  key: inkling2-pp-equivalence-2-gpus
+  automatic_shard: true
+  timeout_in_minutes: 35
+  working_dir: "/vllm-workspace/tests"
+  device: b200-k8s
+  num_devices: 2
+  source_file_dependencies:
+  - .buildkite/test_areas/models_distributed.yaml
+  - vllm/models/inkling2/
+  - vllm/distributed/pp_transport/
+  - vllm/v1/worker/gpu/pp_utils.py
+  - tests/models/inkling2/test_model.py
+  - tests/models/utils.py
+  commands:
+  - pytest -v -s models/inkling2/test_model.py -m 'distributed(num_gpus=2)'
+
+- label: ":nvidia: (B200) [Nightly] Inkling 2 PP Equivalence"
+  key: inkling2-pp-equivalence-4-gpus
+  optional: true
+  automatic_shard: true
+  timeout_in_minutes: 40
+  working_dir: "/vllm-workspace/tests"
+  device: b200-k8s
+  num_devices: 4
+  source_file_dependencies:
+  - .buildkite/test_areas/models_distributed.yaml
+  - vllm/models/inkling2/
+  - vllm/distributed/pp_transport/
+  - vllm/v1/worker/gpu/pp_utils.py
+  - tests/models/inkling2/test_model.py
+  - tests/models/utils.py
+  commands:
+  - pytest -v -s models/inkling2/test_model.py -m 'distributed(num_gpus=4)'

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""End-to-end smoke test of a tiny random-weight Inkling2 model (TP=1)."""
+"""Smoke and pipeline-parallel equivalence tests for tiny Inkling2 models."""
 
 import copy
 import hashlib
@@ -11,8 +11,9 @@ from typing import Any
 import pytest
 import torch
 
+from tests.models.utils import check_logprobs_close
 from tests.utils import multi_gpu_test
-from vllm import LLM, SamplingParams
+from vllm import LLM, RequestOutput, SamplingParams
 from vllm.config.load import LoadConfig
 from vllm.distributed import cleanup_dist_env_and_memory
 from vllm.model_executor.model_loader import register_model_loader
@@ -569,94 +570,56 @@ class _PPSeededLoaderExtension:
     registered in every worker process."""
 
 
-def test_loop_pp_partitioning(monkeypatch):
-    """Looped Inkling2 PP partitions keep the recurrent core on one stage and
-    reject explicit partitions that split it."""
+def test_loop_pp_default_partition_with_local_core(monkeypatch):
     monkeypatch.delenv("VLLM_PP_LAYER_PARTITION", raising=False)
-    core_mini = range(6, 18)
-    assert [_get_loop_pp_indices(24, core_mini, r, 1) for r in range(1)] == [(0, 24)]
-    assert [_get_loop_pp_indices(24, core_mini, r, 2) for r in range(2)] == [
-        (0, 6),
-        (6, 24),
-    ]
-    assert [_get_loop_pp_indices(24, core_mini, r, 3) for r in range(3)] == [
-        (0, 6),
-        (6, 18),
-        (18, 24),
-    ]
-    assert [_get_loop_pp_indices(24, core_mini, r, 4) for r in range(4)] == [
-        (0, 3),
-        (3, 6),
-        (6, 18),
-        (18, 24),
+    assert _get_loop_pp_indices(24, range(6, 18), 0, 1) == (0, 24)
+    assert [_get_loop_pp_indices(8, range(2, 4), rank, 2) for rank in range(2)] == [
+        (0, 4),
+        (4, 8),
     ]
 
-    # Asymmetric prelude/coda puts the larger non-core side on its own stage.
-    assert [_get_loop_pp_indices(10, range(2, 5), r, 2) for r in range(2)] == [
-        (0, 5),
-        (5, 10),
-    ]
-    assert [_get_loop_pp_indices(10, range(2, 5), r, 3) for r in range(3)] == [
-        (0, 2),
-        (2, 5),
-        (5, 10),
-    ]
 
-    # Tiny looped config: 1 prelude + 2-layer core + 1 coda => max 3 stages.
-    core_tiny = range(1, 3)
-    assert [_get_loop_pp_indices(4, core_tiny, r, 3) for r in range(3)] == [
-        (0, 1),
-        (1, 3),
-        (3, 4),
-    ]
-    with pytest.raises(ValueError, match="exceeds the maximum 3 stages"):
-        _get_loop_pp_indices(4, core_tiny, 0, 4)
+@pytest.mark.parametrize(
+    ("partition", "expected"),
+    [
+        ("6,18", [(0, 6), (6, 24)]),
+        ("18,6", [(0, 18), (18, 24)]),
+        ("6,12,6", [(0, 6), (6, 18), (18, 24)]),
+        ("3,3,12,6", [(0, 3), (3, 6), (6, 18), (18, 24)]),
+        ("6,12,3,3", [(0, 6), (6, 18), (18, 21), (21, 24)]),
+    ],
+)
+def test_loop_pp_partitioning(monkeypatch, partition, expected):
+    monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", partition)
+    pp_size = len(expected)
+    assert [
+        _get_loop_pp_indices(24, range(6, 18), rank, pp_size) for rank in range(pp_size)
+    ] == expected
 
-    # Zero-coda config (core_end == num_hidden_layers).
-    assert [_get_loop_pp_indices(6, range(3, 6), r, 3) for r in range(3)] == [
-        (0, 2),
-        (2, 3),
-        (3, 6),
-    ]
-    with pytest.raises(ValueError, match="exceeds the maximum 2 stages"):
-        _get_loop_pp_indices(3, range(1, 3), 0, 3)
 
-    monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", "18,6")
-    assert [_get_loop_pp_indices(24, core_mini, r, 2) for r in range(2)] == [
-        (0, 18),
-        (18, 24),
-    ]
-    monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", "12,12")
-    with pytest.raises(ValueError, match="splits the Inkling2 loop core"):
-        _get_loop_pp_indices(24, core_mini, 0, 2)
+@pytest.mark.parametrize("partition", [None, "12,12"], ids=["default", "explicit"])
+def test_loop_pp_rejects_split_core(monkeypatch, partition):
+    if partition is None:
+        monkeypatch.delenv("VLLM_PP_LAYER_PARTITION", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", partition)
+    for rank in range(2):
+        with pytest.raises(
+            ValueError,
+            match=r"split the Inkling2 recurrent core.*VLLM_PP_LAYER_PARTITION",
+        ):
+            _get_loop_pp_indices(24, range(6, 18), rank, 2)
 
 
 def _run_pp_equivalence(
+    vllm_runner,
     model_dir: str,
     pp_size: int,
-    *,
-    tp_size: int = 1,
-    text_overrides: dict[str, Any] | None = None,
-) -> list[dict[str, Any]]:
-    prompts = [list(range(2, 18)), list(range(5, 105))]
-    llm = LLM(
-        model=model_dir,
-        load_format=_PP_LOAD_FORMAT,
-        skip_tokenizer_init=True,
-        tokenizer_mode="hf",
-        tensor_parallel_size=tp_size,
-        pipeline_parallel_size=pp_size,
-        gpu_memory_utilization=0.10,
-        max_num_batched_tokens=256,
-        max_model_len=512,
-        max_num_seqs=4,
-        enable_prefix_caching=False,
-        limit_mm_per_prompt={"image": 0},
-        hf_overrides={"text_config": text_overrides} if text_overrides else None,
-        worker_extension_cls=(
-            "tests.models.inkling2.test_model._PPSeededLoaderExtension"
-        ),
-    )
+) -> list[RequestOutput]:
+    prompts = [
+        {"prompt_token_ids": list(range(2, 18))},
+        {"prompt_token_ids": list(range(5, 105))},
+    ]
     params = SamplingParams(
         temperature=0.0,
         max_tokens=12,
@@ -665,88 +628,130 @@ def _run_pp_equivalence(
         logprobs=5,
         detokenize=False,
     )
-    # Generate one prompt at a time for exact comparison so async ZMQ arrival
-    # timing cannot batch prompts differently across PP=1 and PP>1, then also
-    # run a multi-request batch to exercise pipelined microbatching.
-    outputs = [llm.generate([{"prompt_token_ids": p}], params)[0] for p in prompts]
-    results = []
-    for prompt, out in zip(prompts, outputs):
-        assert out.prompt_logprobs is not None
-        comp = out.outputs[0]
-        assert comp.logprobs is not None
-        # Verify PP decode cache consistency against a single prefill over the
-        # same prompt + generated sequence.
-        full = llm.generate(
-            [{"prompt_token_ids": prompt + list(comp.token_ids)}],
-            SamplingParams(
-                max_tokens=1, prompt_logprobs=0, ignore_eos=True, detokenize=False
-            ),
-        )[0]
-        assert full.prompt_logprobs is not None
-        for step, tok in enumerate(comp.token_ids):
-            prefill_lp = full.prompt_logprobs[len(prompt) + step]
-            step_lp = comp.logprobs[step]
-            assert prefill_lp is not None and tok in prefill_lp
-            assert step_lp is not None and tok in step_lp
-            assert abs(prefill_lp[tok].logprob - step_lp[tok].logprob) < 2e-2
-        results.append(
-            {
-                "prompt_logprobs": [
-                    lp[tok].logprob
-                    for tok, lp in zip(prompt[1:], out.prompt_logprobs[1:])
-                    if lp is not None
-                ],
-                "tokens": list(comp.token_ids),
-                "top_logprobs": [
-                    {tid: entry.logprob for tid, entry in lp.items()}
-                    for lp in comp.logprobs
-                    if lp is not None
-                ],
-            }
-        )
-    if pp_size > 1:
-        batched = llm.generate(
-            [{"prompt_token_ids": p} for p in prompts],
-            SamplingParams(
-                temperature=0.0, max_tokens=4, ignore_eos=True, detokenize=False
-            ),
-        )
-        assert len(batched) == len(prompts)
-        assert all(len(o.outputs[0].token_ids) == 4 for o in batched)
-    del llm
-    cleanup_dist_env_and_memory()
-    return results
+    with vllm_runner(
+        model_dir,
+        load_format=_PP_LOAD_FORMAT,
+        skip_tokenizer_init=True,
+        tokenizer_mode="hf",
+        pipeline_parallel_size=pp_size,
+        gpu_memory_utilization=0.05,
+        kv_cache_memory_bytes=256 * 1024**2,
+        max_num_batched_tokens=256,
+        max_model_len=512,
+        max_num_seqs=4,
+        block_size=None,
+        enable_chunked_prefill=True,
+        enable_prefix_caching=False,
+        enable_flashinfer_autotune=False,
+        compilation_config={"cudagraph_capture_sizes": [1, 2, 4]},
+        limit_mm_per_prompt={"image": 0},
+        worker_extension_cls=f"{__name__}._PPSeededLoaderExtension",
+    ) as vllm_model:
+        llm = vllm_model.llm
+        # Run one prompt at a time so both layouts use the same batch shapes.
+        outputs = []
+        for prompt in prompts:
+            (output,) = llm.generate(prompt, params, use_tqdm=False)
+            completion = output.outputs[0]
+            assert len(completion.token_ids) == params.max_tokens
+            assert completion.logprobs is not None
+
+            # Check the decode caches against prefill of the same sequence.
+            token_ids = prompt["prompt_token_ids"]
+            (full,) = llm.generate(
+                {"prompt_token_ids": token_ids + list(completion.token_ids)},
+                SamplingParams(max_tokens=1, prompt_logprobs=0, detokenize=False),
+                use_tqdm=False,
+            )
+            assert full.prompt_logprobs is not None
+            for pos, (token, logprobs) in enumerate(
+                zip(completion.token_ids, completion.logprobs, strict=True),
+                start=len(token_ids),
+            ):
+                prefill_logprobs = full.prompt_logprobs[pos]
+                assert prefill_logprobs is not None
+                assert logprobs is not None
+                assert (
+                    abs(prefill_logprobs[token].logprob - logprobs[token].logprob)
+                    < 2e-2
+                )
+            outputs.append(output)
+
+        if pp_size > 1:
+            batched = llm.generate(
+                prompts,
+                SamplingParams(
+                    temperature=0.0, max_tokens=4, ignore_eos=True, detokenize=False
+                ),
+                use_tqdm=False,
+            )
+            assert len(batched) == len(prompts)
+            assert all(len(output.outputs[0].token_ids) == 4 for output in batched)
+        return outputs
 
 
 def _assert_pp_results_close(
-    ref: list[dict[str, Any]],
-    test: list[dict[str, Any]],
+    ref: list[RequestOutput],
+    test: list[RequestOutput],
     *,
     atol: float = 1e-2,
 ) -> None:
-    for r, t in zip(ref, test):
-        torch.testing.assert_close(
-            torch.tensor(r["prompt_logprobs"]),
-            torch.tensor(t["prompt_logprobs"]),
-            atol=atol,
-            rtol=0,
+    tie_atol = 1e-2
+    for ref_output, test_output in zip(ref, test, strict=True):
+        ref_sample = ref_output.outputs[0]
+        test_sample = test_output.outputs[0]
+        assert ref_output.prompt_token_ids == test_output.prompt_token_ids
+        assert ref_output.prompt_token_ids is not None
+        assert ref_output.prompt_logprobs is not None
+        assert test_output.prompt_logprobs is not None
+        assert ref_sample.logprobs is not None and test_sample.logprobs is not None
+        check_logprobs_close(
+            outputs_0_lst=[
+                (list(ref_sample.token_ids), ref_sample.text, ref_sample.logprobs)
+            ],
+            outputs_1_lst=[
+                (list(test_sample.token_ids), test_sample.text, test_sample.logprobs)
+            ],
+            name_0="PP=1",
+            name_1="PP>1",
         )
-        for r_tok, t_tok, r_top, t_top in zip(
-            r["tokens"], t["tokens"], r["top_logprobs"], t["top_logprobs"]
+        for token, ref_probs, test_probs in zip(
+            ref_output.prompt_token_ids[1:],
+            ref_output.prompt_logprobs[1:],
+            test_output.prompt_logprobs[1:],
+            strict=True,
         ):
-            if r_tok == t_tok:
-                assert abs(r_top[r_tok] - t_top[t_tok]) < atol
-            else:
-                # Random weights can produce near-ties (< atol) between top-2
-                # logits where unfused boundary bf16 rounding flips argmax;
-                # stop comparing subsequent divergent tokens once verified.
-                assert t_tok in r_top and abs(r_top[r_tok] - r_top[t_tok]) < atol
+            assert ref_probs is not None and test_probs is not None
+            diff = abs(ref_probs[token].logprob - test_probs[token].logprob)
+            assert diff < atol
+        for ref_token, test_token, ref_probs, test_probs in zip(
+            ref_sample.token_ids,
+            test_sample.token_ids,
+            ref_sample.logprobs,
+            test_sample.logprobs,
+            strict=True,
+        ):
+            assert ref_probs is not None and test_probs is not None
+            for token in {ref_token, test_token}:
+                diff = abs(ref_probs[token].logprob - test_probs[token].logprob)
+                assert diff < atol
+            if ref_token != test_token:
+                # Boundary rounding can flip close candidates on the same prefix.
+                assert (
+                    abs(ref_probs[ref_token].logprob - ref_probs[test_token].logprob)
+                    < tie_atol
+                )
+                assert (
+                    abs(test_probs[ref_token].logprob - test_probs[test_token].logprob)
+                    < tie_atol
+                )
                 break
 
 
+@pytest.mark.timeout(900)
 @multi_gpu_test(num_gpus=2)
-def test_tiny_model_pp_equivalence(tmp_path, monkeypatch):
-    """Non-looped Inkling2 with PP=2 matches PP=1 on prompt and decode."""
+def test_tiny_model_pp_equivalence(vllm_runner, tmp_path, monkeypatch):
+    """Splitting an AttnRes block across two stages preserves its partial state."""
     monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
     config = copy.deepcopy(TINY_CONFIG)
     config["text_config"]["num_hidden_layers"] = 4
@@ -754,22 +759,50 @@ def test_tiny_model_pp_equivalence(tmp_path, monkeypatch):
     config["text_config"]["n_layers_per_attn_res_block"] = 2
     (tmp_path / "config.json").write_text(json.dumps(config))
 
-    ref = _run_pp_equivalence(str(tmp_path), pp_size=1)
-    test = _run_pp_equivalence(str(tmp_path), pp_size=2)
-    _assert_pp_results_close(ref, test, atol=1e-2)
+    ref = _run_pp_equivalence(vllm_runner, str(tmp_path), pp_size=1)
+    monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", "1,3")
+    test = _run_pp_equivalence(vllm_runner, str(tmp_path), pp_size=2)
+    _assert_pp_results_close(ref, test)
 
 
-@multi_gpu_test(num_gpus=3)
-@pytest.mark.parametrize("pp_size", [2, 3])
-def test_tiny_looped_model_pp_equivalence(tmp_path, monkeypatch, pp_size):
-    """Looped Inkling2 with PP=2 (Prelude | Core+Coda) and PP=3
-    (Prelude | Core | Coda) matches PP=1 with CUDA graphs enabled."""
+@pytest.mark.timeout(900)
+@multi_gpu_test(num_gpus=2)
+def test_tiny_looped_model_pp_equivalence(vllm_runner, tmp_path, monkeypatch):
+    """An explicit two-stage layout keeps the core and coda together."""
     monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+    monkeypatch.delenv("VLLM_PP_LAYER_PARTITION", raising=False)
     (tmp_path / "config.json").write_text(json.dumps(TINY_LOOP_CONFIG))
 
-    ref = _run_pp_equivalence(str(tmp_path), pp_size=1)
-    test = _run_pp_equivalence(str(tmp_path), pp_size=pp_size)
-    _assert_pp_results_close(ref, test, atol=1e-2)
+    ref = _run_pp_equivalence(vllm_runner, str(tmp_path), pp_size=1)
+    monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", "1,3")
+    test = _run_pp_equivalence(vllm_runner, str(tmp_path), pp_size=2)
+    _assert_pp_results_close(ref, test)
+
+
+@pytest.mark.timeout(900)
+@multi_gpu_test(num_gpus=4)
+@pytest.mark.parametrize(("pp_size", "partition"), [(3, "2,4,2"), (4, "1,1,4,2")])
+def test_tiny_looped_model_pp_middle_stages(
+    vllm_runner, tmp_path, monkeypatch, pp_size, partition
+):
+    """Middle stages relay the residual stack across the core and split prelude."""
+    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+    monkeypatch.delenv("VLLM_PP_LAYER_PARTITION", raising=False)
+    config = copy.deepcopy(TINY_LOOP_CONFIG)
+    text_config = config["text_config"]
+    text_config.update(
+        num_hidden_layers=8,
+        n_layers_per_attn_res_block=2,
+        local_layer_ids=[0, 1, 3, 4, 6, 7],
+    )
+    text_config["loop_config"].update(core_start=2, core_end=6)
+    (tmp_path / "config.json").write_text(json.dumps(config))
+
+    ref = _run_pp_equivalence(vllm_runner, str(tmp_path), pp_size=1)
+    monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", partition)
+    test = _run_pp_equivalence(vllm_runner, str(tmp_path), pp_size=pp_size)
+    # Unfusing conv/mix at several stage boundaries changes BF16 rounding.
+    _assert_pp_results_close(ref, test, atol=2e-2)
 
 
 @pytest.mark.parametrize("tokens", [1, 8, 17])
