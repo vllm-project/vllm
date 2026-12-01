@@ -365,12 +365,7 @@ class SdsaAttention(nn.Module):
             self.indexer_cache.kv_cache, self.sdsa_config.indexer_dtype
         )
         num_keys = metadata.num_actual_tokens
-        if metadata.block_outer:
-            slots = metadata.slot_mapping[:num_keys]
-        else:
-            slot_mapping = get_forward_context().slot_mapping
-            assert isinstance(slot_mapping, dict)
-            slots = slot_mapping[self.indexer_cache.prefix][:num_keys]
+        slots = metadata.slot_mapping[:num_keys]  # this cache's own
         query_slots = metadata.query_slots  # the query tokens' rows
         query = query[: len(query_slots)]
         num_query_rows = num_decode_rows

@@ -380,6 +380,7 @@ def test_no_attn_metadata_layers_keep_their_layout_without_builders(monkeypatch)
             get_supported_kernel_block_sizes=lambda _spec=None: kernel_block_sizes,
             get_supported_kernel_block_sizes_for_layers=lambda *_: kernel_block_sizes,
             get_builder_cls=lambda: Builder,
+            writes_kernel_block_slots=False,
         )
 
     target = backend("Target", [MultipleOf(16)], AttentionCGSupport.ALWAYS, False)
@@ -1361,6 +1362,7 @@ class _DraftAwareBackend:
 
     get_builder_cls = staticmethod(lambda: _TableBuilder)
     get_name = staticmethod(lambda: "DRAFT_AWARE")
+    writes_kernel_block_slots = False
 
 
 def test_kernel_block_sizes_follow_each_groups_layers():
@@ -1432,8 +1434,8 @@ def test_packed_token_cache_without_slot_mapping_is_split():
 
 def test_packed_token_cache_written_at_kernel_block_slots_is_split():
     """A packed token cache whose backend writes kernel-block slots is split: a
-    token's kernel slot, from the kernel block table, addresses the row its
-    manager slot b * block_size + o does."""
+    token's kernel slot, from the kernel block table or mapped from its manager
+    slot b * block_size + o, addresses the row the manager slot does."""
     row, stride_rows = 8, 20 * 64  # other layers' pages sit between blocks
     group = _packed_group(1, row, [64], writes_kernel_block_slots=True)
     group.create_metadata_builders(
@@ -1454,9 +1456,16 @@ def test_packed_token_cache_written_at_kernel_block_slots_is_split():
     metadata.block_table_tensor = torch.tensor([[2, 0]], dtype=torch.int32)
     table = group.build_metadata(metadata)
     blocks = metadata.block_table_tensor[0]
-    for position in (0, 700, 1023, 1024, 2047):
+    positions = (0, 700, 1023, 1024, 2047)
+    manager_slots = torch.tensor(
+        [int(blocks[p // 1024]) * 1024 + p % 1024 for p in positions] + [-1]
+    )
+    mapped = group.map_to_kernel_slots(manager_slots)
+    assert mapped[-1] == -1
+    for position, mapped_slot in zip(positions, mapped.tolist()):
         block, offset = blocks[position // 1024], position % 1024
         slot = int(table[0, position // 64]) * 64 + position % 64
+        assert mapped_slot == slot
         assert torch.equal(pages[slot // 64, 0, slot % 64], manager[block, 0, offset])
 
 

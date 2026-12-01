@@ -76,8 +76,7 @@ def block_outer_kv_supported(vllm_config: VllmConfig) -> bool:
       (`map_kv_cache_to_kernel_blocks`);
     - PP: a stage's row holds only its own SDSA layers, which may not fit the
       GDP states the block is sized for;
-    - DCP: the kernel-page slots come from global positions, which a DCP
-      rank's local block table does not address;
+    - DCP: block-outer rows are not validated with it;
     - HiSparse: it owns the grouping (and refuses SdsaKVCacheGrouping anyway);
     - a KV connector that asks for another layout gets it (NIXL and
       OffloadingConnector ask for `LBHNC`).
@@ -100,7 +99,7 @@ def block_outer_kv_supported(vllm_config: VllmConfig) -> bool:
     if parallel_config.pipeline_parallel_size > 1:
         return _fall_back("a PP stage's row holds only some SDSA layers")
     if parallel_config.decode_context_parallel_size > 1:
-        return _fall_back("DCP shards the positions its kernel-page slots need")
+        return _fall_back("block-outer rows are not validated with DCP")
     if vllm_config.attention_config.hisparse_config is not None:
         return _fall_back("HiSparse lays out its own KV cache")
     if requested is not None:

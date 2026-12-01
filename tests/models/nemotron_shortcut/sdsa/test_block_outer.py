@@ -4,6 +4,7 @@
 is used, its block size, and where each cache sits in a block row."""
 
 import contextlib
+import copy
 import math
 from dataclasses import replace
 from types import SimpleNamespace
@@ -283,7 +284,9 @@ def draft_of(config: SimpleNamespace) -> SimpleNamespace:
     spec_config = config.speculative_config
     if spec_config is None or spec_config.kv_cache_dtype is None:
         return config
-    cache_config = replace(config.cache_config, cache_dtype=spec_config.kv_cache_dtype)
+    # A copy, not dataclasses.replace, which drops the resolved kv_cache_layout.
+    cache_config = copy.copy(config.cache_config)
+    cache_config.cache_dtype = spec_config.kv_cache_dtype
     return SimpleNamespace(**{**vars(config), "cache_config": cache_config})
 
 
@@ -340,7 +343,8 @@ def test_fallbacks(monkeypatch, change, supported):
     if not supported:
         # Not even forced: the declarations then refuse BLHNC.
         monkeypatch.setenv("VLLM_KV_CACHE_LAYOUT", "BLHNC")
-        if change.keys() & {"cache_dtype", "draft_cache_dtype"}:
+        refused = {"cache_dtype", "draft_cache_dtype", "pp", "dcp", "hisparse"}
+        if change.keys() & refused:
             assert not block_outer_kv_supported(vllm_config(**change))
             with pytest.raises(ValueError, match="VLLM_KV_CACHE_LAYOUT=BLHNC"):
                 resolve(vllm_config(**change))
@@ -352,12 +356,13 @@ def layer_configs(
     indexer: str,
     padded: int | None,
     mtp_indexer: str | None = None,
+    mtp_core_head_size: int = 256,
 ):
     """Every SDSA core and indexer cache, and every GDP state, in layer order
     (each indexer right after its core), as the workers report them. The
     attention specs take whole 64-token kernel blocks, as
     `customize_attention_spec` sets for the SDSA backends. The MTP head's
-    indexer may have its own format."""
+    indexer and core may have their own formats."""
     kernel_blocks = MultipleOf(KERNEL_PAGE)
     core = AttentionSpec(
         block_size=block_size,
@@ -384,12 +389,15 @@ def layer_configs(
         block_stride_alignment=1,
     )
     mtp_index = replace(index, head_size=INDEXER_BYTES[mtp_indexer or indexer])
+    mtp_core = replace(core, head_size=mtp_core_head_size)
     configs = {}
     sdsa = 0
     for i, layer_type in enumerate(MODEL_LAYERS + ["shortcut_moe_attn"] * (mtp > 0)):
         prefix = f"model.layers.{i}"
         if layer_type == "shortcut_moe_attn":
-            configs[f"{prefix}.self_attn.attn.core"] = full_layer(core)
+            configs[f"{prefix}.self_attn.attn.core"] = full_layer(
+                mtp_core if i == len(MODEL_LAYERS) else core
+            )
             configs[f"{prefix}.self_attn.attn.indexer.cache"] = full_layer(
                 mtp_index if i == len(MODEL_LAYERS) else index
             )
@@ -481,7 +489,8 @@ def test_layer_compact_plan():
     indexers join their core's group after the cores, and a block spans every
     core and indexer region. If the layout resolves to LBHNC after the block
     was sized for block-outer rows (a misprediction), grouping refuses it
-    rather than overlaying GDP states larger than a core page."""
+    rather than overlaying GDP states larger than a core page; an MTP head's
+    core of another KV dtype is padded as before."""
     block_size = 2240
     config = vllm_config(mtp=7, layout="LBHNC")
     configs = layer_configs(block_size, 7, "bf16", padded=block_size * CORE_BYTES)
@@ -497,3 +506,16 @@ def test_layer_compact_plan():
     configs = layer_configs(1344, 7, "bf16", padded=None)
     with pytest.raises(ValueError, match="sized for block-outer rows"):
         NemotronShortcutForCausalLM.get_kv_cache_groups(config, configs)
+
+    # An NVFP4 MTP head next to an fp8 target (288 B per token, not 512).
+    configs = layer_configs(
+        block_size,
+        7,
+        "bf16",
+        padded=block_size * CORE_BYTES,
+        mtp_core_head_size=144,
+    )
+    groups = NemotronShortcutForCausalLM.get_kv_cache_groups(config, configs)
+    attention, gdp_groups = split_groups(groups)
+    assert len(attention.layer_names) == 18
+    assert [len(group.layer_names) for group in gdp_groups] == [8] * 4

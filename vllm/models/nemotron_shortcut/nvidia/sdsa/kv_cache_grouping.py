@@ -12,7 +12,12 @@ its core's group.
 
 from vllm.config import VllmConfig
 from vllm.model_executor.models.interfaces import SupportsKVCacheGrouping
-from vllm.v1.kv_cache_interface import KVCacheGroup, KVCacheLayerConfig
+from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    KVCacheGroup,
+    KVCacheLayerConfig,
+    MambaSpec,
+)
 
 # Suffixes of an SDSA layer's cache names (SdsaAttention's prefix + suffix).
 SDSA_CORE_SUFFIX = ".core"
@@ -67,11 +72,24 @@ class SdsaKVCacheGrouping(SupportsKVCacheGrouping):
 
 def _check_layer_compact_pages(layer_configs: dict[str, KVCacheLayerConfig]) -> None:
     """A layer-compact layout overlays each GDP state on one core page, so the
-    platform must have sized every overlaid page alike
-    (`block_outer_kv_supported` predicted this layout)."""
-    pages = {config.spec.page_size_bytes for config in layer_configs.values()}
-    if len(pages) > 1:
+    platform sizes the block for a core page to hold a GDP state. A GDP state
+    larger than every attention page means the block was sized for block-outer
+    rows instead (`block_outer_kv_supported` predicted the wrong layout). Other
+    page differences, such as an MTP head's KV dtype, are padded as usual."""
+
+    def largest(spec_type: type) -> int:
+        return max(
+            (
+                config.spec.page_size_bytes
+                for config in layer_configs.values()
+                if isinstance(config.spec, spec_type)
+            ),
+            default=0,
+        )
+
+    attention, state = largest(AttentionSpec), largest(MambaSpec)
+    if attention and state > attention:
         raise ValueError(
             "The KV cache layout is layer-compact, but the block was sized for "
-            f"block-outer rows (SDSA core and GDP pages {sorted(pages)} B differ)."
+            f"block-outer rows (a {state} B GDP state exceeds every core page)."
         )

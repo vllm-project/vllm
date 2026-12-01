@@ -14,7 +14,6 @@ from vllm.models.nemotron_shortcut.nvidia.sdsa import backend
 from vllm.models.nemotron_shortcut.nvidia.sdsa.backend import (
     SdsaAttentionBackend,
     SdsaIndexerBackend,
-    kernel_page_slots,
 )
 from vllm.models.nemotron_shortcut.nvidia.sdsa.prefill import PAGE, SdsaPrefillPlan
 from vllm.v1.kv_cache_interface import AttentionSpec, MLAAttentionSpec
@@ -40,109 +39,14 @@ def _slots(table: torch.Tensor, block_size: int, positions: list[list[int]]):
     )
 
 
-@pytest.mark.parametrize("stride", [10, BLOCK // PAGE])
-def test_kernel_page_slots(stride: int) -> None:
-    """Manager slot b * BLOCK + o becomes (b * stride + o // PAGE) * PAGE +
-    o % PAGE, -1 stays -1, and with the manager's pages (stride BLOCK // PAGE)
-    it is the manager slot. CUDA graph padding requests (no tokens, seq_lens
-    0) take no slots, the rows past the step's, which a graph captured over
-    more rows writes, lose the last step's slots, and a step without requests
-    leaves only -1."""
-    manager_table = torch.tensor([[2, 0], [1, 2]], dtype=torch.int32)
-    kernel_table = (
-        manager_table[..., None] * stride + torch.arange(BLOCK // PAGE)
-    ).flatten(1)
-    # Request 0 prefills positions 250..259 (across a block), request 1
-    # decodes position 300; then CUDA graph padding.
-    seq_lens = torch.tensor([260, 301], dtype=torch.int32)
-    query_start_loc = torch.tensor([0, 10, 11], dtype=torch.int32)
-    positions = [list(range(250, 260)), [300]]
-    manager = _slots(manager_table, BLOCK, positions)
-    slot_mapping = torch.cat([manager, torch.tensor([-1, -1])])
-    slot_mapping[3] = -1  # a token whose KV is cached already
-    out = torch.full((16,), 7, dtype=torch.int64)
-
-    slots = kernel_page_slots(
-        slot_mapping, query_start_loc, seq_lens, kernel_table, out
-    )
-
-    block, offset = manager // BLOCK, manager % BLOCK
-    expected = (block * stride + offset // PAGE) * PAGE + offset % PAGE
-    expected = torch.cat([expected, torch.tensor([-1, -1])])
-    expected[3] = -1
-    assert slots.data_ptr() == out.data_ptr()
-    assert slots.tolist() == expected.tolist()
-    if stride == BLOCK // PAGE:
-        assert slots.tolist() == slot_mapping.tolist()
-
-    table = (
-        torch.tensor([[1], [0], [0], [0]], dtype=torch.int32)[..., None] * 10
-        + torch.arange(BLOCK // PAGE)
-    ).flatten(1)
-    out = torch.arange(100, 112, dtype=torch.int64)  # a longer step's slots
-    # One decode at position 70 in block 1, then two padding requests.
-    slots = kernel_page_slots(
-        torch.tensor([BLOCK + 70, -1, -1]),
-        torch.tensor([0, 1, 1, 1], dtype=torch.int32),
-        torch.tensor([71, 0, 0], dtype=torch.int32),
-        table,
-        out,
-    )
-    assert slots.tolist() == [11 * PAGE + 6, -1, -1]
-    assert out[3:].tolist() == [-1] * 9
-
-    out = torch.zeros(4, dtype=torch.int64)
-    no_requests = torch.zeros(1, dtype=torch.int32)
-    slots = kernel_page_slots(
-        torch.full((2,), -1),
-        no_requests,
-        no_requests[:0],
-        torch.zeros(0, 8, dtype=torch.int32),
-        out,
-    )
-    assert slots.tolist() == [-1, -1]
-    assert out.tolist() == [-1] * 4
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
-@pytest.mark.parametrize("max_requests", [1, 7, 256])
-def test_kernel_page_slots_kernel_matches_torch(max_requests: int) -> None:
-    """The one-launch kernel matches the torch ops: random requests, -1 slots,
-    padding requests, and a stale buffer tail."""
-    generator = torch.Generator().manual_seed(max_requests)
-    for _ in range(20):
-        num_requests = int(
-            torch.randint(1, max_requests + 1, (1,), generator=generator)
-        )
-        query_lens = torch.randint(0, 40, (num_requests,), generator=generator)
-        context = torch.randint(0, 3000, (num_requests,), generator=generator)
-        seq_lens = (context + query_lens).int()
-        query_start_loc = torch.zeros(num_requests + 1, dtype=torch.int32)
-        query_start_loc[1:] = query_lens.cumsum(0)
-        num_tokens = int(query_start_loc[-1]) + 5  # padding tokens
-        table = torch.randint(0, 10**6, (num_requests, 64), generator=generator)
-        slot_mapping = torch.randint(0, 10**8, (num_tokens,), generator=generator)
-        slot_mapping[torch.rand(num_tokens, generator=generator) < 0.2] = -1
-        slot_mapping[-5:] = -1
-        args = (slot_mapping, query_start_loc, seq_lens, table.int())
-        expected = backend._kernel_page_slots_torch(
-            *args, torch.full((num_tokens + 100,), 9, dtype=torch.int64)
-        )
-        out = torch.full((num_tokens + 100,), 9, dtype=torch.int64, device="cuda")
-        slots = kernel_page_slots(
-            *(x.cuda() for x in args), out, max_requests=max_requests
-        )
-        assert slots.tolist() == expected.tolist()
-        assert out[num_tokens:].eq(-1).all()
-
-
 @pytest.mark.parametrize("block_outer", [True, False])
 def test_core_uses_its_own_pages(monkeypatch, block_outer) -> None:
     """Block-outer, the core reads its K/V through its own pages, the decode
     rows' (one per request, or the flattened tokens' requests) and the
-    prefill requests' rows of its table, and writes at its metadata's
-    kernel-page slots. Otherwise it reads through the indexer's pages and
-    writes at the slot mapping."""
+    prefill requests' rows of its table; otherwise through the indexer's. It
+    writes at its metadata's slots (its kernel pages' when block-outer), also
+    under speculative decoding's list of metadata, and at the manager's slots
+    without metadata."""
     core_table = torch.arange(12, dtype=torch.int32).view(4, 3) + 100
     indexer_table = torch.arange(12, dtype=torch.int32).view(4, 3)
     core = SimpleNamespace(block_table=core_table, block_outer=block_outer)
@@ -186,9 +90,17 @@ def test_core_uses_its_own_pages(monkeypatch, block_outer) -> None:
     context = SimpleNamespace(attn_metadata={"core": own})
     monkeypatch.setattr(backend, "get_forward_context", lambda: context)
 
+    own_slots = own.slot_mapping[:3].tolist()
     impl.do_kv_cache_update(layer, None, None, kv_cache, manager_slots)
-    expected = own.slot_mapping[:3] if block_outer else manager_slots
-    assert writes[-1].tolist() == expected.tolist()
+    assert writes[-1].tolist() == own_slots
+    # Speculative decoding: a list of metadata, [0] the target's.
+    context.attn_metadata = [{"core": own}]
+    impl.do_kv_cache_update(layer, None, None, kv_cache, manager_slots)
+    assert writes[-1].tolist() == own_slots
+    # No metadata (no attention this step): the manager's slots.
+    context.attn_metadata = None
+    impl.do_kv_cache_update(layer, None, None, kv_cache, manager_slots)
+    assert writes[-1] is manager_slots
 
 
 class _TableBuilder:
@@ -289,18 +201,14 @@ def test_block_outer_views_tables_and_slots() -> None:
     indexer_table = indexer.build_metadata(metadata)
     assert not torch.equal(core_table, indexer_table)
 
-    out = torch.empty(16, dtype=torch.int64)
-    for table, writes in (
-        (core_table, core_rows.view(-1, CORE_ROW)),
-        (indexer_table, indexer_keys.view(-1, INDEXER_ROW)),
+    for group, table, writes in (
+        (core, core_table, core_rows.view(-1, CORE_ROW)),
+        (indexer, indexer_table, indexer_keys.view(-1, INDEXER_ROW)),
     ):
-        slots = kernel_page_slots(
-            metadata.slot_mapping,
-            metadata.query_start_loc,
-            metadata.seq_lens,
-            table,
-            out,
-        )
+        # The group's slots, element-wise from the manager's, are the kernel
+        # slots its block table gives each token.
+        slots = group.map_to_kernel_slots(metadata.slot_mapping)
+        assert slots.tolist() == _slots(table, PAGE, positions).tolist()
         writes[slots] = (torch.arange(len(slots), dtype=torch.uint8) + 1)[:, None]
     token = 0
     for request, request_positions in enumerate(positions):
