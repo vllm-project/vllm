@@ -82,6 +82,12 @@ void dispatch_topk_softplus_sqrt_launch(
       STD_TORCH_CHECK(
           input_ids.value().scalar_type() == tid2eid.value().scalar_type(),
           "input_ids and tid2eid must have the same dtype");
+    }
+    if (num_tokens == 0) {
+      return;
+    }
+
+    if (tid2eid.has_value()) {
       if (tid2eid.value().scalar_type() ==
           torch::headeronly::ScalarType::Long) {
         vllm::moe::topkGatingSoftplusSqrtKernelLauncher<OutIndType, ComputeType,
@@ -166,9 +172,33 @@ void topk_softplus_sqrt(
     const std::optional<torch::stable::Tensor>& is_padding,
     const std::optional<torch::stable::Tensor>& bias_vl,
     int64_t image_sentinel_lo) {
-  const int num_experts = gating_output.size(-1);
-  const auto num_tokens = gating_output.numel() / num_experts;
-  const int topk = topk_weights.size(-1);
+  STD_TORCH_CHECK(gating_output.dim() == 2,
+                  "topk_softplus_sqrt: gating_output must be a 2D tensor");
+  const int64_t num_tokens = gating_output.size(0);
+  const int num_experts = gating_output.size(1);
+  STD_TORCH_CHECK(num_experts > 0,
+                  "topk_softplus_sqrt: gating_output must have num_experts > 0");
+  STD_TORCH_CHECK(
+      topk_weights.dim() == 2 && topk_indices.dim() == 2 &&
+          token_expert_indices.dim() == 2,
+      "topk_softplus_sqrt: topk_weights, topk_indices, and "
+      "token_expert_indices must be 2D tensors");
+  const int topk = topk_weights.size(1);
+  STD_TORCH_CHECK(topk > 0 && topk <= num_experts,
+                  "topk_softplus_sqrt: topk (", topk,
+                  ") must be in [1, num_experts (", num_experts, ")]");
+  STD_TORCH_CHECK(
+      topk_weights.size(0) == num_tokens &&
+          topk_indices.size(0) == num_tokens &&
+          token_expert_indices.size(0) == num_tokens,
+      "topk_softplus_sqrt: output row counts (", topk_weights.size(0), ", ",
+      topk_indices.size(0), ", ", token_expert_indices.size(0),
+      ") must match gating_output num_tokens (", num_tokens, ")");
+  STD_TORCH_CHECK(
+      topk_indices.size(1) == topk && token_expert_indices.size(1) == topk,
+      "topk_softplus_sqrt: topk_indices and token_expert_indices width must "
+      "match topk (",
+      topk, ")");
   const torch::stable::accelerator::DeviceGuard guard(
       gating_output.get_device_index());
   const cudaStream_t stream =
