@@ -126,7 +126,8 @@ def _make_consumer_worker(inbox: _Inbox) -> MoRIIOConnectorWorker:
     worker._unmatched_write_failures = OrderedDict()
     # Absent on main, where the reproducer runs too.
     timer = getattr(moriio_connector, "_WriteRecvTimerWorker", None)
-    worker._write_recv_timer = timer() if timer else None
+    if timer is not None:
+        worker._write_recv_timer = timer(enabled=True)
 
     def get_finished():
         done, inbox.write_done = inbox.write_done, set()
@@ -336,4 +337,4 @@ def test_timer_runs_only_on_a_pure_consumer(consumer_role, role, timed):
     and never report a timed-out receive, so its timer stays off."""
     config = create_moriio_config(role=role, block_size=BLOCK_SIZE)
     connector = _moriio_scheduler(create_scheduler(config))
-    assert (connector._write_recv_timer is not None) == timed
+    assert (connector._write_recv_timer.timeout is not None) == timed

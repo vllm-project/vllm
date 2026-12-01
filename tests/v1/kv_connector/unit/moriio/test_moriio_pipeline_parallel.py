@@ -27,6 +27,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_common import (
 from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_connector import (
     MoRIIOConnectorScheduler,
     MoRIIOConnectorWorker,
+    _WriteRecvTimerScheduler,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_engine import (
     MoRIIOWrapper,
@@ -126,7 +127,7 @@ def _decode_scheduler(*, send: bool = False) -> _DecodeScheduler:
     scheduler.paths = {}
     scheduler.notified = []
     scheduler.released = []
-    scheduler._write_recv_timer = None
+    scheduler._write_recv_timer = _WriteRecvTimerScheduler(None)
     if not send:
         scheduler.send_notify_block = (  # type: ignore[method-assign]
             lambda **kwargs: scheduler.notified.append(kwargs)

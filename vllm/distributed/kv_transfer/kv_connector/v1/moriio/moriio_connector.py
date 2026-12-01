@@ -213,12 +213,14 @@ class _WriteRecvTimerScheduler:
     - Released: every worker reported the end of its write (a late write_done
       or write_failed) in finished_sending, possibly in the same step as the
       hold. That is passed on as finished_recving, which frees the blocks.
+
+    With `timeout` None (timer off), every operation is a no-op.
     """
 
-    timeout: float
+    timeout: float | None
 
     def set_timer(self, recv: _WriteRecv) -> None:
-        if math.isinf(recv.deadline):
+        if self.timeout is not None and math.isinf(recv.deadline):
             recv.deadline = time.monotonic() + self.timeout
 
     def unset_timer(self, recv: _WriteRecv | None) -> None:
@@ -227,6 +229,8 @@ class _WriteRecvTimerScheduler:
 
     def time_out(self, recvs: dict[ReqId, _WriteRecv]) -> set[ReqId]:
         """Move the receives past their deadline to TIMED_OUT and return them."""
+        if self.timeout is None:
+            return set()
         now = time.monotonic()
         expired = {
             req_id
@@ -249,6 +253,8 @@ class _WriteRecvTimerScheduler:
     ) -> None:
         """Rewrite a step's consumer output: hold the TIMED_OUT receives the
         workers just reported, and release the HELD ones they all released."""
+        if self.timeout is None:
+            return
 
         def in_phase(req_ids: Iterable[ReqId], phase: _WriteRecvPhase) -> set[ReqId]:
             return {
@@ -280,8 +286,11 @@ class _WriteRecvTimerWorker:
     - if no write has been reported: report the request as done and failed,
       but don't release the blocks; its late write is then the release.
     - if a write has been reported: also release the blocks.
+
+    While not `enabled` (timer off), every operation is a no-op.
     """
 
+    enabled: bool = False
     _timed_out: set[ReqId] = field(default_factory=set)
     # Reported (done, failed or timed out) while the scheduler maps them; the
     # aggregator counts one finished_recving per worker.
@@ -290,10 +299,13 @@ class _WriteRecvTimerWorker:
     def note_timed_out(self, req_ids: set[ReqId]) -> None:
         self._timed_out |= req_ids
 
-    def prune(self, live_req_ids: set[ReqId]) -> None:
-        self._reported &= live_req_ids
+    def prune(self, live_req_ids: Iterable[ReqId]) -> None:
+        if self._reported:
+            self._reported.intersection_update(live_req_ids)
 
     def report(self, results: KVConnectorTransferResults) -> KVConnectorTransferResults:
+        if not self.enabled:
+            return results
         # Reported already, so only a timed-out one: its late write_done (or
         # write_failed) releases it.
         released = results.finished_recving & self._reported
@@ -941,9 +953,8 @@ class MoRIIOConnectorScheduler:
         # For chunked prefill, we perform layer-wise access within the final chunk.
         # TODO: Perform transfer at end chunk.
         self._reqs_need_pending_save: dict[ReqId, tuple[Request, BlockIds]] = {}
-        timeout = get_write_recv_timeout(self.kv_transfer_config)
-        self._write_recv_timer = (
-            _WriteRecvTimerScheduler(timeout) if timeout is not None else None
+        self._write_recv_timer = _WriteRecvTimerScheduler(
+            get_write_recv_timeout(self.kv_transfer_config)
         )
 
         if self.is_producer:
@@ -1560,11 +1571,7 @@ class MoRIIOConnectorScheduler:
 
                 # Every rank holding the request times it, notifying or not.
                 recv = self._write_recvs_in_flight.get(request.request_id)
-                if (
-                    num_external_tokens > 0
-                    and recv is not None
-                    and self._write_recv_timer is not None
-                ):
+                if num_external_tokens > 0 and recv is not None:
                     self._write_recv_timer.set_timer(recv)
 
             # Only trigger 1 KV transfer per request.
@@ -1802,10 +1809,9 @@ class MoRIIOConnectorScheduler:
         self._reqs_need_save.clear()
         self._reqs_need_send = {}
 
-        if self._write_recv_timer is not None:
-            meta.write_recv_timed_out_req_ids = self._write_recv_timer.time_out(
-                self._write_recvs_in_flight
-            )
+        meta.write_recv_timed_out_req_ids = self._write_recv_timer.time_out(
+            self._write_recvs_in_flight
+        )
 
         return meta
 
@@ -1917,10 +1923,9 @@ class MoRIIOConnectorScheduler:
         # too and its late write_done can release the blocks the scheduler holds
         # for it.
         if not self.is_producer:
-            if self._write_recv_timer is not None:
-                self._write_recv_timer.unset_timer(
-                    self._write_recvs_in_flight.get(request_id)
-                )
+            self._write_recv_timer.unset_timer(
+                self._write_recvs_in_flight.get(request_id)
+            )
             transfer_id = params.get("transfer_id") if params else None
             owner = (
                 self.transfer_id_to_request_id.get(transfer_id)
@@ -2142,10 +2147,9 @@ class MoRIIOConnectorScheduler:
         rewrites the output for timed-out receives (see `_WriteRecvTimerScheduler`).
         """
         if not self.is_producer:
-            if self._write_recv_timer is not None:
-                self._write_recv_timer.hold_and_release(
-                    self._write_recvs_in_flight, connector_output
-                )
+            self._write_recv_timer.hold_and_release(
+                self._write_recvs_in_flight, connector_output
+            )
             for req_id in connector_output.finished_recving or ():
                 recv = self._write_recvs_in_flight.pop(req_id, None)
                 if recv is not None and recv.finished:
@@ -2312,10 +2316,8 @@ class MoRIIOConnectorWorker:
         # Retried each step until the mapping is established.
         self._unmatched_write_completions: set[str] = set()
         self._unmatched_write_failures: OrderedDict[TransferId, None] = OrderedDict()
-        self._write_recv_timer = (
-            _WriteRecvTimerWorker()
-            if self.moriio_config.write_recv_timeout is not None
-            else None
+        self._write_recv_timer = _WriteRecvTimerWorker(
+            enabled=self.moriio_config.write_recv_timeout is not None
         )
         # Producer-side READ-mode ACK fan-in. When decode TP is larger than
         # prefill TP, multiple decode ranks can read from one prefill rank and
@@ -3483,9 +3485,7 @@ class MoRIIOConnectorWorker:
             finished_recving=done_recving,
             failed_recving=failed_recving,
         )
-        if self._write_recv_timer is not None:
-            results = self._write_recv_timer.report(results)
-        return results
+        return self._write_recv_timer.report(results)
 
     def _pop_done_transfers(self) -> set[str]:
         done_req_ids: set[str] = set()
@@ -3920,13 +3920,8 @@ class MoRIIOConnectorWorker:
             self.moriio_wrapper.async_wait_reqid()
             return
         if self.mode == MoRIIOMode.WRITE:
-            if self._write_recv_timer is not None:
-                self._write_recv_timer.prune(
-                    set(self.transfer_id_to_request_id.values())
-                )
-                self._write_recv_timer.note_timed_out(
-                    metadata.write_recv_timed_out_req_ids
-                )
+            self._write_recv_timer.prune(self.transfer_id_to_request_id.values())
+            self._write_recv_timer.note_timed_out(metadata.write_recv_timed_out_req_ids)
             return
         self._unzeroed_read_block_ids = metadata.unzeroed_read_block_ids
 
