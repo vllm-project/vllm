@@ -833,3 +833,60 @@ def test_rocm_rearrange_gate_uses_per_layer_imbalance(
     state.rearrange()
 
     assert rearrange_weights.called == expect_rearrange
+
+
+def test_prefill_only_records_and_counts_prefill_steps(monkeypatch):
+    state, model_state = _planned_eplb_state(monkeypatch, None, prefill_only=True)
+    # 4 steps before the rearrangement at 8: inside the 4-step load window.
+    state.expert_rearrangement_step = 4
+
+    def run_step(has_prefill: bool, any_prefill: bool) -> None:
+        model_state.expert_load_pass.fill_(1)
+        state.set_step_kind(has_prefill, any_prefill)
+        state.step()
+
+    # No prefill anywhere: the step neither counts nor records.
+    run_step(has_prefill=False, any_prefill=False)
+    assert state.expert_rearrangement_step == 4
+    assert model_state.expert_load_window.sum() == 0
+    assert model_state.expert_load_pass.sum() == 0
+    # Prefill on another rank only: the step counts, this rank's load is dropped.
+    run_step(has_prefill=False, any_prefill=True)
+    assert state.expert_rearrangement_step == 5
+    assert model_state.expert_load_window.sum() == 0
+    # Prefill here: the step counts and its load enters the window.
+    run_step(has_prefill=True, any_prefill=True)
+    assert state.expert_rearrangement_step == 6
+    assert model_state.expert_load_window.sum() == model_state.expert_load_pass.numel()
+
+
+def test_prefill_only_places_layers_before_eplb_layer_end(monkeypatch):
+    state, model_state = _planned_eplb_state(
+        monkeypatch, None, prefill_only=True, layers_per_chunk=1
+    )
+    model_state.model.eplb_layer_end = 1
+    monkeypatch.setattr(eplb_state_module, "get_node_count", lambda: 1)
+    monkeypatch.setattr(eplb_state_module, "all_reduce", lambda tensor, group: None)
+    monkeypatch.setattr(eplb_state_module.current_platform, "is_rocm", lambda: False)
+    calls: list[tuple[list, list, int]] = []
+
+    def rearrange_weights(old_map, new_map, weights, *args):
+        calls.append((old_map.tolist(), new_map.tolist(), len(weights)))
+
+    monkeypatch.setattr(
+        eplb_state_module, "rearrange_expert_weights_inplace", rearrange_weights
+    )
+    state.policy = _SwapMiddleExpertsPolicy()
+    old = [0, 1, 2, 3, 0, 1]
+    new = [0, 2, 1, 3, 0, 1]
+
+    # Only layer 0 is placed, so its chunk completes the migration.
+    state.rearrange()
+    assert calls == [([old], [new], 1)]
+    assert model_state.physical_to_logical_map.tolist() == [new, old]
+    assert model_state.pending_physical_to_logical_map is None
+
+
+def test_prefill_only_requires_sync_eplb(monkeypatch):
+    with pytest.raises(ValueError, match="prefill_only"):
+        _planned_eplb_state(monkeypatch, None, prefill_only=True, use_async=True)
