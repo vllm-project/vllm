@@ -485,6 +485,17 @@ class LoRAModelManager:
         # Layers that share a suffix with a LoRA layer but are not wrapped,
         # such as BERT's pooler.dense. Adapters with LoRA on them are refused.
         self.unsupported_lora_modules: set[str] = set()
+        self.disabled_embedding_modules: set[str] = set()
+        if (
+            self.lora_config.target_modules is None
+            and not self.lora_config.enable_embedding_modules
+        ):
+            # Use model declarations so every pipeline rank can check adapter
+            # weights, even when the corresponding layer is on another rank.
+            for module in self.model.modules():
+                self.disabled_embedding_modules.update(
+                    getattr(module, "embedding_modules", None) or ()
+                )
 
         named_modules = list(self.model.named_modules(remove_duplicate=False))
         runners = [f"{n}." for n, m in named_modules if isinstance(m, MoERunner)]
@@ -495,8 +506,24 @@ class LoRAModelManager:
         for module_name, module in named_modules:
             if isinstance(module, PPMissingLayer):
                 continue
+            if module_name.rsplit(".", 1)[-1] in self.disabled_embedding_modules:
+                continue
 
             is_classifier_head = module_name in self.supported_modules_to_save
+
+            # Rewire aliases of an already-wrapped module before any
+            # target/supported filtering: an alias's attribute name may differ
+            # from the adapter-visible name, so it would otherwise be skipped
+            # by the filter below and silently bypass LoRA. Only the canonical
+            # path stays in `self.modules`; tracking the alias would make
+            # `activate_adapter` reset it and wipe the canonical weights.
+            # `lm_head` is exempt so its branch still rewires
+            # `logits_processor`.
+            existing_wrapper = wrapped_by_id.get(id(module))
+            if existing_wrapper is not None and "lm_head" not in module_name:
+                parent = self.model.get_submodule(_parent_module(module_name))
+                setattr(parent, module_name.rpartition(".")[-1], existing_wrapper)
+                continue
 
             if self.lora_config.target_modules is None:
                 if not is_supported_lora_module(
@@ -535,23 +562,6 @@ class LoRAModelManager:
                     " %s will be ignored.",
                     module_name,
                 )
-                continue
-
-            existing_wrapper = wrapped_by_id.get(id(module))
-            if existing_wrapper is not None and "lm_head" not in module_name:
-                # Same underlying module was already wrapped under another
-                # path (e.g. a MoE gate held both directly on the block and
-                # inside the MoE runner). The adapter targets the canonical
-                # path (`mlp.gate`); rewire the alias attribute
-                # (`runner.gate`) to the SAME wrapper so the forward path
-                # through the alias still applies LoRA, but do NOT add a
-                # second entry to self.modules — otherwise `activate_adapter`
-                # would call `reset_lora` on the alias and wipe the weights
-                # just set under the canonical name,  because the alias can't
-                # load LoRA weights due to name mismatch.
-                parent = self.model.get_submodule(_parent_module(module_name))
-                # reference
-                setattr(parent, module_name.rpartition(".")[-1], existing_wrapper)
                 continue
 
             parts = module_name.split(".")[-1]
@@ -1268,6 +1278,20 @@ class LoRAModelManager:
             if text_name is not None:
                 org_module_name = text_name
         return lora_model.get_lora(org_module_name)
+
+    def warn_disabled_embedding_modules(self, lora_model: LoRAModel) -> None:
+        if not self.disabled_embedding_modules:
+            return
+        disabled = self.disabled_embedding_modules.intersection(
+            name.rsplit(".", 1)[-1] for name in lora_model.loras
+        )
+        if disabled:
+            logger.warning_once(
+                "Ignoring weights for disabled embedding modules in LoRA adapter "
+                "ID %d: %s. Enable them with --enable-lora-embedding-modules.",
+                lora_model.id,
+                ", ".join(sorted(disabled)),
+            )
 
     def _pop_lora_weights(self, lora_model: LoRAModel, module_names: list[str]) -> None:
         for module in module_names:
