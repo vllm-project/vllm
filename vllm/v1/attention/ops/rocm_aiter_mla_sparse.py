@@ -4648,7 +4648,10 @@ def _rocm_sparse_attn_decode_ragged_triton(
         block_k = 16
     else:
         block_h = 16
-        block_k = 32  # KV tokens walked per split-K iteration. Tuned on gfx950.
+        # KV tokens walked per split-K iteration. 32 is tuned on gfx950; on
+        # gfx942 (MI300X) 16 was faster per decode step at every batch size
+        # measured (fewer VGPRs, half the LDS).
+        block_k = 32 if _ON_GFX950 else 16
     heads_blocks = triton.cdiv(num_heads, block_h)
     nope_block = triton.next_power_of_2(nope_head_dim)
     comb_dim = nope_head_dim + rope_head_dim
