@@ -272,17 +272,34 @@ def test_sizing_step_measures_torch_reserve_growth():
 def test_measured_sizing_caps_torch_memory(monkeypatch):
     """Torch's caching allocator may grow into what stays free once the cache
     is extended, less multimodal IPC memory and the non-torch reserve,
-    rather than caching fragmented segments until other allocations fail."""
+    rather than caching fragmented segments until other allocations fail.
+    If the world-agreed `extend_kv_cache` commits fewer blocks than budgeted
+    on this rank, the cap expands by the uncommitted KV bytes."""
     gib = 1 << 30
     limits: list[int | None] = []
+
+    def set_limit(limit: int | None) -> None:
+        kv_cache.torch_memory_limit = limit
+        limits.append(limit)
+
+    def commit(num_blocks: int, defragment: bool = False, shrink: bool = False) -> None:
+        kv_cache.num_committed_blocks = num_blocks
+        kv_cache.physical_bytes = num_blocks * gib
+
     kv_cache = SimpleNamespace(
         reserved_headroom_bytes=gib,
         torch_reserve_growth_bytes=0,
         physical_bytes=gib,
         bytes_per_block=gib,
+        num_committed_blocks=1,
+        torch_memory_limit=None,
+        torch_limit_anchor=None,
         blocks_within=lambda num_bytes: num_bytes // gib,
         physical_bytes_for=lambda num_blocks: num_blocks * gib,
-        set_torch_memory_limit=limits.append,
+        set_torch_memory_limit=set_limit,
+        commit=commit,
+        committed_kv_cache_tensors=lambda config, layout, n: [],
+        committed_views=lambda config, layout, sizes: None,
     )
     accelerator = extensible_kv_cache.torch.accelerator
     monkeypatch.setattr(accelerator, "synchronize", lambda *args: None)
@@ -303,10 +320,18 @@ def test_measured_sizing_caps_torch_memory(monkeypatch):
         "reserve_mm_ipc_gpu_memory",
         lambda available, *args: available - gib,
     )
+    monkeypatch.setattr(
+        extensible_kv_cache, "ensure_kv_transfer_initialized", lambda *args: None
+    )
+    monkeypatch.setattr(extensible_kv_cache, "has_kv_transfer_group", lambda: False)
+    monkeypatch.setattr(extensible_kv_cache, "get_kv_connector", lambda *args: None)
     vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(multimodal_config=None),
         parallel_config=SimpleNamespace(),
-        cache_config=SimpleNamespace(gpu_memory_utilization=None),
+        cache_config=SimpleNamespace(
+            gpu_memory_utilization=None,
+            get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBNHC,
+        ),
         kv_transfer_config=None,
     )
 
@@ -322,6 +347,23 @@ def test_measured_sizing_caps_torch_memory(monkeypatch):
     # 6 GiB free, of which extending to 4 blocks takes 3 and IPC keeps 1.
     left_free = 2 * gib - extensible_kv_cache.KV_CACHE_NON_TORCH_RESERVE_BYTES
     assert limits == [2 * gib + left_free]
+
+    kv_cache_config = SimpleNamespace(num_blocks=8, kv_cache_tensors=[])
+    runner = SimpleNamespace(
+        extensible_kv_cache=kv_cache,
+        vllm_config=vllm_config,
+        cache_config=vllm_config.cache_config,
+        kv_cache_config=kv_cache_config,
+        compilation_config=SimpleNamespace(static_forward_context={}),
+        kernel_block_sizes=None,
+        kv_caches_by_layer={},
+    )
+    # Committing the full local budget leaves the cap unchanged; committing 2
+    # fewer blocks (e.g. after `_min_across_ranks`) releases 2 GiB to torch.
+    extensible_kv_cache.extend_kv_cache(runner, kv_cache_config, 4)
+    assert limits == [2 * gib + left_free]
+    extensible_kv_cache.extend_kv_cache(runner, kv_cache_config, 2)
+    assert limits == [2 * gib + left_free, 4 * gib + left_free]
 
 
 @pytest.mark.parametrize(
