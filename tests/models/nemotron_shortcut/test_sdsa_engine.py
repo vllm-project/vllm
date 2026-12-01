@@ -38,9 +38,11 @@ def refit_weight_buckets(model: torch.nn.Module) -> None:
     norm = next(name for name in parameters if name.endswith(".input_layernorm.weight"))
     for name in (norm, indexer, norm):
         value = parameters[name].detach().clone()
+        address = parameters[name].data_ptr()
         with torch.no_grad():
             parameters[name].zero_()
         assert name in model.load_weights([(name, value)])
+        assert parameters[name].data_ptr() == address
         torch.testing.assert_close(parameters[name], value, atol=0, rtol=0)
     assert model.load_weights([]) == set()
 
@@ -116,11 +118,11 @@ def test_sparse_checkpoint_without_indexer_is_rejected(
 
 def test_sdsa_engine(tmp_path, monkeypatch) -> None:
     """Up to K keys SDSA keeps every key, so it scores the prompts as full
-    attention does, within 0.05 (the kernels differ; measured at most 0.03).
+    attention does, within 0.05 (the kernels differ).
     Past K it attends to K keys, so the long prompt's scores move away, by 0.03
-    on average (measured 0.06). MTP drafts do not change greedy decoding, so
-    SDSA with drafts picks full attention's tokens on the short prompts, and
-    some drafts are accepted."""
+    on average. Both runs use matching MTP settings to hold the speculative
+    scheduling configuration fixed. Their short-prompt outputs stay within
+    log-probability tolerances, and some drafts are accepted."""
     monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
     # apply_model sends realistic_weights to the workers by pickle.
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
@@ -145,7 +147,7 @@ def test_sdsa_engine(tmp_path, monkeypatch) -> None:
 
     mtp = {"method": "mtp", "num_speculative_tokens": 2}
     sdsa, metrics = run(tmp_path, K, speculative_config=mtp)
-    full, _ = run(tmp_path, None)
+    full, _ = run(tmp_path, None, speculative_config=mtp)
 
     for sdsa_prompt, full_prompt in zip(sdsa, full):
         difference = prompt_logprobs(sdsa_prompt) - prompt_logprobs(full_prompt)
