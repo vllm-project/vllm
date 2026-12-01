@@ -7611,3 +7611,201 @@ def test_mamba_deprioritize_preserves_shared_fork_fallback():
     pool.get_new_blocks(num_uncached + 1)
     assert pool.get_cached_block(branch_b.block_hashes[4], [1]) is None
     assert pool.get_cached_block(root_a.block_hashes[1], [1]) is not None
+
+
+def _run_mamba_finished_request_with_decode(
+    manager: KVCacheManager,
+    request: Request,
+    prefill_chunk_ends: list[int],
+    decode_tokens: list[int],
+) -> int:
+    blocks, hit, junction = manager.get_computed_blocks(request)
+    request.shared_prefix_boundary = junction
+    num_computed = hit
+    prefix_hit: tuple = (hit, blocks)
+    for end in prefill_chunk_ends:
+        manager.new_step_starts()
+        assert manager.allocate_slots(request, end - num_computed, *prefix_hit)
+        prefix_hit = ()
+        request.num_computed_tokens = num_computed = end
+    for tok in decode_tokens:
+        manager.new_step_starts()
+        request.append_output_token_ids(tok)
+        assert manager.allocate_slots(request, 1)
+        request.num_computed_tokens += 1
+    request.status = RequestStatus.FINISHED_STOPPED
+    manager.free(request)
+    return hit
+
+
+def test_mamba_deprioritize_with_decode_resume_state():
+    """When a turn caches both a prompt checkpoint and a decode-crossed
+    boundary state (#67053), advancing past the decode state deprioritizes both
+    the t-2 turn states and the bypassed prompt checkpoints."""
+    block_size = 16
+    manager = make_kv_cache_manager(
+        _make_hybrid_kv_cache_config(block_size, 80, ["full", "mamba"]),
+        max_model_len=8192,
+        enable_caching=True,
+        hash_block_size=block_size,
+        retention_interval=0,
+    )
+    older = make_request("o", [9] * 40, block_size, sha256)
+    assert _run_mamba_finished_request(manager, older, [32, 40]) == 0
+
+    # Turn 1: prompt caches P1@32; 12 decode tokens cross 48 -> D1@48 on free.
+    t1_prompt = [1] * 40
+    t1_out = [101] * 12
+    t1 = make_request("t1", t1_prompt, block_size, sha256)
+    assert _run_mamba_finished_request_with_decode(manager, t1, [32, 40], t1_out) == 0
+
+    # Turn 2: replays t1 output -> hits D1@48, caches P2@64/80, decodes past 96.
+    t2_prompt = t1_prompt + t1_out + [2] * 28
+    t2_out = [202] * 20
+    t2 = make_request("t2", t2_prompt, block_size, sha256)
+    assert _run_mamba_finished_request_with_decode(manager, t2, [64, 80], t2_out) == 48
+
+    # Turn 3: replays t2 output -> hits D2@96, caches P3@112.
+    t3_prompt = t2_prompt + t2_out + [3] * 20
+    t3 = make_request("t3", t3_prompt, block_size, sha256)
+    assert _run_mamba_finished_request(manager, t3, [112, 120]) == 96
+
+    pool = manager.block_pool
+    free_blocks = pool.free_block_queue.get_all_free_blocks()
+    older_block = pool.get_cached_block(older.block_hashes[1], [1])
+    assert older_block is not None
+    older_idx = free_blocks.index(older_block[0])
+
+    # Superseded prompt & decode states from t1 (32, 48) must sit before
+    # older's normal-LRU block (while t2's 64/80/96 wait until t2 is t-2).
+    for stale_idx in (1, 2):
+        stale = pool.get_cached_block(t3.block_hashes[stale_idx], [1])
+        assert stale is not None
+        assert free_blocks.index(stale[0]) < older_idx
+
+    # Immediate fallback D2@96 and latest tip P3@112 stay in normal LRU.
+    for live_idx in (5, 6):
+        live = pool.get_cached_block(t3.block_hashes[live_idx], [1])
+        assert live is not None
+        assert free_blocks.index(live[0]) > older_idx
+
+    # Advancing one more turn (t4) makes t2 two turns behind and deprioritizes
+    # both D2@96 and its bypassed prompt siblings P2@64, P2@80.
+    t4_prompt = t3_prompt + [4] * 40
+    t4 = make_request("t4", t4_prompt, block_size, sha256)
+    assert _run_mamba_finished_request(manager, t4, [144, 160]) == 112
+    free_blocks = pool.free_block_queue.get_all_free_blocks()
+    older_idx = free_blocks.index(older_block[0])
+    for stale_idx in (3, 4, 5):
+        stale = pool.get_cached_block(t4.block_hashes[stale_idx], [1])
+        assert stale is not None
+        assert free_blocks.index(stale[0]) < older_idx
+
+
+def test_mamba_deprioritize_prompt_rollback_after_decode_state():
+    """If a turn caches a decode state (e.g. inside a <think> block) and the
+    next turn strips it and hits the prompt checkpoint instead, the tip chain
+    must stay intact and deprioritize both t-2 and the abandoned decode state."""
+    block_size = 16
+    manager = make_kv_cache_manager(
+        _make_hybrid_kv_cache_config(block_size, 80, ["full", "mamba"]),
+        max_model_len=8192,
+        enable_caching=True,
+        hash_block_size=block_size,
+        retention_interval=0,
+    )
+    older = make_request("o", [9] * 40, block_size, sha256)
+    assert _run_mamba_finished_request(manager, older, [32, 40]) == 0
+
+    t1_prompt = [1] * 40
+    t1 = make_request("t1", t1_prompt, block_size, sha256)
+    assert (
+        _run_mamba_finished_request_with_decode(manager, t1, [32, 40], [999] * 12) == 0
+    )
+
+    # Turn 2 strips t1's decode tokens -> hits P1@32, caches P2@80 and D2@96.
+    t2_prompt = t1_prompt + [2] * 40
+    t2 = make_request("t2", t2_prompt, block_size, sha256)
+    assert (
+        _run_mamba_finished_request_with_decode(manager, t2, [64, 80], [998] * 20) == 32
+    )
+
+    # Turn 3 strips t2's decode tokens -> hits P2@80, caches P3@112.
+    t3_prompt = t2_prompt + [3] * 40
+    t3 = make_request("t3", t3_prompt, block_size, sha256)
+    assert _run_mamba_finished_request(manager, t3, [112, 120]) == 80
+
+    pool = manager.block_pool
+    free_blocks = pool.free_block_queue.get_all_free_blocks()
+    older_block = pool.get_cached_block(older.block_hashes[1], [1])
+    assert older_block is not None
+    older_idx = free_blocks.index(older_block[0])
+
+    # P1@32 (t-2) and D1@48 (abandoned t1 decode) must both be deprioritized.
+    for req, idx in ((t1, 1), (t1, 2)):
+        stale = pool.get_cached_block(req.block_hashes[idx], [1])
+        assert stale is not None
+        assert free_blocks.index(stale[0]) < older_idx
+
+    # P2@80 (t-1 fallback) and P3@112 (t tip) stay in normal LRU.
+    for req, idx in ((t2, 4), (t3, 6)):
+        live = pool.get_cached_block(req.block_hashes[idx], [1])
+        assert live is not None
+        assert free_blocks.index(live[0]) > older_idx
+
+    # Advancing t4 past P3@112 makes t2 two turns behind and deprioritizes
+    # P2@64, P2@80, and abandoned D2@96 together.
+    t4_prompt = t3_prompt + [4] * 40
+    t4 = make_request("t4", t4_prompt, block_size, sha256)
+    assert _run_mamba_finished_request(manager, t4, [144, 160]) == 112
+    free_blocks = pool.free_block_queue.get_all_free_blocks()
+    older_idx = free_blocks.index(older_block[0])
+    for req, idx in ((t2, 3), (t2, 4), (t2, 5)):
+        stale = pool.get_cached_block(req.block_hashes[idx], [1])
+        assert stale is not None
+        assert free_blocks.index(stale[0]) < older_idx
+
+
+def test_mamba_deprioritize_periodic_retention():
+    """With periodic retention, a single prefill caches multiple checkpoints;
+    intermediate intra-turn states and t-2 turn tips are deprioritized."""
+    block_size = 16
+    manager = make_kv_cache_manager(
+        _make_hybrid_kv_cache_config(block_size, 80, ["full", "mamba"]),
+        max_model_len=8192,
+        enable_caching=True,
+        hash_block_size=block_size,
+        retention_interval=32,
+    )
+    older = make_request("o", [9] * 40, block_size, sha256)
+    assert _run_mamba_finished_request(manager, older, [32, 40]) == 0
+
+    t1_prompt = [1] * 70
+    t1 = make_request("t1", t1_prompt, block_size, sha256)
+    assert _run_mamba_finished_request(manager, t1, [32, 64, 70]) == 0
+
+    t2_prompt = t1_prompt + [2] * 40
+    t2 = make_request("t2", t2_prompt, block_size, sha256)
+    assert _run_mamba_finished_request(manager, t2, [96, 110]) == 64
+
+    t3_prompt = t2_prompt + [3] * 40
+    t3 = make_request("t3", t3_prompt, block_size, sha256)
+    assert _run_mamba_finished_request(manager, t3, [128, 144, 150]) == 96
+
+    pool = manager.block_pool
+    free_blocks = pool.free_block_queue.get_all_free_blocks()
+    older_block = pool.get_cached_block(older.block_hashes[1], [1])
+    assert older_block is not None
+    older_idx = free_blocks.index(older_block[0])
+
+    # All states from t1 (32, 64) are deprioritized once t1 is t-2.
+    for stale_idx in (1, 3):
+        stale = pool.get_cached_block(t3.block_hashes[stale_idx], [1])
+        assert stale is not None
+        assert free_blocks.index(stale[0]) < older_idx
+
+    # t-1 fallback (96) and t tip (144) stay in normal LRU.
+    for live_idx in (5, 8):
+        live = pool.get_cached_block(t3.block_hashes[live_idx], [1])
+        assert live is not None
+        assert free_blocks.index(live[0]) > older_idx
