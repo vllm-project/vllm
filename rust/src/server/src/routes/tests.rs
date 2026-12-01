@@ -900,6 +900,7 @@ async fn test_app_with_dev_mode(dev_mode_enabled: bool) -> (axum::Router, MockEn
         )),
         RouteGates {
             dev_mode: dev_mode_enabled,
+            cache_reset: dev_mode_enabled,
             scale_out: true,
             ..RouteGates::default()
         },
@@ -1796,6 +1797,7 @@ async fn test_dev_mode_app_with_ready(
         ),
         RouteGates {
             dev_mode: true,
+            cache_reset: true,
             ..RouteGates::default()
         },
     );
@@ -1920,6 +1922,7 @@ where
             state,
             RouteGates {
                 dev_mode: true,
+                cache_reset: true,
                 runtime_lora_updating: true,
                 scale_out: true,
             },
@@ -2158,6 +2161,7 @@ async fn static_lora_module_loads_and_lists_with_parent() {
         state,
         RouteGates {
             dev_mode: true,
+            cache_reset: true,
             ..RouteGates::default()
         },
     );
@@ -13812,6 +13816,7 @@ async fn llm_without_engine_core_serves_generation_routes_only() {
         Arc::new(AppState::new(vec!["test-model".to_string()], chat)),
         RouteGates {
             dev_mode: true,
+            cache_reset: true,
             runtime_lora_updating: true,
             ..RouteGates::default()
         },
@@ -13909,6 +13914,7 @@ async fn provided_engine_core_llm_is_opaque() {
         Arc::new(AppState::new(vec!["test-model".to_string()], chat)),
         RouteGates {
             dev_mode: true,
+            cache_reset: true,
             ..RouteGates::default()
         },
     );

@@ -100,6 +100,8 @@ fn not_implemented(message: String) -> (StatusCode, Json<ErrorResponse>) {
 struct RouteGates {
     /// `VLLM_SERVER_DEV_MODE`: development-only routes.
     dev_mode: bool,
+    /// `--enable-cache-reset` or `VLLM_SERVER_DEV_MODE`: cache reset routes.
+    cache_reset: bool,
     /// `VLLM_ALLOW_RUNTIME_LORA_UPDATING`: LoRA load and unload routes.
     runtime_lora_updating: bool,
     /// `--enable-scale-out`: scale-out routes, which answer 403 when disabled.
@@ -110,6 +112,8 @@ impl RouteGates {
     fn resolve(state: &AppState) -> Self {
         Self {
             dev_mode: state.api_server_options.server_dev_mode,
+            cache_reset: state.api_server_options.enable_cache_reset
+                || state.api_server_options.server_dev_mode,
             runtime_lora_updating: state.api_server_options.allow_runtime_lora_updating,
             scale_out: state.api_server_options.enable_scale_out,
         }
@@ -128,9 +132,8 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
     // `EngineCoreLlm`.
     let has_engine_core = state.has_engine_core_client();
     gates.dev_mode &= has_engine_core;
+    gates.cache_reset &= has_engine_core;
     gates.runtime_lora_updating &= has_engine_core;
-    let cache_reset =
-        has_engine_core && (gates.dev_mode || state.api_server_options.enable_cache_reset);
 
     let mut router = Router::new()
         // Health & monitoring
@@ -242,7 +245,7 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
             .route("/v1/unload_lora_adapter", post(lora::unload_lora_adapter));
     }
 
-    if cache_reset {
+    if gates.cache_reset {
         router = router
             .route("/reset_prefix_cache", post(cache::reset_prefix_cache))
             .route("/reset_mm_cache", post(cache::reset_mm_cache))
