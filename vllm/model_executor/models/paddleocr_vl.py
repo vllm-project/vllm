@@ -366,18 +366,11 @@ class Projector(nn.Module):
 
     def forward(
         self,
-        image_features: torch.Tensor,
+        image_features: tuple[torch.Tensor, ...],
         image_grid_thw: torch.Tensor,
-    ) -> torch.Tensor:
+    ) -> tuple[torch.Tensor, ...]:
+        # Callers pass one tensor per image (see _process_image_input).
         m1, m2 = self.merge_kernel_size
-        if not isinstance(image_features, (list, tuple)):
-            # Concatenated (N, d) vision tokens: split by grid first.
-            # A flat view(-1, self.hidden_size) packs tokens without
-            # image_grid_thw and cannot restore pre-merge leading dims.
-            flat = image_features.reshape(-1, image_features.shape[-1])
-            sizes = [int(t * h * w) for t, h, w in image_grid_thw.tolist()]
-            image_features = list(flat.split(sizes, dim=0))
-
         # Norm and MLP are per-token, so run them once over all images;
         # only the spatial merge depends on each image's grid.
         sizes = [image_feature.shape[0] for image_feature in image_features]
