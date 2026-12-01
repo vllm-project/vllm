@@ -18,6 +18,7 @@ from vllm.model_executor.layers.quantization.utils.lut_b_utils import (
     LUT_B_BLOCK_N,
     LUT_B_CODEBOOK_SIZE,
     LUT_B_PACKED_TILE_BYTES,
+    LUT_B_SCALE_BLOCK_K,
     dequantize_lut_b,
 )
 from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
@@ -34,6 +35,19 @@ __all__ = ["CompressedTensorsLutB"]
 logger = init_logger(__name__)
 
 
+def _scales_to_lut_b_kernel_layout(scales: torch.Tensor) -> torch.Tensor:
+    """Reorder CT tile scales to vLLM's `[N, K/32]` kernel layout."""
+    leading_shape = scales.shape[:-3]
+    n_tiles, k_tiles = scales.shape[-3:-1]
+    scales = scales.unflatten(-1, (LUT_B_BLOCK_N, LUT_B_BLOCK_K // LUT_B_SCALE_BLOCK_K))
+    scales = scales.transpose(-3, -2)
+    return scales.reshape(
+        *leading_shape,
+        n_tiles * LUT_B_BLOCK_N,
+        k_tiles * (LUT_B_BLOCK_K // LUT_B_SCALE_BLOCK_K),
+    ).contiguous()
+
+
 class CompressedTensorsLutB(CompressedTensorsScheme):
     """Compressed-tensors LUT-B linear weights with MXFP8 activation emulation."""
 
@@ -43,6 +57,7 @@ class CompressedTensorsLutB(CompressedTensorsScheme):
             or weight_quant.num_bits != 3
             or weight_quant.strategy != QuantizationStrategy.BLOCK
             or weight_quant.block_structure != [LUT_B_BLOCK_N, LUT_B_BLOCK_K]
+            or weight_quant.sub_block_structure != [1, LUT_B_SCALE_BLOCK_K]
             or not weight_quant.symmetric
             or weight_quant.dynamic
             or weight_quant.scale_dtype not in (None, torch.uint8)
@@ -50,6 +65,7 @@ class CompressedTensorsLutB(CompressedTensorsScheme):
             raise ValueError(
                 "LUT-B linear requires 3-bit symmetric codebook weights with "
                 f"block_structure={[LUT_B_BLOCK_N, LUT_B_BLOCK_K]} and "
+                f"sub_block_structure=[1, {LUT_B_SCALE_BLOCK_K}] and "
                 "E8M0 scales."
             )
         backend = _get_linear_backend(quantization="lut_b")
@@ -98,13 +114,18 @@ class CompressedTensorsLutB(CompressedTensorsScheme):
             output_size_per_partition // LUT_B_BLOCK_N,
             input_size_per_partition // LUT_B_BLOCK_K,
         )
-        for suffix, tail, dtype in (
-            ("packed", (LUT_B_PACKED_TILE_BYTES,), torch.uint8),
-            ("codebook", (LUT_B_CODEBOOK_SIZE,), torch.float8_e4m3fn),
-            ("scale", (), torch.uint8),
-        ):
+        weight_shapes = (
+            ("packed", (*tile_shape, LUT_B_PACKED_TILE_BYTES), torch.uint8),
+            ("codebook", (*tile_shape, LUT_B_CODEBOOK_SIZE), torch.float8_e4m3fn),
+            (
+                "scale",
+                (*tile_shape, LUT_B_BLOCK_N * LUT_B_BLOCK_K // LUT_B_SCALE_BLOCK_K),
+                torch.uint8,
+            ),
+        )
+        for suffix, shape, dtype in weight_shapes:
             param = BlockQuantScaleParameter(
-                data=torch.empty(*tile_shape, *tail, dtype=dtype),
+                data=torch.empty(*shape, dtype=dtype),
                 input_dim=1,
                 output_dim=0,
                 weight_loader=weight_loader,
@@ -115,7 +136,7 @@ class CompressedTensorsLutB(CompressedTensorsScheme):
         weight = dequantize_lut_b(
             layer.weight_packed,
             layer.weight_codebook,
-            layer.weight_scale,
+            _scales_to_lut_b_kernel_layout(layer.weight_scale),
             out_dtype=layer.params_dtype,
         )
         replace_parameter(layer, "weight", weight)

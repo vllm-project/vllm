@@ -13,6 +13,9 @@ from vllm.model_executor.layers.quantization.compressed_tensors.schemes.compress
     CompressedTensorsLutB,
 )
 from vllm.model_executor.layers.quantization.utils.lut_b_utils import (
+    LUT_B_BLOCK_K,
+    LUT_B_BLOCK_N,
+    LUT_B_SCALE_BLOCK_K,
     dequantize_lut_b,
     quantize_lut_b,
 )
@@ -20,6 +23,19 @@ from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
     dequant_mxfp8_to_bf16,
     mxfp8_e4m3_quantize,
 )
+
+
+def _ct_scale_layout(scales: torch.Tensor) -> torch.Tensor:
+    n, k_blocks = scales.shape
+    n_tiles, k_tiles = (
+        n // LUT_B_BLOCK_N,
+        k_blocks // (LUT_B_BLOCK_K // LUT_B_SCALE_BLOCK_K),
+    )
+    return (
+        scales.reshape(n_tiles, LUT_B_BLOCK_N, k_tiles, -1)
+        .transpose(1, 2)
+        .reshape(n_tiles, k_tiles, -1)
+    )
 
 
 def test_compressed_tensors_lut_b_qkv_loads_and_emulates_serialized_weights(
@@ -39,6 +55,7 @@ def test_compressed_tensors_lut_b_qkv_loads_and_emulates_serialized_weights(
                         "num_bits": 3,
                         "strategy": "block",
                         "block_structure": [8, 64],
+                        "sub_block_structure": [1, 32],
                         "symmetric": True,
                         "dynamic": False,
                         "scale_dtype": "torch.uint8",
@@ -71,8 +88,12 @@ def test_compressed_tensors_lut_b_qkv_loads_and_emulates_serialized_weights(
         )
         for shard_id in ("q", "k", "v")
     }
-    quantized = {
+    runtime_quantized = {
         shard_id: quantize_lut_b(weight) for shard_id, weight in source_weights.items()
+    }
+    quantized = {
+        shard_id: (packed, codebooks, _ct_scale_layout(scales))
+        for shard_id, (packed, codebooks, scales) in runtime_quantized.items()
     }
     for name, tensor_index in (
         ("weight_packed", 0),
@@ -89,9 +110,9 @@ def test_compressed_tensors_lut_b_qkv_loads_and_emulates_serialized_weights(
     expected_weight = torch.cat(
         [
             dequantize_lut_b(
-                quantized[key][0],
-                quantized[key][1],
-                quantized[key][2],
+                runtime_quantized[key][0],
+                runtime_quantized[key][1],
+                runtime_quantized[key][2],
                 out_dtype=torch.bfloat16,
             )
             for key in ("q", "k", "v")
