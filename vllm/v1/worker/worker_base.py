@@ -30,6 +30,7 @@ if TYPE_CHECKING:
     from vllm.distributed.aux_output_connector.connector import (
         AuxOutputConnectorMetadata,
     )
+    from vllm.resolved_config import WorkerBackends
     from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
     from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
 else:
@@ -237,6 +238,16 @@ class WorkerBase:
         from vllm.model_inspection import format_model_inspection
 
         return format_model_inspection(self.get_model())
+
+    def get_resolved_backends(self) -> "WorkerBackends":
+        """What the loaded target and draft models resolved to."""
+        from vllm.resolved_config import model_backends
+
+        backends = {"target": model_backends(self.get_model())}
+        draft = self.get_draft_model() if hasattr(self, "get_draft_model") else None
+        if draft is not None:
+            backends["draft"] = model_backends(draft)
+        return backends
 
     def load_model(self, *, load_dummy_weights: bool = False) -> None:
         """Load model onto target device."""

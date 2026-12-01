@@ -46,6 +46,7 @@ from vllm.multimodal.cache import (
     engine_receiver_cache_from_config,
 )
 from vllm.outputs import RequestError
+from vllm.resolved_config import WorkerBackends, log_resolved_config
 from vllm.tasks import POOLING_TASKS, SupportedTask
 from vllm.tracing import instrument, maybe_init_worker_tracer
 from vllm.transformers_utils.config import maybe_register_config_serialize_by_value
@@ -190,6 +191,9 @@ class EngineCore:
             except Exception:
                 logger.exception("Executor shutdown after failed startup failed")
             raise
+        if not vllm_config.parallel_config.data_parallel_rank_local:
+            backends: WorkerBackends = self.collective_rpc("get_resolved_backends")[0]
+            log_resolved_config(vllm_config, backends)
         self.structured_output_manager = StructuredOutputManager(vllm_config)
 
         # Setup scheduler.
