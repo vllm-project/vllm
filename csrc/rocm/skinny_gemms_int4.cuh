@@ -938,7 +938,9 @@ torch::stable::Tensor wvSplitK_int4_g_impl(VLLM_SKINNY_INT4_SIG) {
   auto K_in = in_b.size(1);
   auto N_in = in_b.size(0);
   // Internal tripwire: the API unit derives N from the same in_b.size(0).
+#ifndef NDEBUG
   STD_TORCH_CHECK(N_in == N, "N_in=", N_in, " dispatched to N=", N);
+#endif
   auto Bx_in =
       (in_bias.has_value() && in_bias->numel() > 0)
           ? (in_bias->sizes().size() == 2) ? in_bias->size(1) : in_bias->size(0)
