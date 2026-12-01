@@ -16,7 +16,6 @@
 # limitations under the License.
 """Transformers modeling backend mixin for multi-modal models."""
 
-import inspect
 import math
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -1222,23 +1221,10 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
 
 class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
     def __init__(self, *, vllm_config: "VllmConfig", prefix: str = ""):
+        if vllm_config.model_config.hf_config.model_type == "molmo2":
+            self.check_version("5.25.0", "Molmo2")
         # Skip SupportsMRoPE.__init__ and call the next class in MRO
         super(SupportsMRoPE, self).__init__(vllm_config=vllm_config, prefix=prefix)
-        if self.config.model_type == "molmo2":
-            # Earlier Molmo2 processors offset pooling indices across a call's items
-            # (huggingface/transformers#51309); huggingface/transformers#50733 moves the
-            # image getter's arguments to `get_image_embeddings`
-            getter = getattr(
-                self.model, "get_image_embeddings", self.model.get_image_features
-            )
-            params = inspect.signature(getter).parameters
-            if "image_num_crops" not in params:
-                raise ImportError(
-                    "Transformers modeling backend requires a Transformers version "
-                    "with per-image pooling indices for Molmo2 "
-                    "(huggingface/transformers#51309), but got "
-                    f"{transformers.__version__}"
-                )
         self._init_deepstack(vllm_config)
         self._init_per_layer_inputs(vllm_config)
 
@@ -1774,6 +1760,8 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
 
         # `get_rope_index` doesn't always accept arbitrary `kwargs`
         if not hasattr(self, "_get_rope_index_kwarg_names"):
+            import inspect
+
             params = inspect.signature(self.model.get_rope_index).parameters
             self._get_rope_index_kwarg_names = (
                 None
