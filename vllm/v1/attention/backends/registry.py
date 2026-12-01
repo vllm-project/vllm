@@ -151,7 +151,7 @@ class AttentionBackendEnum(Enum, metaclass=_AttentionBackendEnumMeta):
     NEMOTRON_SHORTCUT_SDSA = (
         "vllm.models.nemotron_shortcut.nvidia.sdsa.backend.SdsaAttentionBackend"
     )
-    # Alias of FLASHINFER with flashinfer_paged_backend="cake" (see AttentionConfig).
+    # FLASHINFER on FlashInfer's Cake FMHA kernels (see AttentionConfig).
     CAKE = "vllm.v1.attention.backends.flashinfer.CakeBackend"
     KIMI_K3_KV_BALANCED_MLA = (
         "vllm.models.kimi_k3.nvidia.kv_balanced_mla.backend.KimiK3KvBalancedMLABackend"

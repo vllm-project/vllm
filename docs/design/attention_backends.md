@@ -205,11 +205,14 @@ blocks. Other layers and
 batches use the AITER kernels. Muse Spark (128 / 16 heads of 64) is one model with
 this shape. The entry point is `vllm/v1/attention/ops/rocm_gqa_verify.py`.
 
-### FlashInfer Cake for Nemotron 3.5 Super
+### FlashInfer Cake
 
-`CAKE` is the `FLASHINFER` backend with FlashInfer's `backend="cake"` for the
-layers of Nemotron 3.5 Super with an NVFP4 KV cache (32 query heads, 2 KV
-heads, head size 128) on SM100. Other layers are unchanged. It needs a
+`CAKE` is the `FLASHINFER` backend with its paged decode and prefill calls on
+FlashInfer's Cake FMHA kernels (`backend="cake"`) instead of trtllm-gen, on
+NVIDIA SM100 and SM103 GPUs. FlashInfer picks the Cake route for each call;
+shapes outside Cake's optimized routes run on its slow reference kernel.
+
+For example, Nemotron 3.5 Super with an NVFP4 KV cache on SM100 needs a
 FlashInfer build with `flashinfer.cake_fmha_super_nvfp4` and 128-token blocks:
 
 ```bash

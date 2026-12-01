@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Attention layer with FlashInfer."""
 
-import importlib.util
 import inspect
 from dataclasses import dataclass, replace
 from enum import Enum
@@ -2441,21 +2440,12 @@ class FlashInferImpl(AttentionImpl):
         self.bmm2_scale: float | None = None
         self.o_sf_scale: float | None = None
 
-        # FlashInfer backend of the paged TRTLLM calls. Cake serves Nemotron 3.5
-        # Super layers with an NVFP4 KV cache (32 query heads, 2 KV heads).
-        self._paged_backend = "trtllm-gen"
-        if (
-            vllm_config is not None
-            and vllm_config.attention_config.flashinfer_paged_backend == "cake"
-            and self.nvfp4_trtllm
-            and (num_heads, num_kv_heads, head_size) == (32, 2, 128)
-        ):
-            if importlib.util.find_spec("flashinfer.cake_fmha_super_nvfp4") is None:
-                raise ValueError(
-                    "--attention-backend CAKE needs a FlashInfer build with "
-                    "flashinfer.cake_fmha_super_nvfp4."
-                )
-            self._paged_backend = "cake"
+        # FlashInfer backend of the paged TRTLLM decode and prefill calls.
+        self._paged_backend = (
+            vllm_config.attention_config.flashinfer_paged_backend
+            if vllm_config is not None
+            else "trtllm-gen"
+        )
 
         # Allocated eagerly to stay out of CUDA-graph capture; DCP all-gathers
         # the decode query over heads.

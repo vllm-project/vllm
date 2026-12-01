@@ -95,9 +95,8 @@ class AttentionConfig:
     """If set, quantize query for attention in prefill."""
 
     flashinfer_paged_backend: Literal["trtllm-gen", "cake"] = "trtllm-gen"
-    """FlashInfer backend of the paged TRTLLM attention calls. "cake" sends
-    Nemotron 3.5 Super layers with an NVFP4 KV cache to FlashInfer's Cake
-    backend; other layers keep "trtllm-gen". Set by `--attention-backend CAKE`."""
+    """FlashInfer backend of the FLASHINFER backend's paged TRTLLM decode and
+    prefill calls. Set to "cake" by `--attention-backend CAKE`."""
 
     trtllm_ragged_backend: Literal["trtllm-gen", "cute-dsl"] = "trtllm-gen"
     """Kernel backend for cached-context TRTLLM_RAGGED MLA prefill.
