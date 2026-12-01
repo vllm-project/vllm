@@ -486,7 +486,8 @@ def get_mistral_large_4_dspark_config(
                 "dspark": {"markov_rank": r, "head_type": "vanilla" | "rnn",
                            "draft_input": "shared_mask" | "position_specific"}}
 
-    and ship its BF16 weights in the target checkpoint (`mtp_dspark.*`).
+    and ship its weights in the target checkpoint (`mtp_dspark.*`), in BF16
+    unless a compressed-tensors config quantizes them.
     Draft layers are dense MLA blocks with the target's attention geometry,
     FFN width and RoPE (YaRN, without the target's LeRoPE alpha).
     """
@@ -514,7 +515,12 @@ def get_mistral_large_4_dspark_config(
 
     config = copy.deepcopy(text_config)
     del config.mtp_config
-    config.quantization_config = None
+    # compressed-tensors selects the quantized modules by name, so its config
+    # also covers a draft the checkpoint ships quantized and leaves the other
+    # draft modules in BF16. The other schemes describe the target only.
+    quantization_config = getattr(config, "quantization_config", None) or {}
+    if quantization_config.get("quant_method") != "compressed-tensors":
+        config.quantization_config = None
     vocab_size = config.vocab_size
     config.update(
         {
