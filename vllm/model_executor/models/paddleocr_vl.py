@@ -630,11 +630,12 @@ class SiglipAttention(nn.Module):
         rotary_pos_emb: torch.Tensor | None,
         max_seqlen: torch.Tensor | None,
     ) -> torch.Tensor:
-        batch_size, _, _ = hidden_states.shape
-
-        x = rearrange(hidden_states, "b s d -> s b d")
-        x, _ = self.qkv_proj(x)
-        q, k, v = self.split_qkv(x)
+        # Keep (b, s, d) into qkv_proj: dual-stream LoRA treats ndim=3 as
+        # (batch, seq, hidden) and uses size(1) as num_tokens. Feeding
+        # (s, b, d) would allocate a 1-token LoRA buffer when b==1.
+        qkv, _ = self.qkv_proj(hidden_states)
+        qkv = rearrange(qkv, "b s d -> s b d")
+        q, k, v = self.split_qkv(qkv)
         q, k, v = (rearrange(t, "s b h d -> b s h d") for t in (q, k, v))
 
         if rotary_pos_emb is not None:
