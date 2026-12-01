@@ -305,7 +305,7 @@ def test_nested_image_fields_split_per_image():
 
 
 @pytest.mark.parametrize(
-    ("model", "image_sizes", "shapes"),
+    ("model_id", "image_sizes", "shapes"),
     [
         # Molmo2: one grid per image and one pooling row per image token, beside a
         # row per crop. Two two-crop images make the grids' 4 columns match 4 crops
@@ -331,9 +331,9 @@ def test_nested_image_fields_split_per_image():
         ),
     ],
 )
-def test_per_image_rows_stay_with_their_image(model, image_sizes, shapes):
+def test_per_image_rows_stay_with_their_image(model_id, image_sizes, shapes):
     mm_processor = MULTIMODAL_REGISTRY.create_processor(
-        ModelConfig(model=model, model_impl="transformers")
+        ModelConfig(model=model_id, model_impl="transformers")
     )
     image = ImageAsset("cherry_blossom").pil_image
     images = [image.resize(size) for size in image_sizes]

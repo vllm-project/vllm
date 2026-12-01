@@ -815,7 +815,8 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
         total = int(sizes.sum())
         dim = self._get_slice_dim(data, total)
         rows = data.shape[dim]
-        # Rows matching both items and patches: videos stay batched, images flat
+        # Rows matching both items and patches: flat for images, whose rows can sit
+        # in dimension 1, batched for videos
         if rows == len(sizes) and (modality == "video" or rows != total):
             return MultiModalFieldConfig.batched(modality)
         if rows == total:
