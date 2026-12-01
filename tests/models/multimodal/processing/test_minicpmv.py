@@ -578,6 +578,8 @@ def test_minicpmv4_6_budget_ignores_size_hint(
         ("image", {"images_kwargs": {"downsample_mode": "4x"}}),
         ("video", {"videos_kwargs": {"downsample_mode": "4x"}}),
         ("video", {"videos_kwargs": {"max_slice_nums": 1}}),
+        ("image", {"images_kwargs": {"scale_resolution": 896}}),
+        ("video", {"videos_kwargs": {"scale_resolution": 896}}),
     ],
 )
 def test_minicpmv4_6_budget_follows_configured_kwargs(
@@ -657,6 +659,51 @@ def test_minicpmv4_6_image_kwargs_match_hf(
 
     assert processed["prompt_token_ids"] == reference["input_ids"][0].tolist()
     assert tgt_sizes.shape[1] == reference["target_sizes"].shape[0]
+
+
+@pytest.mark.parametrize("kwargs_on_init", [True, False])
+@pytest.mark.parametrize(
+    "mm_processor_kwargs",
+    [
+        {"slice_mode": False},
+        {"scale_resolution": 224},
+        {"videos_kwargs": {"slice_mode": False}},
+        {"videos_kwargs": {"scale_resolution": 224}},
+    ],
+)
+def test_minicpmv4_6_slicing_kwargs_with_image_and_video(
+    mm_processor_kwargs: dict[str, object],
+    kwargs_on_init: bool,
+):
+    """A slicing option that reaches the video frames must size the video
+    placeholder too, including when the same prompt carries an image."""
+    ctx = build_model_context(
+        "openbmb/MiniCPM-V-4_6",
+        mm_processor_kwargs=mm_processor_kwargs if kwargs_on_init else None,
+        limit_mm_per_prompt={"image": 1, "video": 1},
+    )
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    info = processor.info
+    assert isinstance(info, MiniCPMV4_6ProcessingInfo)
+    processed = processor(
+        info.image_pattern + info.video_pattern,
+        mm_items=info.parse_mm_data(
+            {
+                "image": [Image.new("RGB", (1265, 1112))],
+                "video": [_video_item(2, 1265, 1112)],
+            }
+        ),
+        hf_processor_mm_kwargs={} if kwargs_on_init else mm_processor_kwargs,
+    )
+    mm_data = processed["mm_kwargs"].get_data()
+
+    for modality, key in (("image", "tgt_sizes"), ("video", "video_tgt_sizes")):
+        tgt_sizes = mm_data[key]
+        assert isinstance(tgt_sizes, torch.Tensor)
+        # The default 16x mode merges 16 patches into one visual token.
+        num_features = int(tgt_sizes.prod(dim=-1).sum()) // 16
+        placeholders = processed["mm_placeholders"][modality]
+        assert sum(p.get_num_embeds() for p in placeholders) == num_features
 
 
 @pytest.mark.parametrize("kwargs_on_init", [True, False])

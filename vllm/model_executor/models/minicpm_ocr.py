@@ -114,11 +114,13 @@ class MiniCPMOcrProcessingInfo(MiniCPMV4_6ProcessingInfo):
         # vLLM ImageSize is (width, height); transformers expects (height, width)
         hf_image_size = (image_size.height, image_size.width)
 
-        grids = image_processor.get_sliced_grid(
-            hf_image_size,
-            max_slice_nums,
-            scale_res,
-        )
+        grids = None
+        if image_processor.slice_mode:
+            grids = image_processor.get_sliced_grid(
+                hf_image_size,
+                max_slice_nums,
+                scale_res,
+            )
 
         if grids is None:
             best_size = image_processor.find_best_resize(

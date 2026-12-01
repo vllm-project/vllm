@@ -687,6 +687,54 @@ def test_video_tokens_match_the_transformers_processor(
 
 
 @pytest.mark.parametrize("kwargs_on_init", [True, False])
+@pytest.mark.parametrize(
+    ("modality", "mm_processor_kwargs"),
+    [
+        ("image", {"slice_mode": False}),
+        ("image", {"images_kwargs": {"slice_mode": False}}),
+        ("video", {"slice_mode": False}),
+        ("video", {"videos_kwargs": {"slice_mode": False}}),
+    ],
+)
+def test_slice_mode_matches_the_transformers_processor(
+    modality: str,
+    mm_processor_kwargs: dict[str, object],
+    kwargs_on_init: bool,
+):
+    """`slice_mode=False` must drop the slices from the placeholder as well as
+    from the pixels."""
+    _, processor = _ocr_processor(mm_processor_kwargs if kwargs_on_init else None)
+    hf_processor = processor.info.get_hf_processor()
+    if modality == "image":
+        item: object = PIL.Image.new("RGB", (1265, 1112))
+        token = hf_processor.image_token
+        reference = hf_processor(
+            text=[token],
+            images=[item],
+            images_kwargs={"slice_mode": False},
+            return_tensors="pt",
+        )
+    else:
+        video = _video_item(2, 1265, 1112)
+        item = video
+        token = hf_processor.video_token
+        reference = hf_processor(
+            text=[token],
+            videos=[video[0]],
+            videos_kwargs={"do_sample_frames": False, "slice_mode": False},
+            return_tensors="pt",
+        )
+    token_id = hf_processor.tokenizer.convert_tokens_to_ids(token)
+
+    assert _num_embeds(
+        processor,
+        modality,
+        item,
+        None if kwargs_on_init else mm_processor_kwargs,
+    ) == int((reference["input_ids"] == token_id).sum())
+
+
+@pytest.mark.parametrize("kwargs_on_init", [True, False])
 def test_scoped_small_image_upsize_matches_the_transformers_processor(
     kwargs_on_init: bool,
 ):
