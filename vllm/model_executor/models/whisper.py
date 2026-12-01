@@ -849,6 +849,7 @@ class WhisperForConditionalGeneration(
     supports_transcription_only = True
     supports_segment_timestamp = True
     supports_explicit_language_detection = True
+    supports_previous_chunk_context = True
     supported_languages = ISO639_1_SUPPORTED_LANGS
 
     @classmethod
@@ -872,14 +873,20 @@ class WhisperForConditionalGeneration(
         language = stt_params.language
         task_type = stt_params.task_type
         request_prompt = stt_params.request_prompt.strip()
+        previous_text = stt_params.previous_text.strip()
 
         if language is None:
             raise ValueError(
                 "Language must be specified when creating the Whisper prompt"
             )
 
+        # OpenAI Whisper accepts previous context through <|startofprev|>
+        # (see https://cookbook.openai.com/examples/whisper_prompting_guide).
+        # Keep the user-supplied prompt first and append the previous chunk's
+        # transcript so long audio stays coherent at chunk boundaries.
+        context = " ".join(p for p in (request_prompt, previous_text) if p)
         decoder_text = (
-            f"<|startofprev|> {request_prompt}" if request_prompt else ""
+            f"<|startofprev|> {context}" if context else ""
         ) + f"<|startoftranscript|><|{language}|><|{task_type}|><|notimestamps|>"
 
         return ExplicitEncoderDecoderPrompt(

@@ -47,6 +47,14 @@ class SpeechToTextParams:
     request_prompt: str = ""
     """Optional text prompt to guide the model."""
 
+    previous_text: str = ""
+    """Transcript of the previous audio chunk, fed back as decoder context.
+
+    Empty for the first chunk. Models opt in by setting
+    ``supports_previous_chunk_context`` and consuming this field in
+    ``get_generation_prompt()``.
+    """
+
     to_language: str | None = None
     """Target language for translation (model-dependent)."""
 
@@ -83,6 +91,18 @@ class SpeechToTextConfig:
     audio chunks. The algorithm looks for the quietest moment within this
     window to minimize cutting through speech. Default 1600 samples ≈ 100ms
     at 16kHz. If None, no chunking will be done."""
+
+    enable_previous_chunk_context: bool = False
+    """Feed each chunk's transcript into the next chunk's decoder prompt as
+    previous context (Whisper-style ``<|startofprev|>``). Only takes effect
+    for models that declare ``supports_previous_chunk_context``. Chunks must
+    be generated serially when this is enabled, so it increases total latency
+    but improves continuity on long audio. Off by default."""
+
+    previous_context_max_tokens: int = 200
+    """Maximum number of tokens kept from the previous chunk's transcript.
+    Whisper's decoder prompt is bounded to 224 tokens; keeping this below that
+    leaves room for language/task markers and the user-supplied prompt."""
 
     @property
     def allow_audio_chunking(self) -> bool:
