@@ -455,12 +455,19 @@ class Worker(WorkerBase):
                 "device memory the NIC cannot register for RDMA."
             )
         if self.vllm_config.model_config.enable_sleep_mode:
-            # cudaFreeHost cannot keep the virtual address that the KV views
-            # and captured CUDA graphs point to, so wake_up could not restore it.
+            # The host mapping cannot be released while keeping the virtual
+            # address that the KV views and captured CUDA graphs point to.
             raise ValueError(
                 "kv_cache_host_pinned is not supported with enable_sleep_mode."
             )
         kv_transfer_config = self.vllm_config.kv_transfer_config
+        if kv_transfer_config is None or kv_transfer_config.kv_connector is None:
+            # It only speeds up KV transfers; without them decode just pays the
+            # cost of host memory (7-10% TPOT at long contexts on GB10).
+            raise ValueError(
+                "kv_cache_host_pinned only speeds up KV transfers and needs a KV "
+                "connector (kv_transfer_config)."
+            )
         if (
             kv_transfer_config is not None
             and kv_transfer_config.kv_buffer_device == "cpu"
