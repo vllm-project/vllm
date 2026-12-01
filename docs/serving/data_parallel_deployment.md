@@ -191,7 +191,7 @@ alive, so starting an engine again on the same node fails with:
 zmq.error.ZMQError: Address already in use (addr='tcp://<node-ip>:29550')
 ```
 
-The bind fails and vLLM reports the process that holds the port:
+vLLM reports the process that holds the port when the bind fails:
 
 ```text
 The data parallel RPC port 10.99.48.128:29550 is already in use by PID 1234 (python).
