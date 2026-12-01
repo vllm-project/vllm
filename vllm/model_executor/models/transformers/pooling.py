@@ -135,8 +135,7 @@ class RetrievalProcessingInfo(MultiModalProcessingInfo):
     or images, never both, so the processor of the VLM they wrap is used instead."""
 
     def get_hf_config(self) -> "PreTrainedConfig":
-        config = self.ctx.get_hf_config()
-        return getattr(config, "vlm_config", config)
+        return getattr(config := self.ctx.get_hf_config(), "vlm_config", config)
 
     def get_hf_processor(self, **kwargs: object) -> "ProcessorMixin":
         processor_cls = PROCESSOR_MAPPING[type(self.get_hf_config())]
