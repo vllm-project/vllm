@@ -188,9 +188,10 @@ token sequence.
 Our Chat API is compatible with [OpenAI's Chat Completions API](https://platform.openai.com/docs/api-reference/chat);
 you can use the [official OpenAI Python client](https://github.com/openai/openai-python) to interact with it.
 
-With the Python frontend's HF renderer, an assistant message with `content` set to
-`null`, `""`, or `[]` and a non-empty top-level `refusal` string renders like an
-explicit refusal content part. Non-empty `content` takes precedence.
+With the Python frontend's HF and DeepSeek V4.1 renderers, an assistant message
+with `content` set to `null`, `""`, or `[]` and a non-empty top-level `refusal`
+string renders like an explicit refusal content part. Non-empty `content` takes
+precedence.
 
 `chat_template_kwargs` accepts template variables such as `enable_thinking`
 where supported by the renderer. The Python frontend reserves `tokenize`,
