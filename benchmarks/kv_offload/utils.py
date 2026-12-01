@@ -219,6 +219,7 @@ class VLLMServer:
 
     def start(self) -> None:
         env = dict(os.environ, PYTHONHASHSEED="0")
+        env.setdefault("VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS", "30")
         cmd = [
             "vllm",
             "serve",
