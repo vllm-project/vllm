@@ -456,9 +456,10 @@ def test_startup_plan_fingerprint_covers_sizing_settings_and_the_environment(
     plan_env, monkeypatch: pytest.MonkeyPatch
 ):
     """Settings the compile factors leave out because they do not change
-    compiled graphs, and variables read outside envs.py, still change the
-    measured memory, so they change the fingerprint; per-process, per-pod and
-    per-job variables, and file locations, do not."""
+    compiled graphs, allocator and kernel-library variables read outside
+    envs.py, and unregistered vLLM variables still change the measured
+    memory, so they change the fingerprint; per-process, per-pod, per-job and
+    per-deployment variables, file locations, and other variables do not."""
     fp = startup_plan.compute_plan_fingerprint
 
     def config(utilization=0.85):
@@ -471,10 +472,17 @@ def test_startup_plan_fingerprint_covers_sizing_settings_and_the_environment(
     base = fp(config(), 0, 1)
     assert base != fp(config(utilization=0.9), 0, 1)
 
-    monkeypatch.setenv("STARTUP_PLAN_TEST_KERNEL_FORMAT", "bf16")
-    assert fp(config(), 0, 1) != base
-    monkeypatch.delenv("STARTUP_PLAN_TEST_KERNEL_FORMAT")
-    assert fp(config(), 0, 1) == base
+    for name, value in (
+        ("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True"),
+        ("NCCL_NVLS_ENABLE", "0"),
+        ("NCCL_TOPO_FILE", "/etc/nccl/topo-b.xml"),
+        ("FLASHINFER_STARTUP_PLAN_TEST_VARIANT", "b"),
+        ("VLLM_STARTUP_PLAN_TEST_UNREGISTERED_KNOB", "1"),
+    ):
+        monkeypatch.setenv(name, value)
+        assert fp(config(), 0, 1) != base, name
+        monkeypatch.delenv(name)
+        assert fp(config(), 0, 1) == base, name
 
     for name, value in (
         ("POD_NAME", "worker-x7k2p"),
@@ -490,6 +498,14 @@ def test_startup_plan_fingerprint_covers_sizing_settings_and_the_environment(
         ("TORCHINDUCTOR_CACHE_DIR", "/scratch/elsewhere/inductor"),
         ("TRITON_CACHE_DIR", "/scratch/elsewhere/triton"),
         ("TMPDIR", "/tmp/job-34870"),
+        ("GROVE_PCLQ_POD_INDEX", "12"),
+        ("OME_INSTANCE_INDEX", "1"),
+        ("DYN_NAMESPACE", "minimax-m31-b"),
+        ("STARTUP_CACHE_ROLE", "decode"),
+        ("FRONTEND_PORT", "tcp://10.43.7.7:8000"),
+        ("FLASHINFER_WORKSPACE_BASE", "/scratch/elsewhere"),
+        ("CUDA_COREDUMP_FILE", "/tmp/core.%p"),
+        ("STARTUP_PLAN_TEST_UNKNOWN", "b"),
     ):
         monkeypatch.setenv(name, value)
     assert fp(config(), 0, 1) == base

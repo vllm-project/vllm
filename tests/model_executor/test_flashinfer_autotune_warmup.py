@@ -880,9 +880,9 @@ def test_flashinfer_autotune_cache_hash_covers_flashinfer_and_the_environment(
     assert cache.flashinfer_autotune_cache_hash(runner) != base
     monkeypatch.setattr(cache, "_flashinfer_identity", lambda: "0.6.1/100a")
 
-    monkeypatch.setenv("AUTOTUNE_TEST_KERNEL_VARIANT", "b")
+    monkeypatch.setenv("FLASHINFER_AUTOTUNE_TEST_VARIANT", "b")
     assert cache.flashinfer_autotune_cache_hash(runner) != base
-    monkeypatch.delenv("AUTOTUNE_TEST_KERNEL_VARIANT")
+    monkeypatch.delenv("FLASHINFER_AUTOTUNE_TEST_VARIANT")
 
     monkeypatch.setattr(cache.envs, "VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS", ["fp4_gemm"])
     assert cache.flashinfer_autotune_cache_hash(runner) != base
