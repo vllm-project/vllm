@@ -266,11 +266,9 @@ def _get_prompt_text_offsets(
             if starts is not None:
                 return starts
 
-    def match_decoded(
-        mask: list[int] | None = None, *, skip: bool = False
-    ) -> list[int] | None:
+    def match_decoded(mask: list[int] | None = None) -> list[int] | None:
         decoded = decode_token_ids_with_offsets(
-            tokenizer, token_ids, special_tokens_mask=mask, skip_special_tokens=skip
+            tokenizer, token_ids, special_tokens_mask=mask
         )
         if (
             decoded is not None
@@ -281,11 +279,22 @@ def _get_prompt_text_offsets(
         return None
 
     # A position mask preserves a literal copy of an added BOS/EOS token.
-    if added is not None and (matched := match_decoded(added)):
+    if added is not None and any(added) and (matched := match_decoded(added)):
         return matched
-    for skip in (False, True):
-        if matched := match_decoded(skip=skip):
-            return matched
+    if matched := match_decoded():
+        return matched
+    special_ids = set(tokenizer.all_special_ids)
+    special_mask = (
+        None
+        if special_ids.isdisjoint(token_ids)
+        else [int(tid in special_ids) for tid in token_ids]
+    )
+    if (
+        special_mask is not None
+        and special_mask != added
+        and (matched := match_decoded(special_mask))
+    ):
+        return matched
     # Some policies echo literal vocabulary pieces rather than decoded bytes.
     pieces = batch_decode_singleton_tokens(tokenizer, token_ids)
 
@@ -315,7 +324,7 @@ def _get_prompt_text_offsets(
         if mask_fallback is not None:
             return mask_fallback
         # Without a mask or spans, token IDs cannot rule out template tokens.
-        if set(tokenizer.all_special_ids).isdisjoint(token_ids) and (
+        if special_mask is None and (
             added is not None
             or (
                 source_offsets is not None
@@ -348,7 +357,11 @@ def _get_prompt_text_offsets(
                 continue
             mask = get_encoding_added_token_mask(encoding)
             if mask is not None and any(mask):
-                if added is None and (matched := match_decoded(mask)):
+                if (
+                    added is None
+                    and mask != special_mask
+                    and (matched := match_decoded(mask))
+                ):
                     return matched
                 if (pieces is not None or untrimmed_source) and (
                     matched := match_literals(mask)
