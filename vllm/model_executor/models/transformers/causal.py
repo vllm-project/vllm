@@ -139,9 +139,9 @@ class HeadKind(Enum):
 
     LM_HEAD = auto()
     """`lm_head` and `LogitsProcessor` with the probed `scale` and `soft_cap`."""
-    TOKENWISE = auto()
-    """`head_transform` on every token in `forward`, then `LM_HEAD`, so that
-    LoRA can index the transform's adapters by token."""
+    PRE_LM_HEAD = auto()
+    """`pre_lm_head` on every token in `forward`, then `LM_HEAD`, so that
+    LoRA can index its adapters by token."""
     OPAQUE = auto()
     """The whole `ForCausalLM` in `compute_logits`, calling `lm_head` itself."""
 
@@ -161,7 +161,7 @@ class OutputHead:
     kind: HeadKind = HeadKind.OPAQUE
     scale: float = 1.0
     soft_cap: float | None = None
-    head_transform: nn.Module | None = None
+    pre_lm_head: nn.Module | None = None
 
 
 def _module_renames(renames: dict[str, str]) -> dict[str, str]:
@@ -286,10 +286,7 @@ def split_tokenwise_head(head: OutputHead) -> None:
         head.output_embeddings.project = None
 
     moved_modules = _module_renames(
-        {
-            f"opaque_head.{path}": f"head_transform.{name}"
-            for path, name in renames.items()
-        }
+        {f"opaque_head.{path}": f"pre_lm_head.{name}" for path, name in renames.items()}
     )
     head.weights_mapper |= WeightsMapper(
         orig_to_new_regex={
@@ -297,9 +294,9 @@ def split_tokenwise_head(head: OutputHead) -> None:
             for path, target in moved_modules.items()
         }
     )
-    head.head_transform = transform
+    head.pre_lm_head = transform
     head.model = None
-    head.kind = HeadKind.TOKENWISE
+    head.kind = HeadKind.PRE_LM_HEAD
 
 
 class CausalMixin(VllmModelForTextGeneration, Base):
@@ -314,7 +311,7 @@ class CausalMixin(VllmModelForTextGeneration, Base):
         )
 
         spec = self._head_spec
-        self.head_transform: nn.Module | None = None
+        self.pre_lm_head: nn.Module | None = None
         self.opaque_head: nn.Module | None = None
         if self.pp_group.is_last_rank:
             self._init_lm_head(spec, prefix)
@@ -326,9 +323,9 @@ class CausalMixin(VllmModelForTextGeneration, Base):
                 self.compute_logits_local = lambda hidden_states: self.logits_processor(
                     self.lm_head, hidden_states, self.lm_head.bias, skip_gather=True
                 )
-            case HeadKind.TOKENWISE:
-                assert spec.head_transform is not None
-                self._init_head_transform(spec.head_transform)
+            case HeadKind.PRE_LM_HEAD:
+                assert spec.pre_lm_head is not None
+                self._init_pre_lm_head(spec.pre_lm_head)
             case HeadKind.OPAQUE:
                 assert spec.model is not None
                 self._init_opaque_head(spec.model, spec.output_embeddings)
@@ -350,16 +347,16 @@ class CausalMixin(VllmModelForTextGeneration, Base):
                     self.lm_head = self.lm_head.tie_weights(module)
                     break
 
-    def _init_head_transform(self, transform: nn.Module) -> None:
+    def _init_pre_lm_head(self, transform: nn.Module) -> None:
         if not self.pp_group.is_last_rank:
-            self.head_transform = PPMissingLayer()
+            self.pre_lm_head = PPMissingLayer()
             for name, layer in transform.named_children():
                 if isinstance(layer, nn.Linear):
-                    self.head_transform.add_module(name, _PPMissingLinear())
+                    self.pre_lm_head.add_module(name, _PPMissingLinear())
             return
-        self.head_transform = transform
-        self.recursive_replace(self.head_transform, prefix="head_transform")
-        self.init_parameters(self.head_transform)
+        self.pre_lm_head = transform
+        self.recursive_replace(self.pre_lm_head, prefix="pre_lm_head")
+        self.init_parameters(self.pre_lm_head)
         drafter = self.vllm_config.speculative_config
         if drafter is not None and drafter.uses_target_hidden_states:
             self.register_buffer(
@@ -473,13 +470,13 @@ class CausalMixin(VllmModelForTextGeneration, Base):
 
     def forward(self, *args, **kwargs) -> torch.Tensor | IntermediateTensors:
         output = super().forward(*args, **kwargs)
-        if self.head_transform is None or isinstance(output, IntermediateTensors):
+        if self.pre_lm_head is None or isinstance(output, IntermediateTensors):
             return output
         hidden_states, *aux = output if isinstance(output, tuple) else (output,)
         if (buffer := getattr(self, "_drafter_hidden_states", None)) is not None:
             offset = dbo_current_ubatch_token_offset()
             buffer[offset : offset + hidden_states.shape[0]].copy_(hidden_states)
-        hidden_states = self.head_transform(hidden_states)
+        hidden_states = self.pre_lm_head(hidden_states)
         return (hidden_states, *aux) if aux else hidden_states
 
     def compute_logits(self, hidden_states: "torch.Tensor") -> "torch.Tensor | None":
