@@ -19,7 +19,7 @@ from tests.v1.attention.utils import (
     create_common_attn_metadata,
     create_vllm_config,
 )
-from vllm.config import set_current_vllm_config
+from vllm.config import SpeculativeConfig, set_current_vllm_config
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.mamba.gdn.olmo_gdn_linear_attn import (
     OlmoHybridGatedDeltaNetAttention,
@@ -115,29 +115,28 @@ def _run_forward_core(layer, cfg, meta, mixed_qkv, b, a):
     return out
 
 
+_FLASHINFER_GDN_MARK = pytest.mark.skipif(
+    not current_platform.is_cuda()
+    or not (
+        current_platform.is_device_capability(90)
+        or (
+            current_platform.get_cuda_runtime_major() >= 13
+            and (
+                current_platform.is_device_capability_family(100)
+                or current_platform.is_device_capability_family(120)
+            )
+        )
+    ),
+    reason="FlashInfer GDN needs SM90, or SM100/SM120 with CUDA 13.",
+)
+
+
 @pytest.mark.parametrize(
     "model,backend",
     [
         ("qwen", None),
         ("olmo", None),
-        pytest.param(
-            "qwen",
-            "flashinfer",
-            marks=pytest.mark.skipif(
-                not current_platform.is_cuda()
-                or not (
-                    current_platform.is_device_capability(90)
-                    or (
-                        current_platform.get_cuda_runtime_major() >= 13
-                        and (
-                            current_platform.is_device_capability_family(100)
-                            or current_platform.is_device_capability_family(120)
-                        )
-                    )
-                ),
-                reason="FlashInfer GDN needs SM90, or SM100/SM120 with CUDA 13.",
-            ),
-        ),
+        pytest.param("qwen", "flashinfer", marks=_FLASHINFER_GDN_MARK),
     ],
 )
 @pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
@@ -258,4 +257,130 @@ def test_forward_core_split_matches_unified(
     torch.testing.assert_close(out_split, out_unified, atol=atol, rtol=rtol)
     torch.testing.assert_close(
         split_layer.kv_cache[1], unified_layer.kv_cache[1], atol=atol, rtol=rtol
+    )
+
+
+@pytest.mark.parametrize(
+    "backend", [None, pytest.param("flashinfer", marks=_FLASHINFER_GDN_MARK)]
+)
+@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("entrypoint", ["core", "fused_norm"])
+@torch.inference_mode()
+def test_spec_mixed_contiguous_matches_gather_scatter(
+    dist_init, backend, state_dtype, entrypoint
+):
+    """Spec-prefix mixed batches sliced in-place match gather/scatter on
+    output and both recurrent states, including trailing padded rows."""
+    torch.manual_seed(0)
+    device = torch.device("cuda")
+    num_spec, num_spec_reqs, decode_len = 3, 4, 4
+    prefill_lens = [1, 300, 77]
+    cfg = _make_vllm_config("qwen", backend)
+    cfg.cache_config.mamba_ssm_cache_dtype = (
+        "float32" if state_dtype == torch.float32 else "bfloat16"
+    )
+    cfg.speculative_config = SpeculativeConfig(
+        method="ngram", num_speculative_tokens=num_spec
+    )
+    hf = cfg.model_config.hf_text_config
+    h, hv = hf.linear_num_key_heads, hf.linear_num_value_heads
+    k, v = hf.linear_key_head_dim, hf.linear_value_head_dim
+    conv_dim, value_dim = 2 * h * k + hv * v, hv * v
+    conv_shape, ssm_shape = MambaStateShapeCalculator.gated_delta_net_state_shape(
+        1, h, hv, k, v, 4, num_spec
+    )
+
+    batch = BatchSpec(
+        seq_lens=[64 + decode_len] * num_spec_reqs + [65, 300, 114],
+        query_lens=[decode_len] * num_spec_reqs + prefill_lens,
+    )
+    num_reqs, num_actual_tokens = batch.batch_size, batch.compute_num_tokens()
+    num_padded_tokens = num_actual_tokens + 8
+    # Extra column ensures [:num_spec_reqs, :num_spec + 1] is non-contiguous
+    # unless the builder makes spec_state_indices_tensor contiguous.
+    bt_cols = num_spec + 2
+    block_table = 1 + torch.arange(
+        num_reqs * bt_cols, dtype=torch.int32, device=device
+    ).view(num_reqs, bt_cols)
+    common = create_common_attn_metadata(batch, BLOCK_SIZE, device).replace(
+        block_table_tensor=block_table
+    )
+    with set_current_vllm_config(cfg):
+        builder = GDNAttentionMetadataBuilder(
+            MambaSpec(
+                block_size=BLOCK_SIZE,
+                shapes=(conv_shape, ssm_shape),
+                dtypes=(torch.bfloat16, state_dtype),
+            ),
+            [PREFIX],
+            cfg,
+            device,
+        )
+        meta_fast = builder.build(
+            0,
+            common,
+            num_accepted_tokens=torch.randint(
+                1, num_spec + 2, (num_reqs,), dtype=torch.int32, device=device
+            ),
+            num_decode_draft_tokens_cpu=torch.tensor(
+                [num_spec] * num_spec_reqs + [-1] * len(prefill_lens),
+                dtype=torch.int32,
+            ),
+        )
+    assert meta_fast.is_spec_prefix_contiguous
+    assert meta_fast.num_prefills == len(prefill_lens)
+    meta_gather = dataclasses.replace(meta_fast, is_spec_prefix_contiguous=False)
+
+    pool_size = num_reqs * bt_cols + 1
+    conv_state = 0.05 * torch.randn(
+        pool_size, *conv_shape, dtype=torch.bfloat16, device=device
+    )
+    ssm_state = (0.05 * torch.randn(pool_size, *ssm_shape, device=device)).to(
+        state_dtype
+    )
+    a_log = 0.1 * torch.randn(hv, dtype=torch.float32, device=device)
+    dt_bias = 0.1 * torch.randn_like(a_log)
+    conv_weight = 0.1 * torch.randn(conv_dim, 1, 4, dtype=torch.bfloat16, device=device)
+    norm_weight = 1 + 0.1 * torch.randn(v, device=device)
+    mixed_qkvz = 0.1 * torch.randn(
+        num_padded_tokens, conv_dim + value_dim, dtype=torch.bfloat16, device=device
+    )
+    ba = 0.1 * torch.randn(
+        num_padded_tokens, 2 * hv, dtype=torch.bfloat16, device=device
+    )
+
+    outputs, layers = [], []
+    for meta in (meta_fast, meta_gather):
+        layer = _build_layer(
+            cfg,
+            "qwen",
+            conv_state.clone(),
+            ssm_state.clone(),
+            a_log,
+            dt_bias,
+            conv_weight,
+        )
+        layer.load_state_dict({"norm.weight": norm_weight}, strict=False)
+        out = torch.full(
+            (num_padded_tokens, hv, v), torch.nan, dtype=torch.bfloat16, device=device
+        )
+        with (
+            set_current_vllm_config(cfg),
+            set_forward_context({layer.prefix: meta}, cfg),
+        ):
+            if entrypoint == "fused_norm":
+                layer._forward_core_fused_norm_packed(mixed_qkvz.clone(), ba, out)
+            else:
+                b, a = layer.split_ba(ba)
+                layer._forward_core(mixed_qkvz[:, :conv_dim].clone(), b, a, out)
+        outputs.append(out[:num_actual_tokens])
+        layers.append(layer)
+
+    torch.testing.assert_close(
+        layers[0].kv_cache[0], layers[1].kv_cache[0], atol=0, rtol=0
+    )
+    tol = 3e-2 if state_dtype == torch.float32 else 6e-2
+    torch.testing.assert_close(outputs[0], outputs[1], atol=tol, rtol=tol)
+    torch.testing.assert_close(
+        layers[0].kv_cache[1], layers[1].kv_cache[1], atol=tol, rtol=tol
     )
