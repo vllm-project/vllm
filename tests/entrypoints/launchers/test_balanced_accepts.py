@@ -160,6 +160,53 @@ def test_busier_worker_still_serves():
     ]
 
 
+def test_accept_drains_queued_burst_when_peer_stalled(monkeypatch):
+    """When a less-loaded peer does not claim queued connections during
+    deferral, _accept drains the backlog instead of accepting one connection
+    per event-loop turn."""
+    import vllm.entrypoints.launchers.launcher as launcher_mod
+
+    readable_calls = 0
+    orig_readable = launcher_mod._readable
+
+    async def counting_readable(loop, sock):
+        nonlocal readable_calls
+        readable_calls += 1
+        return await orig_readable(loop, sock)
+
+    monkeypatch.setattr(launcher_mod, "_readable", counting_readable)
+    loads = [0, 0]  # peer 1 never accepts
+
+    async def requests(port, server):
+        # Hold one connection so worker 0 is busier than peer 1.
+        _, held_writer = await asyncio.open_connection("127.0.0.1", port)
+        await _get(port)
+        assert loads[0] >= 1
+
+        # Queue 20 connections in the kernel backlog before the server wakes.
+        burst = 20
+        readable_before = readable_calls
+        clients = [socket.create_connection(("127.0.0.1", port)) for _ in range(burst)]
+        try:
+            # Wait until all 20 connections are accepted and published.
+            deadline = asyncio.get_running_loop().time() + TIMEOUT_S
+            while loads[0] < burst + 1:
+                assert asyncio.get_running_loop().time() < deadline
+                await asyncio.sleep(0.005)
+            # Draining the queue should take at most a couple of wake-ups,
+            # not one wake-up per connection.
+            assert readable_calls - readable_before <= 3
+        finally:
+            for c in clients:
+                c.close()
+            held_writer.close()
+        return await _get(port)
+
+    assert uvloop.run(_serve(_bound_socket(), requests, loads)) == [
+        str(os.getpid()).encode()
+    ]
+
+
 def _worker(sock, loads, index, ready, stop):
     async def main():
         config = uvicorn.Config(_app(hold_s=1), lifespan="on", log_level="warning")
