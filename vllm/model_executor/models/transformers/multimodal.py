@@ -820,9 +820,7 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
             return MultiModalFieldConfig.batched(modality)
         if rows == total:
             return MultiModalFieldConfig.flat_from_sizes(modality, sizes, dim=dim)
-        num_frames = (
-            hf_inputs.get("num_frames_per_video") if modality == "video" else None
-        )
+        num_frames = hf_inputs.get(f"num_frames_per_{modality}")
         if num_frames is not None and rows == int(num_frames.sum()):
             return MultiModalFieldConfig.flat_from_sizes(modality, num_frames, dim=dim)
         # Molmo2's token pooling and VideoLLaMA3's compression mask have one row per
