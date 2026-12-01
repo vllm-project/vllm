@@ -10,6 +10,17 @@
 import torch
 
 from vllm.triton_utils import tl, triton
+from vllm.utils.math_utils import cdiv, next_power_of_2
+
+# The value tile size of the deferred spec state mode; the records depend on it.
+DEFER_SPEC_STATE_BV = 16
+
+
+def deferred_spec_state_fits(num_spec: int, K: int, V: int) -> bool:
+    """Whether the records of `num_spec` draft tokens fit in one state slot."""
+    BK = next_power_of_2(K)
+    BV = min(next_power_of_2(V), DEFER_SPEC_STATE_BV)
+    return num_spec * cdiv(V, BV) * (BK + BV + 2) <= V * K
 
 
 @triton.heuristics(

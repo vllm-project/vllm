@@ -99,9 +99,11 @@ from vllm.third_party.flash_linear_attention.ops import (
 )
 from vllm.third_party.flash_linear_attention.ops.chunk import l2norm_fwd
 from vllm.third_party.flash_linear_attention.ops.fused_gdn_decode_post_conv_mtp import (
-    deferred_spec_state_fits,
     fused_gdn_decode_post_conv_mtp_triton,
     gdn_decode_mtp_update_triton,
+)
+from vllm.third_party.flash_linear_attention.ops.fused_sigmoid_gating import (
+    deferred_spec_state_fits,
 )
 from vllm.third_party.flash_linear_attention.ops.utils import FLA_CHUNK_SIZE
 from vllm.utils.math_utils import cdiv
@@ -1128,13 +1130,15 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         )
         # Triton plans each decode step in one layer per cache group.
         self._plans_replayssm_decode = True
-        # On ROCm the Triton MTP kernel can store one state per spec step instead of
-        # one per draft token, replaying the accepted tokens in the next step. This
-        # needs an FP32 state, for exactness, and no prefix caching, which reads the
-        # per-token states.
+        # The fused MTP kernel's Triton port (ROCm) can store one state per step
+        # instead of one per draft token, deferring the rest to the next step. This
+        # needs an FP32 state, for exactness, no prefix caching, which reads the
+        # per-token states, and room in one state slot for the draft records.
         self.defer_gdn_spec_state = (
-            current_platform.is_rocm()
-            and self.enable_fused_gdn_spec_decode
+            self.gdn_decode_kernel == "cuda"
+            and current_platform.is_rocm()
+            and self.beta_scale == 1.0
+            and self.num_spec > 0
             and not self.cache_config.enable_prefix_caching
             and self.get_state_dtype()[1] == torch.float32
             and deferred_spec_state_fits(
@@ -2673,7 +2677,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             )
             core_attn_out_spec, last_recurrent_state = spec_out.unsqueeze(0), None
         elif spec_sequence_masks is not None and self.defer_gdn_spec_state:
-            # The state layout must match the fused spec decode path's.
+            # Spec rows of mixed batches must keep the fused op's deferred records.
             assert spec_state_indices_tensor is not None
             assert spec_query_start_loc is not None
             assert num_accepted_tokens is not None
