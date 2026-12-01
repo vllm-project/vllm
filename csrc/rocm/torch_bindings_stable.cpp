@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 //
-// Registers paged attention from _C_stable_libtorch into the _rocm_C
-// namespace; the rest of _rocm_C is registered in rocm/torch_bindings.cpp.
+// Registers the ROCm ops built into _C_stable_libtorch (declared in
+// ops_stable.h) into the _rocm_C namespace; the rest of _rocm_C is registered
+// in rocm/torch_bindings.cpp.
 #include <torch/csrc/stable/library.h>
 
 #include "ops_stable.h"

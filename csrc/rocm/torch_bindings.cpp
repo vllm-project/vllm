@@ -123,7 +123,7 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
 #endif
 
   // The paged attention op (paged_attention) is registered into this
-  // namespace by paged_attention_torch_bindings.cpp.
+  // namespace by torch_bindings_stable.cpp.
 
 #ifdef VLLM_ROCM_GFX115X
   rocm_ops.def(

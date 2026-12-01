@@ -1823,11 +1823,11 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
 
   # Paged attention only uses the stable ABI, so it is built into
   # _rocm_C_paged_attn against _C_stable_libtorch's TORCH_TARGET_VERSION and
-  # linked into _C_stable_libtorch. paged_attention_torch_bindings.cpp still
+  # linked into _C_stable_libtorch. torch_bindings_stable.cpp still
   # registers its op into the _rocm_C namespace.
   set(VLLM_PAGED_ATTN_SRC
     "csrc/rocm/attention_dispatch.cu"
-    "csrc/rocm/paged_attention_torch_bindings.cpp"
+    "csrc/rocm/torch_bindings_stable.cpp"
     ${VLLM_ATTENTION_PAGED_ATTN_SRC})
   hipify_sources_target(VLLM_PAGED_ATTN_HIP_SRCS _rocm_C_paged_attn "${VLLM_PAGED_ATTN_SRC}")
   unset(_VLLM_LAST_HIPIFY_TARGET)

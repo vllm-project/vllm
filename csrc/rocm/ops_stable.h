@@ -12,7 +12,7 @@
 #include <optional>
 #include <string>
 
-// Paged attention, registered by paged_attention_torch_bindings.cpp.
+// Paged attention, registered by torch_bindings_stable.cpp.
 
 void paged_attention(
     torch::stable::Tensor& out, torch::stable::Tensor& exp_sums,
