@@ -57,6 +57,7 @@ from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.mamba.mamba_mixer2 import (
     MambaMixer2,
     mamba2_in_proj_stacked_mapping,
+    mamba2_reject_per_slice_in_proj,
 )
 from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateCopyFunc,
@@ -943,5 +944,10 @@ class NemotronHForCausalLM(
         return logits
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        tp_size = get_tensor_model_parallel_world_size()
+        if self.config.n_groups % tp_size != 0:
+            weights = mamba2_reject_per_slice_in_proj(
+                weights, self.config.n_groups, tp_size
+            )
         loader = AutoWeightsLoader(self)
         return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)

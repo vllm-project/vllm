@@ -3,7 +3,7 @@
 
 
 import itertools
-from collections.abc import Hashable, Sequence
+from collections.abc import Hashable, Iterable, Iterator, Sequence
 
 import torch
 from torch import nn
@@ -308,6 +308,26 @@ def mamba2_in_proj_stacked_mapping(
         if len(group) > 1
         for index, name in enumerate(group)
     }
+
+
+def mamba2_reject_per_slice_in_proj(
+    weights: Iterable[tuple[str, torch.Tensor]],
+    n_groups: int,
+    tp_size: int,
+    mixer_name: str = "mixer",
+) -> Iterator[tuple[str, torch.Tensor]]:
+    """Passes `weights` through, raising on a per-slice in_proj tensor (e.g.
+    `.mixer.x_proj.`): when the tensor parallel size does not divide n_groups,
+    in_proj replicates groups across ranks and loads only the fused tensor."""
+    for name, weight in weights:
+        if any(f".{mixer_name}.{s}_proj." in name for s in MAMBA2_IN_PROJ_SLICES):
+            raise ValueError(
+                f"{name!r} stores the Mamba2 in_proj as one tensor per slice, which "
+                "needs the tensor parallel size to divide n_groups, got "
+                f"n_groups={n_groups} and tp_size={tp_size}. Use such a tensor "
+                "parallel size, or a checkpoint with a fused in_proj."
+            )
+        yield name, weight
 
 
 # Adapted from transformers.models.mamba.modeling_mamba.MambaMixer

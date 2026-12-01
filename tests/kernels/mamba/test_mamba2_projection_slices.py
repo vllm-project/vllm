@@ -15,6 +15,7 @@ from vllm.model_executor.layers.mamba.mamba_mixer2 import (
     MambaMixer2,
     mamba2_in_proj_group_name,
     mamba2_in_proj_stacked_mapping,
+    mamba2_reject_per_slice_in_proj,
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.quantization.modelopt import (
@@ -212,3 +213,10 @@ def test_fused_slice_groups_require_a_shared_nvfp4_global_scale(bf16_cuda, group
             len(group) > 1
         )
 
+
+def test_per_slice_in_proj_needs_tp_to_divide_n_groups():
+    fused = [("backbone.layers.0.mixer.in_proj.weight", torch.empty(0))]
+    assert list(mamba2_reject_per_slice_in_proj(fused, 1, 2)) == fused
+    per_slice = [*fused, ("backbone.layers.0.mixer.x_proj.weight", torch.empty(0))]
+    with pytest.raises(ValueError, match=r"x_proj.*n_groups=1 and tp_size=2"):
+        list(mamba2_reject_per_slice_in_proj(per_slice, 1, 2))
