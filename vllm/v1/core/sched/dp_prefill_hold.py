@@ -5,7 +5,7 @@
 Because all DP ranks step in lockstep, a prefill on any rank slows the step
 for every rank's running decodes. Each rank reports a compact `_RankRow`
 piggybacked on the DP state sync all-reduce; every rank runs the same
-deterministic `PrefillHold.update` so all ranks hold or release prefills
+deterministic `PrefillHoldPolicy.update` so all ranks hold or release prefills
 together without extra RPCs.
 
 The hold fits an online non-negative 3-parameter mixed-step overhead model
@@ -219,38 +219,45 @@ class _Cost3D:
         return max(0.0, self.mean_y), 0.0, 0.0
 
 
-class PrefillHold:
-    """Decides, once per step and identically on every DP rank, whether all
-    ranks hold their prefills on the next step.
+class PrefillHoldPolicy:
+    """Decides from every DP rank's `_RankRow` whether all ranks hold their
+    prefills on the next step.
 
-    The DP engine core feeds every rank's `local_row` to `update` each step
-    through the scheduler; without that, it never holds.
+    Its state advances only from the rows, so every rank that feeds `update`
+    the same rows reaches the same decision.
 
     Args:
-        scheduler: The scheduler whose queues and configuration the hold reads.
+        max_wait: Longest hold `T` in seconds.
+        ttft_weight: Weight of waiting requests' TTFT against running decodes'
+            stall time.
+        token_budget: Max scheduled tokens per step per rank.
+        input_budget: Max model-input tokens per step per rank.
+        decode_tokens_per_req: Scheduled tokens a running decode request uses.
+        draft_slots_per_req: Extra input-budget slots a request reserves for
+            drafting.
+        log_stats: Whether to log a periodic summary.
 
     """
 
-    def __init__(self, scheduler: "Scheduler") -> None:
-        config = scheduler.scheduler_config
-        spec = scheduler.vllm_config.speculative_config
-        self._scheduler = scheduler
-        # Longest hold `T` in seconds.
-        self.max_wait = config.prefill_hold_max_wait
-        self.ttft_weight = config.prefill_hold_ttft_weight
-        # Max scheduled and model-input tokens per step per rank.
-        self.token_budget = scheduler.max_num_scheduled_tokens
-        self.input_budget = config.max_num_batched_tokens
-        # Scheduled tokens consumed per running decode request.
-        self.decode_tokens_per_req = 1 + scheduler.num_spec_tokens
-        # Extra input-budget slots reserved per request for drafting.
-        self.draft_slots_per_req = (
-            spec.max_num_new_slots_for_drafting if spec is not None else 0
-        )
-        self.log_stats = scheduler.parallel_config.data_parallel_rank == 0
+    def __init__(
+        self,
+        max_wait: float,
+        ttft_weight: float,
+        token_budget: int,
+        input_budget: int,
+        decode_tokens_per_req: int = 1,
+        draft_slots_per_req: int = 0,
+        log_stats: bool = False,
+    ) -> None:
+        self.max_wait = max_wait
+        self.ttft_weight = ttft_weight
+        self.token_budget = token_budget
+        self.input_budget = input_budget
+        self.decode_tokens_per_req = decode_tokens_per_req
+        self.draft_slots_per_req = draft_slots_per_req
+        self.log_stats = log_stats
         self.hold = False
 
-        # Global state: identical on every rank, updated only from the rows.
         self._cost = _Cost3D()
         self._t_dec: float | None = None
         self._t_dec_init: list[float] = []
@@ -269,14 +276,6 @@ class PrefillHold:
         self._reasons: dict[str, int] = {}
         self._logged_at = 0.0
 
-        # Local state.
-        self._last_sync: float | None = None
-        self._cached_tokens: dict[str, int] = {}
-        # `(output, prefill_tokens)` of scheduled steps awaiting their output,
-        # and the prefill tokens of the last finished step not yet reported.
-        self._pending: deque[tuple[SchedulerOutput, int]] = deque()
-        self._done_tokens: int | None = None
-
     def _clear_hold(self) -> None:
         self.hold = False
         self._held = None
@@ -287,48 +286,8 @@ class PrefillHold:
         """Called when all ranks go idle."""
         self._clear_hold()
         self._skip_sample = True
-        self._pending.clear()
-        self._done_tokens = None
 
-    def on_lookup(self, request: "Request", num_computed_tokens: int) -> None:
-        """Records the prefix hit (local + external) looked up by the scheduler."""
-        self._cached_tokens[request.request_id] = num_computed_tokens
-
-    def on_scheduled(
-        self, output: "SchedulerOutput", requests: Mapping[str, "Request"]
-    ) -> None:
-        """Records a scheduled step's prefill tokens and trims cached hits.
-
-        Must run before the scheduler advances `num_computed_tokens`, so that
-        `is_prefill_chunk` reflects the pre-step state.
-        """
-        if output.preempted_req_ids:
-            for req_id in output.preempted_req_ids:
-                self._cached_tokens.pop(req_id, None)
-        if output.total_num_scheduled_tokens == 0:
-            return
-        num_scheduled = output.num_scheduled_tokens
-        tokens = 0
-        for new in output.scheduled_new_reqs:
-            self._cached_tokens.pop(new.req_id, None)
-            # A full prefix hit has 1 token left and is never held.
-            if num_scheduled[new.req_id] > 1:
-                tokens += num_scheduled[new.req_id]
-        for req_id in output.scheduled_cached_reqs.req_ids:
-            if requests[req_id].is_prefill_chunk:
-                tokens += num_scheduled[req_id]
-        self._pending.append((output, tokens))
-
-    def on_step_finished(self, output: "SchedulerOutput") -> None:
-        """Marks a step recorded by `on_scheduled` as finished, to time it."""
-        for i, (pending, tokens) in enumerate(self._pending):
-            if pending is output:
-                for _ in range(i + 1):
-                    self._pending.popleft()
-                self._done_tokens = tokens
-                return
-
-    def _prefill_budget(self, decodes: float) -> int:
+    def prefill_budget(self, decodes: float) -> int:
         """Token budget left for prefill after `decodes` running decode requests."""
         d = int(decodes)
         tok_left = self.token_budget - d * self.decode_tokens_per_req
@@ -338,116 +297,6 @@ class PrefillHold:
             - self.draft_slots_per_req
         )
         return max(0, min(tok_left, inp_left))
-
-    def local_row(self) -> _RankRow:
-        """This rank's row for the next all-gather."""
-        sched = self._scheduler
-        now = time.monotonic()
-        period = 0.0 if self._last_sync is None else now - self._last_sync
-        self._last_sync = now
-
-        done = 0.0
-        done_tokens = 0.0
-        if self._done_tokens is not None:
-            done = 1.0
-            done_tokens = float(self._done_tokens)
-            self._done_tokens = None
-
-        # HiSparse also tracks async KV loads parked in kv_holding_waiting.
-        chunks = [
-            r for r in sched._inflight_prefills if r.status == RequestStatus.RUNNING
-        ]
-        num_running, num_waiting = sched.get_request_counts()
-        if len(self._cached_tokens) > 2 * num_waiting + 256:
-            self._cached_tokens = {
-                r.request_id: self._cached_tokens[r.request_id]
-                for r in self._startable_waiting()
-                if r.request_id in self._cached_tokens
-            }
-        decodes = float(max(0, len(sched.running) - len(chunks)))
-        if not chunks and next(self._startable_waiting(), None) is None:
-            return _RankRow(done, period, done_tokens, 0.0, 0.0, decodes, 0.0)
-
-        budget = self._prefill_budget(decodes)
-        if budget <= 0:
-            return _RankRow(done, period, done_tokens, 1.0, 0.0, decodes, 0.0)
-
-        cap = sched._effective_long_prefill_threshold(num_running + num_waiting)
-        x, queued = self._scan_queue(chunks, budget, cap)
-        return _RankRow(
-            done, period, done_tokens, 1.0, float(x), decodes, float(queued)
-        )
-
-    def _scan_queue(
-        self, chunks: list["Request"], budget: int, cap: int
-    ) -> tuple[int, int]:
-        """The prefill tokens the next step would run under the per-request
-        prefill token cap `cap` (0 = uncapped), and the requests queued."""
-        x = queued = 0
-        for remaining in self._prefill_queue(chunks):
-            if x < budget:
-                step_cap = min(remaining, cap) if cap > 0 else remaining
-                x += min(step_cap, budget - x)
-            queued += 1
-        return x, queued
-
-    def _prefill_queue(self, chunks: list["Request"]) -> Iterator[int]:
-        """Yield queued requests' uncached tokens in admission order."""
-        for req in sorted(chunks, key=lambda r: r.arrival_time):
-            remaining = req.num_tokens - req.num_computed_tokens
-            if remaining > 0:
-                yield remaining
-        sched = self._scheduler
-        cached_tokens = self._cached_tokens
-        probe = sched.kv_cache_manager.get_num_cached_tokens
-        # Free KV blocks if the last release stopped for lack of them.
-        free = (
-            sched.kv_cache_manager.block_pool.get_num_free_blocks()
-            - sched._inflight_prefill_reserved_blocks()
-            if sched.prefill_kv_stopped
-            else None
-        )
-        # Sessions waiting for their next streaming input keep their slots.
-        slots = sched.max_num_active_reqs - sched.num_waiting_for_streaming_input
-        slots = min(slots - len(sched.running), _MAX_QUEUE_SCAN)
-        for req in self._startable_waiting():
-            slots -= 1
-            if slots < 0:
-                return
-            cached = req.num_computed_tokens or cached_tokens.get(req.request_id)
-            if cached is None:
-                cached = cached_tokens[req.request_id] = probe(req)
-            if free is not None:
-                free -= self._num_blocks_to_admit(req, cached)
-                if free < 0:
-                    return
-            # Full prefix hits leave 1 token, which the scheduler never defers.
-            if req.num_tokens - cached > 1:
-                yield req.num_tokens - cached
-
-    def _startable_waiting(self) -> Iterator["Request"]:
-        """Waiting requests that can start now, in the order `schedule` admits
-        them: `kv_holding_waiting` first, then `waiting` and `async_kv_waiting`
-        merged as `_next_waiting_queue` picks."""
-        sched = self._scheduler
-        merged = heapq.merge(
-            sched.waiting,
-            sched.async_kv_waiting,
-            key=None
-            if sched.policy == SchedulingPolicy.PRIORITY
-            else lambda r: r.arrival_time,
-        )
-        return filter(
-            sched._can_start_waiting, itertools.chain(sched.kv_holding_waiting, merged)
-        )
-
-    def _num_blocks_to_admit(self, request: "Request", cached_tokens: int) -> int:
-        """Roughly the KV blocks a waiting request needs to be admitted: those
-        of its full sequence it lacks, less its prefix hit's share."""
-        blocks = self._scheduler._request_remaining_blocks(request)
-        if request.num_computed_tokens or not cached_tokens:
-            return blocks
-        return blocks - blocks * cached_tokens // max(request.num_tokens, 1)
 
     def update(self, rows: Sequence[Sequence[float]]) -> str:
         """Advance global state with all ranks' rows and set `hold`.
@@ -497,12 +346,6 @@ class PrefillHold:
         if self.log_stats:
             self._log(reason)
         return reason
-
-    def on_dp_sync(self, rows: Sequence[Sequence[float]], idle: bool) -> None:
-        """Apply all ranks' rows from a DP state sync, resetting if all idle."""
-        self.update(rows)
-        if idle:
-            self.reset()
 
     def _learn(self, rows: list[_RankRow], period: float) -> None:
         if self._skip_sample:
@@ -585,7 +428,7 @@ class PrefillHold:
         if h <= 0.0:
             return "deadline"
 
-        avail_budget_ktok = sum(self._prefill_budget(r.decodes) for r in avail) / 1e3
+        avail_budget_ktok = sum(self.prefill_budget(r.decodes) for r in avail) / 1e3
         f_waste = (
             c.f * max(0.0, 1.0 - s_ktok / avail_budget_ktok)
             if avail_budget_ktok > 0.0
@@ -617,3 +460,190 @@ class PrefillHold:
             c.w,
         )
         self._reasons = {}
+
+
+class PrefillHold:
+    """Holds a scheduler's prefills as `PrefillHoldPolicy` decides.
+
+    Reports what this rank's scheduler would prefill next as its `_RankRow`,
+    and takes the decision on every rank's rows from the DP state sync; the
+    DP engine core drives both each step, and without it this never holds.
+
+    Args:
+        scheduler: The scheduler whose queues and configuration the hold reads.
+
+    """
+
+    def __init__(self, scheduler: "Scheduler") -> None:
+        config = scheduler.scheduler_config
+        spec = scheduler.vllm_config.speculative_config
+        self._scheduler = scheduler
+        self.policy = PrefillHoldPolicy(
+            max_wait=config.prefill_hold_max_wait,
+            ttft_weight=config.prefill_hold_ttft_weight,
+            token_budget=scheduler.max_num_scheduled_tokens,
+            input_budget=config.max_num_batched_tokens,
+            decode_tokens_per_req=1 + scheduler.num_spec_tokens,
+            draft_slots_per_req=(
+                spec.max_num_new_slots_for_drafting if spec is not None else 0
+            ),
+            log_stats=scheduler.parallel_config.data_parallel_rank == 0,
+        )
+        self.hold = False
+
+        self._last_sync: float | None = None
+        self._cached_tokens: dict[str, int] = {}
+        # `(output, prefill_tokens)` of scheduled steps awaiting their output,
+        # and the prefill tokens of the last finished step not yet reported.
+        self._pending: deque[tuple[SchedulerOutput, int]] = deque()
+        self._done_tokens: int | None = None
+
+    def on_lookup(self, request: "Request", num_computed_tokens: int) -> None:
+        """Records the prefix hit (local + external) looked up by the scheduler."""
+        self._cached_tokens[request.request_id] = num_computed_tokens
+
+    def on_scheduled(
+        self, output: "SchedulerOutput", requests: Mapping[str, "Request"]
+    ) -> None:
+        """Records a scheduled step's prefill tokens and trims cached hits.
+
+        Must run before the scheduler advances `num_computed_tokens`, so that
+        `is_prefill_chunk` reflects the pre-step state.
+        """
+        if output.preempted_req_ids:
+            for req_id in output.preempted_req_ids:
+                self._cached_tokens.pop(req_id, None)
+        if output.total_num_scheduled_tokens == 0:
+            return
+        num_scheduled = output.num_scheduled_tokens
+        tokens = 0
+        for new in output.scheduled_new_reqs:
+            self._cached_tokens.pop(new.req_id, None)
+            # A full prefix hit has 1 token left and is never held.
+            if num_scheduled[new.req_id] > 1:
+                tokens += num_scheduled[new.req_id]
+        for req_id in output.scheduled_cached_reqs.req_ids:
+            if requests[req_id].is_prefill_chunk:
+                tokens += num_scheduled[req_id]
+        self._pending.append((output, tokens))
+
+    def on_step_finished(self, output: "SchedulerOutput") -> None:
+        """Marks a step recorded by `on_scheduled` as finished, to time it."""
+        for i, (pending, tokens) in enumerate(self._pending):
+            if pending is output:
+                for _ in range(i + 1):
+                    self._pending.popleft()
+                self._done_tokens = tokens
+                return
+
+    def local_row(self) -> _RankRow:
+        """This rank's row for the next all-gather."""
+        sched = self._scheduler
+        now = time.monotonic()
+        period = 0.0 if self._last_sync is None else now - self._last_sync
+        self._last_sync = now
+
+        done = 0.0
+        done_tokens = 0.0
+        if self._done_tokens is not None:
+            done = 1.0
+            done_tokens = float(self._done_tokens)
+            self._done_tokens = None
+
+        # HiSparse also tracks async KV loads parked in kv_holding_waiting.
+        chunks = [
+            r for r in sched._inflight_prefills if r.status == RequestStatus.RUNNING
+        ]
+        num_running, num_waiting = sched.get_request_counts()
+        if len(self._cached_tokens) > 2 * num_waiting + 256:
+            self._cached_tokens = {
+                r.request_id: self._cached_tokens[r.request_id]
+                for r in self._startable_waiting()
+                if r.request_id in self._cached_tokens
+            }
+        decodes = float(max(0, len(sched.running) - len(chunks)))
+        if not chunks and next(self._startable_waiting(), None) is None:
+            return _RankRow(done, period, done_tokens, 0.0, 0.0, decodes, 0.0)
+
+        budget = self.policy.prefill_budget(decodes)
+        if budget <= 0:
+            return _RankRow(done, period, done_tokens, 1.0, 0.0, decodes, 0.0)
+
+        # Per-request prefill token cap for the next step (0 = uncapped).
+        cap = sched._effective_long_prefill_threshold(num_running + num_waiting)
+        x = queued = 0
+        for remaining in self._prefill_queue(chunks):
+            if x < budget:
+                step_cap = min(remaining, cap) if cap > 0 else remaining
+                x += min(step_cap, budget - x)
+            queued += 1
+        return _RankRow(
+            done, period, done_tokens, 1.0, float(x), decodes, float(queued)
+        )
+
+    def _prefill_queue(self, chunks: list["Request"]) -> Iterator[int]:
+        """Yield queued requests' uncached tokens in admission order."""
+        for req in sorted(chunks, key=lambda r: r.arrival_time):
+            remaining = req.num_tokens - req.num_computed_tokens
+            if remaining > 0:
+                yield remaining
+        sched = self._scheduler
+        cached_tokens = self._cached_tokens
+        probe = sched.kv_cache_manager.get_num_cached_tokens
+        # Free KV blocks if the last release stopped for lack of them.
+        free = (
+            sched.kv_cache_manager.block_pool.get_num_free_blocks()
+            - sched._inflight_prefill_reserved_blocks()
+            if sched.prefill_kv_stopped
+            else None
+        )
+        # Sessions waiting for their next streaming input keep their slots.
+        slots = sched.max_num_active_reqs - sched.num_waiting_for_streaming_input
+        slots = min(slots - len(sched.running), _MAX_QUEUE_SCAN)
+        for req in self._startable_waiting():
+            slots -= 1
+            if slots < 0:
+                return
+            cached = req.num_computed_tokens or cached_tokens.get(req.request_id)
+            if cached is None:
+                cached = cached_tokens[req.request_id] = probe(req)
+            if free is not None:
+                free -= self._num_blocks_to_admit(req, cached)
+                if free < 0:
+                    return
+            # Full prefix hits leave 1 token, which the scheduler never defers.
+            if req.num_tokens - cached > 1:
+                yield req.num_tokens - cached
+
+    def _startable_waiting(self) -> Iterator["Request"]:
+        """Waiting requests that can start now, in the order `schedule` admits
+        them: `kv_holding_waiting` first, then `waiting` and `async_kv_waiting`
+        merged as `_next_waiting_queue` picks."""
+        sched = self._scheduler
+        merged = heapq.merge(
+            sched.waiting,
+            sched.async_kv_waiting,
+            key=None
+            if sched.policy == SchedulingPolicy.PRIORITY
+            else lambda r: r.arrival_time,
+        )
+        return filter(
+            sched._can_start_waiting, itertools.chain(sched.kv_holding_waiting, merged)
+        )
+
+    def _num_blocks_to_admit(self, request: "Request", cached_tokens: int) -> int:
+        """Roughly the KV blocks a waiting request needs to be admitted: those
+        of its full sequence it lacks, less its prefix hit's share."""
+        blocks = self._scheduler._request_remaining_blocks(request)
+        if request.num_computed_tokens or not cached_tokens:
+            return blocks
+        return blocks - blocks * cached_tokens // max(request.num_tokens, 1)
+
+    def on_dp_sync(self, rows: Sequence[Sequence[float]], idle: bool) -> None:
+        """Apply all ranks' rows from a DP state sync, resetting if all idle."""
+        self.policy.update(rows)
+        if idle:
+            self.policy.reset()
+            self._pending.clear()
+            self._done_tokens = None
+        self.hold = self.policy.hold

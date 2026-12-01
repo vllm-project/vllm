@@ -10,7 +10,7 @@ from tests.v1.kv_connector.unit.utils import MockKVConfig
 from vllm.config import ModelConfig
 from vllm.config.parallel import SyncedDPState
 from vllm.v1.core.sched import dp_prefill_hold as dph
-from vllm.v1.core.sched.dp_prefill_hold import PrefillHold, _RankRow
+from vllm.v1.core.sched.dp_prefill_hold import PrefillHoldPolicy, _RankRow
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import RequestStatus
 
@@ -48,7 +48,7 @@ def _extra_ms(tokens: list[int], truth: tuple[float, float, float] = TRUTH) -> f
 
 
 def _measure(
-    hold: PrefillHold,
+    hold: PrefillHoldPolicy,
     rng: random.Random,
     steps: int,
     max_work: int = RANKS,
@@ -65,7 +65,7 @@ def _measure(
 
 
 def _warm(
-    hold: PrefillHold,
+    hold: PrefillHoldPolicy,
     rng: random.Random,
     max_work: int = RANKS,
     truth: tuple[float, float, float] = TRUTH,
@@ -74,6 +74,12 @@ def _warm(
     for _ in range(4):  # 1 skipped + 3 cold-start samples for median
         hold.update(decode_only)
     _measure(hold, rng, 100, max_work, truth)
+
+
+def _policy(max_wait: float = T) -> PrefillHoldPolicy:
+    return PrefillHoldPolicy(
+        max_wait, ttft_weight=1.0, token_budget=8192, input_budget=8192
+    )
 
 
 def _one_rank_queued(
@@ -88,7 +94,7 @@ def test_cold_start_median_and_stall_recovery():
     """Cold-start median drops an initial compile spike; a single stall is
     rejected, while `_MAX_STALL_REJECTS` consecutive high steps adapt to a true
     regime shift."""
-    _, hold = _hold_scheduler()
+    hold = _policy()
     # First sync skipped; next 3 samples include a 0.5s compile spike.
     hold.update([_row(done=1, period=0.02, decodes=16)] * RANKS)
     hold.update([_row(done=1, period=0.50, decodes=16)] * RANKS)
@@ -131,7 +137,7 @@ def test_cold_start_median_and_stall_recovery():
 @pytest.mark.parametrize("bad_val", [math.nan, math.inf, -math.inf])
 def test_non_finite_row_fails_open(bad_val: float):
     """Any NaN or Inf in gathered rows immediately releases and skips learning."""
-    _, hold = _hold_scheduler()
+    hold = _policy()
     _warm(hold, random.Random(0))
     assert hold.update(_one_rank_queued()) == "wait"
     assert hold.hold
@@ -147,7 +153,7 @@ def test_non_finite_row_fails_open(bad_val: float):
 def test_steady_state_collinearity_and_elastic_ep_reset():
     """Repeated full-budget batches preserve learned (F, a, b) ratios instead of
     collapsing; changing rank count (Elastic EP) resets the cost model."""
-    _, hold = _hold_scheduler()
+    hold = _policy()
     _warm(hold, random.Random(0))
     assert hold._cost.has_3d
     f0, a0, b0 = hold._cost.f, hold._cost.a, hold._cost.b
@@ -183,7 +189,7 @@ def test_steady_state_collinearity_and_elastic_ep_reset():
 def test_ski_rental_holds_then_releases_and_ignores_non_amortizable_b():
     """Online Ski-Rental holds while accumulated rent < 0.5 * D * waste_s, then
     releases; purely non-amortizable `b * S` cost does not justify holding."""
-    _, hold = _hold_scheduler()
+    hold = _policy()
     _warm(hold, random.Random(0))
     assert hold.update(_one_rank_queued()) == "wait"
     assert hold.hold
@@ -202,7 +208,7 @@ def test_ski_rental_holds_then_releases_and_ignores_non_amortizable_b():
     assert hold.update(_one_rank_queued()) == "cost"
 
     # Pure b * S hardware (F = 0, a = 0, b = 10 ms/ktok): zero amortizable waste.
-    _, b_only = _hold_scheduler()
+    b_only = _policy()
     _warm(b_only, random.Random(0), truth=(0.0, 0.0, 10.0))
     assert b_only.update(_one_rank_queued()) == "cost"
 
@@ -210,7 +216,7 @@ def test_ski_rental_holds_then_releases_and_ignores_non_amortizable_b():
 def test_max_wait_bounds_each_hold():
     """A hold ends via deadline once it has lasted `T`; the next hold starts
     from zero."""
-    _, hold = _hold_scheduler(1.0)
+    hold = _policy(1.0)
     _warm(hold, random.Random(0))
     hold.ttft_weight = 1e-9
     assert hold.update(_one_rank_queued()) == "wait"
@@ -224,7 +230,7 @@ def test_max_wait_bounds_each_hold():
 def test_async_released_step_is_not_time_held():
     """With async scheduling a released prefill step runs after the next hold
     has started: its period is neither time held nor rent."""
-    _, hold = _hold_scheduler(1.0)
+    hold = _policy(1.0)
     _warm(hold, random.Random(0))
     hold.ttft_weight = 1e-9
     assert hold.update(_one_rank_queued()) == "wait"
@@ -242,7 +248,7 @@ def test_async_released_step_is_not_time_held():
 
 def test_idle_n_avail_and_no_local_decode_boundaries():
     """Covers idle hold, n_avail == 0/1, and no_local_decode piggyback."""
-    _, hold = _hold_scheduler()
+    hold = _policy()
     _warm(hold, random.Random(0))
 
     # All ranks blocked (work=1, x=0) -> "blocked".
@@ -552,7 +558,7 @@ def test_sync_that_finds_every_rank_idle_releases():
     DP state is shared."""
     assert create_scheduler().collect_dp_state() is None
     scheduler, hold = _hold_scheduler()
-    _warm(hold, random.Random(0))
+    _warm(hold.policy, random.Random(0))
     scheduler.update_dp_state(
         SyncedDPState(
             has_unfinished=True,
