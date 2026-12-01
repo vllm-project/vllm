@@ -168,7 +168,11 @@ pytest -s -v tests/test_logger.py
     If any of the above commands fails with `Python.h: No such file or directory`, install
     `python3-dev` with `sudo apt install python3-dev`.
 
-!!! warning
+!!! warning "Warnings"
+    Currently, only `vllm/` and `tests/` are checked by `mypy`.
+
+    ---
+
     Currently, not all unit tests pass when run on CPU platforms. If you don't have access to a GPU
     platform to run unit tests locally, rely on the continuous integration system to run the tests for
     now.
