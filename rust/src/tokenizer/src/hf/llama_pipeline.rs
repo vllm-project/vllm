@@ -120,7 +120,7 @@ mod tests {
 
     const VOCAB: [&str; 22] = [
         "<unk>", "<s>", "</s>", "<0x0A>", "▁", "h", "e", "l", "o", "w", "r", "d", "he", "ll",
-        "hell", "hello", "wo", "rl", "worl", "world", "▁hello", "▁world",
+        "hell", "hello", "wo", "wor", "ld", "world", "▁hello", "▁world",
     ];
     const MERGES: [(&str, &str); 10] = [
         ("h", "e"),
@@ -128,9 +128,9 @@ mod tests {
         ("he", "ll"),
         ("hell", "o"),
         ("w", "o"),
-        ("r", "l"),
-        ("wo", "rl"),
-        ("worl", "d"),
+        ("wo", "r"),
+        ("l", "d"),
+        ("wor", "ld"),
         ("▁", "hello"),
         ("▁", "world"),
     ];
