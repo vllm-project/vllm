@@ -169,6 +169,10 @@ imagePullSecrets:
   - name: acr-pull-secret # Optional when ACR is attached to AKS or uses token/scope-map secret
 
 serviceAccountName: "vllm-workload-identity" # For AKS Workload Identity (DefaultAzureCredential)
+labels:
+  environment: "production"
+  release: "vllm"
+  azure.workload.identity/use: "true" # Required so AKS Workload Identity injects federated credentials
 runtimeClassName: "" # Default AKS GPU node pools do not require an `nvidia` RuntimeClass
 gpuModels: [] # Omit GPU Operator NFD label affinity on AKS; use nodeSelector if needed
 
