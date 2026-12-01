@@ -105,8 +105,18 @@ class Replica {
         (!peer.has_snapshot || frame.seq != peer.sequence + peer.events.size()))
       return false;
     // The old same-epoch snapshot stays queryable until this replacement.
-    std::unique_lock<std::shared_mutex> lock(snapshot_mutex_);
-    if (frame.snapshot) clear(id);
+    // Deltas only add or remove hints, so they update shards under the shared
+    // lock and never stall queries.
+    std::unique_lock<std::shared_mutex> replace(snapshot_mutex_,
+                                                std::defer_lock);
+    std::shared_lock<std::shared_mutex> update(snapshot_mutex_,
+                                               std::defer_lock);
+    if (frame.snapshot) {
+      replace.lock();
+      clear(id);
+    } else {
+      update.lock();
+    }
     uint64_t seq = peer.sequence;
     for (auto& event : peer.events) {
       if (!frame.snapshot && event.seq != ++seq) return false;

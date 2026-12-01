@@ -30,7 +30,11 @@ class ThreadError {
 inline constexpr uint64_t kMaxAcquireKeys = 65536;
 inline constexpr uint64_t kMaxCleanupKeys = 64;
 inline constexpr uint64_t kMaxDescriptionWords = 65536;
-inline constexpr uint64_t kMaxDeltaEvents = 4096;
+// A subscriber that falls further behind is dropped and resynchronized with a
+// full snapshot, which copies every key under the owner mutex. One large load
+// or eviction step can emit tens of thousands of events, so keep room for
+// bursts.
+inline constexpr uint64_t kMaxDeltaEvents = uint64_t{1} << 20;
 enum Operation : uint64_t {
   Release = 3,
   Cancel = 4,

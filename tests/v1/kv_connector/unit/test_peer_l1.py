@@ -2101,7 +2101,9 @@ def test_native_replica_rejects_frame_above_peer_bound(snapshot):
         if not snapshot:
             peer.sendall(struct.pack("<8Q", 0x4C31535542534336, 37, 0, 0, 1, 1, 10, 64))
             wait_until(lambda: replica.generation(0) == 1)
-        n = 129 if snapshot else 4097
+        # One above the advertised key cap, or one above the native delta bound
+        # (kMaxDeltaEvents); the replica rejects at the header, before the events.
+        n = 129 if snapshot else (1 << 20) + 1
         frame = struct.pack(
             "<8Q",
             0x4C31535542534336,
@@ -2113,7 +2115,9 @@ def test_native_replica_rejects_frame_above_peer_bound(snapshot):
             10,
             64,
         )
-        events = b"".join(struct.pack("<3Q", i + 1, short_key, 1) for i in range(n))
+        events = b"".join(
+            struct.pack("<3Q", i + 1, short_key, 1) for i in range(min(n, 129))
+        )
         with suppress(BrokenPipeError):
             peer.sendall(frame + events)
         assert_control_closed(peer)

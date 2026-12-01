@@ -188,7 +188,7 @@ class NativeOwner:
         pin_cap: int = 4096,
         window: int = 512,
         lease_ms: int = 1000,
-        log_capacity: int = 4096,
+        log_capacity: int = 1 << 20,
         initial_window: int | None = None,
         protected_cap: int | None = None,
         credential: bytes = b"",
