@@ -552,7 +552,7 @@ class OnlineDerenderer:
         if self.use_harmony:
             return {}
         return self.renderer.resolve_chat_params(
-            chat_request.build_chat_params
+            chat_request.build_chat_params()
         ).chat_template_kwargs
 
     def _parse_and_assemble(

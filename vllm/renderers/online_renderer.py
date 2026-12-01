@@ -41,7 +41,6 @@ from vllm.entrypoints.openai.responses.utils import (
 )
 from vllm.entrypoints.serve import create_error_response
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
-from vllm.entrypoints.serve.tokenize.protocol import TokenizeChatRequest
 from vllm.entrypoints.serve.utils.request_logger import RequestLogger
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs import (
@@ -211,7 +210,7 @@ class OnlineRenderer:
         self, request: ChatCompletionRequest | ResponsesRequest
     ) -> dict[str, Any]:
         return self.renderer.resolve_chat_params(
-            request.build_chat_params
+            request.build_chat_params()
         ).chat_template_kwargs
 
     async def render_chat(
@@ -813,11 +812,7 @@ class OnlineRenderer:
         if tok_params is None:
             tok_params = request.build_tok_params(self.model_config)
         chat_params = renderer.resolve_chat_params(
-            request.build_chat_params
-            if isinstance(
-                request, (ChatCompletionRequest, ResponsesRequest, TokenizeChatRequest)
-            )
-            else request.build_chat_params(),
+            request.build_chat_params(),
             template_kwargs={
                 "tools": tool_dicts,
                 "tokenize": (

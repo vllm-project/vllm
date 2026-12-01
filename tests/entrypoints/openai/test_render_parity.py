@@ -29,7 +29,6 @@ from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionReque
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.entrypoints.openai.responses.serving import OpenAIServingResponses
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
-from vllm.exceptions import VLLMValidationError
 from vllm.inputs import tokens_input
 from vllm.renderers import BaseRenderer
 from vllm.renderers.online_renderer import OnlineRenderer
@@ -415,92 +414,6 @@ class TestToolsRenderParity:
                 "input": _USER,
                 "tools": responses_tools,
                 "tool_choice": "auto",
-            },
-        )
-
-
-@pytest.mark.asyncio
-class TestReasoningRenderParity:
-    @pytest.mark.parametrize(
-        "effort",
-        ["none", "minimal", "low", "medium", "high", "xhigh"],
-    )
-    async def test_reasoning_effort(
-        self, online_renderer, serving_responses, effort: str, monkeypatch
-    ):
-        await _assert_parity(
-            online_renderer,
-            serving_responses,
-            monkeypatch,
-            chat_kwargs={
-                "messages": _USER,
-                "reasoning_effort": effort,
-                "tool_choice": "none",
-            },
-            responses_kwargs={
-                "input": _USER,
-                "reasoning": Reasoning(effort=effort),
-                "tool_choice": "none",
-            },
-        )
-
-    async def test_reasoning_effort_none_rejected_by_harmony(self, online_renderer):
-        """Harmony rejects reasoning_effort="none" as invalid user input."""
-        request = ChatCompletionRequest(
-            model=_MODEL,
-            messages=_USER,
-            reasoning_effort="none",
-        )
-        with pytest.raises(
-            VLLMValidationError, match="Harmony does not support"
-        ) as exc_info:
-            online_renderer._make_request_with_harmony(request)
-        assert exc_info.value.parameter == "reasoning_effort"
-
-    async def test_effort_map_applies_to_harmony(self, online_renderer):
-        """Harmony renders the mapped effort instead of rejecting "none"."""
-        online_renderer.chat_template_config.reasoning_effort_map = {"none": "low"}
-
-        def render(effort: str):
-            request = ChatCompletionRequest(
-                model=_MODEL, messages=_USER, reasoning_effort=effort
-            )
-            _, (engine_input,) = online_renderer._make_request_with_harmony(request)
-            return engine_input["prompt_token_ids"]
-
-        assert render("none") == render("low") != render("high")
-
-    async def test_responses_render_and_parser_share_effort_map(
-        self, online_renderer, serving_responses, monkeypatch
-    ):
-        online_renderer.chat_template_config.reasoning_effort_map = {"low": "none"}
-        request = ResponsesRequest(
-            model=_MODEL, input=_USER, reasoning=Reasoning(effort="low")
-        )
-        rendered = await _capture_responses(serving_responses, request, monkeypatch)
-        parser_kwargs = serving_responses._effective_chat_template_kwargs(request)
-        for kwargs in (rendered.chat_params.chat_template_kwargs, parser_kwargs):
-            assert kwargs["reasoning_effort"] == "none"
-            assert kwargs["enable_thinking"] is False
-
-    async def test_explicit_enable_thinking_not_overridden(
-        self, online_renderer, serving_responses, monkeypatch
-    ):
-        await _assert_parity(
-            online_renderer,
-            serving_responses,
-            monkeypatch,
-            chat_kwargs={
-                "messages": _USER,
-                "reasoning_effort": "high",
-                "chat_template_kwargs": {"enable_thinking": False},
-                "tool_choice": "none",
-            },
-            responses_kwargs={
-                "input": _USER,
-                "reasoning": Reasoning(effort="high"),
-                "chat_template_kwargs": {"enable_thinking": False},
-                "tool_choice": "none",
             },
         )
 

@@ -18,7 +18,6 @@ from vllm.renderers import (
     ChatParams,
     ReasoningEffort,
     TokenizeParams,
-    map_reasoning_effort,
     merge_kwargs,
 )
 from vllm.renderers.chat_utils import ChatCompletionMessageParam
@@ -152,26 +151,12 @@ class TokenizeChatRequest(OpenAIBaseModel):
             )
         return data
 
-    def build_chat_params(
-        self,
-        reasoning_effort_map: dict[str, str] | None = None,
-    ) -> ChatParams:
-        reasoning_effort = map_reasoning_effort(
-            self.reasoning_effort, reasoning_effort_map
-        )
-
+    def build_chat_params(self) -> ChatParams:
         extra_kwargs: dict[str, Any] = dict(
             add_generation_prompt=self.add_generation_prompt,
             continue_final_message=self.continue_final_message,
             documents=self.documents,
-            reasoning_effort=reasoning_effort,
         )
-
-        # Same as the chat completions request, so that /tokenize renders the
-        # prompt the chat route would generate from.
-        user_kwargs = self.chat_template_kwargs or {}
-        if reasoning_effort is not None and "enable_thinking" not in user_kwargs:
-            extra_kwargs["enable_thinking"] = reasoning_effort != "none"
 
         return ChatParams(
             chat_template=self.chat_template,
@@ -180,6 +165,7 @@ class TokenizeChatRequest(OpenAIBaseModel):
                 extra_kwargs,
             ),
             media_io_kwargs=self.media_io_kwargs,
+            reasoning_effort=self.reasoning_effort,
             response_format=self.response_format,
         )
 
