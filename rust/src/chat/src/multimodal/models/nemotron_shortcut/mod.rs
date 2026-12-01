@@ -4,6 +4,8 @@
 //! Nemotron Shortcut image/video transforms and ragged engine payloads.
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use image::DynamicImage;
@@ -15,6 +17,8 @@ use llm_multimodal::{
 };
 use rayon::prelude::*;
 use serde_json::Value;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tracing::Instrument;
 use vllm_engine_core_client::protocol::dtype::ModelDtype;
 use vllm_engine_core_client::protocol::multimodal::{
     MmBatchedField, MmField, MmFieldElem, MmKwargValue, MmKwargsItem,
@@ -42,7 +46,158 @@ fn video_resize_pool() -> Result<&'static rayon::ThreadPool> {
     .map_err(|error| multimodal!("could not create video resize workers: {error}"))
 }
 
+fn video_requests() -> &'static Arc<AtomicUsize> {
+    static REQUESTS: OnceLock<Arc<AtomicUsize>> = OnceLock::new();
+    REQUESTS.get_or_init(|| Arc::new(AtomicUsize::new(0)))
+}
+
+/// Scheduling hint held across preprocessing and GPU serving, including sampling children.
+#[derive(Clone)]
+pub(crate) struct VideoRequestWork {
+    _lease: Arc<VideoRequestLease>,
+}
+
+struct VideoRequestLease {
+    requests: Arc<AtomicUsize>,
+}
+
+impl VideoRequestWork {
+    fn enter(requests: Arc<AtomicUsize>) -> Self {
+        requests.fetch_add(1, Ordering::Relaxed);
+        Self {
+            _lease: Arc::new(VideoRequestLease { requests }),
+        }
+    }
+
+    pub(crate) fn hold_stream(
+        &self,
+        stream: impl futures::Stream<Item = Result<crate::ChatEvent>> + Send + 'static,
+    ) -> futures::stream::BoxStream<'static, Result<crate::ChatEvent>> {
+        use futures::StreamExt as _;
+        futures::stream::unfold(
+            (Box::pin(stream), Some(self.clone())),
+            |(mut stream, mut work)| async move {
+                let event = stream.next().await?;
+                if matches!(&event, Ok(crate::ChatEvent::Done { .. }) | Err(_)) {
+                    work.take();
+                }
+                Some((event, (stream, work)))
+            },
+        )
+        .boxed()
+    }
+}
+
+impl Drop for VideoRequestLease {
+    fn drop(&mut self) {
+        self.requests.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+pub(in crate::multimodal) fn track_video_request(
+    messages: &[crate::ChatMessage],
+) -> Option<VideoRequestWork> {
+    let has_video = messages.iter().any(|message| {
+        let content = match message {
+            crate::ChatMessage::System { content }
+            | crate::ChatMessage::Developer { content, .. }
+            | crate::ChatMessage::User { content }
+            | crate::ChatMessage::ToolResponse { content, .. }
+            | crate::ChatMessage::Custom { content, .. } => content,
+            crate::ChatMessage::Assistant { .. } => return false,
+        };
+        matches!(content, crate::ChatContent::Parts(parts)
+            if parts.iter().any(|part| matches!(part, crate::ChatContentPart::VideoUrl { .. })))
+    });
+    has_video.then(|| VideoRequestWork::enter(Arc::clone(video_requests())))
+}
+
+struct VideoWorkBudget {
+    permits: Arc<Semaphore>,
+    capacity: usize,
+    parallelism: usize,
+}
+
+impl VideoWorkBudget {
+    fn new(capacity: usize, parallelism: usize) -> Self {
+        Self {
+            permits: Arc::new(Semaphore::new(capacity)),
+            capacity,
+            parallelism,
+        }
+    }
+
+    async fn acquire(self: &Arc<Self>) -> Result<VideoWorkPermit> {
+        let permit = Arc::clone(&self.permits)
+            .acquire_owned()
+            .await
+            .map_err(|error| multimodal!("video preprocessing budget closed: {error}"))?;
+        Ok(VideoWorkPermit {
+            budget: Arc::clone(self),
+            _permit: Arc::new(permit),
+        })
+    }
+}
+
+/// One admitted video, including decoded buffers and uncancellable blocking work.
+#[derive(Clone)]
+pub(in crate::multimodal) struct VideoWorkPermit {
+    budget: Arc<VideoWorkBudget>,
+    _permit: Arc<OwnedSemaphorePermit>,
+}
+
+impl VideoWorkPermit {
+    pub(in crate::multimodal) async fn acquire() -> Result<Self> {
+        static BUDGET: OnceLock<Arc<VideoWorkBudget>> = OnceLock::new();
+        let workers = video_resize_pool()?.current_num_threads();
+        let capacity = workers.min(4);
+        BUDGET
+            .get_or_init(|| Arc::new(VideoWorkBudget::new(capacity, workers)))
+            .acquire()
+            .await
+    }
+
+    pub(in crate::multimodal) fn parallel_frames(&self, temporal_patch_size: usize) -> usize {
+        let active_cpu = self.budget.capacity - self.budget.permits.available_permits();
+        let active = active_cpu.max(video_requests().load(Ordering::Relaxed));
+        // Temporal merging halves GPU work at T=2 while every source frame
+        // still needs CPU processing. Share the fixed pool across live videos.
+        (self.budget.parallelism * temporal_patch_size / active.max(1)).max(1)
+    }
+
+    /// Keep the admission until native/blocking work ends even if its caller cancels.
+    pub(in crate::multimodal) async fn run<T: Send + 'static>(
+        &self,
+        work: impl Future<Output = Result<T>> + Send + 'static,
+    ) -> Result<T> {
+        let permit = self.clone();
+        tokio::spawn(
+            async move {
+                let result = work.await;
+                drop(permit);
+                result
+            }
+            .instrument(tracing::Span::current()),
+        )
+        .await
+        .map_err(|error| multimodal!("video preprocessing task failed: {error}"))?
+    }
+}
+
 pub(in crate::multimodal) static SPEC: Spec = Spec;
+
+pub(in crate::multimodal) fn validate_video_count(count: usize) -> Result<()> {
+    if count > 1 {
+        return Err(crate::error::Error::MmLimitExceeded {
+            modality: "video".to_owned(),
+            limit: 1,
+        });
+    }
+    if count == 0 {
+        bail_multimodal!("Nemotron4 requires one video");
+    }
+    Ok(())
+}
 pub(in crate::multimodal) struct Spec;
 
 /// Where the resolved media-token spellings live in the model config the spec reads.
@@ -536,9 +691,17 @@ impl Processor {
         mm_hash: String,
         context: &MultimodalModelContext,
         dtype: ModelDtype,
+        work: Option<VideoWorkPermit>,
     ) -> Result<(PromptReplacement, PreparedItem)> {
         let processor = self.clone();
         let processed = tokio::task::spawn_blocking(move || {
+            // Tuple fields drop in order: free decoded buffers before releasing
+            // admission, including when the HTTP waiter has already cancelled.
+            let video_work = (clip, work);
+            let clip = &video_work.0;
+            let parallel_frames = video_work.1.as_ref().map_or(usize::MAX, |work| {
+                work.parallel_frames(processor.temporal_patch_size)
+            });
             let rgb_frames = clip
                 .rgb_video()
                 .map(|video| video.frame_refs())
@@ -588,10 +751,23 @@ impl Processor {
             if indices.len() == 1 {
                 indices.into_iter().map(process_frame).collect::<Result<Vec<_>>>()
             } else {
-                // Indexed collection retains temporal order, including padded frames.
-                video_resize_pool()?.install(|| {
-                    indices.into_par_iter().map(process_frame).collect::<Result<Vec<_>>>()
-                })
+                let pool = video_resize_pool()?;
+                let jobs = parallel_frames.min(pool.current_num_threads()).min(indices.len());
+                // At load, keep each clip on one worker instead of interleaving its frames
+                // with other clips. Indexed groups retain temporal order and padding.
+                let groups = pool.install(|| {
+                    (0..jobs)
+                        .into_par_iter()
+                        .map(|job| {
+                            indices[job * indices.len() / jobs..(job + 1) * indices.len() / jobs]
+                                .iter()
+                                .copied()
+                                .map(process_frame)
+                                .collect::<Result<Vec<_>>>()
+                        })
+                        .collect::<Result<Vec<_>>>()
+                })?;
+                Ok(groups.into_iter().flatten().collect())
             }
         })
         .await

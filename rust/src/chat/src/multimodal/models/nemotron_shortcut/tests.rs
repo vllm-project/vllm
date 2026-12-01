@@ -58,7 +58,7 @@ async fn video_prompt_and_features_match_python_for_both_temporal_sizes() {
     for t in [1, 2] {
         let info = info(t, 56);
         let prepared = info
-            .prepare_videos(vec![clip(2)], vec![None], ModelDtype::Float32, None)
+            .prepare_videos(vec![clip(2)], vec![None], ModelDtype::Float32, None, None)
             .await
             .unwrap();
         let ids: Vec<u32> = prepared.replacements[0].tokens.iter().map(|&n| n as u32).collect();
@@ -117,7 +117,7 @@ async fn video_pads_short_clips_and_caps_long_clips() {
     let info = info(2, 56);
     for (n, expected) in [(1, 2), (3, 2), (35, 16)] {
         let prepared = info
-            .prepare_videos(vec![clip(n)], vec![None], ModelDtype::BFloat16, None)
+            .prepare_videos(vec![clip(n)], vec![None], ModelDtype::BFloat16, None, None)
             .await
             .unwrap();
         let Some(MmKwargValue::List(frames)) =
@@ -142,7 +142,7 @@ async fn video_cache_hit_preserves_frame_prompt_and_reuses_payload_address() {
         let info = info(t, 56);
         let cache = test_shm_cache();
         let prepare = async |cache: Option<&crate::multimodal::MmProcessorCache>| {
-            info.prepare_videos(vec![clip(2)], vec![None], ModelDtype::BFloat16, cache)
+            info.prepare_videos(vec![clip(2)], vec![None], ModelDtype::BFloat16, cache, None)
                 .await
                 .unwrap()
         };
@@ -160,6 +160,7 @@ async fn video_cache_hit_preserves_frame_prompt_and_reuses_payload_address() {
                 vec![None, None],
                 ModelDtype::BFloat16,
                 Some(&cache),
+                None,
             )
             .await
             .err()
@@ -212,41 +213,122 @@ async fn parallel_video_preprocessing_preserves_serial_frame_payloads() {
                 frame_indices: (0..count).map(|i| 3 * i + 1).collect(),
             })),
         );
-        let results = futures::future::join_all((0..4).map(|_| {
-            info.prepare_videos(
-                vec![Arc::clone(&clip)],
-                vec![None],
-                ModelDtype::BFloat16,
-                None,
-            )
-        }))
-        .await;
-        for result in results {
-            let prepared = result.unwrap();
-            let Some(MmKwargValue::List(frames)) =
-                &prepared.items[0].data["pixel_values_videos"].data
-            else {
-                panic!("video must retain a ragged frame list")
-            };
-            let actual: Vec<_> = frames.iter().map(|v| rmp_serde::to_vec(v).unwrap()).collect();
-            assert_eq!(actual, expected);
-            let Some(MmKwargValue::Tensor(times)) =
-                &prepared.items[0].data["video_timestamps"].data
-            else {
-                panic!("video must retain timestamps")
-            };
-            let expected_times: Vec<_> = indices.iter().map(|&i| i as f64 + 1.0 / 3.0).collect();
-            let expected_times = vllm_engine_core_client::protocol::tensor::WireTensor::from_raw(
-                vllm_engine_core_client::protocol::dtype::TensorDtype::F64,
-                vec![indices.len()],
-                expected_times.into_iter().flat_map(f64::to_ne_bytes).collect(),
-            );
-            assert_eq!(
-                rmp_serde::to_vec(times).unwrap(),
-                rmp_serde::to_vec(&expected_times).unwrap()
-            );
+        for concurrency in [1, 4, 8] {
+            let budget = Arc::new(VideoWorkBudget::new(concurrency.max(4), 8));
+            let mut work = Vec::new();
+            for _ in 0..concurrency {
+                work.push(budget.acquire().await.unwrap());
+            }
+            let results = futures::future::join_all(work.into_iter().map(|work| {
+                info.prepare_videos(
+                    vec![Arc::clone(&clip)],
+                    vec![None],
+                    ModelDtype::BFloat16,
+                    None,
+                    Some(work),
+                )
+            }))
+            .await;
+            for result in results {
+                let prepared = result.unwrap();
+                let Some(MmKwargValue::List(frames)) =
+                    &prepared.items[0].data["pixel_values_videos"].data
+                else {
+                    panic!("video must retain a ragged frame list")
+                };
+                let actual: Vec<_> = frames.iter().map(|v| rmp_serde::to_vec(v).unwrap()).collect();
+                assert_eq!(actual, expected);
+                let Some(MmKwargValue::Tensor(times)) =
+                    &prepared.items[0].data["video_timestamps"].data
+                else {
+                    panic!("video must retain timestamps")
+                };
+                let expected_times: Vec<_> =
+                    indices.iter().map(|&i| i as f64 + 1.0 / 3.0).collect();
+                let expected_times =
+                    vllm_engine_core_client::protocol::tensor::WireTensor::from_raw(
+                        vllm_engine_core_client::protocol::dtype::TensorDtype::F64,
+                        vec![indices.len()],
+                        expected_times.into_iter().flat_map(f64::to_ne_bytes).collect(),
+                    );
+                assert_eq!(
+                    rmp_serde::to_vec(times).unwrap(),
+                    rmp_serde::to_vec(&expected_times).unwrap()
+                );
+            }
         }
     }
+}
+
+/// Cancelling an HTTP waiter must not admit another clip while its CPU task still runs.
+#[tokio::test]
+async fn video_admission_survives_cancelled_waiters_and_releases_failed_work() {
+    use std::time::Duration;
+    use tokio::sync::oneshot;
+
+    let budget = Arc::new(VideoWorkBudget::new(1, 1));
+    let worker_budget = Arc::clone(&budget);
+    let (started, ready) = oneshot::channel();
+    let (finish, blocked) = std::sync::mpsc::channel();
+    let waiter = tokio::spawn(async move {
+        let work = worker_budget.acquire().await.unwrap();
+        work.run(async move {
+            tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                blocked.recv().unwrap();
+                Ok(())
+            })
+            .await
+            .unwrap()
+        })
+        .await
+    });
+    ready.await.unwrap();
+    waiter.abort();
+    assert!(waiter.await.unwrap_err().is_cancelled());
+    assert_eq!(budget.permits.available_permits(), 0);
+    finish.send(()).unwrap();
+    let work = tokio::time::timeout(Duration::from_secs(5), budget.acquire())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(work.run(async { Err::<(), _>(multimodal!("invalid video")) }).await.is_err());
+    drop(work);
+    let valid = budget.acquire().await.unwrap();
+    assert_eq!(valid.parallel_frames(1), 1);
+    drop(valid);
+
+    // Mirror a mixed request: the image fetch fails while native video decode
+    // is still running in the other branch of try_join.
+    let worker_budget = Arc::clone(&budget);
+    let (started, ready) = oneshot::channel();
+    let (finish, blocked) = std::sync::mpsc::channel();
+    let peer_failure = tokio::spawn(async move {
+        let work = worker_budget.acquire().await.unwrap();
+        tokio::try_join!(
+            async {
+                ready.await.unwrap();
+                Err::<(), _>(multimodal!("image fetch failed"))
+            },
+            work.run(async move {
+                tokio::task::spawn_blocking(move || {
+                    started.send(()).unwrap();
+                    blocked.recv().unwrap();
+                    Ok(())
+                })
+                .await
+                .unwrap()
+            }),
+        )
+    });
+    assert!(peer_failure.await.unwrap().is_err());
+    assert_eq!(budget.permits.available_permits(), 0);
+    finish.send(()).unwrap();
+    let valid = tokio::time::timeout(Duration::from_secs(5), budget.acquire())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(valid.parallel_frames(1), 1);
 }
 
 /// Public media preparation must retain separate CHW shapes for differently sized images.
@@ -504,7 +586,7 @@ async fn borrowed_rgb_video_matches_materialized_frames() {
             ] {
                 let prepare = async |clip| {
                     model
-                        .prepare_videos(vec![Arc::new(clip)], vec![None], dtype, None)
+                        .prepare_videos(vec![Arc::new(clip)], vec![None], dtype, None, None)
                         .await
                         .unwrap()
                 };
@@ -518,4 +600,54 @@ async fn borrowed_rgb_video_matches_materialized_frames() {
             }
         }
     }
+}
+
+/// A parent video request remains live until every sampling stream finishes or drops.
+#[tokio::test]
+async fn video_request_hint_releases_terminal_failed_empty_and_dropped_streams() {
+    use futures::{StreamExt as _, stream};
+    let requests = Arc::new(AtomicUsize::new(0));
+    let work = VideoRequestWork::enter(Arc::clone(&requests));
+    let dropped = work.hold_stream(stream::pending());
+    let mut empty = work.hold_stream(stream::empty());
+    drop(work);
+    assert_eq!(requests.load(Ordering::Relaxed), 1);
+    assert!(empty.next().await.is_none());
+    assert_eq!(requests.load(Ordering::Relaxed), 1);
+    drop(dropped);
+    assert_eq!(requests.load(Ordering::Relaxed), 0);
+
+    let work = VideoRequestWork::enter(Arc::clone(&requests));
+    let mut failed = work.hold_stream(stream::iter([Err(multimodal!("cancelled"))]));
+    drop(work);
+    assert!(failed.next().await.unwrap().is_err());
+    assert_eq!(requests.load(Ordering::Relaxed), 0);
+
+    let work = VideoRequestWork::enter(Arc::clone(&requests));
+    let done = crate::ChatEvent::Done {
+        message: Default::default(),
+        usage: Default::default(),
+        timestamps: Default::default(),
+        first_content_token_ts: None,
+        spec_decode_metrics: None,
+        finish_reason: crate::FinishReason::Stop(None),
+        kv_transfer_params: None,
+        ec_transfer_params: None,
+        weight_versions: None,
+        routed_experts: None,
+    };
+    let mut finished = work.hold_stream(stream::iter([Ok(done)]));
+    drop(work);
+    assert!(matches!(
+        finished.next().await.unwrap(),
+        Ok(crate::ChatEvent::Done { .. })
+    ));
+    assert_eq!(requests.load(Ordering::Relaxed), 0);
+
+    assert!(
+        track_video_request(&[crate::ChatMessage::user(crate::ChatContent::Parts(vec![
+            crate::ChatContentPart::image_url("https://example.com/image.png"),
+        ]))])
+        .is_none()
+    );
 }

@@ -50,6 +50,7 @@ impl MultimodalModelInfo {
         uuids: Vec<Option<String>>,
         model_dtype: ModelDtype,
         mm_cache: Option<&MmProcessorCache>,
+        work: Option<super::nemotron_shortcut::VideoWorkPermit>,
     ) -> Result<PreparedMedia> {
         let support = self
             .video
@@ -74,8 +75,10 @@ impl MultimodalModelInfo {
         let compute = async |misses: Vec<(Arc<VideoClip>, String)>| {
             let mut computed = Vec::with_capacity(misses.len());
             for (clip, mm_hash) in misses {
-                computed
-                    .push(self.preprocess_video_item(support, clip, mm_hash, model_dtype).await?);
+                computed.push(
+                    self.preprocess_video_item(support, clip, mm_hash, model_dtype, work.clone())
+                        .await?,
+                );
             }
             Ok(computed.into_iter().unzip())
         };
@@ -96,11 +99,14 @@ impl MultimodalModelInfo {
         clip: Arc<VideoClip>,
         mm_hash: String,
         model_dtype: ModelDtype,
+        work: Option<super::nemotron_shortcut::VideoWorkPermit>,
     ) -> Result<(PromptReplacement, PreparedItem)> {
         let processor = match &support.processor {
             super::VisionProcessor::Standard(processor) => processor,
             super::VisionProcessor::NemotronShortcut(processor) => {
-                return processor.prepare_video(clip, mm_hash, &self.context, model_dtype).await;
+                return processor
+                    .prepare_video(clip, mm_hash, &self.context, model_dtype, work)
+                    .await;
             }
         };
         let preprocessed =
@@ -442,11 +448,18 @@ mod tests {
                 vec![None],
                 ModelDtype::Float32,
                 None,
+                None,
             )
             .await
             .unwrap();
         let fallback = info
-            .prepare_videos(vec![clip(None)], vec![None], ModelDtype::Float32, None)
+            .prepare_videos(
+                vec![clip(None)],
+                vec![None],
+                ModelDtype::Float32,
+                None,
+                None,
+            )
             .await
             .unwrap();
 
@@ -516,9 +529,15 @@ mod tests {
         )
         .with_sampling(clip.sampling.clone());
         let prepare = async |clip| {
-            info.prepare_videos(vec![Arc::new(clip)], vec![None], ModelDtype::Float32, None)
-                .await
-                .unwrap()
+            info.prepare_videos(
+                vec![Arc::new(clip)],
+                vec![None],
+                ModelDtype::Float32,
+                None,
+                None,
+            )
+            .await
+            .unwrap()
         };
         let from_images = prepare(image_clip).await;
         let prepared = prepare(clip).await;

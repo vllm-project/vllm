@@ -521,6 +521,21 @@ fn keyed_sources<Source>(
 }
 
 impl MultimodalModelInfo {
+    pub(crate) fn track_video_request(
+        &self,
+        messages: &[ChatMessage],
+    ) -> Option<nemotron_shortcut::VideoRequestWork> {
+        if self
+            .video
+            .as_ref()
+            .is_some_and(|video| matches!(video.processor, VisionProcessor::NemotronShortcut(_)))
+        {
+            nemotron_shortcut::track_video_request(messages)
+        } else {
+            None
+        }
+    }
+
     /// Load and resolve multimodal support from model files.
     ///
     /// Returns `Ok(None)` for a text-only model: no registered model spec and
@@ -1258,8 +1273,37 @@ impl MultimodalModelInfo {
     ) -> Result<MmFeatures> {
         let media_parts_len = media_parts.len();
         self.validate_mm_limits(&media_parts)?;
+        let video_count = media_parts
+            .iter()
+            .filter(|part| media_part_limit_modality(part) == Some(MmModality::Video))
+            .count();
+        let video_work = if video_count > 0
+            && self.video.as_ref().is_some_and(|video| {
+                matches!(video.processor, VisionProcessor::NemotronShortcut(_))
+            }) {
+            nemotron_shortcut::validate_video_count(video_count)?;
+            Some(nemotron_shortcut::VideoWorkPermit::acquire().await?)
+        } else {
+            None
+        };
         let vision_context = self.vision_preprocessing_context(prompt_token_ids, max_model_len);
-        let fetched = self.fetch_media(media_parts).await?;
+        let fetched = if let Some(work) = &video_work {
+            let (videos, other): (Vec<_>, Vec<_>) = media_parts
+                .into_iter()
+                .partition(|part| media_part_limit_modality(part) == Some(MmModality::Video));
+            let model = self.clone();
+            // A failed image fetch must not drop the video's admission while
+            // its uncancellable native decode is still running.
+            let (mut other, video) = tokio::try_join!(
+                self.fetch_media(other),
+                work.run(async move { model.fetch_media(videos).await }),
+            )?;
+            other.videos = video.videos;
+            other.video_uuids = video.video_uuids;
+            other
+        } else {
+            self.fetch_media(media_parts).await?
+        };
 
         let mut prepared = Vec::new();
         if !fetched.images.is_empty() {
@@ -1276,8 +1320,14 @@ impl MultimodalModelInfo {
         }
         if !fetched.videos.is_empty() {
             prepared.push(
-                self.prepare_videos(fetched.videos, fetched.video_uuids, model_dtype, mm_cache)
-                    .await?,
+                self.prepare_videos(
+                    fetched.videos,
+                    fetched.video_uuids,
+                    model_dtype,
+                    mm_cache,
+                    video_work.clone(),
+                )
+                .await?,
             );
         }
         if !fetched.audios.is_empty() {
@@ -2486,7 +2536,7 @@ mod tests {
             2.0,
         ));
         let prepared = info
-            .prepare_videos(vec![clip], vec![None], ModelDtype::Float32, None)
+            .prepare_videos(vec![clip], vec![None], ModelDtype::Float32, None, None)
             .await
             .unwrap();
         let token_ids =
@@ -2680,7 +2730,7 @@ mod tests {
         );
 
         let error = info
-            .prepare_videos(Vec::new(), Vec::new(), ModelDtype::Float32, None)
+            .prepare_videos(Vec::new(), Vec::new(), ModelDtype::Float32, None, None)
             .await
             .err()
             .expect("video input should be rejected");
@@ -3296,7 +3346,7 @@ mod tests {
             2.0,
         ));
         let prepared = info
-            .prepare_videos(vec![clip], vec![None], ModelDtype::Float32, None)
+            .prepare_videos(vec![clip], vec![None], ModelDtype::Float32, None, None)
             .await
             .unwrap();
 
