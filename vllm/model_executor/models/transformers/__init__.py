@@ -36,6 +36,7 @@ from vllm.model_executor.models.transformers.pooling import (
     EmbeddingMixin,
     RetrievalMixin,
     RetrievalProcessingInfo,
+    RetrievalProcessor,
     SequenceClassificationMixin,
 )
 from vllm.model_executor.models.transformers.transcription import (
@@ -210,7 +211,7 @@ class TransformersMultiModalForSequenceClassification(
 
 # Late interaction retrieval models
 @MULTIMODAL_REGISTRY.register_processor(
-    MultiModalProcessor,
+    RetrievalProcessor,
     info=RetrievalProcessingInfo,
     dummy_inputs=MultiModalDummyInputsBuilder,
 )

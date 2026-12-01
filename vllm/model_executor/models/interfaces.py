@@ -236,12 +236,6 @@ class SupportsMultiModal(SupportsMultiModalEmbeddings, Protocol):
     them in their raw form and not embeddings.
     """
 
-    placeholder_str_from_processor: ClassVar[bool] = False
-    """
-    A flag that indicates `get_placeholder_str` cannot tell without the processor,
-    so the processing info is asked instead.
-    """
-
     supports_encoder_tp_data: ClassVar[bool] = False
     """
     A flag that indicates whether this model supports

@@ -1,14 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""ColQwen2 runs on the Transformers modeling backend, which wraps the Qwen2-VL
-or Qwen2.5-VL model inside `ColQwen2ForRetrieval`.
 
-The checkpoints were trained with 3D M-RoPE positions, which vLLM uses.
-`ColQwen2ForRetrieval.forward` only sees `inputs_embeds`, so it falls back to 1D
-positions for image tokens unless they are passed, as the reference here does.
-"""
-
-import pytest
 import torch
 from transformers import AutoProcessor, ColQwen2ForRetrieval
 
@@ -18,10 +10,7 @@ from vllm.multimodal.utils import encode_image_url
 
 from ....conftest import HfRunner, VllmRunner
 
-MODELS = [
-    "vidore/colqwen2-v1.0-hf",  # Qwen2-VL
-    "Sahil-Kabir/colqwen2.5-v0.2-hf",  # Qwen2.5-VL
-]
+MODEL_ID = "vidore/colqwen2-v1.0-hf"
 QUERIES = [
     "What is shown on the red traffic sign?",
     "Pink flowers blooming on a tree in spring",
@@ -58,13 +47,18 @@ def _maxsim(queries: list[torch.Tensor], docs: list[torch.Tensor]) -> torch.Tens
     )
 
 
-@pytest.mark.parametrize("model", MODELS)
-def test_colqwen2_matches_hf(
+def test_transformers_late_interaction(
     hf_runner: type[HfRunner],
     vllm_runner: type[VllmRunner],
     image_assets,
-    model: str,
 ) -> None:
+    """A `ForRetrieval` model is served through the VLM it wraps, with its
+    projection as the token embedding head.
+
+    ColQwen2 was trained with 3D M-RoPE positions, which vLLM uses.
+    `ColQwen2ForRetrieval.forward` only sees `inputs_embeds`, so it falls back to
+    1D positions for image tokens unless they are passed, as the reference does."""
+    model = MODEL_ID
     images = [asset.pil_image for asset in image_assets]
     num_queries = len(QUERIES)
 

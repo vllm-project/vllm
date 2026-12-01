@@ -326,9 +326,6 @@ class BaseMultiModalItemTracker(ABC, Generic[_T]):
         else:
             self._items_by_modality[original_modality].append(item)
 
-        if self.model_cls.placeholder_str_from_processor:
-            info = self.mm_processor.info
-            return info.get_placeholder_str(modality, num_items)
         return self.model_cls.get_placeholder_str(modality, num_items)
 
     def _validate_add(self, modality: ModalityStr) -> tuple[str, str, bool, int] | None:

@@ -16,6 +16,7 @@
 # limitations under the License.
 """Transformers modeling backend mixins for pooling models."""
 
+from collections import defaultdict
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -38,7 +39,7 @@ from vllm.model_executor.models.interfaces import (
 from vllm.model_executor.models.interfaces_base import VllmModelForPooling
 
 from .base import Base
-from .multimodal import MultiModalProcessingInfo
+from .multimodal import MultiModalProcessingInfo, MultiModalProcessor
 
 if TYPE_CHECKING:
     from transformers import PreTrainedConfig, ProcessorMixin
@@ -141,16 +142,24 @@ class RetrievalProcessingInfo(MultiModalProcessingInfo):
         processor_cls = PROCESSOR_MAPPING[type(self.get_hf_config())]
         return self.ctx.get_hf_processor(processor_cls, **kwargs)
 
-    def get_placeholder_str(self, modality: str, i: int) -> str | None:
-        return self._get_placeholder_text(modality) or None
+
+_PLACEHOLDERS = defaultdict[str, set[str]](set)
+"""The placeholder text of each modality, for every `RetrievalProcessor` created in
+this process. `RetrievalMixin.get_placeholder_str` cannot tell which model it is
+called for, so it reads them from here."""
+
+
+class RetrievalProcessor(MultiModalProcessor):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        for modality in self.info._get_supported_modalities():
+            if placeholder := self.info._get_placeholder_text(modality):
+                _PLACEHOLDERS[modality].add(placeholder)
 
 
 class RetrievalMixin(SupportsLateInteraction, VllmModelForPooling, Base):
     """Late interaction models that project every hidden state of the VLM they wrap,
     such as ColPali and ColQwen2. `self.model` is that VLM."""
-
-    # The score API writes the prompt without a chat template
-    placeholder_str_from_processor = True
 
     def __init__(self, *, vllm_config: "VllmConfig", prefix: str = ""):
         config = vllm_config.model_config.hf_config
@@ -196,3 +205,14 @@ class RetrievalMixin(SupportsLateInteraction, VllmModelForPooling, Base):
                 )
             }
         )
+
+    @classmethod
+    def get_placeholder_str(cls, modality: str, i: int) -> str | None:
+        placeholders = _PLACEHOLDERS.get(modality, set())
+        if len(placeholders) > 1:
+            raise ValueError(
+                f"Cannot tell which {modality} placeholder to use out of "
+                f"{sorted(placeholders)}, because more than one model on the "
+                "Transformers modeling backend was loaded in this process."
+            )
+        return next(iter(placeholders), None)
