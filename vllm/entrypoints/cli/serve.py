@@ -254,6 +254,14 @@ def run_headless(args: argparse.Namespace):
         or vllm_config.observability_config.otlp_traces_endpoint is not None
     )
 
+    from vllm.entrypoints.cli.direct_engine import try_run_direct_engine
+
+    executor_class = Executor.get_class(vllm_config)
+    if try_run_direct_engine(
+        args, vllm_config, executor_class, handshake_address, collect_stats
+    ):
+        return
+
     # Create the engines.
     engine_manager = CoreEngineProcManager(
         local_engine_count=local_engine_count,
@@ -262,7 +270,7 @@ def run_headless(args: argparse.Namespace):
         vllm_config=vllm_config,
         local_client=client_handshake_address is not None,
         handshake_address=handshake_address,
-        executor_class=Executor.get_class(vllm_config),
+        executor_class=executor_class,
         collect_stats=collect_stats,
         client_handshake_address=client_handshake_address,
     )
