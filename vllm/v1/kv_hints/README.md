@@ -1,0 +1,82 @@
+# KV hint actions
+
+A `KvHintsEnvelope` attaches to an inference request through the existing `kv_hints` field. Each action in it carries one primitive. At request admission, `dispatch.py` decodes the registered `vllm.*` actions and runs each one at its hook. The dispatcher skips actions that a backend owns and leaves the original envelope and opaque payloads intact.
+
+## Building blocks
+
+`primitives.py` defines the parts that every native payload uses:
+
+- `ApplyAt`: the time at which a hint applies. `admission` is the entry of the carrying request into the scheduler. `completion` is the successful end of the carrying request.
+- `Location`: the medium, one of `GPU`, `CPU`, or `STORAGE`. A valid medium that has no executor in this engine is `unsupported`, not `rejected`.
+- `Blocks`: how a hint names blocks, as a tagged object:
+    - `block_hashes`: cached blocks, named by the unsigned 64-bit block hashes of KV events. vLLM must run with `VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES=1` for integer hashes. These blocks must already be in the cache.
+    - `token_range`: tokens `[start, end)` of the carrying request. If `end` is null, the range runs to the end of the sequence, generated tokens included.
+    - `output_tokens`: the full blocks of tokens that the carrying request generates.
+
+## Hooks
+
+| Hook | Where | Abort |
+| --- | --- | --- |
+| `admission` | `Scheduler.add_request`, before the request is queued | The hint is already applied, and stays. |
+| `completion` | `Scheduler._free_request`, before blocks are freed, for `FINISHED_STOPPED` and `FINISHED_LENGTH_CAPPED` only | The hint is dropped. |
+
+A payload type with an `apply_at` field picks its hook for each hint. Any other payload type registers one fixed hook. At each hook, the dispatcher calls each executor once with all of its hints. The executor returns one `KvHintResult` for each hint. Results stay inside the engine. No new response channel is added.
+
+## SET_PRIORITY
+
+`vllm.set_priority` sets or releases an eviction priority on cached copies. This envelope protects a block of another session at admission. It also gives the system prompt of this request a higher priority than the rest of the session, at completion:
+
+```json
+{
+  "protocol_version": "0.1",
+  "message_id": "router/message-1",
+  "actions": [
+    {
+      "action_id": "keep-other-session-prefix",
+      "action_type": "vllm.set_priority",
+      "action_version": "1.0",
+      "payload": {
+        "apply_at": "admission",
+        "blocks": {"type": "block_hashes", "block_hashes": [1234567890123456789]},
+        "location": "GPU", "priority": 30, "ttl_unit": "sec", "ttl_value": 600
+      }
+    },
+    {
+      "action_id": "keep-system-prompt",
+      "action_type": "vllm.set_priority",
+      "action_version": "1.0",
+      "payload": {
+        "apply_at": "completion",
+        "blocks": {"type": "token_range", "start": 0, "end": 1200},
+        "location": "GPU", "priority": 80, "ttl_unit": "sec", "ttl_value": 600
+      }
+    },
+    {
+      "action_id": "keep-rest-of-session",
+      "action_type": "vllm.set_priority",
+      "action_version": "1.0",
+      "payload": {
+        "apply_at": "completion",
+        "blocks": {"type": "token_range", "start": 1200, "end": null},
+        "location": "GPU", "priority": 40, "ttl_unit": "sec", "ttl_value": 600
+      }
+    }
+  ]
+}
+```
+
+Eviction order:
+
+1. Copies without a priority are evicted first, in the normal order of the eviction policy.
+2. Copies with a priority are evicted after them, lowest priority first.
+3. Among copies with equal priority, the normal order of the policy decides.
+
+A priority never pins memory, reduces capacity, or changes request order.
+
+Payload fields:
+
+- `apply_at`: `token_range` and `output_tokens` need `completion`, because the carrying request creates those blocks.
+- `priority` from 1 to 100 sets a priority. `priority: 0` releases it. The executor decides which earlier priorities a hint can change or release. For example, it can keep one priority for each session on a copy and count the highest unexpired one.
+- `ttl_unit` (`sec`, `ms`, or `us`) and `ttl_value` set how long the priority lasts. The TTL starts at the moment that the executor applies the hint. When it ends, the copy keeps its original position in the eviction queue.
+
+A G1 executor implements `KvHintExecutor[SetPriority]` in `dispatch.py` for the `GPU` location. Until one is registered, the scheduler registers an `UnsupportedExecutor`, which reports each valid hint as `unsupported` at its hook.

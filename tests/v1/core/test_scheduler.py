@@ -6,6 +6,7 @@ from concurrent.futures import Future
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import msgspec
 import numpy as np
 import pytest
 import torch
@@ -85,6 +86,8 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     MambaSpec,
 )
+from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
+from vllm.v1.kv_hints.dispatch import KvHintResult
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.metrics.iteration_workload import (
     QueuedWorkload,
@@ -769,6 +772,191 @@ def test_finish_request():
         assert request.request_id not in scheduler.requests
         assert len(scheduler.waiting) == 9 - i
         scheduler.aux_output_connector.request_finished.assert_called_with(request)
+
+
+def _recording_hint_scheduler(monkeypatch, async_scheduling: bool = False):
+    """A scheduler whose hint dispatcher records each dispatch and finish."""
+    scheduler = create_scheduler(
+        enable_prefix_caching=True, num_blocks=5, async_scheduling=async_scheduling
+    )
+    dispatcher = scheduler.kv_hint_dispatcher
+    dispatch, finish = dispatcher.dispatch, dispatcher.finish
+    dispatched: list[tuple[KvHintAction, KvHintResult]] = []
+    finished: list[tuple[KvHintAction, KvHintResult]] = []
+
+    def record_dispatch(request):
+        results = dispatch(request)
+        dispatched.extend(results)
+        return results
+
+    def record_finish(request, *, successful):
+        results = finish(request, successful=successful)
+        finished.extend(results)
+        return results
+
+    monkeypatch.setattr(dispatcher, "dispatch", record_dispatch)
+    monkeypatch.setattr(dispatcher, "finish", record_finish)
+    return scheduler, dispatched, finished, finish
+
+
+def _priority_envelope(*other_actions: KvHintAction) -> KvHintsEnvelope:
+    at_completion = KvHintAction(
+        "system-prompt",
+        "vllm.set_priority",
+        "1.0",
+        {
+            "apply_at": "completion",
+            "blocks": {"type": "token_range", "start": 0, "end": 16},
+            "location": "GPU",
+            "priority": 80,
+            "ttl_unit": "sec",
+            "ttl_value": 600,
+        },
+    )
+    return KvHintsEnvelope(
+        protocol_version="0.1",
+        message_id="router/message",
+        actions=[*other_actions, at_completion],
+    )
+
+
+def _hint_statuses(results: list[tuple[KvHintAction, KvHintResult]]):
+    return [(action.action_id, result.status) for action, result in results]
+
+
+@pytest.mark.parametrize(
+    ("final_status", "runs"),
+    [
+        (RequestStatus.FINISHED_LENGTH_CAPPED, True),
+        (RequestStatus.FINISHED_STOPPED, True),
+        (RequestStatus.FINISHED_ABORTED, False),
+        (RequestStatus.FINISHED_ERROR, False),
+    ],
+)
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_set_priority_hooks_follow_apply_at(
+    final_status, runs, async_scheduling, monkeypatch
+):
+    """An admission hint runs in add_request. A completion hint runs only on a
+    stop or length-capped finish, and every finish releases it. Invalid and
+    backend siblings do not affect either."""
+    scheduler, dispatched, finished, finish = _recording_hint_scheduler(
+        monkeypatch, async_scheduling
+    )
+    length_capped = final_status == RequestStatus.FINISHED_LENGTH_CAPPED
+    (request,) = create_requests(
+        num_requests=1,
+        num_tokens=32,
+        max_tokens=1 if length_capped else 4,
+        stop_token_ids=[0] if final_status == RequestStatus.FINISHED_STOPPED else None,
+    )
+    request.kv_hints = _priority_envelope(
+        KvHintAction("backend", "kv.fetch", "1.0", {"opaque": True}),
+        KvHintAction("invalid", "vllm.set_priority", "1.0", {}),
+        KvHintAction(
+            "other-session",
+            "vllm.set_priority",
+            "1.0",
+            {
+                "apply_at": "admission",
+                "blocks": {"type": "block_hashes", "block_hashes": [7]},
+                "location": "GPU",
+                "priority": 30,
+                "ttl_unit": "sec",
+                "ttl_value": 600,
+            },
+        ),
+    )
+    scheduler.add_request(request)
+
+    # The placeholder G1 executor reports each hint it runs as unsupported.
+    assert _hint_statuses(dispatched) == [
+        ("invalid", "rejected"),
+        ("other-session", "unsupported"),
+        ("system-prompt", "deferred"),
+    ]
+
+    scheduled = scheduler.schedule()
+    if final_status in (RequestStatus.FINISHED_ABORTED, RequestStatus.FINISHED_ERROR):
+        scheduler.finish_requests(request.request_id, final_status)
+    scheduler.update_from_output(
+        scheduled,
+        ModelRunnerOutput(req_ids=[request.request_id], sampled_token_ids=[[0]]),
+    )
+
+    assert request.status == final_status
+    assert _hint_statuses(finished) == (
+        [("system-prompt", "unsupported")] if runs else []
+    )
+    assert finish(request, successful=True) == []
+
+
+def test_completion_hint_survives_preemption(monkeypatch):
+    """Preemption pauses a request but does not finish it, so its completion
+    hint still runs once at completion."""
+    scheduler, _, finished, _ = _recording_hint_scheduler(monkeypatch)
+    (request,) = create_requests(num_requests=1, num_tokens=32, max_tokens=2)
+    request.kv_hints = _priority_envelope()
+    scheduler.add_request(request)
+
+    scheduled = scheduler.schedule()
+    scheduler.update_from_output(
+        scheduled,
+        ModelRunnerOutput(req_ids=[request.request_id], sampled_token_ids=[[0]]),
+    )
+    scheduler.running.remove(request)
+    scheduler._preempt_request(request, 0.0)
+
+    assert request.status == RequestStatus.PREEMPTED
+    assert finished == []
+
+    scheduled = scheduler.schedule()
+    scheduler.update_from_output(
+        scheduled,
+        ModelRunnerOutput(req_ids=[request.request_id], sampled_token_ids=[[0]]),
+    )
+
+    assert request.status == RequestStatus.FINISHED_LENGTH_CAPPED
+    assert _hint_statuses(finished) == [("system-prompt", "unsupported")]
+
+
+class _RequestPriority(msgspec.Struct, frozen=True):  # type: ignore[call-arg]
+    priority: int
+
+
+class _SetRequestPriority:
+    locations: frozenset = frozenset()
+
+    def apply(self, hints, request):
+        for hint in hints:
+            request.priority = hint.priority
+        return [KvHintResult("applied")] * len(hints)
+
+
+def test_admission_hint_applies_before_request_is_queued():
+    """An admission executor can affect the first scheduling decision."""
+    scheduler = create_scheduler(scheduling_policy="priority", max_num_seqs=1)
+    scheduler.kv_hint_dispatcher.register(
+        "vllm.test_priority",
+        "1.0",
+        _RequestPriority,
+        _SetRequestPriority(),
+        apply_at="admission",
+    )
+    ordinary, prioritized = create_requests(num_requests=2)
+    prioritized.kv_hints = KvHintsEnvelope(
+        protocol_version="0.1",
+        message_id="router/message",
+        actions=[
+            KvHintAction("priority", "vllm.test_priority", "1.0", {"priority": -1})
+        ],
+    )
+    for request in (ordinary, prioritized):
+        scheduler.add_request(request)
+
+    output = scheduler.schedule()
+
+    assert [req.req_id for req in output.scheduled_new_reqs] == [prioritized.request_id]
 
 
 def test_get_num_unfinished_requests():
