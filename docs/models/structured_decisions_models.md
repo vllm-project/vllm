@@ -13,6 +13,7 @@ used for classification and routing.
 | `ClefFlashForJointSchema` | `ClefFlashStrategy`        | `token_classify` | `JointSchemaHead` | `Cloudflare/clef-flash`                    |
 | `Gemma4ForCausalLM`       | `NextTokenStrategy`        | `generate`       | N/A               | `google/gemma-4-E2B-it`                    |
 | `Gemma4ForSlotDecision`   | `SlotLMStrategy`           | `generate`       | LM head (fp32)    | `baselabs/bison-1`, `baselabs/groundhog-1` |
+| `Gliner2ForSchemaExtraction` | `GLiNER2DecideStrategy` | `classify`       | MLP (`classifier`) | `fastino/GLiNER2.5-Decide`                |
 | `NemotronForDecision`     | `NemotronDecisionStrategy` | `generate`       | LM head           |                                            |
 | `Qwen3ForCausalLM`        | `NextTokenStrategy`        | `generate`       | N/A               | `Qwen/Qwen3-0.6B`, etc.                    |
 | `Qwen3_5ForSlotDecision`  | `SlotLMStrategy`           | `generate`       | LM head (fp32)    | `baselabs/mammoth-1`                       |
