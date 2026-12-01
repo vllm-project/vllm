@@ -224,19 +224,16 @@ def glm47_moe_config(thinking: bool = True) -> ParserEngineConfig:
         if thinking
         else {}
     )
+    # Think delimiters are structural only in the envelope position
+    # (initial_state is REASONING; only a THINK_END from REASONING closes
+    # it). CONTENT defines no think transitions, so quoted delimiters
+    # stay as content; a CONTENT->REASONING transition here would
+    # truncate every quoted reply.
     reasoning_transitions = (
         {
-            (ParserState.CONTENT, "THINK_START"): Transition(
-                ParserState.REASONING,
-                (EventType.REASONING_START,),
-            ),
             (ParserState.REASONING, "THINK_END"): Transition(
                 ParserState.CONTENT,
                 (EventType.REASONING_END,),
-            ),
-            (ParserState.CONTENT, "THINK_END"): Transition(
-                ParserState.CONTENT,
-                (),
             ),
         }
         if thinking

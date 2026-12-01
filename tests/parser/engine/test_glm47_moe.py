@@ -406,3 +406,45 @@ class TestMarkerInsideCodeIsQuotation:
         result = parser.extract_tool_calls(text, mock_request)
 
         assert len(result.tool_calls) == 1
+
+
+class TestQuotedThinkMarkerIsContent:
+    """The think delimiters are structural only at the response start: the
+    reply opens inside reasoning and a THINK_END there closes it. A quoted
+    delimiter later in the reply is content, not a state change — the parser
+    used to re-enter reasoning at a quoted opener and truncate the visible
+    reply."""
+
+    def test_quoted_think_start_mid_content_stays_content(self, parser, mock_request):
+        text = THINK_END + "the reply quoted " + THINK_START + " and kept going"
+        reasoning, content = parser.extract_reasoning(text, mock_request)
+
+        assert reasoning is None
+        assert content == "the reply quoted " + THINK_START + " and kept going"
+
+    def test_quoted_think_end_mid_content_stays_content(self, parser, mock_request):
+        text = THINK_END + "the reply quoted " + THINK_END + " and kept going"
+        reasoning, content = parser.extract_reasoning(text, mock_request)
+
+        assert reasoning is None
+        assert content == "the reply quoted " + THINK_END + " and kept going"
+
+    def test_envelope_still_splits_reasoning_from_content(self, parser, mock_request):
+        text = THINK_START + "plan" + THINK_END + "answer"
+        reasoning, content = parser.extract_reasoning(text, mock_request)
+
+        assert reasoning == "plan"
+        assert content == "answer"
+
+    def test_streaming_quoted_marker_is_literal_content(self, mock_request):
+        parser = Glm47MoeParser(make_mock_tokenizer(VOCAB))
+        chunks = _pieces(THINK_END + "quoted " + THINK_START + " again", 5)
+        content = ""
+        for i, chunk in enumerate(chunks):
+            delta = parser.parse_delta(
+                chunk, [], mock_request, finished=i == len(chunks) - 1
+            )
+            content += (delta and delta.content) or ""
+
+        assert THINK_START in content
+        assert content.endswith("again")
