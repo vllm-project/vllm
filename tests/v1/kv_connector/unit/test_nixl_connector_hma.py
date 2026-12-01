@@ -1904,13 +1904,17 @@ def test_mamba_checkpoint_backoff_limit_config(value, expected):
 
 
 @pytest.mark.cpu_test
-def test_mamba_checkpoint_backoff_limit_rejects_negative():
+@pytest.mark.parametrize(
+    "value,message",
+    [(-1, ">= 0"), (1.5, "an integer"), (True, "an integer"), ("1.5", "int")],
+)
+def test_mamba_checkpoint_backoff_limit_rejects(value, message):
     config = KVTransferConfig(
         kv_connector="NixlConnector",
         kv_role="kv_both",
-        kv_connector_extra_config={"max_mamba_checkpoint_backoff_tokens": -1},
+        kv_connector_extra_config={"max_mamba_checkpoint_backoff_tokens": value},
     )
-    with pytest.raises(ValueError, match=">= 0"):
+    with pytest.raises(ValueError, match=message):
         mamba_checkpoint_backoff_limit(config)
 
 

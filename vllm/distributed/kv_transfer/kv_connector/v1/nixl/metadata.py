@@ -5,7 +5,7 @@
 from dataclasses import dataclass, field
 from typing import Any
 
-from vllm.config import VllmConfig
+from vllm.config import KVTransferConfig, VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds, EngineId
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorHandshakeMetadata,
@@ -151,10 +151,12 @@ def _get_speculative_compatibility_factors(
     }
 
 
-def mamba_checkpoint_backoff_limit(kv_transfer_config: Any) -> int | None:
+def mamba_checkpoint_backoff_limit(
+    kv_transfer_config: KVTransferConfig | None,
+) -> int | None:
     """`max_mamba_checkpoint_backoff_tokens` from `kv_connector_extra_config`: the
     most tokens the P/D backoff widens by to reach a Mamba prefix-cache checkpoint
-    (None: no limit)."""
+    (None: no limit). An int, or a string of one."""
     if kv_transfer_config is None:
         return None
     limit = kv_transfer_config.get_from_extra_config(
@@ -162,11 +164,16 @@ def mamba_checkpoint_backoff_limit(kv_transfer_config: Any) -> int | None:
     )
     if limit is None:
         return None
-    if int(limit) < 0:
+    if isinstance(limit, bool) or not isinstance(limit, (int, str)):
         raise ValueError(
-            f"max_mamba_checkpoint_backoff_tokens must be >= 0, got {limit}"
+            f"max_mamba_checkpoint_backoff_tokens must be an integer, got {limit!r}"
         )
-    return int(limit)
+    value = int(limit)
+    if value < 0:
+        raise ValueError(
+            f"max_mamba_checkpoint_backoff_tokens must be >= 0, got {limit!r}"
+        )
+    return value
 
 
 def compute_nixl_compatibility_hash(

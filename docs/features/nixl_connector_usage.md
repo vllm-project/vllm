@@ -168,7 +168,8 @@ NIXL pull transfers with `--decode-context-parallel-size` greater than 1 require
 - `max_mamba_checkpoint_backoff_tokens` (via `kv_connector_extra_config`): The most tokens P and D widen the prefill backoff by to reach a Mamba prefix-cache checkpoint. (Optional)
     - Default: unset (no limit)
     - For a prefix-cached Mamba model, P stops the prompt at the last Mamba checkpoint and D recomputes the rest, so later turns on D hit that state. The tail is up to one checkpoint stride long, and D prefills it inside its decode steps. Models whose checkpoints sit far apart (e.g. 16384 tokens with whole-block prefix matching) can set this to bound that work: past the limit, P and D cut at the plain backoff, which costs P that tail (TTFT) and the D-local hit. `0` never widens the backoff.
-    - P and D must use the same value; in push mode the handshake rejects a mismatch.
+    - Only prefix-cached Mamba (recurrent) models use it; other models are unaffected.
+    - P and D must use the same value; in push mode the handshake rejects a mismatch, unless `enforce_handshake_compat` is `false`.
     - Example: `--kv-transfer-config '{"kv_connector_extra_config": {"max_mamba_checkpoint_backoff_tokens": 0}}'`
 
 ## Bidirectional KV Transfer (Multi-turn)
