@@ -8,6 +8,7 @@ from enum import StrEnum
 from functools import lru_cache
 from typing import (
     TYPE_CHECKING,
+    Any,
     ClassVar,
     Generic,
     NamedTuple,
@@ -21,7 +22,7 @@ from transformers.feature_extraction_utils import BatchFeature
 from typing_extensions import TypeVar
 
 from vllm.config import SchedulerConfig
-from vllm.exceptions import PromptUpdateMismatchError
+from vllm.exceptions import PromptUpdateMismatchError, VLLMValidationError
 from vllm.inputs import (
     MultiModalEncDecInput,
     MultiModalHashes,
@@ -33,6 +34,7 @@ from vllm.logger import init_logger
 from vllm.tokenizers import TokenizerLike
 from vllm.utils.collection_utils import flatten_2d_lists, full_groupby
 
+from ..hasher import MultiModalHasher
 from ..inputs import (
     MultiModalFieldConfig,
     MultiModalFlatField,
@@ -41,10 +43,11 @@ from ..inputs import (
     MultiModalKwargsOptionalItems,
     PlaceholderRange,
 )
-from ..parse import MultiModalDataItems, MultiModalUUIDItems
+from ..parse import MultiModalDataItems, MultiModalUUIDItems, VideoProcessorItems
 from .context import BaseProcessingInfo, TimingContext, profiling_media
 from .dummy_inputs import BaseDummyInputsBuilder, MultiModalDummyOptions
-from .inputs import ProcessorInputs
+from .inputs import EPD_VIDEO_PARTITION_KEY, ProcessorInputs
+from .video_kwargs import KNOWN_PER_VIDEO_KWARGS, VideoKwargScope
 
 if TYPE_CHECKING:
     from ..cache import BaseMultiModalProcessorCache
@@ -896,6 +899,12 @@ def _apply_token_matches_with_placeholders(
         prev_end_idx = match.end_idx
 
     new_token_ids.extend(token_ids[prev_end_idx:])
+
+    # Items with distinct targets (e.g. `<|image_2|>` before `<|image_1|>`)
+    # can be matched out of order, but callers index placeholders by item
+    for modality_placeholders in placeholders.values():
+        modality_placeholders.sort(key=lambda p: p.item_idx)
+
     return new_token_ids, result, placeholders
 
 
@@ -1035,6 +1044,8 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
     """
 
     requires_tokenizer: ClassVar[bool] = True
+    per_video_kwargs: ClassVar[Mapping[str, VideoKwargScope]] = {}
+    """Fields whose list values are indexed by video position."""
 
     def __init__(
         self,
@@ -1464,10 +1475,47 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
 
     def _get_mm_hashes(self, inputs: ProcessorInputs) -> MultiModalHashes:
         """Get each item's processor and encoder cache identity."""
+        if self.per_video_kwargs and "video" in inputs.mm_data_items:
+            count = inputs.mm_data_items.get_count("video")
+            kwargs = self._resolve_per_video_kwargs(inputs.hf_processor_mm_kwargs)
+            values = self._get_per_video_lists(kwargs, count)
+            if values:
+                return self._get_per_video_hashes(inputs, values, range(count))
+        return self._get_base_mm_hashes(inputs)
+
+    def _get_base_mm_hashes(self, inputs: ProcessorInputs) -> MultiModalHashes:
         return inputs.get_mm_hashes(
             self.info.model_id,
             self.info.ctx.get_mm_config().mm_hasher_algorithm,
         )
+
+    def _get_per_video_hashes(
+        self,
+        inputs: ProcessorInputs,
+        values: Mapping[str, list[Any]],
+        indices: Iterable[int],
+    ) -> MultiModalHashes:
+        # Keep non-video keys and shadowed values in their original form.
+        raw_kwargs = inputs.hf_processor_mm_kwargs
+        video_kwargs = self._update_per_video_lists(raw_kwargs, dict.fromkeys(values))
+        hashes: dict[str, list[str]] = {}
+        for modality in inputs.mm_data_items:
+            hashes.update(
+                self._get_base_mm_hashes(
+                    replace(
+                        inputs,
+                        mm_data_items=inputs.mm_data_items.select({modality}),
+                        hf_processor_mm_kwargs=(
+                            video_kwargs if modality == "video" else raw_kwargs
+                        ),
+                    )
+                )
+            )
+        hashes["video"] = self._hash_video_items(
+            hashes["video"],
+            ({key: items[i] for key, items in values.items()} for i in indices),
+        )
+        return hashes
 
     def _get_cache_missing_processor_kwargs(
         self,
@@ -1475,7 +1523,153 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
         mm_is_cached: MultiModalIsCached,
     ) -> Mapping[str, object]:
         """Select processor options for the items missing from the cache."""
-        return inputs.hf_processor_mm_kwargs
+        raw_kwargs = inputs.hf_processor_mm_kwargs
+        if not self.per_video_kwargs or "video" not in mm_is_cached:
+            return raw_kwargs
+        hits = mm_is_cached["video"]
+        kwargs = self._resolve_per_video_kwargs(raw_kwargs)
+        values = self._get_per_video_lists(kwargs, len(hits))
+        if not values:
+            return raw_kwargs
+        selected = self._select_per_video_kwargs(
+            values, (i for i, hit in enumerate(hits) if not hit)
+        )
+        return self._update_per_video_lists(kwargs, selected)
+
+    def _resolve_per_video_kwargs(
+        self, kwargs: Mapping[str, object]
+    ) -> Mapping[str, object]:
+        """Resolve the model's processor kwargs before selecting video lists."""
+        return self.info.ctx.get_merged_mm_kwargs(kwargs)
+
+    @staticmethod
+    def _video_kwarg_scope(
+        kwargs: Mapping[str, Any], key: str, scope: VideoKwargScope
+    ) -> Mapping[str, Any]:
+        scoped = kwargs.get("videos_kwargs")
+        if scope == "video_or_flat" and isinstance(scoped, Mapping) and key in scoped:
+            return scoped
+        return kwargs
+
+    def _get_per_video_lists(
+        self, kwargs: Mapping[str, object], num_videos: int = 0
+    ) -> dict[str, list[Any]]:
+        values = {
+            key: value
+            for key, scope in self.per_video_kwargs.items()
+            if isinstance(
+                value := self._video_kwarg_scope(kwargs, key, scope).get(key), list
+            )
+        }
+        for key, items in values.items():
+            if len(items) < num_videos:
+                raise ValueError(
+                    f"{key} must have at least {num_videos} entries "
+                    f"(one per video); got {len(items)}."
+                )
+        return values
+
+    def _update_per_video_lists(
+        self, kwargs: Mapping[str, object], values: Mapping[str, list[Any] | None]
+    ) -> dict[str, Any]:
+        updated = dict(kwargs)
+        video_scope = updated.get("videos_kwargs")
+        scoped = {}
+        if isinstance(video_scope, Mapping):
+            scoped = dict(video_scope)
+            updated["videos_kwargs"] = scoped
+        for key, items in values.items():
+            target = (
+                scoped
+                if self.per_video_kwargs[key] == "video_or_flat" and key in scoped
+                else updated
+            )
+            if items is not None:
+                target[key] = items
+            elif isinstance(target.get(key), list):
+                target.pop(key)
+        return updated
+
+    @staticmethod
+    def _select_per_video_kwargs(
+        values: Mapping[str, Sequence[Any]], indices: Iterable[int]
+    ) -> dict[str, list[Any]]:
+        indices = tuple(indices)
+        return {key: [items[i] for i in indices] for key, items in values.items()}
+
+    def _select_epd_video_kwargs(
+        self,
+        inputs: ProcessorInputs,
+        values: Mapping[str, Sequence[Any]],
+        video_index: int,
+    ) -> dict[str, list[Any]]:
+        videos = inputs.mm_data_items.get("video")
+        uuids = (inputs.mm_uuid_items or {}).get("video")
+        if (
+            not isinstance(videos, VideoProcessorItems)
+            or len(videos) != 1
+            or (videos[0] is None and not (uuids and uuids[0] is not None))
+        ):
+            raise VLLMValidationError(
+                "EPD video kwargs partitioning requires a single raw video.",
+                parameter="mm_processor_kwargs",
+            )
+        if videos[0] is None and inputs.cache is None:
+            raise ValueError(
+                "Cache miss for video at index 0 but data is not provided."
+            )
+        return self._select_per_video_kwargs(values, (video_index,))
+
+    def _hash_video_items(
+        self, base_hashes: Iterable[str], factors: Iterable[Mapping[str, object]]
+    ) -> list[str]:
+        algorithm = self.info.ctx.get_mm_config().mm_hasher_algorithm
+        return [
+            MultiModalHasher.hash_kwargs(algorithm, mm_hash=base_hash, **item_factors)
+            for base_hash, item_factors in zip(base_hashes, factors, strict=True)
+        ]
+
+    def _reject_unsupported_epd_video_kwargs(
+        self, kwargs: Mapping[str, object]
+    ) -> None:
+        for key, scope in KNOWN_PER_VIDEO_KWARGS.items():
+            if key in self.per_video_kwargs:
+                continue
+            value = self._video_kwarg_scope(kwargs, key, scope).get(key)
+            if isinstance(value, (list, tuple)):
+                raise VLLMValidationError(
+                    f"This processor does not support EPD video kwargs "
+                    f"partitioning for {key}.",
+                    parameter="mm_processor_kwargs",
+                )
+
+    def _partition_video_kwargs(
+        self, inputs: ProcessorInputs, video_index: int, num_videos: int
+    ) -> ProcessorInputs:
+        if not self.per_video_kwargs:
+            return inputs
+        kwargs = self._resolve_per_video_kwargs(inputs.hf_processor_mm_kwargs)
+        values = self._get_per_video_lists(kwargs, num_videos)
+        if not values:
+            return inputs
+        selected = self._select_epd_video_kwargs(inputs, values, video_index)
+        return self._apply_per_video_partition(
+            inputs, self._update_per_video_lists(kwargs, selected), values, video_index
+        )
+
+    def _apply_per_video_partition(
+        self,
+        inputs: ProcessorInputs,
+        kwargs: Mapping[str, object],
+        values: Mapping[str, list[Any]],
+        video_index: int,
+    ) -> ProcessorInputs:
+        hashes = self._get_per_video_hashes(inputs, values, (video_index,))
+        return replace(
+            inputs,
+            hf_processor_mm_kwargs=kwargs,
+            mm_hashes_override=hashes,
+        )
 
     def _merge_mm_kwargs(
         self,
@@ -1555,7 +1749,7 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
 
         # Use overrides if provided; fallback to data-dependent hashing.
         with timing_ctx.record("get_mm_hashes"):
-            mm_hashes = self._get_mm_hashes(inputs)
+            mm_hashes = inputs.mm_hashes_override or self._get_mm_hashes(inputs)
 
         mm_prompt_updates = self._get_mm_prompt_updates(
             inputs.mm_data_items,
@@ -1588,7 +1782,7 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
             return self._apply_hf_processor(inputs, timing_ctx)
 
         with timing_ctx.record("get_mm_hashes"):
-            mm_hashes = self._get_mm_hashes(inputs)
+            mm_hashes = inputs.mm_hashes_override or self._get_mm_hashes(inputs)
 
         with timing_ctx.record("get_cache_missing_items"):
             mm_is_cached, mm_missing_data_items = self._get_cache_missing_items(
@@ -1903,6 +2097,23 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
         4. Extract information about the placeholder tokens from the
            processed token IDs.
         """
+        if EPD_VIDEO_PARTITION_KEY in inputs.hf_processor_mm_kwargs:
+            kwargs = dict(inputs.hf_processor_mm_kwargs)
+            partition = kwargs.pop(EPD_VIDEO_PARTITION_KEY)
+            if (
+                not isinstance(partition, list)
+                or len(partition) != 2
+                or any(type(value) is not int for value in partition)
+                or not 0 <= partition[0] < partition[1]
+            ):
+                raise VLLMValidationError(
+                    "Invalid EPD video position.",
+                    parameter="mm_processor_kwargs",
+                )
+            self._reject_unsupported_epd_video_kwargs(kwargs)
+            inputs = self._partition_video_kwargs(
+                replace(inputs, hf_processor_mm_kwargs=kwargs), *partition
+            )
         mm_res = self._cached_apply_hf_processor(inputs, timing_ctx)
 
         with timing_ctx.record("apply_prompt_updates"):
