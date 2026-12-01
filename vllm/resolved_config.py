@@ -10,14 +10,17 @@ import json
 from enum import Enum
 from typing import TYPE_CHECKING, Any
 
+import regex as re
 import torch.nn as nn
 
 from vllm.entrypoints.common.startup import _SENSITIVE_ARG_FIELDS
 from vllm.logger import init_logger
 from vllm.model_inspection import LayerBackend, collect_layer_backends
+from vllm.utils.func_utils import safely
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.v1.worker.worker_base import WorkerBase
 
 logger = init_logger(__name__)
 
@@ -30,12 +33,9 @@ WorkerBackends = dict[str, ModelBackends]
 _HIDDEN_FIELDS = frozenset({"hf_config", "static_forward_context"})
 
 
-def log_resolved_config(vllm_config: "VllmConfig", backends: WorkerBackends) -> None:
-    line = resolved_config_json(vllm_config, backends)
-    logger.info("Resolved config after model load: %s", line)
-
-
 def resolved_config_json(vllm_config: "VllmConfig", backends: WorkerBackends) -> str:
+    """The config of one engine. A non-MoE DP rank runs as an independent
+    engine, so it shows a DP size of 1."""
     model_config = vllm_config.model_config
     generation_config = {
         "source": model_config.get_generation_config_source(),
@@ -60,13 +60,27 @@ def _to_json(value: Any) -> Any:
         return sorted(value, key=repr)
     if hasattr(value, "to_diff_dict"):  # transformers configs
         return value.to_diff_dict()
-    return repr(value)
+    # Memory addresses change on every start, which would add noise to diffs.
+    return re.sub(r" at 0x[0-9a-f]+", "", repr(value))
 
 
 def _is_shown(field: dataclasses.Field) -> bool:
     is_private = field.name.startswith("_")
     is_hidden = field.name in _HIDDEN_FIELDS | _SENSITIVE_ARG_FIELDS
     return field.repr and not is_private and not is_hidden
+
+
+@safely(warning="Could not collect the backends of the model.", return_val={})
+def worker_backends(worker: "WorkerBase") -> WorkerBackends:
+    """What the loaded target and draft models resolved to. Runs in a worker.
+
+    It must not raise: the executor stops reading the workers' responses at the
+    first failure, and the next RPC would then read the ones left behind."""
+    backends = {"target": model_backends(worker.get_model())}
+    get_draft_model = getattr(worker, "get_draft_model", lambda: None)
+    if (draft := get_draft_model()) is not None:
+        backends["draft"] = model_backends(draft)
+    return backends
 
 
 def model_backends(model: nn.Module) -> ModelBackends:

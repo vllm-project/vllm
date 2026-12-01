@@ -8,7 +8,7 @@ This is similar in concept to the `functools` module.
 import inspect
 import threading
 from collections.abc import Callable, Mapping
-from functools import lru_cache
+from functools import lru_cache, wraps
 from typing import Any, TypeVar
 
 from typing_extensions import ParamSpec
@@ -41,6 +41,25 @@ def run_once(f: Callable[P, None]) -> Callable[P, None]:
     wrapper.has_run = False  # type: ignore[attr-defined]
     wrapper.lock = threading.Lock()  # type: ignore[attr-defined]
     return wrapper
+
+
+def safely(warning: str, return_val: Any = None):
+    """Make a function log `warning` and return `return_val` instead of raising.
+
+    For code that must not fail its caller, e.g. a log during startup."""
+
+    def decorator(f: Callable[P, T]) -> Callable[P, T]:
+        @wraps(f)
+        def wrapper(*args: P.args, **kwargs: P.kwargs) -> T:
+            try:
+                return f(*args, **kwargs)
+            except Exception as e:
+                logger.warning("%s (%r)", warning, e)
+                return return_val
+
+        return wrapper
+
+    return decorator
 
 
 @lru_cache
