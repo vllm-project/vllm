@@ -507,38 +507,6 @@ Based on the configuration, the content of the multi-modal caches on `P0` and `P
 K: Stores the hashes of multi-modal items
 V: Stores the processed tensor data of multi-modal items
 
-## Encoder Varlen Packing
-
-Padded audio encoders size every item by a window instead of by the item's own
-length: a fixed 30 s window, or the longest clip in the batch. A 2 s clip then
-computes up to 15x more frames than it has, so both TTFT and encoder throughput
-are gated by the padding rather than by the audio in the batch.
-
-Qwen2-Audio's audio tower packs the batch instead. The conv runs on the
-batch's longest valid crop, the valid conv tokens are concatenated into one
-sequence, and the transformer stack runs over it with `cu_seqlens`, so no
-token attends across items. Every valid token gets exactly the transformer
-computation it would get on its own, and frames past a clip's end are never
-computed. Packing is always on for the affected tower and needs no
-configuration. Attention goes through `MMEncoderAttention`, so the platform's
-backend is used: FlashAttention when the build provides it, torch SDPA
-otherwise.
-
-### Applicability
-
-| Model | Encoder | Packing |
-| --- | --- | --- |
-| Qwen2-Audio | fixed-window mel encoder | packed varlen |
-
-### Losslessness
-
-| Encoder class | Model | Guarantee |
-| --- | --- | --- |
-| pad + explicit mask | Qwen2-Audio | bit-exact: masked padding contributes nothing to softmax/conv |
-
-bf16 residuals are ULP-level kernel rounding; the measured WER delta is within
-0.001.
-
 ## CPU Resources for GPU Deployments
 
 vLLM V1 uses a multi-process architecture (see [V1 Process Architecture](../design/arch_overview.md#v1-process-architecture)) where each process requires CPU resources. Underprovisioning CPU cores is a common source of performance degradation, especially in virtualized environments.
