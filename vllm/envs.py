@@ -353,7 +353,6 @@ if TYPE_CHECKING:
     VLLM_XPU_SUPPORT_FP8_QUERY: bool | None = None
     VLLM_XPU_USE_SAMPLER_KERNEL: bool = True
     VLLM_XPU_INC_WNA16_BACKEND: Literal["auto", "ark", "w4a16", "w4a8"] = "auto"
-    ARK_MOE_W4A8_EAGER_PREPACK: str = ""
     VLLM_LORA_ENABLE_DUAL_STREAM: bool = False
     VLLM_GPU_NIC_PCIE_MAPPING: str = ""
     VLLM_NIC_SELECTION_VARS: str = ""
@@ -2413,9 +2412,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_XPU_INC_WNA16_BACKEND": env_with_choices(
         "VLLM_XPU_INC_WNA16_BACKEND", "auto", ["auto", "ark", "w4a16", "w4a8"]
     ),
-    # Prepack during load instead of first use. True values enable this for TP
-    # greater than one; force/always also enable it on a single rank.
-    "ARK_MOE_W4A8_EAGER_PREPACK": lambda: os.getenv("ARK_MOE_W4A8_EAGER_PREPACK", ""),
     # Enable simple KV offload.
     "VLLM_USE_SIMPLE_KV_OFFLOAD": lambda: bool(
         int(os.getenv("VLLM_USE_SIMPLE_KV_OFFLOAD", "0"))

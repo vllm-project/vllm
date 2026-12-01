@@ -388,20 +388,17 @@ def apply_ark_moe_batch(layer: RoutedExperts, rows) -> torch.Tensor:
 @torch.no_grad()
 def test_ark_moe_real_triton_dispatch(monkeypatch) -> None:
     monkeypatch.setenv(_BACKEND_ENV, "ark")
-    monkeypatch.delenv("ARK_MOE_W4A8_EAGER_PREPACK", raising=False)
     layer = make_real_ark_moe_layer()
     method = layer.quant_method
     assert isinstance(method, inc_w4a8_moe.INCARKW4A8MoEMethod)
     load_ark_moe_test_weights(layer, 0x99)
     method.process_weights_after_loading(layer)
     finalize_model_weights(layer)
-    rows = torch.full((17, 128), 0.0625, device="xpu", dtype=torch.bfloat16)
-    decode = apply_ark_moe_batch(layer, rows[:16])
-    assert method.w13_moe_w4a8_prepacked is None
-    assert method.w2_moe_w4a8_prepacked is None
-    prefill = apply_ark_moe_batch(layer, rows)
     assert method.w13_moe_w4a8_prepacked is not None
     assert method.w2_moe_w4a8_prepacked is not None
+    rows = torch.full((17, 128), 0.0625, device="xpu", dtype=torch.bfloat16)
+    decode = apply_ark_moe_batch(layer, rows[:16])
+    prefill = apply_ark_moe_batch(layer, rows)
     torch.testing.assert_close(prefill[:16].cpu(), decode.cpu(), rtol=0.05, atol=1e-4)
 
 
@@ -412,7 +409,6 @@ def test_ark_moe_real_pack_reload_before_graph_replay(monkeypatch, checkpoint) -
     if not current_platform.support_static_graph_mode():
         pytest.skip("XPU graph support is unavailable")
     monkeypatch.setenv(_BACKEND_ENV, "ark")
-    monkeypatch.setenv("ARK_MOE_W4A8_EAGER_PREPACK", "force")
     layer = make_real_ark_moe_layer()
     method = layer.quant_method
     assert isinstance(method, inc_w4a8_moe.INCARKW4A8MoEMethod)
@@ -1778,7 +1774,6 @@ def test_wna16_xpu_moe_onednn_backends_skip_ark(
 def test_wna16_xpu_moe_weight_loading_preserves_activation_config(
     monkeypatch, backend, method_cls, layer_overrides: bool
 ) -> None:
-    monkeypatch.delenv("ARK_MOE_W4A8_EAGER_PREPACK", raising=False)
     monkeypatch.setenv(_BACKEND_ENV, backend)
     overrides = (
         {"swiglu_alpha": 2.0, "swiglu_beta": 1.0, "swiglu_limit": 3.0}
@@ -1819,18 +1814,6 @@ def test_wna16_xpu_moe_ark_backend_requires_supported_kernel(
             "model.layers.0.mlp",
             make_layer_config(group_size=32),
         )
-
-
-@pytest.mark.parametrize(
-    "value, world_size, expected", [("1", 1, False), ("force", 1, True), ("1", 2, True)]
-)
-def test_wna16_xpu_moe_w4a8_eager_prepack_tp1(
-    monkeypatch, value, world_size, expected
-) -> None:
-    monkeypatch.setenv("ARK_MOE_W4A8_EAGER_PREPACK", value)
-    monkeypatch.setattr(inc_w4a8_moe, "_tensor_parallel_world_size", lambda: world_size)
-
-    assert inc_w4a8_moe._w4a8_eager_prepack_enabled() is expected
 
 
 def test_inc_resolve_scheme_selects_mxfp8() -> None:

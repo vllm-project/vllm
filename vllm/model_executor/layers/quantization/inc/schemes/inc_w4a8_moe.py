@@ -6,7 +6,6 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from vllm import envs
 from vllm.config import CUDAGraphMode
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
@@ -24,8 +23,6 @@ logger = init_logger(__name__)
 W4A8_MOE_SYMBOLS = ("moe_w4a8_prepack", "moe_gemm_w4a8")
 W4A16_DECODE_SYMBOLS = ("moe_gemm_decode",)
 _MOE_AUTO_DECODE_MAX_TOTAL_TOKENS = 128
-_EAGER_PREPACK_VALUES = {"1", "true", "yes", "on"}
-_EAGER_PREPACK_FORCE_VALUES = {"force", "always"}
 
 
 def _has_ark_symbols(is_ark_available: bool, ark, symbols: tuple[str, ...]) -> bool:
@@ -44,34 +41,6 @@ def has_ark_w4a8_moe_kernel(is_ark_available: bool, ark) -> bool:
         ark,
         W4A8_MOE_SYMBOLS + W4A16_DECODE_SYMBOLS,
     )
-
-
-def _tensor_parallel_world_size() -> int:
-    try:
-        from vllm.distributed import get_tensor_model_parallel_world_size
-
-        return get_tensor_model_parallel_world_size()
-    except (AssertionError, RuntimeError, ValueError):
-        return 1
-
-
-def _w4a8_eager_prepack_enabled() -> bool:
-    value = envs.ARK_MOE_W4A8_EAGER_PREPACK
-    normalized = value.strip().lower()
-    if normalized in _EAGER_PREPACK_FORCE_VALUES:
-        return True
-    if normalized not in _EAGER_PREPACK_VALUES:
-        return False
-
-    if _tensor_parallel_world_size() > 1:
-        return True
-
-    logger.info_once(
-        "ARK W4A8 MoE eager prepack is disabled for "
-        "tensor_parallel_size=1; use "
-        "ARK_MOE_W4A8_EAGER_PREPACK=force to override."
-    )
-    return False
 
 
 def _first_attention_metadata():
@@ -216,18 +185,15 @@ class INCARKW4A8MoEMethod(INCARKWNA16MoEMethod):
             replace_parameter(layer, scale_name, scales)
 
     def _refresh_prepacks(self, layer) -> None:
-        """Build eager packs or refresh existing packs after either reload format."""
-        eager = _w4a8_eager_prepack_enabled()
-        if eager or self.w13_moe_w4a8_prepacked is not None:
-            self.w13_moe_w4a8_prepacked = self._refresh_w4a8_prepack(
-                (layer.w13_qweight, layer.w13_scales, layer.group_size),
-                self.w13_moe_w4a8_prepacked,
-            )
-        if eager or self.w2_moe_w4a8_prepacked is not None:
-            self.w2_moe_w4a8_prepacked = self._refresh_w4a8_prepack(
-                (layer.w2_qweight, layer.w2_scales, layer.group_size),
-                self.w2_moe_w4a8_prepacked,
-            )
+        """Build packs at load time and refresh them after either reload format."""
+        self.w13_moe_w4a8_prepacked = self._refresh_w4a8_prepack(
+            (layer.w13_qweight, layer.w13_scales, layer.group_size),
+            self.w13_moe_w4a8_prepacked,
+        )
+        self.w2_moe_w4a8_prepacked = self._refresh_w4a8_prepack(
+            (layer.w2_qweight, layer.w2_scales, layer.group_size),
+            self.w2_moe_w4a8_prepacked,
+        )
 
     def _refresh_w4a8_prepack(
         self,
@@ -300,21 +266,20 @@ class INCARKW4A8MoEMethod(INCARKWNA16MoEMethod):
         *,
         gate_up: bool,
     ) -> torch.Tensor:
+        if self._use_w4a8_for_current_apply:
+            prepacked = (
+                self.w13_moe_w4a8_prepacked if gate_up else self.w2_moe_w4a8_prepacked
+            )
+            assert prepacked is not None, "ARK W4A8 MoE weights must be prepacked."
+            return self._apply_w4a8_moe_prefill(x, rows_per_expert, prepacked)
+
         qweight, scales = (
             (layer.w13_qweight, layer.w13_scales)
             if gate_up
             else (layer.w2_qweight, layer.w2_scales)
         )
         packed = qweight, scales, layer.group_size
-        if not self._use_w4a8_for_current_apply:
-            return self._apply_w4a16_moe_decode(x, rows_per_expert, packed)
-        prepack_name = "w13_moe_w4a8_prepacked" if gate_up else "w2_moe_w4a8_prepacked"
-        prepacked = getattr(self, prepack_name)
-        if prepacked is None:
-            prepacked = self._prepack_w4a8_moe_weight(packed)
-            if x.device.type != "xpu" or not torch.xpu.is_current_stream_capturing():
-                setattr(self, prepack_name, prepacked)
-        return self._apply_w4a8_moe_prefill(x, rows_per_expert, prepacked)
+        return self._apply_w4a16_moe_decode(x, rows_per_expert, packed)
 
     def _apply_with_prefill_kernel(
         self,

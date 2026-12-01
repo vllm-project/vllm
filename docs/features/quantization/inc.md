@@ -83,9 +83,9 @@ configured with CPU weight offloading or sleep mode use ARK W4A16 when
 available. The default backend setting (`auto`) keeps W4A16 MoE. To bypass
 ARK, set `VLLM_XPU_INC_WNA16_BACKEND=w4a16`.
 
-Prepack is lazy by default. `ARK_MOE_W4A8_EAGER_PREPACK=1` enables it at
-load time for tensor parallel size greater than one; `force` enables it
-at any size. Existing packs are refreshed in place on reload.
+Mixed-precision layers build their INT8 prepack during model loading,
+before KV cache sizing, even if subsequent batches only use W4A16.
+Existing packs are refreshed in place on weight reload.
 
 ```bash
 VLLM_XPU_INC_WNA16_BACKEND=ark \
