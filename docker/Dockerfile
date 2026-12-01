@@ -480,14 +480,17 @@ FROM csrc-build AS kernel-symbol-map-build
 ARG VLLM_KERNEL_SYMBOL_MAP=""
 ARG buildkite_commit=""
 COPY tools/ci/kernel_symbol_map.py tools/ci/kernel_symbol_map.py
-RUN if [ "${VLLM_KERNEL_SYMBOL_MAP}" = "1" ]; then \
+# The generator exits 0 without a map on error, so export a directory that may
+# be empty: a missing map must not fail the image bake that builds this target.
+RUN mkdir -p /kernel-symbol-map \
+    && if [ "${VLLM_KERNEL_SYMBOL_MAP}" = "1" ]; then \
         python3 tools/ci/kernel_symbol_map.py \
             --build-root build --source-root . --commit "${buildkite_commit}" \
-            --out /kernel_symbol_map.json.gz; \
+            --out /kernel-symbol-map/kernel_symbol_map.json.gz; \
     else echo "Skipping kernel symbol map (VLLM_KERNEL_SYMBOL_MAP != 1)"; fi
 
 FROM scratch AS kernel-symbol-map
-COPY --from=kernel-symbol-map-build /kernel_symbol_map.json.gz /kernel_symbol_map.json.gz
+COPY --from=kernel-symbol-map-build /kernel-symbol-map/ /
 
 #################### EXTENSIONS BUILD IMAGE ####################
 # Build DeepEP - runs in PARALLEL with csrc-build
