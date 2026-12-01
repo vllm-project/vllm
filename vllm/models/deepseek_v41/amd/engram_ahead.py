@@ -52,7 +52,7 @@ class _PeerMemory(Protocol):
     addresses: torch.Tensor
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_rows"])
 def _push_rows_kernel(
     src,
     src_stride,
@@ -81,13 +81,26 @@ def _push_rows_kernel(
 def _supported(
     vllm_config: VllmConfig, engram: RocmEngram, layer_idx: int, replay_start: int
 ) -> bool:
+    """Only for a `wkv` whose kernels keep no state shared with other streams:
+    the ROCm MXFP8 quantize and GEMM (AITER's split-K buffers are per stream)."""
     if not current_platform.is_rocm():
         return False
+    from vllm.model_executor.kernels.linear.mxfp8.aiter_flydsl import (
+        AiterFlyDSLMxfp8LinearKernel,
+    )
+    from vllm.model_executor.kernels.linear.mxfp8.rocm_native import (
+        RocmDotScaledMxfp8LinearKernel,
+    )
     from vllm.platforms.rocm import on_gfx950
 
     table = engram.embed_tokens
+    parallel_config = vllm_config.parallel_config
+    kernel = getattr(getattr(engram.wkv, "quant_method", None), "kernel", None)
     return (
         on_gfx950()
+        and isinstance(
+            kernel, (RocmDotScaledMxfp8LinearKernel, AiterFlyDSLMxfp8LinearKernel)
+        )
         and engram.kv_shards > 1
         and table.tp_size > 1
         and table.dp_size == 1
@@ -96,8 +109,10 @@ def _supported(
         and get_pp_group().world_size == 1
         and layer_idx > HEADS_BARRIER_LAYER + 1
         and layer_idx < replay_start
+        and parallel_config.prefill_context_parallel_size == 1
+        and parallel_config.decode_context_parallel_size == 1
+        and not parallel_config.use_ubatching
         and vllm_config.lora_config is None
-        and not vllm_config.parallel_config.use_ubatching
     )
 
 
@@ -161,6 +176,7 @@ class EngramAhead:
         """Push this rank's heads once the step's lookup is done. Every TP rank
         sees the same ``num_tokens``, so all of them take the same branch."""
         self._num_tokens = 0
+        self.engram._ahead_kv = None
         if (
             not self.min_tokens <= num_tokens <= self.max_tokens
             or torch.cuda.is_current_stream_capturing()
@@ -232,11 +248,19 @@ def maybe_create_engram_ahead(
         # Raised on every rank alike, so all of them keep the inline path.
         logger.warning_once("Engram layer %d runs inline: %s", layer_idx, err)
         return None
+    min_tokens = max(ENGRAM_AHEAD_MIN_TOKENS, capture_size + 1)
+    logger.info_once(
+        "Engram layer %d: head exchange and wkv GEMM run ahead in eager steps "
+        "of %d to %d tokens",
+        layer_idx,
+        min_tokens,
+        max_tokens,
+    )
     return EngramAhead(
         engram,
         layer_idx,
         max_tokens,
-        max(ENGRAM_AHEAD_MIN_TOKENS, capture_size + 1),
+        min_tokens,
         tp_group.rank_in_group,
         tp_group.world_size,
         peer,
