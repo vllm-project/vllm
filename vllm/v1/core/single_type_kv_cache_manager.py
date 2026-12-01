@@ -3,7 +3,7 @@
 import itertools
 from abc import ABC, abstractmethod
 from collections import defaultdict
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, Final
 
@@ -1968,6 +1968,9 @@ class MambaManager(SingleTypeKVCacheManager):
             self._req_hit: dict[str, BlockHash] = {}
             self._req_tip: dict[str, tuple[int, BlockHash]] = {}
             self._req_ext_hit_tokens: dict[str, int] = {}
+            self._tip_observers: list[
+                Callable[[Request, BlockHash | None, BlockHash | None], None]
+            ] = []
 
     def add_local_computed_blocks(
         self,
@@ -2483,7 +2486,9 @@ class MambaManager(SingleTypeKVCacheManager):
             self._req_chunk_ranges.pop(request_id, None)
             self._mid_block_states.pop(request_id, None)
             self._producer_partial_tail_reqs.pop(request_id, None)
-            self.clear_request_tip_state(request_id)
+            self._req_hit.pop(request_id, None)
+            self._req_tip.pop(request_id, None)
+            self._req_ext_hit_tokens.pop(request_id, None)
             # An offer is only guaranteed to hold committed bytes until the end
             # of the pass that made it. This request's blocks are going back to
             # the pool now, so drop its not-yet-offered hand-offs rather than
@@ -2598,29 +2603,16 @@ class MambaManager(SingleTypeKVCacheManager):
                 )
                 self._record_tip(request.request_id, blocks[idx])
         if self.enable_caching:
-            self.deprioritize_superseded_state(request)
+            self._deprioritize_superseded_state(request)
 
-    def record_hit_state(self, request_id: str, block_hash: BlockHash) -> None:
-        """Record the Mamba checkpoint hash that `request_id` resumed from."""
-        if self.enable_caching:
-            self._req_hit[request_id] = block_hash
-
-    def record_tip_state(
-        self, request_id: str, num_tokens: int, block_hash: BlockHash
+    def add_tip_observer(
+        self,
+        observer: Callable[[Request, BlockHash | None, BlockHash | None], None],
     ) -> None:
-        """Record the deepest Mamba checkpoint hash cached by `request_id`."""
-        if not self.enable_caching or num_tokens <= 0:
-            return
-        prev = self._req_tip.get(request_id)
-        if prev is None or num_tokens > prev[0]:
-            self._req_tip[request_id] = (num_tokens, block_hash)
-
-    def clear_request_tip_state(self, request_id: str) -> None:
-        """Drop tracked hit/tip state for a preempted or canceled request."""
-        if self.prefix_caching:
-            self._req_hit.pop(request_id, None)
-            self._req_tip.pop(request_id, None)
-            self._req_ext_hit_tokens.pop(request_id, None)
+        """Register a callback notified with `(request, hit_hash, tip_hash)`
+        when a finished request advances this manager's Mamba tip chain."""
+        if self.prefix_caching and observer not in self._tip_observers:
+            self._tip_observers.append(observer)
 
     def _record_tip(self, request_id: str, block: KVCacheBlock) -> None:
         if block.block_hash is None or block.block_hash_num_tokens is None:
@@ -2630,18 +2622,50 @@ class MambaManager(SingleTypeKVCacheManager):
             self._req_ext_hit_tokens.pop(request_id)
             self._req_hit[request_id] = block_hash
             return
-        self.record_tip_state(request_id, block.block_hash_num_tokens, block_hash)
+        prev = self._req_tip.get(request_id)
+        if prev is None or block.block_hash_num_tokens > prev[0]:
+            self._req_tip[request_id] = (block.block_hash_num_tokens, block_hash)
 
-    def deprioritize_superseded_state(
+    def _deprioritize_superseded_state(self, request: Request) -> None:
+        hit_hash = self._req_hit.pop(request.request_id, None)
+        tip = self._req_tip.pop(request.request_id, None)
+        ext_hit_tokens = self._req_ext_hit_tokens.pop(request.request_id, None)
+        if request.status not in (
+            RequestStatus.FINISHED_STOPPED,
+            RequestStatus.FINISHED_LENGTH_CAPPED,
+            RequestStatus.FINISHED_REPETITION,
+        ):
+            return
+
+        if (
+            hit_hash is None
+            and ext_hit_tokens is not None
+            and ext_hit_tokens > 0
+            and ext_hit_tokens % self.block_pool.hash_block_size == 0
+        ):
+            ext_idx = ext_hit_tokens // self.block_pool.hash_block_size - 1
+            if 0 <= ext_idx < len(request.block_hashes):
+                hit_hash = request.block_hashes[ext_idx]
+
+        tip_hash = tip[1] if tip is not None else None
+        self.advance_tip_chain(request, hit_hash, tip_hash)
+        for observer in self._tip_observers:
+            observer(request, hit_hash, tip_hash)
+
+    def advance_tip_chain(
         self,
         request: Request,
+        hit_hash: BlockHash | None,
+        tip_hash: BlockHash | None,
         *,
         extra_liveness_pool: BlockPool | None = None,
     ) -> BlockHash | None:
-        """Deprioritize `t-2` and older Mamba states superseded by `request`.
+        """Advance the `k=1` Mamba tip chain and deprioritize any `t-2` state.
 
         Args:
-            request: Request releasing its state.
+            request: Finished request releasing its state.
+            hit_hash: Mamba checkpoint hash `request` resumed from, if any.
+            tip_hash: Deepest Mamba checkpoint hash `request` cached, if any.
             extra_liveness_pool: Optional secondary block pool whose cached
                 blocks keep tracked tips alive during periodic compaction.
 
@@ -2652,26 +2676,7 @@ class MambaManager(SingleTypeKVCacheManager):
         """
         if not self.enable_caching:
             return None
-        hit_hash = self._req_hit.pop(request.request_id, None)
-        tip = self._req_tip.pop(request.request_id, None)
-        ext_hit_tokens = self._req_ext_hit_tokens.pop(request.request_id, None)
-        if request.status not in (
-            RequestStatus.FINISHED_STOPPED,
-            RequestStatus.FINISHED_LENGTH_CAPPED,
-            RequestStatus.FINISHED_REPETITION,
-        ):
-            return None
-
         pool = self.block_pool
-        if (
-            hit_hash is None
-            and ext_hit_tokens is not None
-            and ext_hit_tokens > 0
-            and ext_hit_tokens % pool.hash_block_size == 0
-        ):
-            ext_idx = ext_hit_tokens // pool.hash_block_size - 1
-            if 0 <= ext_idx < len(request.block_hashes):
-                hit_hash = request.block_hashes[ext_idx]
         gids = [self.kv_cache_group_id]
         tips = self._tips
 
@@ -2687,7 +2692,6 @@ class MambaManager(SingleTypeKVCacheManager):
         if junction_hash is not None:
             tips.pop(junction_hash, None)
 
-        tip_hash = tip[1] if tip is not None else None
         if tip_hash is None or tip_hash in (hit_hash, junction_hash):
             return None
 

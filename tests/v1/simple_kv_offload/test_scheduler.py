@@ -4225,7 +4225,9 @@ def test_mamba_deprioritize_cpu_preserves_forks_aborts_and_resets() -> None:
         num_gpu_blocks=80, num_cpu_blocks=80, num_mamba_groups=1, lazy=False
     )
     cpu_pool = sched.cpu_block_pool
+    gpu_mamba_mgr = engine.kv_cache_manager.coordinator.single_type_managers[1]
     mamba_mgr = sched.cpu_coordinator.single_type_managers[1]
+    assert isinstance(gpu_mamba_mgr, MambaManager)
     assert isinstance(mamba_mgr, MambaManager)
 
     older, _ = _run_mamba_offload_request(engine, sched, "o", [9] * 40, BLOCK_SIZE)
@@ -4269,9 +4271,9 @@ def test_mamba_deprioritize_cpu_preserves_forks_aborts_and_resets() -> None:
         assert isinstance(meta, SimpleCPUOffloadMetadata)
         if meta.store_event >= 0:
             simulate_store_completion(sched, meta.store_event)
-    assert "aborted" not in mamba_mgr._req_hit
-    assert "aborted" not in mamba_mgr._req_tip
-    assert "aborted" not in sched._pending_local_mamba_hits
+    assert "aborted" not in gpu_mamba_mgr._req_hit
+    assert "aborted" not in gpu_mamba_mgr._req_tip
+    assert "aborted" not in gpu_mamba_mgr._req_ext_hit_tokens
 
     # branch_b was not deprioritized by the aborted request and stays behind
     # older in normal LRU.
@@ -4282,9 +4284,6 @@ def test_mamba_deprioritize_cpu_preserves_forks_aborts_and_resets() -> None:
 
     assert sched.reset()
     assert not mamba_mgr._tips
-    assert not mamba_mgr._req_hit
-    assert not mamba_mgr._req_tip
-    assert not sched._pending_local_mamba_hits
     assert not sched._pending_deprioritize_hashes
 
 
