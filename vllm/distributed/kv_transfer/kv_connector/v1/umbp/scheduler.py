@@ -1628,16 +1628,34 @@ class UMBPStoreConnectorScheduler:
             and self._lookup_coordinator.enable_partial_hash_hits
         ):
             alignment_tokens = self.hash_block_size
-        mask = group.manager_cls.reachable_block_mask(
-            start_block=indices.start,
-            end_block=indices.stop,
-            alignment_tokens=alignment_tokens,
-            block_size=group.block_size,
-            manager_config=group.manager_config,
-            retention_interval=self._retention_interval,
-            reachable_boundaries=reachable_boundaries,
-            dcp_world_size=self._dcp_size if group.dcp_sharded else 1,
-        )
+        if (
+            alignment_tokens == self.hash_block_size
+            and self._lookup_coordinator is not None
+            and issubclass(group.manager_cls, SlidingWindowManager)
+        ):
+            # Use the lookup manager's fine-grained retention policy. The
+            # class-level mask falls back to dense at sub-block alignment.
+            group_index = self.kv_cache_config.prefix_cacheable_group_ids.index(
+                group_id
+            )
+            manager = self._lookup_coordinator.single_type_managers[group_index]
+            mask = manager._retained_block_mask(
+                indices.start,
+                indices.stop,
+                self._retention_interval,
+                reachable_boundaries,
+            )
+        else:
+            mask = group.manager_cls.reachable_block_mask(
+                start_block=indices.start,
+                end_block=indices.stop,
+                alignment_tokens=alignment_tokens,
+                block_size=group.block_size,
+                manager_config=group.manager_config,
+                retention_interval=self._retention_interval,
+                reachable_boundaries=reachable_boundaries,
+                dcp_world_size=self._dcp_size if group.dcp_sharded else 1,
+            )
         if mask is not None and len(mask) != len(indices):
             raise RuntimeError(
                 f"UMBP store mask for group {group_id} returned {len(mask)} "

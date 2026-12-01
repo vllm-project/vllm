@@ -17,6 +17,8 @@ hits enabled, store retention follows the lookup coordinator's hash alignment,
 including the full sliding-window pages preceding a partial tail. Stores also
 retain the window at an observed shared-prefix junction, so a sibling request
 can restore that prefix after the longer request has finished.
+Set `--prefix-match-unit` explicitly to enable fine-grained hits for sliding-window
+groups; UMBP follows the cache-hit alignment resolved by the engine.
 
 ## Embedded mode
 

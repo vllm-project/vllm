@@ -63,6 +63,7 @@ from vllm.v1.core.kv_cache_utils import make_block_hash_with_group_id
 from vllm.v1.core.sched.output import KVConnectorBlockState
 from vllm.v1.core.single_type_kv_cache_manager import (
     ChunkedLocalAttentionManager,
+    DFlashSlidingWindowManager,
     FullAttentionManager,
     MambaManager,
     SlidingWindowManager,
@@ -299,7 +300,12 @@ def test_store_plans_apply_core_reachable_block_mask(monkeypatch):
 @pytest.mark.parametrize("dcp_size", [1, 2, 8])
 @pytest.mark.parametrize("partial_hits", [False, True])
 @pytest.mark.parametrize("length", [2047, 9215, 10191, 16383, 32511])
-def test_unsharded_draft_keeps_replay_window(dcp_size, partial_hits, length):
+@pytest.mark.parametrize(
+    "draft_manager", [SlidingWindowManager, DFlashSlidingWindowManager]
+)
+def test_unsharded_draft_keeps_replay_window(
+    dcp_size, partial_hits, length, draft_manager
+):
     """Target DCP must not change the draft pages retained before a checkpoint."""
     config = VllmConfig(
         cache_config=CacheConfig(
@@ -348,7 +354,7 @@ def test_unsharded_draft_keeps_replay_window(dcp_size, partial_hits, length):
             ),
             KVCacheGroup(
                 {"draft": draft},
-                SlidingWindowManager.config(sliding_window=2048),
+                draft_manager.config(sliding_window=2048),
                 draft.block_size,
                 dcp_sharded=False,
             ),
@@ -363,11 +369,15 @@ def test_unsharded_draft_keeps_replay_window(dcp_size, partial_hits, length):
         assert scheduler._lookup_coordinator.enable_partial_hash_hits == partial_hits
         unit = 128 if partial_hits else 9216
         boundary = (length - 1) // unit * unit
-        first = max(0, boundary - 2047) // 1152
+        # DFlash/DSpark reads only the window before the request end.
+        window_end = length if draft_manager is DFlashSlidingWindowManager else boundary
+        first = max(0, window_end - 2047) // 1152
         end = boundary // 1152
         # Positional stores must retain full pages before the handed-off tail.
         mask = scheduler._store_mask(request, 2, range(length // 1152))
         assert mask is None or all(mask[index] for index in range(first, end)), mask
+        if partial_hits and length >= 16383:
+            assert mask is not None and not mask[0]
     finally:
         scheduler.close()
 
