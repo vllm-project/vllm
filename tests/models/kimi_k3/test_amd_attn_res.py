@@ -129,6 +129,17 @@ def test_amd_attn_res_matches_reference(
         pytest.param(17, 5, 7168, True, True, True, id="padded-write-add"),
         pytest.param(3, 8, 7168, True, False, True, id="full-add-norm"),
         pytest.param(320, 4, 7168, True, False, False, id="prefill-add"),
+        # Decode shapes of the gfx950 paths: every num_blocks of the model.
+        pytest.param(5, 0, 7168, True, True, True, id="decode-nb0"),
+        pytest.param(5, 1, 7168, True, True, True, id="decode-nb1-write"),
+        pytest.param(5, 1, 7168, False, False, True, id="decode-nb1"),
+        pytest.param(12, 2, 7168, True, True, True, id="decode-nb2-write"),
+        pytest.param(12, 3, 7168, True, False, True, id="decode-nb3"),
+        pytest.param(9, 4, 7168, True, True, True, id="decode-nb4-write"),
+        pytest.param(9, 6, 7168, True, True, True, id="decode-nb6-write"),
+        pytest.param(9, 7, 7168, False, False, True, id="decode-nb7"),
+        pytest.param(255, 8, 7168, True, False, False, id="decode-nb8-no-norm"),
+        pytest.param(256, 2, 7168, True, True, True, id="prefill-nb2-write"),
     ],
 )
 def test_amd_attn_res_fused_contract(
