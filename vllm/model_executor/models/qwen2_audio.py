@@ -109,10 +109,10 @@ Qwen2AudioInputs: TypeAlias = Qwen2AudioFeatureInputs | Qwen2AudioEmbeddingInput
 
 
 # === Packed varlen helpers === #
-# The encoder runs over exactly the audio the batch contains: valid frames are
-# packed into one sequence, attention is bounded per item by `cu_seqlens`, and
-# the convs see zero gaps instead of padding. These helpers are local to this
-# model; extract them when another audio encoder needs the same path.
+# The transformer runs over exactly the valid tokens of the batch: valid frames
+# are packed into one sequence and attention is bounded per item by
+# `cu_seqlens`. These helpers are local to this model; extract them when
+# another audio encoder needs the same path.
 
 
 def _as_lengths(
