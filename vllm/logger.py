@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 import vllm.envs as envs
 from vllm.logging_utils import ColoredFormatter, NewLineFormatter
 from vllm.logging_utils.formatter import JSON_FORMAT as _JSON_FORMAT
+from vllm.logging_utils.redaction import redact_log_record
 
 if TYPE_CHECKING:
     from vllm.config.logging import LoggingConfig
@@ -42,6 +43,8 @@ class _VllmLogRecordFactory:
 
     def __call__(self, *args: Any, **kwargs: Any) -> logging.LogRecord:
         record = self._factory(*args, **kwargs)
+        if envs.VLLM_REDACT_EXCEPTION_MESSAGES:
+            record = redact_log_record(record)
         process_info = _vllm_process_info
         pid = os.getpid()
         if process_info is None or process_info[1] != pid:
@@ -49,6 +52,16 @@ class _VllmLogRecordFactory:
         else:
             record.vllm_process_name = process_info[0]
         return record
+
+
+def _install_vllm_log_record_factory() -> None:
+    factory = logging.getLogRecordFactory()
+    if not isinstance(factory, _VllmLogRecordFactory):
+        logging.setLogRecordFactory(_VllmLogRecordFactory(factory))
+
+
+if envs.VLLM_REDACT_EXCEPTION_MESSAGES:
+    _install_vllm_log_record_factory()
 
 
 def set_vllm_process_name(process_name: str, *, skip_if_set: bool = False) -> None:
@@ -225,10 +238,10 @@ def _configure_vllm_root_logger(config: "LoggingConfig | None" = None) -> None:
             "configure_logging to be enabled."
         )
 
+    if configure_logging or envs.VLLM_REDACT_EXCEPTION_MESSAGES:
+        _install_vllm_log_record_factory()
+
     if configure_logging:
-        factory = logging.getLogRecordFactory()
-        if not isinstance(factory, _VllmLogRecordFactory):
-            logging.setLogRecordFactory(_VllmLogRecordFactory(factory))
         logging_config = deepcopy(DEFAULT_LOGGING_CONFIG)
 
         vllm_handler = logging_config["handlers"]["vllm"]
