@@ -307,11 +307,14 @@ class AutoAWQConfig(QuantizationConfig):
             # the RDNA/Triton W4A16 kernels on ROCm). The AWQ checkpoint is
             # converted to the standard GPTQ-like format in
             # process_weights_after_loading before being handed to the kernel.
+            # ROCm skips this in batch invariant mode: the W4A16 kernels pick
+            # different code paths by batch size.
             if (
                 current_platform.is_cpu()
                 or current_platform.is_xpu()
                 or (
                     current_platform.is_rocm()
+                    and not envs.VLLM_BATCH_INVARIANT
                     and check_marlin_supported(
                         self.quant_type, self.group_size, self.zero_point
                     )
