@@ -19,6 +19,7 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Duration;
 
+use anyhow::Context as _;
 use clap::{ArgAction, Args, Parser, Subcommand};
 use educe::Educe;
 use serde::de::DeserializeOwned;
@@ -38,13 +39,14 @@ use vllm_managed_engine::cli::{
     ManagedEngineArgs, parse_human_readable_int, repartition_managed_engine_args,
 };
 use vllm_managed_engine::data_parallel::{DataParallelLbArgs, DataParallelTopology};
+use vllm_mm_cache::MmCacheConfig;
 use vllm_server::{
     AccessLogConfig, AdmissionLimits, ApiServerOptions, ChatTemplateContentFormatOption,
     CoordinatorMode, CorsConfig, CustomHistogramBuckets, DEFAULT_KEEP_ALIVE_TIMEOUT,
-    DEFAULT_LOG_STATS_INTERVAL, DEFAULT_MAX_N_SEQUENCES, DEFAULT_REQUEST_BODY_LIMIT_BYTES,
-    DecisionsReadStrategy, DefaultMmLoras, EngineCoreConfig, FingerprintMode, HttpListenerMode,
-    LlmSource, LoraModulePath, OutputLogConfig, OutputLogging, ParserSelection, ReasoningEffort,
-    RenderConfig, RendererSelection, Server, ServerConfig,
+    DEFAULT_LOG_STATS_INTERVAL, DEFAULT_MAX_COMPLETION_PROMPTS, DEFAULT_MAX_N_SEQUENCES,
+    DEFAULT_REQUEST_BODY_LIMIT_BYTES, DecisionsReadStrategy, DefaultMmLoras, EngineCoreConfig,
+    FingerprintMode, HttpListenerMode, LlmSource, LoraModulePath, OutputLogConfig, OutputLogging,
+    ParserSelection, ReasoningEffort, RenderConfig, RendererSelection, Server, ServerConfig,
 };
 use vllm_text::backend::hf::{HfOverrides, ModelFileSources};
 use vllm_tracing::{LogFormatter, LogLevel};
@@ -339,6 +341,34 @@ impl DtypeArg {
 #[serde(transparent)]
 pub struct JsonStringList(pub Vec<String>);
 
+/// Type of cache to use for the multi-modal preprocessor/mapper.
+///
+/// Python vLLM accepts `lru` (mirrored LRU cache) and `shm` (shared memory
+/// FIFO cache); only `shm` is implemented in the Rust frontend.
+///
+/// Original Python definition (`MMCacheType`):
+/// <https://github.com/vllm-project/vllm/blob/bc2c0c86efb28e77677a3cfb8687e976914a313a/vllm/config/multimodal.py>
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde_with::DeserializeFromStr)]
+pub enum MmProcessorCacheType {
+    /// Shared memory FIFO cache: the frontend writes processed items into a
+    /// POSIX shm ring buffer and sends only the address to the engine.
+    Shm,
+}
+
+impl FromStr for MmProcessorCacheType {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "shm" => Ok(Self::Shm),
+            _ => Err(format!(
+                "unsupported multi-modal processor cache type `{value}`: \
+                 only `shm` is implemented in the Rust frontend"
+            )),
+        }
+    }
+}
+
 /// Runtime arguments shared by both paths of the Rust frontend:
 ///
 /// - External-engine mode: Python-supervised bootstrap, `vllm serve` -> `vllm-rs frontend`.
@@ -346,7 +376,7 @@ pub struct JsonStringList(pub Vec<String>);
 /// - Managed-engine mode: Rust-managed Python engine, `vllm-rs serve`.
 ///   Arguments are parsed from CLI flags and defaults follow `clap` attrs.
 #[serde_as]
-#[derive(Educe, Clone, Args, PartialEq, Eq, Deserialize)]
+#[derive(Educe, Clone, Args, PartialEq, Deserialize)]
 #[educe(Debug)]
 pub struct SharedRuntimeArgs {
     /// The model and the sources of its tokenizer and config files.
@@ -509,6 +539,28 @@ pub struct SharedRuntimeArgs {
     #[arg(long, value_parser = parse_json::<MmLimitPerPrompt>, value_name = "JSON", default_value = "{}")]
     #[serde(default)]
     pub limit_mm_per_prompt: MmLimitPerPrompt,
+
+    /// Type of cache to use for the multi-modal preprocessor/mapper. Only
+    /// `shm` (shared memory FIFO cache) is implemented in the Rust frontend.
+    #[arg(long, value_name = "TYPE")]
+    #[serde(default)]
+    pub mm_processor_cache_type: Option<MmProcessorCacheType>,
+
+    /// The size (in GiB) of the multi-modal processor cache.
+    ///
+    /// With `--mm-processor-cache-type shm` this is the exact size of the
+    /// POSIX shared-memory ring buffer shared with the engine workers. Set to
+    /// `0` to disable the cache completely (not recommended).
+    #[arg(long, default_value_t = 4.0)]
+    #[serde(default = "default_mm_processor_cache_gb")]
+    pub mm_processor_cache_gb: f64,
+
+    /// Size limit (in MiB) for each object stored in the multi-modal
+    /// processor shared memory cache. Only effective when
+    /// `--mm-processor-cache-type` is `shm`.
+    #[arg(long, default_value_t = 128)]
+    #[serde(default = "default_mm_shm_cache_max_object_size_mb")]
+    pub mm_shm_cache_max_object_size_mb: u64,
 
     /// Arguments to be forwarded to the model's processor for multi-modal data,
     /// e.g., image processor.
@@ -790,6 +842,12 @@ pub struct SharedRuntimeArgs {
     #[serde(default)]
     pub max_n_sequences: Option<i64>,
 
+    /// Upper bound on the prompts in one completions request (default 1024).
+    /// Like Python, it is set only through `VLLM_MAX_COMPLETION_PROMPTS`.
+    #[arg(long, hide = true, env = "VLLM_MAX_COMPLETION_PROMPTS", value_parser = parse_int)]
+    #[serde(default)]
+    pub max_completion_prompts: Option<i64>,
+
     /// How `/v1/decisions` reads the model: the class name of the read
     /// strategy Python's `select_read_strategy` picks, set by the Python
     /// launcher. Without one, the endpoint answers 501. A strategy the Rust
@@ -1014,6 +1072,60 @@ impl SharedRuntimeArgs {
         })
     }
 
+    fn validate_mm_processor_cache(&self) -> Result<(), String> {
+        if self.mm_processor_cache_gb < 0.0 {
+            return Err(format!(
+                "`--mm-processor-cache-gb` must be non-negative, got {}",
+                self.mm_processor_cache_gb
+            ));
+        }
+        if self.mm_processor_cache_type == Some(MmProcessorCacheType::Shm) {
+            return Ok(());
+        }
+        if self.mm_processor_cache_gb != default_mm_processor_cache_gb() {
+            return Err(
+                "`--mm-processor-cache-gb` requires `--mm-processor-cache-type shm`".to_string(),
+            );
+        }
+        if self.mm_shm_cache_max_object_size_mb != default_mm_shm_cache_max_object_size_mb() {
+            return Err(
+                "`--mm-shm-cache-max-object-size-mb` requires `--mm-processor-cache-type shm`"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Whether the shm multi-modal processor cache is enabled.
+    ///
+    /// Mirrors the disable check in Python's `_get_cache_type`
+    /// (vllm/multimodal/cache/factories.py): zero `mm_processor_cache_gb`
+    /// disables the cache entirely; negative values are rejected during validation.
+    pub fn mm_shm_cache_enabled(&self) -> bool {
+        self.mm_processor_cache_type == Some(MmProcessorCacheType::Shm)
+            && self.mm_processor_cache_gb > 0.0
+    }
+
+    /// The shm segment that the frontend and the managed workers share, or
+    /// `None` when media is sent inline.
+    pub fn mm_shm_cache_config(&self, topology: &DataParallelTopology) -> Option<MmCacheConfig> {
+        let MmProcessorCacheType::Shm = self.mm_processor_cache_type?;
+        let colocated = topology.frontend_engine_count() == 1 && topology.frontend_local_only();
+        if !colocated && self.mm_processor_cache_gb != 0.0 {
+            tracing::warn!(
+                "The SHM multimodal cache requires one colocated engine. Sending media inline."
+            );
+        }
+        if !colocated || self.mm_processor_cache_gb == 0.0 {
+            return None;
+        }
+        Some(MmCacheConfig {
+            shm_name: MmCacheConfig::unique_shm_name(),
+            data_buffer_size: gib_to_bytes(self.mm_processor_cache_gb),
+            max_object_size: (self.mm_shm_cache_max_object_size_mb as usize) << 20,
+        })
+    }
+
     /// Return the multimodal processor kwargs as JSON for managed Python engine
     /// forwarding, or `None` when nothing is configured.
     pub fn mm_processor_kwargs_json(&self) -> Option<String> {
@@ -1023,33 +1135,13 @@ impl SharedRuntimeArgs {
         })
     }
 
-    /// Build the OpenAI-server config for the Python-bootstrap worker contract.
-    ///
-    /// The resulting config binds the Python-supplied transport addresses and
-    /// inherits an already open HTTP listener from the supervisor process.
-    fn into_bootstrapped_config(
-        self,
-        listen_fd: i32,
-        grpc_listen_fd: Option<i32>,
-        input_listener_fd: i32,
-        output_listener_fd: i32,
-        coordinator_address: Option<String>,
-        engine_start_index: u32,
-        engine_count: usize,
-        data_parallel_size: usize,
-    ) -> FrontendConfig {
-        let ready_timeout = self.ready_timeout();
-        let shutdown_timeout = self.shutdown_timeout();
-        let keep_alive_timeout = self.keep_alive_timeout();
-        let log_stats_interval = self.log_stats_interval();
-        let api_server_options = self.api_server_options();
-        let fingerprint_mode = self.fingerprint_mode_config();
-        let admission_limits = self.admission_limits();
-        let cors = self.cors_config();
-        let access_log = self.access_log_config();
-        let tls = self.ssl.tls_config();
-        let profiler = self.profiler();
-        let structured_outputs_backend = self.structured_outputs_backend();
+    /// Build the OpenAI-server config serving on the given HTTP and gRPC
+    /// listeners.
+    fn server_config(
+        &self,
+        listener_mode: HttpListenerMode,
+        grpc_listener_mode: Option<HttpListenerMode>,
+    ) -> ServerConfig {
         let ModelFileSources {
             model,
             tokenizer,
@@ -1058,172 +1150,68 @@ impl SharedRuntimeArgs {
             hf_token,
         } = self.model_args().file_sources();
 
-        FrontendConfig {
-            server: ServerConfig {
-                model: model.id,
-                revision: model.revision,
-                tokenizer,
-                hf_config,
-                skip_tokenizer_init,
-                hf_token,
-                hf_overrides: self.hf_overrides,
-                generation_config: self.generation_config,
-                override_generation_config: self.override_generation_config,
-                served_model_name: self.served_model_name,
-                listener_mode: HttpListenerMode::InheritedFd { fd: listen_fd },
-                grpc_listener_mode: grpc_listen_fd.map(|fd| HttpListenerMode::InheritedFd { fd }),
-                tool_call_parser: self.tool_call_parser,
-                reasoning_parser: self.reasoning_parser,
-                tool_strict_level: self.tool_strict_level,
-                structured_outputs_backend,
-                renderer: self.renderer,
-                language_model_only: self.language_model_only,
-                chat_template: self.chat_template,
-                decisions_read_strategy: self.decisions_read_strategy.map(Into::into),
-                default_chat_template_kwargs: self.default_chat_template_kwargs,
-                reasoning_effort_map: self.reasoning_effort_map.unwrap_or_default(),
-                trust_request_chat_template: self.trust_request_chat_template,
-                exclude_tools_when_tool_choice_none: self.exclude_tools_when_tool_choice_none,
-                limit_mm_per_prompt: self.limit_mm_per_prompt,
-                mm_processor_kwargs: self.mm_processor_kwargs,
-                chat_template_content_format: self.chat_template_content_format,
-                max_logprobs: self.max_logprobs,
-                api_server_options,
-                fingerprint_mode,
-                cors,
-                access_log,
-                tls,
-                root_path: self.root_path.filter(|root_path| !root_path.is_empty()),
-                api_keys: self.api_key,
-                shutdown_timeout,
-                keep_alive_on_engine_death: self.keep_alive_on_engine_death,
-                keep_alive_timeout,
-            },
-            engine_core: EngineCoreConfig {
-                transport_mode: TransportMode::Bootstrapped {
-                    input_listener_fd,
-                    output_listener_fd,
-                    engine_start_index,
-                    engine_count,
-                    data_parallel_size,
-                    ready_timeout,
-                },
-                coordinator_mode: match coordinator_address {
-                    Some(address) => CoordinatorMode::External { address },
-                    None => CoordinatorMode::None,
-                },
-                lora_modules: self.lora_modules,
-                default_mm_loras: self.default_mm_loras,
-                stream_interval: self.stream_interval,
-                admission_limits,
-                disable_log_stats: self.disable_log_stats,
-                log_stats_interval,
-                custom_histogram_buckets: self.custom_histogram_buckets,
-                disable_request_id_randomization: self.disable_request_id_randomization,
-                // The engine is launched and supervised by another process.
-                manages_engine: false,
-                profiler,
-            },
+        ServerConfig {
+            model: model.id,
+            revision: model.revision,
+            tokenizer,
+            hf_config,
+            skip_tokenizer_init,
+            hf_token,
+            hf_overrides: self.hf_overrides.clone(),
+            generation_config: self.generation_config,
+            override_generation_config: self.override_generation_config.clone(),
+            served_model_name: self.served_model_name.clone(),
+            listener_mode,
+            grpc_listener_mode,
+            tool_call_parser: self.tool_call_parser.clone(),
+            reasoning_parser: self.reasoning_parser.clone(),
+            tool_strict_level: self.tool_strict_level,
+            structured_outputs_backend: self.structured_outputs_backend(),
+            renderer: self.renderer,
+            language_model_only: self.language_model_only,
+            chat_template: self.chat_template.clone(),
+            decisions_read_strategy: self.decisions_read_strategy.map(Into::into),
+            default_chat_template_kwargs: self.default_chat_template_kwargs.clone(),
+            reasoning_effort_map: self.reasoning_effort_map.clone().unwrap_or_default(),
+            trust_request_chat_template: self.trust_request_chat_template,
+            exclude_tools_when_tool_choice_none: self.exclude_tools_when_tool_choice_none,
+            limit_mm_per_prompt: self.limit_mm_per_prompt.clone(),
+            mm_processor_kwargs: self.mm_processor_kwargs.clone(),
+            chat_template_content_format: self.chat_template_content_format,
+            max_logprobs: self.max_logprobs,
+            api_server_options: self.api_server_options(),
+            fingerprint_mode: self.fingerprint_mode_config(),
+            cors: self.cors_config(),
+            access_log: self.access_log_config(),
+            tls: self.ssl.tls_config(),
+            root_path: self.root_path.clone().filter(|root_path| !root_path.is_empty()),
+            api_keys: self.api_key.clone(),
+            shutdown_timeout: self.shutdown_timeout(),
+            keep_alive_on_engine_death: self.keep_alive_on_engine_death,
+            keep_alive_timeout: self.keep_alive_timeout(),
         }
     }
 
-    /// Build the OpenAI-server config for the managed `serve` path that still
-    /// owns the startup handshake and binds its own HTTP listener.
-    fn into_managed_config(
-        self,
-        listener_mode: HttpListenerMode,
-        grpc_listener_mode: Option<HttpListenerMode>,
-        handshake_address: String,
-        advertised_host: String,
-        topology: &DataParallelTopology,
-        local_input_address: Option<String>,
-        local_output_address: Option<String>,
+    /// Build the engine-core config reaching the engines over `transport_mode`.
+    fn engine_core_config(
+        &self,
+        transport_mode: TransportMode,
+        coordinator_mode: CoordinatorMode,
         manages_engine: bool,
-    ) -> FrontendConfig {
-        let ready_timeout = self.ready_timeout();
-        let shutdown_timeout = self.shutdown_timeout();
-        let keep_alive_timeout = self.keep_alive_timeout();
-        let log_stats_interval = self.log_stats_interval();
-        let api_server_options = self.api_server_options();
-        let fingerprint_mode = self.fingerprint_mode_config();
-        let admission_limits = self.admission_limits();
-        let cors = self.cors_config();
-        let access_log = self.access_log_config();
-        let tls = self.ssl.tls_config();
-        let profiler = self.profiler();
-        let structured_outputs_backend = self.structured_outputs_backend();
-        let ModelFileSources {
-            model,
-            tokenizer,
-            hf_config,
-            skip_tokenizer_init,
-            hf_token,
-        } = self.model_args().file_sources();
-
-        FrontendConfig {
-            server: ServerConfig {
-                model: model.id,
-                revision: model.revision,
-                tokenizer,
-                hf_config,
-                skip_tokenizer_init,
-                hf_token,
-                hf_overrides: self.hf_overrides,
-                generation_config: self.generation_config,
-                override_generation_config: self.override_generation_config,
-                served_model_name: self.served_model_name,
-                listener_mode,
-                grpc_listener_mode,
-                tool_call_parser: self.tool_call_parser,
-                reasoning_parser: self.reasoning_parser,
-                tool_strict_level: self.tool_strict_level,
-                structured_outputs_backend,
-                renderer: self.renderer,
-                language_model_only: self.language_model_only,
-                chat_template: self.chat_template,
-                decisions_read_strategy: self.decisions_read_strategy.map(Into::into),
-                default_chat_template_kwargs: self.default_chat_template_kwargs,
-                reasoning_effort_map: self.reasoning_effort_map.unwrap_or_default(),
-                trust_request_chat_template: self.trust_request_chat_template,
-                exclude_tools_when_tool_choice_none: self.exclude_tools_when_tool_choice_none,
-                limit_mm_per_prompt: self.limit_mm_per_prompt,
-                mm_processor_kwargs: self.mm_processor_kwargs,
-                chat_template_content_format: self.chat_template_content_format,
-                max_logprobs: self.max_logprobs,
-                api_server_options,
-                fingerprint_mode,
-                cors,
-                access_log,
-                tls,
-                root_path: self.root_path.filter(|root_path| !root_path.is_empty()),
-                api_keys: self.api_key,
-                shutdown_timeout,
-                keep_alive_on_engine_death: self.keep_alive_on_engine_death,
-                keep_alive_timeout,
-            },
-            engine_core: EngineCoreConfig {
-                transport_mode: TransportMode::HandshakeOwner {
-                    handshake_address,
-                    advertised_host,
-                    engine_start_index: topology.frontend_engine_start_index(),
-                    engine_count: topology.frontend_engine_count(),
-                    data_parallel_size: topology.data_parallel_size,
-                    ready_timeout,
-                    local_input_address,
-                    local_output_address,
-                },
-                coordinator_mode: CoordinatorMode::MaybeInProc,
-                lora_modules: self.lora_modules,
-                default_mm_loras: self.default_mm_loras,
-                stream_interval: self.stream_interval,
-                admission_limits,
-                disable_log_stats: self.disable_log_stats,
-                log_stats_interval,
-                custom_histogram_buckets: self.custom_histogram_buckets,
-                disable_request_id_randomization: self.disable_request_id_randomization,
-                manages_engine,
-                profiler,
-            },
+    ) -> EngineCoreConfig {
+        EngineCoreConfig {
+            transport_mode,
+            coordinator_mode,
+            lora_modules: self.lora_modules.clone(),
+            default_mm_loras: self.default_mm_loras.clone(),
+            stream_interval: self.stream_interval,
+            admission_limits: self.admission_limits(),
+            disable_log_stats: self.disable_log_stats,
+            log_stats_interval: self.log_stats_interval(),
+            custom_histogram_buckets: self.custom_histogram_buckets.clone(),
+            disable_request_id_randomization: self.disable_request_id_randomization,
+            manages_engine,
+            profiler: self.profiler(),
         }
     }
 
@@ -1266,6 +1254,9 @@ impl SharedRuntimeArgs {
                 Some(limit) => Some(limit),
             },
             max_n_sequences: self.max_n_sequences.unwrap_or(DEFAULT_MAX_N_SEQUENCES),
+            max_completion_prompts: self
+                .max_completion_prompts
+                .unwrap_or(DEFAULT_MAX_COMPLETION_PROMPTS),
         }
     }
 
@@ -1358,6 +1349,21 @@ fn default_stream_interval() -> NonZeroU32 {
 
 fn default_cors_wildcard() -> JsonStringList {
     JsonStringList(vec!["*".to_string()])
+}
+
+/// Python default: `mm_processor_cache_gb: float = Field(default=4, ge=0)`.
+fn default_mm_processor_cache_gb() -> f64 {
+    4.0
+}
+
+/// Python default: `mm_shm_cache_max_object_size_mb: int = Field(default=128,
+/// ge=0)`.
+fn default_mm_shm_cache_max_object_size_mb() -> u64 {
+    128
+}
+
+fn gib_to_bytes(gib: f64) -> usize {
+    (gib * (1u64 << 30) as f64) as usize
 }
 
 fn default_cors_origins() -> JsonStringList {
@@ -1478,7 +1484,15 @@ fn parse_runtime_args_json(value: &str) -> Result<SharedRuntimeArgs, String> {
     // resolves from the environment instead.
     let args: SharedRuntimeArgs =
         from_json_str(value).map_err(|e| format!("invalid JSON arguments: {e}"))?;
+    args.validate_mm_processor_cache()?;
     args.unsupported.check()?;
+    if args.mm_processor_cache_type.is_some() {
+        return Err(
+            "`mm_processor_cache_type` is only supported by managed `vllm-rs serve` mode; \
+             the Python-supervised frontend cannot create the shm object-storage buffer"
+                .to_string(),
+        );
+    }
     Ok(args)
 }
 
@@ -1510,7 +1524,7 @@ impl clap::builder::TypedValueParser for RuntimeArgsJsonParser {
 }
 
 /// Arguments for running the Rust frontend as a Python-bootstrapped worker.
-#[derive(Educe, Clone, Args, PartialEq, Eq)]
+#[derive(Educe, Clone, Args, PartialEq)]
 #[educe(Debug)]
 pub struct FrontendArgs {
     /// Inherited listening socket file descriptor passed by the Python
@@ -1550,24 +1564,39 @@ pub struct FrontendArgs {
 
 impl FrontendArgs {
     /// Convert the CLI arguments into the OpenAI server's runtime config.
+    ///
+    /// The resulting config binds the Python-supplied transport addresses and
+    /// inherits an already open HTTP listener from the supervisor process.
     pub fn into_config(self) -> FrontendConfig {
+        let runtime = &self.runtime;
         let data_parallel_size = self.data_parallel_size.unwrap_or(self.engine_count);
-        self.runtime.into_bootstrapped_config(
-            self.listen_fd,
-            self.grpc_listen_fd,
-            self.input_listener_fd,
-            self.output_listener_fd,
-            self.coordinator_address,
-            self.engine_start_index,
-            self.engine_count,
-            data_parallel_size,
-        )
+        FrontendConfig {
+            server: runtime.server_config(
+                HttpListenerMode::InheritedFd { fd: self.listen_fd },
+                self.grpc_listen_fd.map(|fd| HttpListenerMode::InheritedFd { fd }),
+            ),
+            engine_core: runtime.engine_core_config(
+                TransportMode::Bootstrapped {
+                    input_listener_fd: self.input_listener_fd,
+                    output_listener_fd: self.output_listener_fd,
+                    engine_start_index: self.engine_start_index,
+                    engine_count: self.engine_count,
+                    data_parallel_size,
+                    ready_timeout: runtime.ready_timeout(),
+                },
+                match self.coordinator_address {
+                    Some(address) => CoordinatorMode::External { address },
+                    None => CoordinatorMode::None,
+                },
+                // The engine is launched and supervised by another process.
+                false,
+            ),
+        }
     }
 }
 
-/// Arguments for the managed-engine mode that spawns Python on behalf of the
-/// user.
-#[derive(Educe, Clone, Args, PartialEq, Eq)]
+/// Command-line arguments for `vllm-rs serve`.
+#[derive(Educe, Clone, Args, PartialEq)]
 #[educe(Debug)]
 #[command(override_usage = "vllm-rs serve <MODEL> [OPTIONS] [-- <PYTHON_ARGS>...]")]
 pub struct ServeArgs {
@@ -1584,10 +1613,14 @@ pub struct ServeArgs {
     /// Unix domain socket path. If set, host and port arguments are ignored.
     #[arg(long)]
     pub uds: Option<String>,
-    /// TCP port for the gRPC Inference, Control, and Render services. When not
-    /// set, no gRPC server is started.
+    /// TCP port for the gRPC Inference and Render services, and Control when
+    /// the server drives engine-core. When not set, no gRPC server is started.
     #[arg(long)]
     pub grpc_port: Option<u16>,
+    /// Send token generation to a vllm.Inference gRPC endpoint. Set
+    /// `--max-model-len` to the worker's effective context limit.
+    #[arg(long, requires = "max_model_len", conflicts_with = "headless")]
+    pub remote_generation_url: Option<String>,
 
     /// Flag to print debug information about CLI argument parsing and exit.
     #[educe(Debug(ignore))]
@@ -1608,16 +1641,37 @@ pub struct ServeArgs {
 }
 
 impl ServeArgs {
-    /// Build the OpenAI-server runtime config used after the managed Python
-    /// engine starts.
-    pub fn to_frontend_config(
-        &self,
-        handshake_address: String,
-        topology: &DataParallelTopology,
-    ) -> FrontendConfig {
-        // Prefer IPC sockets for local engine input/output.
-        let (local_input_address, local_output_address) =
-            topology.frontend_local_only().then(frontend_ipc_addresses).unzip();
+    /// Validate that a requested SHM cache has a frontend and a local engine.
+    pub fn check_mm_shm_cache_support(&self) -> Result<(), String> {
+        self.runtime.validate_mm_processor_cache()?;
+        if !self.runtime.mm_shm_cache_enabled() {
+            return Ok(());
+        }
+        if self.headless {
+            return Err(
+                "`--mm-processor-cache-type shm` requires the Rust frontend, which is \
+                 disabled by `--headless`"
+                    .to_string(),
+            );
+        }
+        if self.remote_generation_url.is_some() {
+            return Err(
+                "`--mm-processor-cache-type shm` requires a colocated managed engine, which \
+                 is disabled by `--remote-generation-url`"
+                    .to_string(),
+            );
+        }
+        if self.managed_engine.data_parallel_size_local == Some(0) {
+            return Err(
+                "`--mm-processor-cache-type shm` requires a colocated managed engine, which \
+                 is disabled by `--data-parallel-size-local 0`"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn to_server_config(&self) -> ServerConfig {
         let listener_mode = match &self.uds {
             Some(path) => HttpListenerMode::BindUnix { path: path.clone() },
             None => HttpListenerMode::BindTcp {
@@ -1636,26 +1690,57 @@ impl ServeArgs {
             port,
         });
 
-        self.runtime.clone().into_managed_config(
-            listener_mode,
-            grpc_listener_mode,
-            handshake_address,
-            self.managed_engine.handshake_host.clone(),
-            topology,
-            local_input_address,
-            local_output_address,
+        self.runtime.server_config(listener_mode, grpc_listener_mode)
+    }
+
+    /// The context limit for `--remote-generation-url`. Without an engine to
+    /// resolve `--max-model-len`, the frontend parses it itself, so `auto` is
+    /// rejected.
+    pub(super) fn remote_max_model_len(&self) -> anyhow::Result<NonZeroU32> {
+        self.managed_engine
+            .max_model_len
+            .as_deref()
+            .and_then(parse_human_readable_int)
+            .and_then(|n| u32::try_from(n).ok())
+            .and_then(NonZeroU32::new)
+            .context("remote --max-model-len must be a positive token count")
+    }
+
+    pub(super) fn to_engine_core_config(
+        &self,
+        handshake_address: String,
+        topology: &DataParallelTopology,
+    ) -> EngineCoreConfig {
+        // Prefer IPC sockets for local engine input/output.
+        let (local_input_address, local_output_address) =
+            topology.frontend_local_only().then(frontend_ipc_addresses).unzip();
+        let runtime = &self.runtime;
+
+        runtime.engine_core_config(
+            TransportMode::HandshakeOwner {
+                handshake_address,
+                advertised_host: self.managed_engine.handshake_host.clone(),
+                engine_start_index: topology.frontend_engine_start_index(),
+                engine_count: topology.frontend_engine_count(),
+                data_parallel_size: topology.data_parallel_size,
+                ready_timeout: runtime.ready_timeout(),
+                local_input_address,
+                local_output_address,
+            },
+            CoordinatorMode::MaybeInProc,
             // `--data-parallel-size-local 0` runs the frontend without a local engine.
             self.managed_engine.data_parallel_size_local != Some(0),
         )
     }
 
     /// Build the managed Python-engine spawn configuration with the given
-    /// handshake port.
+    /// handshake port, and the shm cache segment its workers open, if any.
     pub fn to_managed_engine_config(
         &self,
         handshake_port: u16,
         topology: &DataParallelTopology,
         client_handshake_address: Option<String>,
+        mm_cache: Option<&MmCacheConfig>,
     ) -> ManagedEngineConfig {
         let reasoning_parser = effective_engine_reasoning_parser(
             &self.runtime.reasoning_parser,
@@ -1683,6 +1768,20 @@ impl ServeArgs {
             managed_engine
                 .python_args
                 .extend(["--mm-processor-kwargs".to_string(), mm_processor_kwargs]);
+        }
+        // Without a segment, the engine keeps the launcher's
+        // `--mm-processor-cache-gb 0`.
+        if let Some(mm_cache) = mm_cache {
+            managed_engine.python_args.extend([
+                "--mm-processor-cache-type".to_string(),
+                "shm".to_string(),
+                "--mm-processor-cache-gb".to_string(),
+                self.runtime.mm_processor_cache_gb.to_string(),
+                "--mm-shm-cache-max-object-size-mb".to_string(),
+                self.runtime.mm_shm_cache_max_object_size_mb.to_string(),
+                "--mm-shm-cache-buffer-name".to_string(),
+                mm_cache.shm_name.clone(),
+            ]);
         }
         // The engine checks the adapters against the model at startup, as it
         // does under the Python frontend.
