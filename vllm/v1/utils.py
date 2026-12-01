@@ -637,6 +637,34 @@ def run_api_server_worker_proc(
     set_process_title("APIServer", str(server_index))
     decorate_logs()
 
+    # With several API servers over TCP, give each worker its own
+    # SO_REUSEPORT socket on the same address instead of the single socket
+    # inherited from the parent. One shared listening socket is a reuseport
+    # group of size 1, so the kernel does no load balancing and the workers
+    # race on a single accept queue.
+    port = getattr(args, "port", None)
+    if (
+        sock is not None
+        and client_config.get("client_count", 1) > 1
+        and not getattr(args, "uds", None)
+        and port is not None
+    ):
+        from vllm.entrypoints.launchers.launcher import create_server_socket
+
+        try:
+            own_sock = create_server_socket(
+                (getattr(args, "host", None) or "", port), reuse_port=True
+            )
+        except OSError:
+            logger.warning(
+                "Could not create a per-worker listening socket on port %s; "
+                "falling back to the shared socket.",
+                port,
+            )
+        else:
+            sock.close()
+            sock = own_sock
+
     uvloop.run(
         run_server_worker(listen_address, sock, args, client_config, **uvicorn_kwargs)
     )
