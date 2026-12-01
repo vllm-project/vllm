@@ -4,7 +4,6 @@
 //! gRPC `Render` service: engine-free chat rendering, the gRPC
 //! counterpart of the HTTP render API.
 
-use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
@@ -226,7 +225,6 @@ async fn prepare_and_render_chat(
     let media: Vec<pb::MediaItem> = (prepared.generate_request.mm_features.into_iter().flatten())
         .map(|feature| media::feature_to_proto(feature, media_payload))
         .try_collect()?;
-    validate_metadata_payload(&media, media_payload)?;
     // Fail here rather than in Inference.Generate, which rejects the same media.
     media::check_inline_kwargs_size(
         media
@@ -282,34 +280,6 @@ async fn prepare_and_render_chat(
         media,
         generation,
     })
-}
-
-fn validate_metadata_payload(
-    media: &[pb::MediaItem],
-    payload: media::RenderMmPayload,
-) -> Result<(), Status> {
-    if payload != media::RenderMmPayload::Metadata {
-        return Ok(());
-    }
-
-    let mut has_metadata = HashMap::<i32, bool>::new();
-    for item in media {
-        let metadata = matches!(
-            &item.source,
-            Some(pb::media_item::Source::Features(features)) if features.kwargs.is_some()
-        );
-        has_metadata
-            .entry(item.modality)
-            .and_modify(|present| *present |= metadata)
-            .or_insert(metadata);
-    }
-    if has_metadata.values().all(|present| *present) {
-        Ok(())
-    } else {
-        Err(Status::invalid_argument(
-            "mm_payload=METADATA requires metadata for every media modality; render with TENSORS instead",
-        ))
-    }
 }
 
 // ========================================================================================
@@ -637,24 +607,5 @@ mod tests {
                 tonic::Code::InvalidArgument
             );
         }
-    }
-
-    #[test]
-    fn metadata_payload_rejects_a_modality_without_metadata() {
-        let media = [pb::MediaItem {
-            modality: pb::Modality::Image as i32,
-            source: Some(pb::media_item::Source::Features(
-                pb::PreprocessedMediaFeatures {
-                    identifier: "image".to_owned(),
-                    ..Default::default()
-                },
-            )),
-            ..Default::default()
-        }];
-
-        let error = validate_metadata_payload(&media, media::RenderMmPayload::Metadata)
-            .expect_err("metadata is missing");
-        assert_eq!(error.code(), tonic::Code::InvalidArgument);
-        assert!(error.message().contains("requires metadata"));
     }
 }

@@ -216,10 +216,11 @@ output: unspecified and `MM_PAYLOAD_TENSORS` include inline tensors;
 `MM_PAYLOAD_METADATA` puts processor metadata such as `image_grid_thw` in the
 existing MessagePack `kwargs` field, but omits tensors; and `MM_PAYLOAD_NONE`
 retains hashes and placeholder ranges only. `METADATA` is for encode/prefill
-disaggregation and requires metadata for every media modality. JSON
-`mm_payload` and `return_mm_kwargs` do not select the gRPC output mode. Only
-`TENSORS` media can be forwarded directly to `Inference.Generate`; metadata-only
-media needs the consumer-side worker support tracked in #68713 and #66093.
+disaggregation; its `kwargs` is an empty MessagePack map when a modality has
+no CPU-only fields. JSON `mm_payload` and `return_mm_kwargs` do not select the
+gRPC output mode. Only `TENSORS` media can be forwarded directly to
+`Inference.Generate`; metadata-only media needs the consumer-side worker
+support tracked in #68713 and #66093.
 
 `Render.Render` returns the `GenerateRequest` to send to `Inference.Generate`:
 prompt token IDs, the structured-output constraint, reasoning gate,

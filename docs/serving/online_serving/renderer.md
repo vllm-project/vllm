@@ -59,9 +59,9 @@ gRPC output mode. `MM_PAYLOAD_NONE` is useful for routing on the prompt layout;
 its media cannot be forwarded directly to `Inference.Generate` without tensor
 data. `MM_PAYLOAD_METADATA` puts the MessagePack-encoded, `keep_on_cpu` subset
 of each processor item (for example `image_grid_thw`) in the existing
-`PreprocessedMediaFeatures.kwargs` field. It is intended for encode/prefill
-disaggregation, rejects a request with a modality that has no metadata, and
-needs the consumer-side worker support tracked in #68713 and #66093. The
+`PreprocessedMediaFeatures.kwargs` field; it is an empty MessagePack map when
+the model has no such fields. It is intended for encode/prefill disaggregation
+and needs the consumer-side worker support tracked in #68713 and #66093. The
 service rejects unknown enum values. The existing typed `Render.RenderChat`
 RPC keeps its `omit_media_kwargs` boolean unchanged.
 

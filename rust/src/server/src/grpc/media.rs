@@ -163,12 +163,12 @@ pub(super) fn feature_to_proto(
             .data
             .map(|data| crate::mm_wire::encode_kwargs(&data).map_err(Status::internal))
             .transpose()?,
-        RenderMmPayload::Metadata => feature
-            .data
-            .as_ref()
-            .and_then(keep_on_cpu_kwargs)
-            .map(|data| crate::mm_wire::encode_kwargs(&data).map_err(Status::internal))
-            .transpose()?,
+        RenderMmPayload::Metadata => Some(
+            crate::mm_wire::encode_kwargs(
+                &feature.data.as_ref().map_or_else(MmKwargsItem::default, keep_on_cpu_kwargs),
+            )
+            .map_err(Status::internal)?,
+        ),
         RenderMmPayload::None => None,
     };
     let is_embed = match &feature.mm_position.is_embed {
@@ -195,13 +195,12 @@ pub(super) fn feature_to_proto(
     })
 }
 
-fn keep_on_cpu_kwargs(kwargs: &MmKwargsItem) -> Option<MmKwargsItem> {
-    let kwargs: MmKwargsItem = kwargs
+fn keep_on_cpu_kwargs(kwargs: &MmKwargsItem) -> MmKwargsItem {
+    kwargs
         .iter()
         .filter(|(_, elem)| keep_on_cpu(&elem.field))
         .map(|(key, elem)| (key.clone(), elem.clone()))
-        .collect();
-    (!kwargs.is_empty()).then_some(kwargs)
+        .collect()
 }
 
 fn keep_on_cpu(field: &MmField) -> bool {
@@ -339,7 +338,8 @@ mod tests {
     use super::super::convert::json_to_proto_struct;
     use super::*;
     use vllm_engine_core_client::protocol::multimodal::{
-        MmBatchedField, MmField, MmFieldElem, MmFlatField, MmKwargValue, MmSlice, SliceSpec,
+        MmBatchedField, MmField, MmFieldElem, MmFlatField, MmKwargValue, MmSharedField, MmSlice,
+        SliceSpec,
     };
 
     fn preprocessed() -> pb::MediaItem {
@@ -416,6 +416,36 @@ mod tests {
         let metadata = crate::mm_wire::decode_kwargs(metadata.kwargs.as_ref().unwrap()).unwrap();
         assert_eq!(full.len(), 2);
         assert_eq!(metadata.keys().collect::<Vec<_>>(), vec!["image_grid_thw"]);
+    }
+
+    #[test]
+    fn metadata_payload_returns_empty_kwargs_when_no_field_stays_on_cpu() {
+        let mut feature = feature_with_metadata();
+        feature.data.as_mut().unwrap().retain(|_, field| !keep_on_cpu(&field.field));
+
+        let metadata = feature_to_proto(feature, RenderMmPayload::Metadata).unwrap();
+        let metadata = preprocessed_features(&metadata);
+        let kwargs = crate::mm_wire::decode_kwargs(metadata.kwargs.as_ref().unwrap()).unwrap();
+
+        assert!(kwargs.is_empty());
+    }
+
+    #[test]
+    fn keep_on_cpu_reads_each_field_kind() {
+        for field in [
+            MmField::Batched(MmBatchedField { keep_on_cpu: true }),
+            MmField::Flat(MmFlatField {
+                slices: Vec::new(),
+                dim: 0,
+                keep_on_cpu: true,
+            }),
+            MmField::Shared(MmSharedField {
+                batch_size: 1,
+                keep_on_cpu: true,
+            }),
+        ] {
+            assert!(keep_on_cpu(&field), "{field:?}");
+        }
     }
 
     fn preprocessed_features(item: &pb::MediaItem) -> &pb::PreprocessedMediaFeatures {
