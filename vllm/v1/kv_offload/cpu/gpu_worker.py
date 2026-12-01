@@ -922,7 +922,8 @@ class CPUOffloadingWorker(OffloadingWorker):
         t0 = time.monotonic()
         try:
             torch.accelerator.set_device_index(self._device)
-            _relax_stream_capture()
+            if current_platform.is_cuda():
+                _relax_stream_capture()
             for offset, length in region.prefault_ranges(self._prefault_shard):
                 for start in range(offset, offset + length, _PREFAULT_STEP_BYTES):
                     if self._setup_stop.is_set():
