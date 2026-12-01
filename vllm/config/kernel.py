@@ -460,10 +460,10 @@ class KernelConfig:
       MXFP8 with `--all2all-backend deepep_low_latency` or `nixl_ep`, on
       Blackwell; unquantized bf16/fp16 on Hopper)
     - "flashinfer_moe_ep_cutedsl": Use FlashInfer's CuTeDSL MoE-EP
-      mega-kernel with NVFP4 weights on Blackwell (SM100/SM103, where MXFP4
-      checkpoints are requantized at load, or SM107 for NVFP4 checkpoints
-      only), or with block-FP8 (128x128) weights on Hopper; requires expert
-      parallelism and NVSHMEM
+      mega-kernel with NVFP4 or MXFP4 weights on Blackwell (SM100/SM103,
+      where MXFP4 checkpoints are requantized to NVFP4 at load, or SM107,
+      where MXFP4 runs with MXFP8 activations), or with block-FP8 (128x128)
+      or MXFP4 weights on Hopper; requires expert parallelism and NVSHMEM
     - "qwen4_mega_moe": Use vLLM's CuTeDSL MoE megakernel (dispatch, NVFP4
       experts and combine in one backend) for the routed experts of
       Qwen3.8-Flash-Next NVFP4 (hidden size 2560, intermediate size 640, 512

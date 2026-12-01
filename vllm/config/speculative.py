@@ -17,6 +17,7 @@ from vllm.config.kernel import (
     PASSTHROUGH_ALL2ALL_BACKEND,
     SELF_DISPATCHING_MOE_BACKENDS,
     MoEBackend,
+    validate_moe_backend,
 )
 from vllm.config.model import HfOverrides, ModelConfig
 from vllm.config.parallel import ParallelConfig
