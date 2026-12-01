@@ -3108,8 +3108,9 @@ def test_two_token_resumed_prefill_crossing_block_boundary_never_caches_skipped_
 
 def test_rollback_pending_mamba_prefill_checkpoint_restores_pool_and_state():
     """Rolling back a same-step detached checkpoint (e.g. PRIORITY preemption)
-    evicts its hash, frees its block, clears its offload/cache tracking, and
-    preserves same-step protection for another request sharing that hash."""
+    evicts its hash, frees its block, clears its offload/cache tracking on
+    free, and preserves same-step protection for another request sharing that
+    hash."""
     hash_block_size = 16
     mamba_block_size = 64
     manager = make_full_mamba_manager(
@@ -3134,9 +3135,9 @@ def test_rollback_pending_mamba_prefill_checkpoint_restores_pool_and_state():
     assert manager.block_pool.get_cached_block(ckpt_hash, [1]) is None
     assert manager.estimate_cached_tokens(request) == 0
     assert manager.take_mamba_prefill_checkpoints() == ({}, [])
-    assert manager.take_boundary_state_offloads() == {}
 
     manager.free(request)
+    assert manager.take_boundary_state_offloads() == {}
     assert manager.block_pool.get_num_free_blocks() == free_before
     manager.new_step_starts()
 

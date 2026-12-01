@@ -568,7 +568,7 @@ class SingleTypeKVCacheManager(ABC):
         return {}, []
 
     def rollback_pending_prefill_checkpoint(self, request_id: str) -> None:
-        """Evict and free any pending prefill checkpoint for a rolled-back req."""
+        """Evict and free an un-dispatched prefill checkpoint on rollback."""
         return None
 
     def estimate_cached_tokens(self, request_id: str) -> int:
@@ -1975,10 +1975,8 @@ class MambaManager(SingleTypeKVCacheManager):
             # The set of the requests that have been allocated blocks
             self._allocated_block_reqs: set[str] = set()
             # Transient per-allocation prefill plan committed in `allocate_new_blocks`:
-            # request_id -> (prefill_end_tokens, (ckpt_pos, query_offset) | None).
-            self._planned_prefill_steps: dict[
-                str, tuple[int, tuple[int, int] | None]
-            ] = {}
+            # present for prefill chunks, mapping to `(ckpt_pos, query_offset) | None`.
+            self._planned_prefill: dict[str, tuple[int, int] | None] = {}
             # Allocated detached prefill checkpoints awaiting worker dispatch:
             # request_id -> (checkpoint_position, query_offset, checkpoint_block).
             self._pending_checkpoints: dict[str, tuple[int, int, KVCacheBlock]] = {}
@@ -1987,11 +1985,6 @@ class MambaManager(SingleTypeKVCacheManager):
             # `_prefill_block_ends`, never at skipped or mid-block blocks.
             self._last_prefill_end: dict[str, int] = {}
             self._prefill_block_ends: dict[str, set[int]] = {}
-            # Latest detached checkpoint block + hash per request for
-            # `estimate_cached_tokens`.
-            self._last_checkpoint_block: dict[
-                str, tuple[KVCacheBlock, BlockHashWithGroupId]
-            ] = {}
             # Requests that registered their own last-prompt-boundary partial
             # tail (producers). A later CoW hands its private copy to the
             # connector; a request that finishes first hands off this table
@@ -2213,27 +2206,6 @@ class MambaManager(SingleTypeKVCacheManager):
                     self.block_pool.free_blocks([blocks[last_state_block_idx]])
                     blocks[last_state_block_idx] = self._null_block
 
-    @staticmethod
-    def _is_prefill_chunk(
-        query_start: int,
-        query_end: int,
-        prefill_end: int,
-        num_prompt_tokens: int | None,
-    ) -> bool:
-        """Whether `[query_start, query_end)` runs as a multi-token prefill
-        chunk (as opposed to decode, spec-decode verification, or a 1-token
-        prompt tail)."""
-        if query_end <= query_start + 1:
-            return False
-        if prefill_end > 0 and query_start >= prefill_end:
-            return False
-        # A 1-token prompt tail padded with placeholder drafts runs as
-        # spec-decode on the worker, not prefill.
-        return not (
-            num_prompt_tokens is not None
-            and query_start + 1 == num_prompt_tokens == prefill_end
-        )
-
     def _record_prefill_end(self, request_id: str, end: int) -> None:
         self._last_prefill_end[request_id] = max(
             self._last_prefill_end.get(request_id, 0), end
@@ -2250,42 +2222,33 @@ class MambaManager(SingleTypeKVCacheManager):
         num_prompt_tokens: int | None,
         retention_interval: int | None,
     ) -> int:
-        """Select a reusable interior checkpoint position for a prefill chunk,
-        or `0` if none should be exported."""
-        if (
-            not self.has_prefill_checkpoint_blocks
-            or self.prefill_checkpoint_alignment is None
-        ):
+        if not self.has_prefill_checkpoint_blocks:
             return 0
         lookahead = self.block_pool.num_hash_lookahead_tokens
         candidates = [
             get_reusable_prefix_length(
                 num_prompt_tokens if num_prompt_tokens is not None else query_end,
-                num_hash_lookahead_tokens=lookahead,
-                alignment_tokens=self.cache_hit_alignment_tokens,
+                lookahead,
+                self.cache_hit_alignment_tokens,
             )
         ]
         if retention_interval != 0:
-            max_block_end = get_reusable_prefix_length(
-                query_end,
-                num_hash_lookahead_tokens=lookahead,
-                alignment_tokens=self.block_size,
-            )
-            if retention_interval is not None and retention_interval > self.block_size:
-                max_block_end = max_block_end // retention_interval * retention_interval
-            candidates.append(max_block_end)
-
-        best = 0
-        for pos in candidates:
-            if pos > best and is_mamba_prefill_checkpoint_valid(
-                query_start=query_start,
-                query_end=query_end,
-                checkpoint_position=pos,
-                hash_block_size=self.block_pool.hash_block_size,
-                checkpoint_alignment=self.prefill_checkpoint_alignment,
-            ):
-                best = pos
-        return best
+            step = max(retention_interval or self.block_size, self.block_size)
+            candidates.append(get_reusable_prefix_length(query_end, lookahead, step))
+        return max(
+            (
+                pos
+                for pos in candidates
+                if is_mamba_prefill_checkpoint_valid(
+                    query_start,
+                    query_end,
+                    pos,
+                    self.block_pool.hash_block_size,
+                    self.prefill_checkpoint_alignment,
+                )
+            ),
+            default=0,
+        )
 
     def allocate_external_computed_blocks(
         self,
@@ -2374,22 +2337,29 @@ class MambaManager(SingleTypeKVCacheManager):
                 )
                 or request_id in self._partial_hit_reqs
             )
-            is_prefill_chunk = self._is_prefill_chunk(
-                total_computed_tokens, num_tokens, prefill_end, num_prompt_tokens
+            # Multi-token prefill chunk (excludes decode, spec verify, and a
+            # 1-token prompt tail padded with placeholder drafts).
+            is_prefill_chunk = (
+                num_tokens > total_computed_tokens + 1
+                and (prefill_end <= 0 or total_computed_tokens < prefill_end)
+                and not (
+                    num_prompt_tokens is not None
+                    and total_computed_tokens + 1 == num_prompt_tokens == prefill_end
+                )
             )
             checkpoint_position = (
                 self._select_prefill_checkpoint(
-                    query_start=total_computed_tokens,
-                    query_end=num_tokens,
-                    num_prompt_tokens=num_prompt_tokens,
-                    retention_interval=retention_interval,
+                    total_computed_tokens,
+                    num_tokens,
+                    num_prompt_tokens,
+                    retention_interval,
                 )
                 if is_prefill_chunk
                 else 0
             )
             if not apply_admission_cap:
                 if is_prefill_chunk:
-                    planned_ckpt = (
+                    self._planned_prefill[request_id] = (
                         (
                             checkpoint_position,
                             checkpoint_position - total_computed_tokens,
@@ -2397,9 +2367,8 @@ class MambaManager(SingleTypeKVCacheManager):
                         if checkpoint_position > 0
                         else None
                     )
-                    self._planned_prefill_steps[request_id] = (num_tokens, planned_ckpt)
                 else:
-                    self._planned_prefill_steps.pop(request_id, None)
+                    self._planned_prefill.pop(request_id, None)
 
             num_new_blocks = (
                 num_table_new_blocks
@@ -2435,14 +2404,11 @@ class MambaManager(SingleTypeKVCacheManager):
             num_required_blocks = (
                 cdiv(num_tokens, self.block_size) + self.num_speculative_blocks
             )
-            planned_prefill = self._planned_prefill_steps.pop(request_id, None)
-            planned_checkpoint = None
-            if planned_prefill is not None:
-                planned_prefill_end, planned_checkpoint = planned_prefill
-                self._record_prefill_end(request_id, planned_prefill_end)
+            if request_id in self._planned_prefill:
+                self._record_prefill_end(request_id, num_tokens)
+            planned_checkpoint = self._planned_prefill.pop(request_id, None)
             partial_hit = self._partial_hit_reqs.get(request_id)
             has_partial_hit = partial_hit is not None
-            has_checkpoint = planned_checkpoint is not None
             prev_block_len = len(req_blocks)
             blocks_allocated = request_id in self._allocated_block_reqs
 
@@ -2484,7 +2450,9 @@ class MambaManager(SingleTypeKVCacheManager):
                 num_table_new_blocks = 0
 
             num_new_blocks = (
-                num_table_new_blocks + int(has_partial_hit) + int(has_checkpoint)
+                num_table_new_blocks
+                + int(has_partial_hit)
+                + int(planned_checkpoint is not None)
             )
             # `num_required_blocks` might be less than `len(req_blocks)` if blocks are
             # over-allocated at last round.
@@ -2555,41 +2523,29 @@ class MambaManager(SingleTypeKVCacheManager):
     ) -> tuple[dict[str, tuple[int, int]], list[KVCacheBlock]]:
         if not self.prefix_caching or not self._pending_checkpoints:
             return {}, []
-        checkpoints: dict[str, tuple[int, int]] = {}
-        retained: list[KVCacheBlock] = []
-        for req_id, (_, query_offset, block) in self._pending_checkpoints.items():
-            checkpoints[req_id] = (query_offset, block.block_id)
-            retained.append(block)
-        self._pending_checkpoints.clear()
-        return checkpoints, retained
+        pending = self._pending_checkpoints
+        self._pending_checkpoints = {}
+        return (
+            {rid: (off, blk.block_id) for rid, (_, off, blk) in pending.items()},
+            [blk for _, _, blk in pending.values()],
+        )
 
     def rollback_pending_prefill_checkpoint(self, request_id: str) -> None:
-        if not self.prefix_caching:
-            return
-        pending = self._pending_checkpoints.pop(request_id, None)
-        if pending is None:
-            return
-        _, _, block = pending
-        self._last_checkpoint_block.pop(request_id, None)
-        self._pending_boundary_state_offloads = [
-            entry
-            for entry in self._pending_boundary_state_offloads
-            if entry[2] is not block
-        ]
-        self.block_pool._maybe_evict_cached_block(block)
-        self.block_pool.free_blocks([block])
+        if self.prefix_caching and (
+            pending := self._pending_checkpoints.pop(request_id, None)
+        ):
+            self.block_pool._maybe_evict_cached_block(pending[2])
+            self.block_pool.free_blocks([pending[2]])
 
     def estimate_cached_tokens(self, request_id: str) -> int:
         cached = super().estimate_cached_tokens(request_id)
-        if self.prefix_caching and (
-            last_ckpt := self._last_checkpoint_block.get(request_id)
+        if (
+            self.prefix_caching
+            and (tip := self._req_tip.get(request_id)) is not None
+            and self.block_pool.get_cached_block(tip[1], [self.kv_cache_group_id])
+            is not None
         ):
-            ckpt_block, expected_hash = last_ckpt
-            if (
-                ckpt_block.block_hash == expected_hash
-                and ckpt_block.block_hash_num_tokens
-            ):
-                cached = max(cached, ckpt_block.block_hash_num_tokens)
+            return max(cached, tip[0])
         return cached
 
     def _relocate_speculative_block(
@@ -2620,17 +2576,19 @@ class MambaManager(SingleTypeKVCacheManager):
         return self.kv_cache_group_id, source_block, boundary_tokens
 
     def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
+        pending_ckpt = None
         if self.prefix_caching:
             self._allocated_block_reqs.discard(request_id)
             self.last_state_block_idx.pop(request_id, None)
             self._num_retired_blocks.pop(request_id, None)
-            self._planned_prefill_steps.pop(request_id, None)
+            self._planned_prefill.pop(request_id, None)
             self._last_prefill_end.pop(request_id, None)
             self._prefill_block_ends.pop(request_id, None)
-            self._last_checkpoint_block.pop(request_id, None)
             self._producer_partial_tail_reqs.pop(request_id, None)
             self._req_hit.pop(request_id, None)
             self._req_tip.pop(request_id, None)
+            if (pending := self._pending_checkpoints.pop(request_id, None)) is not None:
+                pending_ckpt = pending[2]
             # An offer is only guaranteed to hold committed bytes until the end
             # of the pass that made it. This request's blocks are going back to
             # the pool now, so drop its not-yet-offered hand-offs rather than
@@ -2641,7 +2599,10 @@ class MambaManager(SingleTypeKVCacheManager):
                 for entry in self._pending_boundary_state_offloads
                 if entry[0] != request_id
             ]
-        return super().pop_blocks_for_free(request_id)
+        blocks = super().pop_blocks_for_free(request_id)
+        if pending_ckpt is not None:
+            blocks.append(pending_ckpt)
+        return blocks
 
     def get_num_skipped_tokens(self, num_computed_tokens: int) -> int:
         """Get the number of tokens whose mamba state are not needed anymore. Mamba only
@@ -2650,34 +2611,12 @@ class MambaManager(SingleTypeKVCacheManager):
         """
         return num_computed_tokens - 1
 
-    def _cache_pending_checkpoint(self, request: Request) -> None:
-        pending_ckpt = self._pending_checkpoints.get(request.request_id)
-        if pending_ckpt is None:
-            return
-        checkpoint_position, _, checkpoint_block = pending_ckpt
-        if checkpoint_block.block_hash is not None:
-            return
-        ckpt_hash = self.block_pool.cache_partial_block(
-            request=request,
-            block=checkpoint_block,
-            num_tokens=checkpoint_position,
-            kv_cache_group_id=self.kv_cache_group_id,
-            block_size=self.block_size,
-        )
-        assert ckpt_hash is not None
-        self.cached_blocks_this_step.add(ckpt_hash)
-        self._record_tip(request.request_id, checkpoint_block)
-        self._last_checkpoint_block[request.request_id] = (
-            checkpoint_block,
-            ckpt_hash,
-        )
+    def _record_cached_boundary(self, request_id: str, block: KVCacheBlock) -> None:
+        assert block.block_hash is not None and block.block_hash_num_tokens is not None
+        self.cached_blocks_this_step.add(block.block_hash)
+        self._record_tip(request_id, block)
         self._pending_boundary_state_offloads.append(
-            (
-                request.request_id,
-                self.kv_cache_group_id,
-                checkpoint_block,
-                checkpoint_position,
-            )
+            (request_id, self.kv_cache_group_id, block, block.block_hash_num_tokens)
         )
 
     def cache_blocks(
@@ -2697,7 +2636,20 @@ class MambaManager(SingleTypeKVCacheManager):
         )
         num_cached_blocks_after = self.num_cached_block.get(request.request_id, 0)
         if self.prefix_caching:
-            self._cache_pending_checkpoint(request)
+            if (
+                (pending := self._pending_checkpoints.get(request.request_id))
+                is not None
+                and pending[2].block_hash is None
+                and self.block_pool.cache_partial_block(
+                    request=request,
+                    block=pending[2],
+                    num_tokens=pending[0],
+                    kv_cache_group_id=self.kv_cache_group_id,
+                    block_size=self.block_size,
+                )
+                is not None
+            ):
+                self._record_cached_boundary(request.request_id, pending[2])
             partial_hash = self._cache_partial_tail_block(request, num_tokens)
             if partial_hash is not None:
                 self.cached_blocks_this_step.add(partial_hash)
@@ -2711,21 +2663,10 @@ class MambaManager(SingleTypeKVCacheManager):
                 # no hash and must not be recorded as cached-this-step.
                 if block.is_null or block.block_hash is None:
                     continue
-                self.cached_blocks_this_step.add(block.block_hash)
                 if self.prefix_caching:
-                    self._record_tip(request.request_id, block)
-                    assert block.block_hash_num_tokens is not None
-                    # Offer every retained boundary with its exact block.
-                    # The connector filters against its save window, which may
-                    # extend past the original prompt during resumed prefill.
-                    self._pending_boundary_state_offloads.append(
-                        (
-                            request.request_id,
-                            self.kv_cache_group_id,
-                            block,
-                            block.block_hash_num_tokens,
-                        )
-                    )
+                    self._record_cached_boundary(request.request_id, block)
+                else:
+                    self.cached_blocks_this_step.add(block.block_hash)
 
     def _decode_resume_block_idx(
         self, request_id: str, processed_tokens: int, num_prompt_tokens: int
@@ -2845,7 +2786,7 @@ class MambaManager(SingleTypeKVCacheManager):
     def new_step_starts(self) -> None:
         self.cached_blocks_this_step.clear()
         if self.prefix_caching:
-            self._planned_prefill_steps.clear()
+            self._planned_prefill.clear()
             if self._pending_checkpoints:
                 # Direct KVCacheManager callers that do not drain checkpoints
                 # through Scheduler still release detached checkpoint refs on
