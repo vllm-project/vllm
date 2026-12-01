@@ -282,10 +282,9 @@ def indexer_k_quant_and_cache_triton(
     )
 
 
-# Sizes change with every prefill chunk; specializing them recompiles mid-serving.
-@triton.jit(
-    do_not_specialize=["num_tokens", "num_batches", "block_table_width", "num_blocks"]
-)
+# Token and batch counts change with every prefill chunk; specializing them
+# recompiles mid-serving.
+@triton.jit(do_not_specialize=["num_tokens", "num_batches"])
 def _cp_gather_indexer_quant_cache_kernel(
     kv_cache_ptr,  # [n_blks,blk_size//tile_blk,head_dim//16B,tile_blk,16B]
     # [n_blks, blk_size, head_dim]
@@ -368,7 +367,7 @@ def _cp_gather_indexer_quant_cache_kernel(
     tl.store(dst_k_ptr + offset, val, mask=valid_block)
 
 
-@triton.jit(do_not_specialize=["num_batches", "block_table_width", "num_blocks"])
+@triton.jit(do_not_specialize=["num_batches"])
 def _cp_gather_indexer_quant_cache_gfx950_kernel(
     kv_cache_ptr,  # [n_blks,blk_size//tile_blk,head_dim//16B,tile_blk,16B]
     # [n_blks, blk_size, head_dim]
@@ -387,8 +386,8 @@ def _cp_gather_indexer_quant_cache_gfx950_kernel(
     BLOCK_TILE_SIZE: tl.constexpr,
     HEAD_TILE_SIZE: tl.constexpr,
     num_batches,
-    block_table_width,
-    num_blocks,
+    BLOCK_TABLE_WIDTH: tl.constexpr,
+    NUM_BLOCKS: tl.constexpr,
 ):
     tid = tl.program_id(0)
     offset = tl.arange(0, HEAD_DIM)
@@ -406,7 +405,7 @@ def _cp_gather_indexer_quant_cache_gfx950_kernel(
     valid_block_table = (
         valid_token
         & (block_table_id >= 0)
-        & (block_table_id < block_table_width)
+        & (block_table_id < BLOCK_TABLE_WIDTH)
         & (block_offset >= 0)
         & (block_offset < block_size)
     )
@@ -415,7 +414,7 @@ def _cp_gather_indexer_quant_cache_gfx950_kernel(
     block_id = tl.load(
         block_table_ptr + block_table_offset, mask=valid_block_table, other=-1
     )
-    valid_block = valid_block_table & (block_id >= 0) & (block_id < num_blocks)
+    valid_block = valid_block_table & (block_id >= 0) & (block_id < NUM_BLOCKS)
     # The packed KV layout makes per-block strides large
     # enough that block_id * stride can exceed 32-bit range.
     safe_block_id = tl.where(valid_block, block_id, 0).to(tl.int64)
