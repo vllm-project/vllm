@@ -1284,32 +1284,19 @@ impl MultimodalModelInfo {
         let vision_context = self.vision_preprocessing_context(prompt_token_ids, max_model_len);
         let fetched = self.fetch_raw_media(media_parts, mm_cache).await?;
 
-        let (images, videos, audios) = tokio::try_join!(
-            async {
-                if fetched.images.is_empty() {
-                    Ok(None)
-                } else {
-                    self.prepare_images(fetched.images, model_dtype, vision_context, mm_cache)
-                        .await
-                        .map(Some)
-                }
-            },
-            async {
-                if fetched.videos.is_empty() {
-                    Ok(None)
-                } else {
-                    self.prepare_videos_raw(fetched.videos, model_dtype, mm_cache).await.map(Some)
-                }
-            },
-            async {
-                if fetched.audios.is_empty() {
-                    Ok(None)
-                } else {
-                    self.prepare_audios_raw(fetched.audios, mm_cache).await.map(Some)
-                }
-            },
-        )?;
-        let prepared: Vec<_> = [images, videos, audios].into_iter().flatten().collect();
+        let mut prepared = Vec::new();
+        if !fetched.images.is_empty() {
+            prepared.push(
+                self.prepare_images(fetched.images, model_dtype, vision_context, mm_cache)
+                    .await?,
+            );
+        }
+        if !fetched.videos.is_empty() {
+            prepared.push(self.prepare_videos_raw(fetched.videos, model_dtype, mm_cache).await?);
+        }
+        if !fetched.audios.is_empty() {
+            prepared.push(self.prepare_audios_raw(fetched.audios, mm_cache).await?);
+        }
 
         let mut ranges = expand_prompt_token_ids(prompt_token_ids, &prepared)?;
 
