@@ -1326,7 +1326,7 @@ def combine_kv_cache_configs(
         for i, group in enumerate(stage_configs[0].kv_cache_groups)
     ]
     parallel_config = vllm_config.parallel_config
-    kv_cache_config = replace(
+    return replace(
         stage_configs[0],
         kv_cache_tensors=[],
         kv_cache_groups=groups,
@@ -1348,12 +1348,12 @@ def combine_kv_cache_configs(
                 for layers, config in stages.items()
             ),
         ),
+        # Every worker receives the scheduler's new_block_ids_to_zero.
+        needs_kv_cache_zeroing=any(
+            config.has_mamba_layers or config.has_mixed_precision_kv_cache
+            for config in stage_configs
+        ),
     )
-    # Every worker receives the scheduler's new_block_ids_to_zero.
-    kv_cache_config.needs_kv_cache_zeroing = any(
-        config.needs_kv_cache_zeroing for config in stage_configs
-    )
-    return kv_cache_config
 
 
 def get_kv_cache_config(

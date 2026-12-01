@@ -891,28 +891,19 @@ class KVCacheConfig:
     pipeline: KVCachePipeline | None = field(default=None, compare=False, repr=False)
     """The whole model's KV cache, set by the engine core's planning."""
 
-    needs_kv_cache_zeroing: bool = field(init=False)
-    """Whether newly allocated attention blocks must be zeroed before use.
-
-    Resolved for the whole model from every stage's layers.
-    """
-
-    def __post_init__(self) -> None:
-        self.needs_kv_cache_zeroing = (
-            self.has_mamba_layers or self.has_mixed_precision_kv_cache
-        )
+    needs_kv_cache_zeroing: bool = False
+    """Whether newly allocated attention blocks must be zeroed before use,
+    resolved by planning across every pipeline stage."""
 
     def for_stage(self, stage: int) -> KVCacheConfig:
         """The configuration of the workers of pipeline stage `stage`."""
         assert self.pipeline is not None
         kv_cache_stage = self.pipeline.stages[stage]
-        config = replace(
+        return replace(
             self,
             kv_cache_tensors=list(kv_cache_stage.kv_cache_tensors),
             kv_cache_groups=self.pipeline.stage_groups(kv_cache_stage),
         )
-        config.needs_kv_cache_zeroing = self.needs_kv_cache_zeroing
-        return config
 
     def for_workers(self, worker_layers: Iterable[Iterable[str]]) -> list[KVCacheConfig]:
         """The configuration of each worker, given the layers it holds."""
