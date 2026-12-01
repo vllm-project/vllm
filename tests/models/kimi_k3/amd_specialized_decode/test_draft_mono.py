@@ -7,6 +7,8 @@ shapes (intermediate 14336 / 8): compile-only on one GPU, then eight GPUs: every
 width up to MAX_S, the ranks agreeing bitwise, and a CUDA graph of a five-layer
 chain replayed bit-identically."""
 
+import importlib.util
+import sys
 import time
 
 import pytest
@@ -38,6 +40,10 @@ def _on_gfx950() -> bool:
 
 needs_gfx950 = pytest.mark.skipif(
     not _on_gfx950(), reason="the draft monokernels need gfx950 (MI355X)"
+)
+needs_ll_allreduce = pytest.mark.skipif(
+    importlib.util.find_spec("vllm.models.kimi_k3.amd.ops.ll_allreduce") is None,
+    reason="the persistent Markov launch needs ops/ll_allreduce.py",
 )
 
 
@@ -535,6 +541,7 @@ def _markov_bench_worker(monkeypatch, tp_size, pp_size, rank, distributed_init_p
 
 
 @needs_gfx950
+@needs_ll_allreduce
 @multi_gpu_test(num_gpus=8)
 def test_markov_tp8_tokens_equal_the_stock_lever(monkeypatch: pytest.MonkeyPatch) -> None:
     """The persistent Markov launch samples the stock lever's (MARKOV +
@@ -544,12 +551,31 @@ def test_markov_tp8_tokens_equal_the_stock_lever(monkeypatch: pytest.MonkeyPatch
 
 
 @needs_gfx950
+@needs_ll_allreduce
 @multi_gpu_test(num_gpus=8)
 @pytest.mark.skipif(
     __import__("os").environ.get("DMONO_BENCH") != "1", reason="DMONO_BENCH=1 only"
 )
 def test_markov_tp8_bench(monkeypatch: pytest.MonkeyPatch) -> None:
     multi_process_parallel(monkeypatch, 8, 1, _markov_bench_worker)
+
+
+def test_setup_markov_without_the_markov_module(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Where ``draft/markov.py`` cannot be imported, ``setup_markov`` keeps the
+    stock lever's sampling, the Markov launch off or on."""
+    from vllm.models.kimi_k3.amd.specialized_decode import draft
+    from vllm.models.kimi_k3.amd.specialized_decode.draft import runtime
+
+    monkeypatch.setitem(sys.modules, f"{draft.__name__}.markov", None)
+    monkeypatch.delattr(draft, "markov", raising=False)
+    monkeypatch.setenv(runtime.MARKOV_ENV, "0")
+    assert runtime.DraftMono.setup_markov(None, None) == f"{runtime.MARKOV_ENV} not 1"
+    monkeypatch.setenv(runtime.MARKOV_ENV, "1")
+    why = runtime.DraftMono.setup_markov(None, None)
+    assert why.startswith("no persistent Markov launch here")
+
 
 @ray.remote(num_gpus=1, max_calls=1)
 def _bench_worker(
