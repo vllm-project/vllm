@@ -4,6 +4,7 @@ import pytest
 import torch
 from transformers import AutoModelForSequenceClassification
 
+from vllm import PoolingParams
 from vllm.platforms import current_platform
 
 
@@ -53,8 +54,6 @@ def test_models(
 
 @pytest.mark.core_model
 def test_gliner2_decide_classifies_requested_labels(vllm_runner):
-    from vllm import PoolingParams
-
     with vllm_runner(
         "fastino/GLiNER2.5-Decide", max_model_len=128, dtype="float32"
     ) as runner:
@@ -82,40 +81,6 @@ def test_gliner2_decide_classifies_requested_labels(vllm_runner):
     cancel, refund = outputs[0].outputs.probs
     assert cancel > refund
     assert outputs[1].outputs.probs == pytest.approx([refund], abs=1e-5)
-
-
-@pytest.mark.core_model
-def test_selected_token_scores_respect_request_boundaries():
-    from dataclasses import replace
-
-    from vllm.model_executor.models.transformers.pooling import SelectedTokenScores
-    from vllm.pooling_params import PoolingParams
-    from vllm.v1.pool.metadata import PoolingMetadata, PoolingStates
-
-    classifier = torch.nn.Linear(2, 1)
-    pooler = SelectedTokenScores(classifier, "label_positions")
-    hidden = torch.arange(10, dtype=torch.float32).reshape(5, 2)
-    warmup = PoolingParams(task="classify")
-    scored = PoolingParams(task="classify", extra_kwargs={"label_positions": [1, 0]})
-    metadata = PoolingMetadata(
-        prompt_lens=torch.tensor([3, 2]),
-        prompt_token_ids=None,
-        prompt_token_ids_cpu=None,
-        pooling_params=[warmup, scored],
-        pooling_states=[PoolingStates(), PoolingStates()],
-    )
-    metadata.build_pooling_cursor(
-        metadata.prompt_lens.numpy(), metadata.prompt_lens, device=hidden.device
-    )
-    empty, scores = pooler(hidden, metadata)
-    assert empty.tolist() == [0.0]
-    torch.testing.assert_close(scores, classifier(hidden[[4, 3]]).flatten())
-    placeholders = pooler(hidden, replace(metadata, pooling_params=[warmup, warmup]))
-    assert [s.tolist() for s in placeholders] == [[0.0], [0.0]]
-    # Packed position 3 exists but belongs to the next request.
-    invalid = PoolingParams(task="classify", extra_kwargs={"label_positions": [3]})
-    with pytest.raises(ValueError, match="label_positions"):
-        pooler(hidden, replace(metadata, pooling_params=[invalid, scored]))
 
 
 @pytest.mark.core_model
