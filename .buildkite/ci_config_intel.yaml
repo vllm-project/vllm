@@ -25,3 +25,4 @@ registries: public.ecr.aws/q9t5s3a7
 repositories:
   main: "vllm-ci-test-repo"
   premerge: "vllm-ci-test-repo"
+# a1296 canary: probe step registration in .buildkite/intel_jobs/campaign_a1296.yaml
