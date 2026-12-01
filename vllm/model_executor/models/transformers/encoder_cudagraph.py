@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, cast
 import torch
 from PIL import Image
 
+from vllm.logger import init_logger
 from vllm.model_executor.models.interfaces import SupportsEncoderCudaGraph
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFlatField, MultiModalKwargsItem
@@ -29,6 +30,8 @@ if TYPE_CHECKING:
 
     from .multimodal import MultiModalProcessingInfo
 
+logger = init_logger(__name__)
+
 NUM_TILES_KEY = "num_image_patches"
 
 
@@ -43,8 +46,8 @@ class TileLayout:
 
 class EncoderCudaGraphMixin(SupportsEncoderCudaGraph):
     """Captures `get_image_features` for models whose image fields all hold one row
-    per tile, and whose tiles each become `tokens_per_tile` tokens. Any other layout
-    is rejected when the graphs are configured. The fields are those of a dummy image,
+    per tile, and whose tiles each become `tokens_per_tile` tokens. Other layouts run
+    eagerly, with a warning. The fields are those of a dummy image,
     so one only some images have (e.g. a `pixel_attention_mask` that isn't all ones)
     is ignored by the graphs.
 
@@ -65,7 +68,7 @@ class EncoderCudaGraphMixin(SupportsEncoderCudaGraph):
         def _process_image_input(self, **kwargs) -> list[torch.Tensor] | None: ...
 
     @cached_property
-    def _tile_layout(self) -> TileLayout:
+    def _maybe_tile_layout(self) -> TileLayout | None:
         processor = MULTIMODAL_REGISTRY.create_processor(self.model_config)
         info = cast("MultiModalProcessingInfo", processor.info)
         size = info.get_image_size_with_most_features()
@@ -87,19 +90,29 @@ class EncoderCudaGraphMixin(SupportsEncoderCudaGraph):
             tokens.append(result["mm_placeholders"]["image"][0].get_num_embeds())
         tiles = [int(cast(torch.Tensor, item[NUM_TILES_KEY].data)) for item in items]
 
-        unsupported = f"Encoder CUDA graphs do not support {self.config.model_type}"
+        model_type = self.config.model_type
         tokens_per_tile = tokens[0] // tiles[0]
         if tokens != [n * tokens_per_tile for n in tiles]:
-            raise ValueError(
-                f"{unsupported}: its images do not have a constant number of tokens "
-                f"per tile ({tokens} tokens from {tiles} tiles)."
+            logger.warning(
+                "Encoder CUDA graphs are disabled because %s images do not have a "
+                "constant number of tokens per tile (%s tokens from %s tiles).",
+                model_type,
+                tokens,
+                tiles,
             )
+            return None
         dims = {}
         for key, elem in items[0].items():
             if key == NUM_TILES_KEY:
                 continue
             if not isinstance(elem.field, MultiModalFlatField):
-                raise ValueError(f"{unsupported}: `{key}` is not split into tiles.")
+                logger.warning(
+                    "Encoder CUDA graphs are disabled because %s images have a "
+                    "`%s` that is not split into tiles.",
+                    model_type,
+                    key,
+                )
+                return None
             dims[key] = elem.field.dim
         templates = {
             key: cast(torch.Tensor, items[0][key].data).movedim(dim, 0)[:1]
@@ -107,9 +120,17 @@ class EncoderCudaGraphMixin(SupportsEncoderCudaGraph):
         }
         return TileLayout(dims, templates, tokens_per_tile)
 
+    @property
+    def _tile_layout(self) -> TileLayout:
+        assert (layout := self._maybe_tile_layout) is not None
+        return layout
+
     def get_encoder_cudagraph_config(self) -> EncoderCudaGraphConfig:
-        layout = self._tile_layout
         hidden_size = self.text_config.hidden_size * (1 + self.deepstack_num_levels)
+        if (layout := self._maybe_tile_layout) is None:
+            return EncoderCudaGraphConfig(
+                modalities=[], buffer_keys=[], out_hidden_size=hidden_size
+            )
         # Budget in whole tiles, so that batches fit without padding
         tiles = EncoderCudaGraphPathConfig(min_token_budget=layout.tokens_per_tile)
         return EncoderCudaGraphConfig(
@@ -126,7 +147,8 @@ class EncoderCudaGraphMixin(SupportsEncoderCudaGraph):
             vllm_config.scheduler_config.max_num_batched_tokens,
             vllm_config.model_config.max_model_len,
         )
-        return self._tile_layout.tokens_per_tile, max_budget
+        layout = self._maybe_tile_layout
+        return (layout.tokens_per_tile if layout else max_budget), max_budget
 
     def get_encoder_cudagraph_item_specs(
         self, mm_kwargs: dict[str, Any]
