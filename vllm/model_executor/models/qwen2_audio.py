@@ -30,10 +30,9 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from transformers import BatchFeature
-from transformers.modeling_outputs import BaseModelOutput
+from transformers.activations import ACT2FN
 from transformers.models.qwen2_audio import (
     Qwen2AudioConfig,
-    Qwen2AudioEncoder,
     Qwen2AudioProcessor,
 )
 from transformers.models.whisper import WhisperFeatureExtractor
@@ -61,17 +60,13 @@ from vllm.multimodal.processing import (
     PromptReplacement,
     PromptUpdate,
 )
+from vllm.model_executor.layers.attention import MMEncoderAttention
 from vllm.multimodal.processing.processor import HFMultiModalInputs
 from vllm.sequence import IntermediateTensors
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 
 from .interfaces import MultiModalEmbeddings, SupportsMultiModal, SupportsPP
-from .mm_encoder_bucketing import (
-    EncoderBucketingSpec,
-    install_encoder_bucketing,
-    register_forward_shim,
-)
 from .utils import AutoWeightsLoader, init_vllm_registered_model, maybe_prefix
 
 
@@ -113,70 +108,286 @@ class Qwen2AudioEmbeddingInputs(TensorSchema):
 Qwen2AudioInputs: TypeAlias = Qwen2AudioFeatureInputs | Qwen2AudioEmbeddingInputs
 
 
-class Qwen2AudioBucketingSpec(EncoderBucketingSpec):
-    """Bucketing semantics for Qwen2-Audio's padded mel encoder.
-
-    Length is the number of valid mel frames; both time-varying fields crop on
-    the mel time axis. The encoder is mask-aware, so the crop is content-exact.
-    """
-
-    frames_per_second = 100  # mel frames per second (WhisperFeatureExtractor)
-    context_margin = 4  # conv receptive field (conv1 k3 s1 + conv2 k3 s2)
-
-    def item_lengths(
-        self, mm_kwargs_batch: Mapping[str, torch.Tensor]
-    ) -> list[int] | None:
-        feature_attention_mask = mm_kwargs_batch.get("feature_attention_mask")
-        if feature_attention_mask is None:
-            return None
-        return feature_attention_mask.sum(-1).tolist()
-
-    def padded_time(self, mm_kwargs_batch: Mapping[str, torch.Tensor]) -> int:
-        input_features = mm_kwargs_batch.get("input_features")
-        return int(input_features.shape[-1]) if input_features is not None else 0
-
-    def crop(
-        self,
-        mm_kwargs_batch: Mapping[str, torch.Tensor],
-        indices: list[int],
-        rung: int,
-    ) -> dict[str, torch.Tensor]:
-        input_features = mm_kwargs_batch["input_features"]
-        feature_attention_mask = mm_kwargs_batch["feature_attention_mask"]
-        rows = torch.tensor(indices, dtype=torch.long, device=input_features.device)
-        return {
-            "input_features": input_features[rows, :, :rung],
-            "feature_attention_mask": feature_attention_mask[rows, :rung],
-        }
+# === Packed varlen helpers === #
+# The encoder runs over exactly the audio the batch contains: valid frames are
+# packed into one sequence, attention is bounded per item by `cu_seqlens`, and
+# the convs see zero gaps instead of padding. These helpers are local to this
+# model; extract them when another audio encoder needs the same path.
 
 
-def _qwen2audio_varlen_shim(
-    module: nn.Module,
+def _as_lengths(
+    lengths: Sequence[int] | torch.Tensor, device: torch.device
+) -> torch.Tensor:
+    if isinstance(lengths, torch.Tensor):
+        return lengths.to(device=device, dtype=torch.long)
+    return torch.tensor(list(lengths), dtype=torch.long, device=device)
+
+
+def _valid_rows(
+    lengths: Sequence[int] | torch.Tensor,
+    time_extent: int,
+    device: torch.device,
+) -> torch.Tensor:
+    """Flat row indices of the valid prefix of a ``[items, time_extent]`` layout."""
+    lengths = _as_lengths(lengths, device)
+    mask = torch.arange(time_extent, device=device).unsqueeze(0) < lengths.unsqueeze(1)
+    return mask.flatten().nonzero().squeeze(1)
+
+
+def lengths_to_cu_seqlens(
+    lengths: Sequence[int] | torch.Tensor, device: torch.device
+) -> torch.Tensor:
+    """Return the int32 cumulative offsets of ``lengths``."""
+    lengths = _as_lengths(lengths, device).to(torch.int32)
+    # `cumsum` of an integer tensor returns int64, so cast the concatenation.
+    return torch.cat([lengths.new_zeros(1), lengths.cumsum(0)]).to(torch.int32)
+
+
+def packed_position_ids(
+    lengths: Sequence[int] | torch.Tensor,
+    time_extent: int,
+    device: torch.device,
+) -> torch.Tensor:
+    """Position of every valid token, restarted at 0 for each item."""
+    lengths = _as_lengths(lengths, device)
+    positions = torch.arange(time_extent, device=device).unsqueeze(0)
+    return positions.expand(lengths.numel(), -1).flatten()[
+        _valid_rows(lengths, time_extent, device)
+    ]
+
+
+def pack_conv_frames(
     input_features: torch.Tensor,
-    attention_mask: torch.Tensor | None = None,
-    **kwargs: object,
-) -> object:
-    """Mirror `Qwen2AudioEncoder.forward` minus its fixed-length assumption.
+    lengths: Sequence[int] | torch.Tensor,
+    *,
+    stride: int,
+    halo: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, list[int]]:
+    """Pack a padded batch for a strided conv front end.
 
-    Positional embeddings are sliced to the input length so a rung indexes only
-    the leading positions; for a full-length input the result is identical.
+    Items are concatenated with zero gaps. Each gap is at least ``halo + 1``
+    frames and is widened until the next item starts on a multiple of
+    ``stride``, so the strided conv grid keeps one phase per item. The frame
+    right after an item is kept (the strided conv reads one position past the
+    item, exactly as it does in the padded batch); every other gap frame is
+    zeroed. The gaps then reproduce the per-item zero padding of the padded
+    batch.
+
+    Assumes a front end of ``kernel_size=3, padding=1`` convs whose last conv
+    has ``stride``. The caller runs the first conv over the packed frames,
+    multiplies its output by ``frame_mask``, then runs the strided conv.
+
+    Returns:
+        frames: ``[num_mel_bins, total_frames]`` packed frames.
+        frame_mask: ``[total_frames]`` 1 for frames the first conv must keep.
+        keep: indices into the strided conv output holding the valid tokens.
+        token_lengths: per-item valid token count after the strided conv.
     """
-    x = F.gelu(module.conv1(input_features))
-    x = F.gelu(module.conv2(x)).permute(0, 2, 1)
-    x = x + module.embed_positions.weight[: x.size(1)]
-    for layer in module.layers:
-        x = layer(x, attention_mask, **kwargs)
-    x = x.permute(0, 2, 1)
-    x = module.avg_pooler(x)
-    x = x.permute(0, 2, 1)
-    x = module.layer_norm(x)
-    return BaseModelOutput(last_hidden_state=x)
+    if isinstance(lengths, torch.Tensor):
+        lengths = lengths.tolist()
+    lengths = [int(length) for length in lengths]
+
+    min_gap = halo + 1
+    starts: list[int] = []
+    cursor = 0
+    for length in lengths:
+        starts.append(cursor)
+        cursor += length
+        gap = (-cursor) % stride
+        while gap < min_gap:
+            gap += stride
+        cursor += gap
+
+    frames = input_features.new_zeros((input_features.size(1), cursor))
+    frame_mask = torch.zeros(
+        cursor, dtype=input_features.dtype, device=input_features.device
+    )
+    keep: list[int] = []
+    token_lengths: list[int] = []
+    for index, (start, length) in enumerate(zip(starts, lengths)):
+        if length > 0:
+            frames[:, start : start + length] = input_features[index, :, :length]
+            frame_mask[start : start + length + 1] = 1.0
+        tokens = (length - 1) // stride + 1 if length > 0 else 0
+        token_lengths.append(tokens)
+        keep.extend(range(start // stride, start // stride + tokens))
+
+    keep_index = torch.tensor(keep, dtype=torch.long, device=input_features.device)
+    return frames, frame_mask, keep_index, token_lengths
 
 
-register_forward_shim("Qwen2AudioEncoder", _qwen2audio_varlen_shim)
+def unpack_hidden_states(
+    packed: torch.Tensor,
+    lengths: Sequence[int] | torch.Tensor,
+    time_extent: int,
+) -> torch.Tensor:
+    """Scatter ``[sum(lengths), hidden]`` back to a zero-padded ``[items, time]``."""
+    lengths = _as_lengths(lengths, packed.device)
+    index = _valid_rows(lengths, time_extent, packed.device)
+    num_items = lengths.numel()
+    flat = packed.new_zeros((num_items * time_extent, packed.size(-1)))
+    flat.index_copy_(0, index, packed)
+    return flat.view(num_items, time_extent, packed.size(-1))
 
 
 # === Audio Encoder === #
+
+
+class Qwen2AudioAttention(nn.Module):
+    """Self-attention over packed tokens; weights match the checkpoint layout."""
+
+    def __init__(self, config: Qwen2AudioConfig) -> None:
+        super().__init__()
+        embed_dim = config.d_model
+        self.num_heads = config.encoder_attention_heads
+        self.head_dim = embed_dim // self.num_heads
+        self.scaling = self.head_dim**-0.5
+        if self.head_dim * self.num_heads != embed_dim:
+            raise ValueError(
+                f"embed_dim must be divisible by num_heads "
+                f"(got embed_dim={embed_dim}, num_heads={self.num_heads})"
+            )
+        self.k_proj = nn.Linear(embed_dim, embed_dim, bias=False)
+        self.v_proj = nn.Linear(embed_dim, embed_dim)
+        self.q_proj = nn.Linear(embed_dim, embed_dim)
+        self.out_proj = nn.Linear(embed_dim, embed_dim)
+        self.attn = MMEncoderAttention(
+            num_heads=self.num_heads,
+            head_size=self.head_dim,
+            # The query is pre-scaled below, like the reference encoder.
+            scale=1.0,
+        )
+
+    def forward(
+        self, hidden_states: torch.Tensor, cu_seqlens: torch.Tensor
+    ) -> torch.Tensor:
+        query = self.q_proj(hidden_states) * self.scaling
+        key = self.k_proj(hidden_states)
+        value = self.v_proj(hidden_states)
+        num_tokens = hidden_states.size(0)
+        max_seqlen = (cu_seqlens[1:] - cu_seqlens[:-1]).max()
+        attn_output = self.attn(
+            query.reshape(1, num_tokens, -1),
+            key.reshape(1, num_tokens, -1),
+            value.reshape(1, num_tokens, -1),
+            cu_seqlens=cu_seqlens,
+            max_seqlen=max_seqlen,
+        )
+        return self.out_proj(attn_output.reshape(num_tokens, -1))
+
+
+class Qwen2AudioEncoderLayer(nn.Module):
+    def __init__(self, config: Qwen2AudioConfig) -> None:
+        super().__init__()
+        embed_dim = config.d_model
+        self.self_attn = Qwen2AudioAttention(config)
+        self.self_attn_layer_norm = nn.LayerNorm(embed_dim)
+        self.activation_fn = ACT2FN[config.activation_function]
+        self.fc1 = nn.Linear(embed_dim, config.encoder_ffn_dim)
+        self.fc2 = nn.Linear(config.encoder_ffn_dim, embed_dim)
+        self.final_layer_norm = nn.LayerNorm(embed_dim)
+
+    def forward(
+        self, hidden_states: torch.Tensor, cu_seqlens: torch.Tensor
+    ) -> torch.Tensor:
+        residual = hidden_states
+        hidden_states = self.self_attn_layer_norm(hidden_states)
+        hidden_states = residual + self.self_attn(hidden_states, cu_seqlens)
+
+        residual = hidden_states
+        hidden_states = self.final_layer_norm(hidden_states)
+        hidden_states = self.activation_fn(self.fc1(hidden_states))
+        hidden_states = residual + self.fc2(hidden_states)
+
+        if hidden_states.dtype == torch.float16:
+            clamp_value = torch.finfo(hidden_states.dtype).max - 1000
+            hidden_states = torch.clamp(
+                hidden_states, min=-clamp_value, max=clamp_value
+            )
+        return hidden_states
+
+
+class Qwen2AudioEncoder(nn.Module):
+    """Qwen2-Audio audio tower that runs the batch as one packed sequence.
+
+    The checkpoint layout matches `transformers`' `Qwen2AudioEncoder`; only the
+    forward differs: valid frames are packed into a single sequence and
+    attention is bounded per item by `cu_seqlens`, so padded frames are never
+    computed past the longest valid clip.
+    """
+
+    def __init__(self, config: Qwen2AudioConfig) -> None:
+        super().__init__()
+        self.embed_dim = config.d_model
+        self.max_source_positions = config.max_source_positions
+        self.conv1 = nn.Conv1d(
+            config.num_mel_bins, self.embed_dim, kernel_size=3, padding=1
+        )
+        self.conv2 = nn.Conv1d(
+            self.embed_dim, self.embed_dim, kernel_size=3, stride=2, padding=1
+        )
+        self.embed_positions = nn.Embedding(self.max_source_positions, self.embed_dim)
+        self.layers = nn.ModuleList(
+            Qwen2AudioEncoderLayer(config) for _ in range(config.encoder_layers)
+        )
+        self.avg_pooler = nn.AvgPool1d(2, stride=2)
+        self.layer_norm = nn.LayerNorm(self.embed_dim)
+
+    def forward(
+        self, input_features: torch.Tensor, lengths: torch.Tensor
+    ) -> torch.Tensor:
+        lengths = torch.as_tensor(
+            lengths, dtype=torch.long, device=input_features.device
+        )
+        input_features = input_features.to(self.conv1.weight.dtype)
+        with gpu_sync_allowed():
+            length_list = lengths.tolist()
+        if not length_list or max(length_list) <= 0:
+            return input_features.new_empty((0, self.embed_dim))
+
+        # Pack the valid mel frames with zero gaps so the convolutions run once
+        # over exactly the audio the batch contains. The gaps recreate the
+        # per-item zero padding the reference conv sees; zeroing the first conv
+        # output on them makes the strided conv exact at every boundary.
+        frames, frame_mask, keep, token_lengths = pack_conv_frames(
+            input_features,
+            length_list,
+            stride=self.conv2.stride[0],
+            halo=1,
+        )
+        hidden_states = F.gelu(self.conv1(frames.unsqueeze(0)))
+        hidden_states = hidden_states * frame_mask
+        hidden_states = F.gelu(self.conv2(hidden_states))[0].transpose(0, 1)
+        packed = hidden_states.index_select(0, keep)
+
+        feat_lengths = torch.tensor(
+            token_lengths, dtype=torch.long, device=input_features.device
+        )
+        time_extent = max(token_lengths)
+        if time_extent > self.max_source_positions:
+            raise ValueError(
+                f"Qwen2-Audio expects at most {self.max_source_positions * 2} "
+                f"mel frames, got {max(length_list) * 2}"
+            )
+        cu_seqlens = lengths_to_cu_seqlens(feat_lengths, input_features.device)
+        position_ids = packed_position_ids(
+            feat_lengths, time_extent, input_features.device
+        )
+        packed = packed + self.embed_positions(position_ids)
+        for layer in self.layers:
+            packed = layer(packed, cu_seqlens)
+
+        # Pool each item over its own valid tokens; padding never reaches them.
+        hidden_states = unpack_hidden_states(packed, feat_lengths, time_extent)
+        output_lengths = feat_lengths // 2
+        hidden_states = self.avg_pooler(hidden_states.transpose(1, 2)).transpose(1, 2)
+        valid = (
+            torch.arange(hidden_states.size(1), device=hidden_states.device).unsqueeze(
+                0
+            )
+            < output_lengths.unsqueeze(1)
+        )
+        return self.layer_norm(hidden_states[valid])
 
 
 class Qwen2AudioMultiModalProjector(nn.Module):
@@ -427,12 +638,6 @@ class Qwen2AudioForConditionalGeneration(nn.Module, SupportsMultiModal, Supports
         self.make_empty_intermediate_tensors = (
             self.language_model.make_empty_intermediate_tensors
         )
-        install_encoder_bucketing(
-            self,
-            {"audio": self.audio_tower},
-            Qwen2AudioBucketingSpec(),
-            additional_config=getattr(vllm_config, "additional_config", None),
-        )
 
     def _parse_and_validate_audio_input(
         self, **kwargs: object
@@ -450,14 +655,10 @@ class Qwen2AudioForConditionalGeneration(nn.Module, SupportsMultiModal, Supports
             )
 
         if input_features is not None:
-            # Rung windows are pre-validated by the processor; skip the fixed
-            # 3000-frame check only while bucketing is active.
-            bucketing = getattr(self, "_encoder_bucketing", None)
             return Qwen2AudioFeatureInputs(
                 type="audio_features",
                 input_features=input_features,
                 feature_attention_mask=feature_attention_mask,
-                validate=not (bucketing is not None and bucketing.active),
             )
 
         raise AssertionError("This line should be unreachable.")
@@ -470,63 +671,23 @@ class Qwen2AudioForConditionalGeneration(nn.Module, SupportsMultiModal, Supports
             return tuple(audio_embeds)
 
         input_features = audio_input["input_features"]
-        feature_attention_mask = audio_input["feature_attention_mask"]
-
-        audio_feat_lengths, audio_output_lengths = (
-            self.audio_tower._get_feat_extract_output_lengths(
-                feature_attention_mask.sum(-1)
+        feature_attention_mask = audio_input.get("feature_attention_mask")
+        if feature_attention_mask is None:
+            lengths = torch.full(
+                (input_features.shape[0],),
+                input_features.shape[-1],
+                dtype=torch.long,
+                device=input_features.device,
             )
+        else:
+            lengths = feature_attention_mask.sum(-1)
+        # The tower returns one embedding per valid output token, in batch order.
+        audio_features = self.multi_modal_projector(
+            self.audio_tower(input_features, lengths)
         )
-
-        batch_size, _, max_mel_seq_len = input_features.shape
-        max_seq_len = (max_mel_seq_len - 2) // 2 + 1
-        # Create a sequence tensor of shape (batch_size, max_seq_len)
-        seq_range = (
-            torch.arange(
-                0,
-                max_seq_len,
-                dtype=audio_feat_lengths.dtype,
-                device=audio_feat_lengths.device,
-            )
-            .unsqueeze(0)
-            .expand(batch_size, max_seq_len)
-        )
-        lengths_expand = audio_feat_lengths.unsqueeze(-1).expand(
-            batch_size, max_seq_len
-        )
-        # Create mask
-        padding_mask = seq_range >= lengths_expand
-
-        audio_attention_mask_ = padding_mask[:, None, None, :]
-        audio_attention_mask = audio_attention_mask_.to(
-            dtype=self.audio_tower.conv1.weight.dtype,
-            device=self.audio_tower.conv1.weight.device,
-        )
-        audio_attention_mask[audio_attention_mask_] = float("-inf")
-
-        audio_outputs = self.audio_tower(
-            input_features,
-            attention_mask=audio_attention_mask,
-        )
-        selected_audio_feature = audio_outputs.last_hidden_state
-        audio_features = self.multi_modal_projector(selected_audio_feature)
-        num_audios, max_audio_tokens, embed_dim = audio_features.shape
-        audio_output_lengths = audio_output_lengths.unsqueeze(1)
-        audio_features_mask = (
-            torch.arange(max_audio_tokens, device=audio_output_lengths.device).expand(
-                num_audios, max_audio_tokens
-            )
-            < audio_output_lengths
-        )
+        _, output_lengths = _get_feat_extract_output_lengths(lengths)
         with gpu_sync_allowed():
-            masked_audio_features = audio_features[audio_features_mask].view(
-                -1, embed_dim
-            )
-
-            # Split to tuple of embeddings for individual audio input.
-            return torch.split(
-                masked_audio_features, audio_output_lengths.flatten().tolist()
-            )
+            return torch.split(audio_features, output_lengths.tolist())
 
     def embed_multimodal(self, **kwargs: object) -> MultiModalEmbeddings:
         audio_input = self._parse_and_validate_audio_input(**kwargs)
