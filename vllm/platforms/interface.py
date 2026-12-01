@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     from vllm.config.compilation import CUDAGraphCaptureDefaults
     from vllm.config.kernel import IrOpPriorityConfig
     from vllm.inputs import EngineInput
+    from vllm.model_executor.layers.fused_moe.modular_kernel import FusedMoEExperts
     from vllm.pooling_params import PoolingParams
     from vllm.sampling_params import SamplingParams
     from vllm.utils.argparse_utils import FlexibleArgumentParser
@@ -391,10 +392,20 @@ class Platform:
         Platforms whose Triton kernels need replacement implementations
         override this method and call
         `vllm.triton_utils.dispatcher.register_kernels`
-        with their overrides. It runs during model runner init, before any
-        kernel launch. The default implementation does nothing.
+        with their overrides. Platforms that only need other launch values
+        (e.g. block sizes) call
+        `vllm.triton_utils.dispatcher.override_kernel_heuristics`.
+        It runs during model runner init, before any kernel launch. The
+        default implementation does nothing.
         """
         return
+
+    @classmethod
+    def get_moe_backends(cls) -> dict[str, type["FusedMoEExperts"]]:
+        """Out-of-tree MoE backends by `--moe-backend` name, in the priority
+        order used by `auto`. Names are lowercase with underscores and must not
+        reuse an in-tree backend's."""
+        return {}
 
     @classmethod
     def get_attn_backend_cls(
@@ -1158,7 +1169,7 @@ class Platform:
                 # multiple of 128 so split kernel blocks keep that invariant.
                 kernel_block_alignment_size = max(kernel_block_alignment_size, 128)
         checkpoint_alignment = 1
-        if cache_config.mamba_cache_mode == "align":
+        if cache_config.enable_prefix_caching:
             # Internal prefill checkpoints land on block boundaries.
             checkpoint_alignment = (
                 get_mamba_prefill_checkpoint_alignment(vllm_config) or 1
@@ -1198,7 +1209,7 @@ class Platform:
                 attn_block_size,
             )
 
-        if cache_config.mamba_cache_mode == "align":
+        if cache_config.enable_prefix_caching:
             cache_config.mamba_block_size = cache_config.block_size
 
         if packed_block_size is not None:
@@ -1374,7 +1385,7 @@ class Platform:
         """Returns whether the GPU is an integrated (UMA) device that shares
         system memory with the CPU. device_id None means the current device.
 
-        On UMA systems (e.g. NVIDIA GH200, DGX Spark, Jetson Orin),
+        On UMA systems (e.g. NVIDIA DGX Spark, Jetson Orin),
         cudaMemGetInfo may underreport free memory because it does not
         account for reclaimable OS memory (page cache, buffers).
         """
@@ -1535,6 +1546,11 @@ class Platform:
     def get_static_graph_wrapper_cls(cls) -> str:
         """Get static graph wrapper class for static graph."""
         return "vllm.compilation.base_static_graph.AbstractStaticGraphWrapper"
+
+    @classmethod
+    def is_current_stream_capturing(cls) -> bool:
+        """Return whether the current accelerator stream is capturing a graph."""
+        return False
 
     @classmethod
     def stateless_init_device_torch_dist_pg(
