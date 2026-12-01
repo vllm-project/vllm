@@ -37,6 +37,7 @@ from vllm.models.inkling.nvidia.sconv_swa_attn import (
 )
 from vllm.models.inkling2.nvidia.ops.sconv import short_conv
 from vllm.platforms import current_platform
+from vllm.v1.attention.backend import AttentionCGSupport
 from vllm.v1.worker.utils import clear_layer_kv_caches
 
 
@@ -564,9 +565,16 @@ def test_dedicated_sconv_gating_and_profiling_rebind(tmp_path) -> None:
         cfg_dcp = _make_vllm_cfg()
         cfg_dcp.parallel_config.decode_context_parallel_size = 2
         assert _build_owner(cfg_dcp).use_dedicated_pool is False
+        cfg_pp = _make_vllm_cfg()
+        cfg_pp.parallel_config.pipeline_parallel_size = 2
+        assert _build_owner(cfg_pp).use_dedicated_pool is False
+        cfg_kvt = _make_vllm_cfg()
+        cfg_kvt.kv_transfer_config = object()  # type: ignore[assignment]
+        assert _build_owner(cfg_kvt).use_dedicated_pool is False
 
         # Profiling teardown (`clear_layer_kv_caches`) wipes submodule `owner.kv_cache`;
-        # `InklingConvModelState.initialize_kv_cache` must restore it.
+        # `InklingConvModelState.initialize_kv_cache` must restore it, and
+        # `get_additional_cg_support` must report UNIFORM_BATCH.
         cfg_rebind = _make_vllm_cfg()
         with set_current_vllm_config(cfg_rebind):
             owner_rebind = InklingConvState(
@@ -593,6 +601,10 @@ def test_dedicated_sconv_gating_and_profiling_rebind(tmp_path) -> None:
             state = InklingConvModelState(
                 cfg_rebind, dummy_model, None, torch.device("cuda")
             )
+            assert state.get_additional_cg_support() == (
+                AttentionCGSupport.UNIFORM_BATCH,
+                "INKLING_SCONV_SWA",
+            )
             assert owner_rebind.kv_cache.numel() > 0
             expected_ptr = owner_rebind.kv_cache.data_ptr()
 
@@ -606,6 +618,142 @@ def test_dedicated_sconv_gating_and_profiling_rebind(tmp_path) -> None:
         cleanup_dist_env_and_memory()
         with contextlib.suppress(OSError):
             os.unlink(dist_file)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("inline_write", [False, True])
+def test_dedicated_sconv_dp_dummy_and_negative_idx_preserve_live_state(
+    inline_write: bool,
+) -> None:
+    """DP dummy steps (`attn_slot_mapping == -1` with dummy `idx_mapping = [0..N-1]`)
+    and `-1` request sentinels must never overwrite paused requests' ring slots."""
+    device = torch.device("cuda")
+    torch.manual_seed(777)
+
+    max_reqs = 4
+    num_heads, ring_n, d_raw = 8, 4, 832
+    stream_offset, stream_width = 256, 288
+    dim = num_heads * stream_width
+
+    cache = torch.randn(
+        (max_reqs + 1, num_heads, ring_n, d_raw),
+        dtype=torch.bfloat16,
+        device=device,
+    )
+    saved_live = cache[1:].clone()
+    w = torch.randn(dim, ring_n, dtype=torch.bfloat16, device=device) * 0.25
+
+    # 1. Simulate a DP dummy run: InputBatch.make_dummy sets idx_mapping=[0,1,2,3],
+    #    while prepare_dummy_attn fills attn_slot_mapping with -1.
+    num_tokens = 4 if inline_write else 8
+    x_dummy = torch.full((num_tokens, dim), 42.0, dtype=torch.bfloat16, device=device)
+    pos_dummy = torch.arange(num_tokens, dtype=torch.int64, device=device)
+    qsl_dummy = (
+        torch.arange(5, dtype=torch.int32, device=device)
+        if inline_write
+        else torch.tensor([0, 2, 4, 6, 8], dtype=torch.int32, device=device)
+    )
+    idx_dummy = torch.arange(4, dtype=torch.int64, device=device)
+    attn_slot_dummy = torch.full((num_tokens,), -1, dtype=torch.int64, device=device)
+
+    bt = torch.ones((max_reqs, 1), dtype=torch.int32, device=device)
+    qsl_out = torch.zeros(max_reqs + 1, dtype=torch.int32, device=device)
+    sm = torch.zeros((num_tokens,), dtype=torch.int64, device=device)
+    si = torch.zeros(num_tokens, dtype=torch.int32, device=device)
+    qs = torch.zeros(num_tokens, dtype=torch.int32, device=device)
+
+    sconv_dedicated_metadata(
+        qsl_dummy,
+        idx_dummy,
+        pos_dummy,
+        bt.view(-1),
+        sm,
+        si,
+        qs,
+        4,
+        num_tokens,
+        num_tokens,
+        block_size=ring_n,
+        inline_write=inline_write,
+        qsl_out=None if inline_write else qsl_out,
+        num_reqs_padded=max_reqs,
+        attn_slot_mapping=attn_slot_dummy,
+    )
+    assert torch.all(bt == 0)
+    assert torch.all(sm == -1)
+
+    short_conv(
+        x_dummy, w, cache, pos_dummy, bt, si, sm, qs, stream_offset, stream_width
+    )
+    if not inline_write:
+        sconv_commit_tail(
+            x_dummy,
+            pos_dummy,
+            qsl_out,
+            bt,
+            cache,
+            max_reqs,
+            stream_offset,
+            stream_width,
+        )
+    assert torch.equal(cache[1:], saved_live)
+
+    # 2. Simulate an idx_mapping == -1 sentinel alongside one real request (idx=2).
+    qsl_mix = torch.tensor([0, 1, 2], dtype=torch.int32, device=device)
+    idx_mix = torch.tensor([-1, 2], dtype=torch.int64, device=device)
+    attn_slot_mix = torch.tensor([-1, 64], dtype=torch.int64, device=device)
+    pos_mix = torch.tensor([3, 3], dtype=torch.int64, device=device)
+    x_mix = torch.full((2, dim), 7.0, dtype=torch.bfloat16, device=device)
+
+    sconv_dedicated_metadata(
+        qsl_mix,
+        idx_mix,
+        pos_mix,
+        bt.view(-1),
+        sm,
+        si,
+        qs,
+        2,
+        2,
+        2,
+        block_size=ring_n,
+        inline_write=inline_write,
+        qsl_out=None if inline_write else qsl_out,
+        num_reqs_padded=max_reqs,
+        attn_slot_mapping=attn_slot_mix,
+    )
+    assert int(bt[0].item()) == 0
+    assert int(bt[1].item()) == 3
+    assert int(sm[0].item()) == -1
+    assert int(sm[1].item()) >= 0
+
+    short_conv(
+        x_mix,
+        w,
+        cache,
+        pos_mix,
+        bt,
+        si[:2],
+        sm[:2],
+        qs[:2],
+        stream_offset,
+        stream_width,
+    )
+    if not inline_write:
+        sconv_commit_tail(
+            x_mix,
+            pos_mix,
+            qsl_out,
+            bt,
+            cache,
+            max_reqs,
+            stream_offset,
+            stream_width,
+        )
+    # Slots 1, 2, 4 untouched; slot 3 (idx=2) updated at ring=3.
+    assert torch.equal(cache[1], saved_live[0])
+    assert torch.equal(cache[2], saved_live[1])
+    assert torch.equal(cache[4], saved_live[3])
 
 
 @pytest.mark.skipif(
@@ -671,7 +819,15 @@ def test_tiny_looped_dedicated_pool_piecewise_and_spec_decode_e2e(
     assert pw_16_tokens == eager_tokens
     assert pw_4_tokens == eager_tokens
 
-    # 4. Speculative decoding with enable_prefix_caching=False must fall back to
+    # 4. Explicit cudagraph_mode="FULL" must cleanly downgrade to
+    #    FULL_AND_PIECEWISE via get_additional_cg_support() == UNIFORM_BATCH.
+    full_downgraded_tokens = _run_llm(
+        max_num_seqs=4,
+        compilation_config={"cudagraph_mode": "FULL"},
+    )
+    assert full_downgraded_tokens == eager_tokens
+
+    # 5. Speculative decoding with enable_prefix_caching=False must fall back to
     #    SlidingWindowManager and match greedy target-only generation.
     spec_tokens = _run_llm(
         max_num_seqs=4,

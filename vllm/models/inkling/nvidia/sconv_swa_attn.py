@@ -181,7 +181,9 @@ class InklingConvState(nn.Module, AttentionLayerBase):
             dedicated_pool
             and not vllm_config.cache_config.enable_prefix_caching
             and tp_size == 1
+            and parallel_config.pipeline_parallel_size == 1
             and vllm_config.speculative_config is None
+            and vllm_config.kv_transfer_config is None
             and not parallel_config.enable_dbo
             and parallel_config.prefill_context_parallel_size == 1
             and parallel_config.decode_context_parallel_size == 1
@@ -303,7 +305,13 @@ class InklingConvModelState(DefaultModelState):
                 self._sconv_bindings.append((owner, view))
 
         # Persistent fixed-address GPU buffers for CUDA graph capture & replay.
-        max_capture = vllm_config.compilation_config.max_cudagraph_capture_size or 0
+        comp_cfg = vllm_config.compilation_config
+        max_capture = max(
+            comp_cfg.max_cudagraph_capture_size or 0,
+            max(comp_cfg.cudagraph_capture_sizes or [0]),
+            max(comp_cfg.prefill_cudagraph_capture_token_sizes or [0]),
+            max(comp_cfg.decode_cudagraph_capture_request_sizes or [0]),
+        )
         max_buf = max(self.max_num_tokens, self.max_num_reqs + 16, max_capture)
         self._sconv_block_table = torch.zeros(
             (self.max_num_reqs, 1), dtype=torch.int32, device=device
@@ -320,6 +328,11 @@ class InklingConvModelState(DefaultModelState):
         self._sconv_query_start = torch.zeros(
             max_buf, dtype=torch.int32, device=device
         )
+
+    def get_additional_cg_support(self) -> tuple[AttentionCGSupport, str | None]:
+        if self._sconv_owners:
+            return AttentionCGSupport.UNIFORM_BATCH, InklingSconvBackend.get_name()
+        return super().get_additional_cg_support()
 
     def initialize_kv_cache(
         self, kv_cache_config: KVCacheConfig, block_tables: BlockTables
@@ -394,18 +407,27 @@ class InklingConvModelState(DefaultModelState):
             )
 
         cfg_cg_mode = self.vllm_config.compilation_config.cudagraph_mode
-        uses_piecewise = (
-            cfg_cg_mode is not None and cfg_cg_mode.has_piecewise_cudagraphs()
+        has_mixed_cg = (
+            cfg_cg_mode is not None
+            and cfg_cg_mode.mixed_mode() != CUDAGraphMode.NONE
         )
-        if uses_piecewise:
-            # Token-keyed PIECEWISE graphs capture on a dummy batch (which has
-            # 1 token/req when T <= max_num_seqs) and replay on prefills with
-            # max_query_len > 1. Keep inline_write=False on all non-FULL paths
-            # so capture and replay always execute the same persistent-buffer
-            # sconv_commit_tail sequence, while FULL decode graphs stay inline.
+        if has_mixed_cg:
+            # Token-keyed mixed graphs (PIECEWISE or FULL) capture on a dummy
+            # batch (1 token/req when T <= max_num_seqs) and replay on prefills
+            # with max_query_len > 1. Keep inline_write=False on all token-keyed
+            # paths so capture and replay execute the identical persistent-buffer
+            # sconv_commit_tail sequence, while separate FULL decode graphs stay
+            # single-launch inline.
+            assert cfg_cg_mode is not None
+            separate_decode_full = (
+                cfg_cg_mode.separate_routine()
+                and cfg_cg_mode.decode_mode() == CUDAGraphMode.FULL
+            )
             inline_write = (
-                for_capture or cudagraph_mode == CUDAGraphMode.FULL
-            ) and max_query_len == 1
+                separate_decode_full
+                and (for_capture or cudagraph_mode == CUDAGraphMode.FULL)
+                and max_query_len == 1
+            )
         else:
             inline_write = max_query_len == 1
 
@@ -420,6 +442,9 @@ class InklingConvModelState(DefaultModelState):
                 self._sconv_seq_idx[:num_padded_tokens].fill_(0)
                 self._sconv_query_start[:num_padded_tokens].fill_(0)
         else:
+            attn_slot_mapping = (
+                slot_mappings[0] if slot_mappings.numel() > 0 else None
+            )
             sconv_dedicated_metadata(
                 input_batch.query_start_loc[: num_actual_reqs + 1],
                 input_batch.idx_mapping[:num_actual_reqs],
@@ -435,6 +460,7 @@ class InklingConvModelState(DefaultModelState):
                 inline_write=inline_write,
                 qsl_out=None if inline_write else self._sconv_query_start_loc,
                 num_reqs_padded=num_reqs_padded,
+                attn_slot_mapping=attn_slot_mapping,
             )
 
         sconv_md = InklingSconvMetadata(

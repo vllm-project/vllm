@@ -295,6 +295,7 @@ def _dedicated_sconv_meta_kernel(
     qsl_ptr,  # [num_actual_reqs + 1] int32
     idx_map_ptr,  # [num_actual_reqs] int32 or int64
     pos_ptr,  # [num_padded_tokens] int64
+    attn_slot_ptr,  # [num_actual_tokens] int64 (< 0 => dummy/PAD token)
     block_table_out_ptr,  # [num_reqs_padded] int32 (flattened [num_reqs_padded, 1])
     qsl_out_ptr,  # [num_reqs_padded + 1] int32 (populated when WRITE_QSL)
     slot_mapping_out_ptr,  # [num_padded_tokens] int64
@@ -308,6 +309,7 @@ def _dedicated_sconv_meta_kernel(
     INLINE_WRITE: tl.constexpr,
     IS_UNIFORM_DECODE: tl.constexpr,
     WRITE_QSL: tl.constexpr,
+    HAS_ATTN_SLOT: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
@@ -316,11 +318,15 @@ def _dedicated_sconv_meta_kernel(
 
     req_padded_mask = offs < num_reqs_padded
     req_actual_mask = offs < num_actual_reqs
-    rslot_req = tl.where(
-        req_actual_mask,
-        tl.load(idx_map_ptr + offs, mask=req_actual_mask, other=0).to(tl.int32) + 1,
-        0,
-    )
+    idx_req = tl.load(idx_map_ptr + offs, mask=req_actual_mask, other=-1).to(tl.int32)
+    req_valid = req_actual_mask & (idx_req >= 0)
+    if HAS_ATTN_SLOT:
+        qstart_r = tl.load(qsl_ptr + offs, mask=req_actual_mask, other=0)
+        qend_r = tl.load(qsl_ptr + offs + 1, mask=req_actual_mask, other=0)
+        has_toks = req_valid & (qend_r > qstart_r)
+        first_attn_slot = tl.load(attn_slot_ptr + qstart_r, mask=has_toks, other=-1)
+        req_valid = has_toks & (first_attn_slot >= 0)
+    rslot_req = tl.where(req_valid, idx_req + 1, 0)
     tl.store(block_table_out_ptr + offs, rslot_req, mask=req_padded_mask)
 
     if WRITE_QSL:
@@ -350,14 +356,16 @@ def _dedicated_sconv_meta_kernel(
 
     pos = tl.load(pos_ptr + offs, mask=actual, other=0).to(tl.int64)
     ring_off = pos & (BLOCK_SIZE - 1)
+    safe_lo = tl.minimum(lo, num_actual_reqs - 1)
+    idx_tok = tl.load(idx_map_ptr + safe_lo, mask=actual, other=-1).to(tl.int64)
+    tok_valid = actual & (idx_tok >= 0)
+    if HAS_ATTN_SLOT:
+        attn_slot = tl.load(attn_slot_ptr + offs, mask=actual, other=-1)
+        tok_valid = tok_valid & (attn_slot >= 0)
     if INLINE_WRITE:
         # Pure decode (1 token/req): write directly into the request's ring slot.
         # Since W <= BLOCK_SIZE, (pos - lag) & (BLOCK_SIZE - 1) != ring_off.
-        safe_lo = tl.minimum(lo, num_actual_reqs - 1)
-        rslot_tok = (
-            tl.load(idx_map_ptr + safe_lo, mask=actual, other=0).to(tl.int64) + 1
-        )
-        slot = rslot_tok * BLOCK_SIZE + ring_off
+        slot = (idx_tok + 1) * BLOCK_SIZE + ring_off
     else:
         # Prefill / mixed / piecewise batch: redirect inline writes to scratch
         # block 0 while keeping slot >= 0 (valid) so pre-forward taps still read
@@ -367,7 +375,7 @@ def _dedicated_sconv_meta_kernel(
 
     tl.store(
         slot_mapping_out_ptr + offs,
-        tl.where(actual, slot, -1),
+        tl.where(tok_valid, slot, -1),
         mask=padded,
     )
     tl.store(seq_idx_out_ptr + offs, tl.where(actual, lo, 0), mask=padded)
@@ -394,6 +402,7 @@ def sconv_dedicated_metadata(
     inline_write: bool,
     qsl_out: torch.Tensor | None = None,
     num_reqs_padded: int | None = None,
+    attn_slot_mapping: torch.Tensor | None = None,
 ) -> None:
     """Populate persistent dedicated-pool ShortConv metadata in a single launch."""
     if num_reqs_padded is None:
@@ -410,9 +419,14 @@ def sconv_dedicated_metadata(
         raise ValueError("qsl_out must cover num_reqs_padded + 1 when not inline_write")
     if num_padded_tokens > slot_mapping_out.shape[0]:
         raise ValueError("slot_mapping_out is too small for num_padded_tokens")
+    if (
+        attn_slot_mapping is not None
+        and num_actual_tokens > attn_slot_mapping.shape[0]
+    ):
+        raise ValueError("attn_slot_mapping must cover num_actual_tokens")
     if block_size <= 0 or (block_size & (block_size - 1)) != 0:
         raise ValueError(f"block_size must be a power of two, got {block_size}")
-    if num_actual_reqs <= 0:
+    if num_actual_reqs <= 0 or num_actual_tokens <= 0:
         if num_reqs_padded > 0:
             block_table_out[:num_reqs_padded].fill_(0)
         if not inline_write and qsl_out is not None:
@@ -424,6 +438,7 @@ def sconv_dedicated_metadata(
         return
 
     write_qsl = not inline_write
+    has_attn_slot = attn_slot_mapping is not None
     n = max(num_padded_tokens, num_reqs_padded + (1 if write_qsl else 0))
     if n <= 0:
         return
@@ -434,6 +449,7 @@ def sconv_dedicated_metadata(
         query_start_loc,
         idx_mapping,
         positions,
+        attn_slot_mapping if has_attn_slot else positions,
         block_table_out,
         qsl_out if write_qsl else query_start_loc,
         slot_mapping_out,
@@ -447,6 +463,7 @@ def sconv_dedicated_metadata(
         INLINE_WRITE=inline_write,
         IS_UNIFORM_DECODE=inline_write and (num_actual_tokens == num_actual_reqs),
         WRITE_QSL=write_qsl,
+        HAS_ATTN_SLOT=has_attn_slot,
         BLOCK_SIZE=block_size,
         BLOCK=BLOCK,
     )
@@ -532,7 +549,8 @@ def sconv_commit_tail(
     """
     if max_reqs_bound <= 0 or x.shape[0] == 0:
         return
-    x_2d = x.reshape(x.shape[0], -1)
+    x_2d = x if x.dim() == 2 else x.flatten(1)
+    assert x_2d.stride(1) == 1, "sconv_commit_tail expects contiguous channel dim"
     bt_2d = block_table.reshape(-1, 1) if block_table.dim() == 1 else block_table
     num_heads = int(cache.shape[1])
     ring_n = int(cache.shape[2])
