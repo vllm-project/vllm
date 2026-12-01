@@ -63,13 +63,6 @@ fn reject_unsupported_fields(request: &ChatCompletionRequest) -> Result<(), ApiE
             ),
         ],
     )?;
-    // TODO: Python streams the final beams once the search finishes.
-    if request.use_beam_search && request.stream {
-        bail_invalid_request!(
-            param = "stream",
-            "Streaming is not supported with beam search."
-        );
-    }
     if request.media_io_kwargs.is_some() {
         bail_invalid_request!(
             param = "media_io_kwargs",

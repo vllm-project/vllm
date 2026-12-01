@@ -16945,6 +16945,54 @@ mod beam_search {
         engine_task.abort_and_join().await;
     }
 
+    /// Like Python, a streamed search sends each beam whole once it finishes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn chat_beam_search_streams_each_beam_whole() {
+        let (app, engine_task, _events) = beam_test_app(two_step_script).await;
+        let response = app
+            .clone()
+            .call(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 2,
+                            "n": 2, "use_beam_search": true, "stream": true,
+                            "stream_options": {"include_usage": true}})
+                        .to_string(),
+                    ))
+                    .expect("build request"),
+            )
+            .await
+            .expect("call app");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+        let text = std::str::from_utf8(&body).unwrap();
+        assert_eq!(sse_data_payloads(text).last(), Some(&"[DONE]"));
+
+        let mut choices = std::collections::BTreeMap::<u64, (String, String)>::new();
+        let mut usage = serde_json::Value::Null;
+        for chunk in sse_json_payloads(text) {
+            for choice in chunk["choices"].as_array().unwrap() {
+                let entry = choices.entry(choice["index"].as_u64().unwrap()).or_default();
+                entry.0 += choice["delta"]["content"].as_str().unwrap_or_default();
+                if let Some(reason) = choice["finish_reason"].as_str() {
+                    entry.1 = reason.to_string();
+                }
+            }
+            if !chunk["usage"].is_null() {
+                usage = chunk["usage"].clone();
+                assert!(chunk.get("metrics").is_none_or(serde_json::Value::is_null));
+            }
+        }
+        expect_test::expect![[r#"{"0":["bz","length"],"1":["b","stop"]}"#]]
+            .assert_eq(&json!(choices).to_string());
+        assert_eq!(usage["completion_tokens"], 3, "{usage}");
+        engine_task.abort_and_join().await;
+    }
+
     /// Like Python, echo prepends the final assistant message to every beam
     /// without asking for prompt logprobs, which beam search does not compute.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -17149,7 +17197,6 @@ mod beam_search {
                 &completion,
                 json!({"kv_transfer_params": {"do_remote_decode": true}}),
             ),
-            ("/v1/chat/completions", &chat, json!({"stream": true})),
             (
                 "/v1/chat/completions",
                 &chat,
@@ -17193,7 +17240,6 @@ mod beam_search {
             {"logprobs":21} -> "logprobs" "requested logprobs of 21, which is greater than max allowed: 20"
             {"logprobs":1,"logprob_token_ids":[1]} -> "logprob_token_ids" "`logprob_token_ids` is not supported with beam search."
             {"kv_transfer_params":{"do_remote_decode":true}} -> "kv_transfer_params" "`kv_transfer_params` is not supported with beam search."
-            {"stream":true} -> "stream" "Streaming is not supported with beam search."
             {"ec_transfer_params":{"do_remote_encode":true}} -> "ec_transfer_params" "`ec_transfer_params` is not supported with beam search."
             {"seed":1} -> "seed" "`seed` is not supported with beam search."
             {"response_format":{"type":"json_object"}} -> "response_format" "`response_format` is not supported with beam search."
