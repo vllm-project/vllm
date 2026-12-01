@@ -724,6 +724,7 @@ def test_read_refusal_fails_the_requests_on_every_tp_rank(
         (req_id, meta.local_block_ids)
     )
     worker._await_reads_issued_this_step = lambda: None  # type: ignore[method-assign]
+    worker._pop_done_transfers = set  # type: ignore[method-assign]
     metadata = MoRIIOConnectorMetadata()
     metadata.reqs_to_recv["req"] = _req_meta("prefill", tp_size=2)
 
