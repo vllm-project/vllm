@@ -320,63 +320,79 @@ class ControlClient:
 
                 # A reply is authoritative if both it and a disconnect
                 # notification become ready in the same poll cycle.
-                for socket, flags in events.items():
-                    addr = socket_to_peer.get(socket)
-                    if addr is None or not flags & zmq.POLLIN:
+                for event_socket, flags in events.items():
+                    if event_socket is None or not flags & zmq.POLLIN:
                         continue
-                    peer = peers.get(addr)
-                    if peer is None or peer.socket is not socket or peer.active is None:
+                    reply_addr = socket_to_peer.get(event_socket)
+                    if reply_addr is None:
+                        continue
+                    reply_peer = peers.get(reply_addr)
+                    if reply_peer is None or reply_peer.active is None:
+                        continue
+                    reply_socket = reply_peer.socket
+                    if reply_socket is None or reply_socket is not event_socket:
                         continue
                     try:
-                        response = socket.recv_json(flags=zmq.NOBLOCK)
+                        response = reply_socket.recv_json(flags=zmq.NOBLOCK)
                     except zmq.Again:
                         continue
                     except Exception as exc:
-                        close_connection(addr, peer, exc, invalidate_topology=True)
+                        close_connection(
+                            reply_addr, reply_peer, exc, invalidate_topology=True
+                        )
                         continue
 
                     with contextlib.suppress(Exception):
-                        poller.unregister(socket)
-                    active, peer.active = peer.active, None
+                        poller.unregister(reply_socket)
+                    active, reply_peer.active = reply_peer.active, None
                     if isinstance(response, dict):
                         set_result(active.future, response)
-                        peers.move_to_end(addr)
+                        peers.move_to_end(reply_addr)
                     else:
                         set_exception(
                             active.future,
                             TypeError("EC Mooncake control response must be a dict"),
                         )
-                        close_connection(addr, peer, invalidate_topology=True)
+                        close_connection(
+                            reply_addr, reply_peer, invalidate_topology=True
+                        )
 
-                for monitor, flags in events.items():
-                    addr = monitor_to_peer.get(monitor)
-                    if addr is None or not flags & zmq.POLLIN:
+                for event_monitor, flags in events.items():
+                    if event_monitor is None or not flags & zmq.POLLIN:
                         continue
-                    peer = peers.get(addr)
-                    if peer is None or peer.monitor is not monitor:
+                    monitor_addr = monitor_to_peer.get(event_monitor)
+                    if monitor_addr is None:
+                        continue
+                    monitor_peer = peers.get(monitor_addr)
+                    if monitor_peer is None:
+                        continue
+                    peer_monitor = monitor_peer.monitor
+                    if peer_monitor is None or peer_monitor is not event_monitor:
                         continue
                     while True:
                         try:
-                            event = recv_monitor_message(monitor, flags=zmq.NOBLOCK)
+                            event = recv_monitor_message(
+                                peer_monitor, flags=zmq.NOBLOCK
+                            )
                         except zmq.Again:
                             break
                         except Exception:
                             logger.warning(
                                 "EC Mooncake control monitor failed for %s",
-                                addr,
+                                monitor_addr,
                                 exc_info=True,
                             )
                             close_connection(
-                                addr,
-                                peer,
+                                monitor_addr,
+                                monitor_peer,
                                 zmq.ZMQError(errno.ECONNRESET),
                                 invalidate_topology=True,
                             )
                             break
                         if event["event"] == zmq.EVENT_DISCONNECTED:
                             close_connection(
-                                addr,
-                                peer,
+                                monitor_addr,
+                                monitor_peer,
                                 zmq.ZMQError(errno.ECONNRESET),
                                 invalidate_topology=True,
                             )
@@ -465,12 +481,9 @@ class ControlClient:
 
         with self._topologies_lock:
             result = None
-            if (
-                discovered_shards is not None
-                and all(
-                    self._endpoint_invalidations.get(endpoint, 0) < started
-                    for endpoint in (base_addr, *discovered_shards)
-                )
+            if discovered_shards is not None and all(
+                self._endpoint_invalidations.get(endpoint, 0) < started
+                for endpoint in (base_addr, *discovered_shards)
             ):
                 cached_shards = self._topologies.get(base_addr)
                 if cached_shards is not None:
