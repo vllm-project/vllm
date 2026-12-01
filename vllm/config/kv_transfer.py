@@ -160,6 +160,11 @@ class KVTransferConfig:
     def receives_kv(self) -> bool:
         """Whether a connector may write KV into this instance's blocks: a
         consumer, or a producer that NIXL's bidirectional_kv_xfer pulls into."""
+        if self.kv_connector == "MultiConnector":
+            return any(
+                KVTransferConfig(**child).receives_kv
+                for child in self.get_from_extra_config("connectors", [])
+            )
         return self.is_kv_consumer or bool(
             self.get_from_extra_config("bidirectional_kv_xfer", False)
         )

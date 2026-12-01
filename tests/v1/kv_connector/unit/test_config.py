@@ -272,3 +272,23 @@ def test_receives_kv(kv_role, extra_config, expected):
         kv_connector_extra_config=extra_config,
     )
     assert config.receives_kv is expected
+
+
+@pytest.mark.parametrize("bidirectional", [False, True])
+def test_multi_connector_receives_kv(bidirectional):
+    config = KVTransferConfig(
+        kv_connector="MultiConnector",
+        kv_role="kv_producer",
+        kv_connector_extra_config={
+            "connectors": [
+                {
+                    "kv_connector": "NixlConnector",
+                    "kv_role": "kv_producer",
+                    "kv_connector_extra_config": {
+                        "bidirectional_kv_xfer": bidirectional,
+                    },
+                }
+            ]
+        },
+    )
+    assert config.receives_kv is bidirectional
