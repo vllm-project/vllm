@@ -19,7 +19,11 @@
 from typing import TYPE_CHECKING
 
 import torch
+from torch import nn
 
+from vllm.model_executor.layers.vocab_parallel_embedding import (
+    VocabParallelEmbedding,
+)
 from vllm.model_executor.models.utils import WeightsMapper
 from vllm.sequence import IntermediateTensors
 
@@ -54,16 +58,21 @@ class LegacyMixin(Base):
 
         # RoBERTa-like models reserve the positions up to `padding_idx` for padding,
         # so they index their position embeddings from `padding_idx + 1`.
-        position_embeddings = next(
-            (
-                module
-                for name, module in self.model.named_modules()
-                if name.rpartition(".")[2] == "position_embeddings"
-            ),
-            None,
-        )
-        padding_idx = getattr(position_embeddings, "padding_idx", None)
-        self.position_offset = 0 if padding_idx is None else padding_idx + 1
+        # Vocab embeddings were replaced, so the only embedding left with a
+        # `padding_idx` is the position embedding.
+        padding_idxs = {
+            module.padding_idx
+            for module in self.model.modules()
+            if isinstance(module, nn.Embedding)
+            and not isinstance(module, VocabParallelEmbedding)
+            and module.padding_idx is not None
+        }
+        if len(padding_idxs) > 1:
+            raise ValueError(
+                "Cannot infer the position offset from embeddings with different "
+                f"`padding_idx`: {sorted(padding_idxs)}."
+            )
+        self.position_offset = max(padding_idxs, default=-1) + 1
 
     def forward(
         self,

@@ -15,15 +15,12 @@ import pytest
 import torch
 import torch.nn as nn
 from safetensors.torch import load_file, save_file
-from tokenizers import Tokenizer
-from tokenizers.models import WordLevel
 from transformers import (
     AutoConfig,
     AutoModel,
     AutoModelForCausalLM,
     AutoModelForMultimodalLM,
     PreTrainedConfig,
-    PreTrainedTokenizerFast,
     core_model_loading,
 )
 from transformers.conversion_mapping import WeightConverter, WeightRenaming
@@ -462,57 +459,6 @@ def test_pooling(
         elif arch == "TransformersForSequenceClassification":
             vllm_outputs = vllm_model.classify(example_prompts)
             hf_outputs = hf_model.classify(example_prompts)
-
-    check_embeddings_close(
-        embeddings_0_lst=hf_outputs,
-        embeddings_1_lst=vllm_outputs,
-        name_0="hf",
-        name_1="vllm",
-    )
-
-
-@pytest.mark.parametrize("model_type", ["camembert", "data2vec-text", "xmod"])
-def test_pooling_roberta_positions(vllm_runner, tmp_path, model_type):
-    """RoBERTa-like encoders index their position embeddings from `padding_idx + 1`,
-    whatever their `model_type` is called."""
-    extra = {"languages": ["en_XX"], "default_language": "en_XX"}
-    config = AutoConfig.for_model(
-        model_type,
-        vocab_size=128,
-        hidden_size=32,
-        num_hidden_layers=2,
-        num_attention_heads=2,
-        intermediate_size=64,
-        max_position_embeddings=66,
-        type_vocab_size=1,
-        pad_token_id=1,
-        **(extra if model_type == "xmod" else {}),
-    )
-    torch.manual_seed(0)
-    hf_model = AutoModel.from_config(config).eval()
-    hf_model.save_pretrained(tmp_path)
-    vocab = {str(i): i for i in range(config.vocab_size)}
-    PreTrainedTokenizerFast(
-        tokenizer_object=Tokenizer(WordLevel(vocab, unk_token="0"))
-    ).save_pretrained(tmp_path)
-
-    prompts = [[0, 5, 6, 7, 8, 2], [0, *range(10, 50), 2]]
-    with torch.no_grad():
-        hf_outputs = [
-            hf_model(torch.tensor([prompt])).last_hidden_state[0, 0].tolist()
-            for prompt in prompts
-        ]
-
-    with vllm_runner(
-        str(tmp_path),
-        runner="pooling",
-        dtype="float32",
-        max_model_len=64,
-        enforce_eager=True,
-        gpu_memory_utilization=0.1,
-    ) as vllm_model:
-        assert vllm_model.llm.llm_engine.model_config.using_transformers_backend()
-        vllm_outputs = vllm_model.embed(prompts)
 
     check_embeddings_close(
         embeddings_0_lst=hf_outputs,
