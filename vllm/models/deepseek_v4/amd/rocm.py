@@ -3,8 +3,10 @@
 
 import functools
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Any, ClassVar, cast
 
+import numpy as np
 import torch
 
 from vllm import envs
@@ -33,10 +35,18 @@ from vllm.model_executor.warmup.jit_warmup_triton_helper import (
     triton_kernel_dispatcher_with_warmup,
 )
 from vllm.models.deepseek_v4.amd.seq_parallel_seam import (
+    SP_COMPRESSOR_SHARD_LABEL,
+    CacheRows,
+    CompressorShardPlan,
     SeqParallelStep,
+    fp8_1x128_dequant,
+    fp8_1x128_quant_pack,
+    sp_all_gather_rows,
     sp_config_disable_reasons,
     sp_fp8_form,
     sp_fp8_handoff_check,
+    sp_fp8_handoff_clear,
+    sp_self_check_enabled,
 )
 from vllm.models.deepseek_v4.attention import (
     DeepseekV4Attention,
@@ -44,6 +54,14 @@ from vllm.models.deepseek_v4.attention import (
     DeepseekV4IndexerCache,
 )
 from vllm.models.deepseek_v4.common.ops import dequantize_and_gather_k_cache
+from vllm.models.deepseek_v4.common.ops.fused_compress_quant_cache import (
+    _pick_compress_num_splits,
+    compress_norm_rope_store_triton,
+    compress_norm_rope_store_two_stage_triton,
+)
+from vllm.models.deepseek_v4.common.ops.save_partial_states import (
+    _SAVE_PARTIAL_STATES_KERNEL,
+)
 from vllm.models.deepseek_v4.compressor import CompressorMetadata, DeepseekCompressor
 from vllm.models.deepseek_v4.sparse_mla import (
     DeepseekV4FlashMLAMetadata,
@@ -955,6 +973,112 @@ _ROWLOCAL_WARMED: set[int] = set()
 # Compress ratios whose windowed prefill top-k stream was logged.
 _ROWLOCAL_RAGGED_WINDOW_LOGGED: set[int] = set()
 
+# dsv4_rowlocal_input: no layer-input gather; ranks exchange only the rows their
+# compressor windows read, then all-gather their per-row projection results.
+ROWLOCAL_INPUT_LABEL = "dsv4_rowlocal_input"
+_ROWLOCAL_INPUT_LOGGED = [False]
+_ROWLOCAL_INPUT_CHECKED: set[int] = set()
+# compress ratio -> whether its layers take the compressor shard.
+_SP_COMP_SHARD_DECIDED: dict[int, bool] = {}
+# One dispatch line per rank for the compressor shard.
+_SP_COMP_SHARD_LOGGED = [False]
+
+
+def _sp_save_states(c, cmd, part, positions, plan, which) -> None:
+    """save_partial_states of the plan's slice ('s') or replicated ('r') rows."""
+    kv, score = part.split([c.coff * c.head_dim, c.coff * c.head_dim], dim=-1)
+    state_cache = c.state_cache.kv_cache
+    _SAVE_PARTIAL_STATES_KERNEL(
+        kv=kv,
+        score=score,
+        ape=c.ape,
+        positions=plan.sub(positions, which),
+        state_cache=state_cache,
+        slot_mapping=plan.sub(cmd.slot_mapping, which),
+        block_size=cmd.block_size,
+        state_width=state_cache.shape[-1] // 2,
+        compress_ratio=c.compress_ratio,
+        pdl_kwargs={},
+    )
+
+
+def _sp_compress_rows(c, cmd, positions, rot, attn_metadata, plan) -> None:
+    """DeepseekCompressor._compress_norm_rope_store on the plan's compress list
+    only."""
+    state_cache = c.state_cache.kv_cache
+    kmd = cast(Any, attn_metadata[c.k_cache_prefix])
+    kw: dict[str, Any] = dict(
+        state_cache=state_cache,
+        num_actual=plan.n_c,
+        token_to_req_indices=plan.sub(cmd.token_to_req_indices, "c"),
+        positions=plan.sub(positions, "c"),
+        slot_mapping=plan.sub(cmd.slot_mapping, "c"),
+        block_table=cmd.block_table,
+        block_size=cmd.block_size,
+        state_width=state_cache.shape[-1] // 2,
+        cos_sin_cache=rot.cos_sin_cache,
+        kv_cache=c._static_forward_context[c.k_cache_prefix].kv_cache,
+        k_cache_metadata=SimpleNamespace(slot_mapping=plan.sub(kmd.slot_mapping, "c")),
+        pdl_kwargs={},
+        head_dim=c.head_dim,
+        rope_head_dim=c.rope_head_dim,
+        compress_ratio=c.compress_ratio,
+        overlap=c.overlap,
+        use_fp4_cache=c.use_fp4_cache,
+        rms_norm_weight=c.norm.weight,
+        rms_norm_eps=c.rms_norm_eps,
+        quant_block=c._quant_block,
+        token_stride=c._token_stride,
+        scale_dim=c._scale_dim,
+    )
+    if c._use_two_stage_fused_compressor:
+        # Pin the full step's kernel choice and stage-1 split.
+        n_all = cmd.slot_mapping.shape[0]
+        nd = min(max(cmd.num_decode_tokens or 0, 0), n_all)
+        compress_norm_rope_store_two_stage_triton(
+            **kw,
+            num_decode_tokens=int(np.searchsorted(plan.c_idx_np, nd)),
+            compress_scratch=c._compress_scratch,
+            num_splits=_pick_compress_num_splits(
+                n_all - nd, c.compress_ratio, c.head_dim
+            ),
+        )
+    else:
+        compress_norm_rope_store_triton(**kw)
+
+
+def sp_compressor_shard_run(
+    x, positions, plan, weight, split, mods, attn_metadata, comm
+) -> None:
+    """One layer's compressor shard: slice and replicated GEMMs, state saves,
+    compress and row exchange. x [M, H] needs only the rows the plan reads."""
+    fs = (
+        torch.mm(x[plan.s_lo : plan.s_hi], weight.T, out_dtype=torch.float32)
+        if plan.s_hi > plan.s_lo
+        else None
+    )
+    fr = (
+        torch.mm(x.index_select(0, plan.r_idx), weight.T, out_dtype=torch.float32)
+        if plan.n_r
+        else None
+    )
+    parts_s = fs.split(split, dim=-1) if fs is not None and split else (fs,)
+    parts_r = fr.split(split, dim=-1) if fr is not None and split else (fr,)
+    for k, (c, cmd, rot) in enumerate(mods):
+        # The slice first, the replicated rows last (they win where both write).
+        if fs is not None:
+            _sp_save_states(c, cmd, parts_s[k], positions, plan, "s")
+        if fr is not None:
+            _sp_save_states(c, cmd, parts_r[k], positions, plan, "r")
+        if plan.n_c:
+            _sp_compress_rows(c, cmd, positions, rot, attn_metadata, plan)
+    rows = []
+    for c, _, _ in mods:
+        kmd = cast(Any, attn_metadata[c.k_cache_prefix])
+        kv = c._static_forward_context[c.k_cache_prefix].kv_cache
+        rows.append((CacheRows(kv, c._token_stride, c._scale_dim), kmd.slot_mapping))
+    plan.exchange(comm, rows[0], rows[1] if len(rows) > 1 else None)
+
 
 def _bytes_equal(a: torch.Tensor, b: torch.Tensor) -> bool:
     """Same shape, stride, dtype and bytes."""
@@ -974,6 +1098,12 @@ class DeepseekV4ROCMAiterMLAAttention(DeepseekV4Attention):
     _sp_defer_reduce = False
     # Set around a row-local SP step: return this rank's rows, already reduced.
     _sp_rowlocal: SeqParallelStep | None = None
+    # The current SP step, set by the decoder layer for the compressor shard.
+    _sp_step: SeqParallelStep | None = None
+    # forward receives this rank's own input rows instead of all M rows.
+    _sp_input_rows = False
+    # dsv4_rowlocal_input armed for this layer.
+    _sp_rowlocal_input = False
 
     def _get_indexer_cls(self, vllm_config: VllmConfig) -> type[DeepseekV4Indexer]:
         if dsa_indexer_uses_fp4(vllm_config):
@@ -985,6 +1115,8 @@ class DeepseekV4ROCMAiterMLAAttention(DeepseekV4Attention):
         vllm_config = args[0] if args else kwargs["vllm_config"]
         super().__init__(*args, **kwargs)
         self._has_foreign_kv_writer = kv_connector_may_load_foreign_kv(vllm_config)
+        self._sp_vllm_config = vllm_config
+        self._sp_comp_shard: bool | None = None
         # Block scale for the preshuffled weight; None = not preshuffled.
         self._wqa_wkv_scale: torch.Tensor | None = None
         self._wo_b_scale: torch.Tensor | None = None
@@ -1030,6 +1162,13 @@ class DeepseekV4ROCMAiterMLAAttention(DeepseekV4Attention):
         self._wo_a_full_e8m0_scale: torch.Tensor | None = None
         if vllm_config.attention_config.dsv4_rowlocal_attention:
             self._init_rowlocal_full(vllm_config)
+        if vllm_config.attention_config.dsv4_rowlocal_input:
+            if not vllm_config.attention_config.dsv4_rowlocal_attention:
+                logger.warning_once(
+                    "%s ignored: needs dsv4_rowlocal_attention", ROWLOCAL_INPUT_LABEL
+                )
+            elif self._rowlocal_full:
+                self._sp_rowlocal_input = True
 
     def _init_rowlocal_full(self, vllm_config: VllmConfig) -> None:
         """Register a backbone layer's full wq_b / wo_a / wo_b / attn_sink, only
@@ -1165,7 +1304,7 @@ class DeepseekV4ROCMAiterMLAAttention(DeepseekV4Attention):
         self.aux_stream_list = None
         try:
             qr_kv, kv_score, indexer_kv_score, indexer_weights = (
-                self._run_parallel_input_projections(hidden_states)
+                self._input_projections_sp(hidden_states, positions)
             )
             qr, qr_scale, kv = self._split_qkv_and_norm(qr_kv)
             self._prepare_and_attn(
@@ -1190,6 +1329,10 @@ class DeepseekV4ROCMAiterMLAAttention(DeepseekV4Attention):
     ) -> torch.Tensor:
         sp_rowlocal = self._sp_rowlocal
         if sp_rowlocal is not None:
+            if self._sp_input_rows:
+                return self._forward_rowlocal_input(
+                    positions, hidden_states, sp_rowlocal
+                )
             return self._forward_rowlocal(positions, hidden_states, sp_rowlocal)
         # Pre-allocate attention output with FlashMLA-padded head count.
         # The op writes into `o_padded`; we slice to n_local_heads after.
@@ -1223,6 +1366,173 @@ class DeepseekV4ROCMAiterMLAAttention(DeepseekV4Attention):
 
         # Inverse-RoPE + wo_a + wo_b output projection (platform-specific).
         return self._o_proj(o, positions)
+
+    def _input_projections_sp(
+        self, hidden_states: torch.Tensor, positions: torch.Tensor
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor | None,
+        torch.Tensor | None,
+        torch.Tensor | None,
+    ]:
+        """_run_parallel_input_projections; compressor scores are None on steps
+        the compressor shard runs."""
+        sp = self._sp_step
+        if sp is None or not self._sp_compressor_shard(hidden_states, positions, sp):
+            return self._run_parallel_input_projections(hidden_states)
+        qr_kv = self._fused_wqa_wkv_gemm(hidden_states)
+        indexer_weights = None
+        if self.indexer is not None:
+            indexer_weights, _ = self.indexer.weights_proj(hidden_states)
+        return qr_kv, None, None, indexer_weights
+
+    def _sp_comp_shard_supported(self) -> bool:
+        """Whether this layer's compressors can be window-sharded (cached)."""
+        ok = self._sp_comp_shard
+        if ok is not None:
+            return ok
+        comp, idx = self.compressor, self.indexer
+        ok = (
+            self._sp_rowlocal_input
+            and comp is not None
+            and type(comp) is DeepseekCompressor
+            and comp.head_dim == 512
+        )
+        if ok and idx is None:
+            # HCA layer: C128 main compressor, ROCm two-stage compress.
+            ok = comp.compress_ratio == 128 and comp._use_two_stage_fused_compressor
+        elif ok:
+            # CSA layer: C4 main and C4 indexer compressors, one fused GEMM.
+            ic = idx.compressor
+            ok = (
+                comp.compress_ratio == 4
+                and type(ic) is DeepseekCompressor
+                and ic.compress_ratio == 4
+                and ic.head_dim == 128
+                and not ic.use_fp4_cache
+                and self._fused_compressor_weight is not None
+                and self._fused_compressor_split_sizes is not None
+            )
+        if ok:
+            # Prefix-cache hits must land on compress-ratio multiples, and no KV
+            # connector may resume rows elsewhere.
+            cfg = self._sp_vllm_config
+            ok = (
+                int(cfg.cache_config.block_size) % comp.compress_ratio == 0
+                and cfg.kv_transfer_config is None
+            )
+        if ok:
+            # fp8_ds_mla paged rows, bound after the memory-profile run.
+            kv = comp._static_forward_context[comp.k_cache_prefix].kv_cache
+            if not torch.is_tensor(kv) or kv.numel() == 0:
+                return False
+            ok = kv.dim() == 3 and kv.dtype == torch.uint8
+            if ok and idx is not None:
+                ikv = idx.compressor._static_forward_context[
+                    idx.compressor.k_cache_prefix
+                ].kv_cache
+                ok = ikv.dim() == 3 and ikv.dtype == torch.uint8
+        self._sp_comp_shard = ok
+        if self._sp_rowlocal_input and comp is not None:
+            ratio = comp.compress_ratio
+            if ratio not in _SP_COMP_SHARD_DECIDED:
+                _SP_COMP_SHARD_DECIDED[ratio] = ok
+                logger.info(
+                    "%s: C%d layers %s on rank %d%s",
+                    ROWLOCAL_INPUT_LABEL,
+                    ratio,
+                    "take the compressor shard and row-local input"
+                    if ok
+                    else "keep the gathered layer input and TP compressors",
+                    get_tensor_model_parallel_rank(),
+                    ""
+                    if ok or idx is None or not idx.compressor.use_fp4_cache
+                    else " (MXFP4 indexer cache; use indexer_kv_dtype=fp8)",
+                )
+        return ok
+
+    def _sp_comp_mods(self, attn_metadata: dict[str, Any]):
+        """(GEMM weight, split, [(compressor, metadata, rotary)])."""
+        comp = self.compressor
+        assert comp is not None
+        smd = cast(CompressorMetadata, attn_metadata[comp.state_cache.prefix])
+        if self.indexer is None:
+            return comp.fused_wkv_wgate.weight, None, [(comp, smd, self.rotary_emb)]
+        ic = self.indexer.compressor
+        imd = cast(CompressorMetadata, attn_metadata[ic.state_cache.prefix])
+        return (
+            self._fused_compressor_weight,
+            self._fused_compressor_split_sizes,
+            [(comp, smd, self.rotary_emb), (ic, imd, self.indexer_rotary_emb)],
+        )
+
+    def _sp_comp_plan(
+        self, sp: SeqParallelStep, smd: CompressorMetadata, device, sp_aligned: bool
+    ) -> CompressorShardPlan:
+        """This step's plan for this compress ratio, shared by its layers."""
+        comp = self.compressor
+        assert comp is not None
+        ratio = comp.compress_ratio
+        plans = sp.__dict__.setdefault("_comp_plans", {})
+        plan = plans.get((ratio, sp_aligned))
+        if plan is None:
+            cfg = self._sp_vllm_config
+            spec = cfg.speculative_config
+            max_dec_q = 1 + ((spec.num_speculative_tokens or 0) if spec else 0)
+            align = int(cfg.cache_config.block_size)
+            assert smd.query_start_loc_cpu is not None
+            assert smd.seq_lens_cpu_upper_bound is not None
+            qsl = smd.query_start_loc_cpu.numpy()
+            ub = smd.seq_lens_cpu_upper_bound.numpy()[: len(qsl) - 1]
+            plan = CompressorShardPlan(
+                sp, ratio, qsl, ub, sp.m, max_dec_q, align, device, sp_aligned
+            )
+            plans[(ratio, sp_aligned)] = plan
+            if not _SP_COMP_SHARD_LOGGED[0]:
+                _SP_COMP_SHARD_LOGGED[0] = True
+                logger.info(
+                    "%s: compressor window-sharded on rank %d (%s, C%d: %d rows, "
+                    "%d replicated, slice [%d, %d), %d of %d prefill boundaries "
+                    "owned, hit alignment %d)",
+                    SP_COMPRESSOR_SHARD_LABEL,
+                    sp.comm.rank,
+                    comp.prefix,
+                    ratio,
+                    sp.m,
+                    plan.n_r,
+                    plan.s_lo,
+                    plan.s_hi,
+                    plan.n_own,
+                    plan.n_bnd,
+                    align,
+                )
+        return plan
+
+    def _sp_comp_metadata_ok(self, attn_metadata) -> bool:
+        if not isinstance(attn_metadata, dict) or not self._sp_comp_shard_supported():
+            return False
+        comp = self.compressor
+        assert comp is not None
+        smd = cast(CompressorMetadata, attn_metadata[comp.state_cache.prefix])
+        return (
+            smd.query_start_loc_cpu is not None
+            and smd.seq_lens_cpu_upper_bound is not None
+        )
+
+    def _sp_compressor_shard(
+        self, x: torch.Tensor, positions: torch.Tensor, sp: SeqParallelStep
+    ) -> bool:
+        """Run the compressor shard on a gathered SP step; False when not
+        eligible (the TP compressors run)."""
+        attn_metadata = get_forward_context().attn_metadata
+        if not self._sp_comp_metadata_ok(attn_metadata):
+            return False
+        weight, split, mods = self._sp_comp_mods(attn_metadata)
+        plan = self._sp_comp_plan(sp, mods[0][1], x.device, sp_aligned=False)
+        sp_compressor_shard_run(
+            x, positions, plan, weight, split, mods, attn_metadata, sp.comm
+        )
+        return True
 
     # dsv4_rowlocal_attention: from wq_b on, each rank runs all heads on its own
     # rows; caches and top-k lists still cover every row.
@@ -1270,7 +1580,7 @@ class DeepseekV4ROCMAiterMLAAttention(DeepseekV4Attention):
         self.aux_stream_list = None
         try:
             qr_kv, kv_score, indexer_kv_score, indexer_weights = (
-                self._run_parallel_input_projections(hidden_states)
+                self._input_projections_sp(hidden_states, positions)
             )
             qr, qr_scale, kv = self._split_qkv_and_norm(qr_kv)
             assert qr_scale is not None, "row-local attention needs the fp8 qr"
@@ -1328,6 +1638,210 @@ class DeepseekV4ROCMAiterMLAAttention(DeepseekV4Attention):
                 self.n_heads,
             )
         return out
+
+    def rowlocal_input_ready(self) -> bool:
+        """Whether this layer takes its own input rows on this step (host state,
+        the same on every rank)."""
+        if not self._sp_rowlocal_input:
+            return False
+        return self._sp_comp_metadata_ok(get_forward_context().attn_metadata)
+
+    def _forward_rowlocal_input(
+        self,
+        positions: torch.Tensor,
+        xs: torch.Tensor,
+        sp: SeqParallelStep,
+    ) -> torch.Tensor:
+        """Row-local attention from this rank's normed input rows xs [Mp/8, H]."""
+        attn_metadata = get_forward_context().attn_metadata
+        assert isinstance(attn_metadata, dict)
+        comm = sp.comm
+        m = sp.m
+        hdim = xs.shape[1]
+        a = min(sp.start, m)
+        b = min(sp.start + sp.s, m)
+        n = b - a
+        weight, split, mods = self._sp_comp_mods(attn_metadata)
+        plan = self._sp_comp_plan(sp, mods[0][1], xs.device, sp_aligned=True)
+        check = sp_self_check_enabled() and (
+            self.compress_ratio not in _ROWLOCAL_INPUT_CHECKED
+        )
+        # Own rows go through the gather's fp8 round trip, as gathered rows do.
+        packed = fp8_1x128_quant_pack(xs.contiguous())
+        if check:
+            x_full = xs.new_full((m, hdim), float("nan"))
+        else:
+            x_full = xs.new_empty((m, hdim))
+        if n > 0:
+            fp8_1x128_dequant(packed[:n], hdim, out=x_full[a:b])
+        plan.gather_needed(comm, packed, x_full)
+        indexer = self.indexer
+        aux_streams = self.aux_stream_list
+        self.aux_stream_list = None
+        try:
+            # Per-row projection results travel in one all-gather.
+            fp8 = current_platform.fp8_dtype()
+            parts: list[tuple[int, torch.dtype]] = [(self.head_dim, xs.dtype)]
+            if indexer is not None:
+                parts += [
+                    (self.q_lora_rank, fp8),
+                    (self.q_lora_rank // 128, torch.float32),
+                    (indexer.n_head, indexer.weights_proj.weight.dtype),
+                ]
+            widths = [w * torch.empty(0, dtype=t).element_size() for w, t in parts]
+            row_w = (sum(widths) + 15) // 16 * 16
+            own = torch.zeros((sp.s, row_w), dtype=torch.uint8, device=xs.device)
+            q = qr = qr_scale = None
+            if n > 0:
+                x_l = x_full[a:b]
+                qr, qr_scale, kv = self._split_qkv_and_norm(
+                    self._fused_wqa_wkv_gemm(x_l)
+                )
+                assert qr_scale is not None, "row-local input needs the fp8 qr"
+                local = [kv]
+                if indexer is not None:
+                    weights, _ = indexer.weights_proj(x_l)
+                    local += [qr, qr_scale, weights]
+                off = 0
+                for t, (w, dt), nb in zip(local, parts, widths):
+                    assert t.dtype == dt and t.shape == (n, w), (t.shape, t.dtype)
+                    own[:n, off : off + nb] = t.contiguous().view(torch.uint8)
+                    off += nb
+                q = apply_pre_quantized_block_scaled_mm(
+                    self.wq_b_full, qr, qr_scale
+                ).view(n, self.n_heads, self.head_dim)
+            g = sp_all_gather_rows(comm, own)[:m]
+            gathered = []
+            off = 0
+            for (_, dt), nb in zip(parts, widths):
+                gathered.append(g[:, off : off + nb].contiguous().view(dt))
+                off += nb
+            kv_all = gathered[0]
+            if check:
+                self._rowlocal_input_check(sp, xs, x_full, plan, a, b, gathered)
+            sp_compressor_shard_run(
+                x_full, positions, plan, weight, split, mods, attn_metadata, comm
+            )
+            q = self._rowlocal_qnorm_rope_kv_insert(
+                q, kv_all, positions, a, b, attn_metadata
+            )
+            if indexer is not None:
+                _, qr_all, qr_scale_all, weights_all = gathered
+                # x_full only gives the op the step's row count.
+                index_q, index_q_scale, index_weights = indexer(
+                    x_full,
+                    qr_all,
+                    None,
+                    weights_all,
+                    positions,
+                    self.indexer_rotary_emb,
+                    qr_scale_all,
+                )
+                if index_q is not None:
+                    assert index_weights is not None
+                    q_quant = (
+                        (index_q, index_q_scale)
+                        if index_q_scale is not None
+                        else index_q
+                    )
+                    indexer.indexer_op(x_full, q_quant, None, index_weights)
+        finally:
+            self.aux_stream_list = aux_streams
+        out = xs.new_zeros((sp.s, self.hidden_size)) if n < sp.s else None
+        if q is not None:
+            y = self._rowlocal_attn_out(q, a, b, attn_metadata, positions)
+            if out is None:
+                out = y
+            else:
+                out[:n].copy_(y)
+        assert out is not None
+        if not _ROWLOCAL_INPUT_LOGGED[0]:
+            _ROWLOCAL_INPUT_LOGGED[0] = True
+            logger.info(
+                "%s: row-local layer input dispatched on rank %d (%s, C%d: own "
+                "rows [%d, %d) of %d; received %d hidden rows, sent %d; "
+                "%d-byte per-row results all-gathered; no layer-input gather)",
+                ROWLOCAL_INPUT_LABEL,
+                comm.rank,
+                self.prefix,
+                self.compress_ratio,
+                a,
+                b,
+                m,
+                plan.n_recv,
+                plan.n_send,
+                row_w,
+            )
+        return out
+
+    def _rowlocal_input_check(
+        self,
+        sp: SeqParallelStep,
+        xs: torch.Tensor,
+        x_full: torch.Tensor,
+        plan: CompressorShardPlan,
+        a: int,
+        b: int,
+        gathered: list[torch.Tensor],
+    ) -> None:
+        """Debug self-check, once per compress ratio: input rows bitwise equal to
+        the gathered input, per-row results equal to the TP path."""
+        ratio = self.compress_ratio
+        _ROWLOCAL_INPUT_CHECKED.add(ratio)
+        ref = sp.gather(xs).clone()
+        sp_fp8_handoff_clear()
+        dev = xs.device
+        idx = torch.unique(
+            torch.cat(
+                [
+                    torch.arange(a, b, device=dev),
+                    plan.recv_dst,
+                    plan.r_idx,
+                    torch.arange(plan.s_lo, plan.s_hi, device=dev),
+                ]
+            )
+        )
+        rows = x_full.index_select(0, idx)
+        present = bool(torch.isfinite(rows).all().item())
+        equal = bool(torch.equal(rows, ref.index_select(0, idx)))
+        qr_ref, _, kv_ref = self._split_qkv_and_norm(self._fused_wqa_wkv_gemm(ref))
+        kv_all = gathered[0]
+        kv_err = float((kv_all.float() - kv_ref.float()).abs().max().item())
+        kv_mag = float(kv_ref.float().abs().max().item())
+        qr_eq = 1.0
+        if self.indexer is not None:
+            qr_eq = float(
+                (gathered[1].view(torch.uint8) == qr_ref.view(torch.uint8))
+                .float()
+                .mean()
+                .item()
+            )
+        logger.info(
+            "%s self-check on rank %d (%s, C%d: own rows [%d, %d) of %d): input "
+            "rows read present %s, bitwise equal to the gathered input %s over "
+            "%d rows; gathered kv vs the TP path max abs %.3g (max |kv| %.3g), "
+            "q latent fp8 codes equal %.4f",
+            ROWLOCAL_INPUT_LABEL,
+            sp.comm.rank,
+            self.prefix,
+            ratio,
+            a,
+            b,
+            sp.m,
+            present,
+            equal,
+            idx.numel(),
+            kv_err,
+            kv_mag,
+            qr_eq,
+        )
+        # Another M may pick another GEMM kernel: allow bf16 rounding.
+        if not (present and equal) or kv_err > kv_mag * 2.0**-6:
+            raise RuntimeError(
+                f"{ROWLOCAL_INPUT_LABEL}: row-local layer input differs from the "
+                f"gathered input (present {present}, bitwise {equal}, kv max abs "
+                f"{kv_err})"
+            )
 
     def _rowlocal_qnorm_rope_kv_insert(
         self,

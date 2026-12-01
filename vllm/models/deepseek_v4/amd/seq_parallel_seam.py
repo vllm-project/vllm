@@ -865,3 +865,370 @@ class SeqParallelStep:
     def gather_exact(self, xs: torch.Tensor) -> torch.Tensor:
         """[Mp/8, H] -> [M, H], exact bf16 (DSpark aux means and the head output)."""
         return self.comm.tp.all_gather(xs.contiguous(), dim=0)[: self.m]
+
+
+# dsv4_rowlocal_input: each prefill window is compressed on one owner rank; rows a
+# later step reads (chunk tails, C4 pre-hit states, decode rows) stay replicated.
+SP_COMPRESSOR_SHARD_LABEL = "sp_compressor_shard"
+
+
+@triton.jit(do_not_specialize=["nmax", "rank", "kvm_bs", "kvm_sw", "kvi_bs", "kvi_sw"])
+def _comp_rows_xfer(
+    buf_ptr,
+    tok_tab_ptr,
+    nmax,
+    rank,
+    slot_m_ptr,
+    kvm_ptr,
+    kvm_bs,
+    kvm_sw,
+    slot_i_ptr,
+    kvi_ptr,
+    kvi_bs,
+    kvi_sw,
+    ROW_W: tl.constexpr,
+    DM: tl.constexpr,
+    SM: tl.constexpr,
+    DI: tl.constexpr,
+    SI: tl.constexpr,
+    HAS_I: tl.constexpr,
+    PACK: tl.constexpr,
+    BLK: tl.constexpr,
+):
+    """Copy compressed cache rows (int32 words) between the paged caches and a
+    [world * nmax, ROW_W] buffer: PACK own rows -> buf, else peers' rows -> cache."""
+    pid = tl.program_id(0)
+    if PACK:
+        j = rank
+        k = pid
+        brow = pid
+    else:
+        j = pid // nmax
+        k = pid % nmax
+        brow = pid
+        if j == rank:
+            return
+    tok = tl.load(tok_tab_ptr + j * nmax + k)
+    if tok < 0:
+        return
+    o = tl.arange(0, BLK)
+    b = buf_ptr + brow.to(tl.int64) * ROW_W
+    slot = tl.load(slot_m_ptr + tok)
+    if slot >= 0:
+        blk = (slot // kvm_bs).to(tl.int64)
+        pos = slot % kvm_bs
+        cd = kvm_ptr + blk * kvm_sw + pos * DM + o
+        cs = kvm_ptr + blk * kvm_sw + kvm_bs * DM + pos * SM + o
+        if PACK:
+            tl.store(b + o, tl.load(cd, mask=o < DM), mask=o < DM)
+            tl.store(b + DM + o, tl.load(cs, mask=o < SM), mask=o < SM)
+        else:
+            tl.store(cd, tl.load(b + o, mask=o < DM), mask=o < DM)
+            tl.store(cs, tl.load(b + DM + o, mask=o < SM), mask=o < SM)
+    if HAS_I:
+        si = tl.load(slot_i_ptr + tok)
+        if si >= 0:
+            bi = (si // kvi_bs).to(tl.int64)
+            pi = si % kvi_bs
+            ci = kvi_ptr + bi * kvi_sw + pi * DI + o
+            cj = kvi_ptr + bi * kvi_sw + kvi_bs * DI + pi * SI + o
+            if PACK:
+                tl.store(b + DM + SM + o, tl.load(ci, mask=o < DI), mask=o < DI)
+                tl.store(b + DM + SM + DI + o, tl.load(cj, mask=o < SI), mask=o < SI)
+            else:
+                tl.store(ci, tl.load(b + DM + SM + o, mask=o < DI), mask=o < DI)
+                tl.store(cj, tl.load(b + DM + SM + DI + o, mask=o < SI), mask=o < SI)
+
+
+class CacheRows:
+    """A compressed paged KV cache viewed as int32 words."""
+
+    def __init__(self, kv_cache: torch.Tensor, token_stride: int, scale_dim: int):
+        if not (
+            kv_cache.dtype == torch.uint8
+            and kv_cache.stride(-1) == 1
+            and kv_cache.stride(0) % 4 == 0
+            and token_stride % 4 == 0
+            and scale_dim % 4 == 0
+        ):
+            raise ValueError("CacheRows: needs a word-aligned uint8 paged cache")
+        self.base = kv_cache
+        self.bs = kv_cache.shape[1]
+        self.sw = kv_cache.stride(0) // 4
+        self.d = token_stride // 4
+        self.s = scale_dim // 4
+
+    def words(self) -> torch.Tensor:
+        """A flat int32 alias of the cache storage from the first element."""
+        t = self.base
+        n = (t.untyped_storage().nbytes() - t.storage_offset() * t.element_size()) // 4
+        return torch.as_strided(t.view(torch.uint8), (n * 4,), (1,)).view(torch.int32)
+
+
+def plan_compressor_shard(
+    ratio: int,
+    qsl,
+    seq_ub,
+    num_tokens: int,
+    max_decode_q: int,
+    align: int,
+    world: int,
+    s: int,
+    sp_aligned: bool = False,
+):
+    """Host part of CompressorShardPlan -> (r_mask, c_mask, bnd, bt0, cuts).
+    With sp_aligned, rank q owns the boundaries inside its SP slice."""
+    import numpy as np
+
+    coff = 2 if ratio == 4 else 1
+    m = num_tokens
+    r_mask = np.zeros(m, dtype=bool)
+    c_mask = np.zeros(m, dtype=bool)
+    bnds, seg_t0 = [], []
+    for i in range(len(qsl) - 1):
+        t0, t1 = int(qsl[i]), min(int(qsl[i + 1]), m)
+        if t1 <= t0:
+            continue
+        ln = t1 - t0
+        if ln <= max_decode_q:
+            # Decode rows (host length is an upper bound) and short chunks.
+            r_mask[t0:t1] = True
+            c_mask[t0:t1] = True
+            continue
+        start = int(seq_ub[i]) - ln  # exact for a prefill chunk (no drafts)
+        pos = np.arange(start, start + ln, dtype=np.int64)
+        b = np.nonzero((pos + 1) % ratio == 0)[0]
+        lb = int(pos[b[-1]]) if len(b) else start - 1
+        r_mask[t0:t1] |= pos > lb - (coff - 1) * ratio
+        if coff == 2:
+            r_mask[t0:t1] |= (pos % align) >= align - (coff - 1) * ratio
+        bnds.append(b + t0)
+        seg_t0.append(np.full(len(b), t0, dtype=np.int64))
+    bnd = np.concatenate(bnds) if bnds else np.zeros(0, dtype=np.int64)
+    bt0 = np.concatenate(seg_t0) if seg_t0 else np.zeros(0, dtype=np.int64)
+    nb = len(bnd)
+    if sp_aligned:
+        cuts = [int(np.searchsorted(bnd, q * s)) for q in range(world)] + [nb]
+    else:
+        cuts = [(q * nb) // world for q in range(world + 1)]
+    return r_mask, c_mask, bnd, bt0, cuts
+
+
+class CompressorShardPlan:
+    """Row split of one compress ratio on one SP step (host-built, rank-symmetric)."""
+
+    def __init__(
+        self,
+        sp: SeqParallelStep,
+        ratio: int,
+        qsl,
+        seq_ub,
+        num_tokens: int,
+        max_decode_q: int,
+        align: int,
+        device,
+        sp_aligned: bool = False,
+    ):
+        """sp_aligned (row-local input) also lists the hidden rows each rank
+        needs from the others."""
+        import numpy as np
+
+        world, rank = _WS, sp.comm.rank
+        coff = 2 if ratio == 4 else 1
+        w = coff * ratio - 1
+        m = num_tokens
+        r_mask, c_mask, bnd, bt0, cuts = plan_compressor_shard(
+            ratio, qsl, seq_ub, m, max_decode_q, align, world, sp.s, sp_aligned
+        )
+        nb = len(bnd)
+        nmax = max(1, max(cuts[q + 1] - cuts[q] for q in range(world)))
+        tok_tab = np.full((world, nmax), -1, dtype=np.int64)
+        for q in range(world):
+            tok_tab[q, : cuts[q + 1] - cuts[q]] = bnd[cuts[q] : cuts[q + 1]]
+        own = bnd[cuts[rank] : cuts[rank + 1]]
+        if len(own):
+            self.s_lo = int(max(bt0[cuts[rank]], own[0] - w))
+            # Even start keeps int64 slices 16-byte aligned (the warmed-up kernel
+            # specialization); the extra row re-saves its own state.
+            self.s_lo -= self.s_lo % 2
+            self.s_hi = int(own[-1]) + 1
+            c_mask[own] = True
+        else:
+            self.s_lo = self.s_hi = 0
+        r_idx = np.nonzero(r_mask)[0].astype(np.int64)
+        c_idx = np.nonzero(c_mask)[0].astype(np.int64)
+        self.n_r, self.n_c, self.nmax, self.n_bnd, self.n_own = (
+            len(r_idx),
+            len(c_idx),
+            nmax,
+            nb,
+            len(own),
+        )
+        self.c_idx_np = c_idx
+        self.sp_aligned = sp_aligned
+        self.n_send = self.n_recv = self.kmax = self.n_need_rows = 0
+        extra = []
+        if sp_aligned:
+            # Rows some rank reads but doesn't own: R and each slice's window halo.
+            s = sp.s
+            u = r_mask.copy()
+            for q in range(world):
+                o = bnd[cuts[q] : cuts[q + 1]]
+                if not len(o):
+                    continue
+                lo = int(max(bt0[cuts[q]], o[0] - w))
+                lo -= lo % 2
+                hi = int(o[-1]) + 1
+                u[lo : min(hi, q * s)] = True
+                u[max(lo, (q + 1) * s) : hi] = True
+            sends = [
+                np.nonzero(u[j * s : min((j + 1) * s, m)])[0].astype(np.int64) + j * s
+                if j * s < m
+                else np.zeros(0, dtype=np.int64)
+                for j in range(world)
+            ]
+            kmax = max(1, max(len(x) for x in sends))
+            send_idx = sends[rank] - rank * s
+            src = [
+                j * kmax + np.arange(len(sends[j]), dtype=np.int64)
+                for j in range(world)
+                if j != rank
+            ]
+            dst = [sends[j] for j in range(world) if j != rank]
+            recv_src = np.concatenate(src) if src else np.zeros(0, dtype=np.int64)
+            recv_dst = np.concatenate(dst) if dst else np.zeros(0, dtype=np.int64)
+            self.n_send, self.n_recv, self.kmax = len(send_idx), len(recv_src), kmax
+            self.n_need_rows = int(u.sum())
+            extra = [send_idx, recv_src, recv_dst]
+        host = torch.from_numpy(
+            np.concatenate([r_idx, c_idx, tok_tab.reshape(-1)] + extra)
+        )
+        dev = (
+            host
+            if torch.device(device).type == "cpu"
+            else host.pin_memory().to(device, non_blocking=True)
+        )
+        self.r_idx = dev[: self.n_r]
+        self.c_idx = dev[self.n_r : self.n_r + self.n_c]
+        o = self.n_r + self.n_c + tok_tab.size
+        self.tok_tab = dev[self.n_r + self.n_c : o]
+        if sp_aligned:
+            self.send_idx = dev[o : o + self.n_send]
+            self.recv_src = dev[o + self.n_send : o + self.n_send + self.n_recv]
+            self.recv_dst = dev[o + self.n_send + self.n_recv :]
+        self._sub: dict = {}
+
+    def gather_needed(
+        self, comm: SeqParallelSeamComm, packed: torch.Tensor, x_full: torch.Tensor
+    ) -> None:
+        """Exchange the listed rows (fp8 1x128, bitwise the SP gather's rows)
+        into x_full."""
+        assert self.sp_aligned
+        rowb = packed.shape[1]
+        buf = packed.new_zeros((self.kmax, rowb))
+        if self.n_send:
+            torch.index_select(packed, 0, self.send_idx, out=buf[: self.n_send])
+        gat = sp_all_gather_rows(comm, buf)
+        if self.n_recv:
+            rows = gat.index_select(0, self.recv_src)
+            x_full.index_copy_(0, self.recv_dst, fp8_1x128_dequant(rows, comm.hidden))
+
+    def sub(self, t: torch.Tensor, which: str) -> torch.Tensor:
+        """Rows of t in R ('r'), the compress list ('c') or the slice S ('s')."""
+        if which == "s":
+            return t[self.s_lo : self.s_hi]
+        key = (which, id(t))
+        v = self._sub.get(key)
+        if v is None:
+            v = t.index_select(0, self.r_idx if which == "r" else self.c_idx)
+            self._sub[key] = (v, t)  # keeps t alive, so its id stays unique
+            return v
+        return v[0]
+
+    def exchange(
+        self,
+        comm: SeqParallelSeamComm,
+        main: tuple[CacheRows, torch.Tensor],
+        idx: tuple[CacheRows, torch.Tensor] | None,
+    ) -> None:
+        """Owned compressed rows -> every rank's caches; main / idx are
+        (CacheRows, slot mapping)."""
+        if self.n_bnd == 0:
+            return
+        cm, sm = main
+        has_i = idx is not None
+        ci, si = idx if idx is not None else (cm, sm)
+        row_w = cm.d + cm.s + ((ci.d + ci.s) if has_i else 0)
+        row_w = (row_w + 3) // 4 * 4  # 16-byte rows
+        blk = triton.next_power_of_2(max(cm.d, ci.d if has_i else 1))
+        wm, wi = cm.words(), ci.words()
+        buf = torch.empty(self.nmax, row_w, dtype=torch.int32, device=sm.device)
+        args = (
+            self.tok_tab,
+            self.nmax,
+            comm.rank,
+            sm,
+            wm,
+            cm.bs,
+            cm.sw,
+            si,
+            wi,
+            ci.bs,
+            ci.sw,
+        )
+        kw = dict(
+            ROW_W=row_w,
+            DM=cm.d,
+            SM=cm.s,
+            DI=ci.d if has_i else 0,
+            SI=ci.s if has_i else 0,
+            HAS_I=has_i,
+            BLK=blk,
+            num_warps=4,
+        )
+        _comp_rows_xfer[(self.nmax,)](buf, *args, PACK=True, **kw)
+        gat = sp_all_gather_rows(comm, buf.view(torch.uint8)).view(torch.int32)
+        _comp_rows_xfer[(_WS * self.nmax,)](gat, *args, PACK=False, **kw)
+
+
+def sp_all_gather_rows(comm: SeqParallelSeamComm, rows: torch.Tensor) -> torch.Tensor:
+    """uint8 [k, w] per rank -> [world * k, w], rank-major."""
+    k, w = rows.shape
+    pk = rows.contiguous().view(torch.bfloat16)
+    if comm._ca.should_custom_ag(pk):
+        gat = comm._ca.custom_all_gather(pk)
+    else:
+        gat = comm.tp.all_gather(pk, dim=0)
+    return gat.view(torch.uint8).view(-1, w)
+
+
+def sp_compressor_shard_warmup(worker) -> None:
+    """Compile the shard's kernels before serving: generic warmups never reach
+    sequence-parallel steps, so run two mixed prefill + decode steps."""
+    model = worker.get_model()
+    modules = list(model.modules())
+    if not any(getattr(m, "_sp_enabled", False) for m in modules) or not any(
+        getattr(m, "_sp_rowlocal_input", False) for m in modules
+    ):
+        return
+    from vllm.v1.worker.gpu.warmup import run_mixed_prefill_decode_warmup
+
+    runner = worker.model_runner
+    mbt = worker.scheduler_config.max_num_batched_tokens
+    sizes = sorted({mbt, max(SEQ_PARALLEL_MIN_ROWS + 3, mbt // 2 + 3)}, reverse=True)
+    for n in sizes:
+        if n < SEQ_PARALLEL_MIN_ROWS or n > mbt:
+            continue
+        ran = run_mixed_prefill_decode_warmup(
+            runner,
+            worker.execute_model,
+            worker.sample_tokens,
+            n,
+            req_id_prefix=f"_dsv4_sp_rowlocal_input_warmup_{n}",
+        )
+        logger.info(
+            "%s: compressor shard warmup step of %d rows %s",
+            SP_COMPRESSOR_SHARD_LABEL,
+            n,
+            "ran" if ran else "skipped",
+        )

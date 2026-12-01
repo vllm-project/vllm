@@ -6280,6 +6280,8 @@ steps:
   - tests/models/test_deepseek_v4_vl_rocm.py
   - tests/models/test_deepseek_v4_aiter_mega_moe.py
   - tests/models/test_deepseek_v4_rocm_sequence_parallel.py
+  - tests/models/test_deepseek_v4_rocm_compressor_shard_plan.py
+  - tests/models/test_deepseek_v4_rocm_comp_rows_xfer.py
   - vllm/models/deepseek_v4/amd/
   - vllm/models/deepseek_v4/common/
   - vllm/model_executor/layers/fused_moe/
@@ -6295,6 +6297,7 @@ steps:
   - VLLM_ROCM_USE_AITER_MOE=0 pytest -v -s tests/models/test_deepseek_v4_vl_rocm.py
   - pytest -v -s tests/models/test_deepseek_v4_aiter_mega_moe.py
   - pytest -v -s tests/models/test_deepseek_v4_rocm_sequence_parallel.py
+  - pytest -v -s tests/models/test_deepseek_v4_rocm_compressor_shard_plan.py tests/models/test_deepseek_v4_rocm_comp_rows_xfer.py
   dind: false
   working_dir: "/vllm-workspace/"
   agent_pool: mi355_1

@@ -1475,19 +1475,32 @@ class DeepseekV4DecoderLayer(nn.Module):
                 norm_weight=attn_norm_weight,
                 norm_eps=attn_norm_eps,
             )
+            x = None
+        # Row-local attention already returns this rank's reduced rows.
+        rowlocal = self.attn.rowlocal_ready()
+        # Decided before the gather from host state, the same on every rank.
+        input_rows = (
+            rowlocal and fold and x is None and self.attn.rowlocal_input_ready()
+        )
+        if input_rows:
+            x = xs
+        elif x is None:
             x = sp.gather(xs)
         if not fold:
             x = self.attn_norm(x)
-        # Row-local attention already returns this rank's reduced rows.
-        rowlocal = self.attn.rowlocal_ready()
         self.attn._sp_defer_reduce = True
+        if self.attn._sp_rowlocal_input:
+            self.attn._sp_step = sp
         if rowlocal:
             self.attn._sp_rowlocal = sp
+            self.attn._sp_input_rows = input_rows
         try:
             a = self.attn(positions, x, None)
         finally:
             self.attn._sp_defer_reduce = False
+            self.attn._sp_step = None
             self.attn._sp_rowlocal = None
+            self.attn._sp_input_rows = False
             sp_fp8_handoff_clear()
         x = a if rowlocal else sp.reduce_scatter(a)
 
@@ -1781,6 +1794,19 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             SEQ_PARALLEL_MIN_ROWS,
             mbt,
         )
+        if vllm_config.attention_config.dsv4_rowlocal_input:
+            layers = list(islice(self.layers, self.start_layer, self.end_layer))
+            armed = sum(
+                getattr(layer.attn, "_sp_rowlocal_input", False) for layer in layers
+            )
+            logger.info(
+                "dsv4_rowlocal_input: compressor window shard and row-local layer "
+                "input requested on rank %d in %d of %d layers (decided per "
+                "compress ratio at the first sequence-parallel step)",
+                get_tensor_model_parallel_rank(),
+                armed,
+                len(layers),
+            )
         self._sp_moe = self._sp_moe_requested
         if not self._sp_moe:
             return

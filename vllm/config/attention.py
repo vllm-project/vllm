@@ -208,6 +208,12 @@ class AttentionConfig:
     rows on sequence-parallel steps. Costs about 15 GiB of KV cache per GPU
     (full wq_b, wo_a, wo_b copies)."""
 
+    dsv4_rowlocal_input: bool = False
+    """DeepSeek-V4 on ROCm, with `dsv4_rowlocal_attention`: on sequence-parallel
+    steps, run each attention compressor window once on its owner rank and skip
+    the layer-input gather. C4 layers need `indexer_kv_dtype="fp8"`; with the
+    MXFP4 indexer cache only C128 layers engage."""
+
     dsv4_sp_self_check: bool = False
     """Debug only: one-time bitwise checks of the `dsv4_seq_parallel` fast
     paths against the unfused path."""
