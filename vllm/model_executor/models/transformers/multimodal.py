@@ -26,7 +26,6 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import torch
 import transformers
-from packaging.version import Version
 from torch.nn.utils.rnn import pad_sequence
 
 import vllm.envs as envs
@@ -89,9 +88,6 @@ _MAX_FRAMES_PER_VIDEO = 16
 _MAX_DUMMY_SIDE = 10_000
 # Tiny inputs trip processors' channel-axis inference
 _MIN_DUMMY_SIDE = 224
-# Transformers >= 5.23 no longer writes the kwargs of `_get_num_multimodal_tokens` into
-# the processor class's defaults, where a request's kwargs would stay for later requests
-_COUNT_TAKES_REQUEST_KWARGS = Version(transformers.__version__) >= Version("5.23.0")
 
 
 def _get_embed_token_id(
@@ -943,8 +939,8 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
         images = mm_data.get("images")
         if not isinstance(images, Iterable) or not images:
             return None
-        if not _COUNT_TAKES_REQUEST_KWARGS:
-            mm_kwargs = {}
+        if mm_kwargs:
+            Base.check_version("5.23.0", "per-request image processor kwargs")
         try:
             sizes = [(image.height, image.width) for image in images]
             mm_tokens = self.info.get_hf_processor()._get_num_multimodal_tokens(
@@ -959,6 +955,7 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
         mm_items: MultiModalDataItems,
         hf_kwargs: Mapping[str, object],
     ) -> "BatchFeature":
+        request_kwargs = hf_kwargs
         hf_data, hf_kwargs, passthrough_data = self._get_hf_mm_inputs(
             mm_items, hf_kwargs
         )
@@ -1083,7 +1080,7 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
             )
             if modality == "image":
                 hf_inputs["num_image_patches"] = self._get_num_image_patches(
-                    hf_inputs, hf_data, hf_kwargs, len(seqs)
+                    hf_inputs, hf_data, request_kwargs, len(seqs)
                 )
             elif modality == "audio":
                 hf_inputs["num_audio_tokens"] = _count_embed_tokens(
