@@ -95,7 +95,7 @@ class TestBuilderResolution:
         assert get_kv_cache_config_builder(cfg) is not get_kv_cache_config_builder(cfg)
 
     def test_public_interface_declares_two_placement_hooks(self):
-        # get_kv_cache_configs lives in kv_cache_planning and is Core-owned;
+        # get_kv_cache_config lives in kv_cache_planning and is Core-owned;
         # the builder only declares the placement hooks.
         assert KVCacheConfigBuilder.__abstractmethods__ == {
             "get_kv_cache_groups",

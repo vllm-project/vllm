@@ -1578,7 +1578,7 @@ class DefaultKVCacheConfigBuilder(KVCacheConfigBuilder):
     Subclasses override only the hooks they need. The planning flow and its
     invariants (`num_gpu_blocks_override`, null-block reservation, auto-fit,
     admission checks, cross-rank convergence) stay in the Core-owned
-    `get_kv_cache_configs`.
+    `get_kv_cache_config`.
     """
 
     def get_kv_cache_groups(
@@ -1648,7 +1648,7 @@ def shrink_kv_cache_configs(
         groups = kv_cache_config.kv_cache_groups
         if groups:
             # The null block is held back by the BlockPool, as in the capacity
-            # check of `get_kv_cache_configs`.
+            # check of `get_kv_cache_config`.
             _check_enough_kv_cache_memory(
                 builder,
                 vllm_config,

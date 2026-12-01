@@ -491,7 +491,9 @@ def test_scheduler_uses_worker_namespace_for_uniform_type_groups(monkeypatch):
     install_memory_runtime(monkeypatch)
     worker_config = _uniform_type_kv_cache_config(block_stride=192)
     vllm_config = _vllm_config({"mode": "embedded"})
-    scheduler = UMBPStoreConnector(vllm_config, KVConnectorRole.SCHEDULER, worker_config)
+    scheduler = UMBPStoreConnector(
+        vllm_config, KVConnectorRole.SCHEDULER, worker_config
+    )
     worker = UMBPStoreConnector(vllm_config, KVConnectorRole.WORKER, worker_config)
     try:
         handshake(scheduler, worker)

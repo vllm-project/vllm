@@ -801,7 +801,9 @@ def test_pipeline_stages_describe_every_stage():
     vllm_config.cache_config.kv_cache_layout = "LBNHC"
     vllm_config.parallel_config.pipeline_parallel_size = 2
 
-    stages = get_kv_cache_config(vllm_config, layer_configs, [2**30] * 4).pipeline_stages
+    stages = get_kv_cache_config(
+        vllm_config, layer_configs, [2**30] * 4
+    ).pipeline_stages
 
     page = kv_cache_planning._get_layer_block_stride(layer.spec)
     assert [stage.bytes_per_block for stage in stages] == [2 * page, 3 * page]
@@ -2506,9 +2508,7 @@ def test_finalize_extensible_kv_cache_refits_auto_max_model_len():
         vllm_config, groups, num_blocks=32
     )
     measured = [CompilationTimes(0.0, 0.0, num_kv_blocks=9)]
-    kv_cache_planning.finalize_extensible_kv_cache(
-        vllm_config, config, measured
-    )
+    kv_cache_planning.finalize_extensible_kv_cache(vllm_config, config, measured)
     # 8 usable blocks besides the null block.
     assert vllm_config.model_config.max_model_len == spec.block_size * 8
     assert config.num_blocks == 9
@@ -2539,9 +2539,7 @@ def test_finalize_extensible_kv_cache_auto_max_model_len_warns_when_short(
     )
     caplog_vllm.clear()
     measured = [CompilationTimes(0.0, 0.0, num_kv_blocks=9)]
-    kv_cache_planning.finalize_extensible_kv_cache(
-        vllm_config, config, measured
-    )
+    kv_cache_planning.finalize_extensible_kv_cache(vllm_config, config, measured)
     assert vllm_config.model_config.max_model_len == fitted
     records = [
         r for r in caplog_vllm.records if "auto reduced max_model_len" in r.getMessage()
@@ -2574,9 +2572,7 @@ def test_finalize_extensible_kv_cache_auto_max_model_len_no_room():
     # Only the null block fits.
     measured = [CompilationTimes(0.0, 0.0, num_kv_blocks=1)]
     with pytest.raises(ValueError, match="gpu_memory_utilization"):
-        kv_cache_planning.finalize_extensible_kv_cache(
-            vllm_config, config, measured
-        )
+        kv_cache_planning.finalize_extensible_kv_cache(vllm_config, config, measured)
 
 
 def test_shrink_kv_cache_configs_leaves_host_resident_tensors():
