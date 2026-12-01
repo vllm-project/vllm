@@ -556,11 +556,11 @@ class OnlineDerenderer:
             return {}
         return (
             chat_request.build_chat_params(
-                self.chat_template,
-                self.chat_template_content_format,
+                self.chat_template_config.chat_template,
+                self.chat_template_config.chat_template_content_format,
                 self.reasoning_effort_map,
             )
-            .with_defaults(self.default_chat_template_kwargs)
+            .with_defaults(self.chat_template_config.default_chat_template_kwargs)
             .chat_template_kwargs
         )
 

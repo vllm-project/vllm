@@ -319,7 +319,7 @@ class AnthropicServingMessages(OpenAIServingChat):
                 cls._detect_merge_inline_system(
                     resolve_chat_template(
                         renderer.tokenizer,
-                        online_renderer.chat_template,
+                        online_renderer.chat_template_config.chat_template,
                         tools,
                         model_config=online_renderer.model_config,
                     )
@@ -388,11 +388,12 @@ class AnthropicServingMessages(OpenAIServingChat):
             for role, marker in zip(("system", "user") * 2, markers)
         ]
         renderer = online_renderer.renderer
+        template_config = online_renderer.chat_template_config
         params = ChatParams(
-            chat_template=online_renderer.chat_template,
-            chat_template_content_format=online_renderer.chat_template_content_format,
+            chat_template=template_config.chat_template,
+            chat_template_content_format=template_config.chat_template_content_format,
             chat_template_kwargs={"add_generation_prompt": True},
-        ).with_defaults(online_renderer.default_chat_template_kwargs)
+        ).with_defaults(template_config.default_chat_template_kwargs)
 
         def render(msgs: list[Any]) -> str:
             _, prompt = renderer.render_messages(msgs, params)

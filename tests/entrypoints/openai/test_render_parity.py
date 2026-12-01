@@ -33,6 +33,7 @@ from vllm.exceptions import VLLMValidationError
 from vllm.inputs import tokens_input
 from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.renderers.params import ChatParams
+from vllm.renderers.types import MultiModalRequestPolicy
 
 _MODEL = "test-model"
 _USER = [{"role": "user", "content": "Hello"}]
@@ -236,12 +237,10 @@ def online_renderer(model_config: MockModelConfig, request) -> OnlineRenderer:
         model_config=model_config,
         renderer=renderer,
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="auto",
+        mm_request_policy=MultiModalRequestPolicy(trust_request_mm_kwargs=True),
         enable_auto_tools=True,
         tool_parser="openai",
         exclude_tools_when_tool_choice_none=exclude_tools_when_tool_choice_none,
-        trust_request_mm_kwargs=True,
     )
 
 
@@ -261,8 +260,10 @@ def serving_responses(
         models=MagicMock(),
         online_renderer=online_renderer,
         request_logger=None,
-        chat_template=online_renderer.chat_template,
-        chat_template_content_format=online_renderer.chat_template_content_format,
+        chat_template=online_renderer.chat_template_config.chat_template,
+        chat_template_content_format=(
+            online_renderer.chat_template_config.chat_template_content_format
+        ),
         enable_auto_tools=True,
         tool_parser="openai",
     )
@@ -500,7 +501,7 @@ class TestTemplateKwargsRenderParity:
         self, online_renderer, serving_responses, monkeypatch
     ):
         """Null and auto inherit server defaults; explicit false overrides them."""
-        online_renderer.default_chat_template_kwargs = {
+        online_renderer.chat_template_config.default_chat_template_kwargs = {
             "reasoning_effort": "medium",
             "mode": "strict",
             "enable_thinking": True,

@@ -43,7 +43,7 @@ class PoolingBaseServing(ABC, BaseServing):
         models: OpenAIServingModels,
         *,
         request_logger: RequestLogger | None,
-        chat_template_config: ChatTemplateConfig | None = None,
+        chat_template_config: ChatTemplateConfig,
         mm_request_policy: MultiModalRequestPolicy | None = None,
         return_tokens_as_token_ids: bool = False,
         log_error_stack: bool = False,
@@ -60,7 +60,7 @@ class PoolingBaseServing(ABC, BaseServing):
         self.return_tokens_as_token_ids = return_tokens_as_token_ids
         self.log_error_stack = log_error_stack
         self.chat_template_config = chat_template_config
-        self.mm_request_policy = mm_request_policy
+        self.mm_request_policy = mm_request_policy or MultiModalRequestPolicy()
 
         # Shared thread pool executor for preprocessing and postprocessing.
         self._executor: Executor = self.renderer._executor

@@ -77,8 +77,6 @@ def _build_serving_tokenization(engine: AsyncLLM) -> ServingTokenization:
         model_config=engine.model_config,
         renderer=engine.renderer,
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="auto",
     )
     return ServingTokenization(
         models,

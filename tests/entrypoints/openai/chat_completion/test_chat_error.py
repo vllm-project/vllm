@@ -101,8 +101,6 @@ def _build_serving_chat(
         model_config=engine.model_config,
         renderer=engine.renderer,
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="auto",
     )
 
     serving_chat = OpenAIServingChat(
@@ -215,8 +213,6 @@ def _build_serving_render(
         model_config=engine.model_config,
         renderer=engine.renderer,
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="auto",
     )
 
     serving_render = ServingRender(models, online_renderer)
@@ -566,8 +562,6 @@ async def test_online_renderer_rejects_mm_processor_kwargs_by_default():
         model_config=model_config,
         renderer=MagicMock(),
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="auto",
     )
 
     request = ChatCompletionRequest(
@@ -600,8 +594,6 @@ async def test_online_renderer_rejects_media_io_kwargs_by_default():
         model_config=model_config,
         renderer=MagicMock(),
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="auto",
     )
 
     request = ChatCompletionRequest(

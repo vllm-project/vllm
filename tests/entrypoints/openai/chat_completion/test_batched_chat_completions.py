@@ -35,6 +35,7 @@ from vllm.exceptions import VLLMValidationError
 from vllm.outputs import CompletionOutput, RequestOutput
 from vllm.reasoning import ReasoningParserManager
 from vllm.renderers.online_renderer import OnlineRenderer
+from vllm.renderers.types import ChatTemplateConfig
 from vllm.v1.engine.async_llm import AsyncLLM
 
 # any model with a chat template defined in tokenizer_config should work here
@@ -485,8 +486,6 @@ async def test_batched_harmony_response_format_uses_structural_tag() -> None:
         model_config=mock_engine.model_config,
         renderer=mock_engine.renderer,
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="auto",
         reasoning_parser="openai_gptoss",
     )
     serving = OpenAIServingChatBatch(
@@ -537,8 +536,7 @@ async def test_batched_chat_logs_outputs_when_enabled() -> None:
         model_config=mock_engine.model_config,
         renderer=mock_engine.renderer,
         request_logger=None,
-        chat_template=CHAT_TEMPLATE,
-        chat_template_content_format="auto",
+        chat_template_config=ChatTemplateConfig(chat_template=CHAT_TEMPLATE),
     )
     request_logger = MagicMock(spec=RequestLogger)
     serving = OpenAIServingChatBatch(
@@ -684,8 +682,7 @@ async def test_batched_reasoning_wiring_matches_single_chat() -> None:
             model_config=mock_model_config,
             renderer=mock_engine.renderer,
             request_logger=None,
-            chat_template=CHAT_TEMPLATE,
-            chat_template_content_format="auto",
+            chat_template_config=ChatTemplateConfig(chat_template=CHAT_TEMPLATE),
             reasoning_parser=REASONING_PARSER,
         )
         return mock_engine, cls(

@@ -112,8 +112,6 @@ def _build_serving_completion(
         model_config=engine.model_config,
         renderer=engine.renderer,
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="auto",
     )
     return OpenAIServingCompletion(
         engine,
@@ -486,8 +484,6 @@ def _build_online_renderer_for_completion(
         model_config=model_config,
         renderer=renderer,
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="auto",
     )
 
 
@@ -756,8 +752,6 @@ def _build_serving_render(
         model_config=engine.model_config,
         renderer=engine.renderer,
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="auto",
     )
 
     serving_render = ServingRender(models, online_renderer)

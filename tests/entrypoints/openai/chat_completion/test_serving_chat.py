@@ -54,6 +54,7 @@ from vllm.parser import HarmonyParser
 from vllm.renderers.hf import HfRenderer
 from vllm.renderers.mistral import MistralRenderer
 from vllm.renderers.online_renderer import OnlineRenderer
+from vllm.renderers.types import ChatTemplateConfig
 from vllm.tokenizers import get_tokenizer
 from vllm.tokenizers.mistral import MistralTokenizer
 from vllm.tokenizers.registry import cached_tokenizer_from_config
@@ -599,8 +600,7 @@ def _build_online_renderer(
         model_config=engine.model_config,
         renderer=engine.renderer,
         request_logger=None,
-        chat_template=CHAT_TEMPLATE,
-        chat_template_content_format="auto",
+        chat_template_config=ChatTemplateConfig(chat_template=CHAT_TEMPLATE),
     )
 
 

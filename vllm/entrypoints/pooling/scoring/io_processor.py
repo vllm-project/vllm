@@ -10,9 +10,16 @@ import torch.nn.functional as F
 from vllm import PoolingParams, PoolingRequestOutput, TokensPrompt
 from vllm.exceptions import ChatTemplateResolutionError, VLLMValidationError
 from vllm.logger import init_logger
-from vllm.renderers import ChatParams, TokenizeParams
-from vllm.renderers.chat_utils import ChatTemplateContentFormat
-from vllm.renderers.hf import resolve_chat_template, safe_apply_chat_template
+from vllm.renderers import TokenizeParams, merge_kwargs
+from vllm.renderers.chat_utils import (
+    ChatTemplateContentFormat,
+    ChatTemplateContentFormatOption,
+)
+from vllm.renderers.hf import (
+    resolve_chat_template,
+    resolve_chat_template_content_format,
+    safe_apply_chat_template,
+)
 from vllm.renderers.inputs.preprocess import (
     extract_target_prompt,
     parse_model_prompt,
@@ -485,6 +492,11 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
     pooling_task: PoolingTask = "classify"
 
     def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+
+        if is_mistral_tokenizer(self.tokenizer):
+            raise ValueError("MistralTokenizer not supported for cross-encoding")
+
         from vllm.model_executor.model_loader import get_model_cls
         from vllm.model_executor.models.interfaces import supports_score_template
 
@@ -492,17 +504,23 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
         self.supports_score_template = supports_score_template(model)
         self.model = model if self.supports_score_template else None
         self.use_sep_token = self.model_config.use_sep_token
-        self.load_sentence_transformers_config()
 
-        # load_sentence_transformers_config should be called before initializing super,
-        # which initializes the renderer.
-        super().__init__(*args, **kwargs)
-        if is_mistral_tokenizer(self.tokenizer):
-            raise ValueError("MistralTokenizer not supported for cross-encoding")
+        self.saved_chat_template: str | None = None
+        self.saved_chat_template_kwargs: dict[str, Any] = {}
+        if not self.supports_score_template:
+            try:
+                self.saved_chat_template, self.saved_chat_template_kwargs = (
+                    self._get_saved_chat_template()
+                )
+            except ValueError:
+                # An explicit chat template takes precedence anyway.
+                if self.chat_template_config.chat_template is None:
+                    raise
 
         if (
             getattr(self.model_config.hf_config, "is_original_qwen3_reranker", False)
             and self.chat_template_config.chat_template is None
+            and self.saved_chat_template is None
         ):
             suggested_template = (
                 "examples/pooling/score/template/qwen3_vl_reranker.jinja"
@@ -518,52 +536,40 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
                 suggested_template,
             )
 
-    def load_sentence_transformers_config(self) -> None:
-        """Adopt the Sentence Transformers config as a fallback for defaults."""
-        # Explicit defaults take precedence: only fields that are None are filled
-        # in from `load_sentence_transformers_config`.
-        if (
-            self.chat_template_config.chat_template is not None
-            and self.chat_template_config.default_chat_template_kwargs is not None
-        ):
-            # Both defaults already supplied; nothing to adopt.
-            return
-
-        st_kwargs = get_sentence_transformers_chat_template_kwargs(
+    def _get_saved_chat_template(self) -> tuple[str | None, dict[str, Any]]:
+        """Get the chat template and kwargs declared by the Sentence
+        Transformers config, if any."""
+        saved_kwargs = get_sentence_transformers_chat_template_kwargs(
             self.model_config.model, self.model_config.revision
         )
-        if st_kwargs is None:
-            return
+        if saved_kwargs is None:
+            return None, {}
 
-        st_kwargs = dict(st_kwargs)
-        template_name = st_kwargs.pop("chat_template", None)
-        if template_name == "default":
-            template_name = None
+        saved_kwargs = dict(saved_kwargs)
+        name = saved_kwargs.pop("chat_template", None)
+        if name == "default":
+            name = None
+        template = resolve_chat_template(
+            self.tokenizer,
+            chat_template=name,
+            tools=None,
+            model_config=self.model_config,
+        )
+        # Hugging Face returns an unknown template name unchanged.
+        if template is None or template == name:
+            raise ValueError(
+                "The Sentence Transformers config declares message inputs, but "
+                f"the checkpoint has no {name or 'default'!r} chat template."
+            )
 
         if self.chat_template_config.chat_template is None:
-            template = resolve_chat_template(
-                self.tokenizer,
-                chat_template=template_name,
-                tools=self.chat_template_config.tool_dicts,
-                model_config=self.model_config,
-            )
-            # Hugging Face returns an unknown template name unchanged.
-            if template is None or template == template_name:
-                raise ValueError(
-                    "The Sentence Transformers config declares message inputs, "
-                    f"but the checkpoint has no {template_name or 'default'!r} "
-                    "chat template."
-                )
             logger.info_once(
                 "Scoring with the %r chat template declared by the Sentence "
                 "Transformers config. Its suffix is not restored after "
                 "truncation; use max_tokens_per_doc to truncate documents.",
-                template_name or "default",
+                name or "default",
             )
-            self.chat_template_config.chat_template = template
-
-        if self.chat_template_config.default_chat_template_kwargs is None:
-            self.chat_template_config.default_chat_template_kwargs = st_kwargs
+        return template, saved_kwargs
 
     #######################################
     # online APIs
@@ -601,6 +607,10 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
                 tok_params=chat_tok_params
                 if isinstance(data_1[i], list)
                 else cmpl_tok_params,
+                chat_template=self.chat_template_config.chat_template,
+                chat_template_content_format=(
+                    self.chat_template_config.chat_template_content_format
+                ),
                 max_tokens_per_query=max_tokens_per_query,
                 max_tokens_per_doc=max_tokens_per_doc,
                 prompt_extras=ctx.prompt_extras,
@@ -635,7 +645,6 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
 
         cmpl_tok_params = ctx.build_tok_params(self.renderer.default_cmpl_tok_params)
         chat_tok_params = ctx.build_tok_params(self.renderer.default_chat_tok_params)
-        chat_params = ctx.build_chat_params(ctx.pooling_params)
 
         prompt_extras = ctx.pooling_params.extra_kwargs
 
@@ -647,7 +656,12 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
                 yield ScoringRenderParams(
                     data_1=data_1[i],
                     data_2=data_2[i],
-                    chat_params=chat_params,
+                    chat_template=(
+                        self.chat_template_config.chat_template
+                        if ctx.chat_template is None
+                        else ctx.chat_template
+                    ),
+                    chat_template_content_format=ctx.chat_template_content_format,
                     max_tokens_per_query=max_tokens_per_query,
                     max_tokens_per_doc=max_tokens_per_doc,
                     tok_params=chat_tok_params
@@ -699,10 +713,14 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
         _, engine_prompt = self.get_score_prompt(
             data_1=render_params["data_1"],
             data_2=render_params["data_2"],
-            tok_params=tok_params,
-            chat_params=render_params["chat_params"],
+            encode_kwargs=tok_params.get_encode_kwargs(),
+            chat_template=render_params["chat_template"],
+            chat_template_content_format=render_params["chat_template_content_format"],
             max_tokens_per_query=render_params["max_tokens_per_query"],
             max_tokens_per_doc=render_params["max_tokens_per_doc"],
+            chat_template_kwargs=prompt_extras.get("chat_template_kwargs")
+            if prompt_extras
+            else None,
         )
 
         tok_params.apply_post_tokenization(self.tokenizer, engine_prompt)
@@ -749,22 +767,42 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
         self,
         data_1: ScoreData,
         data_2: ScoreData,
-        tok_params: TokenizeParams,
-        chat_params: ChatParams,
+        encode_kwargs: dict[str, Any],
+        chat_template: str | None = None,
         max_tokens_per_query: int = 0,
         max_tokens_per_doc: int = 0,
-    ) -> tuple[str, TokensPrompt]:
+        chat_template_kwargs: dict[str, Any] | None = None,
+        chat_template_content_format: ChatTemplateContentFormatOption | None = None,
+    ):
         model_config = self.model_config
         tokenizer = self.tokenizer
-        encode_kwargs = tok_params.get_encode_kwargs()
 
-        chat_template = chat_params.chat_template
-        chat_template_kwargs = chat_params.chat_template_kwargs
+        chat_template_kwargs = merge_kwargs(
+            self.chat_template_config.default_chat_template_kwargs, chat_template_kwargs
+        )
+        if chat_template is None and self.saved_chat_template is not None:
+            chat_template = self.saved_chat_template
+            chat_template_kwargs = merge_kwargs(
+                self.saved_chat_template_kwargs, chat_template_kwargs
+            )
 
-        content_format = chat_params.chat_template_content_format
-        if chat_template is None or content_format == "auto":
-            content_format = "string"
-        content_format = cast(ChatTemplateContentFormat, content_format)
+        given_format = (
+            chat_template_content_format
+            or self.chat_template_config.chat_template_content_format
+        )
+        content_format: ChatTemplateContentFormat = "string"
+        if chat_template is not None:
+            content_format = (
+                resolve_chat_template_content_format(
+                    chat_template,
+                    tools=None,
+                    given_format=given_format,
+                    tokenizer=tokenizer,
+                    model_config=model_config,
+                )
+                if given_format == "auto"
+                else given_format
+            )
 
         conversation, mm_data, mm_uuids = parse_score_messages(
             data_1, data_2, model_config, content_format

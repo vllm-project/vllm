@@ -12,7 +12,7 @@ from vllm import PoolingParams, PoolingRequestOutput, PromptType
 from vllm.inputs import DataPrompt, EngineInput
 from vllm.lora.request import LoRARequest
 from vllm.outputs import LateChunkingMetadata
-from vllm.renderers import ChatParams, TokenizeParams, merge_kwargs
+from vllm.renderers import ChatParams, TokenizeParams
 from vllm.renderers.chat_utils import (
     ChatCompletionMessageParam,
     ChatTemplateContentFormatOption,
@@ -20,7 +20,6 @@ from vllm.renderers.chat_utils import (
 from vllm.renderers.inputs import DictPrompt
 from vllm.tasks import PoolingTask
 
-from ...exceptions import VLLMValidationError
 from .classify.protocol import (
     ClassificationChatRequest,
     ClassificationCompletionRequest,
@@ -146,13 +145,6 @@ class OfflineInputsContext:
     add_special_tokens: bool | None = None
     tokenization_kwargs: dict[str, Any] | None = None
 
-    # chat_params:
-    add_generation_prompt: bool | None = None
-    continue_final_message: bool | None = None
-    chat_template: str | None = None
-    chat_template_content_format: ChatTemplateContentFormatOption = "auto"
-    chat_template_kwargs: dict[str, Any] | None = None
-
     def build_tok_params(
         self,
         default_tok_params: TokenizeParams,
@@ -165,56 +157,6 @@ class OfflineInputsContext:
         if not tok_kwargs:
             return default_tok_params
         return default_tok_params.with_kwargs(**tok_kwargs)
-
-    def build_chat_params(
-        self,
-        params: PoolingParams,
-    ) -> ChatParams:
-        merged_chat_template_kwargs = self.build_chat_template_kwargs(params)
-        return ChatParams(
-            chat_template=self.chat_template,
-            chat_template_content_format=self.chat_template_content_format,
-            chat_template_kwargs=merged_chat_template_kwargs,
-        )
-
-    def build_chat_template_kwargs(self, params: PoolingParams) -> dict[str, Any]:
-        # Priority: explicit `add_generation_prompt` / `continue_final_message`
-        #         > `self.chat_template_kwargs`
-        #         > `params.extra_kwargs["chat_template_kwargs"]`
-        #         > `chat_template_kwargs` (e.g., saved ST kwargs)
-        #         > default (`add_generation_prompt=False`,
-        #                    `continue_final_message=False`)
-        default_flags: dict[str, Any] = {
-            "add_generation_prompt": False,
-            "continue_final_message": False,
-        }
-        extra_kwargs: dict[str, Any] = dict(params.extra_kwargs or {})
-
-        # Merge base defaults, passed-in kwargs (such as saved ST kwargs),
-        # `params.extra_kwargs`, and context-level `self.chat_template_kwargs`.
-        merged = dict(
-            merge_kwargs(
-                merge_kwargs(
-                    default_flags,
-                    extra_kwargs.get("chat_template_kwargs"),
-                ),
-                self.chat_template_kwargs,
-            )
-            or {}
-        )
-
-        # Explicit tri-state fields take highest precedence when not None.
-        if self.add_generation_prompt is not None:
-            merged["add_generation_prompt"] = self.add_generation_prompt
-        if self.continue_final_message is not None:
-            merged["continue_final_message"] = self.continue_final_message
-
-        if merged.get("add_generation_prompt") and merged.get("continue_final_message"):
-            raise VLLMValidationError(
-                "Cannot set both `continue_final_message` and "
-                "`add_generation_prompt` to True."
-            )
-        return merged
 
 
 @dataclass(slots=True)
@@ -276,7 +218,8 @@ class EncodeChatRenderParams(RenderParams):
 class ScoringRenderParams(RenderParams):
     data_1: ScoreData
     data_2: ScoreData
-    chat_params: ChatParams
+    chat_template: str | None
+    chat_template_content_format: ChatTemplateContentFormatOption
     max_tokens_per_query: int
     max_tokens_per_doc: int
 

@@ -79,6 +79,7 @@ from vllm.renderers.online_renderer import (
     OnlineRenderer,
     _extract_allowed_tools_from_mcp_requests,
 )
+from vllm.renderers.types import ChatTemplateConfig
 from vllm.sampling_params import SamplingParams
 from vllm.v1.metrics.stats import RequestStateStats
 
@@ -89,7 +90,7 @@ def _new_online_renderer() -> OnlineRenderer:
     renderer = OnlineRenderer.__new__(OnlineRenderer)
     renderer.exclude_tools_when_tool_choice_none = False
     renderer.parser = None
-    renderer.trust_request_chat_template = True
+    renderer.chat_template_config = ChatTemplateConfig(trust_request_chat_template=True)
     renderer.reasoning_effort_map = {}
     return renderer
 
@@ -353,9 +354,11 @@ async def test_online_renderer_renders_non_harmony_responses_with_explicit_histo
 ):
     renderer = _new_online_renderer()
     renderer.use_harmony = False
-    renderer.chat_template = "server-template"
-    renderer.chat_template_content_format = "string"
-    renderer.default_chat_template_kwargs = {"server_default": "kept"}
+    renderer.chat_template_config.chat_template = "server-template"
+    renderer.chat_template_config.chat_template_content_format = "string"
+    renderer.chat_template_config.default_chat_template_kwargs = {
+        "server_default": "kept"
+    }
     renderer.parser = None
     preprocess_chat = AsyncMock(
         return_value=(
@@ -455,9 +458,9 @@ async def test_online_renderer_tool_search_output_follows_template(
 
     renderer = _new_online_renderer()
     renderer.use_harmony = False
-    renderer.chat_template = None
-    renderer.chat_template_content_format = "string"
-    renderer.default_chat_template_kwargs = {}
+    renderer.chat_template_config.chat_template = None
+    renderer.chat_template_config.chat_template_content_format = "string"
+    renderer.chat_template_config.default_chat_template_kwargs = {}
     renderer.model_config = MockModelConfig()
     renderer.renderer = MagicMock(spec=HfRenderer)
     renderer.renderer.tokenizer = MagicMock()
@@ -517,8 +520,6 @@ async def _render_responses_with_reuse(
         model_config=MockModelConfig(),
         renderer=MagicMock(),
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="auto",
     )
     render_chat = AsyncMock(return_value=([[]], [tokens_input([1, 2])]))
     monkeypatch.setattr(online_renderer.renderer, "render_chat_async", render_chat)
@@ -612,11 +613,11 @@ async def test_online_renderer_rejects_untrusted_responses_chat_template(
 ):
     renderer = _new_online_renderer()
     renderer.use_harmony = False
-    renderer.chat_template = "server-template"
-    renderer.chat_template_content_format = "string"
-    renderer.default_chat_template_kwargs = {}
+    renderer.chat_template_config.chat_template = "server-template"
+    renderer.chat_template_config.chat_template_content_format = "string"
+    renderer.chat_template_config.default_chat_template_kwargs = {}
     renderer.exclude_tools_when_tool_choice_none = False
-    renderer.trust_request_chat_template = False
+    renderer.chat_template_config.trust_request_chat_template = False
     renderer.parser = None
     preprocess_chat = AsyncMock(
         return_value=([], [tokens_input([1])]),

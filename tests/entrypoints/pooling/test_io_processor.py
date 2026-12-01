@@ -10,16 +10,19 @@ from vllm.entrypoints.pooling.base.io_processor import PoolingIOProcessor
 from vllm.entrypoints.pooling.types import OfflineEncodeInputsContext
 from vllm.exceptions import VLLMValidationError
 from vllm.renderers import TokenizeParams
+from vllm.renderers.types import ChatTemplateConfig
 
 
 @pytest.fixture
 def processor() -> PoolingIOProcessor:
-    return object.__new__(PoolingIOProcessor)
+    processor = object.__new__(PoolingIOProcessor)
+    processor.chat_template_config = ChatTemplateConfig()
+    return processor
 
 
 def test_rejects_untrusted_request_chat_template(processor: PoolingIOProcessor):
     with pytest.raises(VLLMValidationError) as exc_info:
-        processor._validate_chat_template("template", None, False)
+        processor._validate_chat_template("template", None)
 
     assert str(exc_info.value) == (
         "Chat template is passed with request, but "

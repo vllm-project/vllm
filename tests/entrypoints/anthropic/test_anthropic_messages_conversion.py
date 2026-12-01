@@ -61,6 +61,7 @@ from vllm.entrypoints.serve.exception_handling.handlers.validation import (
     validation_exception_handler,
 )
 from vllm.exceptions import VLLMValidationError
+from vllm.renderers.types import ChatTemplateConfig
 
 _convert = AnthropicServingMessages.to_chat_completion_request
 _img_url = AnthropicServingMessages._convert_image_source_to_url
@@ -1565,8 +1566,6 @@ class TestDetectMergeInlineSystem:
             model_config=model_config,
             renderer=renderer_from_config(VllmConfig(model_config=model_config)),
             request_logger=None,
-            chat_template=None,
-            chat_template_content_format="auto",
         )
         assert (
             AnthropicServingMessages._should_merge_inline_system(online_renderer)
@@ -1579,9 +1578,11 @@ class TestDetectMergeInlineSystem:
         renderer.render_messages.side_effect = ValueError
         online_renderer = SimpleNamespace(
             renderer=renderer,
-            chat_template="custom",
-            chat_template_content_format="string",
-            default_chat_template_kwargs={"thinking": False},
+            chat_template_config=ChatTemplateConfig(
+                chat_template="custom",
+                chat_template_content_format="string",
+                default_chat_template_kwargs={"thinking": False},
+            ),
         )
         AnthropicServingMessages._should_merge_inline_system(online_renderer)
         params = renderer.render_messages.call_args.args[1]
@@ -1602,9 +1603,11 @@ class TestDetectMergeInlineSystem:
         renderer.render_messages.side_effect = ValueError
         online_renderer = SimpleNamespace(
             renderer=renderer,
-            chat_template=None,
-            chat_template_content_format="auto",
-            default_chat_template_kwargs={},
+            chat_template_config=ChatTemplateConfig(
+                chat_template=None,
+                chat_template_content_format="auto",
+                default_chat_template_kwargs={},
+            ),
         )
         assert AnthropicServingMessages._should_merge_inline_system(online_renderer)
         assert "--chat-template" not in mock_logger.warning_once.call_args.args[0]

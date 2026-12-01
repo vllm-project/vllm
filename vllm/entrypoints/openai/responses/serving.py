@@ -338,7 +338,7 @@ class OpenAIServingResponses(GenerateBaseServing):
             request_chat_template=None,
             chat_template_kwargs=request.chat_template_kwargs,
             trust_request_chat_template=(
-                self.online_renderer.trust_request_chat_template
+                self.online_renderer.chat_template_config.trust_request_chat_template
             ),
         )
         if maybe_template_error is not None:

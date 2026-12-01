@@ -20,6 +20,7 @@ from vllm.entrypoints.scale_out.token_in_token_out.protocol import (
 )
 from vllm.outputs import CompletionOutput
 from vllm.renderers.online_derenderer import OnlineDerenderer
+from vllm.renderers.types import ChatTemplateConfig
 from vllm.tokenizers import get_tokenizer
 from vllm.tokenizers.detokenizer_utils import convert_ids_list_to_tokens
 
@@ -1966,8 +1967,7 @@ def _derender_hermes_chat(
         model_config,
         renderer,
         request_logger=None,
-        chat_template="{{ messages }}",
-        chat_template_content_format="auto",
+        chat_template_config=ChatTemplateConfig(chat_template="{{ messages }}"),
         enable_auto_tools=True,
         tool_parser="hermes",
     )
@@ -2080,8 +2080,7 @@ def _make_derenderer(tokenizer, generation_config: dict | None = None, **kwargs)
         model_config,
         renderer,
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="string",
+        chat_template_config=ChatTemplateConfig(chat_template_content_format="string"),
         **kwargs,
     )
 

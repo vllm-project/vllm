@@ -298,12 +298,13 @@ class OnlineRenderer:
         else:
             tool_dicts = [tool.model_dump() for tool in request.tools]
 
+        template_config = self.chat_template_config
         if not self.use_harmony:
             # Common case.
             error_check_ret = self.validate_chat_template(
                 request_chat_template=request.chat_template,
                 chat_template_kwargs=request.chat_template_kwargs,
-                trust_request_chat_template=self.chat_template_config.trust_request_chat_template,
+                trust_request_chat_template=template_config.trust_request_chat_template,
             )
             if error_check_ret is not None:
                 return error_check_ret
@@ -311,9 +312,11 @@ class OnlineRenderer:
             conversation, engine_inputs = await self.preprocess_chat(
                 request,
                 request.messages,
-                default_template=self.chat_template_config.chat_template,
-                default_template_content_format=self.chat_template_config.chat_template_content_format,
-                default_template_kwargs=self.chat_template_config.default_chat_template_kwargs,
+                default_template=template_config.chat_template,
+                default_template_content_format=(
+                    template_config.chat_template_content_format
+                ),
+                default_template_kwargs=template_config.default_chat_template_kwargs,
                 tool_dicts=tool_dicts,
                 parser=self.parser,
                 skip_mm_cache=skip_mm_cache,
@@ -346,10 +349,11 @@ class OnlineRenderer:
         skip_mm_cache: bool = False,
     ) -> ResponsesRenderResult | ErrorResponse:
         """Render a Responses request using only explicitly supplied history."""
+        template_config = self.chat_template_config
         template_error = self.validate_chat_template(
             request_chat_template=None,
             chat_template_kwargs=request.chat_template_kwargs,
-            trust_request_chat_template=self.chat_template_config.trust_request_chat_template,
+            trust_request_chat_template=template_config.trust_request_chat_template,
         )
         if template_error is not None:
             return template_error
@@ -404,8 +408,10 @@ class OnlineRenderer:
         _, engine_inputs = await self.preprocess_chat(
             request,
             messages,
-            default_template=self.chat_template_config.chat_template,
-            default_template_content_format=self.chat_template_config.chat_template_content_format,
+            default_template=template_config.chat_template,
+            default_template_content_format=(
+                template_config.chat_template_content_format
+            ),
             default_template_kwargs=chat_template_kwargs,
             tool_dicts=tool_dicts,
             parser=self.parser,

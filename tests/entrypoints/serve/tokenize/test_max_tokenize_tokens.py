@@ -220,8 +220,6 @@ def _build_harmony_online_renderer() -> OnlineRenderer:
         model_config=model_config,
         renderer=renderer,
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="auto",
     )
 
 
@@ -242,8 +240,6 @@ def test_harmony_tokenize_and_count_tokens_max_limit():
         model_config=model_config,
         renderer=renderer,
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="auto",
     )
     assert online_renderer.use_harmony is True
 

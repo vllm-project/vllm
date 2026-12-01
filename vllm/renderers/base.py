@@ -56,7 +56,6 @@ from vllm.utils.counter import AtomicCounter
 from vllm.utils.torch_utils import set_default_torch_num_threads
 from vllm.v1.metrics.stats import MultiModalCacheStats
 
-from ..utils.mistral import is_mistral_tokenizer
 from .embed_utils import safe_load_prompt_embeds
 from .inputs import (
     DictPrompt,
@@ -67,13 +66,12 @@ from .inputs import (
     TokPrompt,
 )
 from .inputs.preprocess import extract_target_prompt
-from .params import ChatParams, TokenizeParams, merge_kwargs
+from .params import ChatParams, TokenizeParams
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.renderers.chat_utils import (
         ChatCompletionMessageParam,
-        ChatTemplateConfig,
         ConversationMessage,
     )
 
@@ -135,14 +133,7 @@ class BaseRenderer(ABC, Generic[_T]):
                 parameter="chat_template_kwargs",
             )
 
-    def __init__(
-        self,
-        config: "VllmConfig",
-        tokenizer: _T | None,
-        chat_template_config: "ChatTemplateConfig | None" = None,
-    ) -> None:
-        from .types import ChatTemplateConfig
-
+    def __init__(self, config: "VllmConfig", tokenizer: _T | None) -> None:
         super().__init__()
 
         self.config = config
@@ -152,15 +143,6 @@ class BaseRenderer(ABC, Generic[_T]):
         self._resources = ExitStack()
         self._resources.callback(logger.debug, f"[shutdown] {self.__class__.__name__}")
         self._finalizer = weakref.finalize(self, self._resources.close)
-
-        self.chat_template_config = chat_template_config or ChatTemplateConfig()
-        self.default_template_kwargs = merge_kwargs(
-            self.chat_template_config.default_chat_template_kwargs,
-            dict(
-                tools=self.chat_template_config.tool_dicts,
-                tokenize=is_mistral_tokenizer(tokenizer),
-            ),
-        )
 
         # Work on a copy so the cached tokenizer passed in is never modified.
         if isinstance(tokenizer, HfTokenizer):

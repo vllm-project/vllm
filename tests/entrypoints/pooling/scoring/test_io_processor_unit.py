@@ -252,7 +252,7 @@ def test_scoring_uses_default_chat_template_kwargs_unless_overridden(
     """`--default-chat-template-kwargs` reaches `/score` and `/rerank` templates,
     and request-level `chat_template_kwargs` still take precedence."""
     processor = llm_reranker_processor
-    processor.template_kwargs = {"instruction": "a"}
+    processor.chat_template_config.default_chat_template_kwargs = {"instruction": "a"}
     text, _ = processor.get_score_prompt(
         "a",
         "bc",

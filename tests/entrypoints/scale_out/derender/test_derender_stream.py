@@ -65,6 +65,7 @@ from vllm.renderers.online_derenderer import (
     _decode_params,
     _seed_stream_state,
 )
+from vllm.renderers.types import ChatTemplateConfig
 from vllm.tokenizers import get_tokenizer
 from vllm.tokenizers.detokenizer_utils import convert_ids_list_to_tokens
 from vllm.tokenizers.mistral import MistralTokenizer
@@ -287,9 +288,7 @@ def derenderer(tokenizer, request):
         model_config=model_config,
         renderer=renderer,
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="string",
-        trust_request_chat_template=False,
+        chat_template_config=ChatTemplateConfig(chat_template_content_format="string"),
         enable_auto_tools=False,
         tool_parser=None,
         reasoning_parser=None,
@@ -317,8 +316,7 @@ def parsed_derenderer(tokenizer):
         model_config=model_config,
         renderer=renderer,
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="string",
+        chat_template_config=ChatTemplateConfig(chat_template_content_format="string"),
         enable_auto_tools=True,
     )
     dr.parser = _FakeParser
@@ -408,8 +406,9 @@ async def test_parsed_derender_leaves_out_stop_token_like_engine(
             model_config=model_config,
             renderer=renderer,
             request_logger=None,
-            chat_template=None,
-            chat_template_content_format="string",
+            chat_template_config=ChatTemplateConfig(
+                chat_template_content_format="string",
+            ),
         )
         derenderer.parser = MagicMock(return_value=parser)
 
@@ -1906,8 +1905,7 @@ def harmony_derenderer(harmony_tokenizer):
         model_config=model_config,
         renderer=renderer,
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="string",
+        chat_template_config=ChatTemplateConfig(chat_template_content_format="string"),
         enable_auto_tools=True,
         tool_parser="openai",
         reasoning_parser="openai_gptoss",

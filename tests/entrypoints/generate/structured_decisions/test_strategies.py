@@ -81,6 +81,7 @@ from vllm.outputs import (
 )
 from vllm.renderers.hf import HfRenderer
 from vllm.renderers.online_renderer import OnlineRenderer
+from vllm.renderers.types import ChatTemplateConfig
 from vllm.sampling_params import MAX_LOGPROB_TOKEN_IDS
 
 TRACE_HEADERS = {
@@ -303,9 +304,9 @@ def engine_and_renderer(qwen, request):
         model_config,
         renderer,
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="auto",
-        trust_request_chat_template=getattr(request, "param", False),
+        chat_template_config=ChatTemplateConfig(
+            trust_request_chat_template=getattr(request, "param", False),
+        ),
     )
     yield engine, online_renderer
     renderer.shutdown()
@@ -1156,7 +1157,7 @@ def test_systemone_enforces_request_template_trust(decision_server, template_kwa
     server = decision_server
     body = decision_body("systemone") | {"chat_template_kwargs": template_kwargs}
     untrusted = (
-        not server.renderer.trust_request_chat_template
+        not server.renderer.chat_template_config.trust_request_chat_template
         and (template_kwargs or {}).get("chat_template") is not None
     )
     # Retain the reply framing to exercise a usable template override.
@@ -1288,8 +1289,6 @@ def dgemma(dgemma_renderer):
         vllm_config.model_config,
         renderer,
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="auto",
     )
     strategy = DiffusionGemmaCanvasStrategy(
         ReadContext(engine, online_renderer, None, "auto", {})
