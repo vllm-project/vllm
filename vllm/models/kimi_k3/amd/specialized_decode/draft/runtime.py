@@ -343,10 +343,12 @@ class DraftMono:
     def setup_markov(self, spec) -> str | None:
         """The persistent Markov launch's state, or why the stock lever keeps
         the sampling. Local; the caller agrees over TP."""
-        from vllm.models.kimi_k3.amd.specialized_decode.draft import markov
-
         if os_flag(MARKOV_ENV, "0") != "1":
             return f"{MARKOV_ENV} not 1"
+        try:
+            from vllm.models.kimi_k3.amd.specialized_decode.draft import markov
+        except ImportError as e:
+            return f"no persistent Markov launch here ({e})"
         model = spec.model
         if "compute_draft_logits" in vars(model):
             return "the draft logits are another route's"
