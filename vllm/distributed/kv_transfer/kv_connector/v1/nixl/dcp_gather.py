@@ -83,7 +83,7 @@ class DcpGatherConfig:
     - `dcp_gather_ctas` (int, default 264 on the model stream, 132 on a side
       stream): programs of the scatter kernel.
     - `dcp_gather_peer_timeout_s` (float, default 300): in owner mode, a request
-      fails if its owners have not written its pages by then.
+      fails if no page it still misses lands from its owners for that long.
     """
 
     enabled: bool = False
@@ -146,6 +146,8 @@ class GatherRemoteGeometry:
     region_num_blocks: list[int]
     device_id: int
     kv_cache_layout: str
+    # The prefill's block size; the engine itself is registered with ours.
+    block_size: int
 
     @classmethod
     def of(cls, meta: NixlAgentMetadata) -> GatherRemoteGeometry:
@@ -159,6 +161,7 @@ class GatherRemoteGeometry:
             ),
             device_id=meta.device_id,
             kv_cache_layout=meta.kv_cache_layout,
+            block_size=meta.block_size,
         )
 
 
@@ -246,6 +249,7 @@ def _scatter_rank_tokens_kernel(
     dcp_size,
     BLOCK_TOKENS: tl.constexpr,
     BLOCK_WORDS: tl.constexpr,
+    REGION_COLS: tl.constexpr,
 ):
     """Copy local token `l` of each staged page from remote token `l * dcp + rank`
     (`rank` from the row: a row copies one DCP rank's tokens).
@@ -267,7 +271,7 @@ def _scatter_rank_tokens_kernel(
         if local_block >= 0:
             region = page // count
             slot = tl.load(index + page - region * count)
-            row = regions + region * 8
+            row = regions + region * REGION_COLS
             src = (tl.load(row) + slot * tl.load(row + 1)).to(tl.pointer_type(tl.int32))
             dst = (tl.load(row + 2) + local_block * tl.load(row + 3)).to(
                 tl.pointer_type(tl.int32)
@@ -333,6 +337,7 @@ def scatter_rank_tokens(
         dcp_size,
         BLOCK_TOKENS=block_tokens,
         BLOCK_WORDS=block_words,
+        REGION_COLS=SCATTER_REGION_COLS,
     )
 
 
@@ -379,7 +384,9 @@ class GatherJob:
     )
     pushing: int = 0
     failed_sent: bool = False
-    created: float = field(default_factory=time.monotonic)
+    # Positions landed from their owners so far, and when the last one did.
+    peer_landed: int = 0
+    peer_progress_at: float = field(default_factory=time.monotonic)
 
     @property
     def num_positions(self) -> int:
@@ -429,6 +436,11 @@ class DcpGather:
         self.owner = config.owner
         # DCP rank -> peer info (agent name, KV region bases/strides/lengths).
         self._gather_peers: dict[int, dict[str, Any]] = {}
+        # Their agent names: only their notifications are gather notifications.
+        self._peer_agents: frozenset[str] = frozenset()
+        # Staging and pack buffers, reserved when the KV caches are registered.
+        self._reserved_staging: torch.Tensor | None = None
+        self._reserved_pack: torch.Tensor | None = None
         self._gather_peer_dst: dict[int, int] = {}
         self._gather_peer_offsets: np.ndarray | None = None
         self._gather_pack: torch.Tensor | None = None
@@ -450,7 +462,7 @@ class DcpGather:
         self.jobs: dict[ReqId, GatherJob] = {}
         self._gather_num_slots = self._gather_config.num_slots
         self._gather_num_ctas = self._gather_config.num_ctas
-        # Scatters run here, off the model's stream.
+        # Side stream of the scatters (`dcp_gather_scatter_stream="side"`).
         self._gather_stream: torch.cuda.Stream | None = None
         self._gather_scatter_tables: dict[EngineId, torch.Tensor] = {}
         self._gather_staging: torch.Tensor | None = None
@@ -472,6 +484,69 @@ class DcpGather:
 
     def has_engine(self, engine_id: EngineId) -> bool:
         return engine_id in self._gather_engines
+
+    def setup_local(self) -> None:
+        """Reserve the gather buffers, then load the DCP group's agents.
+
+        Runs once the KV caches are registered, so that a lack of memory for
+        the buffers shows at startup rather than at the first pull.
+        """
+        self._reserve_buffers()
+        self.exchange_peers()
+
+    def _staged_local_regions(self) -> list[int]:
+        """Local regions whose pages a gather pull stages (DCP-sharded KV)."""
+        w = self.worker
+        sharded = [group.dcp_sharded for group in w.kv_cache_config.transfer_groups]
+        staged = []
+        for region in range(w.num_regions):
+            if region in w._ssm_region_indices or region == w._ple_region_index:
+                continue
+            groups = [
+                group
+                for group, group_regions in enumerate(w._group_region_indices)
+                if group_regions and region in group_regions
+            ]
+            if groups and all(sharded[group] for group in groups):
+                staged.append(region)
+        return staged
+
+    def _reserve_buffers(self) -> None:
+        """Allocate the staging buffer (and the owner mode's pack buffer).
+
+        Each holds `dcp_gather_slots` prefill pages of every staged region,
+        i.e. slots x DCP size x the local page bytes of those regions.
+        """
+        w = self.worker
+        if w._TRANSFER_MODE != "pull" or w.dcp_size == 1:
+            return
+        staged = self._staged_local_regions()
+        if not staged:
+            return
+        size = (
+            self._gather_num_slots
+            * w.dcp_size
+            * sum(w.block_len_per_layer[region] for region in staged)
+        )
+        device = w.device_kv_caches[w.region_names[staged[0]]].device
+        self._reserved_staging = torch.empty(size, dtype=torch.uint8, device=device)
+        if self.owner:
+            self._reserved_pack = torch.empty(size, dtype=torch.uint8, device=device)
+        logger.info(
+            "NIXL DCP gather: reserved %.2f GiB of GPU memory for %d regions",
+            size * (2 if self.owner else 1) / 2**30,
+            len(staged),
+        )
+
+    @staticmethod
+    def _carve(buffer: torch.Tensor | None, size: int) -> torch.Tensor:
+        """The first `size` bytes of a reserved buffer."""
+        reserved = 0 if buffer is None else buffer.numel()
+        if buffer is None or reserved < size:
+            raise RuntimeError(
+                f"DCP gather needs {size} bytes of buffer, {reserved} reserved"
+            )
+        return buffer[:size]
 
     def exchange_peers(self) -> None:
         """Load the agents of the other ranks of this DCP group (owner mode).
@@ -502,11 +577,15 @@ class DcpGather:
         ranks = sorted(peer["rank"] for peer in gathered)
         if ranks != list(range(self.worker.dcp_size)):
             raise RuntimeError(f"DCP gather owner mode: DCP group ranks {ranks}")
+        peer_agents: set[str] = set()
         for peer in gathered:
             if peer["rank"] == self.worker.dcp_rank:
                 continue
             name = self.worker.nixl_wrapper.add_remote_agent(peer["agent"])
             self._gather_peers[peer["rank"]] = dict(peer, name=name, agent=None)
+            # NIXL returns the name as bytes but keys notifications by str.
+            peer_agents.add(name.decode() if isinstance(name, bytes) else name)
+        self._peer_agents = frozenset(peer_agents)
         logger.info(
             "NIXL DCP gather owner mode: DCP rank %d loaded %d peer agents",
             self.worker.dcp_rank,
@@ -518,6 +597,7 @@ class DcpGather:
         meta: NixlAgentMetadata,
         remote_tp_size: int,
         remote_dcp_size: int,
+        remote_pp_size: int,
     ) -> bool:
         """Whether reads from this remote go through the gather staging."""
         if not (
@@ -529,6 +609,8 @@ class DcpGather:
             return False
         parallel_config = self.worker.vllm_config.parallel_config
         reasons = []
+        if remote_pp_size != 1:
+            reasons.append(f"prefill PP size {remote_pp_size}")
         if parallel_config.cp_kv_cache_interleave_size != 1:
             reasons.append("cp_kv_cache_interleave_size != 1")
         if self.worker.pcp_size != 1:
@@ -567,10 +649,22 @@ class DcpGather:
                 f"bytes do not hold {self.worker.block_size} whole tokens"
             )
         members = self.worker.region_members[local_region]
-        # DSA indexer key caches (e.g. `self_attn.dsa_indexer.k_cache`).
+        # DSA indexer key caches (e.g. `self_attn.dsa_indexer.k_cache`) hold,
+        # per tile of tokens, the tile's values, then its scales.
         if any(name.endswith("indexer.k_cache") for name in members):
-            # Indexer keys: per 64-token tile, the values, then 4 B scales.
-            return PageLayout(sub_bytes=(bytes_per_token - 4, 4), tile_tokens=64)
+            if self.worker.block_size % _INDEXER_TILE_TOKENS:
+                raise NotImplementedError(
+                    f"Region {self.worker.region_names[local_region]}: block size "
+                    f"{self.worker.block_size} is not a multiple of the "
+                    f"{_INDEXER_TILE_TOKENS}-token indexer tile"
+                )
+            return PageLayout(
+                sub_bytes=(
+                    bytes_per_token - _INDEXER_SCALE_BYTES,
+                    _INDEXER_SCALE_BYTES,
+                ),
+                tile_tokens=_INDEXER_TILE_TOKENS,
+            )
         return PageLayout(sub_bytes=(bytes_per_token,))
 
     def _gather_layout_checked(self, local_region: int) -> PageLayout:
@@ -692,13 +786,7 @@ class DcpGather:
 
         with self._gather_lock:
             if self._gather_staging is None:
-                staging = torch.empty(
-                    staging_offset,
-                    dtype=torch.uint8,
-                    device=self.worker.device_kv_caches[
-                        self.worker.region_names[regions[0].local_region]
-                    ].device,
-                )
+                staging = self._carve(self._reserved_staging, staging_offset)
                 base = staging.data_ptr()
                 descs = self.worker.nixl_wrapper.get_reg_descs(
                     [(base, staging_offset, self.worker.device_id, "")],
@@ -850,10 +938,7 @@ class DcpGather:
         for r in regions:
             offsets.append(size)
             size += num_slots * dcp * r.local_page_len
-        device = (
-            self._gather_staging.device if self._gather_staging is not None else None
-        )
-        pack = torch.empty(size, dtype=torch.uint8, device=device)
+        pack = self._carve(self._reserved_pack, size)
         base = pack.data_ptr()
         descs = self.worker.nixl_wrapper.get_reg_descs(
             [(base, size, self.worker.device_id, "")], self.worker.nixl_memory_type
@@ -1068,9 +1153,9 @@ class DcpGather:
     def _scatter_gather_round(self, job: GatherJob) -> None:
         """Copy this rank's tokens of the round's staged pages into its KV.
 
-        One kernel for the whole round, on the gather stream: the model's
-        stream never waits for it. Its slots are freed, and the request is
-        reported, once the kernel ran.
+        One kernel for the whole round, on the model's stream between steps
+        or on a side stream (`dcp_gather_scatter_stream`). Its slots are
+        freed, and the request is reported, once the kernel ran.
         """
         assert self._gather_staging is not None and self._gather_slots is not None
         device = self._gather_staging.device
@@ -1358,8 +1443,12 @@ class DcpGather:
                 msg="DCP gather write to a peer could not be posted",
                 error=e,
             )
+            # Not the prefill's failure: fail the request, keep the engine.
             self.worker._handle_failed_transfer(
-                job.req_id, None, self.worker._recv_failures
+                job.req_id,
+                None,
+                self.worker._recv_failures,
+                record_failed_transfer=False,
             )
         self._gather_push_rounds.append([job.req_id, posted, pack])
         job.pushing += 1
@@ -1387,8 +1476,12 @@ class DcpGather:
                         msg="DCP gather write to a peer failed",
                         xfer_state=state,
                     )
+                    # Not the prefill's failure: fail the request only.
                     if not self.worker._handle_failed_transfer(
-                        req_id, handle, self.worker._recv_failures
+                        req_id,
+                        handle,
+                        self.worker._recv_failures,
+                        record_failed_transfer=False,
                     ):
                         pending.append(handle)
             if pending:
@@ -1418,8 +1511,13 @@ class DcpGather:
                     remote_agent_name=peer["name"],
                 )
 
-    def on_peer_notif(self, msg: str) -> bool:
-        """Record a peer's "pages landed" / "request failed" notification."""
+    def on_peer_notif(self, agent_name: str, msg: str) -> bool:
+        """Record a peer's "pages landed" / "request failed" notification.
+
+        Only notifications from the other ranks of this DCP group are read.
+        """
+        if agent_name not in self._peer_agents:
+            return False
         if msg.startswith(GATHER_PEER_FAIL):
             self._gather_peer_failed[msg.split(":", 2)[2]] = time.monotonic()
             return True
@@ -1447,6 +1545,9 @@ class DcpGather:
         for req_id, job in list(self.jobs.items()):
             got = self._gather_peer_pages.get(req_id)
             have = got[0] if got is not None else set()
+            if len(have) > job.peer_landed:
+                job.peer_landed = len(have)
+                job.peer_progress_at = now
             if (
                 req_id in self.worker._recving_metadata
                 and req_id not in self.worker._recv_failures
@@ -1455,14 +1556,14 @@ class DcpGather:
                     self.worker._recv_failures.add(req_id)
                 elif (
                     not job.peer_needed <= have
-                    and now - job.created > self._gather_config.peer_timeout_s
+                    and now - job.peer_progress_at > self._gather_config.peer_timeout_s
                 ):
                     logger.warning(
-                        "DCP gather: request %s still misses positions %s from "
-                        "their owners after %.0f s",
+                        "DCP gather: request %s still misses positions %s; none "
+                        "landed from their owners for %.0f s",
                         req_id,
                         sorted(job.peer_needed - have)[:8],
-                        now - job.created,
+                        now - job.peer_progress_at,
                     )
                     self.worker._recv_failures.add(req_id)
             failed = (
@@ -1478,7 +1579,9 @@ class DcpGather:
                 job.packed = []
                 if req_id in self.worker._recving_transfers or job.pushing:
                     if job.pushing:
-                        # Writes into the peers' blocks are in flight.
+                        # Writes into the peers' blocks are in flight: hold
+                        # the request so that its blocks are not freed yet.
+                        done_recving.discard(req_id)
                         self.worker._recving_transfers.setdefault(req_id, [])
                     continue
                 self._gather_slots.release_after(None, job.round_slots)

@@ -3,14 +3,20 @@
 """NIXL DCP gather: a token-interleaved DCP decode rank copies its tokens out
 of whole pages read from a non-DCP prefill."""
 
+from unittest.mock import MagicMock
+
 import pytest
 import torch
 
 from vllm.config import KVTransferConfig
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl import dcp_gather
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.dcp_gather import (
     SCATTER_REGION_COLS,
+    DcpGather,
     DcpGatherConfig,
+    GatherJob,
     PageLayout,
+    StagingSlots,
     layout_words,
     scatter_rank_tokens,
 )
@@ -132,3 +138,135 @@ def test_scatter_copies_each_ranks_tokens_into_its_blocks(dcp_size):
                         staging[slot].cpu(), layout, dcp_size, dcp_rank
                     )
             torch.testing.assert_close(cache.cpu(), expected, rtol=0, atol=0)
+
+
+class _FakeWorker:
+    """The worker state the owner-mode steps read and write."""
+
+    _TRANSFER_MODE = "pull"
+
+    def __init__(self):
+        self.dcp_rank, self.dcp_size = 0, 2
+        self.engine_id, self.tp_rank, self.device_id = "decode", 0, 0
+        self.kv_caches_base_addr = {"decode": [[0]]}
+        self.block_stride_per_layer = self.block_len_per_layer = [1]
+        self.region_num_blocks = [1]
+        self.nixl_wrapper = MagicMock()
+        self._recving_metadata: dict[str, object] = {}
+        self._recving_transfers: dict[str, list[int]] = {}
+        self._recv_failures: set[str] = set()
+        # (request, counted against the prefill engine)
+        self.failed: list[tuple[str, bool]] = []
+
+    def _handle_failed_transfer(
+        self, req_id, handle, failed_req_ids=None, record_failed_transfer=True
+    ):
+        self.failed.append((req_id, record_failed_transfer))
+        if failed_req_ids is not None:
+            failed_req_ids.add(req_id)
+        return True
+
+    def _log_failure(self, **kwargs):
+        pass
+
+
+def _owner_job() -> tuple[DcpGather, _FakeWorker, GatherJob]:
+    """Rank 0 of a DCP-2 group with a request whose two pages rank 1 owns."""
+    worker = _FakeWorker()
+    gather = DcpGather(worker, DcpGatherConfig(enabled=True))  # type: ignore[arg-type]
+    gather._gather_slots = StagingSlots(4)
+    gather._gather_pack_slots = StagingSlots(4)
+    gather._gather_peers = {1: {"name": "peer1"}}
+    gather._peer_agents = frozenset({"peer1"})
+    job = GatherJob(
+        req_id="req",
+        engine_id="prefill",
+        remote_rank=0,
+        items=[[(3, 10), (4, 11)]],
+        owned=[],
+        peer_needed=frozenset({0, 1}),
+    )
+    gather.jobs["req"] = job
+    worker._recving_metadata["req"] = object()
+    return gather, worker, job
+
+
+def _advance(gather: DcpGather) -> set[str]:
+    """One step in which the request's own reads are done."""
+    done = {"req"}
+    gather.advance(done, set())
+    return done
+
+
+@pytest.mark.cpu_test
+def test_owner_reports_once_every_page_landed_from_its_owner():
+    gather, worker, _ = _owner_job()
+    assert _advance(gather) == set()
+    # Only the DCP group's agents speak the gather protocol.
+    assert not gather.on_peer_notif("prefill", "DG:0,1:req")
+    assert gather.on_peer_notif("peer1", "DG:0:req")
+    assert _advance(gather) == set()
+    assert gather.on_peer_notif("peer1", "DG:1:req")
+    assert _advance(gather) == {"req"}
+    assert not gather.jobs and not worker._recv_failures
+
+
+@pytest.mark.cpu_test
+def test_owner_timeout_counts_from_the_last_landed_page():
+    gather, worker, job = _owner_job()
+    gather.on_peer_notif("peer1", "DG:0:req")
+    job.peer_progress_at -= 400  # page 0 landed since: not stalled
+    _advance(gather)
+    assert not worker._recv_failures
+    job.peer_progress_at -= 400  # nothing landed since
+    _advance(gather)
+    assert worker._recv_failures == {"req"}
+    worker.nixl_wrapper.send_notif.assert_called_once_with(
+        "peer1", notif_msg=b"DGF::req"
+    )
+
+
+@pytest.mark.cpu_test
+def test_owner_reads_notifs_only_from_its_dcp_peers(monkeypatch):
+    """NIXL names a loaded agent with bytes but keys notifications by str."""
+    worker = _FakeWorker()
+    worker.nixl_wrapper.add_remote_agent.return_value = b"peer1"
+    gather = DcpGather(worker, DcpGatherConfig(enabled=True))  # type: ignore[arg-type]
+
+    def all_gather_object(out, info, group):
+        out[:] = [info, dict(info, rank=1)]
+
+    monkeypatch.setattr(dcp_gather, "get_dcp_group", lambda: MagicMock(world_size=2))
+    monkeypatch.setattr(torch.distributed, "all_gather_object", all_gather_object)
+    gather.exchange_peers()
+    assert gather.on_peer_notif("peer1", "DGF::req")
+    assert not gather.on_peer_notif("prefill", "DGF::other")
+    assert set(gather._gather_peer_failed) == {"req"}
+
+
+@pytest.mark.cpu_test
+def test_owner_peer_failure_fails_the_request():
+    gather, worker, _ = _owner_job()
+    assert gather.on_peer_notif("peer1", "DGF::req")
+    _advance(gather)
+    assert worker._recv_failures == {"req"}
+    assert not gather.jobs
+
+
+@pytest.mark.cpu_test
+def test_failed_write_to_a_peer_spares_the_prefill_and_holds_the_request():
+    """A failed request is held while its writes into the peers' KV blocks
+    are in flight; a failed write fails the request, not the prefill."""
+    gather, worker, job = _owner_job()
+    worker._recv_failures.add("req")
+    job.pushing = 1
+    gather._gather_push_rounds.append(["req", [7], [0]])
+    worker.nixl_wrapper.check_xfer_state.return_value = "PROC"
+    assert _advance(gather) == set()
+    assert "req" in gather.jobs and "req" in worker._recving_transfers
+
+    worker._recving_transfers.clear()
+    worker.nixl_wrapper.check_xfer_state.return_value = "ERR"
+    assert _advance(gather) == {"req"}
+    assert worker.failed == [("req", False)]
+    assert not gather.jobs and not gather._gather_push_rounds

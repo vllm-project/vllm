@@ -149,7 +149,9 @@ A decoder with `--cp-kv-cache-interleave-size 1` holds every DCP-size-th token, 
 | `dcp_gather_slots` | `8` | Blocks in flight per rank (staging buffer size). |
 | `dcp_gather_scatter_stream` | `"model"` | Run the token copy on the model's stream between steps (`"model"`) or on a side stream (`"side"`). |
 | `dcp_gather_ctas` | `264` (`132` on a side stream) | Thread blocks of the token copy kernel. |
-| `dcp_gather_peer_timeout_s` | `300` | With `dcp_gather_owner`, fail a request whose blocks the other ranks have not written by then. |
+| `dcp_gather_peer_timeout_s` | `300` | With `dcp_gather_owner`, fail a request when none of the blocks it still misses lands from the other ranks for this many seconds. |
+
+When it registers its KV caches, the decoder reserves a staging buffer of `dcp_gather_slots` prefiller blocks of every attention layer (`dcp_gather_slots` × DCP size × the per-block KV bytes of those layers), and as much again for the writes of `dcp_gather_owner`. This memory comes on top of what `--gpu-memory-utilization` budgets: if the decoder runs out of memory at startup, lower either. Each engine step moves a request by at most `dcp_gather_slots` blocks per rank. With `dcp_gather` set, a TP=1 prefiller that misses a requirement is rejected at the handshake instead of being paired through the regular path.
 
 ## Environment Variables
 

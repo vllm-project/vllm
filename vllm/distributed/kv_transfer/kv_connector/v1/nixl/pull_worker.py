@@ -617,7 +617,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             for region in gather.direct.get(engine_id, ())
         ]
 
-        # The gather path requires a PP=1 prefill (_setup_dcp_gather).
+        # The gather path requires a PP=1 prefill (DcpGather.pairs_with).
         stage = self._single_remote_stage(engine_id)
         remote_agent = self._remote_agents[engine_id][(stage.pp_rank, remote_rank)]
         remote_request_id = meta.remote.request_id
@@ -935,15 +935,13 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         """
         assert self.transfer_topo is not None
         notified_req_ids: set[str] = set()
-        for notifs in self.nixl_wrapper.get_new_notifs().values():
+        for agent_name, notifs in self.nixl_wrapper.get_new_notifs().items():
             for notif in notifs:
                 msg = notif.decode("utf-8")
 
                 # DCP gather owner mode: a peer rank's pages landed / failed.
-                if (
-                    self._dcp_gather is not None
-                    and self._dcp_gather.owner
-                    and self._dcp_gather.on_peer_notif(msg)
+                if self._dcp_gather is not None and self._dcp_gather.on_peer_notif(
+                    agent_name, msg
                 ):
                     continue
 

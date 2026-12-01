@@ -2179,7 +2179,7 @@ class NixlBaseConnectorWorker:
             agent_metadata_bytes=encoder.encode(agent_metadata),
         )
         if self._dcp_gather is not None:
-            self._dcp_gather.exchange_peers()
+            self._dcp_gather.setup_local()
 
     def _ple_page_len(self) -> int:
         """Transfer length of one PLE state page.
@@ -2733,11 +2733,13 @@ class NixlBaseConnectorWorker:
         self._select_remote_regions(nixl_agent_meta, pairs.remote_regions)
         gather_geometry = None
         if self._dcp_gather is not None and self._dcp_gather.pairs_with(
-            nixl_agent_meta, remote_tp_size, remote_dcp_size
+            nixl_agent_meta, remote_tp_size, remote_dcp_size, remote_pp_size
         ):
             # Attention pages are read whole through the staging buffer, at
-            # the prefill's page geometry. The regular path (state pages)
-            # pairs prefill block j with local block j.
+            # the prefill's page geometry (`gather_geometry`, which keeps its
+            # block size). The engine is registered with the local block size:
+            # the regular path (state pages) pairs prefill block j with local
+            # block j, and skips the block-size checks of DCP and hybrid pulls.
             gather_geometry = GatherRemoteGeometry.of(nixl_agent_meta)
             nixl_agent_meta.block_size = self.block_size
             self._dcp_gather.add_engine(engine_id)
