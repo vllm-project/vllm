@@ -697,13 +697,15 @@ class KVConnectorBase_V1(ABC):
         """Provenance of the KV this connector may load for `request`, or None
         if it is the KV the model computes from the request's tokens.
 
-        Called once when the request is created, before its blocks are hashed
-        and before `on_new_request`. It may run in the engine core's input
-        thread while the scheduler runs, so it must be pure and thread-safe:
-        decide from the request and the connector's config, with no side
-        effects. A streaming-input session keeps the provenance of its first
-        chunk. Connectors that key their own store on the request's tokens and
-        `cache_salt` must also key it on `request.kv_provenance`.
+        Called once when the request is created, before `on_new_request` and
+        before `request.block_hashes` exists (do not read it). It may run in
+        the engine core's input thread while the scheduler runs: it must not
+        change state that this connector's scheduler-side methods use without
+        synchronization, and the KV the connector later loads for the request
+        must match the provenance returned here. A streaming-input session
+        keeps the provenance of its first chunk. Connectors that key their own
+        store on the request's tokens and `cache_salt` must also key it on
+        `request.kv_provenance`.
         """
         return None
 

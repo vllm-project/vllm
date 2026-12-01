@@ -570,12 +570,15 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
 
     def get_kv_provenance(self, request: "Request") -> KVProvenance | None:
         # Any child may load the request's KV: key it under every declared tag.
+        # A lone tag passes through unchanged, so a child can compare to it.
         tags = {
             p.tag
             for c in self._connectors
             if (p := c.get_kv_provenance(request)) is not None
         }
-        return KVProvenance(json.dumps(sorted(tags))) if tags else None
+        if len(tags) > 1:
+            return KVProvenance(json.dumps(sorted(tags)))
+        return KVProvenance(tags.pop()) if tags else None
 
     def on_new_request(self, request: "Request") -> None:
         for c in self._connectors:

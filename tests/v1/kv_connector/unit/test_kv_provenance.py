@@ -12,7 +12,13 @@ from vllm.config import KVTransferConfig
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVProvenance
 from vllm.utils.hashing import sha256
-from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+from vllm.v1.core.kv_cache_utils import (
+    BlockHash,
+    get_request_block_hasher,
+    init_none_hash,
+)
+from vllm.v1.engine import EngineCoreRequest
+from vllm.v1.engine.core_client import InprocClient
 from vllm.v1.request import Request, RequestStatus
 
 from .utils import (
@@ -56,7 +62,9 @@ KVConnectorFactory.register_connector(
 )
 
 
-def _make_request(scheduler, params=None, cache_salt=None, block_hashes=None):
+def _make_request(
+    scheduler, params=None, cache_salt=None, block_hashes=None, block_hasher=None
+):
     """A request for `PROMPT`, created the way the engine core creates it."""
     init_none_hash(sha256)
     sampling_params = SamplingParams(
@@ -69,7 +77,7 @@ def _make_request(scheduler, params=None, cache_salt=None, block_hashes=None):
         sampling_params=sampling_params,
         pooling_params=None,
         cache_salt=cache_salt,
-        block_hasher=get_request_block_hasher(BLOCK_SIZE, sha256),
+        block_hasher=block_hasher or get_request_block_hasher(BLOCK_SIZE, sha256),
         block_hashes=block_hashes,
         kv_connector=scheduler.connector,
     )
@@ -137,14 +145,35 @@ def test_loaded_kv_is_reused_only_under_its_provenance(is_async: bool):
     assert num_hits(cache_salt="translated:a") == 0
     assert num_hits({"provenance": "b"}) == 0
 
-    # The same tag reuses them from the prefix cache, without a load, also when
-    # the frontend hashed the prompt without the tag.
-    native_hashes = _make_request(scheduler).block_hashes
+    # Hashes a frontend computed without the tag are kept for an untagged
+    # request and recomputed for a tagged one, which then reuses the loaded
+    # blocks from the prefix cache, without a load.
+    frontend_hashes = [BlockHash(bytes([i]) * 32) for i in range(4)]
+    request = _make_request(scheduler, block_hashes=list(frontend_hashes))
+    assert request.block_hashes == frontend_hashes
     request = _make_request(
-        scheduler, {"provenance": "translated:a"}, block_hashes=list(native_hashes)
+        scheduler, {"provenance": "translated:a"}, block_hashes=list(frontend_hashes)
     )
-    assert request.block_hashes[0] != native_hashes[0]
+    assert request.block_hashes[0] != frontend_hashes[0]
     assert _num_prefix_hit_tokens(scheduler, request) == NUM_LOADED_TOKENS
+
+
+@pytest.mark.cpu_test
+def test_tagged_prompt_is_hashed_in_one_pass():
+    scheduler = create_scheduler(_kv_config(matched_tokens=0, is_async=False))
+    hasher = get_request_block_hasher(BLOCK_SIZE, sha256)
+    num_passes = 0
+
+    def counting_hasher(request: Request) -> list[BlockHash]:
+        nonlocal num_passes
+        num_passes += 1
+        return hasher(request)
+
+    request = _make_request(
+        scheduler, {"provenance": "t"}, block_hasher=counting_hasher
+    )
+    assert request.kv_provenance == "t"
+    assert num_passes == 1
 
 
 @pytest.mark.cpu_test
@@ -176,12 +205,17 @@ def test_multi_connector_keys_a_request_under_every_declared_provenance():
         assert num_hits(params) == 0
     assert num_hits({"a": a, "b": b}) == NUM_LOADED_TOKENS
 
+    # A lone tag passes through; two or more are keyed as a sorted json list.
+    assert _make_request(scheduler, {"b": b}).kv_provenance == "tb"
+    assert _make_request(scheduler, {"a": a, "b": b}).kv_provenance == '["ta", "tb"]'
+
 
 @pytest.mark.cpu_test
-@pytest.mark.parametrize("tag", ["", None, 1])
-def test_kv_provenance_tag_must_be_a_non_empty_str(tag):
+@pytest.mark.parametrize("tag", ["", 1])
+def test_request_creation_rejects_an_invalid_provenance(tag):
+    scheduler = create_scheduler(_kv_config(matched_tokens=0, is_async=False))
     with pytest.raises(ValueError):
-        KVProvenance(tag)
+        _make_request(scheduler, {"provenance": tag})
 
 
 def test_llm_native_request_misses_kv_loaded_under_a_provenance(monkeypatch):
@@ -201,10 +235,11 @@ def test_llm_native_request_misses_kv_loaded_under_a_provenance(monkeypatch):
         ),
     )
 
-    def num_cached_tokens(kv_transfer_params: dict | None = None) -> int:
+    def num_cached_tokens(kv_transfer_params: dict | None = None, n: int = 1) -> int:
         params = SamplingParams(
             temperature=0,
             max_tokens=1,
+            n=n,
             extra_args={"kv_transfer_params": kv_transfer_params},
         )
         (output,) = llm.generate([{"prompt_token_ids": PROMPT}], params, use_tqdm=False)
@@ -214,4 +249,32 @@ def test_llm_native_request_misses_kv_loaded_under_a_provenance(monkeypatch):
     loaded = {"num_tokens": NUM_LOADED_TOKENS, "provenance": "translated:a"}
     assert num_cached_tokens(loaded) == NUM_LOADED_TOKENS
     assert num_cached_tokens() == 0
+    # An invalid tag fails its own request and leaves no state behind.
+    for n in (1, 2):
+        with pytest.raises(ValueError):
+            num_cached_tokens({"provenance": ""}, n=n)
+        assert not llm.llm_engine.has_unfinished_requests()
     assert num_cached_tokens({"provenance": "translated:a"}) == NUM_LOADED_TOKENS
+
+    # The engine core recomputes the hashes a frontend sent for a tagged prompt.
+    def engine_core_request(params, block_hashes=None) -> EngineCoreRequest:
+        return EngineCoreRequest(
+            request_id=f"request-{next(_request_ids)}",
+            prompt_token_ids=PROMPT,
+            mm_features=None,
+            sampling_params=SamplingParams(extra_args={"kv_transfer_params": params}),
+            pooling_params=None,
+            arrival_time=0.0,
+            lora_request=None,
+            cache_salt=None,
+            data_parallel_rank=None,
+            block_hashes=block_hashes,
+        )
+
+    client = llm.llm_engine.engine_core
+    assert isinstance(client, InprocClient)
+    native, _ = client.engine_core.preprocess_add_request(engine_core_request(None))
+    tagged, _ = client.engine_core.preprocess_add_request(
+        engine_core_request({"provenance": "translated:a"}, native.block_hashes)
+    )
+    assert tagged.block_hashes[0] != native.block_hashes[0]
