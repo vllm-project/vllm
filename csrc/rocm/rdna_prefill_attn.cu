@@ -50,8 +50,12 @@ constexpr int largest_divisor_up_to(int n, int cap) {
 // kernel would.
 namespace {
 
-template <PrefillConfig C>
+// A is the GPU family the entry is built for. The code follows the pass
+// (__GFX12__ is defined in gfx12's device passes only); the LDS and waves the
+// host launches with follow A.
+template <PrefillConfig C, Arch A>
 struct Prefill {
+  static constexpr bool kGfx12Family = A == Arch::kGfx1201;
   static constexpr int kHeadDim = static_cast<int>(C.head_dim);
   static constexpr int kNumQHeads = C.num_q_heads;
   static constexpr int kNumKvHeads = C.num_kv_heads;
@@ -65,6 +69,12 @@ struct Prefill {
   // GLOBAL_LOAD_TR (gfx12; on gfx11 as 1).
   static constexpr bool kVTr = kGfx12 && C.v_t == 2;
   static constexpr bool kVT = C.v_t == 1 || (C.v_t == 2 && !kVTr);
+  // kVTr and kVT of the family's device passes.
+  static constexpr bool kFamilyVTr = kGfx12Family && C.v_t == 2;
+  static constexpr bool kFamilyVT = C.v_t == 1 || (C.v_t == 2 && !kFamilyVTr);
+#if defined(__HIP_DEVICE_COMPILE__)
+  static_assert(kGfx12Family == kGfx12, "built for another family's arch");
+#endif
   static constexpr bool kDoubleBuffer = C.double_buffer;
   static constexpr int kKeyWaves = C.key_waves;
   static constexpr int kMaxSegments = C.max_segments;
@@ -90,12 +100,16 @@ struct Prefill {
   static constexpr int kRowPitch = kHeadDim + 8;
   // V_T row pitch, chosen to avoid bank conflicts: an odd number of 16-byte
   // units on gfx12, where a 6-unit pitch halves the LDS read rate.
-  static constexpr int kVtPitch = kGfx12           ? kKeyTile + 8
+  static constexpr int kVtPitch = kGfx12Family     ? kKeyTile + 8
                                   : kKeyTile == 16 ? 16
                                                    : kKeyTile + 16;
-  // The V tile: V rows or V^T rows; a placeholder when v_t 2 skips it.
+  // The V tile: V rows or V^T rows; a placeholder when v_t 2 skips it (gfx12).
   static constexpr int kVTileRows = kVTr ? 1 : kVT ? kHeadDim : kKeyTile;
   static constexpr int kVTilePitch = kVTr ? 8 : kVT ? kVtPitch : kRowPitch;
+  static constexpr int kFamilyVTileElems =
+      kFamilyVTr ? 0
+                 : (kFamilyVT ? kHeadDim : kKeyTile) *
+                       (kFamilyVT ? kVtPitch : kRowPitch);
   static constexpr int kBuffers = kDoubleBuffer ? 2 : 1;
   static constexpr int kRowChunks = kHeadDim / 8;
   static constexpr int kKUnits = kKeyTile * kRowChunks;
@@ -115,7 +129,8 @@ struct Prefill {
   static constexpr bool kBufferLoads = kHeadDim >= 512;
   // Raw buffer word 3: OOB_SELECT 3, format 4. Bit 24 is reserved on gfx11
   // and enables write compression on gfx12.
-  static constexpr unsigned kRsrcWord3 = kGfx12 ? 0x30004000u : 0x31004000u;
+  static constexpr unsigned kRsrcWord3 =
+      kGfx12Family ? 0x30004000u : 0x31004000u;
 
   static constexpr int kHeadGroup =
       largest_divisor_up_to(kNumKvHeads, C.head_group);
@@ -195,7 +210,7 @@ struct Prefill {
   // LDS per workgroup, and the waves per SIMD the register budget targets.
   static constexpr int kLdsBytes =
       kBuffers * kKeyTile * kRowPitch * sizeof(elem_t) +
-      (kVTr ? 0 : kBuffers * kVTileRows * kVTilePitch * sizeof(elem_t)) +
+      kBuffers * kFamilyVTileElems * sizeof(elem_t) +
       (kDimParts > 1 ? kWaves * kWaveSubTiles * 256 * 4 : 0) +
       (kKeyWaves > 1 ? (2 * kKeyWaves * kBlockRows + kWaves * kWaveSize * 8) * 4
                      : 0);
@@ -216,13 +231,8 @@ struct Prefill {
       kWavesPerSimd * kSmallLaneVgprs / kBigLaneVgprs;
   static constexpr int kSmallVgprWavesPerSimd =
       std::max(kSimdWaves, kSmallVgprWaves / kSimdWaves * kSimdWaves);
-  // The archs with 1024 VGPRs.
-#if defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || \
-    defined(__gfx1152__) || defined(__gfx1153__)
-  static constexpr int kTargetWavesPerSimd = kSmallVgprWavesPerSimd;
-#else
-  static constexpr int kTargetWavesPerSimd = kWavesPerSimd;
-#endif
+  static constexpr int kTargetWavesPerSimd =
+      lane_vgprs(A) < kBigLaneVgprs ? kSmallVgprWavesPerSimd : kWavesPerSimd;
 
   // kBatch: a batch through the work list, apart so that the one-sequence
   // kernel keeps its registers.
@@ -594,6 +604,8 @@ struct Prefill {
       f8 scores[kWaveSubTiles];
 #pragma unroll
       for (int ls = 0; ls < kWaveSubTiles; ++ls) scores[ls] = f8{};
+      // The gfx11 K loads below stay a plain e16 read rather than load_op:
+      // load_op changes gfx11's code in most prefill builds.
       auto qk = [&]<bool kCheck>() __attribute__((always_inline)) {
 #pragma unroll
         for (int c = 0; c < kPartChunks; ++c)
@@ -1017,25 +1029,20 @@ struct Prefill {
 // Arguments are checked by rdna_registry.cu. Splits the KV
 // until the GPU is full, keeping at least kMinSegmentSteps steps per segment;
 // a batch's plan has split it already.
-template <PrefillConfig C>
+template <PrefillConfig C, Arch A>
 void launch_prefill(const PrefillArgs& a) {
-  using P = Prefill<C>;
+  using P = Prefill<C, A>;
   using elem_t = typename P::elem_t;
   // The WGPs, and the workgroups resident in each: as many as its LDS and its
-  // SIMDs' waves allow, with the waves the kernel was built for. A WGP with
-  // fewer VGPRs than 4 SIMDs x 32 lanes x 1536 is a 1024-VGPR one.
+  // SIMDs' waves allow, with the waves the kernel was built for.
   static const auto [numWgps, wgpWorkgroups] = [] {
-    int device, n = 0, regs = 0;
+    int device, n = 0;
     (void)hipGetDevice(&device);
     (void)hipDeviceGetAttribute(&n, hipDeviceAttributeMultiprocessorCount,
                                 device);
-    (void)hipDeviceGetAttribute(
-        &regs, hipDeviceAttributeMaxRegistersPerMultiprocessor, device);
-    const bool smallVgprs =
-        regs > 0 && regs < kSimdsPerWgp * P::kWaveSize * kBigLaneVgprs;
-    const int waves = smallVgprs ? P::kSmallVgprWavesPerSimd : P::kWavesPerSimd;
-    const int resident = std::min(kWgpLdsBytes / P::kLdsBudget,
-                                  waves * kSimdsPerWgp / P::kWaves);
+    const int resident =
+        std::min(kWgpLdsBytes / P::kLdsBudget,
+                 P::kTargetWavesPerSimd * kSimdsPerWgp / P::kWaves);
     return std::pair{std::max(1, n), std::max(1, resident)};
   }();
   if (a.plan) {

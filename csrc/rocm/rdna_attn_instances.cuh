@@ -17,7 +17,7 @@ template <Arch A, HeadDim kHeadDim, Dtype kDtype, size_t... I>
 bool register_decode(std::index_sequence<I...>) {
   (
       [] {
-        constexpr DecodeConfig c = decode_configs<A>()[I];
+        constexpr DecodeConfig c = kDecodeConfigs[int(A)][I];
         if constexpr (c.head_dim == kHeadDim && c.dtype == kDtype)
           decode_launchers(A)[I] = &launch_decode<c, false, A>;
       }(),
@@ -28,14 +28,14 @@ bool register_decode(std::index_sequence<I...>) {
 template <Arch A, HeadDim kHeadDim, Dtype kDtype>
 bool register_decode() {
   return register_decode<A, kHeadDim, kDtype>(
-      std::make_index_sequence<std::size(decode_configs<A>())>{});
+      std::make_index_sequence<kDecodeConfigs[int(A)].size()>{});
 }
 
 template <Arch A, HeadDim kHeadDim, Dtype kDtype, size_t... I>
 bool register_decode_batch(std::index_sequence<I...>) {
   (
       [] {
-        constexpr DecodeConfig c = decode_batch_configs<A>()[I];
+        constexpr DecodeConfig c = kDecodeBatchConfigs[int(A)][I];
         if constexpr (c.head_dim == kHeadDim && c.dtype == kDtype)
           decode_batch_launchers(A)[I] = &launch_decode<c, true, A>;
       }(),
@@ -46,16 +46,16 @@ bool register_decode_batch(std::index_sequence<I...>) {
 template <Arch A, HeadDim kHeadDim, Dtype kDtype>
 bool register_decode_batch() {
   return register_decode_batch<A, kHeadDim, kDtype>(
-      std::make_index_sequence<std::size(decode_batch_configs<A>())>{});
+      std::make_index_sequence<kDecodeBatchConfigs[int(A)].size()>{});
 }
 
 template <Arch A, HeadDim kHeadDim, Dtype kDtype, size_t... I>
 bool register_prefill(std::index_sequence<I...>) {
   (
       [] {
-        constexpr PrefillConfig c = prefill_configs<A>()[I];
+        constexpr PrefillConfig c = kPrefillConfigs[int(A)][I];
         if constexpr (c.head_dim == kHeadDim && c.dtype == kDtype)
-          prefill_launchers(A)[I] = &launch_prefill<c>;
+          prefill_launchers(A)[I] = &launch_prefill<c, A>;
       }(),
       ...);
   return true;
@@ -64,7 +64,7 @@ bool register_prefill(std::index_sequence<I...>) {
 template <Arch A, HeadDim kHeadDim, Dtype kDtype>
 bool register_prefill() {
   return register_prefill<A, kHeadDim, kDtype>(
-      std::make_index_sequence<std::size(prefill_configs<A>())>{});
+      std::make_index_sequence<kPrefillConfigs[int(A)].size()>{});
 }
 
 }  // namespace rdna

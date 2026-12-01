@@ -23,27 +23,45 @@ rdna::LaunchFn* rdna::decode_launchers(Arch arch) {
   static LaunchFn gfx1151[std::size(kGfx1151DecodeConfigs)] = {};
   static LaunchFn gfx1150[std::size(kGfx1150DecodeConfigs)] = {};
   static LaunchFn gfx1201[std::size(kGfx1201DecodeConfigs)] = {};
-  return arch == Arch::kGfx1151   ? gfx1151
-         : arch == Arch::kGfx1150 ? gfx1150
-                                  : gfx1201;
+  switch (arch) {
+    case Arch::kGfx1151:
+      return gfx1151;
+    case Arch::kGfx1150:
+      return gfx1150;
+    case Arch::kGfx1201:
+      return gfx1201;
+  }
+  return nullptr;
 }
 
 rdna::LaunchFn* rdna::decode_batch_launchers(Arch arch) {
   static LaunchFn gfx1151[std::size(kGfx1151DecodeBatchConfigs)] = {};
   static LaunchFn gfx1150[std::size(kGfx1150DecodeBatchConfigs)] = {};
   static LaunchFn gfx1201[std::size(kGfx1201DecodeBatchConfigs)] = {};
-  return arch == Arch::kGfx1151   ? gfx1151
-         : arch == Arch::kGfx1150 ? gfx1150
-                                  : gfx1201;
+  switch (arch) {
+    case Arch::kGfx1151:
+      return gfx1151;
+    case Arch::kGfx1150:
+      return gfx1150;
+    case Arch::kGfx1201:
+      return gfx1201;
+  }
+  return nullptr;
 }
 
 rdna::PrefillFn* rdna::prefill_launchers(Arch arch) {
   static PrefillFn gfx1151[std::size(kGfx1151PrefillConfigs)] = {};
   static PrefillFn gfx1150[std::size(kGfx1150PrefillConfigs)] = {};
   static PrefillFn gfx1201[std::size(kGfx1201PrefillConfigs)] = {};
-  return arch == Arch::kGfx1151   ? gfx1151
-         : arch == Arch::kGfx1150 ? gfx1150
-                                  : gfx1201;
+  switch (arch) {
+    case Arch::kGfx1151:
+      return gfx1151;
+    case Arch::kGfx1150:
+      return gfx1150;
+    case Arch::kGfx1201:
+      return gfx1201;
+  }
+  return nullptr;
 }
 
 namespace {

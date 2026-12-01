@@ -91,17 +91,18 @@ struct Elem {
 
   // GLOBAL_LOAD_TR_B128 (gfx12): within each group of 8 lanes, lane 8g + u
   // receives element u of the 16 bytes each of lanes 8g..8g+7 read, in lane
-  // order.
-  static __device__ __forceinline__ v8 load_tr(const type* p) {
+  // order. Declared only on gfx11, so a call outside a gfx12 branch fails to
+  // link.
 #if defined(__GFX12__)
+  static __device__ __forceinline__ v8 load_tr(const type* p) {
     typedef short s8v __attribute__((ext_vector_type(8)));
     return __builtin_bit_cast(v8,
                               __builtin_amdgcn_global_load_tr_b128_v8i16(
                                   (__attribute__((address_space(1))) s8v*)p));
-#else
-    return *(const v8*)p;  // never used: no gfx11 transpose load
-#endif
   }
+#else
+  static __device__ v8 load_tr(const type* p);
+#endif
 
   static __device__ __forceinline__ f8 wmma(op a, op b, f8 c) {
 #if defined(__GFX12__)
@@ -154,18 +155,20 @@ __device__ __forceinline__ void lds_barrier() {
 }
 
 // lds_barrier in two halves, so the work in between (issuing the next global
-// loads) overlaps the wait for the other waves. gfx12 only.
-__device__ __forceinline__ void lds_arrive() {
+// loads) overlaps the wait for the other waves. gfx12 only: declared only on
+// gfx11, so a call outside a gfx12 branch fails to link.
 #if defined(__GFX12__)
+__device__ __forceinline__ void lds_arrive() {
   asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1" ::: "memory");
-#endif
 }
 
 __device__ __forceinline__ void lds_wait() {
-#if defined(__GFX12__)
   asm volatile("s_barrier_wait -1" ::: "memory");
-#endif
 }
+#else
+__device__ void lds_arrive();
+__device__ void lds_wait();
+#endif
 
 // Lane l takes lane l ^ 16's value. fetch-inactive avoids a false dependency
 // on the source register.

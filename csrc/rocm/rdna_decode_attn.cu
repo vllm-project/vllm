@@ -14,7 +14,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstring>
 #include <type_traits>
 
 #include "rdna_attn_common.cuh"
@@ -1289,7 +1288,7 @@ __global__ __launch_bounds__((Decode<C, kBatched>::kThreads)) void decode_attn(
 }
 
 // Arguments are checked by rdna_registry.cu.
-template <DecodeConfig C, bool kBatched = false, Arch A = Arch::kGfx1151>
+template <DecodeConfig C, bool kBatched, Arch A>
 void launch_decode(const LaunchArgs& a) {
   using K = Decode<C, kBatched>;
   using elem_t = typename K::elem_t;
@@ -1305,20 +1304,14 @@ void launch_decode(const LaunchArgs& a) {
                                 device);
     (void)hipOccupancyMaxActiveBlocksPerMultiprocessor(
         &perWgp, decode_attn<C, kBatched, elem_t, A>, K::kThreads, 0);
-    // The runtime assumes 64 KiB of LDS per WGP; gfx1150..gfx1153 and gfx12
-    // have 128 KiB (64 KiB at most per workgroup).  VGPRs a SIMD lane: 1536 in
-    // blocks of 24 on gfx1151 and gfx12, 1024 in blocks of 16 on the others.
+    // The runtime assumes 64 KiB of LDS per WGP; every family has 128 KiB
+    // (64 KiB at most per workgroup).  VGPRs are allocated in blocks of 24
+    // with 1536 a SIMD lane, of 16 with 1024.
     hipFuncAttributes attrs;
-    hipDeviceProp_t prop;
     if (hipFuncGetAttributes(
             &attrs, reinterpret_cast<const void*>(
-                        decode_attn<C, kBatched, elem_t, A>)) == hipSuccess &&
-        hipGetDeviceProperties(&prop, device) == hipSuccess &&
-        (strstr(prop.gcnArchName, "gfx115") ||
-         strstr(prop.gcnArchName, "gfx120"))) {
-      const bool bigVgprs = strstr(prop.gcnArchName, "gfx1151") ||
-                            strstr(prop.gcnArchName, "gfx120");
-      const int vgprs = bigVgprs ? 1536 : 1024, block = bigVgprs ? 24 : 16;
+                        decode_attn<C, kBatched, elem_t, A>)) == hipSuccess) {
+      constexpr int vgprs = lane_vgprs(A), block = vgprs == 1536 ? 24 : 16;
       const int wavesPerSimd =
           std::min(16, vgprs / ((attrs.numRegs + block - 1) / block * block));
       const int byWaves = 2 * (2 * wavesPerSimd / K::kWaves);
