@@ -179,6 +179,17 @@ def can_shard_sequence_parallel_shared_expert(vllm_config: VllmConfig) -> bool:
     )
 
 
+def _use_sequence_parallel(vllm_config: VllmConfig) -> bool:
+    """Return whether Kimi-K3 uses intra-stage sequence parallelism."""
+    parallel_config = vllm_config.parallel_config
+    use_mega_moe = vllm_config.kernel_config.moe_backend == "deep_gemm_mega_moe"
+    return (
+        parallel_config.enable_expert_parallel
+        and parallel_config.tensor_parallel_size > 1
+        and (use_mega_moe or parallel_config.data_parallel_size > 1)
+    )
+
+
 def maybe_init_gemm_rs_ar(vllm_config: VllmConfig, use_sequence_parallel: bool) -> bool:
     # Both feature flags may be enabled; the worker's static SP topology binds
     # its singleton to exactly one mode.
@@ -460,7 +471,7 @@ class KimiMoE(nn.Module):
                 hidden_act=config.hidden_act,
                 quant_config=quant_config,
                 # MegaMoE adds the shared output locally, so without sequence
-                # parallelism (PP > 1) the TP-sharded partials must be reduced.
+                # parallelism the TP-sharded partials must be reduced.
                 reduce_results=self.use_mega_moe and not use_sequence_parallel,
                 use_sequence_parallel=use_sequence_parallel,
                 # MegaMoE calls the shared expert directly. DeepEP v2 hands it
@@ -539,6 +550,23 @@ class KimiMoE(nn.Module):
             if use_sequence_parallel:
                 # The layer only sees this rank's shard of the batch.
                 max_num_tokens = cdiv(max_num_tokens, self.tp_size)
+            activation = MegaMoEActivation(
+                "situ",
+                alpha=activation_situ_beta or 1.0,
+                beta=activation_situ_linear_beta or 0.0,
+            )
+            forced = envs.VLLM_KIMI_K3_MEGA_MOE_FORCE_ACTIVATION
+            if forced:
+                # Same shapes and weights, different fused activation kernel.
+                # Outputs are numerically wrong; this only serves to tell whether
+                # a device-side hang is specific to the SiTU kernel.
+                logger.warning_once(
+                    "Overriding the MegaMoE activation from %r to %r; numerical "
+                    "results are invalid and this must not be used for serving.",
+                    activation.name,
+                    forced,
+                )
+                activation = MegaMoEActivation(forced)
             self.experts = DeepGemmMegaMoEExperts(
                 vllm_config,
                 max_num_tokens=max_num_tokens,
@@ -548,11 +576,7 @@ class KimiMoE(nn.Module):
                 top_k=num_experts_per_token,
                 hidden_size=self.moe_hidden_size,
                 intermediate_size=self.padded_moe_intermediate_size,
-                activation=MegaMoEActivation(
-                    "situ",
-                    alpha=activation_situ_beta or 1.0,
-                    beta=activation_situ_linear_beta or 0.0,
-                ),
+                activation=activation,
                 weight_format=MEGA_MOE_MXFP4,
                 prefix=f"{prefix}.experts",
             )
@@ -755,7 +779,6 @@ class KimiDecoderLayer(nn.Module):
         layer_idx = self.layer_idx
         cache_config = vllm_config.cache_config
         quant_config = vllm_config.quant_config
-        parallel_config = vllm_config.parallel_config
         self.is_moe_layer = (
             self.is_moe
             and config.num_experts is not None
@@ -763,13 +786,7 @@ class KimiDecoderLayer(nn.Module):
             and layer_idx % config.moe_layer_freq == 0
         )
 
-        use_mega_moe = vllm_config.kernel_config.moe_backend == "deep_gemm_mega_moe"
-        self.use_sequence_parallel = (
-            parallel_config.pipeline_parallel_size == 1
-            and parallel_config.enable_expert_parallel
-            and parallel_config.tensor_parallel_size > 1
-            and (use_mega_moe or parallel_config.data_parallel_size > 1)
-        )
+        self.use_sequence_parallel = _use_sequence_parallel(vllm_config)
         if config.is_kda_layer(layer_idx):
             kda_config = config.linear_attn_config
             assert kda_config is not None
@@ -1041,13 +1058,7 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
         self.attn_res_block_size: int | None = config.attn_res_block_size
         self.use_attn_res = self.attn_res_block_size is not None
         parallel_config = vllm_config.parallel_config
-        use_mega_moe = vllm_config.kernel_config.moe_backend == "deep_gemm_mega_moe"
-        self.use_sequence_parallel = (
-            parallel_config.pipeline_parallel_size == 1
-            and parallel_config.enable_expert_parallel
-            and parallel_config.tensor_parallel_size > 1
-            and (use_mega_moe or parallel_config.data_parallel_size > 1)
-        )
+        self.use_sequence_parallel = _use_sequence_parallel(vllm_config)
 
         self.vocab_size = config.vocab_size
 
@@ -1271,7 +1282,8 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
                     forward_context.is_padding, hidden_states
                 )
             hidden_states = sp_shard(hidden_states)
-            assert residual is None, "Currently, SP is not supported with PP"
+            if residual is not None:
+                residual = sp_shard(residual)
 
         # sharded aux hidden states when sp is enabled
         aux_hidden_states: list[torch.Tensor] = []
@@ -1323,11 +1335,14 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
         assert hidden_states is not None
         assert residual is not None
         if not get_pp_group().is_last_rank:
-            assert not self.use_sequence_parallel, (
-                "Currently, SP is not supported with PP"
-            )
             if prefix_sum is not None:
                 hidden_states = hidden_states + prefix_sum
+            if self.use_sequence_parallel:
+                hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
+                residual = sp_all_gather(residual)[:full_num_tokens]
+                aux_hidden_states = [
+                    sp_all_gather(aux)[:full_num_tokens] for aux in aux_hidden_states
+                ]
             return IntermediateTensors(
                 {
                     "hidden_states": hidden_states,
