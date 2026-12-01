@@ -402,6 +402,7 @@ def test_rocm_shardq_matches_head_sharded_prefill(
                 "backend": "ROCM_AITER_MLA_SPARSE",
                 "sparse_mla_shard_q": use_shardq,
                 "sparse_mla_shard_q_min_tokens": 64,
+                "sparse_mla_shard_q_min_avg_context": 1,
             },
             gpu_memory_utilization=0.1,
         ) as runner:

@@ -180,6 +180,13 @@ class AttentionConfig:
     it the all-to-all exchanges can cost more than they save. Defaults to 8192
     on ROCm and 1024 elsewhere."""
 
+    sparse_mla_shard_q_min_avg_context: int | None = Field(default=None, ge=1)
+    """Threshold over which the mean context length (sequence length, weighted by 
+    query tokens) must be to enable ShardQ. This avoids running ShardQ on 
+    large batches of short prefills. Short requests save too little attention work 
+    to amortize communication overhead. None skips the check. Defaults to 4096 on ROCm 
+    and None elsewhere."""
+
     minimax_m3_indexer_cp: bool = False
     """MiniMax M3 on ROCm with tensor_parallel_size > 1: score the sparse
     indexer context-parallel at decode. Each rank reads 1/TP of the index

@@ -1149,6 +1149,9 @@ class RocmPlatform(Platform):
         # due to the RCCL all-to-all exchanges, hence the higher limit.
         if vllm_config.attention_config.sparse_mla_shard_q_min_tokens is None:
             vllm_config.attention_config.sparse_mla_shard_q_min_tokens = 8192
+        if vllm_config.attention_config.sparse_mla_shard_q_min_avg_context is None:
+            # Tuned for GLM-5.3 on MI350
+            vllm_config.attention_config.sparse_mla_shard_q_min_avg_context = 4096
 
     @classmethod
     def check_and_update_config(cls, vllm_config: "VllmConfig") -> None:
