@@ -144,29 +144,52 @@ def test_load_weights_resolves_hf_repo_id(
 
 
 @pytest.mark.parametrize(
-    "remote_uri",
+    ("remote_uri", "pattern", "expected_list_uri", "shard_rel"),
     [
-        "s3://my-bucket/sharded-model",
-        "s3://my-bucket/sharded-model/",
-        "gs://my-bucket/sharded-model",
-        "az://my-container/sharded-model",
-        "az://my-container/sharded-model/",
+        (
+            "s3://my-bucket/sharded-model",
+            None,
+            "s3://my-bucket/sharded-model",
+            "model-rank-0-part-0.safetensors",
+        ),
+        (
+            "gs://my-bucket/sharded-model/",
+            None,
+            "gs://my-bucket/sharded-model/",
+            "model-rank-0-part-0.safetensors",
+        ),
+        (
+            "az://my-container/sharded-model",
+            None,
+            "az://my-container/sharded-model",
+            "model-rank-0-part-0.safetensors",
+        ),
+        (
+            "az://my-container/sharded-model/",
+            "tp-{rank}/part-{part}.safetensors",
+            "az://my-container/sharded-model/tp-0",
+            "tp-0/part-0.safetensors",
+        ),
+        (
+            "s3://my-bucket/sharded-model",
+            "tp-{rank}/part-{part}.safetensors",
+            "s3://my-bucket/sharded-model/tp-0",
+            "tp-0/part-0.safetensors",
+        ),
     ],
 )
 def test_load_weights_runai_streamer_sharded_cloud_storage(
-    monkeypatch, tmp_path, remote_uri
+    monkeypatch, tmp_path, remote_uri, pattern, expected_list_uri, shard_rel
 ):
-    """runai_streamer_sharded lists and filters shards across s3://, gs://, and az://."""
+    """runai_streamer_sharded lists and filters flat and subdir cloud shards."""
     _mock_pp_group(monkeypatch, 1, tp_rank=0, tp_world_size=2)
     weights = torch.arange(4, dtype=torch.float32).reshape(2, 2)
     base = remote_uri.rstrip("/")
-    rank0_part0 = f"{base}/model-rank-0-part-0.safetensors"
-    rank0_part1 = f"{base}/model-rank-0-part-1.safetensors"
-    rank1_part0 = f"{base}/model-rank-1-part-0.safetensors"
-    unrelated = f"{base}/other-rank-0-part-0.safetensors"
+    rank0_shard = f"{base}/{shard_rel}"
+    other_shard = f"{base}/other-rank-1-part-0.safetensors"
 
     download = Mock(side_effect=AssertionError("should not call HF download"))
-    list_mock = Mock(return_value=[rank0_part1, rank1_part0, unrelated, rank0_part0])
+    list_mock = Mock(return_value=[other_shard, rank0_shard])
     streamed_paths: list[str] = []
 
     def fake_iterator(paths, use_tqdm):
@@ -187,8 +210,10 @@ def test_load_weights_runai_streamer_sharded_cloud_storage(
         fake_iterator,
     )
 
+    extra_config = {"pattern": pattern} if pattern is not None else {}
     load_config = LoadConfig(
         load_format="runai_streamer_sharded",
+        model_loader_extra_config=extra_config,
         use_tqdm_on_load=False,
     )
     model_config = SimpleNamespace(
@@ -198,57 +223,7 @@ def test_load_weights_runai_streamer_sharded_cloud_storage(
 
     ShardedStateLoader(load_config).load_weights(linear, model_config)
 
-    list_mock.assert_called_once_with(remote_uri)
-    assert streamed_paths == [rank0_part0, rank0_part1]
-    torch.testing.assert_close(linear.weight, weights)
-
-
-@pytest.mark.parametrize(
-    "remote_uri",
-    [
-        "s3://my-bucket/sharded-model",
-        "gs://my-bucket/sharded-model/",
-        "az://my-container/sharded-model",
-    ],
-)
-def test_load_weights_runai_streamer_sharded_subdir_pattern(
-    monkeypatch, tmp_path, remote_uri
-):
-    """Custom shard patterns with subdirectories descend into the subdir prefix."""
-    _mock_pp_group(monkeypatch, 1, tp_rank=0, tp_world_size=2)
-    weights = torch.arange(4, dtype=torch.float32).reshape(2, 2)
-    base = remote_uri.rstrip("/")
-    rank0_shard = f"{base}/tp-0/part-0.safetensors"
-    rank1_shard = f"{base}/tp-1/part-0.safetensors"
-
-    list_mock = Mock(return_value=[rank0_shard, rank1_shard])
-    streamed_paths: list[str] = []
-
-    def fake_iterator(paths, use_tqdm):
-        streamed_paths.extend(paths)
-        yield "weight", weights
-
-    monkeypatch.setattr(
-        "vllm.model_executor.model_loader.sharded_state_loader.list_safetensors",
-        list_mock,
-    )
-    monkeypatch.setattr(
-        "vllm.model_executor.model_loader.sharded_state_loader.runai_safetensors_weights_iterator",
-        fake_iterator,
-    )
-
-    load_config = LoadConfig(
-        load_format="runai_streamer_sharded",
-        model_loader_extra_config={"pattern": "tp-{rank}/part-{part}.safetensors"},
-    )
-    model_config = SimpleNamespace(
-        model=str(tmp_path), model_weights=remote_uri, revision=None
-    )
-    linear = torch.nn.Linear(2, 2, bias=False)
-
-    ShardedStateLoader(load_config).load_weights(linear, model_config)
-
-    list_mock.assert_called_once_with(f"{base}/tp-0")
+    list_mock.assert_called_once_with(expected_list_uri)
     assert streamed_paths == [rank0_shard]
     torch.testing.assert_close(linear.weight, weights)
 

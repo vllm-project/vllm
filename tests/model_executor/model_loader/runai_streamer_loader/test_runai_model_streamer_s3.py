@@ -136,80 +136,67 @@ class _CloudStreamerPatcher(StreamerPatcher):
 
 @pytest.mark.parametrize(
     ("scheme", "pattern"),
-    [
-        ("az", None),
-        ("gs", "tp-{rank}/part-{part}.safetensors"),
-    ],
+    [("az", None), ("gs", "tp-{rank}/part-{part}.safetensors")],
 )
 def test_runai_sharded_loader_cloud_storage_mocked(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    scheme: str,
-    pattern: str | None,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scheme: str, pattern: str | None
 ):
-    """End-to-end regression: load real sharded GPT-2 weights from az:// and gs://."""
     patcher = _CloudStreamerPatcher(str(tmp_path))
-    monkeypatch.setattr(
-        "vllm.transformers_utils.runai_utils.runai_list_safetensors",
-        patcher.shim_list_safetensors,
-    )
-    monkeypatch.setattr(
-        "vllm.transformers_utils.runai_utils.runai_pull_files",
-        patcher.shim_pull_files,
-    )
-    monkeypatch.setattr(
-        "vllm.model_executor.model_loader.weight_utils.SafetensorsStreamer",
-        patcher.create_mock_streamer,
-    )
+    for target, shim in (
+        (
+            "vllm.transformers_utils.runai_utils.runai_list_safetensors",
+            patcher.shim_list_safetensors,
+        ),
+        (
+            "vllm.transformers_utils.runai_utils.runai_pull_files",
+            patcher.shim_pull_files,
+        ),
+        (
+            "vllm.model_executor.model_loader.weight_utils.SafetensorsStreamer",
+            patcher.create_mock_streamer,
+        ),
+    ):
+        monkeypatch.setattr(target, shim)
 
-    # 1. Load real GPT-2 weights via real EngineArgs + RunaiDummyExecutor and
-    # save a real sharded checkpoint into the mocked cloud bucket directory.
+    def _ln_f(executor: RunaiDummyExecutor) -> torch.Tensor:
+        model = executor.driver_worker.model_runner.get_model()
+        (param,) = [p for n, p in model.named_parameters() if n.endswith("ln_f.weight")]
+        return param.detach().float().cpu().clone()
+
     base_dir = tmp_path / "gpt2-base"
     hf_api().snapshot_download(
         repo_id=test_model,
         local_dir=str(base_dir),
         allow_patterns=["*.json", "*.txt", "model.safetensors"],
     )
-    base_cfg = EngineArgs(
-        model=str(base_dir),
-        load_format="safetensors",
-        tensor_parallel_size=1,
-    ).create_engine_config()
-    base_executor = RunaiDummyExecutor(base_cfg)
-    base_executor.driver_worker.load_model()
-    base_model = base_executor.driver_worker.model_runner.get_model()
-    (base_param,) = [
-        p for n, p in base_model.named_parameters() if n.endswith("ln_f.weight")
-    ]
-    expected_ln_f = base_param.detach().float().cpu().clone()
+    base_exec = RunaiDummyExecutor(
+        EngineArgs(
+            model=str(base_dir), load_format="safetensors", tensor_parallel_size=1
+        ).create_engine_config()
+    )
+    base_exec.driver_worker.load_model()
+    expected_ln_f = _ln_f(base_exec)
 
     sharded_dir = tmp_path / "gpt2-sharded"
-    sharded_dir.mkdir()
-    if pattern is not None:
-        (sharded_dir / "tp-0").mkdir()
-    ShardedStateLoader.save_model(base_model, str(sharded_dir), pattern=pattern)
+    (sharded_dir / "tp-0" if pattern else sharded_dir).mkdir(parents=True)
+    ShardedStateLoader.save_model(
+        base_exec.driver_worker.model_runner.get_model(),
+        str(sharded_dir),
+        pattern=pattern,
+    )
     for item in base_dir.iterdir():
         if item.is_file() and not item.name.endswith(".safetensors"):
             shutil.copy(item, sharded_dir / item.name)
 
-    # 2. Load the sharded checkpoint back through real EngineArgs -> VllmConfig
-    # -> RunaiDummyExecutor -> ShardedStateLoader using the cloud storage URI.
-    extra_config = {"pattern": pattern} if pattern is not None else {}
     remote_uri = f"{scheme}://my-mock-bucket/gpt2-sharded/"
     sharded_cfg = EngineArgs(
         model=remote_uri,
         load_format="runai_streamer_sharded",
-        model_loader_extra_config=extra_config,
+        model_loader_extra_config={"pattern": pattern} if pattern else {},
         tensor_parallel_size=1,
     ).create_engine_config()
     assert sharded_cfg.model_config.model_weights == remote_uri
 
-    sharded_executor = RunaiDummyExecutor(sharded_cfg)
-    sharded_executor.driver_worker.load_model()
-    loaded_model = sharded_executor.driver_worker.model_runner.get_model()
-    (loaded_param,) = [
-        p for n, p in loaded_model.named_parameters() if n.endswith("ln_f.weight")
-    ]
-    torch.testing.assert_close(
-        loaded_param.detach().float().cpu(), expected_ln_f, rtol=1e-2, atol=1e-2
-    )
+    sharded_exec = RunaiDummyExecutor(sharded_cfg)
+    sharded_exec.driver_worker.load_model()
+    torch.testing.assert_close(_ln_f(sharded_exec), expected_ln_f, rtol=1e-2, atol=1e-2)
