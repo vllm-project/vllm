@@ -116,8 +116,13 @@ class PPTransportWorker:
             base = 0 if nccl else 120 * get_tp_group().rank_in_group
             first, last = pp_group.is_first_rank, pp_group.is_last_rank
 
-            persistent = None
-            if not first:
+            out = persistent = None
+            if first:
+                out = {
+                    k: torch.empty(MAX_ROWS, WIDTH, dtype=torch.bfloat16, device="cuda")
+                    for k in KEYS
+                }
+            else:
                 persistent = {
                     k: torch.zeros(MAX_ROWS, WIDTH, dtype=torch.bfloat16, device="cuda")
                     for k in KEYS
@@ -131,10 +136,6 @@ class PPTransportWorker:
             )
             # The NCCL and ROCm's SDMA transports carry no broadcasts.
             broadcast = transport.broadcasts.get("tokens")
-            out = {
-                k: torch.empty(MAX_ROWS, WIDTH, dtype=torch.bfloat16, device="cuda")
-                for k in KEYS
-            }
 
             lag = torch.randn(4096, 4096, device="cuda")
             for step in range(STEPS):
@@ -296,7 +297,9 @@ def _multi_gpu(*, num_gpus: int):
     return wrap
 
 
-def _run_scenario(method: str, pp_size: int, tp_size: int = 1, **kwargs) -> None:
+def _run_scenario(
+    method: str, pp_size: int, tp_size: int = 1, nccl: bool = False, **kwargs
+) -> None:
     # NVML / amdsmi, not CUDA: the test process must not initialize CUDA.
     if current_platform.is_rocm():
         from vllm.platforms.rocm import on_gfx950
@@ -305,9 +308,9 @@ def _run_scenario(method: str, pp_size: int, tp_size: int = 1, **kwargs) -> None
     else:
         supported = current_platform.is_cuda()
     gpus = list(range(pp_size * tp_size))
-    if not kwargs.get("nccl") and not (
-        supported and current_platform.is_fully_connected(gpus)
-    ):
+    if nccl:
+        kwargs["nccl"] = True
+    elif not (supported and current_platform.is_fully_connected(gpus)):
         pytest.skip(
             "copy engines need NVLink-connected CUDA GPUs or xGMI-connected gfx950"
         )
@@ -316,7 +319,10 @@ def _run_scenario(method: str, pp_size: int, tp_size: int = 1, **kwargs) -> None
         getattr(w, method).remote(pp_size, port, tp_size, **kwargs) for w in _POOL.get()
     ]
     try:
-        ray.get(refs)
+        # A rank that fails leaves its peers waiting on it: raise on the first.
+        while refs:
+            done, refs = ray.wait(refs, num_returns=1)
+            ray.get(done)
     except BaseException:
         _POOL.kill()
         raise
@@ -336,9 +342,13 @@ def test_copy_engine_pp4():
 
 
 @_multi_gpu(num_gpus=4)
-@pytest.mark.parametrize("pp_size, tp_size", [(4, 1), (2, 2)])
-def test_nccl(pp_size: int, tp_size: int):
-    _run_scenario("run_chain", pp_size, tp_size, nccl=True)
+def test_nccl_pp4():
+    _run_scenario("run_chain", 4, nccl=True)
+
+
+@_multi_gpu(num_gpus=4)
+def test_nccl_tp2_pp2():
+    _run_scenario("run_chain", 2, tp_size=2, nccl=True)
 
 
 @_multi_gpu(num_gpus=4)
