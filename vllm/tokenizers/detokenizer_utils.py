@@ -14,6 +14,7 @@ from transformers.convert_slow_tokenizer import bytes_to_unicode
 from vllm.tokenizers import TokenizerLike
 from vllm.tokenizers.fastokens import get_fastokens_decoder_config
 from vllm.tokenizers.hf import get_tokenizer_component_config
+from vllm.tokenizers.protocol import supports_prompt_offsets
 
 
 @lru_cache(maxsize=1)
@@ -55,9 +56,8 @@ def decode_token_ids_with_offsets(
                 offsets[i] = offsets[i + 1]
         return text, offsets
 
-    decode_with_offsets = getattr(tokenizer, "decode_prompt_with_offsets", None)
-    if callable(decode_with_offsets):
-        return decode_with_offsets(token_ids)
+    if supports_prompt_offsets(tokenizer):
+        return tokenizer.decode_prompt_with_offsets(token_ids)
 
     backend = getattr(tokenizer, "backend_tokenizer", None)
     decoder = getattr(backend, "decoder", None)

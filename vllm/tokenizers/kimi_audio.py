@@ -16,7 +16,7 @@ from transformers.utils import chat_template_utils as hf_chat_utils
 from vllm.logger import init_logger
 from vllm.renderers.chat_utils import ChatCompletionMessageParam
 from vllm.tokenizers.detokenizer_utils import decode_utf8_with_offsets
-from vllm.tokenizers.protocol import TokenizerLike
+from vllm.tokenizers.protocol import SupportsPromptOffsets, TokenizerLike
 from vllm.transformers_utils.repo_utils import hf_api
 
 logger = init_logger(__name__)
@@ -50,7 +50,7 @@ def _load_tiktoken_encoding(
     return tokenizer, special_tokens
 
 
-class KimiAudioTokenizer(TokenizerLike):
+class KimiAudioTokenizer(TokenizerLike, SupportsPromptOffsets):
     """TikToken tokenizer for Kimi-Audio."""
 
     @classmethod
