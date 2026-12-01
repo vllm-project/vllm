@@ -43,7 +43,10 @@ use self::types::{
 pub(crate) use self::types::{GenerateRequest, GenerateSamplingParams};
 pub(crate) use self::validate::validate_request;
 use crate::config::ApiServerOptions;
-use crate::error::{ApiError, chat_request_error, engine_error, server_error, text_request_error};
+use crate::error::{
+    ApiError, bail_invalid_request, chat_request_error, engine_error, server_error,
+    text_request_error,
+};
 use crate::routes::openai::chat_completions::chat_finish_reason_to_openai;
 use crate::routes::openai::chat_completions::types::{
     AssistantRole, ChatCompletionMessage, ChatMessageDelta,
@@ -77,6 +80,14 @@ pub async fn generate(
 
     let mut media = MultimodalInput::default();
     if let Some(features) = body.features.take() {
+        if features.has_metadata_only_items()
+            && body.ec_transfer_params.as_ref().is_none_or(HashMap::is_empty)
+        {
+            bail_invalid_request!(
+                param = "ec_transfer_params",
+                "metadata-only multimodal items require ec_transfer_params"
+            );
+        }
         media.preprocessed = features.into_prepared()?;
     }
     media.raw = body.content_parts.take().unwrap_or_default();
