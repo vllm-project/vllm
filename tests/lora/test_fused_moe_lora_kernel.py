@@ -1805,6 +1805,10 @@ def test_xpu_quantized_moe_lora_reference(
     workspace13 = torch.empty(shape13, device=device, dtype=dtype)
     workspace2 = torch.empty(shape2, device=device, dtype=dtype)
     output = torch.empty_like(x)
+    # Bind and prepack in place as process_weights_after_loading() does;
+    # apply() reuses this binding.
+    impl.initialize_weights(w1, w2, 2, activation, expert_map)
+    impl.fused_moe_impl.prepack_weights()
     impl.apply(
         output,
         x,
