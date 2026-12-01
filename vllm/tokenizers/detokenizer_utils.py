@@ -63,28 +63,32 @@ _CACHED_MARKER_KEY = "_vllm_space_marker_cache"
 _NOT_CACHED = "__not_computed__"
 
 
+# Decoder steps that keep spaces as they are.
+_SPACE_KEEPING_DECODER_STEPS = ("ByteFallback", "Fuse")
+
+
 def _decoder_strips_marker(config: dict, marker: str) -> bool:
     """Whether decode() turns the marker into a space and strips the first one.
 
-    A Prepend normalizer only describes encoding. Without such a decoder,
-    decode() keeps the marker, so no space was dropped. The Strip step must
-    come after the Replace step: before it, there is no space to strip yet.
+    A Prepend normalizer only describes encoding, so the decoder must undo it.
+    Only one layout is accepted, the one Llama-style tokenizer.json files
+    use: Replace(marker -> " "), then only steps that keep spaces, then
+    Strip(" ") at the start. Any other step could add or remove the space.
     """
     decoder = config.get("decoder") or {}
     steps = decoder.get("decoders", [decoder])
-    for i, step in enumerate(steps):
-        if (
-            step.get("type") == "Replace"
-            and (step.get("pattern") or {}).get("String") == marker
-            and step.get("content") == " "
-        ):
-            return any(
-                later.get("type") == "Strip"
-                and later.get("content") == " "
-                and later.get("start", 0) >= 1
-                for later in steps[i + 1 :]
-            )
-    return False
+    if len(steps) < 2:
+        return False
+    first, *middle, last = steps
+    return (
+        first.get("type") == "Replace"
+        and (first.get("pattern") or {}).get("String") == marker
+        and first.get("content") == " "
+        and all(step.get("type") in _SPACE_KEEPING_DECODER_STEPS for step in middle)
+        and last.get("type") == "Strip"
+        and last.get("content") == " "
+        and last.get("start", 0) >= 1
+    )
 
 
 def get_leading_space_marker(tokenizer: TokenizerLike) -> str | None:

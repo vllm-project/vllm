@@ -61,6 +61,20 @@ def test_id_missing_from_tokenizer_keeps_decoded_string():
             [" ", " a", "a"],
             id="strip_then_replace",
         ),
+        # A step between Replace and Strip rewrites the space, so decode()
+        # keeps the text: not a layout that strips a marker's space.
+        pytest.param(
+            decoders.Sequence(
+                [
+                    decoders.Replace("▁", " "),
+                    decoders.Replace(" ", "_"),
+                    decoders.Strip(" ", 1, 0),
+                ]
+            ),
+            None,
+            ["_", "_a", "a"],
+            id="replace_rewrite_strip",
+        ),
     ],
 )
 def test_prepend_marker_needs_a_decoder_that_strips_it(decoder, marker, tokens):
