@@ -81,14 +81,22 @@ def _gdn_replayssm_verify_kernel(
     K: tl.constexpr,
     V: tl.constexpr,
     BV: tl.constexpr,
+    DOT_DTYPE: tl.constexpr,
     STATE_FP32: tl.constexpr,
+    STATE_BF16: tl.constexpr,
+    RING_FP32: tl.constexpr,
     PAD_SLOT_ID: tl.constexpr,
 ):
-    i_v, i_nh = tl.program_id(0), tl.program_id(1)
+    # One flat axis (grid y is capped at 65535); value tiles of a head stay
+    # adjacent in launch order.
+    NV: tl.constexpr = V // BV
+    i_nh, i_v = tl.program_id(0) // NV, tl.program_id(0) % NV
     i_n, i_hv = i_nh // HV, i_nh % HV
     i_h = i_hv // (HV // H)
-    # Dots run in the ring dtype (fp16 for bf16 activations).
-    DOT_DTYPE: tl.constexpr = d_cache.dtype.element_ty
+    # Dots run in fp16 (the ring dtype for bf16 activations). With fp32 rings
+    # (an fp32 state), the dots that feed the stored rows and the checkpoint
+    # also add the fp16 residuals of both operands (hi*hi + hi*lo + lo*hi),
+    # close to fp32. q only reaches the output and takes one pass.
 
     bos = tl.load(cu_seqlens + i_n).to(tl.int64)
     n_tok = tl.load(cu_seqlens + i_n + 1).to(tl.int64) - bos
@@ -150,10 +158,10 @@ def _gdn_replayssm_verify_kernel(
 
     b_kf = b_k.to(tl.float32)
     b_qf = b_q.to(tl.float32)
-    b_kn = (b_kf * tl.rsqrt(tl.sum(b_kf * b_kf, 1) + 1e-6)[:, None]).to(DOT_DTYPE)
-    b_qn = (b_qf * (tl.rsqrt(tl.sum(b_qf * b_qf, 1) + 1e-6) * scale)[:, None]).to(
-        DOT_DTYPE
-    )
+    b_kf = b_kf * tl.rsqrt(tl.sum(b_kf * b_kf, 1) + 1e-6)[:, None]
+    b_qf = b_qf * (tl.rsqrt(tl.sum(b_qf * b_qf, 1) + 1e-6) * scale)[:, None]
+    b_kn, b_kn_lo = _split_hi_lo(b_kf, DOT_DTYPE)
+    b_qn = b_qf.to(DOT_DTYPE)
 
     b_G_local = tl.cumsum(b_g, 0)
     b_G = g_start + b_G_local
@@ -169,28 +177,49 @@ def _gdn_replayssm_verify_kernel(
     b_h = tl.load(p_h0)
     if STATE_FP32:
         b_h_hi, b_h_lo = _split_hi_lo(b_h, DOT_DTYPE)
-        b_kh0 = tl.dot(b_kn, b_h_hi) + tl.dot(b_kn, b_h_lo)
+        b_kh0 = tl.dot(b_kn, b_h_hi) + tl.dot(b_kn, b_h_lo) + tl.dot(b_kn_lo, b_h_hi)
         b_qh0 = tl.dot(b_qn, b_h_hi) + tl.dot(b_qn, b_h_lo)
+    elif STATE_BF16:
+        # Read h0 as is, with q and k in bf16 (as TensorRT-LLM does).
+        b_kh0 = tl.dot(b_kf.to(tl.bfloat16), b_h)
+        b_qh0 = tl.dot(b_qf.to(tl.bfloat16), b_h)
     else:
-        b_hd = b_h.to(DOT_DTYPE)
-        b_kh0 = tl.dot(b_kn, b_hd)
-        b_qh0 = tl.dot(b_qn, b_hd)
+        b_kh0 = tl.dot(b_kn, b_h)
+        b_qh0 = tl.dot(b_qn, b_h)
 
     hist_decay = tl.exp(b_G[:, None] - b_Gh[None, :])
-    b_k_hist_coeff = tl.where(
-        is_hist[None, :], tl.dot(b_kn, tl.trans(b_kh)) * hist_decay, 0.0
-    )
+    if RING_FP32:
+        b_kh_hi, b_kh_lo = _split_hi_lo(b_kh, DOT_DTYPE)
+        b_dh_hi, b_dh_lo = _split_hi_lo(b_dh, DOT_DTYPE)
+        b_kk_hist = (
+            tl.dot(b_kn, tl.trans(b_kh_hi))
+            + tl.dot(b_kn, tl.trans(b_kh_lo))
+            + tl.dot(b_kn_lo, tl.trans(b_kh_hi))
+        )
+    else:
+        b_kh_hi, b_dh_hi = b_kh, b_dh
+        b_kk_hist = tl.dot(b_kn, tl.trans(b_kh))
+    b_k_hist_coeff = tl.where(is_hist[None, :], b_kk_hist * hist_decay, 0.0)
     b_q_hist_coeff = tl.where(
-        is_hist[None, :], tl.dot(b_qn, tl.trans(b_kh)) * hist_decay, 0.0
+        is_hist[None, :], tl.dot(b_qn, tl.trans(b_kh_hi)) * hist_decay, 0.0
     )
-    b_k_hist = tl.dot(b_k_hist_coeff.to(DOT_DTYPE), b_dh)
-    b_q_hist = tl.dot(b_q_hist_coeff.to(DOT_DTYPE), b_dh)
+    if RING_FP32:
+        b_c_hi, b_c_lo = _split_hi_lo(b_k_hist_coeff, DOT_DTYPE)
+        b_k_hist = (
+            tl.dot(b_c_hi, b_dh_hi) + tl.dot(b_c_hi, b_dh_lo) + tl.dot(b_c_lo, b_dh_hi)
+        )
+    else:
+        b_k_hist = tl.dot(b_k_hist_coeff.to(DOT_DTYPE), b_dh)
+    b_q_hist = tl.dot(b_q_hist_coeff.to(DOT_DTYPE), b_dh_hi)
 
     b_rhs = b_beta[:, None] * (b_v - tl.exp(b_G)[:, None] * b_kh0 - b_k_hist)
     new_decay = tl.exp(b_G[:, None] - b_G[None, :])
+    b_kk = tl.dot(b_kn, tl.trans(b_kn))
+    if RING_FP32:
+        b_kk += tl.dot(b_kn, tl.trans(b_kn_lo)) + tl.dot(b_kn_lo, tl.trans(b_kn))
     b_A = tl.where(
         o_t[:, None] > o_t[None, :],
-        b_beta[:, None] * tl.dot(b_kn, tl.trans(b_kn)) * new_decay,
+        b_beta[:, None] * b_kk * new_decay,
         0.0,
     )
     # Forward substitution on the strictly lower T x T system (T <= 8).
@@ -219,7 +248,7 @@ def _gdn_replayssm_verify_kernel(
     w_rows = ((start + committed + o_t) % R).to(tl.int64)
     tl.store(
         d_base + w_rows[:, None] * V + o_v[None, :],
-        b_D.to(DOT_DTYPE),
+        b_D.to(d_cache.dtype.element_ty),
         mask=mask_t[:, None],
     )
     if i_v == 0:
@@ -227,7 +256,7 @@ def _gdn_replayssm_verify_kernel(
         if i_hv % (HV // H) == 0:
             tl.store(
                 k_base + w_rows[:, None] * K + o_k[None, :],
-                b_kn,
+                b_kf.to(k_cache.dtype.element_ty),
                 mask=mask_t[:, None],
             )
 
@@ -239,12 +268,14 @@ def _gdn_replayssm_verify_kernel(
             * tl.where(is_hist, tl.exp(g_start - b_Gh), 0.0)[:, None]
         )
         b_Dc_hi, b_Dc_lo = _split_hi_lo(b_Dc, DOT_DTYPE)
-        b_kht = tl.trans(b_kh)
+        b_kht = tl.trans(b_kh_hi)
         b_hc = (
             b_h.to(tl.float32) * tl.exp(g_start)
             + tl.dot(b_kht, b_Dc_hi)
             + tl.dot(b_kht, b_Dc_lo)
         )
+        if RING_FP32:
+            b_hc += tl.dot(tl.trans(b_kh_lo), b_Dc_hi)
         tl.store(p_h0, b_hc.to(p_h0.dtype.element_ty))
 
 
@@ -278,7 +309,8 @@ def gdn_replayssm_verify(
         dt_bias: `[HV]` decay bias.
         state: `[slots, HV, V, K]` checkpoints (fp32, bf16 or fp16), updated in
             place on a checkpoint flush.
-        d_cache: `[slots, HV, R, V]` solved updates; its dtype is the dot dtype.
+        d_cache: `[slots, HV, R, V]` solved updates: fp16 for bf16 activations,
+            fp32 for an fp32 state.
         k_cache: `[slots, H, R, K]` normalized keys, same dtype as `d_cache`.
         g_cache: `[slots, HV, R]` fp32 cumulative log-decay.
         ring_start: `[slots]` int32 oldest live ring row (read only).
@@ -311,18 +343,20 @@ def gdn_replayssm_verify(
     assert d_cache.dtype == k_cache.dtype and g_cache.dtype == torch.float32
 
     # Value-tile width measured on H200 with Qwen3.5/3.6 heads. Wider tiles win
-    # once the grid fills the GPU; fp32 states also keep a lo tile in registers.
+    # once the grid fills the GPU; fp32 states keep lo tiles and fp32 rings in
+    # registers and stay at 64.
     head_tiles = num_requests * HV
     state_fp32 = state.dtype == torch.float32
+    ring_fp32 = d_cache.dtype == torch.float32
     if head_tiles <= 64:
         block_v = 32
-    elif head_tiles <= 128 or (state_fp32 and head_tiles <= 512):
+    elif head_tiles <= 128 or state_fp32:
         block_v = 64
     else:
         block_v = V
     block_v = min(block_v, V)
 
-    _gdn_replayssm_verify_kernel[(V // block_v, head_tiles)](
+    _gdn_replayssm_verify_kernel[(head_tiles * (V // block_v),)](
         mixed_qkv,
         b,
         a,
@@ -357,7 +391,10 @@ def gdn_replayssm_verify(
         K=K,
         V=V,
         BV=block_v,
+        DOT_DTYPE=tl.float16 if ring_fp32 else _tl_dtype(d_cache.dtype),
         STATE_FP32=state_fp32,
+        STATE_BF16=state.dtype == torch.bfloat16,
+        RING_FP32=ring_fp32,
         PAD_SLOT_ID=NULL_BLOCK_ID,
         num_warps=4,
         num_stages=1,
@@ -390,6 +427,8 @@ def _gdn_replayssm_materialize_kernel(
     K: tl.constexpr,
     V: tl.constexpr,
     BV: tl.constexpr,
+    DOT_DTYPE: tl.constexpr,
+    RING_FP32: tl.constexpr,
     PAD_SLOT_ID: tl.constexpr,
 ):
     """Write `src`'s checkpoint advanced by a ring prefix into `dst`.
@@ -443,9 +482,13 @@ def _gdn_replayssm_materialize_kernel(
     b_Gh = tl.load(g_base + rows, mask=is_hist, other=0.0)
     g_last = tl.load(g_base + ((start + n - 1 + R) % R), mask=n > 0, other=0.0)
     b_Dc = b_dh * tl.where(is_hist, tl.exp(g_last - b_Gh), 0.0)[:, None]
-    b_Dc_hi, b_Dc_lo = _split_hi_lo(b_Dc, RING_DTYPE)
-    b_kht = tl.trans(b_kh)
+    b_Dc_hi, b_Dc_lo = _split_hi_lo(b_Dc, DOT_DTYPE)
+    b_kh_hi, b_kh_lo = _split_hi_lo(b_kh, DOT_DTYPE)
+    b_kht = tl.trans(b_kh_hi)
     b_h = b_h * tl.exp(g_last) + tl.dot(b_kht, b_Dc_hi) + tl.dot(b_kht, b_Dc_lo)
+    if RING_FP32:
+        # fp32 rings: also the residual of the keys (see the verify kernel).
+        b_h += tl.dot(tl.trans(b_kh_lo), b_Dc_hi)
     tl.store(state + dst * state_stride + offs, b_h.to(STATE_DTYPE))
 
 
@@ -485,6 +528,7 @@ def gdn_replayssm_materialize(
     if num_reqs == 0 or num_layers == 0:
         return
     block_v = min(head_v_dim, 64)
+    ring_fp32 = ring_dtype == torch.float32
     grid = (num_reqs, num_layers, num_v_heads * (head_v_dim // block_v))
     _gdn_replayssm_materialize_kernel[grid](
         state_ptrs,
@@ -503,6 +547,8 @@ def gdn_replayssm_materialize(
         num_reqs,
         STATE_DTYPE=_tl_dtype(state_dtype),
         RING_DTYPE=_tl_dtype(ring_dtype),
+        DOT_DTYPE=tl.float16 if ring_fp32 else _tl_dtype(ring_dtype),
+        RING_FP32=ring_fp32,
         MAX_NUM_REQS=max_num_reqs,
         R=ring_buffer_len,
         BH=max(triton.next_power_of_2(ring_buffer_len), 16),

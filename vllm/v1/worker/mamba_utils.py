@@ -943,7 +943,7 @@ class MambaSpecDecodeGPUContext:
             f"expected {self.num_groups} block tables, got {len(block_tables)}"
         )
         replayssm_groups: list[tuple[list[Any], MambaSpec, torch.Tensor]] = []
-        has_baseline_layer = False
+        has_baseline_temporal_state = False
         for group_local_idx, mamba_group_id in enumerate(self.mamba_group_ids):
             kv_cache_group = kv_cache_config.kv_cache_groups[mamba_group_id]
             mixers: list[Any] = []
@@ -959,7 +959,13 @@ class MambaSpecDecodeGPUContext:
                     isinstance(attention, MambaBase)
                     and attention.use_replayssm_trackers
                 )
-                has_baseline_layer |= not uses_replayssm_trackers
+                # Tracker groups skip every layer's temporal-state copies, so the
+                # other Mamba layers may only hold conv states (Qwen4Exp's PLE
+                # short conv rolls back inside its widened conv window).
+                has_baseline_temporal_state |= (
+                    not uses_replayssm_trackers
+                    and get_temporal_copy_spec in state_copy_funcs
+                )
                 if uses_replayssm_trackers:
                     if len(kv_caches) != len(state_copy_funcs):
                         raise ValueError("ReplaySSM trackers require five bound states")
@@ -1058,9 +1064,10 @@ class MambaSpecDecodeGPUContext:
                 )
 
         assert idx == self.num_states
-        if replayssm_groups and has_baseline_layer:
+        if replayssm_groups and has_baseline_temporal_state:
             raise ValueError(
-                "mixed ReplaySSM tracker and baseline Mamba layers are unsupported"
+                "ReplaySSM trackers cannot mix with Mamba layers that keep a "
+                "temporal state without trackers"
             )
 
         # Cache per-group block-table base addresses and per-request stride.

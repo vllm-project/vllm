@@ -444,11 +444,11 @@ class ReplaySSMModelContext:
         assert all(spec == first_spec for _, spec, _ in grouped), (
             "ReplaySSM trackers require equal Mamba cache specs"
         )
-        is_gdn = first.mamba_type == MambaAttentionBackendEnum.GDN_ATTN
+        # Equal specs also mean one mixer type.
+        is_gdn = first_spec.mamba_type == MambaAttentionBackendEnum.GDN_ATTN
         geometry = [(state.shape[1:], state.dtype) for state in first.kv_cache[1:]]
         assert all(
             [(state.shape[1:], state.dtype) for state in mixer.kv_cache[1:]] == geometry
-            and mixer.mamba_type == first.mamba_type
             and (is_gdn or mixer.A.dtype == first.A.dtype)
             and mixer.replayssm_buffer_len == first.replayssm_buffer_len
             for mixer in mixers

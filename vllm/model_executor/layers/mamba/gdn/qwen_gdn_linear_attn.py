@@ -2074,7 +2074,11 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 ],
                 num_accepted_tokens=num_accepted_tokens,
                 query_start_loc=spec_query_start_loc,
-                max_query_len=self.num_spec + 1,
+                # ReplaySSM keeps one state slot per request instead of one per
+                # verified token.
+                max_query_len=self.num_spec + 1
+                if self.use_replayssm
+                else spec_state_indices_tensor.size(-1),
                 validate_data=False,
             )
 
