@@ -89,4 +89,4 @@ def model_backends(model: nn.Module) -> ModelBackends:
 
 def _backend_with_layer_count(backend: LayerBackend) -> dict[str, Any]:
     described = {"kind": backend.kind, "backend": backend.backend}
-    return {**described, **dict(backend.details), "count": len(backend.modules)}
+    return {**described, **dict(backend.details), "n_layers": len(backend.modules)}

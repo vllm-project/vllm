@@ -13,7 +13,7 @@ from vllm.engine.arg_utils import EngineArgs
 from vllm.resolved_config import WorkerBackends, resolved_config_json
 
 MODEL = "hmellor/tiny-random-LlamaForCausalLM"
-ATTENTION = {"kind": "attention", "backend": "FLASH_ATTN", "count": 2}
+ATTENTION = {"kind": "attention", "backend": "FLASH_ATTN", "n_layers": 2}
 BACKENDS: WorkerBackends = {"target": [ATTENTION]}
 
 pytestmark = pytest.mark.cpu_test  # apply to all tests in file
