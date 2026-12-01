@@ -168,8 +168,12 @@ ROCM_PORTABLE_TESTS = {
     "test_split_indexer_prefill_chunks",
     "test_split_indexer_prefill_chunks_single_request_overflow",
     "test_sparse_mla_common_impl_resolves_buffer_lazily",
-    # HiSparse runtime and kernels, which ROCm builds too.
-    "test_rocm_hisparse_backend_rejects_fp8_ds_mla",
+}
+
+# HiSparse runtime and kernels, which ROCm builds too. HiSparse on ROCm needs
+# gfx950 (and its 160 KiB of LDS), so these skip on gfx942.
+ROCM_GFX950_TESTS = {
+    "test_rocm_aiter_mla_sparse_hisparse_limits",
     "test_hisparse_compact_gather_preserves_strided_payload",
     "test_hisparse_flashmla_reorders_full_speculative_window_as_decode",
     "test_hisparse_fp8_decode_resolves_rows_once_then_runs_batched_attention",
@@ -223,7 +227,11 @@ XPU_PORTABLE_TESTS = {
 def _skip_cuda_specific_sparse_mla_tests(request):
     """Skip tests whose helpers exercise CUDA-only sparse MLA APIs."""
     if current_platform.is_rocm():
+        from vllm.platforms.rocm import on_gfx950
+
         portable_tests = ROCM_PORTABLE_TESTS
+        if on_gfx950():
+            portable_tests = portable_tests | ROCM_GFX950_TESTS
     elif current_platform.is_xpu():
         portable_tests = XPU_PORTABLE_TESTS
     else:
@@ -6300,29 +6308,28 @@ def test_rocm_fused_v32_dense_prefill_matches_mqa(
 
 
 @pytest.mark.parametrize(
-    "cache_dtype_str,rejected",
-    [("fp8_ds_mla", True), ("fp8", False), (None, False)],
+    "head_size,kv_cache_dtype,has_sink,rejected",
+    [
+        (576, "fp8", False, None),
+        (576, "auto", False, None),
+        (576, "fp8_ds_mla", False, "kv-cache dtype"),
+        (576, "mxfp4_mla", False, "kv-cache dtype"),
+        (576, "fp8", True, "sinks"),
+        (512, "fp8", False, "head layout"),
+    ],
 )
-def test_rocm_hisparse_backend_rejects_fp8_ds_mla(
-    cache_dtype_str: str | None, rejected: bool
+def test_rocm_aiter_mla_sparse_hisparse_limits(
+    head_size: int, kv_cache_dtype: str, has_sink: bool, rejected: str | None
 ):
-    from vllm.v1.hisparse.backend import ROCmHiSparseBackend
-
-    # Only the second spec of the second group carries the layout.
-    kv_cache_config = SimpleNamespace(
-        kv_cache_groups=[
-            SimpleNamespace(kv_cache_specs={"indexer": SimpleNamespace()}),
-            SimpleNamespace(
-                kv_cache_specs={
-                    "attn.0": SimpleNamespace(cache_dtype_str="auto"),
-                    "attn.1": SimpleNamespace(cache_dtype_str=cache_dtype_str),
-                }
-            ),
-        ]
+    from vllm.v1.attention.backends.mla.rocm_aiter_mla_sparse import (
+        ROCMAiterMLASparseBackend,
     )
-    backend = ROCmHiSparseBackend()
-    if rejected:
-        with pytest.raises(ValueError, match="fp8_ds_mla"):
-            backend.validate_kv_cache_config(kv_cache_config)
+
+    assert ROCMAiterMLASparseBackend.supports_hisparse()
+    reason = ROCMAiterMLASparseBackend.hisparse_unsupported_reason(
+        head_size, torch.bfloat16, kv_cache_dtype, has_sink
+    )
+    if rejected is None:
+        assert reason is None
     else:
-        backend.validate_kv_cache_config(kv_cache_config)
+        assert reason is not None and rejected in reason

@@ -9,7 +9,11 @@ import torch
 
 from vllm import _custom_ops as ops
 from vllm._aiter_ops import rocm_aiter_ops
-from vllm.config import VllmConfig, get_current_vllm_config
+from vllm.config import (
+    VllmConfig,
+    get_current_vllm_config,
+    get_current_vllm_config_or_none,
+)
 from vllm.config.cache import CacheDType
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention.sparse_mla_attention import (
@@ -18,6 +22,7 @@ from vllm.model_executor.layers.attention.sparse_mla_attention import (
     SparseMLACommonMetadataBuilder,
 )
 from vllm.platforms import current_platform
+from vllm.platforms.interface import DeviceCapability
 from vllm.triton_utils import tl, triton
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.torch_utils import np_to_pinned_tensor
@@ -653,6 +658,53 @@ class ROCMAiterMLASparseBackend(AttentionBackend):
 
         return on_mi3xx()
 
+    @classmethod
+    def supports_hisparse(cls) -> bool:
+        return True
+
+    @classmethod
+    def supports_combination(
+        cls,
+        head_size: int,
+        dtype: torch.dtype,
+        kv_cache_dtype: CacheDType | None,
+        block_size: int | None,
+        use_mla: bool,
+        has_sink: bool,
+        use_sparse: bool,
+        use_mm_prefix: bool,
+        device_capability: DeviceCapability,
+    ) -> str | None:
+        vllm_config = get_current_vllm_config_or_none()
+        if vllm_config is None or vllm_config.attention_config.hisparse_config is None:
+            return None
+        return cls.hisparse_unsupported_reason(
+            head_size, dtype, kv_cache_dtype, has_sink
+        )
+
+    @staticmethod
+    def hisparse_unsupported_reason(
+        head_size: int,
+        dtype: torch.dtype,
+        kv_cache_dtype: str | None,
+        has_sink: bool,
+    ) -> str | None:
+        from vllm.platforms.rocm import on_gfx950
+
+        # The hot-buffer path runs aiter's Triton sparse MLA kernel, which has
+        # 64-bit offsets and no persistent metadata.
+        if not on_gfx950():
+            return "HiSparse requires gfx950"
+        if kv_cache_dtype not in (None, "auto", "bfloat16", "fp8", "fp8_e4m3"):
+            return f"HiSparse does not support kv-cache dtype {kv_cache_dtype!r}"
+        if dtype != torch.bfloat16:
+            return "HiSparse requires a bfloat16 model"
+        if has_sink:
+            return "HiSparse does not support attention sinks"
+        if head_size != 576:
+            return "HiSparse requires the 512 + 64 MLA head layout"
+        return None
+
 
 # Indexer writes per shared top-k buffer, in layer construction order.
 _INDEX_EPOCHS: dict[int, int] = {}
@@ -1085,6 +1137,7 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
     supports_dcp = True
     can_return_lse_for_decode = True
     use_aiter_sparse_mla = False
+    use_hisparse = False
 
     def __init__(
         self,
@@ -1212,11 +1265,16 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
 
         self.use_hisparse = isinstance(self.index_group, HiSparseMLAIndexGroup)
         if self.use_hisparse:
-            reason = self._hisparse_unsupported_reason(vllm_config)
+            # The DeepSeek V3.2 AMD model picks this backend without the
+            # selector, so run the selector's HiSparse check here as well.
+            reason = ROCMAiterMLASparseBackend.hisparse_unsupported_reason(
+                self.kv_lora_rank + self.qk_rope_head_dim,
+                vllm_config.model_config.dtype,
+                self.kv_cache_dtype,
+                self.sinks is not None,
+            )
             if reason is not None:
-                raise NotImplementedError(
-                    f"HiSparse with ROCM_AITER_MLA_SPARSE: {reason}."
-                )
+                raise NotImplementedError(f"ROCM_AITER_MLA_SPARSE: {reason}.")
             # Ragged index stream over the hot buffer (or the staged prefill
             # rows), rebuilt per call from the index group's physical top-k.
             assert self.topk_indices_buffer is not None
@@ -1275,22 +1333,10 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
         )
         store_mxfp4_mla(kv_c_normed, slot_mapping.flatten(), kv_cache)
 
-    def _hisparse_unsupported_reason(self, vllm_config: VllmConfig) -> str | None:
-        from vllm.platforms.rocm import on_gfx950
-
-        # The hot-buffer path runs aiter's Triton sparse MLA kernel, which has
-        # 64-bit offsets and no persistent metadata.
-        if not on_gfx950():
-            return "requires gfx950"
-        if self.kv_cache_dtype not in ("auto", "bfloat16", "fp8", "fp8_e4m3"):
-            return f"kv-cache dtype {self.kv_cache_dtype!r} is not supported"
-        if vllm_config.model_config.dtype != torch.bfloat16:
-            return "requires a bfloat16 model"
-        if self.sinks is not None:
-            return "attention sinks are not supported"
-        if self.kv_lora_rank != 512 or self.qk_rope_head_dim != 64:
-            return "requires the 512 + 64 MLA head layout"
-        return None
+    def record_logical_topk_ready(self) -> None:
+        # Only the HiSparse top-k conversion waits on this event.
+        if self.use_hisparse:
+            super().record_logical_topk_ready()
 
     def _forward_mla(
         self,
