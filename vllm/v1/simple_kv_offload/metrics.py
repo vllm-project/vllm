@@ -27,6 +27,10 @@ class MetricName:
     USED_BLOCKS = "vllm:simple_kv_offload_used_blocks"
     PENDING_STORE_BLOCKS = "vllm:simple_kv_offload_pending_store_blocks"
     INFO = "vllm:simple_kv_offload_info"
+    DRAFT_POOL_LOOKUPS = "vllm:simple_kv_offload_draft_pool_lookups_total"
+    DRAFT_POOL_CUT_TOKENS = "vllm:simple_kv_offload_draft_pool_cut_tokens_total"
+    DRAFT_POOL_BLOCKS = "vllm:simple_kv_offload_draft_pool_blocks_total"
+    DRAFT_POOL_FREE_BLOCKS = "vllm:simple_kv_offload_draft_pool_free_blocks"
 
 
 # outcome label value -> BoundaryStoreStats field name.
@@ -234,12 +238,51 @@ class SimpleCPUOffloadPromMetrics(KVConnectorPromMetrics):
             multiprocess_mode="mostrecent",
         )
 
+        self._counter_draft_pool_lookups = self._counter_cls(
+            name="vllm:simple_kv_offload_draft_pool_lookups_total",
+            documentation=(
+                "Offload loads whose draft window overlaps the hit, with "
+                "draft_window_pool_windows set; outcome is cut when the draft "
+                "window pool lacked a window block and the hit stopped there."
+            ),
+            labelnames=self._labelnames + ["outcome"],
+        )
+        self._counter_draft_pool_cut_tokens = self._counter_cls(
+            name="vllm:simple_kv_offload_draft_pool_cut_tokens_total",
+            documentation=(
+                "Tokens recomputed instead of loaded because the draft window "
+                "pool cut a hit."
+            ),
+            labelnames=self._labelnames,
+        )
+        self._counter_draft_pool_blocks = self._counter_cls(
+            name="vllm:simple_kv_offload_draft_pool_blocks_total",
+            documentation=(
+                "Draft window pool blocks by op: loaded with a hit, stored, or "
+                "dropped from a store because no pool block was free."
+            ),
+            labelnames=self._labelnames + ["op"],
+        )
+        self._gauge_draft_pool_free_blocks = self._gauge_cls(
+            name="vllm:simple_kv_offload_draft_pool_free_blocks",
+            documentation=(
+                "Draft window pool blocks not pinned by a hit or a transfer, "
+                "evictable cached blocks included."
+            ),
+            labelnames=self._labelnames,
+            multiprocess_mode="mostrecent",
+        )
+
         self._defs: dict[str, PromMetricT] = {
             MetricName.SAVE_OUTCOMES: self._counter_save_outcomes,
             MetricName.LOAD_BLOCKS: self._counter_load_blocks,
             MetricName.USED_BLOCKS: self._gauge_used_blocks,
             MetricName.PENDING_STORE_BLOCKS: self._gauge_pending_store_blocks,
             MetricName.INFO: self._gauge_info,
+            MetricName.DRAFT_POOL_LOOKUPS: self._counter_draft_pool_lookups,
+            MetricName.DRAFT_POOL_CUT_TOKENS: self._counter_draft_pool_cut_tokens,
+            MetricName.DRAFT_POOL_BLOCKS: self._counter_draft_pool_blocks,
+            MetricName.DRAFT_POOL_FREE_BLOCKS: self._gauge_draft_pool_free_blocks,
         }
         self._num_label_values: dict[str, int] = {
             MetricName.SAVE_OUTCOMES: 1,
@@ -247,6 +290,10 @@ class SimpleCPUOffloadPromMetrics(KVConnectorPromMetrics):
             MetricName.USED_BLOCKS: 0,
             MetricName.PENDING_STORE_BLOCKS: 0,
             MetricName.INFO: len(INFO_LABELS),
+            MetricName.DRAFT_POOL_LOOKUPS: 1,
+            MetricName.DRAFT_POOL_CUT_TOKENS: 0,
+            MetricName.DRAFT_POOL_BLOCKS: 1,
+            MetricName.DRAFT_POOL_FREE_BLOCKS: 0,
         }
 
     def observe(self, transfer_stats_data: dict[str, Any], engine_idx: int = 0):

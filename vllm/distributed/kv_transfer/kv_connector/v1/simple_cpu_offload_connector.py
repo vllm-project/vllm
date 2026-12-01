@@ -22,6 +22,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
     PromMetricT,
 )
 from vllm.logger import init_logger
+from vllm.utils.math_utils import cdiv
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput
@@ -37,6 +38,7 @@ from vllm.v1.simple_kv_offload.metrics import (
     SimpleCPUOffloadPromMetrics,
     SimpleCPUOffloadStats,
 )
+from vllm.v1.simple_kv_offload.sizing import draft_block_bytes, draft_window_layers
 from vllm.v1.simple_kv_offload.worker import (
     SimpleCPUOffloadWorker,
 )
@@ -117,6 +119,14 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
             raise ValueError("num_cpu_blocks must be a positive integer")
 
         lazy_offload = bool(extra_config.get("lazy_offload", False))
+        # Keep the draft model's KV only for the blocks a request continuing a
+        # saved prompt reads through the draft's sliding window, in a pool of
+        # this many windows next to the CPU blocks.
+        draft_window_pool_windows = extra_config.get("draft_window_pool_windows")
+        if draft_window_pool_windows is not None and (
+            type(draft_window_pool_windows) is not int or draft_window_pool_windows <= 0
+        ):
+            raise ValueError("draft_window_pool_windows must be a positive integer")
 
         kv_offload_backend = str(extra_config.get("kv_offload_backend", "cpu"))
         if kv_offload_backend not in VALID_KV_OFFLOAD_BACKENDS:
@@ -165,6 +175,44 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
         self.scheduler_manager: SimpleCPUOffloadScheduler | None = None
         self.worker_handler: SimpleCPUOffloadWorker | None = None
 
+        draft_window = draft_pool_blocks = 0
+        cpu_bytes_per_block: int | None = None
+        if draft_window_pool_windows is not None:
+            parallel_config = vllm_config.parallel_config
+            if (
+                disk_mode
+                or lazy_offload
+                or parallel_config.pipeline_parallel_size > 1
+                or parallel_config.prefill_context_parallel_size > 1
+                or parallel_config.decode_context_parallel_size > 1
+                or kv_cache_config is None
+                or len(kv_cache_config.kv_cache_groups) != 1
+            ):
+                raise ValueError(
+                    "draft_window_pool_windows supports the eager CPU backend "
+                    "with one KV cache group and no PP, PCP or DCP"
+                )
+            draft_layers, draft_window = draft_window_layers(
+                kv_cache_config, vllm_config
+            )
+            cpu_bytes_per_block, draft_bytes = draft_block_bytes(
+                kv_cache_config, draft_layers
+            )
+            block_size = kv_cache_config.kv_cache_groups[0].block_size
+            # One more block for the pool's null block.
+            draft_pool_blocks = (
+                draft_window_pool_windows * cdiv(draft_window, block_size) + 1
+            )
+            cpu_capacity_per_rank -= draft_pool_blocks * draft_bytes
+            if cpu_capacity_per_rank < cpu_bytes_per_block:
+                raise ValueError(
+                    f"A draft window pool of {draft_pool_blocks} blocks leaves "
+                    "no room for CPU blocks in the per-rank budget"
+                )
+            if num_cpu_blocks is None:
+                # Both roles size the CPU tier from blocks without draft pages.
+                num_cpu_blocks = cpu_capacity_per_rank // cpu_bytes_per_block
+
         if not enable_prefix_caching:
             logger.warning(
                 "Detected prefix caching disabled, disabling CPU offload "
@@ -206,6 +254,9 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
                 disk_capacity_bytes=disk_capacity_bytes if disk_mode else 0,
                 use_page_cache=use_page_cache if disk_mode else False,
                 num_cpu_blocks=num_cpu_blocks,
+                cpu_bytes_per_block=cpu_bytes_per_block,
+                draft_window=draft_window,
+                draft_window_pool_blocks=draft_pool_blocks,
             )
         elif role == KVConnectorRole.WORKER:
             self.worker_handler = SimpleCPUOffloadWorker(
@@ -219,6 +270,7 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
                 use_page_cache=use_page_cache,
                 num_cpu_blocks=num_cpu_blocks,
                 cpu_hugepage_size=cpu_hugepage_size,
+                draft_window_pool_blocks=draft_pool_blocks,
             )
 
     # --- Worker-side methods ---

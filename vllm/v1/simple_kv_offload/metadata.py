@@ -27,11 +27,17 @@ class SimpleCPUOffloadMetadata(KVConnectorMetadata):
     load_cpu_blocks: list[int] = field(default_factory=list)
     # Reverse map: load_event->req_ids, for tracking requests with finished load events
     load_event_to_reqs: dict[int, list[str]] = field(default_factory=dict)
+    # Draft-layer pages loaded from draft pool blocks with the load event.
+    load_draft_gpu_blocks: list[int] = field(default_factory=list)
+    load_draft_pool_blocks: list[int] = field(default_factory=list)
 
     # Store event per step. INVALID_JOB_ID means no blocks to store this step.
     store_event: int = INVALID_JOB_ID
     store_gpu_blocks: list[int] = field(default_factory=list)
     store_cpu_blocks: list[int] = field(default_factory=list)
+    # Draft-layer pages stored to draft pool blocks with the store event.
+    store_draft_gpu_blocks: list[int] = field(default_factory=list)
+    store_draft_pool_blocks: list[int] = field(default_factory=list)
 
     # Whether any requests were preempted this step and need flush pending transfers.
     need_flush: bool = False
