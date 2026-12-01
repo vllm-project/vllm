@@ -83,6 +83,7 @@ run_tests_for_model() {
   # Build the command with or without model-specific args
   BASE_CMD="CUDA_VISIBLE_DEVICES=$DECODE_GPU_ID VLLM_NIXL_SIDE_CHANNEL_PORT=6000 vllm serve $model_name \
   --port $DECODE_PORT \
+  --enable-prompt-tokens-details \
   --enforce-eager \
   --gpu-memory-utilization 0.2 \
   --max-model-len 8192 \
