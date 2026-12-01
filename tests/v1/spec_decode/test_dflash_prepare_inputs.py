@@ -11,10 +11,14 @@ import torch
 from vllm.config import VllmConfig
 from vllm.platforms import current_platform
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
+from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
+from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import (
     DFlashSpeculator,
     _prepare_dflash_inputs_kernel,
+    prepare_dflash_inputs,
 )
+from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 
 pytestmark = pytest.mark.skipif(
     not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
@@ -121,6 +125,8 @@ def _run_prepare(
         ),
         dcp_size=cp_size if draft_dcp_size is None else draft_dcp_size,
         parallel_drafting_token_id=123,
+        narrow_draft_block=False,
+        num_draft_steps=num_speculative_steps,
         num_query_per_req=num_speculative_steps,
         num_speculative_steps=num_speculative_steps,
         max_num_reqs=max_num_reqs,
@@ -222,6 +228,86 @@ def test_prepare_dflash_inputs_excludes_rejected_context_suffix_with_dcp():
     assert out.context_positions[:4].tolist() == [10, 11, 0, 0]
     assert out.context_slot_mapping[:4].tolist() == [28, 29, PAD_SLOT_ID, PAD_SLOT_ID]
     assert out.query_slot_mapping[:3].tolist() == [PAD_SLOT_ID, PAD_SLOT_ID, 30]
+
+
+@pytest.mark.parametrize("from_anchor", [False, True])
+def test_width_changes_keep_padding_out_of_draft_logits(from_anchor):
+    device = torch.device(current_platform.device_type)
+    max_reqs, max_tokens, max_k, vocab = 4, 16, 3, 8
+    buffers = InputBuffers(max_reqs, max_tokens, device)
+    batch = InputBatch.make_dummy(2, 4, InputBuffers(max_reqs, max_tokens, device))
+    batch.idx_mapping.copy_(torch.tensor([2, 0], device=device))
+    slots = torch.zeros(max_tokens, dtype=torch.int64, device=device)
+    indices = slots.new_zeros(max_reqs * max_k)
+    positions = torch.zeros_like(indices)
+    mapping = torch.full_like(indices, -1)
+    temperatures = torch.ones(max_reqs, device=device)
+    seeds = slots.new_zeros(max_reqs)
+    cache = DraftLogitsCache(
+        max_reqs, max_k, vocab, dtype=torch.float32, fill=-1.0, device=device
+    )
+    expected = cache.values.clone()
+    cols = torch.arange(max_k, dtype=torch.int32, device=device)
+    for generation, k in enumerate((1, 3, 1, 0, 3)):
+        q = k + int(not from_anchor)
+        prepare_dflash_inputs(
+            buffers,
+            slots,
+            torch.zeros_like(slots),
+            torch.zeros_like(slots),
+            indices,
+            positions,
+            mapping,
+            temperatures,
+            seeds,
+            batch,
+            seeds[:2].int() + 1,
+            seeds[:2].int(),
+            seeds,
+            seeds,
+            temperatures,
+            seeds,
+            torch.ones((2, 4), dtype=torch.int32, device=device),
+            4,
+            4,
+            0,
+            1,
+            1,
+            123,
+            q,
+            k,
+            max_reqs,
+            max_tokens,
+            64,
+            from_anchor,
+        )
+        assert mapping.tolist() == [2] * k + [0] * k + [-1] * (mapping.numel() - 2 * k)
+        assert indices[: 2 * k].tolist() == [
+            row * q + step + int(not from_anchor)
+            for row in range(2)
+            for step in range(k)
+        ]
+        # Exercise padded graph rows with a live max-K cache. Padding writes
+        # nothing, and a narrow step cannot overwrite the old higher columns.
+        for step in range(k):
+            logits = (
+                torch.arange(max_reqs * vocab, device=device).reshape(max_reqs, vocab)
+                + generation * 100
+                + step * 10
+            ).float()
+            gumbel_sample(
+                logits,
+                mapping[step : max_reqs * k : k],
+                temperatures,
+                seeds,
+                positions[step : max_reqs * k : k],
+                apply_temperature=True,
+                is_drafting=True,
+                logits_cache=cache.values,
+                logits_cache_col=cols[step],
+            )
+            expected[batch.idx_mapping, step] = logits[:2]
+        torch.testing.assert_close(cache.values, expected)
 
 
 def test_prepare_dflash_inputs_slots_step_by_block_stride():
