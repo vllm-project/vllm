@@ -249,16 +249,15 @@ class SchedulerConfig:
     already-admitted prompt, so a long prompt can take up to N times as many
     steps to finish prefilling."""
 
-    prefill_hold_max_delay: float | None = Field(default=None, gt=0)
-    """Hold prefills across data-parallel MoE ranks, each request for at most
-    this many seconds in total before its first token (60 is a reasonable
-    start). None (the default) disables it.
+    prefill_hold_max_wait: float | None = Field(default=None, gt=0)
+    """Hold prefills across data-parallel MoE ranks, for at most this many
+    seconds at a time (1 is a reasonable start). None (the default) disables
+    it.
 
     With DP attention + EP all ranks step in lockstep, so a prefill on any rank
     slows every rank's decodes. When set, all ranks coordinate to hold and
-    release prefills together. Only time spent held counts toward the limit,
-    not a request's own prefill steps or time queued behind other prefills; a
-    prompt that takes several steps to prefill spreads the limit over them.
+    release prefills together. A prompt that takes several steps to prefill can
+    be held this long before each of them.
 
     Requires data parallelism on a MoE model, cannot be combined with
     `prefill_schedule_interval`, and performs a per-step DP CPU all-reduce
@@ -266,7 +265,7 @@ class SchedulerConfig:
 
     prefill_hold_ttft_weight: float = Field(default=1.0, gt=0)
     """Weight of waiting requests' TTFT against running decodes' stall time
-    under `prefill_hold_max_delay`; the main control of how long prefills are
+    under `prefill_hold_max_wait`; the main control of how long prefills are
     held. At 1.0 (the default), the hold targets
     end-to-end latency. Higher values hold less (favouring TTFT, including at
     low arrival rates); lower values hold longer (favouring ITL)."""
@@ -386,7 +385,7 @@ class SchedulerConfig:
             "scheduler_reserve_full_isl",
             "watermark",
             "prefill_schedule_interval",
-            "prefill_hold_max_delay",
+            "prefill_hold_max_wait",
             "prefill_hold_ttft_weight",
             "async_scheduling",
             "stream_interval",
@@ -421,11 +420,11 @@ class SchedulerConfig:
             )
 
         if (
-            self.prefill_hold_max_delay is not None
+            self.prefill_hold_max_wait is not None
             and self.prefill_schedule_interval > 1
         ):
             raise ValueError(
-                "prefill_hold_max_delay cannot be combined with "
+                "prefill_hold_max_wait cannot be combined with "
                 "prefill_schedule_interval > 1."
             )
 

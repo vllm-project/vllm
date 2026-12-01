@@ -436,7 +436,7 @@ class Scheduler(SchedulerInterface):
         self.prefill_capacity_bound = False
         # Whether the last release stopped for lack of KV blocks, or preempted.
         self.prefill_kv_stopped = False
-        if self.scheduler_config.prefill_hold_max_delay is not None:
+        if self.scheduler_config.prefill_hold_max_wait is not None:
             self.prefill_hold = PrefillHold(self)
         self.scheduler_reserve_full_isl = (
             self.scheduler_config.scheduler_reserve_full_isl

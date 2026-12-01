@@ -38,9 +38,8 @@ def _row(
     x: float = 0.0,
     decodes: float = 0.0,
     queued: float = 0.0,
-    slack: float = T,
 ) -> _RankRow:
-    return _RankRow(done, period, done_tokens, work, x, decodes, queued, slack)
+    return _RankRow(done, period, done_tokens, work, x, decodes, queued)
 
 
 def _extra_ms(tokens: list[int], truth: tuple[float, float, float] = TRUTH) -> float:
@@ -78,18 +77,11 @@ def _warm(
 
 
 def _one_rank_queued(
-    slack: float = T, x: float = 2048, decodes: float = 16
+    period: float = T_DEC, x: float = 2048, decodes: float = 16
 ) -> list[_RankRow]:
     """2K tokens queued on one rank, `decodes` decodes on every rank."""
-    busy = _row(
-        period=T_DEC,
-        decodes=decodes,
-        work=1,
-        x=x,
-        queued=1,
-        slack=slack,
-    )
-    return [busy] + [_row(period=T_DEC, decodes=decodes)] * (RANKS - 1)
+    busy = _row(period=period, decodes=decodes, work=1, x=x, queued=1)
+    return [busy] + [_row(period=period, decodes=decodes)] * (RANKS - 1)
 
 
 def test_cold_start_median_and_stall_recovery():
@@ -215,46 +207,43 @@ def test_ski_rental_holds_then_releases_and_ignores_non_amortizable_b():
     assert b_only.update(_one_rank_queued()) == "cost"
 
 
-def test_slack_and_lag_steps_bound_the_hold():
-    """Spent slack releases via deadline, as does slack that async `lag_steps`
-    would overrun."""
-    _, hold = _hold_scheduler()
+@pytest.mark.parametrize("lag_steps", [0, 2])
+def test_max_wait_and_lag_steps_bound_each_hold(lag_steps: int):
+    """A hold ends via deadline once it has lasted `T`, less the steps an
+    async release takes to reach the GPU; the next hold starts from zero."""
+    _, hold = _hold_scheduler(1.0)
+    hold.lag_steps = lag_steps
     _warm(hold, random.Random(0))
-    assert hold.update(_one_rank_queued(slack=0.0)) == "deadline"
+    hold.ttft_weight = 1e-9
+    assert hold.update(_one_rank_queued()) == "wait"
+    assert hold.update(_one_rank_queued(period=0.5)) == "wait"
+    # 0.96s held: 0.04s left does not cover 2 * t_dec.
+    late = hold.update(_one_rank_queued(period=0.46))
+    assert late == ("deadline" if lag_steps else "wait")
+    if not lag_steps:
+        assert hold.update(_one_rank_queued(period=0.04)) == "deadline"
     assert not hold.hold
-    assert hold.update(_one_rank_queued(slack=0.04)) == "wait"
-    hold.lag_steps = 2
-    # 0.04s of slack does not cover 2 * t_dec.
-    assert hold.update(_one_rank_queued(slack=0.04)) == "deadline"
+    assert hold.update(_one_rank_queued(period=5.0)) == "wait"
 
 
-def test_async_released_step_is_not_held_time():
+def test_async_released_step_is_not_time_held():
     """With async scheduling a released prefill step runs after the next hold
-    has started: its period is neither held time nor rent, while the decode
-    step it waited behind is held time."""
-    _, hold = _hold_scheduler()
+    has started: its period is neither time held nor rent."""
+    _, hold = _hold_scheduler(1.0)
     hold.lag_steps = 1
     _warm(hold, random.Random(0))
-    assert hold.update(_one_rank_queued(slack=0.0)) == "deadline"
+    hold.ttft_weight = 1e-9
     assert hold.update(_one_rank_queued()) == "wait"
-    assert hold._hold_clock == pytest.approx(T_DEC)
-
-    # The released step is running: a rank preparing its row sees no more
-    # held time.
-    hold._last_sync = 0.0
-    assert hold._hold_clock_at(0.3) == pytest.approx(T_DEC)
-    mixed = _one_rank_queued()
-    mixed[0] = mixed[0]._replace(done=1.0, period=0.3, done_tokens=2048.0)
-    mixed[1:] = [r._replace(done=1.0, period=0.3) for r in mixed[1:]]
+    mixed = [
+        r._replace(done=1.0, done_tokens=r.x) for r in _one_rank_queued(period=0.6)
+    ]
     assert hold.update(mixed) == "wait"
-    assert hold._hold_clock == pytest.approx(T_DEC)
+    assert hold.update(mixed) == "wait"
     assert hold._rent == 0.0
-
     # Decode-only time under the hold counts.
-    assert hold._hold_clock_at(T_DEC) == pytest.approx(2 * T_DEC)
-    assert hold.update(_one_rank_queued()) == "wait"
-    assert hold._hold_clock == pytest.approx(2 * T_DEC)
-    assert hold._rent == pytest.approx(hold.ttft_weight * T_DEC)
+    assert hold.update(_one_rank_queued(period=0.6)) == "wait"
+    assert hold._rent > 0.0
+    assert hold.update(_one_rank_queued(period=0.6)) == "deadline"
 
 
 def test_idle_n_avail_and_no_local_decode_boundaries():
@@ -305,10 +294,10 @@ def _finish_step(scheduler, output, finished_recving: set[str] | None = None) ->
     )
 
 
-def _hold_scheduler(max_delay: float = T, **kwargs):
+def _hold_scheduler(max_wait: float = T, **kwargs):
     """A scheduler with the hold enabled, and its hold."""
     scheduler = create_scheduler(
-        prefill_hold_max_delay=max_delay, data_parallel_size=2, **kwargs
+        prefill_hold_max_wait=max_wait, data_parallel_size=2, **kwargs
     )
     hold = scheduler.prefill_hold
     assert hold is not None
@@ -320,12 +309,12 @@ def test_requires_dp_on_a_moe_model(monkeypatch, dp_size: int, is_moe: bool):
     """Only the DP engine core of a MoE model feeds the hold."""
     monkeypatch.setattr(ModelConfig, "is_moe", property(lambda self: is_moe))
     with pytest.raises(ValueError, match="requires data parallelism"):
-        create_scheduler(prefill_hold_max_delay=T, data_parallel_size=dp_size)
+        create_scheduler(prefill_hold_max_wait=T, data_parallel_size=dp_size)
 
 
 def test_local_row_effective_budget_and_long_prefill_threshold():
     """Effective budget deducts running decodes, and `long_prefill_token_threshold`
-    caps single-step `x` and increases the release count `k`."""
+    caps single-step `x`."""
     scheduler, hold = _hold_scheduler(
         10.0,
         max_num_batched_tokens=500,
@@ -341,11 +330,10 @@ def test_local_row_effective_budget_and_long_prefill_threshold():
     scheduler.add_request(req)
     row = hold.local_row()
     # 1 running decode leaves budget=499, but long_prefill_token_threshold=200
-    # caps single-step x to 200 and needs ceil(1000 / 200) = 5 releases.
+    # caps single-step x to 200.
     assert row.decodes == 1
     assert row.x == 200
     assert row.queued == 1
-    assert row.slack == pytest.approx(10.0 / 5, abs=0.1)
 
 
 def test_full_prefix_hit_excluded():
@@ -480,40 +468,6 @@ def test_queue_scan_stops_at_free_slots():
     row = hold.local_row()
     assert row.decodes == 2
     assert row.work == 1 and row.x == 0 and row.queued == 0
-
-
-def test_max_delay_counts_only_time_held(monkeypatch):
-    """A request's slack spreads `T` less its time held over the releases it
-    still needs. Its age and prefill steps are not time held, and once `T` is
-    spent it is not held again."""
-    # Step periods come from the rows alone.
-    monkeypatch.setattr(dph.time, "monotonic", lambda: 0.0)
-    scheduler, hold = _hold_scheduler(
-        10.0, max_num_batched_tokens=100, enable_chunked_prefill=True
-    )
-    _warm(hold, random.Random(0))
-    hold.ttft_weight = 1e-9
-    (req,) = create_requests(num_requests=1, num_tokens=200, req_ids=["r"])
-    req.arrival_time -= 100.0
-    scheduler.add_request(req)
-
-    def sync(period: float, done_tokens: float = 0.0) -> tuple[float, str]:
-        """One DP sync after a step of `period`: this rank's slack, the decision."""
-        row = hold.local_row()._replace(
-            done=float(done_tokens > 0), period=period, done_tokens=done_tokens
-        )
-        rows = [r._replace(decodes=16) for r in [row] + [_row(period=period)] * 7]
-        return row.slack, hold.update(rows)
-
-    # 200 tokens at 100 per step need 2 releases.
-    assert sync(T_DEC) == (pytest.approx(10.0 / 2), "wait")
-    assert sync(2.0) == (pytest.approx(10.0 / 2), "wait")
-    # 2s held, and as long again expected before the second release.
-    assert sync(3.0, done_tokens=100.0) == (pytest.approx((10.0 - 2 * 2.0) / 2), "wait")
-    # The 3s prefill step was not time held.
-    assert sync(6.0) == (pytest.approx((10.0 - 2 * 2.0) / 2), "wait")
-    slack, reason = sync(T_DEC)
-    assert slack <= 0.0 and reason == "deadline"
 
 
 def test_finished_kv_load_is_queued_work():
