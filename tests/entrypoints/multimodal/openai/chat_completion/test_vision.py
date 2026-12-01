@@ -164,12 +164,13 @@ def server():
         "--trust-remote-code",
         "--limit-mm-per-prompt",
         json.dumps({"image": MAXIMUM_IMAGES}),
+        "--media-io-kwargs",
+        json.dumps({"image": {"max_filesize_mb": 16}}),
         *ROCM_EXTRA_ARGS,
     ]
 
     # ROCm: Allow more time to download videos from external sources.
     env_overrides = {
-        "VLLM_MAX_IMAGE_FILESIZE_MB": "16",
         **(
             {
                 "VLLM_VIDEO_FETCH_TIMEOUT": "120",
@@ -190,7 +191,7 @@ async def test_rejects_oversized_image_data_url(client: openai.AsyncOpenAI):
     image_bytes = image_buffer.getvalue() + bytes(17 * 1024 * 1024)
     image_url = f"data:image/png;base64,{base64.b64encode(image_bytes).decode()}"
 
-    with pytest.raises(openai.BadRequestError, match="VLLM_MAX_IMAGE_FILESIZE_MB"):
+    with pytest.raises(openai.BadRequestError, match="max_filesize_mb"):
         await client.chat.completions.create(
             model=MODEL_NAME,
             messages=dummy_messages_from_image_url(image_url),

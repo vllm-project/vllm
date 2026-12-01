@@ -20,7 +20,6 @@ import requests
 import torch
 from PIL import Image, ImageChops
 
-import vllm.envs as envs
 from vllm.assets.base import VLLM_S3_BUCKET_URL
 from vllm.exceptions import VLLMValidationError
 from vllm.multimodal.image import convert_image_mode
@@ -250,28 +249,26 @@ async def test_fetch_image_data_url_with_params():
 @pytest.mark.asyncio
 @pytest.mark.cpu_test
 @pytest.mark.skip_global_cleanup
-async def test_fetch_image_data_url_enforces_file_size(monkeypatch):
-    monkeypatch.setattr(envs, "VLLM_MAX_IMAGE_FILESIZE_MB", 1, raising=False)
-
+async def test_fetch_image_data_url_enforces_file_size():
     buffer = BytesIO()
     Image.new("RGB", (1, 1), color=(255, 0, 0)).save(buffer, format="PNG")
     image_bytes = buffer.getvalue() + bytes(1 << 20)
     image_url = f"data:image/png;base64,{base64.b64encode(image_bytes).decode()}"
-    connector = MediaConnector()
+    connector = MediaConnector(media_io_kwargs={"image": {"max_filesize_mb": 1}})
 
-    with pytest.raises(VLLMValidationError, match="VLLM_MAX_IMAGE_FILESIZE_MB"):
+    with pytest.raises(VLLMValidationError, match="max_filesize_mb") as exc_info:
         connector.fetch_image(image_url)
+    assert exc_info.value.parameter == "max_filesize_mb"
 
-    with pytest.raises(VLLMValidationError, match="VLLM_MAX_IMAGE_FILESIZE_MB"):
+    with pytest.raises(VLLMValidationError, match="max_filesize_mb") as exc_info:
         await connector.fetch_image_async(image_url)
+    assert exc_info.value.parameter == "max_filesize_mb"
 
 
 @pytest.mark.asyncio
 @pytest.mark.cpu_test
 @pytest.mark.skip_global_cleanup
-async def test_fetch_image_http_enforces_file_size(monkeypatch):
-    monkeypatch.setattr(envs, "VLLM_MAX_IMAGE_FILESIZE_MB", 1, raising=False)
-
+async def test_fetch_image_http_enforces_file_size():
     buffer = BytesIO()
     Image.new("RGB", (1, 1), color=(255, 0, 0)).save(buffer, format="PNG")
     image_bytes = buffer.getvalue() + bytes(1 << 20)
@@ -291,7 +288,7 @@ async def test_fetch_image_http_enforces_file_size(monkeypatch):
             return
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    connector = MediaConnector()
+    connector = MediaConnector(media_io_kwargs={"image": {"max_filesize_mb": 1}})
     image_url = f"http://127.0.0.1:{server.server_port}/oversized.png"
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -299,11 +296,11 @@ async def test_fetch_image_http_enforces_file_size(monkeypatch):
     try:
         with pytest.raises(VLLMValidationError) as exc_info:
             connector.fetch_image(image_url)
-        assert exc_info.value.parameter == "image_filesize_mb"
+        assert exc_info.value.parameter == "max_filesize_mb"
 
         with pytest.raises(VLLMValidationError) as exc_info:
             await connector.fetch_image_async(image_url)
-        assert exc_info.value.parameter == "image_filesize_mb"
+        assert exc_info.value.parameter == "max_filesize_mb"
     finally:
         server.shutdown()
         thread.join()
