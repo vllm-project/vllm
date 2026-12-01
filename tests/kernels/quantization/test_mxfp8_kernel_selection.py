@@ -175,7 +175,7 @@ def test_batch_invariance_selects_batch_invariant_kernel(
     """Marlin (SM80 default) and FlashInfer's default MXFP8 backends (SM100
     default) tile by row count, so VLLM_BATCH_INVARIANT must not select them,
     even when requested, unless FlashInfer's batch-invariant MXFP8 quantizer and
-    GEMM are available on this machine (FlashInfer >= 0.7.4, SM100 / SM103 /
+    GEMM are available on this machine (FlashInfer >= 0.7.6, SM100 / SM103 /
     SM107): then the FlashInfer CuTe-DSL kernel runs them and is selected, for
     bf16 and fp16 layers; an fp32 layer keeps Emulation, as the batch-invariant
     GEMM writes bf16 / fp16. SM90 must keep Humming, its default, instead of

@@ -141,8 +141,7 @@ def _flashinfer_gemm_key(
     cfg = gemm_schedule.default_config(
         num_tokens, n, k, chunks, "k", sm_count, family, in_fmt
     )
-    clusters = gemm_api.persistent_clusters(device, cfg)
-    return cfg, chunks, clusters, in_fmt, gemm_api.OUT_FMT_OF_DTYPE[dtype], family
+    return cfg, chunks, in_fmt, gemm_api.OUT_FMT_OF_DTYPE[dtype], family
 
 
 class _FlashInferBatchInvariantMxfp8Warmup(
@@ -220,10 +219,8 @@ class _FlashInferBatchInvariantMxfp8Warmup(
             get_compiled_kernel(
                 dtype_str, k, quant_cfg, MXFP8, DEFAULT_RULE, "128x4", pdl
             )
-            gemm_cfg, chunks, clusters, in_fmt, out_fmt, family = compile_key.gemm
-            get_compiled_blockscaled(
-                gemm_cfg, chunks, clusters, in_fmt, out_fmt, family=family
-            )
+            gemm_cfg, chunks, in_fmt, out_fmt, family = compile_key.gemm
+            get_compiled_blockscaled(gemm_cfg, chunks, in_fmt, out_fmt, family=family)
             if not gemm_cfg.swap_ab and not (
                 chunks == 1 or gemm_cfg.cta_chunks or gemm_cfg.cluster_k > 1
             ):
@@ -250,7 +247,7 @@ _BATCH_INVARIANT_WARMUP = _FlashInferBatchInvariantMxfp8Warmup()
 class _FlashInferMmMxfp8LinearKernel(Mxfp8LinearKernel):
     """Base of the kernels on FlashInfer's `mm_mxfp8`. Under
     VLLM_BATCH_INVARIANT with FlashInfer's batch-invariant quantizer and GEMM
-    available (SM100 / SM103 / SM107, FlashInfer >= 0.7.4) they quantize the
+    available (SM100 / SM103 / SM107, FlashInfer >= 0.7.6) they quantize the
     activations with `mxfp8_quantize(..., batch_invariant=True)` and run
     `mm_mxfp8(..., batch_invariant=True)` in place of the backend named below:
     a row's output bits then do not depend on the batch. The shape rules are

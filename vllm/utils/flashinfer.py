@@ -174,7 +174,7 @@ def has_flashinfer_bf16_gemm() -> bool:
 @functools.cache
 def has_flashinfer_batch_invariant_quantizers() -> bool:
     """Return whether FlashInfer's batch-invariant quantizers and MXFP8 GEMM
-    (`batch_invariant=True`, FlashInfer >= 0.7.4) can run on this device: CUDA
+    (`batch_invariant=True`, FlashInfer >= 0.7.6) can run on this device: CUDA
     on SM100, SM103 or SM107."""
     if not current_platform.is_cuda() or not has_flashinfer():
         return False
@@ -182,7 +182,7 @@ def has_flashinfer_batch_invariant_quantizers() -> bool:
     if capability is None or capability.to_int() not in (100, 103, 107):
         return False
     version = _installed_version("flashinfer-python")
-    return version is not None and Version(version) >= Version("0.7.4")
+    return version is not None and Version(version) >= Version("0.7.6")
 
 
 # FlashInfer's batch-invariant quantizers take rows of at most this many bytes.

@@ -186,7 +186,7 @@ def test_mxfp8_linear_is_batch_invariant(n: int, k: int, dtype: torch.dtype):
 requires_flashinfer_batch_invariant = pytest.mark.skipif(
     not has_flashinfer_batch_invariant_quantizers(),
     reason="FlashInfer's batch-invariant MXFP8 quantizer and GEMM need FlashInfer "
-    ">= 0.7.4 on SM100 / SM103 / SM107",
+    ">= 0.7.6 on SM100 / SM103 / SM107",
 )
 
 _FLASHINFER_MXFP8_KERNELS = {
@@ -510,7 +510,7 @@ def test_flashinfer_mxfp8_warmup_covers_the_runtime(
 
     caches = (
         mx_kernel._compile_bucket,
-        compile_blockscaled.get_compiled_blockscaled,
+        compile_blockscaled._compiled_blockscaled,
         fixup.get_fixup,
     )
     misses = [cache.cache_info().misses for cache in caches]
