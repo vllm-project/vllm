@@ -220,7 +220,7 @@ class Replica {
             }
             if (keep && ready[i].revents & POLLIN) keep = receive(peer, i);
             if ((peer.sent < sizeof(Request) || peer.header || peer.body) &&
-                Clock::now() - peer.progress > std::chrono::milliseconds(100))
+                Clock::now() - peer.progress > kSubscriptionStall)
               keep = false;
           } catch (...) {
             keep = false;

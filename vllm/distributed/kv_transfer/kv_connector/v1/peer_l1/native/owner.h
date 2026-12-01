@@ -438,7 +438,7 @@ class Owner {
               if (client.sent == client.buffer.size()) client.buffer.clear();
             }
             if ((client.received < sizeof(Request) || !client.buffer.empty()) &&
-                Clock::now() - client.progress > std::chrono::milliseconds(100))
+                Clock::now() - client.progress > kSubscriptionStall)
               keep = false;
           } catch (...) {
             keep = false;

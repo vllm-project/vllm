@@ -35,6 +35,11 @@ inline constexpr uint64_t kMaxDescriptionWords = 65536;
 // or eviction step can emit tens of thousands of events, so keep room for
 // bursts.
 inline constexpr uint64_t kMaxDeltaEvents = uint64_t{1} << 20;
+// A subscription stream with unsent or partly received data is dropped after
+// this long without progress. Both ends serve many streams on one thread, and
+// building a large snapshot for one subscriber delays the others; a short limit
+// turns that delay into reconnects that each need another snapshot.
+inline constexpr auto kSubscriptionStall = std::chrono::seconds(5);
 enum Operation : uint64_t {
   Release = 3,
   Cancel = 4,
