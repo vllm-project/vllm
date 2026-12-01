@@ -69,6 +69,8 @@ In short, for decode context parallel, try to increase `-tp` size until you get 
 
 Decode context parallel is supported in vLLM, for both MLA and GQA models. Some attention backends also support the combination of decode context parallel and MTP (multi-token prediction) to further accelerate the decoding phase.
 
+Nemotron Shortcut's sparse attention (SDSA) layers support decode context parallel with a BF16 KV cache; with an FP8 or NVFP4 KV cache the server refuses `-dcp` at startup.
+
 ## Technical Discussions
 
 The main discussions happen in the `#sig-context-parallel` channel of [vLLM Slack](https://slack.vllm.ai/).
