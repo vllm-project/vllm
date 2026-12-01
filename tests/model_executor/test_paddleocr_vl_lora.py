@@ -60,8 +60,48 @@ def make_model(
             "language_model.model.layers.0.self_attn.q_proj",
         ),
         (
+            "base_model.model.model.language_model.layers.0.self_attn.o_proj.lora_A.weight",
+            "language_model.model.layers.0.self_attn.o_proj",
+        ),
+        (
+            "base_model.model.model.language_model.layers.0.mlp.gate_proj.lora_A.weight",
+            "language_model.model.layers.0.mlp.gate_proj",
+        ),
+        (
+            "base_model.model.model.language_model.layers.0.mlp.up_proj.lora_B.weight",
+            "language_model.model.layers.0.mlp.up_proj",
+        ),
+        (
+            "base_model.model.model.language_model.embed_tokens.lora_A.weight",
+            "language_model.model.embed_tokens",
+        ),
+        (
+            "base_model.model.lm_head.lora_B.weight",
+            "language_model.lm_head",
+        ),
+        (
             "base_model.model.model.visual.vision_model.encoder.layers.0.self_attn.q_proj.lora_A.weight",
             "visual.vision_model.encoder.layers.0.self_attn.q_proj",
+        ),
+        (
+            "base_model.model.model.visual.vision_model.encoder.layers.0.self_attn.k_proj.lora_A.weight",
+            "visual.vision_model.encoder.layers.0.self_attn.k_proj",
+        ),
+        (
+            "base_model.model.model.visual.vision_model.encoder.layers.0.self_attn.v_proj.lora_B.weight",
+            "visual.vision_model.encoder.layers.0.self_attn.v_proj",
+        ),
+        (
+            "base_model.model.model.visual.vision_model.encoder.layers.0.self_attn.out_proj.lora_A.weight",
+            "visual.vision_model.encoder.layers.0.self_attn.out_proj",
+        ),
+        (
+            "base_model.model.model.visual.vision_model.encoder.layers.0.mlp.fc1.lora_A.weight",
+            "visual.vision_model.encoder.layers.0.mlp.fc1",
+        ),
+        (
+            "base_model.model.model.visual.vision_model.encoder.layers.0.mlp.fc2.lora_B.weight",
+            "visual.vision_model.encoder.layers.0.mlp.fc2",
         ),
         (
             "base_model.model.model.projector.linear_1.lora_A.weight",
@@ -98,13 +138,17 @@ def test_generic_model_prefix_does_not_capture_visual_or_projector():
         mapper.map_name("model.layers.0.self_attn.o_proj.weight")
         == "language_model.model.layers.0.self_attn.o_proj.weight"
     )
+    assert mapper.map_name("lm_head.weight") == "language_model.lm_head.weight"
 
 
 def test_supports_lora_and_tower_connector_flags():
     assert supports_lora(PaddleOCRVLForConditionalGeneration)
     assert PaddleOCRVLForConditionalGeneration.supports_tower_connector_lora is True
-    assert "qkv_proj" in PaddleOCRVLForConditionalGeneration.packed_modules_mapping
-    assert "gate_up_proj" in PaddleOCRVLForConditionalGeneration.packed_modules_mapping
+    packed = PaddleOCRVLForConditionalGeneration.packed_modules_mapping
+    assert packed["qkv_proj"] == ["q_proj", "k_proj", "v_proj"]
+    assert packed["gate_up_proj"] == ["gate_proj", "up_proj"]
+    # Match VL peers: leave SupportsLoRA default empty embedding_modules.
+    assert PaddleOCRVLForConditionalGeneration.embedding_modules == {}
 
 
 def test_get_mm_mapping_prefixes():
@@ -116,11 +160,24 @@ def test_get_mm_mapping_prefixes():
 
 
 def test_get_mm_lora_token_counts_uses_spatial_merge():
-    model = make_model(DummyConfig(vision_config=DummyVisionConfig(spatial_merge_size=2)))
+    model = make_model()
     tower_tokens, connector_tokens = model.get_mm_lora_token_counts(
         modality="image",
         mm_kwargs=None,
         num_mm_embeds=7,
     )
     assert tower_tokens == 7 * 4
+    assert connector_tokens == 7
+
+
+def test_get_mm_lora_token_counts_follows_non_default_merge_size():
+    model = make_model(
+        DummyConfig(vision_config=DummyVisionConfig(spatial_merge_size=3))
+    )
+    tower_tokens, connector_tokens = model.get_mm_lora_token_counts(
+        modality="image",
+        mm_kwargs=None,
+        num_mm_embeds=7,
+    )
+    assert tower_tokens == 7 * 9
     assert connector_tokens == 7
