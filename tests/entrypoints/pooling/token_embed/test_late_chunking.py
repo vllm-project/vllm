@@ -214,7 +214,7 @@ def _mock_chunk_llm(processor, outputs):
     llm.encode = PoolingOfflineMixin.encode.__get__(llm)
     llm._run_tiling_engine = PoolingOfflineMixin._run_tiling_engine.__get__(llm)
     llm.pooling_io_processors = {"token_embed": processor}
-    llm._executor = SimpleNamespace(map=map)
+    llm.model_config = SimpleNamespace(renderer_num_workers=1)
     llm.llm_engine = mock.Mock()
     llm.llm_engine.vllm_config.scheduler_config.max_num_seqs = 2
     llm.llm_engine.has_unfinished_requests.return_value = False

@@ -11,10 +11,11 @@ from vllm import PoolingParams
 MODEL_NAME = "vllm/multilingual-e5-small"
 
 
-@pytest.fixture(scope="module")
-def llm(vllm_runner):
+@pytest.fixture(scope="module", params=[1, 2], ids=["inline", "pool"])
+def llm(request, vllm_runner):
     with vllm_runner(
         MODEL_NAME,
+        renderer_num_workers=request.param,  # 2+ renders on the thread pool
         max_model_len=None,
         max_num_seqs=2,  # small to trigger tiling
         tensor_parallel_size=1,

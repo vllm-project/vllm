@@ -444,7 +444,12 @@ class PoolingOfflineMixin(OfflineInferenceMixin):
         outputs: list[PoolingRequestOutput] = []
         added_request_ids: set[str] = set()
 
-        it = self._executor.map(io_processor.render, request_factory())
+        if (self.model_config.renderer_num_workers or 1) > 1:
+            it = self._executor.map(io_processor.render, request_factory())
+        else:
+            # One pool thread adds no render parallelism and, for short
+            # inputs, only competes with this thread for the GIL.
+            it = (io_processor.render(params) for params in request_factory())
 
         try:
             while num_waited_requests or self.llm_engine.has_unfinished_requests():

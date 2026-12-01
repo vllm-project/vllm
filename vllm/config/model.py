@@ -452,7 +452,10 @@ class ModelConfig:
 
     The offline `LLM` entrypoint uses the synchronous renderer path and
     processes prompts (including multimodal preprocessing) serially, so
-    this setting has no effect there (the offline default is 1)."""
+    this setting has no effect there (the offline default is 1). Offline
+    pooling (`LLM.embed`, `LLM.encode`, `LLM.classify`, `LLM.score`) is the
+    exception: above 1, requests are rendered concurrently on the pool,
+    which helps for long inputs."""
 
     # Pooler config
     pooler_config: PoolerConfig | None = None
