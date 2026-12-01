@@ -49,6 +49,14 @@ request. You may also choose a specific backend, along with
 some options. A full set of options is available in the `vllm serve --help`
 text.
 
+!!! note "Asynchronous pipeline and data parallelism"
+    When using `--async-scheduling` with pipeline and data parallelism,
+    structured-output sampling may wait for earlier outputs of the same request
+    to update its grammar state. Deferred sampling is submitted before dummy
+    forwards used for data-parallel coordination, preventing them from
+    overwriting the pending generation state. No additional configuration is
+    required for this ordering.
+
 Now let's see an example for each of the cases, starting with the `choice`, as it's the easiest one:
 
 ??? code
