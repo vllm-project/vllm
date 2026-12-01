@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import gc
+import hashlib
 import weakref
 from types import SimpleNamespace
 
@@ -423,8 +424,6 @@ def test_store_preserves_extra_keys_after_request_freed(
     record_snapshot, with_lora, source
 ):
     """Async stores retain each block's namespace after Request cleanup."""
-    import hashlib
-
     block_hashes = [_hash(i) for i in range(4)]
     embeddings = torch.arange(32, dtype=torch.float32).reshape(16, 2)
     request = Request(
