@@ -143,10 +143,12 @@ run_tests() {
 
   for native_feature in "" "opencv-video"; do
     local -a feature_args=()
+    local decoder_backend=ffmpeg
     if [[ -n "$native_feature" ]]; then
       feature_args=(--features "$native_feature")
+      decoder_backend=opencv
     fi
-    cargo nextest run \
+    SMG_VIDEO_DECODE_BACKEND="$decoder_backend" cargo nextest run \
       --manifest-path rust/Cargo.toml \
       -p vllm-chat \
       "${feature_args[@]}" \
