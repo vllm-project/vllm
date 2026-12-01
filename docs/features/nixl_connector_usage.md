@@ -141,6 +141,16 @@ python tests/v1/kv_connector/nixl_integration/toy_proxy_server.py \
 
 NIXL pull transfers with `--decode-context-parallel-size` greater than 1 require an MLA model. When `--cp-kv-cache-interleave-size` is omitted, vLLM resolves it from the global KV cache groups before profiling. Explicit values are preserved and must divide the cache block size without exceeding it. For a block size of 16, explicit values of 1 and 8 are valid; 3 and 32 are rejected under either connector name.
 
+A decoder with `--cp-kv-cache-interleave-size 1` holds every DCP-size-th token, so it cannot read whole blocks from a prefiller without DCP. Set `"kv_connector_extra_config": {"dcp_gather": true}` on the decoder to pull from a TP=1 (data-parallel) prefiller anyway: each prefiller block is read once per DCP group, and each rank copies its own tokens out of it. The prefiller's `--block-size` must equal the decoder's block size times its DCP size. Optional decoder keys:
+
+| Key | Default | Description |
+| --- | ------- | ----------- |
+| `dcp_gather_owner` | `true` | Read each prefiller block on one rank of the DCP group, which writes the other ranks' tokens into their KV caches. With `false`, every rank reads every block. |
+| `dcp_gather_slots` | `8` | Blocks in flight per rank (staging buffer size). |
+| `dcp_gather_scatter_stream` | `"model"` | Run the token copy on the model's stream between steps (`"model"`) or on a side stream (`"side"`). |
+| `dcp_gather_ctas` | `264` (`132` on a side stream) | Thread blocks of the token copy kernel. |
+| `dcp_gather_peer_timeout_s` | `300` | With `dcp_gather_owner`, fail a request whose blocks the other ranks have not written by then. |
+
 ## Environment Variables
 
 - `VLLM_NIXL_SIDE_CHANNEL_PORT`: Port for NIXL handshake communication
