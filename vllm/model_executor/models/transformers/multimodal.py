@@ -1149,6 +1149,7 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
 
         # Drop the inputs the model would reject
         hf_inputs.pop("mm_token_type_ids", None)
+        hf_inputs.pop("moe_mm_token_type_ids", None)
         hf_inputs.pop("token_type_ids", None)
 
         offsets = hf_inputs.pop("text_replacement_offsets", None)
