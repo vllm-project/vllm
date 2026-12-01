@@ -223,8 +223,10 @@ class EplbModelState:
     """
 
     def reset_load_pass(self) -> None:
-        self.expert_load_pass.zero_()
-        if self.physical_load_pass is not None:
+        # The kernel records into exactly one of the two.
+        if self.physical_load_pass is None:
+            self.expert_load_pass.zero_()
+        else:
             self.physical_load_pass.zero_()
 
     def _commit_eplb_maps_for_layer(

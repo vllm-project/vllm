@@ -275,7 +275,8 @@ def test_log_balancedness_from_physical_load(monkeypatch):
     assert not model_state.physical_load_pass.any()
 
 
-def test_window_keeps_logical_load_after_map_change(monkeypatch):
+@pytest.mark.parametrize("log_balancedness", [False, True])
+def test_window_keeps_logical_load_after_map_change(monkeypatch, log_balancedness):
     """Load recorded before a map change still counts for the same logical experts
     when the window is only partly refreshed before the next rearrangement."""
     ep_group = MagicMock()
@@ -301,14 +302,29 @@ def test_window_keeps_logical_load_after_map_change(monkeypatch):
     model_state.model = SimpleNamespace(
         num_physical_experts=4, num_expert_groups=3, expert_weights=[]
     )
-    model_state.expert_load_pass = torch.tensor([[4, 3, 3]])
+    model_state.expert_load_pass = torch.zeros((1, 3), dtype=torch.long)
     model_state.expert_load_window = torch.zeros((2, 1, 3), dtype=torch.long)
+    if log_balancedness:
+        # Physical counts that add up to the same logical loads under each map.
+        model_state.physical_load_pass = torch.zeros((1, 4), dtype=torch.long)
+        load_pass, first, second = (
+            model_state.physical_load_pass,
+            [[2, 3, 3, 2]],
+            [[1, 1, 3, 2]],
+        )
+    else:
+        load_pass, first, second = (
+            model_state.expert_load_pass,
+            [[4, 3, 3]],
+            [[1, 1, 5]],
+        )
     state.model_states = {"m": model_state}
 
+    load_pass.copy_(torch.tensor(first))
     state.step()
     # Expert 0 loses its replica to expert 2 before the second pass.
     model_state._commit_eplb_maps(torch.tensor([[0, 1, 2, 2]]))
-    model_state.expert_load_pass.copy_(torch.tensor([[1, 1, 5]]))
+    load_pass.copy_(torch.tensor(second))
     state.step()
 
     stats = state.policy.rebalance_experts.call_args.args[0]
