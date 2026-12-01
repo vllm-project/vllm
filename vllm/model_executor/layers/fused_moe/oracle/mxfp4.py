@@ -51,7 +51,6 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kFp8Dynamic128Sym,
     kFp8StaticTensorSym,
-    kInt4Static32,
     kMxfp4Dynamic,
     kMxfp4Static,
     kMxfp8Dynamic,
@@ -546,6 +545,13 @@ def _set_aiter_bf16_fp8_moe_bound() -> None:
     follows the activation requested for the layer being built (its `targets`
     spec, else `quantization_config.moe`), so it is set at backend selection.
     """
+    from vllm.model_executor.layers.quantization.online.requantization import (
+        is_requantization_source,
+    )
+
+    if is_requantization_source():
+        return
+
     requested_activation_key, requested = user_activation_override(
         "moe", get_current_vllm_config_or_none()
     )
@@ -2346,8 +2352,6 @@ _MXFP4_SCHEME_CANDIDATES: list[tuple[QuantKey, QuantKey | None]] = [
     (kMxfp4Static, kFp8Dynamic128Sym),
     (kMxfp4Static, kFp8StaticTensorSym),
     (kMxfp4Static, None),
-    # gfx942's load-time int4 requant of Kimi-K3's MXFP4 experts
-    (kInt4Static32, None),
 ]
 
 

@@ -483,6 +483,11 @@ class MuseSparkUnquantizedFusedMoE(UnquantizedFusedMoEMethod):
         )
 
 
+# Unit route weights of MuseSparkAiterExperts by (width, device), shared across
+# instances and kept for the process lifetime.
+_UNIT_WEIGHTS_BUFS: dict[tuple[int, torch.device], list[torch.Tensor]] = {}
+
+
 class MuseSparkAiterExperts(_RouteOutputHandoff, AiterMxfp4Experts):
     """AITER experts that return one unweighted output per selected route."""
 
@@ -498,19 +503,23 @@ class MuseSparkAiterExperts(_RouteOutputHandoff, AiterMxfp4Experts):
             )
         if quant_config.post_expert_norm_fn is None:
             raise ValueError("Muse Spark post-expert norm is not configured.")
-        self._unit_weights_bufs: dict[int, torch.Tensor] = {}
 
     def _unit_weights(
         self, num_routes: int, width: int, device: torch.device
     ) -> torch.Tensor:
-        """A cached `[num_routes, width]` fp32 ones buffer (grown on demand)."""
-        buf = self._unit_weights_bufs.get(width)
-        if buf is None or buf.shape[0] < num_routes or buf.device != device:
-            buf = torch.ones(
-                (max(num_routes, 1), width), dtype=torch.float32, device=device
+        """A `[num_routes, width]` fp32 ones view of a shared, grow-only cache.
+
+        Captured CUDA graphs keep reading the buffer they were captured with,
+        and a weight reload rebuilds the experts, so no buffer is ever freed.
+        """
+        bufs = _UNIT_WEIGHTS_BUFS.setdefault((width, device), [])
+        if not bufs or bufs[-1].shape[0] < num_routes:
+            bufs.append(
+                torch.ones(
+                    (max(num_routes, 1), width), dtype=torch.float32, device=device
+                )
             )
-            self._unit_weights_bufs[width] = buf
-        return buf[:num_routes]
+        return bufs[-1][:num_routes]
 
     def workspace_shapes(
         self,
@@ -567,7 +576,28 @@ class MuseSparkAiterExperts(_RouteOutputHandoff, AiterMxfp4Experts):
                 f"{tuple(output.shape)}, expected {expected_output_shape}."
             )
 
-        expanded_hidden_states = take_expanded(hidden_states, top_k)
+        from .decode_moe import prequant_routes_experts
+        from .ulysses_sp import expand_rows, take_prequant
+
+        # One pre-quantized row per token (Ulysses FP4 gather), or None.
+        prequant = take_prequant(hidden_states)
+        if prequant is not None:
+            a1, a1_scale = prequant
+            if expert_map is not None:
+                routes = prequant_routes_experts(
+                    a1, a1_scale, topk_ids, w1, w2, self.quant_config, expert_map
+                )
+                if routes is not None:
+                    self._park_route_output(*routes)
+                    return
+            expanded_hidden_states = expand_rows(a1.view(torch.uint8), top_k).view(
+                a1.dtype
+            )
+            a1q_scale = expand_rows(a1_scale.view(torch.uint8), top_k).view(
+                a1_scale.dtype
+            )
+        else:
+            expanded_hidden_states = take_expanded(hidden_states, top_k)
         if expanded_hidden_states is None:
             expanded_hidden_states = (
                 hidden_states[:, None, :]
@@ -622,6 +652,7 @@ class MuseSparkAiterExperts(_RouteOutputHandoff, AiterMxfp4Experts):
             quant_config.post_expert_norm_fn,
             pre_norm_all_reduce=self.moe_config.moe_parallel_config.tp_size > 1,
             take_route_output=self._take_route_output,
+            take_route_expert_map=self._take_route_expert_map,
         )
 
 
@@ -731,6 +762,9 @@ class MuseSparkOnlineMXFP4FusedMoE(Mxfp4OnlineMoEMethod):
         self, layer: torch.nn.Module
     ) -> MuseSparkQuarkOCPMXMoEQuantConfig:
         return _with_post_expert_norm(super().get_fused_moe_quant_config(layer), layer)
+
+
+MuseSparkMXFP4Method = MuseSparkQuarkOCPMXFusedMoE | MuseSparkOnlineMXFP4FusedMoE
 
 
 _QUARK_EXPERT_PROJECTIONS = {
@@ -899,6 +933,7 @@ __all__ = [
     "MuseSparkRouter",
     "MuseSparkAiterExperts",
     "MuseSparkQuarkFp8MoEQuantConfig",
+    "MuseSparkMXFP4Method",
     "MuseSparkQuarkOCPMXFusedMoE",
     "MuseSparkQuarkW8A8Fp8FusedMoE",
     "MuseSparkRoutedExperts",

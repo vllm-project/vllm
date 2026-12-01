@@ -27,7 +27,7 @@ import regex as re
 import torch
 from safetensors.torch import load, load_file, safe_open
 from tqdm.auto import tqdm
-from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
+from transformers.utils import SAFE_WEIGHTS_INDEX_NAME, SAFE_WEIGHTS_NAME
 
 from vllm import envs
 from vllm.config import ModelConfig
@@ -167,22 +167,29 @@ def maybe_download_from_modelscope(
     return None
 
 
-def _deprecated_env_online_args(checkpoint_config: QuantizationConfig):
-    """`--quantization-config` equivalent of the deprecated
-    `VLLM_FP8_MOE_REQUANT` env vars (block-FP8 checkpoints on ROCm)."""
+def _uses_deprecated_fp8_moe_requant(checkpoint_config: QuantizationConfig) -> bool:
+    if not current_platform.is_rocm() or envs.VLLM_FP8_MOE_REQUANT != "mxfp4":
+        return False
+
     from vllm.model_executor.layers.quantization.fp8 import Fp8Config
 
-    if (
+    return (
         isinstance(checkpoint_config, Fp8Config)
         and checkpoint_config.weight_block_size is not None
-        and current_platform.is_rocm()
-    ):
-        from vllm.model_executor.layers.quantization.online.legacy_env import (
-            fp8_moe_requant_args,
-        )
+        and checkpoint_config.store_dtype != "mxfp4"
+    )
 
-        return fp8_moe_requant_args()
-    return None
+
+def _deprecated_env_online_args(checkpoint_config: QuantizationConfig):
+    """`--quantization-config` equivalent of the deprecated FP8 MoE env vars."""
+    if not _uses_deprecated_fp8_moe_requant(checkpoint_config):
+        return None
+
+    from vllm.model_executor.layers.quantization.online.legacy_env import (
+        fp8_moe_requant_args,
+    )
+
+    return fp8_moe_requant_args()
 
 
 # TODO(woosuk): Move this to other place.
@@ -213,7 +220,9 @@ def get_quant_config(
     def maybe_compose_online_quantization(
         checkpoint_config: QuantizationConfig,
     ) -> QuantizationConfig:
-        if online_args is not None and envs.VLLM_FP8_MOE_REQUANT == "mxfp4":
+        if online_args is not None and _uses_deprecated_fp8_moe_requant(
+            checkpoint_config
+        ):
             raise ValueError(
                 "VLLM_FP8_MOE_REQUANT (deprecated) and --quantization-config "
                 "cannot be used together. Remove VLLM_FP8_MOE_REQUANT."
@@ -622,6 +631,14 @@ def filter_duplicate_safetensors_files(
     if missing_files:
         raise FileNotFoundError(
             f"Weight files referenced in index but missing: {missing_files}"
+        )
+    dropped = set(hf_weights_files) - set(weight_files_in_index)
+    if any(os.path.basename(f) == SAFE_WEIGHTS_NAME for f in dropped):
+        logger.warning_once(
+            "Ignoring %s because it is not listed in %s. Other tools may load "
+            "it instead of the indexed shards.",
+            SAFE_WEIGHTS_NAME,
+            index_file,
         )
     # Take the files from the index, which may list some in a subdirectory.
     return weight_files_in_index
@@ -1365,8 +1382,10 @@ def fastsafetensors_weights_iterator(
 
 
 _ENGRAM_WEIGHT_RE = re.compile(
-    r"(?:^|\.)(?:engram\.embed\.(?:weight|scale)|"
-    r"ple\.ple_embedding\.ngram_embedding\.shard_[0-9]+\.weight)$"
+    r"(?:^|\.)(?:engram\.embed\.(?:weight|scale)|"  # DeepSeek-V4.1
+    r"engram(?:_layer)?\.multi_head_embedding\."  # HY4 Flash
+    r"embedding\.weight(?:_scale_inv)?|"  # HY4 Flash
+    r"ple\.ple_embedding\.ngram_embedding\.shard_[0-9]+\.weight)$"  # Qwen4 Exp
 )
 
 
