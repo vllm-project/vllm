@@ -768,9 +768,9 @@ def _compress_qsa_groups_kernel(
 
 def _mqa_profile(rows: int) -> tuple[int, int, int, int, int]:
     """(BLOCK_M, BLOCK_N, column tiles per program, warps, stages)."""
-    if get_cdna_version() != 4 or rows < 128:
+    if get_cdna_version() not in (3, 4) or rows < 128:
         return 16, 64, 1, 4, 1
-    # Measured on MI355X: prefill chunks, then MTP verify decode.
+    # Measured on MI355X and MI325X: prefill chunks, then MTP verify decode.
     return (16, 32, 4, 2, 1) if rows >= 2048 else (16, 32, 2, 2, 2)
 
 
@@ -1013,6 +1013,13 @@ def qsa_select_paged_tokens(
     blocks_buffer = torch.empty(
         (chunk_rows, block_topk), dtype=torch.int32, device=q.device
     )
+    # The length-aware decode top-k takes at most 384 rows; past that its radix
+    # path loses to the prefill kernel on wide rows.
+    row_starts = (
+        torch.zeros(chunk_rows, dtype=torch.int32, device=q.device)
+        if get_cdna_version() in (3, 4) and chunk_rows > 384 and columns >= 12288
+        else None
+    )
     topk_workspace = torch.empty(
         (_TOPK_WORKSPACE_BYTES,), dtype=torch.uint8, device=q.device
     )
@@ -1056,12 +1063,10 @@ def qsa_select_paged_tokens(
                 block_topk,
                 columns,
             )
-        # gfx950's length-aware decode top-k takes at most 384 rows; past that the
-        # decode kernel's radix path loses to the prefill kernel on wide rows.
-        elif get_cdna_version() == 4 and blocks.shape[0] > 384 and columns >= 12288:
+        elif row_starts is not None and blocks.shape[0] > 384:
             ops.top_k_per_row_prefill(
                 logits,
-                torch.zeros_like(visible_blocks),
+                row_starts[: blocks.shape[0]],
                 visible_blocks,
                 blocks,
                 blocks.shape[0],
