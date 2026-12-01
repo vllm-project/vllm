@@ -22,25 +22,6 @@ pub(super) fn validate_messages_request(request: &MessagesRequest) -> Result<(),
         bail_invalid_request!(param = "temperature", "Temperature must be in [0, 1]");
     }
     reject_unsupported_fields(request)?;
-    if let Some(custom_args) = &request.vllm_xargs {
-        for reserved_key in ["kv_transfer_params", "ec_transfer_params"] {
-            if custom_args.contains_key(reserved_key) {
-                bail_invalid_request!(
-                    param = "vllm_xargs",
-                    "{reserved_key} is not supported in vllm_xargs"
-                );
-            }
-        }
-        let is_scalar = |value: &Value| value.is_string() || value.is_number();
-        if !custom_args.values().all(|value| {
-            is_scalar(value) || value.as_array().is_some_and(|items| items.iter().all(is_scalar))
-        }) {
-            bail_invalid_request!(
-                param = "vllm_xargs",
-                "vllm_xargs values must be strings or numbers, or lists of those values"
-            );
-        }
-    }
     Ok(())
 }
 

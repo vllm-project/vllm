@@ -299,29 +299,26 @@ async fn messages_forwards_watermarking_and_custom_args_to_engine() {
     engine_task.await.unwrap();
 }
 
+/// Like Python, every endpoint takes only strings or numbers, or lists of
+/// those, as `vllm_xargs` values.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn messages_reject_invalid_and_reserved_custom_args() {
+async fn custom_args_reject_non_scalar_values_on_every_route() {
     let (mut app, _engine_task) = test_app().await;
-    for (custom_args, error_message) in [
-        (json!({"example_arg": [true]}), "must be strings or numbers"),
+    let messages = json!([{"role": "user", "content": "Hi"}]);
+    for (uri, mut body) in [
+        ("/v1/messages", messages_request()),
         (
-            json!({"kv_transfer_params": "reserved"}),
-            "kv_transfer_params",
-        ),
-        (
-            json!({"ec_transfer_params": "reserved"}),
-            "ec_transfer_params",
+            "/v1/chat/completions",
+            json!({"model": "Qwen/Qwen1.5-0.5B-Chat", "messages": messages}),
         ),
     ] {
-        let mut body = messages_request();
-        body["vllm_xargs"] = custom_args;
-        let (status, response) = post_json(&mut app, "/v1/messages", body).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
-        assert_eq!(response["error"]["type"], "invalid_request_error");
+        body["vllm_xargs"] = json!({"example_arg": [true]});
+        let (status, response) = post_json(&mut app, uri, body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {response}");
         assert!(
-            response["error"]["message"].as_str().unwrap().contains(error_message),
-            "{response}"
+            response.to_string().contains("must be strings or numbers"),
+            "{uri}: {response}"
         );
     }
 }

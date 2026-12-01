@@ -15,7 +15,7 @@ use vllm_text::{Prompt, TruncationSide};
 use crate::routes::openai::utils::metrics::{PerRequestMetrics, StreamPerRequestMetrics};
 use crate::routes::openai::utils::types::{
     LogProbs, PromptLogprobs, StreamOptions, StreamResponseEnvelope, StringOrArray, Usage,
-    default_true, deserialize_request_top_k,
+    default_true, deserialize_request_top_k, deserialize_vllm_xargs,
 };
 
 /// The `prompt` of a completions request: one prompt, or a batch of prompts
@@ -244,6 +244,7 @@ pub struct CompletionRequest {
 
     /// Additional request parameters with string or numeric values for custom
     /// extensions
+    #[serde(default, deserialize_with = "deserialize_vllm_xargs")]
     pub vllm_xargs: Option<HashMap<String, Value>>,
 
     /// Additional fields

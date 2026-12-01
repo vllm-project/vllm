@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use std::collections::HashMap;
 use std::fmt;
 use std::marker::PhantomData;
 use std::slice;
@@ -42,6 +43,28 @@ where
             .map(|value| Some(value.unwrap_or(0)))
             .map_err(serde::de::Error::custom),
     }
+}
+
+/// Deserialize `vllm_xargs`, whose values are strings or numbers, or lists of
+/// those, as Python types the field on every endpoint.
+pub fn deserialize_vllm_xargs<'de, D>(
+    deserializer: D,
+) -> Result<Option<HashMap<String, Value>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let xargs = Option::<HashMap<String, Value>>::deserialize(deserializer)?;
+    let is_scalar = |value: &Value| value.is_string() || value.is_number();
+    if let Some(xargs) = &xargs
+        && !xargs.values().all(|value| {
+            is_scalar(value) || value.as_array().is_some_and(|items| items.iter().all(is_scalar))
+        })
+    {
+        return Err(de::Error::custom(
+            "vllm_xargs values must be strings or numbers, or lists of those values",
+        ));
+    }
+    Ok(xargs)
 }
 
 /// Effort level for reasoning models.
