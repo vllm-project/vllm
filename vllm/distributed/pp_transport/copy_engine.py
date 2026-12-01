@@ -398,6 +398,8 @@ class _ChainSetup:
 
 
 class CopyEngineTransport(PPTransport):
+    name = "copy_engine"
+
     def __init__(
         self,
         vllm_config: "VllmConfig",

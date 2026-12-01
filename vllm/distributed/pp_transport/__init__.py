@@ -6,7 +6,8 @@ last stage's per-step broadcasts to the earlier stages."""
 
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
-from typing import TYPE_CHECKING
+from functools import partial
+from typing import TYPE_CHECKING, ClassVar
 
 import torch
 
@@ -15,7 +16,7 @@ from vllm.logger import init_logger
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
-    from vllm.distributed.parallel_state import GroupCoordinator
+    from vllm.distributed.parallel_state import GroupCoordinator, Handle
     from vllm.sequence import IntermediateTensors
 
 logger = init_logger(__name__)
@@ -49,16 +50,65 @@ class PPTransport(ABC):
     the last stage's per-step broadcasts this transport carries; the others use
     NCCL."""
 
+    # Its `VLLM_PP_TRANSPORT` value.
+    name: ClassVar[str]
     broadcasts: dict[str, "PPBroadcast"]
 
     @abstractmethod
     def send(self, tensors: dict, pp_group: "GroupCoordinator") -> None:
-        """Send this step's outputs to the next stage. The caller may
-        overwrite `tensors` once this returns."""
+        """Send this step's outputs to the next stage. Work queued on the
+        current stream after the next `wait_sends` may overwrite `tensors`."""
 
     @abstractmethod
     def recv(self, pp_group: "GroupCoordinator") -> "IntermediateTensors":
         """Receive this step's inputs from the previous stage."""
+
+    def wait_sends(self) -> None:
+        """Order this rank's sends that may still read their tensors before the
+        work queued next on the current stream."""
+
+
+class NcclTransport(PPTransport):
+    """`PPTransport` over the PP group's own send/recv (NCCL, or the platform's
+    equivalent), with each TP rank sending a slice of the tensors that the next
+    stage all-gathers."""
+
+    name = "nccl"
+
+    def __init__(self, persistent: Mapping[str, torch.Tensor] | None) -> None:
+        self.broadcasts = {}
+        # What a non-first rank receives into; checked on every receive.
+        self.recv_specs = {} if persistent is None else row_specs(persistent)
+        # Device handles of the last send. The GroupCoordinator reaps its
+        # metadata handle.
+        self.send_work: list[Handle] = []
+
+    def wait_sends(self) -> None:
+        for handle in self.send_work:
+            handle.wait()
+        self.send_work = []
+
+    def send(self, tensors: dict, pp_group: "GroupCoordinator") -> None:
+        from vllm.distributed.parallel_state import get_tp_group
+
+        handles = pp_group.isend_tensor_dict(tensors, all_gather_group=get_tp_group())
+        self.send_work = handles[1:]
+
+    def recv(self, pp_group: "GroupCoordinator") -> "IntermediateTensors":
+        from vllm.distributed.parallel_state import get_tp_group
+        from vllm.v1.worker.gpu_worker import AsyncIntermediateTensors
+
+        tensors, handles, postprocess = pp_group.irecv_tensor_dict(
+            all_gather_group=get_tp_group()
+        )
+        assert tensors is not None
+        # After the postprocessing that all-gathers and reshapes the tensors.
+        postprocess.append(
+            partial(check_intermediate_tensors, tensors, self.recv_specs)
+        )
+        return AsyncIntermediateTensors(
+            tensors, comm_handles=handles, comm_postprocess=postprocess
+        )
 
 
 # A broadcast tensor's dtype and maximum number of elements.
@@ -111,9 +161,9 @@ def create_pp_transport(
     persistent: "IntermediateTensors | None",
     broadcast_specs: dict[str, dict[str, BroadcastSpec]] | None = None,
 ) -> PPTransport | None:
-    """Collective over the PP group. Returns None (send over NCCL) without PP,
-    under "auto" on ROCm, or under "auto" when copy engines are not usable on
-    some rank; every rank makes the same choice.
+    """Collective over the PP group. Returns None without PP, and NCCL under
+    "nccl", under "auto" on ROCm, or under "auto" when copy engines are not
+    usable on some rank; every rank makes the same choice.
 
     Args:
         vllm_config: The engine config.
@@ -128,7 +178,10 @@ def create_pp_transport(
     pp_group = get_pp_group()
     if pp_group.world_size == 1:
         return None
+    tensors = None if persistent is None else persistent.tensors
     mode = envs.VLLM_PP_TRANSPORT
+    if mode == "nccl":
+        return NcclTransport(tensors)
     assert mode in ("auto", "copy_engine")
     from vllm.distributed.pp_transport.copy_engine import (
         CopyEngineTransport,
@@ -141,20 +194,17 @@ def create_pp_transport(
             "PP transport: NCCL (SDMA copy engines on ROCm are opt-in: "
             "VLLM_PP_TRANSPORT=copy_engine)"
         )
-        return None
+        return NcclTransport(tensors)
 
     try:
         transport = CopyEngineTransport(
-            vllm_config,
-            pp_group,
-            None if persistent is None else persistent.tensors,
-            broadcast_specs or {},
+            vllm_config, pp_group, tensors, broadcast_specs or {}
         )
     except CopyEngineUnavailable as e:
         if mode == "copy_engine":
             raise
         logger.info_once("PP transport: NCCL (%s)", e)
-        return None
+        return NcclTransport(tensors)
     logger.info_once(
         "PP transport: copy engines (broadcasts: %s)",
         ", ".join(transport.broadcasts) or "none",

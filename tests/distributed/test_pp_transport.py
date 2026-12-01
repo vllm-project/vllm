@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The copy-engine PP transport (CUDA copy engines, or SDMA engines on ROCm
-gfx950) carries every step's tensors intact through a PP chain (one per TP
-rank), with varying sizes and stages that take turns lagging behind, the last
-stage's broadcast reaches every other stage intact (CUDA), and every rank makes
-the same transport choice when one rank cannot set it up.
+gfx950) and the NCCL one carry every step's tensors intact through a PP chain
+(one per TP rank), with varying sizes and stages that take turns lagging
+behind, the last stage's broadcast on copy engines reaches every other stage
+intact (CUDA), and every rank makes the same transport choice when one rank
+cannot set up copy engines.
 
 Every scenario runs on one shared set of Ray workers (one per GPU): a worker
 keeps its vLLM import and CUDA context across scenarios and only
@@ -29,7 +30,7 @@ from vllm.distributed.parallel_state import (
     get_pp_group,
     get_tp_group,
 )
-from vllm.distributed.pp_transport import create_pp_transport
+from vllm.distributed.pp_transport import NcclTransport, create_pp_transport
 from vllm.distributed.pp_transport.copy_engine import (
     CopyEngineTransport,
     CopyEngineUnavailable,
@@ -83,14 +84,21 @@ class PPTransportWorker:
         destroy_distributed_environment()
 
     def run_chain(
-        self, pp_size: int, port: int, tp_size: int = 1, fabric: bool = False
+        self,
+        pp_size: int,
+        port: int,
+        tp_size: int = 1,
+        fabric: bool = False,
+        nccl: bool = False,
     ) -> None:
         """Every step's tensors flow through the chain with varying row
         counts and stages that take turns lagging; the last stage checks
-        every step's values, and the others the last stage's broadcast. With
-        TP > 1, each TP rank's chain carries its own values, so crossed chains
-        would show. `fabric` makes the chain look multi-node, so it shares
-        buffers through FABRIC handles."""
+        every step's values, and the others the last stage's broadcast. The
+        first stage overwrites the tensors it sent in the next step, as with
+        CUDA graphs. With TP > 1, each TP rank's chain carries its own values,
+        so crossed chains would show. `fabric` makes the chain look multi-node,
+        so it shares buffers through FABRIC handles; `nccl` runs the chain on
+        the NCCL transport."""
         if self.rank >= pp_size * tp_size:
             return
         pp_group = self._init(pp_size, port, tp_size)
@@ -113,14 +121,23 @@ class PPTransportWorker:
                     k: torch.zeros(MAX_ROWS, WIDTH, dtype=torch.bfloat16, device="cuda")
                     for k in KEYS
                 }
-            transport = CopyEngineTransport(
-                _config(tp_size), pp_group, persistent, BROADCASTS
+            transport = (
+                NcclTransport(persistent)
+                if nccl
+                else CopyEngineTransport(
+                    _config(tp_size), pp_group, persistent, BROADCASTS
+                )
             )
-            # ROCm's SDMA transport carries no broadcasts.
+            # The NCCL and ROCm's SDMA transports carry no broadcasts.
             broadcast = transport.broadcasts.get("tokens")
+            out = {
+                k: torch.empty(MAX_ROWS, WIDTH, dtype=torch.bfloat16, device="cuda")
+                for k in KEYS
+            }
 
             lag = torch.randn(4096, 4096, device="cuda")
             for step in range(STEPS):
+                transport.wait_sends()
                 # Senders often lag (a receiver reading too early sees stale
                 # values), the last stage sometimes (a sender overwriting too
                 # early corrupts values it has not read yet).
@@ -137,13 +154,10 @@ class PPTransportWorker:
                         got = broadcast.recv({"tokens": (_rows(step),)})["tokens"]
                         assert torch.equal(got, tokens), step
                 if first:
-                    h = torch.full(
-                        (_rows(step), WIDTH),
-                        base + step % 100,
-                        dtype=torch.bfloat16,
-                        device="cuda",
-                    )
-                    transport.send({"hidden_states": h, "residual": -h}, pp_group)
+                    rows = _rows(step)
+                    out["hidden_states"][:rows].fill_(base + step % 100)
+                    out["residual"][:rows].fill_(-(base + step % 100))
+                    transport.send({k: v[:rows] for k, v in out.items()}, pp_group)
                     continue
                 received = transport.recv(pp_group).tensors
                 if not last:
@@ -199,7 +213,8 @@ class PPTransportWorker:
                 create_pp_transport(_config(tp_size), persistent, BROADCASTS)
             # Under "auto", NCCL: on ROCm always, elsewhere by the failure.
             os.environ["VLLM_PP_TRANSPORT"] = "auto"
-            assert create_pp_transport(_config(tp_size), persistent, BROADCASTS) is None
+            transport = create_pp_transport(_config(tp_size), persistent, BROADCASTS)
+            assert isinstance(transport, NcclTransport)
 
             # Every rank's buffers and peer mappings were released.
             torch.distributed.barrier(group=pp_group.cpu_group)
@@ -289,7 +304,9 @@ def _run_scenario(method: str, pp_size: int, tp_size: int = 1, **kwargs) -> None
     else:
         supported = current_platform.is_cuda()
     gpus = list(range(pp_size * tp_size))
-    if not (supported and current_platform.is_fully_connected(gpus)):
+    if not kwargs.get("nccl") and not (
+        supported and current_platform.is_fully_connected(gpus)
+    ):
         pytest.skip(
             "copy engines need NVLink-connected CUDA GPUs or xGMI-connected gfx950"
         )
@@ -315,6 +332,12 @@ def test_copy_engine_pp2():
 @_multi_gpu(num_gpus=4)
 def test_copy_engine_pp4():
     _run_scenario("run_chain", 4)
+
+
+@_multi_gpu(num_gpus=4)
+@pytest.mark.parametrize("pp_size, tp_size", [(4, 1), (2, 2)])
+def test_nccl(pp_size: int, tp_size: int):
+    _run_scenario("run_chain", pp_size, tp_size, nccl=True)
 
 
 @_multi_gpu(num_gpus=4)
