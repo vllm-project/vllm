@@ -116,7 +116,7 @@ impl MultiModalFeatures {
     }
 
     /// Whether some item has metadata but no kwargs, so that its embedding
-    /// has to come through the EC connector.
+    /// has to come through the EC connector or remote prefill KV.
     pub(crate) fn has_metadata_only_items(&self) -> bool {
         let Some(mm_metadata) = &self.mm_metadata else {
             return false;
@@ -502,7 +502,7 @@ mod tests {
         assert!(data.contains_key("pixel_values"));
     }
 
-    /// Like Python, a full item does not let another item skip the EC
+    /// Like Python, a full item does not let another item skip the transfer
     /// requirement, while an item with neither kwargs nor metadata is not
     /// metadata-only.
     #[test]

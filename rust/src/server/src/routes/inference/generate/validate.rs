@@ -46,6 +46,38 @@ pub(crate) fn validate_request(request: &GenerateRequest) -> Result<(), ApiError
     Ok(())
 }
 
+/// Check that a request with metadata-only multimodal items has a transfer that
+/// covers them, as Python's `_require_transfer_for_metadata_only` and its
+/// serving-side KV consumer check do: EC transfer, or else a prefill
+/// instance's KV on an engine that accepts missing multimodal embeddings.
+pub(crate) fn require_transfer_for_metadata_only(
+    request: &GenerateRequest,
+    allow_missing_mm_embeddings: bool,
+) -> Result<(), ApiError> {
+    if request.ec_transfer_params.as_ref().is_some_and(|params| !params.is_empty()) {
+        return Ok(());
+    }
+    let remote_prefill = request
+        .kv_transfer_params
+        .as_ref()
+        .and_then(|params| params.get("do_remote_prefill"))
+        .and_then(serde_json::Value::as_bool)
+        == Some(true);
+    if !remote_prefill {
+        bail_invalid_request!(
+            param = "ec_transfer_params",
+            "metadata-only multimodal items require ec_transfer_params or kv_transfer_params with do_remote_prefill=true"
+        );
+    }
+    if !allow_missing_mm_embeddings {
+        bail_invalid_request!(
+            param = "kv_transfer_params",
+            "Metadata-only remote prefill requires a multimodal KV consumer."
+        );
+    }
+    Ok(())
+}
+
 /// Reject request fields that are accepted for deserialization but not yet
 /// implemented in the Rust frontend.
 fn reject_unsupported_fields(request: &GenerateRequest) -> Result<(), ApiError> {
