@@ -674,9 +674,8 @@ class NemotronShortcutTextModel(nn.Module):
 
         # The selection buffers that every SDSA layer of the model shares.
         self.sdsa_buffers = None
-        index_topk = getattr(config, "index_topk", None)
-        if index_topk is not None:
-            self.sdsa_buffers = allocate_sdsa_buffers(vllm_config, index_topk)
+        if config.index_topk is not None:
+            self.sdsa_buffers = allocate_sdsa_buffers(vllm_config, config.index_topk)
 
         def get_layer(prefix: str):
             layer_idx = extract_layer_index(prefix)
