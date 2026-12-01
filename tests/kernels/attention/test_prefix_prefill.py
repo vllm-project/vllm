@@ -486,6 +486,68 @@ def test_rocm_backend_sliding_window_includes_boundary_token(
     torch.testing.assert_close(output, expected.to(dtype).expand_as(output))
 
 
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm Triton decode")
+# 544 is not a power of two, so the kernel reads it in 32-token tiles.
+@pytest.mark.parametrize("block_size", [16, 544])
+@torch.inference_mode()
+def test_paged_decode_sliding_window_skips_out_of_window_blocks(
+    block_size: int,
+) -> None:
+    """Sliding-window decode must not read KV blocks wholly before the window.
+
+    Those blocks hold NaN. A kernel that reads them returns NaN; a kernel that
+    skips them returns the same bits as with finite data there.
+    """
+    set_random_seed(0)
+    torch.set_default_device("cuda:0")
+    dtype = torch.bfloat16
+    num_heads, num_kv_heads, head_size, window = 8, 2, 128, 128
+    seq_lens = [5, window, window + 1, 2048, 8192 + 17]
+    num_seqs = len(seq_lens)
+    max_blocks = max(math.ceil(s / block_size) for s in seq_lens)
+    num_blocks = num_seqs * max_blocks
+    x = 16 // dtype.itemsize
+    query = torch.randn(num_seqs, num_heads, head_size, dtype=dtype)
+    key_cache = torch.randn(
+        num_blocks, num_kv_heads, head_size // x, block_size, x, dtype=dtype
+    )
+    value_cache = torch.randn(
+        num_blocks, num_kv_heads, head_size, block_size, dtype=dtype
+    )
+    block_table = torch.randperm(num_blocks, dtype=torch.int32).view(num_seqs, -1)
+    before_window = torch.zeros(num_blocks, dtype=torch.bool)
+    for i, seq_len in enumerate(seq_lens):
+        first_block = max(seq_len - window, 0) // block_size
+        before_window[block_table[i, :first_block].long()] = True
+
+    def run() -> torch.Tensor:
+        output = torch.empty_like(query)
+        scale = torch.tensor(1.0, dtype=torch.float32)
+        chunked_prefill_paged_decode(
+            query=query,
+            key=None,
+            value=None,
+            output=output,
+            kv_cache_dtype="auto",
+            key_cache=key_cache,
+            value_cache=value_cache,
+            block_table=block_table,
+            query_start_loc=torch.arange(num_seqs + 1, dtype=torch.int32),
+            seq_lens=torch.tensor(seq_lens, dtype=torch.int32),
+            max_seq_len=max(seq_lens),
+            max_query_len=1,
+            k_scale=scale,
+            v_scale=scale,
+            sliding_window=window,
+        )
+        return output
+
+    expected = run()
+    key_cache[before_window] = float("nan")
+    value_cache[before_window] = float("nan")
+    torch.testing.assert_close(run(), expected, atol=0, rtol=0)
+
+
 @pytest.mark.parametrize("num_heads", NUM_HEADS)
 @pytest.mark.parametrize("num_queries_per_kv", NUM_QUERIES_PER_KV)
 @pytest.mark.parametrize("head_size", HEAD_SIZES)
