@@ -85,32 +85,16 @@ def _push_rows_kernel(
 def _supported(
     vllm_config: VllmConfig, engram: RocmEngram, layer_idx: int, replay_start: int
 ) -> bool:
-    """CDNA3/4 with the sharded gate (`kv_shards > 1`), for a `wkv` whose
-    kernels keep no state shared with other streams: the ROCm MXFP8 kernels
+    """CDNA3/4 with the sharded gate (`kv_shards > 1`). The `wkv` GEMM runs on
+    the aux stream next to the main stream's GEMMs, so its kernel must keep no
+    scratch memory shared across streams; the ROCm MXFP8 kernels qualify
     (AITER's split-K buffers and PyTorch's BLAS workspaces are per stream)."""
     if not current_platform.is_rocm():
         return False
-    from vllm.model_executor.kernels.linear.mxfp8.aiter_flydsl import (
-        AiterFlyDSLMxfp8LinearKernel,
-    )
-    from vllm.model_executor.kernels.linear.mxfp8.emulation import (
-        EmulationMxfp8LinearKernel,
-    )
-    from vllm.model_executor.kernels.linear.mxfp8.rocm_native import (
-        RocmDotScaledMxfp8LinearKernel,
-    )
-
     table = engram.embed_tokens
     parallel_config = vllm_config.parallel_config
-    kernel = getattr(getattr(engram.wkv, "quant_method", None), "kernel", None)
-    stream_safe = (
-        AiterFlyDSLMxfp8LinearKernel,
-        RocmDotScaledMxfp8LinearKernel,
-        EmulationMxfp8LinearKernel,
-    )
     return (
-        isinstance(kernel, stream_safe)
-        and engram.kv_shards > 1
+        engram.kv_shards > 1
         and table.tp_size > 1
         and table.dp_size == 1
         and not engram.use_sequence_parallel
