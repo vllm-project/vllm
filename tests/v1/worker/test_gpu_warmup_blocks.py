@@ -731,7 +731,7 @@ def test_sizing_warmup_fills_token_budget_beyond_max_model_len(
     assert step.total_num_scheduled_tokens == sum(step.num_scheduled_tokens.values())
 
 
-@pytest.mark.parametrize("size_many_prompts", [False, True], ids=["off", "on"])
+@pytest.mark.parametrize("is_rocm", [False, True], ids=["cuda", "rocm"])
 @pytest.mark.parametrize(
     "max_num_reqs, max_model_len, num_draft_slots, expected_step",
     [
@@ -753,12 +753,13 @@ def test_sizing_warmup_spreads_token_budget_over_every_request_slot(
     max_model_len,
     num_draft_slots,
     expected_step,
-    size_many_prompts,
+    is_rocm,
 ):
-    """State kept per sequence or per 64-token chunk peaks with a prompt in
-    every request slot, so the sizing warmup can also measure a step of as many
-    prompts as the scheduler could admit, the rest of the budget on the first
-    ones, unless the full-budget step holds as many already."""
+    """Per-sequence or per-chunk state peaks with a prompt in every request
+    slot, so on ROCm the sizing warmup also measures a step of as many prompts
+    as the scheduler could admit, the rest of the budget on the first ones,
+    unless the full-budget step holds as many already."""
+    monkeypatch.setattr(warmup.current_platform, "is_rocm", lambda: is_rocm)
     runner = _make_runner([_attention_group()], num_lookahead_tokens=0)
     runner.model_config = SimpleNamespace(
         get_vocab_size=lambda: 64, max_logprobs=0, use_mla=False
@@ -786,10 +787,9 @@ def test_sizing_warmup_spreads_token_budget_over_every_request_slot(
         runner,
         execute_model,
         lambda grammar_output: None,
-        size_many_prompts=size_many_prompts,
     )
 
-    if expected_step is None or not size_many_prompts:
+    if expected_step is None or not is_rocm:
         assert len(measured_steps) == 1
         return
     assert len(measured_steps) == 2

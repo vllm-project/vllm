@@ -187,15 +187,16 @@ def run_mixed_prefill_decode_warmup(
     req_id_prefix: str = "_v2_mixed_warmup",
     prompt_logprobs: int | None = None,
     prefill_only_fallback: bool = False,
-    num_prefill_reqs: int | None = None,
+    spread_prefills: bool = False,
 ) -> bool:
     """Run a V2 mixed prefill+decode step through normal scheduler inputs,
     requesting prompt_logprobs on the prefill requests.
 
     Prefill tokens beyond what one request can hold (max_model_len - 1) are
-    split across further prefill requests, up to max_num_reqs. With
-    num_prefill_reqs, up to that many prefill requests the token budget admits
-    hold a token each, and the rest of the tokens fill the first ones. If
+    split across further prefill requests, up to max_num_reqs. If
+    spread_prefills, as many prefill requests as the scheduler would admit
+    hold a token each and the rest of the tokens fill the first ones; the step
+    is skipped unless that is more requests than num_tokens splits into. If
     prefill_only_fallback, the prefills run alone when request slots rather
     than tokens limit them, including on a runner limited to one request.
     """
@@ -204,37 +205,38 @@ def run_mixed_prefill_decode_warmup(
         return False
 
     max_prefill_len = model_runner.max_model_len - 1
-    fewest_prefills = num_prefill_reqs is None
     # The decode request verifies a full set of drafts, as in serving: some
     # backends allocate their largest decode workspace only to verify.
     num_spec_steps = model_runner.vllm_config.num_scheduled_spec_tokens
     decode_query_len = model_runner.decode_query_len if num_spec_steps else 1
     num_draft_slots = _num_draft_slots(model_runner)
+    if spread_prefills:
+        num_requested = _cap_num_warmup_reqs(model_runner, model_runner.max_num_reqs, 1)
+        if num_requested <= cdiv(num_tokens, max_prefill_len):
+            return False
+    else:
+        num_requested = cdiv(num_tokens - decode_query_len, max_prefill_len)
     if with_decode and prefill_only_fallback:
         # The decode request takes a slot a further prefill could fill.
-        num_requested = (
-            cdiv(num_tokens - decode_query_len, max_prefill_len)
-            if num_prefill_reqs is None
-            else num_prefill_reqs
-        )
         with_decode = num_requested < model_runner.max_num_reqs
     num_decode_reqs = int(with_decode)
     decode_scheduled_tokens = num_decode_reqs * decode_query_len
-    if num_prefill_reqs is None:
-        num_prefill_reqs = cdiv(num_tokens - decode_scheduled_tokens, max_prefill_len)
-    else:
+    max_prefill_reqs = model_runner.max_num_reqs - num_decode_reqs
+    if spread_prefills:
         # As the scheduler admits them: a token and its draft slots each.
         num_prefill_reqs = min(
-            num_prefill_reqs,
             (
                 model_runner.max_num_tokens
                 - num_decode_reqs * (decode_query_len + num_draft_slots)
             )
             // (1 + num_draft_slots),
+            max_prefill_reqs,
         )
-    num_prefill_reqs = min(
-        num_prefill_reqs, model_runner.max_num_reqs - num_decode_reqs
-    )
+    else:
+        num_prefill_reqs = min(
+            cdiv(num_tokens - decode_scheduled_tokens, max_prefill_len),
+            max_prefill_reqs,
+        )
     num_warmup_reqs = num_decode_reqs + num_prefill_reqs
     num_tokens = min(
         num_tokens, decode_scheduled_tokens + num_prefill_reqs * max_prefill_len
@@ -253,11 +255,12 @@ def run_mixed_prefill_decode_warmup(
     decode_req_ids = [decode_req_id] if with_decode else []
     decode_prompt_len = 2
     total_prefill_len = num_tokens - decode_scheduled_tokens
-    if fewest_prefills:
+    if not spread_prefills:
+        # The draft slots may have trimmed the tokens to fewer prompts.
         num_prefill_reqs = cdiv(total_prefill_len, max_prefill_len)
     # Full-length prompts first, then the remainder.
     prefill_lens = _pack_prefill_lens(
-        total_prefill_len, min(num_prefill_reqs, total_prefill_len), max_prefill_len
+        total_prefill_len, num_prefill_reqs, max_prefill_len
     )
     decode_token_ids = _warmup_token_ids(model_runner, decode_prompt_len)
 
@@ -514,14 +517,13 @@ def run_kv_cache_sizing_warmup(
     model_runner: GPUModelRunner,
     worker_execute_model: Callable[[SchedulerOutput], Any],
     worker_sample_tokens: Callable[[GrammarOutput | None], Any],
-    *,
-    size_many_prompts: bool | None = None,
 ) -> None:
     """Run the steps an extensible KV cache measures its transient reserve on.
     These size rather than compile, so they run without JIT warmup.
 
-    size_many_prompts also measures a step with a prompt in every request slot.
-    It defaults to on for ROCm, the only platform it has been measured on.
+    On ROCm this also measures a step with a prompt in every request slot. On
+    H100, a burst of short prompts does not run out of memory without it, and
+    the step leaves the kept size unchanged.
     """
     if model_runner.is_encoder_decoder:
         return
@@ -559,22 +561,16 @@ def run_kv_cache_sizing_warmup(
         prefill_only_fallback=True,
         mixed_step_context=_measure_sizing_step(model_runner),
     )
-    if size_many_prompts is None:
-        size_many_prompts = current_platform.is_rocm()
-    # The step above holds the fewest prompts. State kept per sequence or per
-    # 64-token chunk (linear attention, SSMs) peaks with a prompt in every slot
-    # the budget admits and the rest of the budget on the first ones.
-    num_prompts = _cap_num_warmup_reqs(model_runner, model_runner.max_num_reqs, 1)
-    if size_many_prompts and num_prompts > cdiv(
-        max_num_tokens, model_runner.max_model_len - 1
-    ):
+    if current_platform.is_rocm():
+        # The step above holds the fewest prompts. Per-sequence or per-chunk
+        # state (linear attention, SSMs) peaks with a prompt in every slot.
         run_mixed_prefill_decode_warmup(
             model_runner,
             worker_execute_model,
             worker_sample_tokens,
             max_num_tokens,
             prefill_only_fallback=True,
-            num_prefill_reqs=num_prompts,
+            spread_prefills=True,
             mixed_step_context=_measure_sizing_step(model_runner),
         )
     if model_runner.model_config.use_mla:
