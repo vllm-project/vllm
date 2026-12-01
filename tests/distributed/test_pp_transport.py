@@ -98,7 +98,8 @@ class PPTransportWorker:
         CUDA graphs. With TP > 1, each TP rank's chain carries its own values,
         so crossed chains would show. `fabric` makes the chain look multi-node,
         so it shares buffers through FABRIC handles; `nccl` runs the chain on
-        the NCCL transport."""
+        the NCCL transport, whose TP ranks each send a slice of tensors
+        replicated across them, so its chains carry the same values."""
         if self.rank >= pp_size * tp_size:
             return
         pp_group = self._init(pp_size, port, tp_size)
@@ -112,7 +113,7 @@ class PPTransportWorker:
             ]
         try:
             # Small integers, exact in bf16.
-            base = 120 * get_tp_group().rank_in_group
+            base = 0 if nccl else 120 * get_tp_group().rank_in_group
             first, last = pp_group.is_first_rank, pp_group.is_last_rank
 
             persistent = None
