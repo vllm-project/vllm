@@ -38,10 +38,6 @@ from ..common.hyperconnection import (
     HyperConnectionConfig,
 )
 from .ops.cute_dsl.hc_down_silu import MAX_FUSED_M, hc_down_silu
-from .ops.cute_dsl.hc_up_gate_mix_small_m import (
-    hc_up_gate_mix_small_m,
-    hc_up_gate_mix_small_m_supported,
-)
 from .ops.hc import (
     SM100_DOWN_MIN_M,
     grouped_gemma_rmsnorm,
@@ -51,6 +47,7 @@ from .ops.hc import (
     hc_down_silu_sm100_supported,
     hc_gate_mix,
     hc_silu,
+    hc_up_gate_mix_small_m_supported,
     hc_up_gate_mix_tcgen05,
     hc_up_gate_mix_tcgen05_supported,
     hc_up_gate_mix_triton,
@@ -164,6 +161,9 @@ class GatedResidual(nn.Module):
             current_platform.is_device_capability_family(100)
             or current_platform.is_device_capability(90)
         ):
+            # CuTe DSL is imported only where the kernel can run.
+            from .ops.cute_dsl.hc_up_gate_mix_small_m import hc_up_gate_mix_small_m
+
             # Covers M <= 32, the largest threshold in _up_gate_mix.
             hc_up_gate_mix_small_m.register_warmup(
                 self.hidden_size,
@@ -217,11 +217,15 @@ class GatedResidual(nn.Module):
 
         if not lora and sm100 and self._use_hc_up_gate_mix_tcgen05:
             if num_tokens <= 32:
+                from .ops.cute_dsl.hc_up_gate_mix_small_m import hc_up_gate_mix_small_m
+
                 return hc_up_gate_mix_small_m(lowrank, xn, w_up)
             return hc_up_gate_mix_tcgen05(lowrank, xn, w_up)
 
         if not lora and sm90:
             if self._use_hc_up_gate_mix_small_m and num_tokens <= 16:
+                from .ops.cute_dsl.hc_up_gate_mix_small_m import hc_up_gate_mix_small_m
+
                 return hc_up_gate_mix_small_m(lowrank, xn, w_up)
             # #66791 built the Triton kernel for long prefill.
             if self._use_hc_up_gate_mix_triton and num_tokens >= 512:

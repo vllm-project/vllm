@@ -297,6 +297,19 @@ def _hc_up_gate_mix_triton_kernel(
     )
 
 
+def hc_up_gate_mix_small_m_supported(w_up: torch.Tensor, hc_count: int) -> bool:
+    """`hc_up_gate_mix_small_m`: warp MMAs over 32-wide K tiles, 16 hidden
+    columns per CTA. Kept here so the check does not import CuTe DSL."""
+    width, rank = w_up.shape
+    return (
+        current_platform.has_device_capability(80)
+        and hc_count == 4
+        and w_up.dtype in (torch.bfloat16, torch.float16)
+        and rank % 32 == 0
+        and width % 64 == 0
+    )
+
+
 def hc_up_gate_mix_tcgen05_supported(w_up: torch.Tensor, hc_count: int) -> bool:
     return (
         current_platform.is_device_capability_family(100)

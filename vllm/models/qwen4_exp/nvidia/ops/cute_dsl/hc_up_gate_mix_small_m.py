@@ -41,18 +41,6 @@ MAX_ROWS = 64  # 4 row groups per CTA x 2 CTAs; see the module docstring
 _DTYPES = {torch.bfloat16: BFloat16, torch.float16: Float16}
 
 
-def hc_up_gate_mix_small_m_supported(w_up: torch.Tensor, hc_count: int) -> bool:
-    """Warp MMAs over 32-wide K tiles, 16 hidden columns per CTA."""
-    width, rank = w_up.shape
-    return (
-        current_platform.has_device_capability(80)
-        and hc_count == STREAMS
-        and w_up.dtype in _DTYPES
-        and rank % 32 == 0
-        and width % (STREAMS * COLUMNS) == 0
-    )
-
-
 # (hidden size, rank, eight-row groups per CTA, dtype, device index)
 CompileKey = tuple[int, int, int, torch.dtype, int]
 
