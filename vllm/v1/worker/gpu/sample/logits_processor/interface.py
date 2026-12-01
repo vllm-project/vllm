@@ -123,6 +123,15 @@ class LogitsProcessor(ABC):
         with an error instead of reaching the sampler.
         """
 
+    @classmethod  # noqa: B027
+    def validate_prompt(cls, sampling_params: SamplingParams, prompt_len: int) -> None:
+        """Raise `ValueError` for per-request arguments that do not fit a
+        prompt of `prompt_len` tokens.
+
+        Runs at request admission, after `validate_params`, once the prompt is
+        tokenized.
+        """
+
     def add_request(self, req_idx: int, sampling_params: SamplingParams) -> bool:
         """Initialize per-slot state for a request entering the batch.
 

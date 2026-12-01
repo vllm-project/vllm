@@ -763,6 +763,8 @@ def test_packed_reads_run_on_the_model_backend_only(monkeypatch, caplog_vllm):
         (STATE_END, None, None),
         (STATE_END, [6, 2, 2], None),
         (STATE_END, [6, 0, 4], "two or more positive integers"),
+        (STATE_END, [6, 2, 1], "sums to 9, and the prompt has 10 tokens"),
+        (STATE_END, [6, 2, 3], "sums to 11, and the prompt has 10 tokens"),
         ({}, None, None),
         ({}, [6, 2, 2], "this server does not run packed reads"),
     ],

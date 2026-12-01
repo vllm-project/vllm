@@ -191,6 +191,11 @@ class ValidatingProcessor(DummyV2Processor):
         if (sampling_params.extra_args or {}).get("target_token") == -1:
             raise ValueError("target_token must not be -1")
 
+    @classmethod
+    def validate_prompt(cls, sampling_params: SamplingParams, prompt_len: int) -> None:
+        if (sampling_params.extra_args or {}).get("target_pos", 0) >= prompt_len:
+            raise ValueError("target_pos must be inside the prompt")
+
 
 def test_validate_params_runs_at_admission():
     """The factory loads classes up front; the returned validator runs
@@ -202,6 +207,20 @@ def test_validate_params_runs_at_admission():
     validate(SamplingParams(extra_args={"target_token": 1}))
     with pytest.raises(VLLMValidationError, match="target_token"):
         validate(SamplingParams(extra_args={"target_token": -1}))
+
+
+def test_validate_prompt_runs_at_admission_with_the_prompt_length():
+    """The prompt validator runs validate_prompt per request, which also sees
+    the prompt length, and wraps rejections as VLLMValidationError."""
+    loader._cached_load_v2_logitsprocs.cache_clear()
+    validate = loader.build_custom_logits_processors_prompt_validator(
+        [DummyV2Processor, ValidatingProcessor]
+    )
+    validate(SamplingParams(extra_args={"target_pos": 2}), 3)
+    with pytest.raises(VLLMValidationError, match="target_pos"):
+        validate(SamplingParams(extra_args={"target_pos": 3}), 3)
+    # Without processors there is nothing to run.
+    loader.build_custom_logits_processors_prompt_validator([])(SamplingParams(), 0)
 
 
 def test_validator_factory_loads_classes_eagerly():

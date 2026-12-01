@@ -195,6 +195,15 @@ class NemotronPackedReadValidator(LogitsProcessor):
         if extra_args and SEGMENT_LENGTHS in extra_args:
             check_segment_lengths(extra_args[SEGMENT_LENGTHS])
 
+    @classmethod
+    def validate_prompt(cls, sampling_params: SamplingParams, prompt_len: int) -> None:
+        lengths = (sampling_params.extra_args or {}).get(SEGMENT_LENGTHS)
+        if lengths is not None and (total := sum(lengths)) != prompt_len:
+            raise ValueError(
+                f"{SEGMENT_LENGTHS} sums to {total}, and the prompt has "
+                f"{prompt_len} tokens."
+            )
+
     def add_request(self, req_idx: int, sampling_params: SamplingParams) -> bool:
         return False
 
