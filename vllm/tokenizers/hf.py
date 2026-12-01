@@ -136,9 +136,12 @@ def get_tokenizer_component_config(component) -> dict | None:
 
 
 def hf_singleton_text_mismatch(
-    tokenizer: TokenizerLike, token_ids: list[int], text: str
+    tokenizer: TokenizerLike,
+    token_ids: list[int],
+    text: str,
+    slots: list[int],
 ) -> bool:
-    """Prove literal singleton decodes cannot match without decoding each token."""
+    """Rule out literal matches both with and without zero-width source slots."""
     if not _has_standard_hf_decode(tokenizer):
         return False
     if callable(getattr(tokenizer, "decode_prompt_with_offsets", None)) or (
@@ -168,8 +171,17 @@ def hf_singleton_text_mismatch(
     # singleton decoding, so it cannot take priority over verified spans.
     translation = dict.fromkeys(map(ord, ignored))
     translated_text = text.translate(translation)
-    decoded = backend.decode(token_ids, skip_special_tokens=False)
-    return decoded.translate(translation) != translated_text
+
+    def mismatches(ids: list[int]) -> bool:
+        return (
+            backend.decode(ids, skip_special_tokens=False).translate(translation)
+            != translated_text
+        )
+
+    return mismatches(token_ids) and (
+        not any(slots)
+        or mismatches([tid for tid, hide in zip(token_ids, slots) if not hide])
+    )
 
 
 def batch_decode_singleton_tokens(

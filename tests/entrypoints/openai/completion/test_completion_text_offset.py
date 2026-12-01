@@ -271,6 +271,46 @@ def test_echo_with_custom_fast_tokenizer_without_offsets(monkeypatch, reject):
     ).text_offset == [0, 0, 1, 3]
 
 
+@pytest.mark.parametrize(
+    "first, second_valid, specials, expected",
+    [
+        ("error", True, 1, [0, 0, 3, 4]),
+        ("invalid", True, 1, [0, 0, 3, 4]),
+        ("invalid", False, 1, [0, 0, 1, 4]),
+        ("invalid", True, 0, [0, 3]),
+        ("invalid", False, 0, [0, 1]),
+    ],
+)
+def test_echo_offset_retry(monkeypatch, first, second_valid, specials, expected):
+    tokenizer = _normalized_tokenizer(special_count=specials)
+    text = "É  x"
+    ids = tokenizer.encode(text)
+    original_call = type(tokenizer).__call__
+
+    def custom_call(self, text, *, add_special_tokens, **kwargs):
+        if not add_special_tokens and first == "error":
+            raise ValueError("special tokens are required")
+        encoding = original_call(self, text, add_special_tokens=True, **kwargs)
+        if not (add_special_tokens and second_valid):
+            encoding["offset_mapping"] = [(0, len(text) + 1)] * len(ids)
+        return encoding
+
+    monkeypatch.setattr(type(tokenizer), "__call__", custom_call)
+    assert (
+        _serving()
+        ._create_completion_logprobs(
+            ids,
+            [None] * len(ids),
+            0,
+            tokenizer,
+            prompt_text_offsets=_get_prompt_text_offsets(tokenizer, ids, text),
+            prompt_text_boundary=(len(ids), len(text)),
+        )
+        .text_offset
+        == expected
+    )
+
+
 @pytest.mark.parametrize("truncate", [None, 3, 30])
 @pytest.mark.parametrize("native_offsets", [False, True])
 def test_internal_offsets_preserve_original_encoding(
@@ -362,6 +402,31 @@ def test_infill_echo_uses_original_prompt_coordinates(prefix, suffix):
     assert results[0] == results[1]
 
 
+@pytest.mark.parametrize("cached", [False, True])
+def test_echo_offsets_reject_repeated_source_spans(cached):
+    tokenizer = _normalized_tokenizer(special_count=0)
+    tokenizer.backend_tokenizer.post_processor = processors.TemplateProcessing(
+        single="$A $A"
+    )
+    text = "É x"
+    encoding = tokenizer(text, return_offsets_mapping=True)
+    ids = encoding["input_ids"]
+    prompt = tokens_input(ids, prompt=text)
+    if cached:
+        prompt["prompt_token_offsets"] = encoding["offset_mapping"]
+    offsets = _get_prompt_text_offsets(
+        tokenizer, ids, text, prompt_input=prompt, source_text=text
+    )
+    assert _serving()._create_completion_logprobs(
+        ids,
+        [None] * len(ids),
+        0,
+        tokenizer,
+        prompt_text_offsets=offsets,
+        prompt_text_boundary=(len(ids), len(text)),
+    ).text_offset == [0, 1, 2, 3]
+
+
 def test_unknown_sequence_pair_does_not_supply_echo_offsets():
     tokenizer = _normalized_tokenizer()
     encoding = tokenizer("É", "x", return_offsets_mapping=True)
@@ -426,30 +491,83 @@ def test_ascii_echo_matches_reported_strings_before_contextual_decoding(monkeypa
     ]
 
 
-@pytest.mark.parametrize("wordpiece", [False, True])
-def test_echo_offsets_keep_literal_boundaries_with_untrimmed_source(wordpiece):
-    backend = Tokenizer(models.WordLevel({"é": 0, "x": 1}))
-    # Even an unchanged replacement can collapse source spans.
-    backend.normalizer = normalizers.Sequence(
-        [normalizers.Replace("éx", "éx"), normalizers.Lowercase()]
-    )
+@pytest.mark.parametrize("cls", [TokenizersBackend, CodeGenTokenizer])
+@pytest.mark.parametrize("metadata", ["native", "end_with_mask", "spans_only"])
+@pytest.mark.parametrize("cached", [False, True])
+def test_echo_offsets_keep_literal_boundaries_with_untrimmed_source(
+    cls, metadata, cached, monkeypatch
+):
+    if metadata != "native":
+        original_call = cls.__call__
+
+        def encode(self, text, **kwargs):
+            kwargs.pop("return_special_tokens_mask", None)
+            result = original_call(self, text, **kwargs)
+            spans = result.encodings[0].offsets
+            spans[-1] = (len(text), len(text))
+            result["offset_mapping"] = spans
+            return BatchEncoding(dict(result)) if metadata == "spans_only" else result
+
+        monkeypatch.setattr(cls, "__call__", encode)
+    backend = Tokenizer(models.WordLevel({"é": 0, "x": 1, "</s>": 2}))
+    backend.normalizer = normalizers.Replace("éx", "éx")  # Collapses both spans.
     backend.pre_tokenizer = pre_tokenizers.Split("", behavior="isolated")
-    backend.decoder = (
-        decoders.WordPiece(cleanup=False) if wordpiece else decoders.Fuse()
+    backend.decoder = decoders.WordPiece(cleanup=False)
+    backend.post_processor = processors.TemplateProcessing(
+        single="$A </s>", special_tokens=[("</s>", 2)]
     )
-    tokenizer = TokenizersBackend(tokenizer_object=backend)
-    text = "éx"
-    encoding = tokenizer(text, add_special_tokens=False, return_offsets_mapping=True)
-    assert encoding["offset_mapping"] == [(1, 2), (1, 2)]
-    prompt_input = tokens_input(encoding["input_ids"], prompt=text)
-    prompt_input["prompt_token_offsets"] = encoding["offset_mapping"]
+    tokenizer = cls(tokenizer_object=backend, eos_token="</s>")
+    encoding = tokenizer(
+        "éx", return_offsets_mapping=True, return_special_tokens_mask=True
+    )
+    ids = encoding["input_ids"]
+    prompt = tokens_input(ids, prompt="éx")
+    assert encoding["offset_mapping"][:2] == [(1, 2), (1, 2)]
+    if cached:
+        prompt["prompt_token_offsets"] = encoding["offset_mapping"]
+        if native := encoding.encodings:
+            prompt["prompt_added_token_mask"] = native[0].special_tokens_mask
     assert _get_prompt_text_offsets(
-        tokenizer,
-        encoding["input_ids"],
-        text,
-        prompt_input=prompt_input,
-        source_text=text,
-    ) == list(range(len(text) + 1))
+        tokenizer, ids, "éx", prompt_input=prompt, source_text="éx"
+    ) == [0, 1, 2, 2]
+
+
+@pytest.mark.parametrize("registered", [False, True])
+@pytest.mark.parametrize("mask_result", ["matching", "missing", "different_ids"])
+def test_normalized_echo_verifies_ambiguous_special_spans(
+    monkeypatch, mask_result, registered
+):
+    tokenizer = _normalized_tokenizer()
+    if not registered:
+        tokenizer.bos_token = tokenizer.eos_token = None
+        assert {1, 2}.isdisjoint(tokenizer.all_special_ids)
+    original_call = type(tokenizer).__call__
+
+    def encode(self, text, **kwargs):
+        if mask_result == "missing":
+            kwargs.pop("return_special_tokens_mask", None)
+        result = original_call(self, text, **kwargs)
+        native = result.encodings[0]
+        spans = native.offsets
+        if native.special_tokens_mask[0]:
+            spans[0], spans[-1] = (1, 1), (8, 8)  # Inside the surrounding spaces.
+        if mask_result == "different_ids" and kwargs.get("return_special_tokens_mask"):
+            result["input_ids"][0] = tokenizer.unk_token_id
+        return BatchEncoding(dict(result, offset_mapping=spans))
+
+    monkeypatch.setattr(type(tokenizer), "__call__", encode)
+    text = " É x</s> "
+    encoding = tokenizer(text)
+    ids = encoding["input_ids"]
+    prompt = tokens_input(ids, prompt=text)
+    prompt["prompt_token_offsets"] = encoding["offset_mapping"]
+    expected = [0, 1, 3, 4, 9, 9] if mask_result == "matching" else [1, 1, 3, 4, 8, 9]
+    assert (
+        _get_prompt_text_offsets(
+            tokenizer, ids, text, prompt_input=prompt, source_text=text
+        )
+        == expected
+    )
 
 
 def test_echo_offsets_keep_literal_boundaries_with_wordpiece_cleanup():
@@ -678,7 +796,8 @@ def _serving() -> OpenAIServingCompletion:
     return serving
 
 
-def test_custom_decode_fallback_reuses_reported_tokens():
+@pytest.mark.parametrize("metadata", ["registered", "mask", "spans", "none"])
+def test_custom_decode_fallback_reuses_reported_tokens(metadata):
     backend = Tokenizer(models.BPE({"x": 0, "</s>": 1}, []))
     backend.normalizer = normalizers.Lowercase()
     backend.decoder = decoders.ByteLevel()
@@ -693,15 +812,26 @@ def test_custom_decode_fallback_reuses_reported_tokens():
     tokenizer = CodeGenTokenizer(
         tokenizer_object=backend, bos_token="</s>", eos_token="</s>"
     )
-    text = "x" * 127 + "X"
-    ids = tokenizer.encode(text)
+    text = "x" * 127 + "X</s> "
+    if metadata != "registered":
+        tokenizer.bos_token = tokenizer.eos_token = None
+        assert 1 not in tokenizer.all_special_ids
+    encoding = tokenizer(text, return_special_tokens_mask=metadata == "mask")
+    ids = encoding["input_ids"]
+    prompt = tokens_input(ids, prompt=text)
+    if metadata == "spans":
+        prompt["prompt_token_offsets"] = encoding.encodings[0].offsets
+    elif metadata == "mask":
+        prompt["prompt_added_token_mask"] = encoding["special_tokens_mask"]
     reported_ids = [*ids, 0]
     probs = [
         {i: Logprob(logprob=0.0, decoded_token=backend.id_to_token(i))}
         for i in reported_ids
     ]
     with Profile() as profile:
-        offsets = _get_prompt_text_offsets(tokenizer, ids, text)
+        offsets = _get_prompt_text_offsets(
+            tokenizer, ids, text, prompt_input=prompt, source_text=text
+        )
         result = _serving()._create_completion_logprobs(
             reported_ids,
             probs,
@@ -710,7 +840,7 @@ def test_custom_decode_fallback_reuses_reported_tokens():
             prompt_text_offsets=offsets,
             prompt_text_boundary=(len(ids), len(text)),
         )
-    assert result.text_offset == [0, *range(len(text)), len(text), len(text)]
+    assert result.text_offset == [0, *range(128), 128, len(text), len(text)]
     # The literal match may probe BOS; the fallback must not decode the prompt again.
     assert (
         sum(

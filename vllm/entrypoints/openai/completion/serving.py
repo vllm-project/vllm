@@ -7,7 +7,7 @@ import json
 import time
 from collections.abc import AsyncGenerator, AsyncIterator, Iterable
 from collections.abc import Sequence as GenericSequence
-from typing import NamedTuple, cast
+from typing import NamedTuple, Self, cast
 
 from fastapi import Request
 
@@ -53,6 +53,7 @@ from vllm.tokenizers.detokenizer_utils import decode_token_ids_with_offsets
 from vllm.tokenizers.hf import (
     batch_decode_singleton_tokens,
     encode_with_special_tokens_mask,
+    get_encoding_added_token_mask,
     get_encoding_offsets,
     get_tokenizer_component_config,
     hf_singleton_text_mismatch,
@@ -116,6 +117,9 @@ def _get_source_text_offsets(
     for i in range(len(starts) - 1, -1, -1):
         if special_tokens_mask[i]:
             starts[i] = 0 if i < first_source else next_start
+        elif starts[i] > next_start:
+            # A postprocessor can emit the same source sequence more than once.
+            return None
         else:
             next_start = starts[i]
     return [*starts, len(text)]
@@ -146,6 +150,12 @@ def _has_untrimmed_source_offsets(tokenizer: TokenizerLike) -> bool:
 class _EchoFallback(NamedTuple):
     special_tokens_mask: list[int]
     last_source: int
+
+    @classmethod
+    def from_mask(cls, mask: list[int] | None) -> Self | None:
+        if mask is None or not any(mask) or 0 not in mask:
+            return None
+        return cls(mask, len(mask) - 1 - mask[::-1].index(0))
 
 
 _PromptOffsets = list[int] | _EchoFallback | None
@@ -222,11 +232,33 @@ def _get_prompt_text_offsets(
     ):
         return matched
 
+    def literal_slots(spans: list[tuple[int, int]]) -> list[int]:
+        # An unmarked empty special-token span is only a candidate: the
+        # remaining literal pieces must still reproduce the entire echo.
+        return [
+            start == end and (start == 0 or tid in tokenizer.all_special_ids)
+            for (start, end), tid in zip(spans, token_ids)
+        ]
+
+    slots = source_mask = None
+    needs_source_mask = False
     untrimmed_source = None
     if source_offsets is not None:
+        if added is None:
+            slots = literal_slots(source_offsets)
+            # Template-inserted tokens need not be registered as special IDs.
+            needs_source_mask = any(start == end != 0 for start, end in source_offsets)
+        else:
+            slots = source_mask = [
+                bit or span == (0, 0) for bit, span in zip(added, source_offsets)
+            ]
         untrimmed_source = _has_untrimmed_source_offsets(tokenizer)
-        if untrimmed_source and hf_singleton_text_mismatch(tokenizer, token_ids, text):
-            starts = _get_source_text_offsets(text, source_offsets)
+        if (
+            untrimmed_source
+            and not needs_source_mask
+            and hf_singleton_text_mismatch(tokenizer, token_ids, text, slots)
+        ):
+            starts = _get_source_text_offsets(text, source_offsets, source_mask)
             if starts is not None:
                 return starts
 
@@ -252,34 +284,46 @@ def _get_prompt_text_offsets(
             return matched
     # Some policies echo literal vocabulary pieces rather than decoded bytes.
     pieces = batch_decode_singleton_tokens(tokenizer, token_ids)
-    if pieces is not None:
-        if source_offsets is not None and "".join(pieces) != text:
-            visible_pieces = [
-                "" if start == end == 0 else piece
-                for piece, (start, end) in zip(pieces, source_offsets)
-            ]
-            if "".join(visible_pieces) == text:
-                return [0, *itertools.accumulate(map(len, visible_pieces))]
-        if "".join(pieces) == text:
-            return [0, *itertools.accumulate(map(len, pieces))]
-    elif matched := _match_token_pieces(
-        text, (tokenizer.decode([tid]) for tid in token_ids)
+
+    def match_literals(mask: Iterable[int]) -> list[int] | None:
+        def piece(i: int) -> str:
+            return pieces[i] if pieces is not None else tokenizer.decode([token_ids[i]])
+
+        return _match_token_pieces(
+            text, ("" if hide else piece(i) for i, hide in enumerate(mask))
+        )
+
+    if matched := match_literals(itertools.repeat(0, len(token_ids))):
+        return matched
+    if (
+        slots is not None
+        and any(slots)
+        and (pieces is not None or untrimmed_source)
+        and (matched := match_literals(slots))
     ):
         return matched
     # Trimmed spans cannot establish decoded token starts. Tokenizer-added
     # tokens can still be matched as zero-width slots.
     if untrimmed_source is None:
         untrimmed_source = _has_untrimmed_source_offsets(tokenizer)
-    if (
-        not untrimmed_source
-        and pieces is None
-        and set(tokenizer.all_special_ids).isdisjoint(token_ids)
-    ):
-        return None
+    mask_fallback = _EchoFallback.from_mask(added)
+    if not untrimmed_source and pieces is None:
+        if mask_fallback is not None:
+            return mask_fallback
+        # Without a mask or spans, token IDs cannot rule out template tokens.
+        if set(tokenizer.all_special_ids).isdisjoint(token_ids) and (
+            added is not None
+            or (
+                source_offsets is not None
+                and all(start != end for start, end in source_offsets)
+            )
+        ):
+            return None
+    cached_starts = None
     if untrimmed_source and source_offsets is not None:
-        starts = _get_source_text_offsets(text, source_offsets)
-        if starts is not None:
-            return starts
+        cached_starts = _get_source_text_offsets(text, source_offsets, source_mask)
+        if cached_starts is not None and not needs_source_mask:
+            return cached_starts
     # Normalization can change text without changing its token IDs. Encoding
     # offsets retain positions in the original echo rather than its decode.
     if (
@@ -295,18 +339,24 @@ def _get_prompt_text_offsets(
                     allow_value_error=untrimmed_source,
                 )
             except (NotImplementedError, TypeError, ValueError):
-                return None
+                continue
             if encoding["input_ids"] != token_ids:
                 continue
-            mask = encoding.get("special_tokens_mask")
-            if mask is not None and len(mask) != len(token_ids):
-                mask = None
-            if pieces is not None and mask is not None:
-                visible_pieces = [
-                    "" if special else piece for piece, special in zip(pieces, mask)
-                ]
-                if "".join(visible_pieces) == text:
-                    return [0, *itertools.accumulate(map(len, visible_pieces))]
+            mask = get_encoding_added_token_mask(encoding)
+            if mask is not None and any(mask):
+                if added is None and (matched := match_decoded(mask)):
+                    return matched
+                if (pieces is not None or untrimmed_source) and (
+                    matched := match_literals(mask)
+                ):
+                    return matched
+            if cached_starts is not None and source_offsets is not None:
+                if mask is None:
+                    continue
+                return (
+                    _get_source_text_offsets(text, source_offsets, mask)
+                    or cached_starts
+                )
             if (
                 untrimmed_source
                 and (spans := get_encoding_offsets(encoding, tokenizer, text))
@@ -316,11 +366,17 @@ def _get_prompt_text_offsets(
                 # at (0, 0). Use the same zero-width slots as the cached path.
                 if getattr(encoding, "n_sequences", None) == 2:
                     mask = None
-                return _get_source_text_offsets(text, spans, mask)
-            if mask is not None and any(mask) and 0 in mask:
-                # Let the formatter use the token strings it already reports.
-                return _EchoFallback(mask, len(token_ids) - 1 - mask[::-1].index(0))
-    return None
+                if (
+                    mask is None
+                    and any(slots := literal_slots(spans))
+                    and (matched := match_literals(slots))
+                ):
+                    return matched
+                if (starts := _get_source_text_offsets(text, spans, mask)) is not None:
+                    return starts
+            if mask_fallback is None:
+                mask_fallback = _EchoFallback.from_mask(mask)
+    return cached_starts or mask_fallback
 
 
 async def _get_prompt_text_offsets_async(
