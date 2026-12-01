@@ -46,7 +46,11 @@ from vllm.multimodal.cache import (
     engine_receiver_cache_from_config,
 )
 from vllm.outputs import RequestError
-from vllm.resolved_config import resolved_config_json, worker_backends
+from vllm.resolved_config import (
+    merge_pipeline_stages,
+    resolved_config_json,
+    worker_backends,
+)
 from vllm.tasks import POOLING_TASKS, SupportedTask
 from vllm.tracing import instrument, maybe_init_worker_tracer
 from vllm.transformers_utils.config import maybe_register_config_serialize_by_value
@@ -304,7 +308,9 @@ class EngineCore:
     def log_resolved_config(self) -> None:
         if self.vllm_config.parallel_config.data_parallel_rank_local:
             return  # only the first local DP engine logs
-        backends = self.collective_rpc(worker_backends)[0]
+        pp_size = self.vllm_config.parallel_config.pipeline_parallel_size
+        per_worker = self.collective_rpc(worker_backends)
+        backends = merge_pipeline_stages(per_worker, pp_size)
         line: str = resolved_config_json(self.vllm_config, backends)
         logger.info("Resolved config after model load: %s", line)
 

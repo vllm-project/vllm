@@ -28,9 +28,12 @@ ModelBackends = list[dict[str, Any]]
 # Keyed by "target" and "draft".
 WorkerBackends = dict[str, ModelBackends]
 
-# `hf_text_config` already covers `hf_config`, and `static_forward_context`
-# holds the model's layers.
-_HIDDEN_FIELDS = frozenset({"hf_config", "static_forward_context"})
+# `hf_text_config` already covers `hf_config`, `static_forward_context` holds
+# the model's layers, and `hf_image_processor_config` copies a checkpoint file
+# that can be large (e.g. Whisper's mel filters).
+_HIDDEN_FIELDS = frozenset(
+    {"hf_config", "static_forward_context", "hf_image_processor_config"}
+)
 
 
 def resolved_config_json(vllm_config: "VllmConfig", backends: WorkerBackends) -> str:
@@ -48,23 +51,37 @@ def resolved_config_json(vllm_config: "VllmConfig", backends: WorkerBackends) ->
 
 def _to_json(value: Any) -> Any:
     """What `json.dumps()` writes for a value it cannot serialize itself."""
+    if hasattr(value, "to_diff_dict"):  # transformers configs
+        # Before the dataclass case: a config subclass can hold its settings
+        # outside the dataclass fields (e.g. speculators). Not `to_diff_dict()`:
+        # it leaves out values that equal the defaults.
+        return value.to_dict()
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        fields = [f for f in dataclasses.fields(value) if _is_shown(f)]
-        return {f.name: getattr(value, f.name) for f in fields}
+        # All attributes, not only the fields: `__post_init__()` sets resolved
+        # values such as `ModelConfig.runner_type` outside the fields.
+        fields = {f.name: f for f in dataclasses.fields(value)}
+        has_dict = hasattr(value, "__dict__")  # not with slots=True
+        attrs = vars(value) if has_dict else {k: getattr(value, k) for k in fields}
+        return {k: v for k, v in attrs.items() if _is_shown(k, v, fields.get(k))}
     if isinstance(value, Enum):
         return value.name
     if isinstance(value, (set, frozenset)):
         return sorted(value, key=repr)
-    if hasattr(value, "to_diff_dict"):  # transformers configs
-        return value.to_diff_dict()
+    # The default repr only names the class (e.g. a quantization config).
+    has_useless_repr = type(value).__repr__ is object.__repr__
+    if has_useless_repr and hasattr(value, "__dict__"):
+        public = {k: v for k, v in vars(value).items() if not k.startswith("_")}
+        return {"type": type(value).__name__, **public}
     # Memory addresses change on every start, which would add noise to diffs.
     return re.sub(r" at 0x[0-9a-f]+", "", repr(value))
 
 
-def _is_shown(field: dataclasses.Field) -> bool:
-    is_private = field.name.startswith("_")
-    is_hidden = field.name in _HIDDEN_FIELDS | _SENSITIVE_ARG_FIELDS
-    return field.repr and not is_private and not is_hidden
+def _is_shown(name: str, value: Any, field: dataclasses.Field | None) -> bool:
+    if name.startswith("_") or name in _HIDDEN_FIELDS | _SENSITIVE_ARG_FIELDS:
+        return False
+    if field is None:  # set outside the fields
+        return not callable(value)
+    return field.repr
 
 
 @safely(warning="Could not collect the backends of the model.", return_val={})
@@ -87,6 +104,30 @@ def model_backends(model: nn.Module) -> ModelBackends:
     return [_backend_with_layer_count(backend) for backend in backends]
 
 
+def merge_pipeline_stages(
+    per_worker: list[WorkerBackends], pp_size: int
+) -> WorkerBackends:
+    """Each pipeline stage holds some of the layers, and the draft model is on
+    the last one: add up the backends of the first worker of each stage."""
+    stage_workers = per_worker[:: len(per_worker) // pp_size]
+    merged: dict[str, dict[str, dict[str, Any]]] = {}
+    for backends in stage_workers:
+        for model, rows in backends.items():
+            for row in rows:
+                _add_row(merged.setdefault(model, {}), row)
+    return {model: list(rows.values()) for model, rows in merged.items()}
+
+
+def _add_row(rows: dict[str, dict[str, Any]], row: dict[str, Any]) -> None:
+    key = json.dumps({k: v for k, v in row.items() if k != "n_layers"})
+    if key in rows:
+        rows[key]["n_layers"] += row["n_layers"]
+    else:
+        rows[key] = dict(row)
+
+
 def _backend_with_layer_count(backend: LayerBackend) -> dict[str, Any]:
     described = {"kind": backend.kind, "backend": backend.backend}
-    return {**described, **dict(backend.details), "n_layers": len(backend.modules)}
+    # A LoRA layer wraps the original one as `base_layer`: count them once.
+    layers = {name.removesuffix(".base_layer") for name in backend.modules}
+    return {**described, **dict(backend.details), "n_layers": len(layers)}
