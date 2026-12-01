@@ -198,7 +198,7 @@ mod tests {
     #[test]
     fn matches_opencv_float32_area_reference() {
         let reference: serde_json::Value =
-            serde_json::from_str(include_str!("resize.json")).unwrap();
+            serde_json::from_str(include_str!("fixtures/resize.json")).unwrap();
         for case in reference["cases"].as_array().unwrap() {
             let dim = |key: &str, index: usize| case[key][index].as_u64().unwrap() as usize;
             let (sh, sw, h, w) = (

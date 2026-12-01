@@ -30,41 +30,6 @@ this checkpoint. For Python text-only inference, set
 `limit_mm_per_prompt={"image": 0, "video": 0}` in `LLM`, or pass
 `--limit-mm-per-prompt '{"image": 0, "video": 0}'` to `vllm serve`.
 
-## Nemotron Shortcut
-
-Nemotron Shortcut (`Nemotron4ForConditionalGeneration`, model type `nemotron4`)
-supports text, images, and video with the Rust frontend:
-
-```bash
-VLLM_USE_RUST_FRONTEND=1 vllm serve /path/to/checkpoint --trust-remote-code
-```
-
-Send `image_url` and `video_url` content parts to `/v1/chat/completions`, using
-HTTP URLs or data URLs. Multiple images and one video per prompt are supported.
-For text-only serving, add `--language-model-only`.
-
-Still images use the checkpoint's image processor size and normalization settings;
-`--mm-processor-kwargs '{"size":{"longest_edge":1036}}'` overrides the image limit.
-Video frames use the separate `video_target_num_patches` budget (default 1024,
-448×448 pixels with 14-pixel patches), independently of the still-image limit.
-`video_maintain_aspect_ratio` is honored within the engine's profiled patch budget.
-
-Video supports `video_temporal_patch_size` 1 and 2. Two-frame tubelets require
-`separate_video_embedder=true`; a clip shorter than one tubelet repeats its last
-frame and timestamp. The default loader decodes up to 32 frames and the model
-keeps up to 16, matching Python's default loader and processor limits. The prompt
-labels every selected frame with its source timestamp, for both temporal sizes.
-
-Video preprocessing shares at most eight resize workers across requests, bounded
-by the process's available CPU parallelism. Frame order, timestamps, temporal
-padding, and per-frame resize/normalization remain the same.
-
-The Rust frontend does not accept `--media-io-kwargs`, including the optional
-`nemotron_shortcut_t2` training sampler. Use the Python frontend when that sampler
-or custom video frame limits are needed. Encoded videos use the Rust frontend's
-existing FFmpeg/FFprobe decoder. No additional native SDK is required. Audio
-inputs are not supported.
-
 ## Offline Inference
 
 To input multi-modal data, follow this schema in [vllm.inputs.PromptType][]:
