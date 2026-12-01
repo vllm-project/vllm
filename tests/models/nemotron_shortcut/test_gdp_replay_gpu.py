@@ -11,6 +11,7 @@ prefill over the whole sequence. Needs FlashInfer with `gdp_conv_replay_decode`
 and `cake_gdp`.
 """
 
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -658,3 +659,51 @@ def test_commit_step_kernel_compiles_once_for_every_batch():
     ):
         step(batch, padded, ragged)
     assert _compiled_variants(_commit_step_kernel) == before
+
+
+def _compiled_replay_kernels() -> int | None:
+    """Kernels gdp_conv_replay has compiled so far, over every compile cache in
+    its package (fused, separate pair, conv, GDP), or None where this
+    FlashInfer keeps none."""
+    import flashinfer.gdp_conv_replay_kernels  # noqa: F401
+
+    caches = [
+        module._COMPILED
+        for name, module in list(sys.modules.items())
+        if name.startswith("flashinfer.gdp_conv_replay_kernels.")
+        and isinstance(getattr(module, "_COMPILED", None), dict)
+    ]
+    return sum(len(cache) for cache in caches) if caches else None
+
+
+def test_a_rebind_to_the_committed_prefix_compiles_nothing(forward_context):
+    """An extensible KV cache binds the pools at capacity for CUDA graph
+    capture, then rebinds the committed prefix, and the layer takes the new
+    views. gdp_conv_replay reads the pool's slot count at run time, so an eager
+    step on the smaller pool compiles nothing."""
+    from flashinfer.gdp_conv_replay_decode import gdp_conv_replay  # noqa: F401
+
+    mixer = _mixer(True, "model.layers.0.rebind_compiles_nothing")
+    capacity = _caches(True, 1 + 4 * BATCH)
+    mixer.kv_cache = capacity
+    assert mixer.gdp_replay_trackers is not None
+    mixer.gdp_replay_trackers.bind(mixer.kv_cache[0])
+    blocks = 1 + torch.arange(BATCH, dtype=torch.int32, device="cuda")
+    blocks = blocks.unsqueeze(1).repeat(1, TOKENS)
+    accepted = torch.ones(BATCH, dtype=torch.int32, device="cuda")
+    width = mixer.value_dim + mixer.conv_dim + 4 * mixer.num_heads
+
+    def step() -> None:
+        mixer._gdn_metadata = _returning(_metadata(blocks, accepted))
+        rows = torch.randn(BATCH * TOKENS, width, device="cuda").to(torch.bfloat16)
+        out = torch.zeros(BATCH * TOKENS, mixer.num_heads, 64, device="cuda")
+        mixer._forward_replay(rows, out.to(torch.bfloat16))
+
+    step()
+    compiled = _compiled_replay_kernels()
+    if compiled is None:
+        pytest.skip("this FlashInfer does not expose its compile caches")
+    mixer.kv_cache = tuple(pool[: 1 + BATCH] for pool in capacity)
+    step()
+    torch.cuda.synchronize()
+    assert _compiled_replay_kernels() == compiled

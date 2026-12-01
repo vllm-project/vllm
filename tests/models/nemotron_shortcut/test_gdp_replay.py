@@ -25,7 +25,6 @@ from vllm.models.nemotron_shortcut.nvidia.gdp import (
 from vllm.models.nemotron_shortcut.nvidia.gdp_replay import (
     FLUSH_MIN,
     GdpReplayTrackers,
-    is_prefix_view,
 )
 
 from .utils import make_config
@@ -120,19 +119,6 @@ def test_binding_sizes_the_trackers_and_keeps_captured_addresses():
     # Growing would drop the cursors live requests and captured graphs hold.
     with pytest.raises(RuntimeError, match="would drop them"):
         trackers.bind(torch.zeros(NUM_BLOCKS + 4, 8, 4))
-
-
-def test_a_prefix_view_shares_start_block_shape_and_strides():
-    pools = (torch.zeros(NUM_BLOCKS, 3, 4), torch.zeros(NUM_BLOCKS, 5))
-    committed = tuple(pool[: NUM_BLOCKS - 2] for pool in pools)
-    assert is_prefix_view(pools, committed)
-    assert is_prefix_view(pools, pools)
-
-    # More blocks, other storage, other strides, other block shape.
-    assert not is_prefix_view(committed, pools)
-    assert not is_prefix_view(pools, tuple(view.clone() for view in committed))
-    assert not is_prefix_view(pools, tuple(pool[::2] for pool in pools))
-    assert not is_prefix_view(pools, (pools[0].view(NUM_BLOCKS, 12)[:4], pools[1][:4]))
 
 
 def test_the_first_layer_to_see_a_steps_metadata_claims_it():
@@ -242,25 +228,22 @@ def _raw_pages(mixer: NemotronShortcutGDPMixer) -> torch.Tensor:
     return torch.zeros(NUM_BLOCKS, 1, 1, page, dtype=torch.int8)
 
 
-def test_a_committed_rebind_keeps_the_capacity_views(forward_context):
-    """The replay op compiles per pool shape, block count included. When an
-    extensible KV cache rebinds a committed prefix after graph capture, the
-    layer keeps the capacity views, so the op meets the shapes it compiled."""
-    mixer = _mixer(3, "model.layers.0.capacity_views")
+def test_a_rebind_takes_the_new_views(forward_context):
+    """An extensible KV cache binds the pools at capacity for CUDA graph
+    capture, then rebinds the committed prefix. The replay op reads the pool's
+    slot count at run time, so the layer takes the new views, and the trackers
+    keep their addresses."""
+    mixer = _mixer(3, "model.layers.0.rebind")
     raw = _raw_pages(mixer)
     _bind_raw(mixer, raw)
-    capacity = mixer.kv_cache
-    assert capacity[0].shape[0] == NUM_BLOCKS
+    assert mixer.kv_cache[0].shape[0] == NUM_BLOCKS
+    assert mixer.gdp_replay_trackers is not None
+    trackers = mixer.gdp_replay_trackers.trackers
 
     _bind_raw(mixer, raw[: NUM_BLOCKS - 2])
-    assert mixer.kv_cache is capacity
-
-    # A remap that moves the storage, as a defragmenting commit can, takes the
-    # new views.
-    moved = raw.clone()[: NUM_BLOCKS - 2]
-    _bind_raw(mixer, moved)
-    assert mixer.kv_cache[0].data_ptr() == moved.data_ptr()
     assert mixer.kv_cache[0].shape[0] == NUM_BLOCKS - 2
+    assert mixer.kv_cache[0].data_ptr() == raw.data_ptr()
+    assert mixer.gdp_replay_trackers.trackers is trackers
 
 
 def test_shared_replayssm_tracker_setup_skips_gdp_layers(forward_context):
