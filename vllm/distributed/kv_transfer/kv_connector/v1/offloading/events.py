@@ -40,6 +40,7 @@ from vllm.multimodal.utils import get_mm_features_in_window
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     generate_block_hash_extra_keys,
+    generate_lookahead_block_hash_extra_keys,
     maybe_convert_block_hash,
     resolve_block_hashes,
     to_event_extra_keys,
@@ -169,12 +170,18 @@ def _as_state_checkpoint(meta: _OffloadEventMetadata) -> _OffloadEventMetadata:
         meta.parent_block_hash = meta.block_hashes[-2]
     meta.block_hashes = meta.block_hashes[-1:]
     meta.extra_keys = meta.extra_keys[-1:]
+    if meta.lookahead_token_ids is not None:
+        meta.lookahead_token_ids = meta.lookahead_token_ids[-1:]
     meta.token_ids = ()
     return meta
 
 
 def _block_extra_keys(
-    req: Request | _RequestEventContext, start: int, end: int, block_size: int
+    req: Request | _RequestEventContext,
+    start: int,
+    end: int,
+    block_size: int,
+    num_hash_lookahead_tokens: int,
 ) -> tuple[tuple[Any, ...] | None, ...]:
     """Each block's hash extra keys, as the GPU block pool publishes them."""
     assert (end - start) % block_size == 0
@@ -187,9 +194,19 @@ def _block_extra_keys(
     if start > 0 and req.mm_features:
         mm_idx, _ = get_mm_features_in_window(req.mm_features, start, end)
     for block_start in range(start, end, block_size):
-        block_keys, mm_idx = generate_block_hash_extra_keys(
-            cast(Request, req), block_start, block_start + block_size, mm_idx
-        )
+        block_end = block_start + block_size
+        if num_hash_lookahead_tokens:
+            block_keys, mm_idx = generate_lookahead_block_hash_extra_keys(
+                cast(Request, req),
+                block_start,
+                block_end,
+                block_end + num_hash_lookahead_tokens,
+                mm_idx,
+            )
+        else:
+            block_keys, mm_idx = generate_block_hash_extra_keys(
+                cast(Request, req), block_start, block_end, mm_idx
+            )
         keys.append(block_keys)
     return tuple(keys)
 
@@ -421,7 +438,11 @@ class OffloadingEventsTracker:
             lora_id=lora_id,
             lora_name=lora_name,
             extra_keys=_block_extra_keys(
-                req, chunk_start, boundary_tokens, tokens_per_hash
+                req,
+                chunk_start,
+                boundary_tokens,
+                tokens_per_hash,
+                self.num_hash_lookahead_tokens,
             ),
             group_idx=group_config.group_idx,
             kv_cache_spec=group_config.kv_event_group_spec,
@@ -556,7 +577,11 @@ class OffloadingEventsTracker:
             lora_id=lora_id,
             lora_name=lora_name,
             extra_keys=_block_extra_keys(
-                req, tok_start, tok_end, group_config.tokens_per_block
+                req,
+                tok_start,
+                tok_end,
+                group_config.tokens_per_block,
+                self.num_hash_lookahead_tokens,
             ),
             group_idx=group_config.group_idx,
             kv_cache_spec=group_config.kv_event_group_spec,

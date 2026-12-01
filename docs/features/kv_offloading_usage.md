@@ -193,9 +193,11 @@ Files are named by block content hash, so blocks written by an earlier run or by
 Self-describing `BlockStored.extra_keys` contains one entry per announced hash,
 using the GPU event format: LoRA names, multimodal identifiers and relative
 offsets, the cache salt on the first block, and prompt-embedding digests.
-These fields remain available when an asynchronous store completes after its
-request is released. Recurrent checkpoints carry only the final block's extra
-keys. Placeholder events have no token, parent-chain, or namespace metadata;
+With lookahead hashing enabled, multimodal offsets and prompt-embedding
+digests cover the same lookahead window as GPU events. These fields remain
+available when an asynchronous store completes after its request is released.
+Recurrent checkpoints carry only the final block's extra keys and lookahead
+tokens. Placeholder events have no token, parent-chain, or namespace metadata;
 consumers that need salted namespaces must enable `self_describing_kv_events`
 and ignore placeholder stores (including unsupported windowed groups).
 

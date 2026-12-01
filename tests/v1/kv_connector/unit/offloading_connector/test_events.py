@@ -32,7 +32,14 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
 )
 from vllm.lora.request import LoRARequest
 from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
-from vllm.v1.core.kv_cache_utils import BlockHash, maybe_convert_block_hash
+from vllm.utils.hashing import sha256
+from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.kv_cache_utils import (
+    BlockHash,
+    get_request_block_hasher,
+    init_none_hash,
+    maybe_convert_block_hash,
+)
 from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
     MambaManager,
@@ -1808,33 +1815,91 @@ def test_tier_without_backpressure_stays_unconfigured():
 
 
 @pytest.mark.parametrize("partial", [False, True])
+@pytest.mark.parametrize("mamba", [False, True])
+@pytest.mark.parametrize("source", ["multimodal", "embeddings"])
 @pytest.mark.cpu_test
-def test_events_preserve_lookahead_tokens(partial):
-    from vllm import SamplingParams
-    from vllm.utils.hashing import sha256
-    from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
-    from vllm.v1.request import Request
-
+def test_lookahead_events_match_gpu(partial, mamba, source):
+    """Each announced hash carries the GPU event's lookahead and extra keys."""
     init_none_hash(sha256)
+    lookahead = 5
     tracker = _tracker()
-    tracker.num_hash_lookahead_tokens = 5
+    tracker.num_hash_lookahead_tokens = lookahead
+    block_size, hash_size = 8, 4
+    group = _group_config(
+        block_size=block_size,
+        blocks_per_chunk=2,
+        tokens_per_hash=hash_size,
+        mamba=mamba,
+    )
+    end = 12 if partial else 16
+    step = hash_size if partial else block_size
+    token_ids = list(range(21))
     req = Request(
         "lookahead",
-        list(range(21)),
+        token_ids,
         SamplingParams(max_tokens=1),
         None,
-        block_hasher=get_request_block_hasher(4, sha256, 5),
+        # Starts in the first block's lookahead and belongs to the next block too.
+        mm_features=[
+            MultiModalFeatureSpec(
+                None,
+                "image",
+                f"image-{offset}",
+                PlaceholderRange(offset=offset, length=1),
+            )
+            for offset in (step, end)
+        ]
+        if source == "multimodal"
+        else None,
+        prompt_embeds=torch.arange(42, dtype=torch.float32).reshape(21, 2)
+        if source == "embeddings"
+        else None,
+        block_hasher=get_request_block_hasher(hash_size, sha256, lookahead),
     )
-    group = _group_config(block_size=8, blocks_per_chunk=2, tokens_per_hash=4)
-    end = 12 if partial else 16
-    key = make_offload_key(req.block_hashes[end // 4 - 1], 0)
+    pool = BlockPool(
+        num_gpu_blocks=8,
+        enable_caching=True,
+        hash_block_size=hash_size,
+        enable_kv_cache_events=True,
+        num_hash_lookahead_tokens=lookahead,
+    )
+    blocks = pool.get_new_blocks(end // step)
+    checkpoint_hash = req.block_hashes[end // hash_size - 1]
+    key = make_offload_key(checkpoint_hash, 0)
     if partial:
+        for boundary, block in zip(range(step, end + 1, step), blocks):
+            pool.cache_partial_block(req, block, boundary, 0, block_size)
         tracker.record_partial_store(req, group, end, key)
+        raw_event = _stored_event([key])
     else:
-        tracker.record_store(req, group, 0, key)
-    [event] = tracker.take_events([_stored_event([key])])
-    step = 4 if partial else 8
-    assert event.token_ids == list(range(end))
-    assert event.lookahead_token_ids == [
-        list(range(i, i + 5)) for i in range(step, end + 1, step)
+        pool.cache_full_blocks(req, blocks, 0, len(blocks), block_size, 0)
+        context = ReqContext(req_id=req.request_id)
+        tracker.on_new_request(context, req, (group,))
+        context.set_offload_key_position(key, end)
+        raw_event = OffloadingEvent(
+            keys=[key], medium=Medium.CPU, removed=False, req_context=context
+        )
+    del req
+    [cpu_event] = tracker.take_events([raw_event])
+    expected = {}
+    for event in pool.take_events():
+        assert isinstance(event, BlockStored)
+        assert event.extra_keys is not None and event.lookahead_token_ids is not None
+        expected.update(
+            zip(
+                event.block_hashes,
+                zip(event.extra_keys, event.lookahead_token_ids, strict=True),
+                strict=True,
+            )
+        )
+    assert isinstance(cpu_event, BlockStored)
+    assert cpu_event.block_hashes == (
+        [_wire_hash(checkpoint_hash)] if mamba else list(expected)
+    )
+    assert cpu_event.token_ids == ([] if mamba else token_ids[:end])
+    assert cpu_event.extra_keys == [
+        expected[block_hash][0] for block_hash in cpu_event.block_hashes
+    ]
+    assert cpu_event.lookahead_token_ids == [
+        expected[block_hash][1] for block_hash in cpu_event.block_hashes
     ]
