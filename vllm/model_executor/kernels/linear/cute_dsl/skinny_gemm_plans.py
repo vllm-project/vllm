@@ -113,6 +113,15 @@ SM121_SKINNY_GEMM_PLANS: dict[tuple[int, int], SkinnyGemmPlan] = {
     (151936, 5120): {
         1: SkinnyGemmConfig(1, 256, 1, vector_width=4, static_k=5120),
     },
+    # Qwen3.5-9B LM head. Qwen3.5-4B and smaller tie the LM head to the input
+    # embeddings, which do not take the skinny GEMM, so they have no entries.
+    (248320, 4096): {
+        1: SkinnyGemmConfig(1, 256, 1, static_k=4096),
+    },
+    # Qwen3.5/3.6/3.8-27B LM head.
+    (248320, 5120): {
+        1: SkinnyGemmConfig(1, 256, 1, k_unroll=4, vector_width=4, static_k=5120),
+    },
 }
 
 # B200 and B300. Every entry beats cuBLAS under CUDA graph replay on both GPUs: by at
