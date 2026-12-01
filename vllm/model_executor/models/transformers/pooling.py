@@ -158,7 +158,7 @@ class RetrievalProcessor(MultiModalProcessor):
 
 class RetrievalMixin(SupportsLateInteraction, VllmModelForPooling, Base):
     """Late interaction models that project every hidden state of the VLM they wrap,
-    such as ColPali and ColQwen2. `self.model` is that VLM."""
+    such as ColQwen2. `self.model` is that VLM."""
 
     def __init__(self, *, vllm_config: "VllmConfig", prefix: str = ""):
         model_config = vllm_config.model_config
@@ -199,8 +199,12 @@ class RetrievalMixin(SupportsLateInteraction, VllmModelForPooling, Base):
         self.init_parameters(projector, dtype=self.model_config.head_dtype)
 
         # The VLM's own renamings expect names without the prefix it is saved under
-        conversions = get_checkpoint_conversion_mapping(config.model_type) or []
-        renamings = [c for c in conversions if isinstance(c, WeightRenaming)]
+        renamings = get_checkpoint_conversion_mapping(config.model_type) or []
+        if not all(isinstance(renaming, WeightRenaming) for renaming in renamings):
+            raise ValueError(
+                f"Transformers modeling backend only supports renamings for "
+                f"{type(retrieval_model).__name__}, but found {renamings}."
+            )
         renamings.append(WeightRenaming(rf"^{vlm_prefix}\.", ""))
         mapper = self.hf_to_vllm_mapper
         renamings.extend(mapper.orig_to_new_renaming)
