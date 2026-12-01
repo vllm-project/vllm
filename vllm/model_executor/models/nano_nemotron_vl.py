@@ -16,6 +16,7 @@ from typing import Annotated, Literal, TypeAlias, TypedDict, cast
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from transformers import BatchFeature, PreTrainedConfig
 
 from vllm import envs
@@ -1025,15 +1026,18 @@ class NemotronH_Nano_VL_V2(
             vision_projection_hidden_size = config.projector_hidden_size
             llm_hidden_size = config.text_config.hidden_size
 
-            # Match the HF vision projector for checkpoints trained with MTP.
-            self.vision_final_layernorm = (
+            # FP32 affine matches Megatron/HF scoring. Enable after weights load.
+            self.vision_final_layernorm: nn.LayerNorm | None = (
                 nn.LayerNorm(
                     vit_hidden_size,
                     eps=getattr(vision_config, "layer_norm_eps", 1e-6),
-                ).to(llm_dtype)
+                    dtype=torch.float32,
+                )
                 if (getattr(config.text_config, "num_nextn_predict_layers", 0) or 0) > 0
                 else None
             )
+            self._loaded_vision_final_layernorm_params: set[str] = set()
+            self._vision_final_layernorm_enabled = False
 
             mlp1 = nn.Sequential(
                 RMSNorm(
@@ -1143,15 +1147,25 @@ class NemotronH_Nano_VL_V2(
         h, w = (int(x) for x in size)
         return cvcuda_bicubic_resize(frames, (h, w), self.input_norm.weight.device)
 
+    def _apply_vision_final_layernorm(self, vit_embeds: torch.Tensor) -> torch.Tensor:
+        if not self._vision_final_layernorm_enabled:
+            return vit_embeds
+        assert self.vision_final_layernorm is not None
+        ln = self.vision_final_layernorm
+        weight = ln.weight.float() if ln.weight is not None else None
+        bias = ln.bias.float() if ln.bias is not None else None
+        return F.layer_norm(
+            vit_embeds.float(), ln.normalized_shape, weight, bias, ln.eps
+        )
+
     def extract_feature_dynamic(
         self, pixel_values: torch.Tensor, imgs_sizes: list[tuple[int, int]]
     ):
         """Dynamic resolution extract_feature for images."""
         pixel_values = self._normalize_pixel_values(pixel_values)
         _, vit_embeds = self.vision_model(pixel_values, imgs_sizes=imgs_sizes)
+        vit_embeds = self._apply_vision_final_layernorm(vit_embeds)
         vit_embeds = vit_embeds.to(dtype=torch.bfloat16)
-        if self.vision_final_layernorm is not None:
-            vit_embeds = self.vision_final_layernorm(vit_embeds)
         vit_embeds = self.pixel_shuffle_dynamic_res(vit_embeds, imgs_sizes=imgs_sizes)
         vit_embeds = self.mlp1(vit_embeds)
         return vit_embeds
@@ -1184,9 +1198,8 @@ class NemotronH_Nano_VL_V2(
                 _, vit_embeds = self.vision_model(chunk, num_frames=chunk.shape[0])
             else:
                 _, vit_embeds = self.vision_model(chunk)
+            vit_embeds = self._apply_vision_final_layernorm(vit_embeds)
             vit_embeds = vit_embeds.to(dtype=torch.bfloat16)
-            if self.vision_final_layernorm is not None:
-                vit_embeds = self.vision_final_layernorm(vit_embeds)
             vit_embeds = vit_embeds.reshape(
                 vit_embeds.shape[0], H_patches, W_patches, -1
             )
@@ -1711,20 +1724,21 @@ class NemotronH_Nano_VL_V2(
         def is_sound_weights(name: str) -> bool:
             return name.startswith("sound")
 
-        vision_norm_prefix = "vision_projector.vision_final_layernorm."
-
-        def is_vision_norm_weights(name: str) -> bool:
-            return name.startswith(vision_norm_prefix)
+        def get_vision_norm_param_name(name: str) -> str | None:
+            prefix = "vision_final_layernorm."
+            name = name.removeprefix("vision_projector.")
+            return name.removeprefix(prefix) if name.startswith(prefix) else None
 
         # LLM weights (the bulk of the model) are streamed lazily through a
         # generator so each tensor is copied into its parameter before the
         # iterator advances, avoiding stale-reference corruption with
-        # reusable-buffer streamers. The smaller mm components (mlp1, vision,
-        # sound) are detach+cloned on append so they are independent of any
-        # reusable buffer the streamer may use, then loaded after the LLM.
+        # reusable-buffer streamers. The smaller mm components are detached and
+        # cloned on append so they are independent of the streamer's reusable
+        # buffer, then loaded after the LLM.
         adapter_weights: list[tuple[str, torch.Tensor]] = []
         vision_weights: list[tuple[str, torch.Tensor]] = []
         sound_weights: list[tuple[str, torch.Tensor]] = []
+        vision_norm_weights: list[tuple[str, torch.Tensor]] = []
 
         def llm_weights_gen():
             for name, w in weights:
@@ -1749,15 +1763,17 @@ class NemotronH_Nano_VL_V2(
                         continue
                     assert self.sound_encoder is not None
                     sound_weights.append((name, w.detach().clone()))
-                elif is_vision_norm_weights(name):
+                elif (param_name := get_vision_norm_param_name(name)) is not None:
                     if not load_multimodal_weights:
                         continue
-                    param_name = name.removeprefix(vision_norm_prefix)
-                    assert param_name in vision_norm_params, (
-                        f"Unexpected vision LayerNorm weight: {name}"
-                    )
-                    with torch.no_grad():
-                        default_weight_loader(vision_norm_params[param_name], w)
+                    if self.vision_final_layernorm is None:
+                        raise ValueError(
+                            f"Cannot load {name}: model config did not construct "
+                            "vision_final_layernorm"
+                        )
+                    if param_name not in vision_norm_params:
+                        raise ValueError(f"Unexpected vision LayerNorm weight: {name}")
+                    vision_norm_weights.append((param_name, w.detach().clone()))
 
         # Fully drain the generator so every mm tensor is buffered, even if
         # the LLM loader stops iterating early.
@@ -1775,6 +1791,14 @@ class NemotronH_Nano_VL_V2(
             self.vision_model.load_weights(vision_weights)
             if self.sound_encoder is not None and len(sound_weights) > 0:
                 self.sound_encoder.load_weights(sound_weights)
+            if vision_norm_weights:
+                loaded_params = self._loaded_vision_final_layernorm_params
+                with torch.no_grad():
+                    for param_name, w in vision_norm_weights:
+                        default_weight_loader(vision_norm_params[param_name], w)
+                        loaded_params.add(param_name)
+                if loaded_params >= vision_norm_params.keys():
+                    self._vision_final_layernorm_enabled = True
 
     def get_vit_model_from_radio_config(self, hf_config):
         hf_config_vision = hf_config.vision_config

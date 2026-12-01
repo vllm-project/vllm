@@ -967,6 +967,7 @@ class _VisionModel:
         self.loaded_weights = list(weights)
 
 
+@pytest.mark.core_model
 def test_nano_nemotron_vl_skips_multimodal_weights_in_text_only_mode():
     model = _uninitialized_model()
     language_model = _LanguageModel()
@@ -984,6 +985,8 @@ def test_nano_nemotron_vl_skips_multimodal_weights_in_text_only_mode():
             ("mlp1.0.weight", torch.empty(0)),
             ("vision_model.radio_model.encoder.weight", torch.empty(0)),
             ("sound_encoder.encoder.weight", torch.empty(0)),
+            ("vision_final_layernorm.weight", torch.empty(0)),
+            ("vision_final_layernorm.bias", torch.empty(0)),
             ("vision_projector.vision_final_layernorm.weight", torch.empty(0)),
             ("vision_projector.vision_final_layernorm.bias", torch.empty(0)),
         ]
@@ -1036,7 +1039,13 @@ def test_nano_nemotron_vl_requires_sound_encoder_for_sound_weights():
         model.load_weights([("sound_encoder.encoder.weight", torch.empty(0))])
 
 
-def _vision_norm_model(use_layernorm=True):
+_VISION_NORM_PREFIXES = (
+    "vision_final_layernorm",
+    "vision_projector.vision_final_layernorm",
+)
+
+
+def _vision_norm_model(use_layernorm: bool = True) -> NemotronH_Nano_VL_V2:
     model = _uninitialized_model()
     torch.nn.Module.__init__(model)
     model.model_config = _ImageOnlyModelConfig()
@@ -1046,8 +1055,10 @@ def _vision_norm_model(use_layernorm=True):
     model.input_norm = None
     model.mlp1 = torch.nn.Identity()
     model.vision_final_layernorm = (
-        torch.nn.LayerNorm(4, eps=1e-6, dtype=torch.bfloat16) if use_layernorm else None
+        torch.nn.LayerNorm(4, eps=1e-6, dtype=torch.float32) if use_layernorm else None
     )
+    model._loaded_vision_final_layernorm_params = set()
+    model._vision_final_layernorm_enabled = False
     model.patch_size = 2
     model.downsample_ratio = 0.5
     model.ps_version = "v2"
@@ -1055,38 +1066,162 @@ def _vision_norm_model(use_layernorm=True):
     return model
 
 
+@pytest.fixture
+def vision_features() -> torch.Tensor:
+    # The patch offsets remain distinct in BF16, but each patch loses its variance.
+    offsets = 1024 + torch.arange(4, dtype=torch.float32).reshape(1, 4, 1) * 8
+    variation = torch.arange(16, dtype=torch.float32).reshape(1, 4, 4).remainder(7) / 8
+    return offsets + variation
+
+
+def _extract_vision_features(
+    model: NemotronH_Nano_VL_V2, features: torch.Tensor, mode: str
+) -> torch.Tensor:
+    with patch.object(model, "vision_model", return_value=(None, features)):
+        if mode == "dynamic":
+            return model.extract_feature_dynamic(
+                torch.zeros(1, 4, 12), imgs_sizes=[(4, 4)]
+            )
+        pixels = torch.zeros(2 if mode == "video" else 1, 3, 4, 4)
+        return model.extract_feature(pixels, num_frames=2 if mode == "video" else None)
+
+
+@pytest.mark.core_model
 @pytest.mark.parametrize("mode", ["image", "dynamic", "video"])
-@pytest.mark.parametrize("use_layernorm", [True, False])
+@pytest.mark.parametrize("prefix", _VISION_NORM_PREFIXES)
+@pytest.mark.parametrize(
+    "split_first",
+    [None, "weight", "bias"],
+    ids=["single-load", "weight-first", "bias-first"],
+)
 def test_vision_layernorm_is_loaded_and_applied_before_pixel_shuffle(
-    mode, use_layernorm
+    mode: str, prefix: str, split_first: str | None, vision_features: torch.Tensor
 ):
-    model = _vision_norm_model(use_layernorm)
+    model = _vision_norm_model()
     weight = torch.tensor([2.0, 3.0, 4.0, 5.0], dtype=torch.bfloat16)
     bias = torch.tensor([0.5, -0.5, 1.0, -1.0], dtype=torch.bfloat16)
+    weights = {"weight": weight, "bias": bias}
+    if split_first is not None:
+        model.load_weights([(f"{prefix}.{split_first}", weights.pop(split_first))])
+        assert not model._vision_final_layernorm_enabled
+        assert model._loaded_vision_final_layernorm_params == {split_first}
+        output = _extract_vision_features(model, vision_features, mode)
+        expected = vision_features.reshape(1, 1, 16).to(torch.bfloat16)
+        torch.testing.assert_close(output, expected, rtol=0, atol=0)
+    model.load_weights((f"{prefix}.{name}", value) for name, value in weights.items())
+
+    normalized = torch.nn.functional.layer_norm(
+        vision_features, (4,), weight.float(), bias.float(), eps=1e-6
+    )
+    expected = normalized.reshape(1, 1, 16).to(torch.bfloat16)
+    bf16_first = torch.nn.functional.layer_norm(
+        vision_features.to(torch.bfloat16), (4,), weight, bias, eps=1e-6
+    )
+    assert not torch.equal(expected, bf16_first.reshape(1, 1, 16))
+    output = _extract_vision_features(model, vision_features, mode)
+    torch.testing.assert_close(output, expected, rtol=0, atol=0)
+    assert model._vision_final_layernorm_enabled
+
+
+@pytest.mark.core_model
+@pytest.mark.parametrize("mode", ["image", "dynamic", "video"])
+@pytest.mark.parametrize("use_layernorm", [True, False])
+def test_vision_layernorm_is_bypassed_without_checkpoint_weights(
+    mode: str, use_layernorm: bool, vision_features: torch.Tensor
+):
+    model = _vision_norm_model(use_layernorm)
+    expected = vision_features.reshape(1, 1, 16).to(torch.bfloat16)
+
+    assert not model._vision_final_layernorm_enabled
+    output = _extract_vision_features(model, vision_features, mode)
+    torch.testing.assert_close(output, expected, rtol=0, atol=0)
+
+    model.load_weights([])
+    assert not model._vision_final_layernorm_enabled
+    output = _extract_vision_features(model, vision_features, mode)
+    torch.testing.assert_close(output, expected, rtol=0, atol=0)
+
+
+@pytest.mark.core_model
+@pytest.mark.parametrize("prefix", _VISION_NORM_PREFIXES)
+def test_vision_layernorm_rejects_checkpoint_weights_without_module(prefix: str):
+    model = _vision_norm_model(use_layernorm=False)
+    name = f"{prefix}.weight"
+    with pytest.raises(ValueError) as exc_info:
+        model.load_weights([(name, torch.ones(4))])
+    assert str(exc_info.value) == (
+        f"Cannot load {name}: model config did not construct vision_final_layernorm"
+    )
+
+
+@pytest.mark.core_model
+@pytest.mark.parametrize("prefix", _VISION_NORM_PREFIXES)
+def test_vision_layernorm_rejects_unknown_checkpoint_parameter(prefix: str):
+    model = _vision_norm_model()
+    name = f"{prefix}.running_mean"
+    with pytest.raises(ValueError) as exc_info:
+        model.load_weights([(name, torch.zeros(4))])
+    assert str(exc_info.value) == f"Unexpected vision LayerNorm weight: {name}"
+
+
+@pytest.mark.core_model
+def test_vision_layernorm_failed_load_leaves_gate_and_params_unchanged(
+    vision_features: torch.Tensor,
+):
+    model = _vision_norm_model()
+    ln = model.vision_final_layernorm
+    assert ln is not None and ln.bias is not None
+    weights = [
+        ("vision_final_layernorm.weight", torch.full((4,), 2.0)),
+        ("vision_final_layernorm.bias", torch.ones(4)),
+    ]
+    unknown = ("vision_final_layernorm.running_mean", torch.zeros(4))
+
+    with pytest.raises(ValueError, match="Unexpected vision LayerNorm weight"):
+        model.load_weights([*weights, unknown])
+    assert not model._vision_final_layernorm_enabled
+    assert model._loaded_vision_final_layernorm_params == set()
+    torch.testing.assert_close(ln.weight, torch.ones(4), rtol=0, atol=0)
+    torch.testing.assert_close(ln.bias, torch.zeros(4), rtol=0, atol=0)
+    output = _extract_vision_features(model, vision_features, "image")
+    expected = vision_features.reshape(1, 1, 16).to(torch.bfloat16)
+    torch.testing.assert_close(output, expected, rtol=0, atol=0)
+
+    model.load_weights(weights)
+    assert model._vision_final_layernorm_enabled
+    bias_before = ln.bias.detach().clone()
+    output_before = _extract_vision_features(model, vision_features, "image")
+    with pytest.raises(ValueError, match="Unexpected vision LayerNorm weight"):
+        model.load_weights([("vision_final_layernorm.bias", torch.zeros(4)), unknown])
+    assert model._vision_final_layernorm_enabled
+    assert model._loaded_vision_final_layernorm_params == {"weight", "bias"}
+    torch.testing.assert_close(ln.bias, bias_before, rtol=0, atol=0)
+    output = _extract_vision_features(model, vision_features, "image")
+    torch.testing.assert_close(output, output_before, rtol=0, atol=0)
+
+
+@pytest.mark.core_model
+@pytest.mark.parametrize("mode", ["image", "dynamic"])
+def test_vision_layernorm_handles_cast_module_and_fp16_features(mode: str):
+    model = _vision_norm_model()
+    weight = torch.ones(4)
+    # Put the positive outputs just above the BF16 midpoint at 1 + 1/256.
+    bias = torch.full((4,), 17 / 4096)
     model.load_weights(
         [
-            ("vision_projector.vision_final_layernorm.weight", weight),
-            ("vision_projector.vision_final_layernorm.bias", bias),
+            ("vision_final_layernorm.weight", weight),
+            ("vision_final_layernorm.bias", bias),
         ]
-        if use_layernorm
-        else []
     )
-    features = torch.arange(16, dtype=torch.bfloat16).reshape(1, 4, 4)
-    expected = (
-        torch.nn.functional.layer_norm(features, (4,), weight, bias, eps=1e-6)
-        if use_layernorm
-        else features
-    )
-    expected = model.pixel_shuffle(expected.reshape(1, 2, 2, 4)).reshape(1, 1, 16)
-    model.vision_model = lambda *args, **kwargs: (None, features)
-    pixels = torch.zeros(2 if mode == "video" else 1, 3, 4, 4)
-    if mode == "dynamic":
-        output = model.extract_feature_dynamic(pixels, imgs_sizes=[(4, 4)])
-    else:
-        output = model.extract_feature(
-            pixels, num_frames=2 if mode == "video" else None
-        )
-    torch.testing.assert_close(output, expected)
+    model.to(torch.bfloat16)
+    features = torch.tensor([-1, 1, -1, 1], dtype=torch.float16).repeat(1, 4, 1)
+    normalized = torch.nn.functional.layer_norm(
+        features.float(), (4,), weight, bias, eps=1e-6
+    ).reshape(1, 1, 16)
+    expected = normalized.to(torch.bfloat16)
+    assert not torch.equal(expected, normalized.to(torch.float16).to(torch.bfloat16))
+    output = _extract_vision_features(model, features, mode)
+    torch.testing.assert_close(output, expected, rtol=0, atol=0)
 
 
 def _make_mm_items_with_video_bytes(
