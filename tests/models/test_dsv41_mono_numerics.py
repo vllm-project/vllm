@@ -996,9 +996,10 @@ def _check_largestep_hook(rank: int, tp: int, device, rows: int, image: bool) ->
     )
     # The reference's weights, read before vLLM converts them at load.
     e, sh = moe.experts.routed_experts, moe.shared_experts
+    assert sh is not None
     u8 = torch.uint8
-    plain = [t.data.view(u8).clone() for t in (
-        e.w13_weight, e.w13_weight_scale, e.w2_weight, e.w2_weight_scale)]  # fmt: skip
+    w13, w13_s, w2, w2_s = (t.data.view(u8).clone() for t in (
+        e.w13_weight, e.w13_weight_scale, e.w2_weight, e.w2_weight_scale))  # fmt: skip
     gate_w = moe.gate.weight.data.double().clone()
     bias = moe.gate.e_score_correction_bias.data.double().clone()
     s_gu = R.dequant_fp8_blocks(
@@ -1054,9 +1055,9 @@ def _check_largestep_hook(rank: int, tp: int, device, rows: int, image: bool) ->
         f"router and float64 reference pick different experts in "
         f"{int((~same & sure).sum())} rows that are not ties"
     )
-    part = R.routed_fp64(x, *plain, ref_ids, ref_w, inter) + R.shared_fp64(
-        x, s_gu, s_dn
-    )
+    part = R.routed_fp64(
+        x, w13, w13_s, w2, w2_s, ref_ids, ref_w, inter
+    ) + R.shared_fp64(x, s_gu, s_dn)
     # The all-reduce runs in float32: summing 4 or 8 parts adds about 1e-7.
     ref = tensor_model_parallel_all_reduce(part.float()).double()
     assert torch.isfinite(block).all() and torch.isfinite(stock).all()
@@ -1068,7 +1069,7 @@ def _check_largestep_hook(rank: int, tp: int, device, rows: int, image: bool) ->
         # reference, 3.9e-3 against the text-bias one. Stock is checked
         # against the text-bias routing, the block against bias_vl's.
         t_ids, t_w, _ = R.route_fp64(x, gate_w, bias.expand(rows, -1), scale)
-        part_t = R.routed_fp64(x, *plain, t_ids, t_w, inter)
+        part_t = R.routed_fp64(x, w13, w13_s, w2, w2_s, t_ids, t_w, inter)
         part_t = part_t + R.shared_fp64(x, s_gu, s_dn)
         ref_t = tensor_model_parallel_all_reduce(part_t.float()).double()
         err_stock = _rel(stock, ref_t)
