@@ -10,8 +10,10 @@ from collections.abc import AsyncGenerator
 from unittest.mock import MagicMock
 
 import numpy as np
+import pybase64
 import pytest
 from fastapi.responses import JSONResponse
+from pydantic import ValidationError
 
 from tests.entrypoints.scale_out.token_in_token_out.test_generate_stream import (
     MODEL_NAME,
@@ -23,11 +25,17 @@ from vllm.entrypoints.generate.base.protocol import RequestResponseMetadata
 from vllm.entrypoints.scale_out.token_in_token_out import logprobs_render
 from vllm.entrypoints.scale_out.token_in_token_out import serving as serving_mod
 from vllm.entrypoints.scale_out.token_in_token_out.protocol import (
+    GenerateLogProbs,
     GenerateRequest,
     GenerateResponseBase,
+    GenerateTokensChoice,
+    GenerateTokensResponse,
+    PackedTopK,
     RenderedGenerateResponse,
 )
-from vllm.logprobs import Logprob, create_sample_logprobs
+from vllm.entrypoints.serve.engine.protocol import UsageInfo
+from vllm.exceptions import GenerationError
+from vllm.logprobs import FlatLogprobs, Logprob, create_sample_logprobs
 from vllm.outputs import CompletionOutput, RequestOutput
 from vllm.sampling_params import SamplingParams
 from vllm.v1.engine.logprobs import LogprobsProcessor
@@ -82,13 +90,14 @@ def _final(outputs, finish_reason="length"):
     )
 
 
-def _body(serving, k, outputs, finish_reason="length"):
+def _body(serving, k, outputs, finish_reason="length", **request_fields):
     """The response body as the router sends it, and whether it was
     rendered from the rows."""
     request = GenerateRequest(
         token_ids=[1, 2, 3],
         sampling_params=SamplingParams(max_tokens=10, logprobs=k),
         model=MODEL_NAME,
+        **request_fields,
     )
 
     async def results():
@@ -381,3 +390,74 @@ async def test_large_renders_run_one_at_a_time(monkeypatch):
         ("start", 41),
         ("end", 41),
     ]
+
+
+@pytest.mark.parametrize("k", [1, 5])
+@pytest.mark.parametrize("n", [0, 1, 300])
+def test_packed_top_k_bytes_equal_the_pydantic_dump(k, n):
+    """`{content: null, top_k}` with the raw slots 1..k, byte-identical to
+    JSONResponse of the same values."""
+    serving = _build_serving_tokens(_mock_engine())
+    ids, lps, ranks = _rows(max(n, 1), k + 1, seed=n + k)
+    ids, lps, ranks = ids[:n], lps[:n], ranks[:n]
+    if n:
+        lps[n // 2 :: 7, 1] = np.nan
+    stored = _stored(k, (ids, lps, ranks), flat=True) if n else FlatLogprobs()
+    tokens = ids[:, 0].tolist()
+    body, rendered = _body(serving, k, [(tokens, stored)], packed_top_k_logprobs=True)
+
+    top_k = PackedTopK(
+        num_positions=n,
+        k=k,
+        token_ids=pybase64.b64encode(ids[:, 1:].astype("<i4").tobytes()).decode(),
+        logprobs=pybase64.b64encode(lps[:, 1:].astype("<f4").tobytes()).decode(),
+    )
+    expected = GenerateTokensResponse(
+        request_id="r",
+        created=1700000000,
+        model=MODEL_NAME,
+        usage=UsageInfo(prompt_tokens=3, completion_tokens=n, total_tokens=n + 3),
+        choices=[
+            GenerateTokensChoice(
+                index=0,
+                finish_reason="length",
+                token_ids=tokens,
+                logprobs=GenerateLogProbs(top_k=top_k),
+            )
+        ],
+    )
+    assert rendered and body == JSONResponse(content=expected.model_dump()).body
+
+
+def test_packed_top_k_rows_of_other_width_fail():
+    """Rows that do not fit `N x (k + 1)` fail the request (500)."""
+    serving = _build_serving_tokens(_mock_engine())
+    rows = _rows(4, 3)
+    with pytest.raises(GenerationError):
+        _body(
+            serving,
+            1,
+            [(rows[0][:, 0].tolist(), _stored(3, rows, flat=True))],
+            packed_top_k_logprobs=True,
+        )
+
+
+@pytest.mark.parametrize(
+    "fields,message",
+    [
+        ({"stream": True}, "stream"),
+        ({"output_mode": "text"}, "output_mode"),
+        ({"sampling_params": {"max_tokens": 1}}, "got None"),
+        ({"sampling_params": {"logprobs": 0}}, "got 0"),
+        ({"sampling_params": {"logprobs": -1}}, "got -1"),
+    ],
+)
+def test_packed_top_k_logprobs_invalid_requests(fields, message):
+    body = {
+        "token_ids": [1],
+        "sampling_params": {"max_tokens": 1, "logprobs": 2},
+        "packed_top_k_logprobs": True,
+        **fields,
+    }
+    with pytest.raises(ValidationError, match=message):
+        GenerateRequest.model_validate(body)

@@ -352,6 +352,12 @@ class GenerateRequest(BaseModel):
         ),
     )
 
+    packed_top_k_logprobs: bool | None = None
+    """Return the top-k candidates of each generated position as the packed
+    `logprobs.top_k` block (see `PackedTopK`) with `logprobs.content` null.
+    Non-streaming, `output_mode="tokens"` and `sampling_params.logprobs >= 1`
+    only."""
+
     output_mode: OutputMode = Field(
         default="tokens",
         description=(
@@ -480,6 +486,22 @@ class GenerateRequest(BaseModel):
         return self
 
     @model_validator(mode="after")
+    def _check_packed_top_k_logprobs(self) -> "GenerateRequest":
+        if not self.packed_top_k_logprobs:
+            return self
+        if self.stream:
+            raise ValueError("packed_top_k_logprobs is not supported with stream=true")
+        if self.output_mode != "tokens":
+            raise ValueError("packed_top_k_logprobs requires output_mode='tokens'")
+        logprobs = self.sampling_params.logprobs
+        if logprobs is None or logprobs < 1:
+            raise ValueError(
+                "packed_top_k_logprobs requires sampling_params.logprobs >= 1, "
+                f"got {logprobs}"
+            )
+        return self
+
+    @model_validator(mode="after")
     def _validate_multimodal_feature_bounds(self) -> "GenerateRequest":
         if self.features is None:
             return self
@@ -548,6 +570,17 @@ class GenerateLogProbsContent(GenerateLogProb):
     top_logprobs: list[GenerateLogProb] = []
 
 
+class PackedTopK(BaseModel):
+    """The top-k candidates of every generated position, in engine rank order
+    and without the sampled token: `token_ids` and `logprobs` are base64 of
+    `num_positions x k` row-major little-endian int32 / raw float32."""
+
+    num_positions: int
+    k: int
+    token_ids: str
+    logprobs: str
+
+
 class GenerateLogProbs(BaseModel):
     """Output logprobs for one choice.
 
@@ -555,6 +588,9 @@ class GenerateLogProbs(BaseModel):
     """
 
     content: list[GenerateLogProbsContent] | None = None
+    top_k: PackedTopK | None = Field(default=None, exclude_if=lambda v: v is None)
+    """Set, with `content` null, only for `packed_top_k_logprobs` requests;
+    omitted from the output otherwise."""
 
 
 class GenerateChoiceBase(BaseModel):
