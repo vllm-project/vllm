@@ -30,6 +30,21 @@ class FaultToleranceConfig:
     queued requests even when the policy is 'recompute'.
     """
 
+    expert_reload_source: Literal["disk", "host_shadow"] = "disk"
+    """Where surviving ranks reload reassigned experts during scale_down.
+    'disk': reload affected MoE layers from checkpoint storage (default).
+    'host_shadow': mirror finalized runtime `model.expert_weights` into pinned
+    host RAM at startup (0 GiB steady-state GPU HBM) and restore reassigned
+    slots via H2D DMA and surviving-peer P2P, falling back to 'disk' for any
+    uncovered expert. Currently applies when `tensor_parallel_size == 1`.
+    """
+
+    host_shadow_pin_memory: bool = True
+    """Pin host-RAM expert shadow tensors for non-blocking H2D DMA."""
+
+    host_shadow_max_gb_per_worker: float | None = None
+    """Optional host-RAM cap (GiB) per worker for `host_shadow`; None = uncapped."""
+
     def compile_factors(self) -> CompileFactors:
         """This config does not affect the compiled graph.
 

@@ -1908,6 +1908,8 @@ class Worker(WorkerBase):
         # Weight transfer bypasses GPUModelRunner.reload_weights().
         if not self._weight_update_is_draft:
             self.model_runner.on_target_weights_replaced()
+            if self.worker_sentinel is not None:
+                self.worker_sentinel.invalidate_host_expert_shadow()
 
     def shutdown(self) -> None:
         if (model_runner := getattr(self, "model_runner", None)) is not None and (
