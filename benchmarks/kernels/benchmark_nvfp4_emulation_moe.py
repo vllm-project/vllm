@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Tune or compare the ROCm NVFP4 emulation MoE using a real MiniMax layer.
+"""Tune or compare ROCm NVFP4 MoE emulation.
+
+Use synthetic inputs with explicit dimensions or load real compressed-tensors
+or ModelOpt NVFP4 weights with separate gate, up, and down tensors per expert.
 
 This is a per-TP-shard benchmark: it times the routed experts (including
 alignment, activation QDQ, and the local top-k sum), not routing, shared
@@ -20,6 +23,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
+import regex as re
 import torch
 from safetensors import safe_open
 from utils import Bench, CudaGraphBenchParams
@@ -41,13 +45,25 @@ Config = dict[str, Any]
 ConfigPair = tuple[Config, Config]
 
 
-def load_layer(model: Path, prefix: str, experts: int, width: int, rank: int):
-    """Read only the selected layer and TP slice, in the emulation layout."""
-    index = json.loads((model / "model.safetensors.index.json").read_text())
-    weight_map = index["weight_map"]
-    start, end = rank * width, (rank + 1) * width
+def shard_width(intermediate: int, tp_size: int) -> int:
+    width, remainder = divmod(intermediate, tp_size)
+    if remainder or width <= 0 or width % 16:
+        raise ValueError("TP-sharded intermediate width must be divisible by 16")
+    return width
+
+
+def load_layer(model: Path, layer: int, rank: int, tp_size: int):
+    """Read a TP shard from an NVFP4 checkpoint with per-expert tensors."""
+    index_path = model / "model.safetensors.index.json"
     with ExitStack() as stack:
         files = {}
+        if index_path.is_file():
+            weight_map = json.loads(index_path.read_text())["weight_map"]
+        else:
+            name = "model.safetensors"
+            handle = stack.enter_context(safe_open(model / name, framework="pt"))
+            files[name] = handle
+            weight_map = dict.fromkeys(handle.keys(), name)
 
         def source(key):
             shard = weight_map[key]
@@ -57,41 +73,111 @@ def load_layer(model: Path, prefix: str, experts: int, width: int, rank: int):
                 )
             return files[shard]
 
+        pattern = re.compile(
+            rf"(.+\.layers\.{layer}\..+)\.experts\.(\d+)\."
+            r"(w1|gate_proj)\.(weight_packed|weight)"
+        )
+        matches = []
+        for key in weight_map:
+            if match := pattern.fullmatch(key):
+                prefix, expert, proj, weight_kind = match.groups()
+                scale_kind = (
+                    "weight_global_scale"
+                    if weight_kind == "weight_packed"
+                    else "weight_scale_2"
+                )
+                stem = f"{prefix}.experts.{expert}.{proj}"
+                if f"{stem}.{scale_kind}" in weight_map:
+                    matches.append((prefix, expert, proj, weight_kind, scale_kind))
+        layers = {(prefix, proj, w, s) for prefix, _, proj, w, s in matches}
+        if len(layers) != 1:
+            raise ValueError(
+                f"Expected one per-expert NVFP4 MoE in layer {layer}; found {layers}. "
+                "Check --layer or use synthetic dimensions instead."
+            )
+        ((prefix, gate_proj, weight_kind, scale_kind),) = layers
+        experts = sorted(int(expert) for _, expert, _, _, _ in matches)
+        up, down = ("w3", "w2") if gate_proj == "w1" else ("up_proj", "down_proj")
+
+        def key_for(expert, proj, kind):
+            return f"{prefix}.experts.{expert}.{proj}.{kind}"
+
+        def shape(proj, kind):
+            key = key_for(experts[0], proj, kind)
+            return source(key).get_slice(key).get_shape()
+
+        intermediate = shape(gate_proj, weight_kind)[0]
+        hidden, packed_columns = shape(down, weight_kind)
+        if intermediate % packed_columns:
+            raise ValueError("Unsupported padded NVFP4 checkpoint format")
+        width = shard_width(intermediate, tp_size)
+        start, end = rank * width, (rank + 1) * width
+        values_per_packed_column = intermediate // packed_columns
+
         def read_expert(expert, proj, kind):
-            key = f"{prefix}.experts.{expert}.{proj}.{kind}"
+            key = key_for(expert, proj, kind)
             shard = source(key)
-            if kind == "weight_global_scale":
+            if kind == scale_kind:
                 return shard.get_tensor(key).reshape(())
             view = shard.get_slice(key)
-            if proj != "w2":
+            if proj != down:
                 return view[start:end, :]
-            pack = 2 if kind == "weight_packed" else 16
+            pack = values_per_packed_column if kind == weight_kind else 16
+            if width % pack:
+                raise ValueError("TP shard splits a packed weight or scale group")
             return view[:, start // pack : end // pack]
 
         bundles = []
-        for projections in (("w1", "w3"), ("w2",)):
+        for projections in ((gate_proj, up), (down,)):
             tensors = []
-            for kind in ("weight_packed", "weight_scale", "weight_global_scale"):
+            for kind in (weight_kind, "weight_scale", scale_kind):
                 parts = []
-                for expert in range(experts):
+                for expert in experts:
                     p = [read_expert(expert, proj, kind) for proj in projections]
-                    if kind == "weight_global_scale":
+                    if kind == scale_kind:
                         if len(p) == 2 and not torch.equal(*p):
                             raise ValueError("FC1 gate and up global scales differ")
                         parts.append(p[0])
                     else:
                         parts.append(torch.cat(p, dim=0))
                 tensors.append(torch.stack(parts).cuda())
-            packed, scale, encode_scale = tensors
-            bundles.append(
-                (packed.view(torch.uint8), scale, 1.0 / encode_scale.float())
-            )
+            packed, scale, global_scale = tensors
+            # Compressed-tensors stores the encode multiplier; ModelOpt
+            # already stores the decode multiplier.
+            global_scale = global_scale.float()
+            if scale_kind == "weight_global_scale":
+                global_scale = global_scale.reciprocal()
+            bundles.append((packed.view(torch.uint8), scale, global_scale))
 
-        gate_key = f"{prefix}.gate.weight"
-        bias_key = f"{prefix}.e_score_correction_bias"
-        gate = source(gate_key).get_tensor(gate_key).cuda().float()
-        bias = source(bias_key).get_tensor(bias_key).cuda().float()
-    return bundles, gate, bias
+        def get_optional(suffix):
+            key = f"{prefix}.{suffix}"
+            if key in weight_map:
+                return source(key).get_tensor(key).cuda().float()
+            return None
+
+        # Gate rows are indexed by expert ID. With sparse IDs, use synthetic
+        # routing rather than mistake a gate's row index for a loaded expert.
+        gate = (
+            get_optional("gate.weight")
+            if experts == list(range(len(experts)))
+            else None
+        )
+        bias = get_optional("e_score_correction_bias") if gate is not None else None
+    return bundles, gate, bias, len(experts), hidden, width
+
+
+def synthetic_weights(num_experts: int, hidden: int, width: int):
+    def weight(n, k):
+        w = torch.randint(
+            256, (num_experts, n, k // 2), device="cuda", dtype=torch.uint8
+        )
+        s = (torch.rand((num_experts, n, k // 16), device="cuda") + 0.125).to(
+            torch.float8_e4m3fn
+        )
+        g = torch.full((num_experts,), 0.125, device="cuda", dtype=torch.float32)
+        return w, s, g
+
+    return weight(2 * width, hidden), weight(hidden, width)
 
 
 class ConfiguredExperts(Nvfp4QuantizationEmulationTritonExperts):
@@ -212,18 +298,40 @@ def benchmark_on_gpu(
 
     if not on_gfx950():
         raise RuntimeError("This benchmark requires ROCm gfx950")
-    config = json.loads((args.model / "config.json").read_text())["text_config"]
-    hidden = config["hidden_size"]
-    num_experts = config["num_local_experts"]
-    top_k = config["num_experts_per_tok"]
-    width, remainder = divmod(config["intermediate_size"], args.tp_size)
-    if remainder or width % 16:
-        raise SystemExit("TP-sharded intermediate width must be divisible by 16")
-    prefix = f"language_model.model.layers.{args.layer}.block_sparse_moe"
-    bundles, gate, bias = load_layer(args.model, prefix, num_experts, width, args.rank)
+    torch.manual_seed(args.seed)
+    config = {}
+    gate = bias = None
+    if args.model is not None:
+        model_config = json.loads((args.model / "config.json").read_text())
+        config = model_config.get("text_config", model_config)
+        bundles, gate, bias, num_experts, hidden, width = load_layer(
+            args.model, args.layer, args.rank, args.tp_size
+        )
+    else:
+        num_experts, hidden = args.num_experts, args.hidden_size
+        width = shard_width(args.intermediate_size, args.tp_size)
+        bundles = synthetic_weights(num_experts, hidden, width)
+    if hidden <= 0 or hidden % 16:
+        raise ValueError("Hidden size must be divisible by 16")
+    top_k = (
+        args.top_k
+        or config.get("num_experts_per_tok")
+        or config.get("num_experts_per_token")
+    )
+    if top_k is None or not 0 < top_k <= num_experts:
+        raise ValueError("Pass --top-k between 1 and the number of experts")
     (w1, s1, g1), (w2, s2, g2) = bundles
-    activation = MoEActivation.SWIGLUOAI_UNINTERLEAVE
-    limit, alpha, beta = config["swiglu_limit"], config["swiglu_alpha"], 1.0
+    limit, alpha, beta = config.get("swiglu_limit"), config.get("swiglu_alpha"), 1.0
+    activation = (
+        MoEActivation.SWIGLUOAI_UNINTERLEAVE
+        if limit is not None and alpha is not None
+        else MoEActivation.SILU
+    )
+    if gate is not None and gate.shape != (num_experts, hidden):
+        raise ValueError("Checkpoint gate dimensions do not match the expert weights")
+    scoring = config.get("scoring_func", "sigmoid" if bias is not None else "softmax")
+    if scoring not in ("sigmoid", "softmax"):
+        raise ValueError(f"Unsupported router scoring function {scoring!r}")
     moe = FusedMoEConfig(
         num_experts=num_experts,
         experts_per_token=top_k,
@@ -264,12 +372,18 @@ def benchmark_on_gpu(
     def benchmark_batch(m: int) -> dict[str, Config]:
         torch.manual_seed(args.seed)
         x = torch.randn(m, hidden, device="cuda", dtype=torch.bfloat16)
-        scores = (x.float() @ gate.T).sigmoid()
-        ids = (scores + bias).topk(top_k, sorted=False).indices.int().contiguous()
-        weights = scores.gather(1, ids.long())
-        weights = config["routed_scaling_factor"] * (
-            weights / weights.sum(1, keepdim=True)
+        logits = (
+            torch.randn(m, num_experts, device=x.device)
+            if gate is None
+            else x.float() @ gate.T
         )
+        scores = logits.sigmoid() if scoring == "sigmoid" else logits.softmax(dim=-1)
+        selection_scores = scores if bias is None else scores + bias
+        ids = selection_scores.topk(top_k, sorted=False).indices.int().contiguous()
+        weights = scores.gather(1, ids.long())
+        if config.get("norm_topk_prob", True):
+            weights = weights / weights.sum(1, keepdim=True)
+        weights = weights * config.get("routed_scaling_factor", 1.0)
         out = torch.empty_like(x)
         workspace13 = torch.empty(m * top_k * width, device="cuda", dtype=x.dtype)
         workspace2 = torch.empty(
@@ -343,6 +457,17 @@ def main(args: argparse.Namespace) -> None:
         raise SystemExit("--batch-sizes must be positive")
     if len(set(args.batch_sizes)) != len(args.batch_sizes):
         raise SystemExit("--batch-sizes must not contain duplicates")
+    synthetic_dims = (args.num_experts, args.hidden_size, args.intermediate_size)
+    if args.model is None:
+        if any(v is None or v <= 0 for v in (*synthetic_dims, args.top_k)):
+            raise SystemExit(
+                "Synthetic mode needs --num-experts, --hidden-size, "
+                "--intermediate-size and --top-k"
+            )
+    elif any(v is not None for v in synthetic_dims):
+        raise SystemExit("Do not combine --model with synthetic dimensions")
+    if args.top_k is not None and args.top_k <= 0:
+        raise SystemExit("--top-k must be positive")
 
     visible_gpus = torch.accelerator.device_count()
     if not visible_gpus:
@@ -383,9 +508,25 @@ def main(args: argparse.Namespace) -> None:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--model", type=Path, required=True)
-    parser.add_argument("--layer", type=int, default=3)
-    parser.add_argument("--tp-size", type=int, default=8)
+    parser.add_argument("--model", type=Path, help="Local per-expert NVFP4 checkpoint")
+    parser.add_argument(
+        "--layer", type=int, default=3, help="MoE layer in the checkpoint"
+    )
+    parser.add_argument(
+        "--num-experts", type=int, help="Expert count for synthetic mode"
+    )
+    parser.add_argument(
+        "--hidden-size", type=int, help="Hidden width for synthetic mode"
+    )
+    parser.add_argument(
+        "--intermediate-size",
+        type=int,
+        help="Unsharded expert width for synthetic mode",
+    )
+    parser.add_argument(
+        "--top-k", type=int, help="Experts per token; inferred for checkpoint mode"
+    )
+    parser.add_argument("--tp-size", type=int, default=1)
     parser.add_argument("--rank", type=int, default=0)
     parser.add_argument("--seed", type=int, default=123)
     parser.add_argument("--batch-sizes", type=int, nargs="+", required=True)

@@ -236,7 +236,9 @@ def fused_moe_nvfp4_emulation_kernel(
             if block_k_diviable:
                 scale_raw = tl.load(scale_ptrs)
             else:
-                scale_raw = tl.load(scale_ptrs, groups[None, :] < K // group_size, 0)
+                scale_raw = tl.load(
+                    scale_ptrs, mask=groups[None, :] < K // group_size, other=0.0
+                )
             scale = tl.cast(scale_raw, tl.float8e4nv, bitcast=True).to(tl.float32)
             scale = scale * w_global_scale
             scale = tl.broadcast_to(
@@ -400,7 +402,7 @@ class Nvfp4QuantizationEmulationTritonExperts(TritonExperts):
         super().__init__(moe_config, quant_config)
         self.per_token_activation = per_token_activation
         self.use_gfx950_fp4_cvt = False
-        if per_token_activation and current_platform.is_rocm():
+        if current_platform.is_rocm():
             from vllm.platforms.rocm import on_gfx950
 
             self.use_gfx950_fp4_cvt = on_gfx950()
@@ -494,7 +496,7 @@ class Nvfp4QuantizationEmulationTritonExperts(TritonExperts):
         from vllm.model_executor.layers.fused_moe import get_config
 
         use_hw_decode = self.use_gfx950_fp4_cvt and dtype == torch.bfloat16
-        if use_hw_decode and get_config() is None:
+        if use_hw_decode and not get_config():
             # Match the usual MoE config naming convention: N is the
             # uncompressed, TP-sharded intermediate width.
             configs = get_moe_configs(w2.size(0), w2.size(2) * 2, "nvfp4_emulation")
