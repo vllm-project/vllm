@@ -1339,17 +1339,6 @@ impl MultimodalModelInfo {
         Ok(features)
     }
 
-    /// Transparency policy used for both image content hashing and decoding.
-    pub(super) fn image_transparency(&self) -> TransparencyPolicy {
-        // Python's image loader composites transparent pixels over white
-        // (`rgba_background_color`), except for a processor that handles the
-        // alpha channel itself (Kimi-K3, whose Python renderer keeps it).
-        match &self.image {
-            Some(image) if image.processor.keeps_alpha() => TransparencyPolicy::KeepAlpha,
-            _ => TransparencyPolicy::CompositeOverWhite,
-        }
-    }
-
     /// The resolved video spec's sampling policy for the media tracker: how
     /// the connector picks a clip's frames, and the frame rate a request
     /// without `fps` is sampled at — both read from the video preprocessor
@@ -1385,7 +1374,13 @@ impl MultimodalModelInfo {
             Audio,
         }
 
-        let transparency = self.image_transparency();
+        // Python's image loader composites transparent pixels over white
+        // (`rgba_background_color`), except for a processor that handles the
+        // alpha channel itself (Kimi-K3, whose Python renderer keeps it).
+        let transparency = match &self.image {
+            Some(image) if image.processor.keeps_alpha() => TransparencyPolicy::KeepAlpha,
+            _ => TransparencyPolicy::CompositeOverWhite,
+        };
         let video_sampling_policy = self.video_sampling_policy();
         let video_sampling = video_sampling_policy.map(|(sampling, _)| sampling);
         let url_source = |url: Arc<String>| match FetchSourceKind::of_url(&url) {
