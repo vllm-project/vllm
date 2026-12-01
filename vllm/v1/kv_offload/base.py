@@ -839,6 +839,20 @@ class OffloadingSpec(ABC):
         self.tokens_per_hash = config.cache.tokens_per_hash
         self.blocks_per_chunk = config.cache.blocks_per_chunk
 
+        self._validate_extra_config()
+
+    def _validate_extra_config(self) -> None:
+        """Reject options this spec does not support, at startup.
+
+        Subclasses that support `canonical_layout` override this to accept it.
+        """
+        if self.config.canonical_layout:
+            raise ValueError(
+                f"canonical_layout is not supported by {type(self).__name__}. "
+                "Set spec_name to TieringOffloadingSpec or remove "
+                "canonical_layout from kv_connector_extra_config."
+            )
+
     @abstractmethod
     def get_manager(self) -> OffloadingManager:
         """Get an OffloadingManager that will be used

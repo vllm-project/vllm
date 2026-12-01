@@ -332,6 +332,11 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
 
         return metrics
 
+    @override
+    def _validate_extra_config(self) -> None:
+        # canonical_layout is supported; create_worker certifies every layer.
+        pass
+
     def __init__(self, config: OffloadingConfig):
         super().__init__(config)
         # Redeclare for mypy: parent sets this but `--follow-imports skip` hides it
