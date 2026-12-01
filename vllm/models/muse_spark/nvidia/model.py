@@ -433,15 +433,6 @@ class MuseSparkMoE(nn.Module):
             and not isinstance(quant_config, ModelOptNvFp4Config)
         ):
             raise NotImplementedError("MuseSpark MegaMoE supports BF16 and NVFP4.")
-        lora = vllm_config.lora_config
-        if (
-            mega_backend
-            and lora
-            and (not lora.target_modules or "experts" in lora.target_modules)
-        ):
-            raise NotImplementedError(
-                "Muse Spark MegaMoE does not support routed expert LoRA."
-            )
         self.use_mega_moe = mega_backend
         self.is_nvfp4_mega_moe = mega_backend and layer_is_nvfp4
 
