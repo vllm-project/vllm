@@ -46,7 +46,7 @@ class MambaHybridAttnMetadata(ModelSpecificAttnMetadata):
     is_prefilling: torch.Tensor
     num_accepted_tokens: torch.Tensor | None = None
     num_decode_draft_tokens_cpu: torch.Tensor | None = None
-    mamba_prefill_checkpoints: Mapping[int, tuple[list[int], list[int]]] | None = None
+    mamba_prefill_checkpoints: Mapping[int, dict[int, tuple[int, int]]] | None = None
 
     def get_extra_common_attn_kwargs(
         self, kv_cache_group_id: int, num_reqs: int

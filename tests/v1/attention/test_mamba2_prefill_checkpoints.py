@@ -109,7 +109,7 @@ def _build(
     builder,
     seq_lens,
     query_lens,
-    checkpoints: tuple[list[int], list[int]] | None = None,
+    checkpoints: dict[int, tuple[int, int]] | None = None,
 ):
     common = create_common_attn_metadata(
         BatchSpec(seq_lens=seq_lens, query_lens=query_lens),
@@ -135,7 +135,7 @@ def test_builder_emits_one_checkpoint_entry_per_prefill_row():
         builder,
         seq_lens=[900, 100],
         query_lens=[900, 100],
-        checkpoints=([768, 0], [42, NULL_BLOCK_ID]),
+        checkpoints={0: (768, 42)},
     )
 
     assert meta.checkpoint_chunk_idx is not None
@@ -159,13 +159,13 @@ def test_builder_uses_distinct_checkpoint_blocks_per_group():
         builder,
         seq_lens=[900, 100],
         query_lens=[900, 100],
-        checkpoints=([768, 0], [42, NULL_BLOCK_ID]),
+        checkpoints={0: (768, 42)},
     )
     meta_group_2 = _build(
         builder,
         seq_lens=[900, 100],
         query_lens=[900, 100],
-        checkpoints=([768, 0], [1042, NULL_BLOCK_ID]),
+        checkpoints={0: (768, 1042)},
     )
     assert meta_group_1.checkpoint_meta is not None
     assert meta_group_2.checkpoint_meta is not None
@@ -179,7 +179,7 @@ def test_builder_emits_nothing_without_prefix_caching():
         builder,
         seq_lens=[900],
         query_lens=[900],
-        checkpoints=([768], [42]),
+        checkpoints={0: (768, 42)},
     )
 
     assert meta.checkpoint_chunk_idx is None

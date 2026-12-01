@@ -16,23 +16,21 @@ from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 def align_mamba_prefill_checkpoints(
     checkpoints: Mapping[int, Mapping[str, tuple[int, int]]] | None,
     req_ids: Sequence[str],
-) -> dict[int, tuple[list[int], list[int]]] | None:
-    """Align scheduler-supplied prefill checkpoints with batch row order."""
+) -> dict[int, dict[int, tuple[int, int]]] | None:
+    """Map scheduler prefill checkpoints from `req_id` to batch row index."""
     if not checkpoints:
         return None
-    aligned: dict[int, tuple[list[int], list[int]]] = {}
+    req_id_to_row = {req_id: row for row, req_id in enumerate(req_ids)}
+    aligned: dict[int, dict[int, tuple[int, int]]] = {}
     for group_id, group_ckpts in checkpoints.items():
-        offsets: list[int] = []
-        block_ids: list[int] = []
-        for req_id in req_ids:
-            if (ckpt := group_ckpts.get(req_id)) is not None:
-                offsets.append(ckpt[0])
-                block_ids.append(ckpt[1])
-            else:
-                offsets.append(0)
-                block_ids.append(NULL_BLOCK_ID)
-        aligned[group_id] = (offsets, block_ids)
-    return aligned
+        row_ckpts = {
+            req_id_to_row[req_id]: ckpt
+            for req_id, ckpt in group_ckpts.items()
+            if req_id in req_id_to_row
+        }
+        if row_ckpts:
+            aligned[group_id] = row_ckpts
+    return aligned or None
 
 
 @dataclass
@@ -65,19 +63,17 @@ class MambaPrefillCheckpointBuilder:
         if (
             not self.vllm_config.cache_config.enable_prefix_caching
             or self.checkpoint_alignment is None
-            or m.mamba_prefill_checkpoints is None
+            or not m.mamba_prefill_checkpoints
         ):
             return None
-        all_offsets, all_block_ids = m.mamba_prefill_checkpoints
-        checkpoint_offsets = [
-            all_offsets[row] if row < len(all_offsets) else 0 for row in request_rows
-        ]
-        if not any(checkpoint_offsets):
+        ckpts = m.mamba_prefill_checkpoints
+        if ckpts.keys().isdisjoint(request_rows):
             return None
-        state_indices = [
-            all_block_ids[row] if offset > 0 else NULL_BLOCK_ID
-            for row, offset in zip(request_rows, checkpoint_offsets)
-        ]
+        checkpoint_offsets = [0] * len(request_rows)
+        state_indices = [NULL_BLOCK_ID] * len(request_rows)
+        for i, row in enumerate(request_rows):
+            if (ckpt := ckpts.get(row)) is not None:
+                checkpoint_offsets[i], state_indices[i] = ckpt
         all_query_lens = m.query_start_loc_cpu.diff().tolist()
         query_lens = [all_query_lens[row] for row in request_rows]
         device = m.query_start_loc.device

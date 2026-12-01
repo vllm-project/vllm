@@ -103,7 +103,7 @@ def _builder(
 def _build(
     batch: BatchSpec,
     block_size: int = BLOCK_SIZE,
-    checkpoints: tuple[list[int], list[int]] | None = None,
+    checkpoints: dict[int, tuple[int, int]] | None = None,
     **kw,
 ):
     common = create_common_attn_metadata(
@@ -119,7 +119,7 @@ def _i32(values: list[int]) -> torch.Tensor:
 def test_checkpoint_metadata_uses_scheduler_plan() -> None:
     md = _build(
         BatchSpec(seq_lens=[200, 128], query_lens=[200, 128]),
-        checkpoints=([192, 64], [102, 104]),
+        checkpoints={0: (192, 102), 1: (64, 104)},
     )
 
     assert md.checkpoint is not None
@@ -130,7 +130,7 @@ def test_checkpoint_metadata_uses_scheduler_plan() -> None:
 def test_checkpoint_masks_zero_offset_rows() -> None:
     md = _build(
         BatchSpec(seq_lens=[400, 64], query_lens=[144, 64]),
-        checkpoints=([128, 0], [105, NULL_BLOCK_ID]),
+        checkpoints={0: (128, 105)},
     )
 
     assert md.checkpoint is not None
@@ -145,7 +145,7 @@ def test_checkpoint_metadata_absent_when_plan_is_empty() -> None:
 def test_checkpoint_metadata_absent_without_reserved_block() -> None:
     md = _build(
         BatchSpec(seq_lens=[200], query_lens=[200]),
-        checkpoints=([192], [102]),
+        checkpoints={0: (192, 102)},
         num_prefill_checkpoint_blocks=0,
     )
     assert getattr(md, "checkpoint", None) is None
@@ -170,10 +170,7 @@ def test_spec_checkpoint_metadata_selects_non_spec_rows_by_index() -> None:
         rows * width, dtype=torch.int32, device="cuda"
     ).view(rows, width)
     common = common.replace(
-        mamba_prefill_checkpoints=(
-            [0, 192, 0, 0, 64],
-            [NULL_BLOCK_ID, 201, NULL_BLOCK_ID, NULL_BLOCK_ID, 204],
-        )
+        mamba_prefill_checkpoints={1: (192, 201), 4: (64, 204)},
     )
 
     md = _builder(num_spec=num_spec).build(
@@ -197,7 +194,7 @@ def test_spec_checkpoint_metadata_selects_non_spec_rows_by_index() -> None:
 def test_checkpoint_metadata_absent_without_prefix_caching() -> None:
     md = _build(
         BatchSpec(seq_lens=[200], query_lens=[200]),
-        checkpoints=([192], [102]),
+        checkpoints={0: (192, 102)},
         enable_prefix_caching=False,
     )
     assert getattr(md, "checkpoint", None) is None
@@ -365,12 +362,14 @@ def test_conv_checkpoint_honours_transposed_cache_view() -> None:
 def test_checkpoint_metadata_indexes_prefill_rows_after_decodes() -> None:
     # The chunk kernel receives the prefill tail alone, so the metadata has to
     # be indexed the same way or it snapshots the wrong request's boundary.
-    md = _build(BatchSpec(seq_lens=[64, 200], query_lens=[1, 200]))
+    md = _build(
+        BatchSpec(seq_lens=[64, 200], query_lens=[1, 200]),
+        checkpoints={1: (192, 6)},
+    )
 
     assert md.num_decodes == 1 and md.num_prefills == 1
     assert md.checkpoint is not None
     torch.testing.assert_close(md.checkpoint.checkpoint_offsets, _i32([192]))
-    # Request 1 owns blocks 4..7, so its slot-2 state block is 6.
     torch.testing.assert_close(md.checkpoint.state_indices, _i32([6]))
 
 
@@ -420,18 +419,17 @@ def test_conv_checkpoint_reads_row_strided_projection() -> None:
 
 
 def test_finer_prefix_match_unit_moves_checkpoint_to_hash_grid() -> None:
-    # A partial prefix hit matches at prefix_match_unit, so a state captured
-    # only at block boundaries is too coarse to resume from. Block 256 with
-    # unit 128 moves a 700-token prompt's checkpoint from 512 to 640.
+    # Scheduler-selected checkpoints on a finer prefix_match_unit grid flow
+    # straight through into metadata offsets and detached block slots.
     md = _build(
         BatchSpec(seq_lens=[700], query_lens=[700]),
         block_size=256,
         prefix_match_unit=128,
+        checkpoints={0: (640, 1)},
     )
 
     assert md.checkpoint is not None
     torch.testing.assert_close(md.checkpoint.checkpoint_offsets, _i32([640]))
-    # Slot is still block-indexed: cdiv(700, 256) - 2 = 1, request 0 owns 0..2.
     torch.testing.assert_close(md.checkpoint.state_indices, _i32([1]))
 
 

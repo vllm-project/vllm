@@ -710,19 +710,24 @@ def test_chunked_prefill_tail_of_two_or_three_tokens_keeps_the_sentinel(
 
 def test_prepare_attn_routes_mamba_prefill_checkpoints_per_group(monkeypatch):
     """Explicit prefill checkpoints reach only their owning KV-cache group."""
+    from vllm.model_executor.layers.mamba.checkpoint import (
+        align_mamba_prefill_checkpoints,
+    )
+
     state = _mamba_hybrid_state(num_speculative_tokens=0)
     input_batch = _input_batch([80, 1], None, [True, False])
-    input_batch.mamba_prefill_checkpoints = {1: ([64, 0], [42, -1])}
+    input_batch.mamba_prefill_checkpoints = align_mamba_prefill_checkpoints(
+        {1: {"req_0": (64, 42)}}, ["req_0", "req_1"]
+    )
 
     metadata = _prepare_attn_metadata(state, monkeypatch, input_batch)
 
     assert "mamba_prefill_checkpoints" not in metadata.get_extra_common_attn_kwargs(
         0, 2
     )
-    assert metadata.get_extra_common_attn_kwargs(1, 2)["mamba_prefill_checkpoints"] == (
-        [64, 0],
-        [42, -1],
-    )
+    assert metadata.get_extra_common_attn_kwargs(1, 2)["mamba_prefill_checkpoints"] == {
+        0: (64, 42)
+    }
 
 
 @pytest.mark.skipif(not HAS_GPU, reason="Requires CUDA or XPU")

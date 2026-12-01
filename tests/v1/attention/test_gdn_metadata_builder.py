@@ -477,8 +477,6 @@ def _create_checkpoint_builder_and_batch(
     checkpoint_offset: int = 96,
     checkpoint_block_id: int = 41,
 ) -> tuple[GDNAttentionMetadataBuilder, CommonAttentionMetadata, dict]:
-    from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
-
     vllm_config = create_vllm_config(
         model_name="Qwen/Qwen3.5-0.8B",
         block_size=BLOCK_SIZE,
@@ -513,10 +511,7 @@ def _create_checkpoint_builder_and_batch(
         table = torch.cat([table, torch.zeros(3, num_spec, dtype=table.dtype)], dim=1)
     common = common.replace(
         block_table_tensor=table,
-        mamba_prefill_checkpoints=(
-            [0, checkpoint_offset, 0],
-            [NULL_BLOCK_ID, checkpoint_block_id, NULL_BLOCK_ID],
-        ),
+        mamba_prefill_checkpoints={1: (checkpoint_offset, checkpoint_block_id)},
     )
     kwargs = {}
     if num_spec:
@@ -682,8 +677,6 @@ def test_build_packs_flashinfer_checkpoint_plan(num_spec, is_kda):
     Rows: a decode (spec when `num_spec`), two prefills checkpointing at
     3x and 4x block_size (7 emitted states, 2 used), and a short prefill.
     """
-    from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
-
     block_size = 32 if is_kda else 64
     vllm_config = create_vllm_config(
         model_name="Qwen/Qwen3.5-0.8B", block_size=block_size
@@ -729,10 +722,7 @@ def test_build_packs_flashinfer_checkpoint_plan(num_spec, is_kda):
         )
     common = common.replace(
         block_table_tensor=table,
-        mamba_prefill_checkpoints=(
-            [0, 3 * block_size, 4 * block_size, 0],
-            [NULL_BLOCK_ID, 41, 42, NULL_BLOCK_ID],
-        ),
+        mamba_prefill_checkpoints={1: (3 * block_size, 41), 2: (4 * block_size, 42)},
     )
 
     plan = builder.build(0, common, **kwargs).flashinfer_checkpoint_plan

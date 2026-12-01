@@ -265,7 +265,7 @@ def build_attn_metadata(
     rswa_prefix_lens: torch.Tensor | None = None,
     fast_prefill: FastPrefillBatchMetadata | None = None,
     req_idx: np.ndarray | None = None,
-    mamba_prefill_checkpoints: Mapping[int, tuple[list[int], list[int]]] | None = None,
+    mamba_prefill_checkpoints: Mapping[int, dict[int, tuple[int, int]]] | None = None,
 ) -> dict[str, Any]:
     seq_lens = seq_lens[:num_reqs]
     if seq_lens_cpu_upper_bound is not None:

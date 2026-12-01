@@ -245,7 +245,10 @@ def test_kda_recoverssm_startup_metadata_flow_without_model(monkeypatch):
         BLOCK_SIZE,
         DEVICE,
         arange_block_indices=True,
-    ).replace(is_prefilling=torch.tensor([True]))
+    ).replace(
+        is_prefilling=torch.tensor([True]),
+        mamba_prefill_checkpoints={0: (48, 99)},
+    )
     builder.mamba_aligned_state_indices = mamba_get_block_table_tensor(
         prefill_common.block_table_tensor,
         prefill_common.seq_lens,
@@ -312,19 +315,19 @@ def test_kda_recoverssm_startup_metadata_flow_without_model(monkeypatch):
     [
         (
             BatchSpec(seq_lens=[50, 32], query_lens=[50, 16]),
-            ([48, 0], [102, NULL_BLOCK_ID]),
+            {0: (48, 102)},
             [48, 0],
             [102, NULL_BLOCK_ID],
         ),
         (
             BatchSpec(seq_lens=[530], query_lens=[530]),
-            ([512], [132]),
+            {0: (512, 132)},
             [512],
             [132],
         ),
         (
             BatchSpec(seq_lens=[530], query_lens=[50]),
-            ([48], [133]),
+            {0: (48, 133)},
             [48],
             [133],
         ),
@@ -1137,10 +1140,7 @@ def test_flashinfer_kda_checkpoint_plan():
     common = common.replace(
         block_table_tensor=common.block_table_tensor + 1,
         is_prefilling=torch.tensor([False, True, True, True]),
-        mamba_prefill_checkpoints=(
-            [0, 96, 128, 0],
-            [NULL_BLOCK_ID, 41, 42, NULL_BLOCK_ID],
-        ),
+        mamba_prefill_checkpoints={1: (96, 41), 2: (128, 42)},
     )
     builder.mamba_aligned_state_indices = mamba_get_block_table_tensor(
         common.block_table_tensor,
