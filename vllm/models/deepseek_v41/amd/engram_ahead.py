@@ -1,45 +1,55 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Engram WKV ahead of the decoder layers on ROCm.
+"""Engram head exchange and WKV GEMM ahead of the decoder layers on gfx950.
 
-An Engram layer's WKV chain (head all-gather, WKV GEMM, output all-gather) reads
-only the step's hash rows, so it can run on a side stream behind the decoder
-layers before it. Its gathers must not be collectives there: a collective kernel
-waits on the GPU for its peers, and one on a side stream next to the main
-stream's TP collectives can deadlock the ranks. Each rank instead pushes its
-shard into every peer's buffer with plain stores, and the main stream waits for
-the push before a decoder layer whose TP collectives then double as a barrier:
-once they complete on a rank, every rank has pushed.
+With the TP-sharded gate (`RocmEngram`), an Engram layer's head all-gather and
+its `wkv` GEMM (each rank's dim slice) read only the step's hash rows, so they
+can run on a side stream behind the decoder layers before it; only the gate's
+all-gather, which needs the layer's hidden states, stays inline. The head
+exchange must not be a collective there: a collective kernel waits on the GPU
+for its peers, and one on a side stream next to the main stream's TP
+collectives can deadlock the ranks. Each rank instead pushes its heads into
+every peer's buffer with plain stores, and the main stream waits for the push
+before a decoder layer whose TP collectives then double as a barrier: once they
+complete on a rank, every rank has pushed.
 
-For the Engram layer at index L (``wkv_layer = L - 1``):
+For the Engram layer at index L:
 
 - ``start`` (before the layers): push the heads, once the lookup is done.
 - before layer ``HEADS_BARRIER_LAYER``: the main stream waits for the push.
-- before the next layer: WKV GEMM on the heads, push the output.
-- before ``wkv_layer``: the main stream waits for that push.
-- layer L reads the gathered output from its own buffer.
+- before the next layer: the side stream runs the `wkv` GEMM on the heads.
+- before layer L: the main stream waits for the GEMM, and L reads its output.
 
-A rank only pushes again in the next step after passing that step's barriers,
-so no peer still reads the buffers it overwrites.
+A rank pushes again only in the next step, after its main stream passed layer
+L's TP collectives, which every peer reaches only after its GEMM read the heads.
 """
+
+from typing import Protocol
 
 import torch
 
 from vllm.config import VllmConfig
 from vllm.distributed import get_pp_group, get_tp_group
-from vllm.models.deepseek_v41.amd.mono.common.peer_memory import PeerBuffer
-from vllm.models.deepseek_v41.common.engram import Engram
+from vllm.logger import init_logger
+from vllm.models.deepseek_v41.amd.engram import RocmEngram
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
+
+logger = init_logger(__name__)
 
 # The main stream waits for the head push before this layer, so the lookups and
 # the push hide behind the layers before it.
 HEADS_BARRIER_LAYER = 3
 # Smaller eager steps (e.g. decode without CUDA graphs) were not measured.
-ENGRAM_WKV_AHEAD_MIN_TOKENS = 513
+ENGRAM_AHEAD_MIN_TOKENS = 513
 # Enough for full peer bandwidth on MI355X TP4; a push grid sized to the rows
 # instead occupies every CU and slows the main stream's kernels.
 PUSH_WORKGROUPS = 128
+
+
+class _PeerMemory(Protocol):
+    bytes: torch.Tensor
+    addresses: torch.Tensor
 
 
 @triton.jit
@@ -68,68 +78,67 @@ def _push_rows_kernel(
             tl.store(base + dst, vals, mask=mask)
 
 
-def engram_wkv_ahead_supported(
-    vllm_config: VllmConfig, engram: Engram, layer_idx: int, replay_start: int
+def _supported(
+    vllm_config: VllmConfig, engram: RocmEngram, layer_idx: int, replay_start: int
 ) -> bool:
     if not current_platform.is_rocm():
         return False
-    from vllm.platforms.rocm import on_gfx942, on_gfx950
+    from vllm.platforms.rocm import on_gfx950
 
     table = engram.embed_tokens
     return (
-        (on_gfx942() or on_gfx950())
+        on_gfx950()
+        and engram.kv_shards > 1
         and table.tp_size > 1
         and table.dp_size == 1
         and not engram.use_sequence_parallel
         and engram._batch is None
         and get_pp_group().world_size == 1
-        and layer_idx - 1 > HEADS_BARRIER_LAYER + 2
+        and layer_idx > HEADS_BARRIER_LAYER + 1
         and layer_idx < replay_start
         and vllm_config.lora_config is None
         and not vllm_config.parallel_config.use_ubatching
     )
 
 
-class EngramWkvAhead:
-    """Runs one Engram layer's WKV chain ahead of the decoder layers.
-
-    The constructor is collective over the TP group (the peer buffer handle
-    exchange).
-    """
+class EngramAhead:
+    """Runs one Engram layer's head exchange and `wkv` GEMM ahead of the
+    decoder layers, through `peer`: every rank's buffer of at least
+    `buffer_bytes(...)`, mapped on every rank."""
 
     def __init__(
-        self, engram: Engram, layer_idx: int, max_tokens: int, min_tokens: int
+        self,
+        engram: RocmEngram,
+        layer_idx: int,
+        max_tokens: int,
+        min_tokens: int,
+        rank: int,
+        tp_size: int,
+        peer: _PeerMemory,
     ) -> None:
-        tp_group = get_tp_group()
         table = engram.embed_tokens
         self.engram = engram
         self.layer_idx = layer_idx
-        self.wkv_layer = layer_idx - 1
         self.max_tokens = max_tokens
         self.min_tokens = min_tokens
-        self.rank = tp_group.rank_in_group
-        self.tp_size = tp_group.world_size
+        self.rank = rank
+        self.tp_size = tp_size
         self.head_cols = table.part_n_hash_cols * table.dim
-        self.cols = engram.wkv.output_size_per_partition
-        device = torch.device(f"cuda:{torch.accelerator.current_device_index()}")
-        heads_numel = max_tokens * self.tp_size * self.head_cols
-        kv_numel = self.tp_size * max_tokens * self.cols
+        self.peer = peer
         # Uncached, so reads see the peers' stores without cache maintenance.
-        self.peer = PeerBuffer(
-            2 * (heads_numel + kv_numel),
-            tp_group.cpu_group,
-            self.rank,
-            self.tp_size,
-            device,
-        )
-        buf = self.peer.bytes.view(torch.bfloat16)
-        self.heads = buf[:heads_numel].view(max_tokens, self.tp_size * self.head_cols)
-        self.kv = buf[heads_numel:].view(self.tp_size, max_tokens, self.cols)
-        self.kv_offset = heads_numel + self.rank * max_tokens * self.cols
-        self.stream = torch.cuda.Stream(device=device)
+        self.heads = peer.bytes.view(torch.bfloat16)[
+            : max_tokens * tp_size * self.head_cols
+        ].view(max_tokens, tp_size * self.head_cols)
+        self.stream = torch.cuda.Stream(device=peer.bytes.device)
         self._heads_pushed = torch.cuda.Event()
-        self._kv_pushed = torch.cuda.Event()
+        self._kv_ready = torch.cuda.Event()
+        self._kv: torch.Tensor | None = None
         self._num_tokens = 0
+
+    @staticmethod
+    def buffer_bytes(engram: RocmEngram, max_tokens: int, tp_size: int) -> int:
+        table = engram.embed_tokens
+        return 2 * max_tokens * tp_size * table.part_n_hash_cols * table.dim
 
     def _push(self, src: torch.Tensor, dst_offset: int, dst_stride: int) -> None:
         num_rows, num_cols = src.shape
@@ -177,16 +186,58 @@ class EngramWkvAhead:
         elif idx == HEADS_BARRIER_LAYER + 1:
             # The previous layer's TP collectives passed: every rank pushed.
             self.stream.wait_stream(main)
-            engram = self.engram
-            table = engram.embed_tokens
+            table = self.engram.embed_tokens
             with torch.cuda.stream(self.stream):
                 heads = self.heads[:num_tokens].view(num_tokens, -1, table.dim)
-                x = heads[:, : table.n_hash_cols].flatten(1)
-                out = engram.wkv.quant_method.apply(engram.wkv, x, None)
-                self._push(out, self.kv_offset, self.cols)
-            self._kv_pushed.record(self.stream)
-        elif idx == self.wkv_layer:
-            main.wait_event(self._kv_pushed)
+                self._kv = self.engram.wkv(heads[:, : table.n_hash_cols].flatten(1))
+            self._kv_ready.record(self.stream)
         elif idx == self.layer_idx:
-            self.engram._ahead_kv = self.kv[:, :num_tokens]
+            main.wait_event(self._kv_ready)
+            kv, self._kv = self._kv, None
+            assert kv is not None
+            kv.record_stream(main)
+            self.engram._ahead_kv = kv
             self._num_tokens = 0
+
+
+def maybe_create_engram_ahead(
+    vllm_config: VllmConfig,
+    engram: RocmEngram,
+    layer_idx: int,
+    replay_start: int,
+) -> EngramAhead | None:
+    """The `EngramAhead` for this Engram layer, or None where it does not apply
+    or the peer buffer handshake fails. Collective over the TP group when the
+    configuration applies, which every rank decides alike."""
+    if not _supported(vllm_config, engram, layer_idx, replay_start):
+        return None
+    from vllm.models.deepseek_v41.amd.mono.common.peer_memory import (
+        MonoUnsupported,
+        PeerBuffer,
+    )
+
+    tp_group = get_tp_group()
+    max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+    capture_size = vllm_config.compilation_config.max_cudagraph_capture_size or 0
+    device = torch.device(f"cuda:{torch.accelerator.current_device_index()}")
+    try:
+        peer = PeerBuffer(
+            EngramAhead.buffer_bytes(engram, max_tokens, tp_group.world_size),
+            tp_group.cpu_group,
+            tp_group.rank_in_group,
+            tp_group.world_size,
+            device,
+        )
+    except MonoUnsupported as err:
+        # Raised on every rank alike, so all of them keep the inline path.
+        logger.warning_once("Engram layer %d runs inline: %s", layer_idx, err)
+        return None
+    return EngramAhead(
+        engram,
+        layer_idx,
+        max_tokens,
+        max(ENGRAM_AHEAD_MIN_TOKENS, capture_size + 1),
+        tp_group.rank_in_group,
+        tp_group.world_size,
+        peer,
+    )

@@ -184,6 +184,8 @@ class RocmEngram(Engram):
 
     # Ranks whose dim slices make up one `wkv` output row.
     kv_shards: int = 1
+    # This step's `wkv` output, computed off the main stream (`EngramAhead`).
+    _ahead_kv: torch.Tensor | None = None
 
     def _create_wkv(
         self, input_size: int, quant_config: QuantizationConfig | None, prefix: str
@@ -201,6 +203,19 @@ class RocmEngram(Engram):
             return_bias=False,
             prefix=prefix,
         )
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        hash_ids: torch.Tensor,
+        token_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if self._ahead_kv is None:
+            return super().forward(hidden_states, hash_ids, token_mask)
+        kv, self._ahead_kv = self._ahead_kv, None
+        assert kv.shape[0] == hash_ids.shape[0]
+        assert token_mask is None or token_mask.shape == (kv.shape[0],)
+        return self._post_wkv(hidden_states, kv, token_mask, kv.shape[0])
 
     def _post_wkv(
         self,
