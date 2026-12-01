@@ -12,7 +12,7 @@ def path_checkpoint_digest(
 ) -> dict[str, str]:
     factors: dict[str, object] = {
         "model": model_config.model,
-        "model_weights": model_config.model_weights,
+        "model_weights": model_config.model_weights_for_cache,
         # The commit a branch such as `main` resolved to.
         "revision": getattr(model_config.revision, "resolved", model_config.revision),
         "load_format": str(load_config.load_format),

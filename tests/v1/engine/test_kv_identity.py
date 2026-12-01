@@ -7,6 +7,7 @@ import dataclasses
 
 import pytest
 from huggingface_hub import ResolvedRevision
+from safetensors.torch import load_file, save_file
 
 from vllm.config import AttentionConfig, CacheConfig, ModelConfig, VllmConfig
 from vllm.engine.arg_utils import EngineArgs
@@ -105,6 +106,55 @@ def test_tensorizer_identifies_weights_by_uri():
         ).create_load_config()
         weights.add(compute_kv_identity(config, "").components["weights"])
     assert len(weights) == 2
+
+
+@pytest.mark.parametrize(
+    ("source", "local"),
+    [
+        ("weights.gguf", True),
+        ("gguf:Q4_0", True),
+        ("org/model-GGUF:Q4_0", False),
+        ("s3://bucket/weights", False),
+    ],
+)
+def test_weight_source_is_bound_at_launch(tmp_path, monkeypatch, source, local):
+    (tmp_path / "gguf").mkdir()
+    (tmp_path / "weights.gguf").touch()
+    monkeypatch.chdir(tmp_path)
+    config = VllmConfig(model_config=ModelConfig(MODEL, model_weights=source))
+
+    monkeypatch.chdir(tmp_path.parent)
+    expected_source = str(tmp_path / source) if local else source
+    expected = VllmConfig(
+        model_config=ModelConfig(MODEL, model_weights=expected_source)
+    )
+    assert compute_kv_identity(config, "") == compute_kv_identity(expected, "")
+
+
+def test_engines_distinguish_relative_weight_paths(vllm_runner, tmp_path, monkeypatch):
+    first, second = tmp_path / "a" / "weights", tmp_path / "b" / "weights"
+    first.mkdir(parents=True)
+    second.mkdir(parents=True)
+    options = dict(max_model_len=256, enforce_eager=True)
+    with vllm_runner(MODEL, **options) as writer:
+        writer.llm.llm_engine.engine_core.save_sharded_state(path=str(first))
+
+    for shard in first.glob("*.safetensors"):
+        save_file(
+            {name: -tensor for name, tensor in load_file(shard).items()},
+            second / shard.name,
+        )
+
+    weights = []
+    for checkpoint in (first, second):
+        monkeypatch.chdir(checkpoint.parent)
+        with vllm_runner(
+            MODEL, model_weights="weights", load_format="sharded_state", **options
+        ) as runner:
+            cache = runner.llm.llm_engine.vllm_config.cache_config
+            weights.append(cache.kv_identity_components["weights"])
+
+    assert weights[0] != weights[1]
 
 
 def test_engine_reports_identity(vllm_runner):
