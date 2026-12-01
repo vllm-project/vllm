@@ -113,6 +113,18 @@ def test_nightly_variant_tags_match_published_nightly_tags(
     assert build_args(args)["VLLM_IMAGE_TAG"] == expected_image_tag
 
 
+def test_rust_frontend_respects_image_name_override() -> None:
+    args = run_helper(
+        "rust-frontend",
+        env={
+            "BUILDKITE_COMMIT": "abc123",
+            "RELEASE_VERSION": "v1.2.3",
+            "VLLM_DOCKER_IMAGE_NAME": "example/frontend",
+        },
+    )
+    assert build_args(args)["VLLM_IMAGE_TAG"] == "example/frontend:v1.2.3"
+
+
 def test_local_metadata_args_use_local_overrides() -> None:
     args = run_helper(
         env={
