@@ -101,6 +101,11 @@ def _build_serving_render(monkeypatch: pytest.MonkeyPatch) -> ServingRender:
     serving.online_renderer.chat_template_config = ChatTemplateConfig(
         trust_request_chat_template=True
     )
+    renderer = serving.online_renderer.renderer
+    renderer.chat_template_config = serving.online_renderer.chat_template_config
+    renderer.validate_chat_template = BaseRenderer.validate_chat_template.__get__(
+        renderer
+    )
     serving.online_renderer.parser = None
     monkeypatch.setattr(serving, "_check_model", AsyncMock(return_value=None))
     return serving
@@ -449,7 +454,6 @@ async def test_render_responses_carries_reasoning_parser_kwargs(
     online.chat_template_config.chat_template = None
     online.chat_template_config.chat_template_content_format = "auto"
     online.chat_template_config.default_chat_template_kwargs = {"enable_thinking": True}
-    online.renderer.chat_template_config = online.chat_template_config
     online.renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(
         online.renderer
     )

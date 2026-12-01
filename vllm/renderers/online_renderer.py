@@ -76,7 +76,7 @@ from vllm.renderers.inputs.preprocess import (
 )
 from vllm.renderers.metrics import observe_request_render_duration
 from vllm.renderers.types import ChatTemplateConfig
-from vllm.utils.mistral import is_mistral_tokenizer, is_mistral_tool_parser
+from vllm.utils.mistral import is_mistral_tool_parser
 from vllm.utils.mistral import mt as _mt
 
 logger = init_logger(__name__)
@@ -242,11 +242,11 @@ class OnlineRenderer:
         detokenized (text-out).
         """
         render_start = time.perf_counter()
-        tokenizer = self.renderer.tokenizer
+        is_mistral = self.renderer.is_mistral_tokenizer
 
         tool_parser = self.parser.tool_parser_cls if self.parser is not None else None
 
-        if is_mistral_tokenizer(tokenizer):
+        if is_mistral:
             # because of issues with pydantic we need to potentially
             # re-serialize the tool_calls field of the request
             _mt.maybe_serialize_tool_calls(request)  # type: ignore[arg-type]
@@ -255,9 +255,7 @@ class OnlineRenderer:
 
         # Check if tool parsing is unavailable (common condition)
         tool_parsing_unavailable = (
-            tool_parser is None
-            and not is_mistral_tokenizer(tokenizer)
-            and not self.use_harmony
+            tool_parser is None and not is_mistral and not self.use_harmony
         )
 
         # Validate tool_choice when tool parsing is required but unavailable
@@ -743,7 +741,7 @@ class OnlineRenderer:
         chat_template_kwargs: dict[str, Any] | None,
     ) -> ErrorResponse | None:
         try:
-            self.renderer._validate_chat_template(
+            self.renderer.validate_chat_template(
                 request_chat_template, chat_template_kwargs
             )
         except VLLMValidationError as error:
@@ -840,7 +838,7 @@ class OnlineRenderer:
             template_kwargs={
                 "tools": tool_dicts,
                 "tokenize": (
-                    is_mistral_tokenizer(renderer.tokenizer)
+                    renderer.is_mistral_tokenizer
                     or self.model_config.enable_prompt_embeds
                 ),
             },
@@ -884,8 +882,8 @@ class OnlineRenderer:
             is_mistral_grammar_eligible = (
                 tool_parser is not None
                 and is_mistral_tool_parser(tool_parser)
-                and is_mistral_tokenizer(tokenizer)
-                and tokenizer.supports_grammar
+                and renderer.is_mistral_tokenizer
+                and cast("_mt.MistralTokenizer", tokenizer).supports_grammar
             )
             should_adjust_request = (
                 parser.always_adjust_request

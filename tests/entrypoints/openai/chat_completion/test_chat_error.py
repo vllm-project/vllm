@@ -110,8 +110,6 @@ def _build_serving_chat(
         response_role="assistant",
         online_renderer=online_renderer,
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="auto",
     )
 
     async def _fake_preprocess_chat(*args, **kwargs):

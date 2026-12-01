@@ -66,7 +66,6 @@ from vllm.tokenizers.detokenizer_utils import (
     get_leading_space_marker,
 )
 from vllm.utils.async_utils import make_async
-from vllm.utils.mistral import is_mistral_tokenizer
 from vllm.v1.engine.detokenizer import check_stop_strings, uses_fast_detokenizer
 
 logger = init_logger(__name__)
@@ -299,7 +298,10 @@ class OnlineDerenderer:
 
         has_parser = self.parser is not None and chat_request is not None
         skip_special, spaces_between = _decode_params(
-            tokenizer, chat_request, preserve_special=has_parser
+            tokenizer,
+            chat_request,
+            preserve_special=has_parser,
+            is_mistral=self.renderer.is_mistral_tokenizer,
         )
         seed_ids = (
             prompt_token_ids
@@ -923,7 +925,10 @@ class OnlineDerenderer:
         # so multi-byte characters split across that boundary still decode
         # correctly. Discarded once the call returns.
         skip_special, spaces_between = _decode_params(
-            tokenizer, chat_request, preserve_special=True
+            tokenizer,
+            chat_request,
+            preserve_special=True,
+            is_mistral=self.renderer.is_mistral_tokenizer,
         )
         detok_state = _seed_stream_state(
             tokenizer, prompt_token_ids, skip_special_tokens=skip_special
@@ -1361,6 +1366,8 @@ def _decode_params(
     tokenizer: TokenizerLike,
     request: ChatCompletionRequest | CompletionRequest | None,
     preserve_special: bool = False,
+    *,
+    is_mistral: bool = False,
 ) -> tuple[bool, bool]:
     """Derive `(skip_special_tokens, spaces_between_special_tokens)` the way
     the engine does (`IncrementalDetokenizer`).
@@ -1369,13 +1376,13 @@ def _decode_params(
         tokenizer: Picks the engine's fast or slow detokenizer rules.
         request: The original request, if the caller supplied one.
         preserve_special: Keep special tokens so a parser can see markers.
-            The serving side does this via `adjust_request`, except for
-            `MistralTokenizer`, which keeps the parser's markers when skipping.
+        is_mistral: The tokenizer keeps parser markers even when skipping
+            special tokens.
 
     """
     skip_special = (
         False
-        if preserve_special and not is_mistral_tokenizer(tokenizer)
+        if preserve_special and not is_mistral
         else (request is None or request.skip_special_tokens is not False)
     )
     spaces_between = (

@@ -93,8 +93,8 @@ def _new_online_renderer() -> OnlineRenderer:
     renderer.renderer = MagicMock(
         chat_template_config=ChatTemplateConfig(trust_request_chat_template=True)
     )
-    renderer.renderer._validate_chat_template = (
-        BaseRenderer._validate_chat_template.__get__(renderer.renderer)
+    renderer.renderer.validate_chat_template = (
+        BaseRenderer.validate_chat_template.__get__(renderer.renderer)
     )
     renderer.reasoning_effort_map = {}
     return renderer
@@ -357,7 +357,7 @@ def test_response_created_event_uses_public_json_schema_alias() -> None:
 async def test_online_renderer_renders_non_harmony_responses_with_explicit_history(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    base_renderer = MagicMock(chat_template_config=None)
+    base_renderer = MagicMock(chat_template_config=None, is_mistral_tokenizer=False)
     base_renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(
         base_renderer
     )
@@ -531,7 +531,7 @@ async def _render_responses_with_reuse(
 ):
     online_renderer = OnlineRenderer(
         model_config=MockModelConfig(),
-        renderer=MagicMock(chat_template_config=None),
+        renderer=MagicMock(chat_template_config=None, is_mistral_tokenizer=False),
         request_logger=None,
     )
     render_chat = AsyncMock(return_value=([[]], [tokens_input([1, 2])]))
@@ -988,8 +988,6 @@ class TestInitializeToolSessions:
             models=models,
             online_renderer=MagicMock(),
             request_logger=None,
-            chat_template=None,
-            chat_template_content_format="auto",
             tool_server=tool_server,
         )
 
@@ -1370,8 +1368,6 @@ class TestValidateGeneratorInput:
             models=models,
             online_renderer=MagicMock(),
             request_logger=None,
-            chat_template=None,
-            chat_template_content_format="auto",
         )
 
         return instance
@@ -1433,8 +1429,6 @@ def _make_qwen3_serving() -> tuple[OpenAIServingResponses, _Qwen3FakeTokenizer]:
         models=MagicMock(),
         online_renderer=MagicMock(),
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="auto",
         reasoning_parser="qwen3",
     )
     return serving, tokenizer
@@ -1825,8 +1819,6 @@ def _make_serving_instance(
         models=MagicMock(),
         online_renderer=MagicMock(),
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="auto",
         reasoning_parser=reasoning_parser,
         enable_auto_tools=tool_parser is not None,
         tool_parser=tool_parser,

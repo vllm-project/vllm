@@ -496,8 +496,6 @@ async def test_batched_harmony_response_format_uses_structural_tag() -> None:
         models,
         response_role="assistant",
         online_renderer=online_renderer,
-        chat_template=None,
-        chat_template_content_format="auto",
         request_logger=None,
     )
 
@@ -549,8 +547,6 @@ async def test_batched_chat_logs_outputs_when_enabled() -> None:
         models,
         response_role="assistant",
         online_renderer=online_renderer,
-        chat_template=CHAT_TEMPLATE,
-        chat_template_content_format="auto",
         request_logger=request_logger,
         enable_log_outputs=True,
     )
@@ -623,9 +619,6 @@ async def test_batched_parser_receives_each_prompt_prefix() -> None:
     serving.enable_prompt_tokens_details = False
     serving._include_reasoning_tokens_details = False
     serving.enable_log_outputs = False
-    serving.chat_template = None
-    serving.chat_template_content_format = "auto"  # type: ignore[misc]  # Final attr
-    serving.default_chat_template_kwargs = {}
     serving.online_renderer = MagicMock(reasoning_effort_map={})
     serving.renderer = HfRenderer(
         MockVllmConfig(MockModelConfig(), parallel_config=MockParallelConfig()),
@@ -701,8 +694,6 @@ async def test_batched_reasoning_wiring_matches_single_chat() -> None:
             models,
             response_role="assistant",
             online_renderer=online_renderer,
-            chat_template=CHAT_TEMPLATE,
-            chat_template_content_format="auto",
             request_logger=None,
             reasoning_parser=REASONING_PARSER,
         )

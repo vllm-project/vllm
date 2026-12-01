@@ -7,7 +7,7 @@ from collections import deque
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping, Sequence
 from contextlib import AsyncExitStack
 from http import HTTPStatus
-from typing import Any, Final, cast
+from typing import Any, cast
 
 from fastapi import Request
 from openai.types.responses import (
@@ -86,15 +86,11 @@ from vllm.lora.request import LoRARequest
 from vllm.outputs import CompletionOutput
 from vllm.parser import Parser, ParserManager
 from vllm.renderers import TokenizeParams
-from vllm.renderers.chat_utils import (
-    ChatTemplateContentFormatOption,
-)
 from vllm.renderers.online_renderer import (
     OnlineRenderer,
     ResponsesPreviousMessages,
     ResponsesRenderResult,
 )
-from vllm.renderers.types import ChatTemplateConfig
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.tokenizers import TokenizerLike
 from vllm.utils import random_uuid
@@ -111,8 +107,6 @@ class OpenAIServingResponses(GenerateBaseServing):
         online_renderer: OnlineRenderer,
         *,
         request_logger: RequestLogger | None,
-        chat_template: str | None = None,
-        chat_template_content_format: ChatTemplateContentFormatOption = "auto",
         return_tokens_as_token_ids: bool = False,
         reasoning_parser: str = "",
         enable_auto_tools: bool = False,
@@ -123,7 +117,6 @@ class OpenAIServingResponses(GenerateBaseServing):
         enable_force_include_usage: bool = False,
         enable_per_request_metrics: bool = False,
         enable_log_outputs: bool = False,
-        default_chat_template_kwargs: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(
             engine_client=engine_client,
@@ -133,9 +126,6 @@ class OpenAIServingResponses(GenerateBaseServing):
         )
 
         self.online_renderer = online_renderer
-        self.chat_template = chat_template
-        self.chat_template_content_format: Final = chat_template_content_format
-        self.chat_template_kwargs = default_chat_template_kwargs or {}
         self.enable_log_outputs = enable_log_outputs
 
         # Set up the unified parser - either a unified parser or fall back to
@@ -209,9 +199,6 @@ class OpenAIServingResponses(GenerateBaseServing):
         return self.renderer.resolve_chat_params(
             request.build_chat_params(
                 reasoning_effort_map=self.online_renderer.reasoning_effort_map,
-            ),
-            fallback_config=ChatTemplateConfig(
-                default_chat_template_kwargs=self.chat_template_kwargs
             ),
         ).chat_template_kwargs
 
@@ -465,15 +452,7 @@ class OpenAIServingResponses(GenerateBaseServing):
                 if envs.VLLM_USE_EXPERIMENTAL_PARSER_CONTEXT:
                     # This is a feature in development for parsing
                     # tokens during generation instead of at the end
-                    template_config = (
-                        self.renderer.chat_template_config
-                        or ChatTemplateConfig(
-                            chat_template=self.chat_template,
-                            chat_template_content_format=(
-                                self.chat_template_content_format
-                            ),
-                        )
-                    )
+                    template_config = self.online_renderer.chat_template_config
                     context = ParsableContext(
                         response_messages=messages,
                         tokenizer=tokenizer,

@@ -174,7 +174,7 @@ class TokenizeChatRequest(OpenAIBaseModel):
             extra_kwargs["enable_thinking"] = reasoning_effort != "none"
 
         return ChatParams(
-            chat_template=self.chat_template or None,
+            chat_template=self.chat_template,
             chat_template_kwargs=merge_kwargs(
                 self.chat_template_kwargs,
                 extra_kwargs,

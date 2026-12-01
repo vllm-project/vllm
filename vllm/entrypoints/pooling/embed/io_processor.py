@@ -325,12 +325,6 @@ class EmbedIOProcessor(PoolingIOProcessor):
         request = ctx.request
         renderer = self.renderer
 
-        renderer._validate_chat_template(
-            request_chat_template=request.chat_template,
-            chat_template_kwargs=request.chat_template_kwargs,
-        )
-        renderer.validate_request_chat_template_kwargs(request.chat_template_kwargs)
-
         if isinstance(
             request, (EmbeddingBatchChatRequest, EmbeddingBatchChatInputRequest)
         ):
@@ -342,7 +336,7 @@ class EmbedIOProcessor(PoolingIOProcessor):
         chat_tok_params = request.build_tok_params(
             self.model_config, self.renderer.default_chat_tok_params
         )
-        chat_params = self._build_chat_params(request)
+        chat_params = request.build_chat_params(renderer, self.chat_template_config)
 
         params_seq = self._params_to_seq(ctx.pooling_params, num_requests)
         seq_lora_requests = self._lora_request_to_seq(ctx.lora_request, num_requests)

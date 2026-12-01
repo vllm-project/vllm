@@ -57,7 +57,6 @@ from vllm.entrypoints.serve.utils.request_logger import RequestLogger
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs import EngineInput
 from vllm.logger import init_logger
-from vllm.renderers.chat_utils import ChatTemplateContentFormatOption
 from vllm.renderers.chat_utils.types import ConversationMessage
 from vllm.renderers.hf import HfRenderer, resolve_chat_template
 from vllm.renderers.inputs.preprocess import (
@@ -259,8 +258,6 @@ class AnthropicServingMessages(OpenAIServingChat):
         *,
         online_renderer: "OnlineRenderer",
         request_logger: RequestLogger | None,
-        chat_template: str | None = None,
-        chat_template_content_format: ChatTemplateContentFormatOption = "auto",
         return_tokens_as_token_ids: bool = False,
         reasoning_parser: str = "",
         enable_auto_tools: bool = False,
@@ -270,7 +267,6 @@ class AnthropicServingMessages(OpenAIServingChat):
         enable_force_include_usage: bool = False,
         enable_log_outputs: bool = False,
         enable_log_deltas: bool = True,
-        default_chat_template_kwargs: dict[str, Any] | None = None,
         disabled_thinking_effort: AnthropicDisabledThinkingEffortOption = "auto",
         max_tokenize_tokens: int | None = None,
     ):
@@ -280,8 +276,6 @@ class AnthropicServingMessages(OpenAIServingChat):
             response_role=response_role,
             online_renderer=online_renderer,
             request_logger=request_logger,
-            chat_template=chat_template,
-            chat_template_content_format=chat_template_content_format,
             return_tokens_as_token_ids=return_tokens_as_token_ids,
             reasoning_parser=reasoning_parser,
             enable_auto_tools=enable_auto_tools,
@@ -291,7 +285,6 @@ class AnthropicServingMessages(OpenAIServingChat):
             enable_force_include_usage=enable_force_include_usage,
             enable_log_outputs=enable_log_outputs,
             enable_log_deltas=enable_log_deltas,
-            default_chat_template_kwargs=default_chat_template_kwargs,
         )
         self._merge_inline_system = self._should_merge_inline_system(online_renderer)
         self.disabled_thinking_effort_resolver = DisabledThinkingEffortResolver(

@@ -229,9 +229,7 @@ def model_config() -> MockModelConfig:
 @pytest.fixture
 def online_renderer(model_config: MockModelConfig, request) -> OnlineRenderer:
     exclude_tools_when_tool_choice_none = getattr(request, "param", False)
-    renderer = MagicMock()
-    # Non-Mistral stub; only needed so render_chat / preprocess_chat can
-    # inspect tokenizer type before render_chat_async is mocked.
+    renderer = MagicMock(is_mistral_tokenizer=False)
     renderer.tokenizer = MagicMock()
     renderer.chat_template_config = ChatTemplateConfig()
     renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(renderer)
@@ -263,10 +261,6 @@ def serving_responses(
         models=MagicMock(),
         online_renderer=online_renderer,
         request_logger=None,
-        chat_template=online_renderer.chat_template_config.chat_template,
-        chat_template_content_format=(
-            online_renderer.chat_template_config.chat_template_content_format
-        ),
         enable_auto_tools=True,
         tool_parser="openai",
     )

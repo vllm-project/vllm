@@ -67,8 +67,9 @@ def _truncate_text_to_tokens(
     if max_tokens <= 0:
         return "", 0
 
+    is_mistral = is_mistral_tokenizer(tokenizer)
     while text:
-        if is_mistral_tokenizer(tokenizer):
+        if is_mistral:
             token_ids = tokenizer.encode(text, add_special_tokens=False)
             num_tokens = len(token_ids)
             if num_tokens <= max_tokens:

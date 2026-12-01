@@ -29,7 +29,6 @@ from vllm.tasks import PoolingTask
 from vllm.transformers_utils.config import (
     get_sentence_transformers_chat_template_kwargs,
 )
-from vllm.utils.mistral import is_mistral_tokenizer
 
 from ..base.io_processor import PoolingIOProcessor
 from ..pooling.protocol import PoolingCompletionRequest
@@ -494,7 +493,7 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
 
-        if is_mistral_tokenizer(self.tokenizer):
+        if self.renderer.is_mistral_tokenizer:
             raise ValueError("MistralTokenizer not supported for cross-encoding")
 
         from vllm.model_executor.model_loader import get_model_cls
@@ -779,7 +778,7 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
 
         chat_template_kwargs = self.renderer.resolve_chat_params(
             ChatParams(),
-            fallback_config=self.chat_template_config,
+            template_config=self.chat_template_config,
             template_kwargs=chat_template_kwargs,
         ).chat_template_kwargs
         if chat_template is None and self.saved_chat_template is not None:

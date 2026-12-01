@@ -53,6 +53,7 @@ from vllm.tokenizers import TokenizerLike
 from vllm.tokenizers.hf import HfTokenizer, maybe_make_thread_pool
 from vllm.utils.async_utils import make_async
 from vllm.utils.counter import AtomicCounter
+from vllm.utils.mistral import is_mistral_tokenizer
 from vllm.utils.torch_utils import set_default_torch_num_threads
 from vllm.v1.metrics.stats import MultiModalCacheStats
 
@@ -119,16 +120,19 @@ class _SwappableExecutor(Executor):
 class BaseRenderer(ABC, Generic[_T]):
     _server_owned_chat_template_kwargs: ClassVar[frozenset[str]] = frozenset()
 
-    def _validate_chat_template(
+    def validate_chat_template(
         self,
         request_chat_template: str | None,
         chat_template_kwargs: dict[str, Any] | None,
+        *,
+        template_config: "ChatTemplateConfig | None" = None,
     ) -> None:
+        """Enforce the configured trust policy for request-supplied templates."""
         from .chat_utils.chat_template import has_request_chat_template
 
         if not has_request_chat_template(request_chat_template, chat_template_kwargs):
             return
-        config = self.chat_template_config
+        config = template_config or self.chat_template_config
         if config is None or not config.trust_request_chat_template:
             raise VLLMValidationError(
                 "Chat template is passed with request, but "
@@ -286,6 +290,10 @@ class BaseRenderer(ABC, Generic[_T]):
         """
         return
 
+    @cached_property
+    def is_mistral_tokenizer(self) -> bool:
+        return is_mistral_tokenizer(self.tokenizer)
+
     def get_tokenizer(self) -> _T:
         tokenizer = self.tokenizer
         if tokenizer is None:
@@ -433,12 +441,12 @@ class BaseRenderer(ABC, Generic[_T]):
         self,
         chat_params: ChatParams,
         *,
-        fallback_config: "ChatTemplateConfig | None" = None,
+        template_config: "ChatTemplateConfig | None" = None,
         template_kwargs: dict[str, Any] | None = None,
         mm_processor_kwargs: dict[str, Any] | None = None,
     ) -> ChatParams:
         """Apply startup defaults to parameters built from a request."""
-        config = self.chat_template_config or fallback_config
+        config = template_config or self.chat_template_config
         defaults = None
         if config is not None:
             defaults = config.default_chat_template_kwargs

@@ -23,6 +23,7 @@ from vllm.renderers import BaseRenderer
 from vllm.renderers.online_derenderer import OnlineDerenderer
 from vllm.tokenizers import get_tokenizer
 from vllm.tokenizers.detokenizer_utils import convert_ids_list_to_tokens
+from vllm.utils.mistral import is_mistral_tokenizer
 
 MODEL_NAME = "vllm/tiny-random-LlamaForCausalLM"
 
@@ -1958,7 +1959,9 @@ def _derender_hermes_chat(
     parser_cls: type | None = None,
 ):
     tokenizer = get_tokenizer(MODEL_NAME)
-    renderer = MagicMock(chat_template_config=None)
+    renderer = MagicMock(
+        chat_template_config=None, is_mistral_tokenizer=is_mistral_tokenizer(tokenizer)
+    )
     renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(renderer)
     renderer.get_tokenizer.return_value = tokenizer
     model_config = MagicMock()
@@ -2068,7 +2071,9 @@ def test_derender_chat_drops_tool_calls_with_none_tool_choice(use_stub_parser):
 
 
 def _make_derenderer(tokenizer, generation_config: dict | None = None, **kwargs):
-    renderer = MagicMock(chat_template_config=None)
+    renderer = MagicMock(
+        chat_template_config=None, is_mistral_tokenizer=is_mistral_tokenizer(tokenizer)
+    )
     renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(renderer)
     renderer.get_tokenizer.return_value = tokenizer
     renderer.get_eos_token_id.return_value = tokenizer.eos_token_id
