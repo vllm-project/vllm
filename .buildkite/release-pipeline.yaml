@@ -263,7 +263,7 @@ steps:
               --build-arg BUILD_BASE_IMAGE=scratch --build-context "rust-frontend-binary=$$workdir/$$artifact_dir" \
               $(bash .buildkite/scripts/docker-build-metadata-args.sh rust-frontend) \
               --provenance=false --push "$$workdir"
-            docker run --rm --pull=always "$$staging_repo:$$BUILDKITE_BUILD_ID-$$arch-rust-frontend" --version
+            docker run --rm --pull=always "$$staging_repo:$$BUILDKITE_COMMIT-$$arch-rust-frontend" --version
 
       - label: "Package Rust frontend - aarch64"
         key: package-rust-frontend-arm64
@@ -546,7 +546,7 @@ steps:
             set -euo pipefail
             staging_repo=$${VLLM_STAGING_IMAGE_REPO:-public.ecr.aws/q9t5s3a7/vllm-release-repo}
             aws ecr-public get-login-password --region us-east-1 | docker login --username AWS --password-stdin "$${staging_repo%%/*}"
-            build_ref="$$staging_repo:$$BUILDKITE_BUILD_ID"
+            build_ref="$$staging_repo:$$BUILDKITE_COMMIT"
             docker buildx imagetools create -t "$$build_ref-rust-frontend" \
               "$$build_ref-x86_64-rust-frontend" "$$build_ref-aarch64-rust-frontend"
 
@@ -564,7 +564,7 @@ steps:
             aws ecr-public get-login-password --region us-east-1 | docker login --username AWS --password-stdin "$${staging_repo%%/*}"
             hub=vllm/vllm-rust-frontend
             docker buildx imagetools create -t "$$hub:nightly-$$BUILDKITE_COMMIT" \
-              -t "$$hub:nightly" -t vllm/vllm:nightly-rust-frontend "$$staging_repo:$$BUILDKITE_BUILD_ID-rust-frontend"
+              -t "$$hub:nightly" -t vllm/vllm:nightly-rust-frontend "$$staging_repo:$$BUILDKITE_COMMIT-rust-frontend"
           - bash .buildkite/scripts/cleanup-nightly-builds.sh nightly- vllm/vllm-rust-frontend
         secrets: &rust_frontend_publish_secrets {RELEASE_DOCKERHUB_TOKEN: VLLM_DOCKERHUB_TOKEN}
         plugins: &rust_frontend_publish_plugins

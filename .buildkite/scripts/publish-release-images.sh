@@ -244,7 +244,7 @@ if target_enabled rust-frontend; then
   tag="v${RELEASE_VERSION}"
   docker buildx imagetools create -t "$hub:$tag" -t "$hub:latest" \
     -t "vllm/vllm:$tag-rust-frontend" -t vllm/vllm:latest-rust-frontend \
-    "$staging_repo:$BUILDKITE_BUILD_ID-rust-frontend"
+    "$staging_repo:$COMMIT-rust-frontend"
 fi
 
 echo ""
