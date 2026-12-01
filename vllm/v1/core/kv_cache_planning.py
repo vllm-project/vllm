@@ -261,7 +261,19 @@ def unify_kv_cache_spec_page_size(
             if max_page_size % layer_page_size == 0:
                 ratio = max_page_size // layer_page_size
                 new_block_size = layer_spec.block_size * ratio
-                new_spec = replace(layer_spec, block_size=new_block_size)
+                if getattr(layer_spec, "page_size_padded", None) is not None:
+                    # Keep page_size_padded in sync when scaling block_size;
+                    # drop padding if the scaled unpadded page already matches.
+                    unpadded_spec = replace(
+                        layer_spec, block_size=new_block_size, page_size_padded=None
+                    )
+                    new_spec = (
+                        unpadded_spec
+                        if unpadded_spec.page_size_bytes == max_page_size
+                        else replace(unpadded_spec, page_size_padded=max_page_size)
+                    )
+                else:
+                    new_spec = replace(layer_spec, block_size=new_block_size)
             elif isinstance(layer_spec, AttentionSpec) and not isinstance(
                 layer_spec, MLAAttentionSpec
             ):

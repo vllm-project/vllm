@@ -178,6 +178,83 @@ def test_sliding_window_skip_page_size_padded_draft_and_undersized_fallback(
     )
 
 
+def test_unify_scales_padded_attention_specs_with_larger_swa_page():
+    """When a draft or non-draft SWA layer drops skip_page_size_padded and its
+    native page becomes max_page_size, unifying target layers that already carry
+    page_size_padded must scale or drop page_size_padded alongside block_size.
+    """
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        FullAttentionManager,
+        SlidingWindowManager,
+    )
+
+    # Target full-attention skip layer (bf16, bs=16 -> 32 KiB) and quantized
+    # layer (fp8, bs=16 -> 16 KiB padded to 32 KiB), plus a target SWA layer
+    # whose unpadded page equals its padding (fp8, bs=64 -> 64 KiB padded to
+    # 64 KiB), unified against a larger draft SWA layer (bf16, bs=64 -> 128 KiB).
+    target_bf16 = FullAttentionManager.layer_config(
+        AttentionSpec(
+            block_size=16,
+            num_kv_heads=8,
+            head_size=64,
+            dtype=torch.bfloat16,
+        )
+    )
+    target_fp8_padded = FullAttentionManager.layer_config(
+        AttentionSpec(
+            block_size=16,
+            num_kv_heads=8,
+            head_size=64,
+            dtype=torch.uint8,
+            page_size_padded=32768,
+        )
+    )
+    target_swa_exact_padded = SlidingWindowManager.layer_config(
+        AttentionSpec(
+            block_size=64,
+            num_kv_heads=8,
+            head_size=64,
+            dtype=torch.uint8,
+            page_size_padded=65536,
+        ),
+        sliding_window=128,
+    )
+    draft_swa = SlidingWindowManager.layer_config(
+        AttentionSpec(
+            block_size=64,
+            num_kv_heads=8,
+            head_size=64,
+            dtype=torch.bfloat16,
+        ),
+        sliding_window=128,
+    )
+
+    unified = unify_kv_cache_spec_page_size(
+        {
+            "target.0": target_bf16,
+            "target.1": target_fp8_padded,
+            "target.2": target_swa_exact_padded,
+            "draft.0": draft_swa,
+        }
+    )
+
+    assert unified["target.0"].spec.block_size == 64
+    assert unified["target.0"].spec.page_size_padded is None
+    assert unified["target.0"].spec.page_size_bytes == 131072
+
+    assert unified["target.1"].spec.block_size == 64
+    assert unified["target.1"].spec.page_size_padded == 131072
+    assert unified["target.1"].spec.page_size_bytes == 131072
+
+    assert unified["target.2"].spec.block_size == 128
+    assert unified["target.2"].spec.page_size_padded is None
+    assert unified["target.2"].spec.page_size_bytes == 131072
+
+    assert unified["draft.0"].spec.block_size == 64
+    assert unified["draft.0"].spec.page_size_padded is None
+    assert unified["draft.0"].spec.page_size_bytes == 131072
+
+
 @pytest.mark.parametrize(
     "signals,expected",
     [
