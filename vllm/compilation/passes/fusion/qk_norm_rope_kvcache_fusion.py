@@ -12,7 +12,6 @@ from torch._higher_order_ops.auto_functionalize import auto_functionalized
 from torch._inductor.pattern_matcher import PatternMatcherPass
 
 import vllm.ir.ops
-from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import VllmConfig, get_layers_from_vllm_config
 from vllm.config.utils import Range
 from vllm.logger import init_logger
@@ -80,12 +79,12 @@ def fused_qk_norm_rope_and_unified_kv_cache_update_impl(
             is_neox,
             kv_cache,
             layer_slot_mapping,
-            v_norm,
-            q_out_fp8,
-            q_scale,
+            v_norm=v_norm,
+            q_out_fp8=q_out_fp8,
+            q_scale=q_scale,
         )
     else:
-        # Profiling/dummy run: define q_out/k_out (consumed by attention).
+        # Profiling/dummy run: define q_out/k_out/q_out_fp8 (consumed by attention).
         q_out.zero_()
         k_out.zero_()
         if q_out_fp8 is not None:
@@ -240,15 +239,15 @@ class QkNormRopeKvCachePattern:
             if layer.query_quant is not None
             else GroupShape.PER_TENSOR
         )
-        # Static per-tensor Q quant is folded into the fused kernel when the
-        # installed AITER supports it; otherwise Q is quantized separately.
-        self.fuse_query_quant = self.query_quant_group_shape.is_per_tensor() and bool(
-            rocm_aiter_ops.qk_norm_rope_cache_supports_q_fp8()
-        )
 
         self.q_size = self.num_heads * self.head_size
         self.k_size = self.num_kv_heads * self.head_size
         self.v_size = self.num_kv_heads * self.head_size_v
+        # The kernel takes one scalar Q scale; per-head scales quantize separately.
+        self.fold_query_quant = quant_query and (
+            self.query_quant_group_shape.is_per_tensor()
+            or self.query_quant_group_shape == GroupShape(-1, self.q_size)
+        )
 
         self.rope_matcher: MatcherRotaryEmbedding | MatcherMRotaryEmbedding = (
             MatcherRotaryEmbedding(
@@ -357,8 +356,14 @@ class QkNormRopeKvCachePattern:
         query: torch.Tensor,
         q_scale: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        # torch.empty also matches the AITER op's empty_like allocation (which
+        # only adds layout=strided); empty_like would miss the static op's.
+        q_out = torch.empty(
+            query.shape,
+            device=query.device,
+            dtype=current_platform.fp8_dtype(),
+        )
         if self.query_quant_group_shape.is_per_tensor():
-            q_out = torch.empty_like(query, dtype=current_platform.fp8_dtype())
             q_quant = auto_functionalized(
                 torch.ops.vllm.rocm_aiter_per_tensor_quant.default,
                 out=q_out,
@@ -374,11 +379,6 @@ class QkNormRopeKvCachePattern:
         # historical per-head shape (-1, block_size). This also covers the
         # degenerate one-local-KV-head case where a scalar scale is represented
         # as (-1, q_size), rather than changing Attention's classification.
-        q_out = torch.empty(
-            query.shape,
-            device=query.device,
-            dtype=current_platform.fp8_dtype(),
-        )
         q_quant = auto_functionalized(
             torch.ops._C.static_scaled_fp8_quant.default,
             result=q_out,
@@ -451,41 +451,16 @@ class QkNormRopeKvCachePattern:
         )
         _, _, v = qkv.split([self.q_size, self.k_size, self.v_size], dim=-1)
         v = v.view(qkv.shape[0], self.num_kv_heads, self.head_size_v)
-
-        if self.fuse_query_quant:
-            # The fused kernel fp8-quantizes Q with the same q_scale the replaced
-            # quant op consumed, so we skip the separate scaled_quant. The bf16
-            # q_out is still written by the kernel but goes unused here.
-            q_out_fp8 = torch.empty(
+        q_out_fp8 = (
+            torch.empty(
                 qkv.shape[0],
-                self.num_heads,
-                self.head_size,
+                self.q_size,
                 device=qkv.device,
                 dtype=current_platform.fp8_dtype(),
             )
-            results = auto_functionalized(
-                self.FUSED_OP,
-                q_out=q_out,
-                k_out=k_out,
-                qkv=qkv,
-                positions=positions,
-                q_weight=q_weight,
-                k_weight=k_weight,
-                rms_norm_eps=self.eps,
-                cos_sin_cache=cos_sin_cache,
-                is_neox=self.is_neox,
-                v_norm=self.v_norm,
-                layer_name=self._get_layer_name(layer_name),
-                q_out_fp8=q_out_fp8,
-                q_scale=q_scale,
-            )
-            # results = [dummy, q_out, k_out, q_out_fp8]
-            q_fp8 = results[3].view(-1, self.q_size)
-            # Static per-tensor scale is an unchanged input; return it as the scale
-            # output the pattern exposes (the separate quant op's scale write-back).
-            return results[0], q_fp8, results[2], v, q_scale
-
-        # Per-head/group form or older AITER: re-quantize the bf16 Q separately.
+            if self.fold_query_quant
+            else None
+        )
         results = auto_functionalized(
             self.FUSED_OP,
             q_out=q_out,
@@ -499,9 +474,19 @@ class QkNormRopeKvCachePattern:
             is_neox=self.is_neox,
             v_norm=self.v_norm,
             layer_name=self._get_layer_name(layer_name),
-            q_out_fp8=None,
-            q_scale=None,
+            q_out_fp8=q_out_fp8,
+            q_scale=q_scale if self.fold_query_quant else None,
         )
+        if self.fold_query_quant:
+            op_return, _, k_out, q_out_fp8 = results
+            # Static quant leaves the scale unchanged; return it in place of
+            # the per-tensor quant op's functionalized scale output.
+            if self.query_quant_group_shape.is_per_tensor():
+                return op_return, q_out_fp8, k_out, v, q_scale
+            return op_return, q_out_fp8, k_out, v
+
+        # Re-apply the same quant form on the kernel's bf16 q_out; the fused
+        # operation does not quantize Q with per-head scales.
         q_fp8_flat = results[1].view(-1, self.q_size)
         q_fp8, q_scale_out = self._quantize_query(q_fp8_flat, q_scale)
         if q_scale_out is None:

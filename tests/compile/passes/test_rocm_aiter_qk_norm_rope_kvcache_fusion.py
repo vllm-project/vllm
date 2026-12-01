@@ -3,11 +3,9 @@
 
 import contextlib
 import os
-from importlib.metadata import version
 
 import pytest
 import torch
-from packaging.version import Version
 
 import vllm.compilation.passes.fusion.qk_norm_rope_kvcache_fusion as fusion_module
 import vllm.config
@@ -177,6 +175,10 @@ class QKNormRoPEKVCacheTestModel(torch.nn.Module):
             )
             self.attn._k_scale_float = 0.5
             self.attn._v_scale_float = 0.25
+            if self.attn.query_quant is not None:
+                self.attn._q_scale = torch.tensor(
+                    0.5, dtype=torch.float32, device=device
+                )
         else:
             self.attn._k_scale = self.attn._k_scale.to(device)
             self.attn._v_scale = self.attn._v_scale.to(device)
@@ -632,22 +634,17 @@ def _run_qk_norm_rope_kvcache_fusion_test(
                 assert backend.op_count(op, before=True) > 0
                 assert backend.op_count(op) > 0
 
-        if use_quark_scalar_query_scale:
+        if q_fused.dtype == FP8_DTYPE:
+            # Only the one-local-KV-head quark scale takes the static quant op.
             expected_quant_op = (
-                torch.ops.vllm.rocm_aiter_per_tensor_quant.default
-                if num_kv_heads != 1
-                else torch.ops._C.static_scaled_fp8_quant.default
+                torch.ops._C.static_scaled_fp8_quant.default
+                if use_quark_scalar_query_scale and num_kv_heads == 1
+                else torch.ops.vllm.rocm_aiter_per_tensor_quant.default
             )
             assert backend.op_count(expected_quant_op, before=True) > 0
-            # With AITER support, RoPE per-tensor Q quant is folded into the fused
-            # kernel (q_out_fp8). MRoPE and the per-head/group form keep the
-            # separate query quantization.
-            q_quant_folded = (
-                mrope_section is None
-                and num_kv_heads != 1
-                and rocm_aiter_ops.qk_norm_rope_cache_supports_q_fp8()
-            )
-            if q_quant_folded:
+            # The plain-RoPE kernel writes the fp8 query itself (q_out_fp8);
+            # MRoPE keeps the separate quant op.
+            if mrope_section is None:
                 assert backend.op_count(expected_quant_op) == 0
             else:
                 assert backend.op_count(expected_quant_op) > 0
@@ -676,13 +673,11 @@ def _run_qk_norm_rope_kvcache_fusion_test(
         else:
             cache_atol, cache_rtol = ATOL, RTOL
 
-        # The fused k_out is the dequantized cache write, so it carries the same
-        # rounding; FA and ROCM_ATTN prefill consume it directly. Unified reads K
-        # from the cache and asks the kernel not to write k_out at all.
+        # FA and ROCM_ATTN prefill consume the fused k_out directly; it is the
+        # pre-quant K, like the unfused path. Unified reads K from the cache and
+        # asks the kernel not to write k_out.
         if attn_backend != AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN:
-            torch.testing.assert_close(
-                k_unfused, k_fused, atol=cache_atol, rtol=cache_rtol
-            )
+            torch.testing.assert_close(k_unfused, k_fused, atol=ATOL, rtol=RTOL)
 
         if not model.has_v_norm:
             # Bit exact since no processing had been done on v for both paths.
@@ -715,56 +710,57 @@ _FUSION_CONFIGS = [
     pytest.param(32, 4, 512, 512, True, id="gemma4_full"),
 ]
 
+_BACKEND_LAYOUTS = [
+    # ROCM_ATTN always writes the shuffled, interleaved-V layout and needs each
+    # K/V side contiguous per block, so head-major only.
+    pytest.param(
+        AttentionBackendEnum.ROCM_ATTN,
+        "0",
+        KVCacheLayout.LBHNC,
+        id="rocm_attn",
+    ),
+    # Unified never reads the shuffle env; its strided views take any layout.
+    pytest.param(
+        AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN,
+        "0",
+        KVCacheLayout.LBHNC,
+        id="unified-head_major",
+    ),
+    pytest.param(
+        AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN,
+        "0",
+        KVCacheLayout.LBNHC,
+        id="unified-token_major",
+    ),
+    # FA takes any layout unshuffled; its shuffle writer needs each K/V side
+    # contiguous per block, so head-major only.
+    pytest.param(
+        AttentionBackendEnum.ROCM_AITER_FA,
+        "0",
+        KVCacheLayout.LBHNC,
+        id="fa-head_major",
+    ),
+    pytest.param(
+        AttentionBackendEnum.ROCM_AITER_FA,
+        "0",
+        KVCacheLayout.LBNHC,
+        id="fa-token_major",
+    ),
+    pytest.param(
+        AttentionBackendEnum.ROCM_AITER_FA,
+        "1",
+        KVCacheLayout.LBHNC,
+        id="fa-shuffle",
+    ),
+]
+
 
 @pytest.mark.parametrize(
     "num_heads, num_kv_heads, head_size, rotary_dim, is_neox",
     _FUSION_CONFIGS,
 )
 @pytest.mark.parametrize(
-    "attn_backend, use_shuffle_kv_layout, kv_layout",
-    [
-        # ROCM_ATTN always writes the shuffled, interleaved-V layout and needs each
-        # K/V side contiguous per block, so head-major only.
-        pytest.param(
-            AttentionBackendEnum.ROCM_ATTN,
-            "0",
-            KVCacheLayout.LBHNC,
-            id="rocm_attn",
-        ),
-        # Unified never reads the shuffle env; its strided views take any layout.
-        pytest.param(
-            AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN,
-            "0",
-            KVCacheLayout.LBHNC,
-            id="unified-head_major",
-        ),
-        pytest.param(
-            AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN,
-            "0",
-            KVCacheLayout.LBNHC,
-            id="unified-token_major",
-        ),
-        # FA takes any layout unshuffled; its shuffle writer needs each K/V side
-        # contiguous per block, so head-major only.
-        pytest.param(
-            AttentionBackendEnum.ROCM_AITER_FA,
-            "0",
-            KVCacheLayout.LBHNC,
-            id="fa-head_major",
-        ),
-        pytest.param(
-            AttentionBackendEnum.ROCM_AITER_FA,
-            "0",
-            KVCacheLayout.LBNHC,
-            id="fa-token_major",
-        ),
-        pytest.param(
-            AttentionBackendEnum.ROCM_AITER_FA,
-            "1",
-            KVCacheLayout.LBHNC,
-            id="fa-shuffle",
-        ),
-    ],
+    "attn_backend, use_shuffle_kv_layout, kv_layout", _BACKEND_LAYOUTS
 )
 @pytest.mark.parametrize("num_tokens", [5, 2048])
 @pytest.mark.parametrize("enable_aiter_triton_rope", [True, False])
@@ -775,15 +771,9 @@ _FUSION_CONFIGS = [
 @pytest.mark.parametrize("custom_op", ["+rotary_embedding", "+rms_norm"])
 # Gemma4 applies a weightless V-norm on every attention layer; cover both.
 @pytest.mark.parametrize("has_v_norm", [False, True])
-# The fused_qk_norm_rope_cache kernel used by this test aborts on AITER < 0.1.20
-# (fused_qk_norm_rope_cache_quant.cu: "k_cache/v_cache must be contiguous within
-# a block")
 @pytest.mark.skipif(
-    not Version(version("amd_aiter")) >= Version("0.1.20"),
-    reason=(
-        "Requires AITER >= 0.1.20; older kernels abort on "
-        "fused_qk_norm_rope_cache (k_cache/v_cache contiguity)"
-    ),
+    not IS_AITER_FOUND,
+    reason="Requires AITER",
 )
 def test_qk_norm_rope_kvcache_fusion(
     num_tokens: int,
@@ -830,6 +820,71 @@ def test_qk_norm_rope_kvcache_fusion(
         has_v_norm=has_v_norm,
         monkeypatch=monkeypatch,
         expect_fusion=expect_fusion,
+    )
+
+
+# Per-TP-rank heads from the HF configs, one per Q-scale fold: Qwen3-30B-A3B TP1
+# is per-tensor; GLM-4.7 TP8 (partial rotary) has one local KV head.
+_MODEL_CONFIGS = [
+    pytest.param(32, 4, 128, 128, 1e-6, id="qwen3_30b_a3b-tp1"),
+    pytest.param(12, 1, 128, 64, 1e-5, id="glm_4.7-tp8"),
+]
+
+# test_qk_norm_rope_kvcache_fusion sweeps layouts and block sizes on an fp8 cache.
+_ONE_LAYOUT_PER_BACKEND = [
+    p
+    for p in _BACKEND_LAYOUTS
+    if p.id in ("rocm_attn", "unified-head_major", "fa-head_major")
+]
+
+
+# With an fp8 KV cache, FA and ROCM_ATTN consume the kernel's k_out
+# (k_out_unquantized); unified consumes its fp8 query (q_out_fp8).
+@pytest.mark.parametrize(
+    "num_heads, num_kv_heads, head_size, rotary_dim, rms_norm_eps", _MODEL_CONFIGS
+)
+@pytest.mark.parametrize(
+    "attn_backend, use_shuffle_kv_layout, kv_layout", _ONE_LAYOUT_PER_BACKEND
+)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.skipif(
+    not IS_AITER_FOUND,
+    reason="Requires AITER",
+)
+def test_qk_norm_rope_kvcache_fusion_k_out_unquantized_and_q_out_fp8(
+    num_heads: int,
+    num_kv_heads: int,
+    head_size: int,
+    rotary_dim: int,
+    rms_norm_eps: float,
+    attn_backend: AttentionBackendEnum,
+    use_shuffle_kv_layout: str,
+    kv_layout: KVCacheLayout,
+    dtype: torch.dtype,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    _run_qk_norm_rope_kvcache_fusion_test(
+        attn_backend=attn_backend,
+        enable_aiter_triton_rope=False,
+        num_tokens=5,
+        num_heads=num_heads,
+        num_kv_heads=num_kv_heads,
+        head_size=head_size,
+        rotary_dim=rotary_dim,
+        block_size=16,
+        is_neox=True,
+        use_shuffle_kv_layout=use_shuffle_kv_layout,
+        kv_layout=kv_layout,
+        dtype=dtype,
+        kv_cache_dtype="fp8",
+        rms_norm_eps=rms_norm_eps,
+        custom_op="+rotary_embedding",
+        monkeypatch=monkeypatch,
+        # Only unified quantizes Q; the quark scale covers both the per-tensor
+        # and the one-local-KV-head q_out_fp8 folds.
+        use_quark_scalar_query_scale=(
+            attn_backend == AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN
+        ),
     )
 
 
@@ -924,50 +979,6 @@ def test_qk_norm_mrope_kvcache_fusion_quark_scalar_query_scale(
         monkeypatch=monkeypatch,
         mrope_section=(24, 20, 20),
         mrope_interleaved=True,
-        use_quark_scalar_query_scale=True,
-    )
-
-
-@pytest.mark.parametrize(
-    ("num_heads", "num_kv_heads"),
-    [(32, 2), (16, 1), (8, 1)],
-    ids=["tp2", "tp4", "tp8"],
-)
-@pytest.mark.parametrize("q_fp8_fold", [True, False], ids=["fold_q", "separate_q"])
-@pytest.mark.skipif(not IS_AITER_FOUND, reason="Requires AITER")
-def test_qk_norm_rope_kvcache_fusion_quark_scalar_query_scale(
-    num_heads: int,
-    num_kv_heads: int,
-    q_fp8_fold: bool,
-    monkeypatch: pytest.MonkeyPatch,
-):
-    # RoPE (non-MRoPE) fp8 quant_query path. For num_kv_heads != 1 the query
-    # scale is per-tensor, so the Q fp8 quant is folded into the fused kernel
-    # (q_out_fp8) when AITER supports it; num_kv_heads == 1 uses the
-    # per-head/group static quant, which stays separate. q_fp8_fold=False
-    # covers the older-AITER fallback that keeps the separate quant.
-    if not q_fp8_fold:
-        monkeypatch.setattr(
-            rocm_aiter_ops, "qk_norm_rope_cache_supports_q_fp8", lambda: False
-        )
-    _run_qk_norm_rope_kvcache_fusion_test(
-        attn_backend=AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN,
-        enable_aiter_triton_rope=False,
-        num_tokens=5,
-        num_heads=num_heads,
-        num_kv_heads=num_kv_heads,
-        head_size=128,
-        rotary_dim=128,
-        block_size=16,
-        is_neox=True,
-        use_shuffle_kv_layout="0",
-        kv_layout=KVCacheLayout.LBHNC,
-        dtype=torch.bfloat16,
-        kv_cache_dtype="fp8",
-        rms_norm_eps=1e-6,
-        custom_op="+rotary_embedding",
-        has_v_norm=False,
-        monkeypatch=monkeypatch,
         use_quark_scalar_query_scale=True,
     )
 
@@ -1110,8 +1121,8 @@ def test_mrope_attention_context_failure_propagates(
 
 
 @pytest.mark.skipif(
-    not Version(version("amd_aiter")) >= Version("0.1.20"),
-    reason="Requires AITER >= 0.1.20",
+    not IS_AITER_FOUND,
+    reason="Requires AITER",
 )
 def test_qk_norm_rope_kvcache_fusion_interleaves_every_layer(
     monkeypatch: pytest.MonkeyPatch,
