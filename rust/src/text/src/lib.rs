@@ -114,6 +114,18 @@ impl TextRequestProcessor {
         self.max_model_len
     }
 
+    /// Return the maximum accepted logprobs count; negative means no limit.
+    pub fn max_logprobs(&self) -> i32 {
+        self.max_logprobs
+    }
+
+    /// Return the primary EOS token ID and the generation config's other EOS
+    /// token IDs, on which generation stops unless `ignore_eos` is set.
+    pub fn eos_token_ids(&self) -> Result<(Option<u32>, std::collections::BTreeSet<u32>)> {
+        let hints = self.backend.sampling_hints()?;
+        Ok((hints.primary_eos_token_id, hints.extra_eos_token_ids))
+    }
+
     fn prepare_prompt_tokens(
         &self,
         prompt: Prompt,

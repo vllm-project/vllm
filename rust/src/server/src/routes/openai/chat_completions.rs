@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 pub(crate) mod convert;
+pub(crate) mod derender;
 mod types;
 mod validate;
 

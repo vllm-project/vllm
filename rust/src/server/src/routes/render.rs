@@ -26,7 +26,9 @@ use crate::routes::inference::generate::{
 use crate::routes::openai::chat_completions::convert::{PreparedRequest, prepare_chat_request};
 use crate::routes::openai::utils::types::{ListModelsResponse, ModelObject, StreamOptions};
 use crate::routes::openai::utils::validate_max_output_tokens;
-use crate::routes::openai::{ChatCompletionRequest, CompletionRequest, lower_completion_request};
+use crate::routes::openai::{
+    ChatCompletionRequest, CompletionRequest, derender_chat, lower_completion_request,
+};
 use crate::utils::{resolve_request_context, unix_timestamp};
 
 pub(crate) fn build_router(state: Arc<RenderState>) -> Router {
@@ -42,6 +44,10 @@ pub(crate) fn build_router(state: Arc<RenderState>) -> Router {
         .route(
             "/v1/completions/render",
             post(render_completion::<RenderState>),
+        )
+        .route(
+            "/v1/chat/completions/derender",
+            post(derender_chat::<RenderState>),
         )
         .with_state(state)
         .layer(DefaultBodyLimit::max(DEFAULT_REQUEST_BODY_LIMIT_BYTES))

@@ -32,11 +32,10 @@ use self::convert::{ResponseOptions, prepare_generate_request};
 pub(crate) use self::features::{MmPayload, MultiModalFeatures};
 use self::types::{
     GenerateChoiceLogProbs, GenerateLogProb, GenerateLogProbs, GenerateLogProbsContent,
-    GenerateLogprob, GenerateOutputMode, GenerateResponse, GenerateResponseChoice,
-    GenerateResponseStreamChoice, GenerateStreamResponse, MmResponseInfo, PerRequestMetrics,
-    PlaceholderRangeInfo,
+    GenerateLogprob, GenerateResponse, GenerateResponseChoice, GenerateResponseStreamChoice,
+    GenerateStreamResponse, MmResponseInfo, PerRequestMetrics, PlaceholderRangeInfo,
 };
-pub(crate) use self::types::{GenerateRequest, GenerateSamplingParams};
+pub(crate) use self::types::{GenerateOutputMode, GenerateRequest, GenerateSamplingParams};
 pub(crate) use self::validate::validate_request;
 use crate::config::ApiServerOptions;
 use crate::error::{
