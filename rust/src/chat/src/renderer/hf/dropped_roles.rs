@@ -13,6 +13,7 @@
 
 use std::collections::HashSet;
 
+use minijinja::machinery::{Token, tokenize};
 use uuid::Uuid;
 
 use super::{TemplateContent, TemplateContentPart, TemplateMessage};
@@ -21,10 +22,24 @@ use crate::error::{Error, Result};
 /// Extra template renders spent confirming a drop. Unresolved turns are kept.
 const MAX_EXTRA_RENDERS: u32 = 8;
 
-/// Whether `source` dispatches on role, the same cases the Python AST walk
-/// treats as a filter: a comparison of `.role` / `['role']`, or
-/// `selectattr` / `rejectattr` on `role`.
+/// Whether `source` dispatches on role.
+///
+/// Looks at real Jinja code only: `.role` or a `['role']` subscript next to
+/// `==`, `!=`, or `in`, or `selectattr` / `rejectattr` whose attribute
+/// argument is `role`. Comments, raw blocks, and string literals do not
+/// count. A template that cannot be tokenized falls back to a substring check.
 pub(super) fn template_filters_by_role(source: &str) -> bool {
+    let tokens = match tokenize(source, false, Default::default(), Default::default())
+        .collect::<std::result::Result<Vec<_>, _>>()
+    {
+        Ok(tokens) => tokens,
+        Err(_) => return filters_by_role_substring(source),
+    };
+    filters_by_role_tokens(&tokens)
+}
+
+/// Substring check used when the lexer rejects the template.
+fn filters_by_role_substring(source: &str) -> bool {
     let mentions_role =
         source.contains(".role") || source.contains("['role']") || source.contains("[\"role\"]");
     let compares = source.contains("==") || source.contains("!=") || source.contains(" in ");
@@ -33,6 +48,190 @@ pub(super) fn template_filters_by_role(source: &str) -> bool {
     }
     (source.contains("selectattr") || source.contains("rejectattr"))
         && (source.contains("'role'") || source.contains("\"role\""))
+}
+
+fn filters_by_role_tokens(tokens: &[(Token<'_>, minijinja::machinery::Span)]) -> bool {
+    let mut segment = Vec::new();
+    let mut in_code = false;
+    for (token, _) in tokens {
+        match token {
+            Token::BlockStart | Token::VariableStart => {
+                in_code = true;
+                segment.clear();
+            }
+            Token::BlockEnd | Token::VariableEnd => {
+                if in_code && segment_filters_by_role(&segment) {
+                    return true;
+                }
+                in_code = false;
+                segment.clear();
+            }
+            Token::TemplateData(_) => {}
+            token if in_code => segment.push(token),
+            _ => {}
+        }
+    }
+    false
+}
+
+fn segment_filters_by_role(tokens: &[&Token<'_>]) -> bool {
+    attr_filter_on_role(tokens) || role_access_compared(tokens)
+}
+
+fn attr_filter_on_role(tokens: &[&Token<'_>]) -> bool {
+    tokens.iter().enumerate().any(|(index, token)| {
+        let Token::Ident(name) = token else {
+            return false;
+        };
+        (*name == "selectattr" || *name == "rejectattr")
+            && first_string_arg_is_role(tokens, index + 1)
+    })
+}
+
+/// `selectattr('role', ...)` / `rejectattr("role", ...)`.
+fn first_string_arg_is_role(tokens: &[&Token<'_>], mut index: usize) -> bool {
+    if !matches!(tokens.get(index), Some(Token::ParenOpen)) {
+        return false;
+    }
+    index += 1;
+    let mut depth = 1i32;
+    while index < tokens.len() && depth > 0 {
+        match tokens[index] {
+            Token::ParenOpen => depth += 1,
+            Token::ParenClose => {
+                depth -= 1;
+                if depth == 0 {
+                    return false;
+                }
+            }
+            token if depth == 1 && is_string(token) => return is_role_string(token),
+            _ => {}
+        }
+        index += 1;
+    }
+    false
+}
+
+/// `.role` or `['role']` / `["role"]` next to `==`, `!=`, or `in`.
+fn role_access_compared(tokens: &[&Token<'_>]) -> bool {
+    let mut index = 0;
+    while index < tokens.len() {
+        let Some(end) = role_access_end(tokens, index) else {
+            index += 1;
+            continue;
+        };
+        if comparison_after(tokens, end) || comparison_before(tokens, index) {
+            return true;
+        }
+        index = end;
+    }
+    false
+}
+
+/// Index just past a role access starting at `start`.
+fn role_access_end(tokens: &[&Token<'_>], start: usize) -> Option<usize> {
+    match tokens.get(start)? {
+        Token::Dot => match tokens.get(start + 1)? {
+            Token::Ident(name) if *name == "role" => Some(start + 2),
+            _ => None,
+        },
+        Token::BracketOpen
+            if tokens.get(start + 1).is_some_and(|token| is_role_string(token))
+                && matches!(tokens.get(start + 2), Some(Token::BracketClose)) =>
+        {
+            Some(start + 3)
+        }
+        _ => None,
+    }
+}
+
+fn comparison_after(tokens: &[&Token<'_>], end: usize) -> bool {
+    match tokens.get(end) {
+        Some(token) if is_comparison(token) => true,
+        Some(Token::Ident(name)) if *name == "not" => {
+            matches!(tokens.get(end + 1), Some(Token::Ident(next)) if *next == "in")
+        }
+        _ => false,
+    }
+}
+
+/// Comparison on the other side of the object, as in `'user' == message.role`.
+fn comparison_before(tokens: &[&Token<'_>], start: usize) -> bool {
+    let Some(mut index) = start.checked_sub(1) else {
+        return false;
+    };
+    loop {
+        match tokens.get(index) {
+            Some(Token::BracketClose | Token::ParenClose) => {
+                let Some(open_at) = matching_open(tokens, index) else {
+                    return false;
+                };
+                let Some(before) = open_at.checked_sub(1) else {
+                    return false;
+                };
+                index = before;
+            }
+            Some(Token::Dot) => {
+                let Some(before) = index.checked_sub(1) else {
+                    return false;
+                };
+                index = before;
+            }
+            Some(Token::Ident(_)) => return is_comparison_at(tokens, index.checked_sub(1)),
+            Some(_) => return is_comparison_at(tokens, Some(index)),
+            None => return false,
+        }
+    }
+}
+
+fn matching_open(tokens: &[&Token<'_>], close_at: usize) -> Option<usize> {
+    let brackets = matches!(tokens.get(close_at), Some(Token::BracketClose));
+    let mut depth = 0i32;
+    for index in (0..=close_at).rev() {
+        let close = if brackets {
+            matches!(tokens[index], Token::BracketClose)
+        } else {
+            matches!(tokens[index], Token::ParenClose)
+        };
+        let open = if brackets {
+            matches!(tokens[index], Token::BracketOpen)
+        } else {
+            matches!(tokens[index], Token::ParenOpen)
+        };
+        if close {
+            depth += 1;
+        } else if open {
+            depth -= 1;
+            if depth == 0 {
+                return Some(index);
+            }
+        }
+    }
+    None
+}
+
+fn is_comparison(token: &Token<'_>) -> bool {
+    match token {
+        Token::Eq | Token::Ne => true,
+        Token::Ident(name) => *name == "in",
+        _ => false,
+    }
+}
+
+fn is_comparison_at(tokens: &[&Token<'_>], index: Option<usize>) -> bool {
+    index.is_some_and(|index| tokens.get(index).is_some_and(|token| is_comparison(token)))
+}
+
+fn is_string(token: &Token<'_>) -> bool {
+    matches!(token, Token::Str(_) | Token::String(_))
+}
+
+fn is_role_string(token: &Token<'_>) -> bool {
+    match token {
+        Token::Str(text) => *text == "role",
+        Token::String(text) => text.as_ref() == "role",
+        _ => false,
+    }
 }
 
 /// Raise when a non-empty custom role contributed nothing to `baseline`.
@@ -273,4 +472,41 @@ fn dropped_indexes<'a>(
         transform,
     ));
     dropped
+}
+
+#[cfg(test)]
+mod tests {
+    use super::template_filters_by_role;
+
+    #[test]
+    fn role_tokens_outside_code_are_not_filters() {
+        for source in [
+            "{# message.role == 'user' and message['role'] in roles #}",
+            "{{ \"message.role == 'user' and selectattr('role')\" }}",
+            "{% raw %}message.role == 'user' and message['role'] in roles{% endraw %}",
+            "{% for message in messages %}{{ message.role }}{% endfor %}",
+        ] {
+            assert!(!template_filters_by_role(source), "{source}");
+        }
+    }
+
+    #[test]
+    fn real_role_filters_are_detected() {
+        for source in [
+            "{% if message.role == 'user' %}{% endif %}",
+            "{% if message['role'] in ['user', 'assistant'] %}{% endif %}",
+            "{% if message[\"role\"] != 'assistant' %}{% endif %}",
+            "{% if 'user' == message.role %}{% endif %}",
+            "{{ messages|selectattr('role', 'equalto', 'user') }}",
+            "{{ messages|rejectattr(\"role\", 'equalto', 'system') }}",
+        ] {
+            assert!(template_filters_by_role(source), "{source}");
+        }
+    }
+
+    #[test]
+    fn untokenizable_source_uses_the_substring_fallback() {
+        assert!(template_filters_by_role("{# message.role == 'user'"));
+        assert!(!template_filters_by_role("{# hello"));
+    }
 }
