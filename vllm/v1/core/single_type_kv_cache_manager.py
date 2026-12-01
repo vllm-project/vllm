@@ -1890,9 +1890,15 @@ class MambaManager(SingleTypeKVCacheManager):
         params = config.params
         assert isinstance(params, MambaManager.Params)
         if params.enable_prefix_caching:
-            # A decode-resume pin on a coarser common grid coexists with the
-            # running source/destination pair. Mamba and attention share a token
-            # block size, so in practice this means DCP > 1 or a lowered Mamba block.
+            # Sparse retention holds the decode state at the last boundary of the
+            # common block grid (LCM of all groups' block sizes) so a follow-up
+            # turn can resume from it. When that grid is coarser than the Mamba
+            # block, the held state lags behind the running state and needs a
+            # third block next to the usual two (previous state copied from, and
+            # current state). Mamba and attention blocks normally have the same
+            # token size, so in practice this happens only with DCP > 1, where
+            # attention blocks are DCP times larger, or when the Mamba block was
+            # lowered below the attention block.
             dcp_size = vllm_config.parallel_config.decode_context_parallel_size
             attn_block_size = vllm_config.cache_config.block_size or block_size
             decode_hold = int(
