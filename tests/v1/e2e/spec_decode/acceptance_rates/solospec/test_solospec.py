@@ -28,6 +28,8 @@ class SoloSpecCorrectnessConfig:
     tree_head_width: int | None = None
     # FlashInfer ReplaySSM for the target's Mamba2 layers.
     use_replayssm: bool = False
+    # SoloSpec drafts a tree with the headless tree head.
+    headless_tree: bool = False
 
 
 QWEN3_SOLOSPEC = SoloSpecCorrectnessConfig(
@@ -66,6 +68,17 @@ LIGHTNING_SOLOSPEC_NVFP4_TREE_REPLAYSSM = replace(
     expected_accuracy=0.81,  # 0.851 with the random head (GB200)
     expected_acceptance_len=5.26 * 0.9,
     use_replayssm=True,
+)
+
+
+LIGHTNING_SOLOSPEC_NVFP4_HEADLESS = SoloSpecCorrectnessConfig(
+    model="nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4",
+    adapter="nvidia/nemotron-3.5-lightning-solospec-draft",
+    num_speculative_tokens=11,
+    expected_accuracy=0.81,  # 0.850 with the headless tree head (GB200)
+    expected_acceptance_len=7.56 * 0.9,
+    enable_prefix_caching=False,
+    headless_tree=True,
 )
 
 
@@ -267,6 +280,9 @@ def _draft_graph_writes(worker) -> dict:
             LIGHTNING_SOLOSPEC_NVFP4_TREE_REPLAYSSM,
             id="lightning-nvfp4-tree-replayssm",
         ),
+        pytest.param(
+            LIGHTNING_SOLOSPEC_NVFP4_HEADLESS, id="lightning-nvfp4-headless-tree"
+        ),
     ],
 )
 def test_solospec_correctness(
@@ -278,13 +294,16 @@ def test_solospec_correctness(
         "num_speculative_tokens": config.num_speculative_tokens,
         "speculator_options": {"adapter_path": config.adapter},
     }
-    tree = config.tree_head_width is not None
+    tree = config.tree_head_width is not None or config.headless_tree
     # The tree path serves one request at a time on FlashInfer's Mamba backend.
     engine_args = {"mamba_backend": "flashinfer"} if tree else {}
     if config.use_replayssm:
         engine_args["use_replayssm"] = True
-    if tree:
+    if config.headless_tree:
+        speculative_config["tree_head"] = "headless"
+    elif tree:
         speculative_config["tree_head"] = _random_tree_head(config, tmp_path / "h.pt")
+    if tree:
         # collective_rpc ships _tree_head_updates to the engine process.
         monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
     with vllm_runner(

@@ -51,6 +51,8 @@ else:
 
 logger = init_logger(__name__)
 
+# The `tree_head` value of the tree head without a checkpoint.
+HEADLESS_TREE_HEAD = "headless"
 
 # Positional-encoding keys the draft must share with the target (#58080).
 # ``max_position_embeddings`` is deliberately excluded: shared drafts already
@@ -704,20 +706,22 @@ class SpeculativeConfig:
     checkpoint's config, which is used when this is unset."""
 
     tree_head: str | None = None
-    """Path to a TreeFlash tree-head checkpoint. When set, the drafter
-    proposes a draft tree of num_speculative_tokens + 1 nodes (the pending
-    token plus one node per draft token) instead of a chain, the target
-    verifies the tree in one forward pass and drafts are accepted by
-    sample-and-match. num_speculative_tokens must equal the depth of the
-    checkpoint. Only supported for a Nemotron-H target on a GPU with compute
-    capability 10.x, a single running request and one of two drafters:
-    method="dflash" with a LiLiCorr draft model, or method="solospec"."""
+    """Path to a TreeFlash tree-head checkpoint, or "headless" for a tree
+    built from the drafter's own rows and Markov tables of the request, with
+    no checkpoint. When set, the drafter proposes a draft tree of
+    num_speculative_tokens + 1 nodes (the pending token plus one node per
+    draft token) instead of a chain, the target verifies the tree in one
+    forward pass and drafts are accepted by sample-and-match.
+    num_speculative_tokens must equal the depth of the checkpoint. Only
+    supported for a Nemotron-H target on a GPU with compute capability 10.x, a
+    single running request and one of two drafters: method="dflash" with a
+    LiLiCorr draft model, or method="solospec"."""
 
     tree_hedge_weight: float = Field(default=0.5, ge=0.0, le=1.0)
     """Mixture weight w of the tree head's hedge, (1 - w) * q + w * M * c: q is
     a candidate's head probability, c its share under the target sampler's
     noise and M the probability mass of the kept candidates. A constant of the
-    head's training; only read with tree_head."""
+    head's training; only read with a tree_head checkpoint."""
 
     speculator_options: dict[str, Any] | None = None
     """Options for a custom speculator, interpreted by its `SpeculatorConfig`,
@@ -2105,8 +2109,9 @@ class SpeculativeConfig:
             "rejection_sample_method='standard'": (
                 self.rejection_sample_method == "standard"
             ),
-            f"an existing checkpoint file, got {self.tree_head!r}": (
-                os.path.isfile(self.tree_head)
+            f"an existing checkpoint file or {HEADLESS_TREE_HEAD!r}, got "
+            f"{self.tree_head!r}": (
+                self.tree_head == HEADLESS_TREE_HEAD or os.path.isfile(self.tree_head)
             ),
         }
         if unmet := [name for name, met in requirements.items() if not met]:

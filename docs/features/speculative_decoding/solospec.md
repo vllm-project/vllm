@@ -138,6 +138,15 @@ vllm serve /path/to/nemotron-3.5-super-nvfp4 \
   below the node where acceptance stopped. The rows after that node in node
   order can be on other branches.
 
+With `"tree_head": "headless"`, a drafter without a trained tree head still
+drafts a tree, of any `num_speculative_tokens`. Each draft row offers its 6
+best candidates: on a request sampled at temperature 1.0, a hedge picks them
+from the row's top 20 with the target sampler's own noise, and on any other
+request they are the row's most probable tokens. The bigram and next-token
+tables of the request add Markov deltas to the candidates' log-probabilities,
+and the best-first builder of the tree head builds the tree.
+`tree_hedge_weight` is not read.
+
 ## Scope
 
 SoloSpec supports text-only targets whose attention backend supports non-causal

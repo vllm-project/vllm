@@ -222,6 +222,7 @@ def _tree_builder_kernel(
     NUM_PARENT_SLOTS: tl.constexpr,
     LOWEST_SCORE: tl.constexpr,
     BLOCK_OFFERS: tl.constexpr,
+    SPINE_SLOTS: tl.constexpr,
 ):
     """Best-first tree over the network's scores; one program.
 
@@ -232,17 +233,24 @@ def _tree_builder_kernel(
     as a child of node `n`. `NUM_NODES - 1` times the best open offer, the
     earliest among equals, becomes the next node, so `parent[i] < i` and
     `drafts` holds the tokens of the nodes `1..` in node order.
+
+    With `SPINE_SLOTS`, a node off the spine (the chain of first candidates
+    below the root) is parent slot `NUM_CANDIDATES + c` instead.
     """
     offer = tl.arange(0, BLOCK_OFFERS)
     # -inf: closed, i.e. not offered yet or already a node.
     frontier = tl.full([BLOCK_OFFERS], float("-inf"), tl.float64)
-    # Drafter row of each offered candidate.
+    # Drafter row of each offered candidate, and 1 if its parent is on the
+    # spine.
     offer_row = tl.full([BLOCK_OFFERS], 0, tl.int32)
+    offer_spine = tl.full([BLOCK_OFFERS], 0, tl.int32)
     tl.store(parent_ptr, -1)
-    # The newest node: the row and the parent slot of its children, its score.
+    # The newest node: the row and the parent slot of its children, its score
+    # and 1 if it is on the spine.
     row = 0
     slot = NUM_PARENT_SLOTS - 1
     score = 0.0
+    spine = 1
     for node in tl.static_range(1, NUM_NODES):
         candidate = offer - (node - 1) * NUM_CANDIDATES
         offered = (candidate >= 0) & (candidate < NUM_CANDIDATES)
@@ -255,6 +263,8 @@ def _tree_builder_kernel(
         children = tl.where(children > LOWEST_SCORE, children, LOWEST_SCORE)
         frontier = tl.where(offered, children, frontier)
         offer_row = tl.where(offered, row, offer_row)
+        if SPINE_SLOTS:
+            offer_spine = tl.where(offered, spine, offer_spine)
 
         # Among equal scores `tl.max` returns the leftmost, the earliest offer.
         score, best = tl.max(frontier, axis=0, return_indices=True)
@@ -265,6 +275,35 @@ def _tree_builder_kernel(
         token = tl.load(ids_ptr + best_row * NUM_CANDIDATES + slot)
         tl.store(drafts_ptr + node - 1, token)
         row = best_row + 1
+        if SPINE_SLOTS:
+            parent_spine = tl.sum(tl.where(offer == best, offer_spine, 0), axis=0)
+            spine = parent_spine * (slot == 0).to(tl.int32)
+            slot += (1 - spine) * NUM_CANDIDATES
+
+
+def build_tree(
+    scores: torch.Tensor,  # fp64 [K, parent slots, candidates]
+    ids: torch.Tensor,  # int64 [K, candidates]
+    parent: torch.Tensor,  # out, int32 [K + 1]
+    drafts: torch.Tensor,  # out, int64 [K]
+    spine_slots: bool = False,
+) -> None:
+    """Launch the best-first builder (`_tree_builder_kernel`) over `scores`."""
+    num_drafts, num_parent_slots, num_candidates = scores.shape
+    _tree_builder_kernel[(1,)](
+        scores,
+        ids,
+        parent,
+        drafts,
+        NUM_NODES=num_drafts + 1,
+        NUM_CANDIDATES=num_candidates,
+        NUM_PARENT_SLOTS=num_parent_slots,
+        LOWEST_SCORE=_LOWEST_SCORE,
+        # Every node but the last offers its candidates.
+        BLOCK_OFFERS=triton.next_power_of_2(num_drafts * num_candidates),
+        SPINE_SLOTS=spine_slots,
+        num_warps=1,
+    )
 
 
 @triton.jit
@@ -522,6 +561,32 @@ class TreeHead:
         """Build the next tree. Device work only, with no host sync."""
         # Graph capture and dummy batches feed arbitrary ids.
         self._root.copy_(root).clamp_(0, self.vocab_size - 1)
+        self._candidates(
+            logits, seeds, temperature, sample_pos, sample_idx_mapping, use_fp64_gumbel
+        )
+        self.network(
+            self.ids,
+            self.lp,
+            self._root,
+            hidden,
+            self.kept,
+            self.noise,
+            self.markov,
+            self.scores,
+        )
+        build_tree(self.scores, self.ids, parent, drafts)
+
+    def _candidates(
+        self,
+        logits: torch.Tensor,
+        seeds: torch.Tensor,
+        temperature: torch.Tensor,
+        sample_pos: torch.Tensor,
+        sample_idx_mapping: torch.Tensor,
+        use_fp64_gumbel: bool,
+    ) -> None:
+        """The lattice of the drafter rows and the sampler noise at each
+        candidate, into `ids`, `lp`, `kept` and `noise`."""
         self._block_top_k(logits, self._lattice_blocks)
         num_candidates = self.num_candidates
         _lattice_kernel[(self.num_drafts,)](
@@ -548,29 +613,6 @@ class TreeHead:
             num_candidates,
             BLOCK_K=triton.next_power_of_2(num_candidates),
             USE_FP64=use_fp64_gumbel,
-            num_warps=1,
-        )
-        self.network(
-            self.ids,
-            self.lp,
-            self._root,
-            hidden,
-            self.kept,
-            self.noise,
-            self.markov,
-            self.scores,
-        )
-        _tree_builder_kernel[(1,)](
-            self.scores,
-            self.ids,
-            parent,
-            drafts,
-            NUM_NODES=self.num_nodes,
-            NUM_CANDIDATES=num_candidates,
-            NUM_PARENT_SLOTS=self.num_parent_slots,
-            LOWEST_SCORE=_LOWEST_SCORE,
-            # Every node but the last offers its candidates.
-            BLOCK_OFFERS=triton.next_power_of_2(self.num_drafts * num_candidates),
             num_warps=1,
         )
 

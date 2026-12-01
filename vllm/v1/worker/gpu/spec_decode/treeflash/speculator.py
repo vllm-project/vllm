@@ -11,6 +11,7 @@ from torch import nn
 
 from vllm.config import SpeculativeConfig, VllmConfig
 from vllm.config.compilation import CUDAGraphMode
+from vllm.config.speculative import HEADLESS_TREE_HEAD
 from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.block_table import BlockTables
@@ -20,6 +21,7 @@ from vllm.v1.worker.gpu.model_states.interface import ModelState
 from vllm.v1.worker.gpu.sample.logits_processor.loader import LOGITSPROCS_GROUP
 from vllm.v1.worker.gpu.spec_decode.lilicorr.speculator import LiLiCorrSpeculator
 from vllm.v1.worker.gpu.spec_decode.treeflash.head import TreeHead
+from vllm.v1.worker.gpu.spec_decode.treeflash.headless import HeadlessTreeHead
 from vllm.v1.worker.gpu.spec_decode.treeflash.tree import OnAccept, TreeState
 from vllm.v1.worker.utils import AttentionGroup
 
@@ -83,11 +85,17 @@ def load_tree_head(
     `embedding`, `hidden_size`-wide drafter rows and `num_speculative_tokens`
     draft rows per step. Call it at load: before memory profiling and before
     any graph capture."""
+    checkpoint = speculative_config.tree_head
+    assert checkpoint is not None
+    if checkpoint == HEADLESS_TREE_HEAD:
+        return HeadlessTreeHead(
+            embedding.num_embeddings,
+            speculative_config.num_speculative_tokens,
+            device,
+        )
     # The head network belongs to the target's model folder.
     from vllm.models.nemotron_h.nvidia.tree_head import TreeHeadNetwork
 
-    checkpoint = speculative_config.tree_head
-    assert checkpoint is not None
     network = TreeHeadNetwork.from_checkpoint(
         checkpoint,
         embedding.weight[: embedding.num_embeddings],

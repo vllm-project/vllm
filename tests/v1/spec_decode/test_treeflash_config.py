@@ -58,7 +58,7 @@ DRAFTERS = "method='dflash' with a LiLiCorr draft model, or method='solospec'"
         ({"rejection_sample_method": "block"}, "rejection_sample_method='standard'"),
         (
             {"tree_head": "/no/such/head.pt"},
-            "an existing checkpoint file, got '/no/such/head.pt'",
+            "an existing checkpoint file or 'headless', got '/no/such/head.pt'",
         ),
     ],
 )
@@ -79,6 +79,14 @@ def test_tree_head_accepts_solospec():
         speculator_options=options,
     )
     assert config.tree_head == TREE_HEAD
+    # The headless tree head has no checkpoint.
+    config = SpeculativeConfig(
+        method="solospec",
+        num_speculative_tokens=11,
+        tree_head="headless",
+        speculator_options=options,
+    )
+    assert config.tree_head == "headless"
     with pytest.raises(ValueError, match="tree_head requires num_speculative_tokens"):
         SpeculativeConfig(
             method="solospec",
