@@ -551,11 +551,9 @@ class OnlineDerenderer:
     ) -> dict[str, Any]:
         if self.use_harmony:
             return {}
-        config = self.renderer.chat_template_config
-        chat_params = chat_request.build_chat_params(
-            reasoning_effort_map=config.reasoning_effort_map if config else None,
-        )
-        return self.renderer.resolve_chat_params(chat_params).chat_template_kwargs
+        return self.renderer.resolve_chat_params(
+            chat_request.build_chat_params
+        ).chat_template_kwargs
 
     def _parse_and_assemble(
         self,

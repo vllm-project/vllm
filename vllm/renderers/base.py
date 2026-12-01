@@ -5,7 +5,7 @@ import copy
 import time
 import weakref
 from abc import ABC, abstractmethod
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Executor, Future, ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import replace
@@ -466,14 +466,16 @@ class BaseRenderer(ABC, Generic[_T]):
 
     def resolve_chat_params(
         self,
-        chat_params: ChatParams,
+        chat_params: ChatParams | Callable[[dict[str, str] | None], ChatParams],
         *,
         template_config: "ChatTemplateConfig | None" = None,
         template_kwargs: dict[str, Any] | None = None,
         mm_processor_kwargs: dict[str, Any] | None = None,
     ) -> ChatParams:
-        """Apply startup defaults to parameters built from a request."""
+        """Build request parameters if needed and apply startup defaults."""
         config = template_config or self.chat_template_config
+        if callable(chat_params):
+            chat_params = chat_params(config.reasoning_effort_map if config else None)
         defaults = None
         if config is not None:
             defaults = config.default_chat_template_kwargs

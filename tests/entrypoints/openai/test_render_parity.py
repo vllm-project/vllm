@@ -470,6 +470,19 @@ class TestReasoningRenderParity:
 
         assert render("none") == render("low") != render("high")
 
+    async def test_responses_render_and_parser_share_effort_map(
+        self, online_renderer, serving_responses, monkeypatch
+    ):
+        online_renderer.chat_template_config.reasoning_effort_map = {"low": "none"}
+        request = ResponsesRequest(
+            model=_MODEL, input=_USER, reasoning=Reasoning(effort="low")
+        )
+        rendered = await _capture_responses(serving_responses, request, monkeypatch)
+        parser_kwargs = serving_responses._effective_chat_template_kwargs(request)
+        for kwargs in (rendered.chat_params.chat_template_kwargs, parser_kwargs):
+            assert kwargs["reasoning_effort"] == "none"
+            assert kwargs["enable_thinking"] is False
+
     async def test_explicit_enable_thinking_not_overridden(
         self, online_renderer, serving_responses, monkeypatch
     ):
