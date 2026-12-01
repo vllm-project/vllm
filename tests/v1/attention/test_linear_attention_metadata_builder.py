@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import inspect
+
 import torch
 
 from tests.v1.attention.utils import (
@@ -9,11 +11,14 @@ from tests.v1.attention.utils import (
     create_vllm_config,
 )
 from vllm.config import CUDAGraphMode, SpeculativeConfig
-from vllm.v1.attention.backend import AttentionCGSupport
+from vllm.v1.attention.backend import AttentionCGSupport, AttentionMetadataBuilder
+from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadataBuilder
 from vllm.v1.attention.backends.linear_attn import (
     BailingLinearAttentionMetadataBuilder,
     LinearAttentionMetadataBuilder,
 )
+from vllm.v1.attention.backends.mamba2_attn import Mamba2AttentionMetadataBuilder
+from vllm.v1.attention.backends.short_conv_attn import ShortConvAttentionMetadataBuilder
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.kv_cache_interface import MambaSpec
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridAttnMetadata
@@ -238,6 +243,45 @@ def test_mrv2_spec_decode_metadata_builds_verify_rows_as_decodes():
     assert metadata.num_accepted_tokens.tolist() == [2, 1]
     assert metadata.state_indices_tensor_d is not None
     assert metadata.state_indices_tensor_d.shape == (2, 4)
+
+
+def _takes_spec_decode_metadata(builder_cls: type) -> bool:
+    """Whether the effective `build()` takes `num_accepted_tokens`, following
+    `**kwargs` overrides that forward to a base class."""
+    for cls in builder_cls.__mro__:
+        if "build" not in vars(cls):
+            continue
+        params = inspect.signature(vars(cls)["build"]).parameters
+        if "num_accepted_tokens" in params:
+            return True
+        if not any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            return False
+    return False
+
+
+def test_spec_decode_metadata_flag_matches_every_builder():
+    """MRV2 forwards spec-decode metadata only to builders that set
+    `supports_spec_decode_metadata`. A builder that takes the metadata without
+    the flag silently builds verification rows as prefills."""
+
+    def subclasses(cls: type):
+        for sub in cls.__subclasses__():
+            yield sub
+            yield from subclasses(sub)
+
+    builders = set(subclasses(AttentionMetadataBuilder))
+    assert {
+        BailingLinearAttentionMetadataBuilder,
+        GDNAttentionMetadataBuilder,
+        Mamba2AttentionMetadataBuilder,
+        ShortConvAttentionMetadataBuilder,
+    } <= builders
+    mismatched = [
+        builder.__qualname__
+        for builder in builders
+        if builder.supports_spec_decode_metadata != _takes_spec_decode_metadata(builder)
+    ]
+    assert not mismatched
 
 
 def test_spec_decode_keeps_short_prompts_on_the_prefill_path():
