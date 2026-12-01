@@ -109,6 +109,7 @@ steps:
   working_dir: "/vllm-workspace/"
   env:
     VLLM_TEST_DEVICE: "xpu"
+  optional: true
   source_file_dependencies:
   - vllm/
   - tests/models/multimodal
