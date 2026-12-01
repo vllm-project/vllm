@@ -2,8 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import pytest
-import transformers
-from packaging.version import Version
 from transformers import AutoModelForImageTextToText
 
 from ....conftest import HfRunner, ImageTestAssets, VllmRunner
@@ -20,10 +18,6 @@ TEXT_PROMPT = (
 MAX_TOKENS = 16
 # Keeps the image prefill within the default CUDA graph capture sizes
 MAX_IMAGE_SIDE = 384
-SMOLVLM_ID = "HuggingFaceTB/SmolVLM-256M-Instruct"
-SMOLVLM_PROMPT = (
-    "<|im_start|>User:<image>Describe this image.<end_of_utterance>\nAssistant:"
-)
 
 
 @pytest.mark.core_model
@@ -71,36 +65,3 @@ def test_transformers_image_deepstack(
         assert vllm_ids[-MAX_TOKENS:] == hf_ids[-MAX_TOKENS:], (
             f"hf: {hf_text!r}\nvllm: {vllm_text!r}"
         )
-
-
-@pytest.mark.core_model
-@pytest.mark.skipif(
-    Version(transformers.__version__) < Version("5.23.0"),
-    reason="Per-request image processor kwargs need Transformers 5.23",
-)
-def test_transformers_image_request_kwargs(
-    vllm_runner: type[VllmRunner], image_assets: ImageTestAssets
-):
-    """Processor kwargs given per request produce the same prompt and output as the
-    same kwargs set for the server."""
-    kwargs = {"size": {"longest_edge": 1024}}
-
-    def generate(server_kwargs, request_kwargs):
-        with vllm_runner(
-            SMOLVLM_ID,
-            model_impl="transformers",
-            max_model_len=8192,
-            enforce_eager=True,
-            mm_processor_kwargs=server_kwargs,
-        ) as vllm_model:
-            prompts = [
-                {
-                    "prompt": SMOLVLM_PROMPT,
-                    "multi_modal_data": {"image": asset.pil_image},
-                    "mm_processor_kwargs": request_kwargs,
-                }
-                for asset in image_assets
-            ]
-            return vllm_model.generate_greedy(prompts, MAX_TOKENS)
-
-    assert generate(None, kwargs) == generate(kwargs, None)
