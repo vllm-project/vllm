@@ -247,8 +247,6 @@ def build_ultraquant_decode_hd256_module(
     QG = int(query_group_size)
     QG_LOAD_ITERS = (QG * Q_GROUPS_PER_ROW) // WARP_SIZE  # 8@QG16, 4@QG8, 3@QG6
 
-    _BLOCK_THREADS = WARP_SIZE
-
     # Fuse Q rotation (q_rot = Q @ PiT) into this kernel as an in-register WHT.
     # The 8-row lane map masks its two inactive rows for GQA-6.
     _FUSE_QROT = bool(fuse_qrot)
@@ -791,8 +789,6 @@ def _build_verify_decode(
     # three instructions. Width 2 is 12 rows, one instruction.
     NT = (NUM_Q * QG + 15) // 16
     QG_LOAD_ITERS = (QG * Q_GROUPS_PER_ROW) // WARP_SIZE  # 8@QG16, 4@QG8, 3@QG6
-
-    _BLOCK_THREADS = WARP_SIZE
 
     # Fuse Q rotation (q_rot = Q @ PiT) into this kernel as an in-register WHT.
     # The 8-row lane map masks its two inactive rows for GQA-6.
