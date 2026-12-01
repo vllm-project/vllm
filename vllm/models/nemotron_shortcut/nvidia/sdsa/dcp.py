@@ -680,8 +680,9 @@ def gather_prefill_pages(
     """The workspace pages (uint8 `[capacity pages, page_bytes]`, the plan's
     first `num_pages` filled) from this rank's cache pages (uint8
     `[num_pages, page_bytes]`, each page PAGE token rows): pack, all-gather
-    (`comm`, SdsaDcpComm), interleave. The buffer is [W M: workspace]
-    [W M: received][M: packed], M local pages of the largest page."""
+    (`comm`, SdsaDcpComm), interleave. The buffer is
+    `[W M: workspace][W M: received][M: packed]`, M local pages of the
+    largest page."""
     from vllm.models.nemotron_shortcut.nvidia.sdsa.prefill import PAGE
 
     world = comm.world

@@ -88,7 +88,8 @@ class Ranks:
 
         def body(rank: int) -> None:
             self.local.rank = rank
-            torch.cuda.set_device(0)  # the CUDA context, current in this thread
+            # Bind the device's context to this worker thread.
+            current_platform.set_device(torch.device("cuda", 0))
             with self.lock:
                 try:
                     with torch.inference_mode(), workspace.use_workspace_lane(rank):
@@ -240,7 +241,7 @@ def test_keep_global_top_k_cudagraph() -> None:
     for tensor in replayed:
         tensor.fill_(-1)
     graph.replay()
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
     assert all(torch.equal(a, b) for a, b in zip(replayed, eager))
 
 
