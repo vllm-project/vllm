@@ -75,6 +75,7 @@ from vllm.models.kimi_k3.amd.specialized_decode.mono.common.plan import (
     key_tuple,
     source_digest,
 )
+from vllm.v1.attention.ops.flydsl_kernels import _run_compiled
 
 assert NH == mla.NH
 BLK = TILE * WAVES  # tokens a block
@@ -1390,12 +1391,13 @@ def mla_attn(
     a = host_args(
         q=q, kv=kv, pages=pages, indptr=indptr, scale=scale, kv_scale=kv_scale
     )
-    build(replace(key, wide=key.wide or wide_kv(kv)))(
+    _run_compiled(
+        build(replace(key, wide=key.wide or wide_kv(kv))),
         *a[:4],
         part_o.data_ptr(),
         part_lse.data_ptr(),
         *a[4:],
-        stream=torch.cuda.current_stream(),
+        torch.cuda.current_stream(),
     )
 
 

@@ -104,6 +104,7 @@ from vllm.models.kimi_k3.amd.specialized_decode.mono.common.sync import (
     sreg,
 )
 from vllm.models.kimi_k3.amd.specialized_decode.mono.stages import gemv
+from vllm.v1.attention.ops.flydsl_kernels import _run_compiled
 
 NH = 12  # local heads at TP8
 QL = 1536  # q_lora_rank
@@ -828,8 +829,8 @@ def mla_pre(
     assert q_out.is_contiguous() and gate_out.is_contiguous()
     assert q_out.shape[1:] == (q_heads(key), ENTRY), q_out.shape
     assert q_out.element_size() == (2 if key.qbf16 else 1), q_out.dtype
-    f = build(key)
-    f(
+    _run_compiled(
+        build(key),
         prefix.data_ptr(),
         ptr(delta),
         blocks.data_ptr(),
@@ -865,5 +866,5 @@ def mla_pre(
         health.data_ptr(),
         alarm,
         ptr(tl),
-        stream=torch.cuda.current_stream(),
+        torch.cuda.current_stream(),
     )
