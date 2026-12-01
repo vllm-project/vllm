@@ -25,7 +25,7 @@ steps:
   - pytest -v -s tests/distributed/test_distributed_oot.py
   - pytest -v -s tests/plugins_tests/test_oot_registration_online.py # it needs a clean process
   - pytest -v -s tests/plugins_tests/test_oot_registration_offline.py # it needs a clean process
-  - pytest -v -s tests/plugins_tests/lora_resolvers # unit tests for in-tree tests/lora resolver tests/plugins
+  - pytest -v -s tests/plugins_tests/lora_resolvers # unit tests for in-tree lora resolver plugins
   mirror:
     amd:
       label: ":amd: (MI250) Plugin Integration"

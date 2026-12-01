@@ -1565,7 +1565,7 @@ steps:
   commands:
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - export PYTHONFAULTHANDLER=1
-  - pytest -v -s tests/model_executor -m '(not slow_test) and (not tests/distributed)' --timeout=900 --timeout-method=thread -o faulthandler_timeout=600
+  - pytest -v -s tests/model_executor -m '(not slow_test) and (not distributed)' --timeout=900 --timeout-method=thread -o faulthandler_timeout=600
   - pytest -v -s tests/entrypoints/openai/completion/test_tensorizer_entrypoint.py --timeout=900 --timeout-method=thread
 
 #------------------------------------------------------  mi300 · models / basic  -------------------------------------------------------#
@@ -1896,7 +1896,7 @@ steps:
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - PYTHONPATH=/vllm-workspace pytest -v -s tests/entrypoints/serve/dev/rpc/test_collective_rpc.py
   - pytest -v -s tests/entrypoints/serve/instrumentator/test_basic.py -k "not server_load"
-  - pytest -v -s tests/entrypoints/scale_out/token_in_token_out/test_serving_tokens.py -k "not stream and not tests/lora and not test_generate_logprobs and not stop_string_workflow"
+  - pytest -v -s tests/entrypoints/scale_out/token_in_token_out/test_serving_tokens.py -k "not stream and not lora and not test_generate_logprobs and not stop_string_workflow"
   - pytest -v -s tests/entrypoints/serve/instrumentator/test_metrics.py -k "text and not show and not run_batch and not test_metrics_counts and not test_metrics_exist"
   - pytest -v -s tests/entrypoints/serve/tokenize/test_tokenization.py -k "not tokenizer_info"
 
@@ -4965,7 +4965,7 @@ steps:
     tests/models/test_deepseek_v4_vl.py
     tests/models/test_muse_spark_fp32_rope.py
     tests/models/test_utils.py::test_merge_multimodal_embeddings_no_sync
-  - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/models/test_hyv4_rocm.py -m 'not tests/distributed'
+  - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/models/test_hyv4_rocm.py -m 'not distributed'
   - pytest -v -s tests/models/test_vision.py::test_simple_mrope_vision_model_spatial_merge
 
 - label: ":amd: (MI355 DPX) Qwen4 Exp"

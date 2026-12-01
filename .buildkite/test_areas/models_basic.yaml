@@ -228,7 +228,7 @@ steps:
         tests/models/test_muse_spark_rocm_ulysses_sp.py
         tests/models/test_muse_spark_rocm_draft_fp8.py
         tests/models/test_utils.py::test_merge_multimodal_embeddings_no_sync
-      - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/models/test_hyv4_rocm.py -m 'not tests/distributed'
+      - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/models/test_hyv4_rocm.py -m 'not distributed'
       - pytest -v -s tests/models/hy_v4/test_triton_ihc.py
       - pytest -v -s tests/models/hy_v4/test_dfly_config.py
       - pytest -v -s tests/models/hy_v4/test_rocm_aiter_mla_sparse.py
