@@ -116,7 +116,7 @@ class PPTransportWorker:
             base = 0 if nccl else 120 * get_tp_group().rank_in_group
             first, last = pp_group.is_first_rank, pp_group.is_last_rank
 
-            out = persistent = None
+            persistent = None
             if first:
                 out = {
                     k: torch.empty(MAX_ROWS, WIDTH, dtype=torch.bfloat16, device="cuda")
