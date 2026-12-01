@@ -1,0 +1,82 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""hipFile offloading worker — direct GPU<->NVMe via hipFile sync API."""
+
+from typing import Any
+
+import torch
+
+from vllm.platforms import current_platform
+from vllm.v1.kv_offload.base import CanonicalKVCaches
+from vllm.v1.kv_offload.file_mapper import FileMapper
+from vllm.v1.kv_offload.fs.hipfile.hipfile_bindings import (
+    disable_compat_mode,
+    hipFileDriverClose,
+    hipFileDriverOpen,
+    hipFileHandle_t,
+    hipFileHandleDeregister,
+    hipFileHandleRegister,
+    hipFileRead,
+    hipFileWrite,
+)
+from vllm.v1.kv_offload.fs.worker import DirectIOFSWorker, FileOp
+
+
+class HipFileOffloadingWorker(DirectIOFSWorker):
+    """GPU<->NVMe transfers via AMD hipFile synchronous API.
+
+    Each file's I/O is submitted to a thread pool so multiple operations
+    overlap on the NVMe device (higher queue depth = higher throughput).
+
+    Compat mode is disabled, so hipFile cannot silently fall back to POSIX
+    I/O through bounce buffers.  Its direct path needs the device pointer,
+    size, and file offset of every transfer to be multiples of 4096 bytes,
+    and does not accept the driver-mapped memory of the extensible KV cache.
+    """
+
+    api_name = "hipFile"
+    probe_hint = (
+        "hipFile cannot transfer the extensible KV cache (pass "
+        "--no-enable-extensible-kv-cache) or KV blocks whose size is not a "
+        "multiple of 4096 bytes. Run `ais-check` as root to check that hipFile "
+        "is supported for this filesystem and GPU."
+    )
+
+    def __init__(
+        self,
+        file_mapper: FileMapper,
+        blocks_per_file: int,
+        device: torch.device,
+        kv_caches: CanonicalKVCaches,
+        root_dir: str,
+        extra_config: dict[str, Any],
+    ):
+        if not current_platform.is_rocm():
+            raise RuntimeError("hipFile offloading requires an AMD ROCm GPU.")
+        super().__init__(
+            file_mapper=file_mapper,
+            blocks_per_file=blocks_per_file,
+            device=device,
+            kv_caches=kv_caches,
+            root_dir=root_dir,
+            max_io_threads=int(extra_config.get("hipfile_max_io_threads", 32)),
+        )
+
+    def open_driver(self) -> None:
+        disable_compat_mode()
+        hipFileDriverOpen()
+
+    def close_driver(self) -> None:
+        hipFileDriverClose()
+
+    def register_handle(self, fd: int) -> hipFileHandle_t:
+        return hipFileHandleRegister(fd)
+
+    def deregister_handle(self, handle: hipFileHandle_t) -> None:
+        hipFileHandleDeregister(handle)
+
+    def write_op(self, handle: hipFileHandle_t, op: FileOp) -> int:
+        return hipFileWrite(handle, op.device_ptr, op.size_bytes, op.file_offset)
+
+    def read_op(self, handle: hipFileHandle_t, op: FileOp) -> int:
+        return hipFileRead(handle, op.device_ptr, op.size_bytes, op.file_offset)
