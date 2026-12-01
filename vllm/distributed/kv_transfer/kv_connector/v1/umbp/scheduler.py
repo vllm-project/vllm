@@ -404,9 +404,10 @@ class UMBPStoreConnectorScheduler:
                 "lazy_offload_confirm_ttl_s must be a non-negative finite number"
             )
         self._lazy_confirm_ttl_s = float(ttl)
-        # Free-queue blocks whose keys and prefix chain are all confirmed, by
-        # the block hash they had then. A scan skips them until the recheck.
-        self._lazy_settled: dict[int, BlockHashWithGroupId] = {}
+        # Free-queue blocks whose keys and prefix chain are all confirmed: the
+        # block hash they had then, and when the earliest of those
+        # confirmations expires. A scan skips them until then.
+        self._lazy_settled: dict[int, tuple[BlockHashWithGroupId, float]] = {}
         self._lazy_prefix_chains_by_block: dict[
             int,
             tuple[tuple[tuple[int, str, int, bytes], ...], int],
@@ -1225,8 +1226,6 @@ class UMBPStoreConnectorScheduler:
         prefix_groups = self.kv_cache_config.prefix_cacheable_group_ids
         settled = self._lazy_settled
         target_blocks = self._lazy_window_blocks()
-        if recheck:
-            settled.clear()
         # Expired confirmations leave before the walk, so it trusts one for at
         # most the TTL, even for a block a request used while the pool evicted
         # its copy.
@@ -1274,7 +1273,13 @@ class UMBPStoreConnectorScheduler:
             force = recheck and covered < self._lazy_target_blocks
             # Allocation moves this window nearly every step under load, so
             # most blocks were already resolved by an earlier scan.
-            if settled.get(block.block_id) == block.block_hash:
+            settled_entry = settled.get(block.block_id)
+            if (
+                not force
+                and settled_entry is not None
+                and settled_entry[0] == block.block_hash
+                and now < settled_entry[1]
+            ):
                 continue
             walked.append(block)
             block_hashes = (
@@ -1391,7 +1396,10 @@ class UMBPStoreConnectorScheduler:
         aliases = getattr(pool, "cached_block_hashes_by_block", {})
         prefix_groups = self.kv_cache_config.prefix_cacheable_group_ids
         confirmed = self._lazy_confirmed
-        closed: dict[int, int] = {}
+        ttl = self._lazy_confirm_ttl_s
+        # Per chain, at index n: the earliest confirmation among its first n
+        # entries, for as many leading entries as are settled.
+        closed: dict[int, list[float]] = {}
         for block in walked:
             block_hash = block.block_hash
             # Aliases can gain keys while the block is reused, which its
@@ -1399,19 +1407,31 @@ class UMBPStoreConnectorScheduler:
             if block_hash is None or block.block_id in aliases:
                 continue
             group_id, raw_hash, key = _decode_lazy_block_hash(self.codec, block_hash)
-            if group_id in prefix_groups and confirmed.get(key, ())[:2] != (
-                block.block_id,
-                raw_hash,
-            ):
-                continue
+            earliest = math.inf
+            if group_id in prefix_groups:
+                confirmation = confirmed.get(key)
+                if confirmation is None or confirmation[:2] != (
+                    block.block_id,
+                    raw_hash,
+                ):
+                    continue
+                earliest = confirmation[2]
             chain_entry = self._lazy_prefix_chains_by_block.get(block.block_id)
             if chain_entry is not None:
                 chain, chain_index = chain_entry
-                done = closed.get(id(chain))
-                if done is None:
-                    done = 0
+                chain_earliest = closed.get(id(chain))
+                if chain_earliest is None:
+                    chain_earliest = closed[id(chain)] = [math.inf]
                     for block_id, chain_key, chain_group, chain_hash in chain:
-                        if confirmed.get(chain_key, ())[:2] != (block_id, chain_hash):
+                        confirmation = confirmed.get(chain_key)
+                        if confirmation is not None and confirmation[:2] == (
+                            block_id,
+                            chain_hash,
+                        ):
+                            chain_earliest.append(
+                                min(chain_earliest[-1], confirmation[2])
+                            )
+                        else:
                             # The walk skips a recycled prefix block, so
                             # nothing is left to store for it.
                             prefix_block = pool.blocks[block_id]
@@ -1423,11 +1443,11 @@ class UMBPStoreConnectorScheduler:
                                 or expected in aliases.get(block_id, ())
                             ):
                                 break
-                        done += 1
-                    closed[id(chain)] = done
-                if done <= chain_index:
+                            chain_earliest.append(chain_earliest[-1])
+                if len(chain_earliest) <= chain_index + 1:
                     continue
-            self._lazy_settled[block.block_id] = block_hash
+                earliest = min(earliest, chain_earliest[chain_index + 1])
+            self._lazy_settled[block.block_id] = (block_hash, earliest + ttl)
 
     def _lazy_plans_for_hits(
         self,

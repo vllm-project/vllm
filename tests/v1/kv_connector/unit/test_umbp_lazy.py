@@ -959,6 +959,56 @@ def test_lazy_recheck_looks_up_only_the_derived_window_again(lazy_scheduler, clo
     assert len(handle.queries[-1]) == _DERIVED_WINDOW
 
 
+def test_lazy_recheck_walks_only_the_derived_window_again(
+    lazy_scheduler, clock, monkeypatch
+):
+    handle = _ResidentHandle()
+    scheduler, pool = lazy_scheduler(handle, num_gpu_blocks=64)
+    _free_cached_blocks(pool, 48)
+    _take_empty_blocks(pool)
+    step = make_scheduler_output(scheduled_tokens={"r": 20 * _BLOCK_SIZE})
+    _build(scheduler, step)
+    decoded = []
+    decode = umbp_scheduler._decode_lazy_block_hash
+
+    def counting_decode(codec, block_hash):
+        decoded.append(block_hash)
+        return decode(codec, block_hash)
+
+    monkeypatch.setattr(umbp_scheduler, "_decode_lazy_block_hash", counting_decode)
+
+    clock.now += umbp_scheduler._LAZY_RECHECK_S
+    _build(scheduler, step)
+
+    # The scan and the settling each decode the derived window once.
+    assert len(decoded) == 2 * _DERIVED_WINDOW
+
+
+def test_lazy_settled_tail_expires_with_its_prefix(lazy_scheduler, clock, monkeypatch):
+    """A settled tail is walked again when its prefix head's confirmation expires."""
+    monkeypatch.setattr(umbp_scheduler, "_LAZY_RECHECK_S", 100.0)
+    handle = _ResidentHandle()
+    scheduler, pool = lazy_scheduler(handle, lazy_offload_max_blocks=1)
+    [tail] = pool.get_new_blocks(1)
+    [head] = _finish(scheduler, pool, _request("prefix", 1))
+    _take_empty_blocks(pool)
+    _build(scheduler)
+    assert len(handle.queries) == 1
+
+    # Four seconds later a request extends the head with the tail.
+    clock.now += 4
+    pool.touch([head])
+    _finish(scheduler, pool, _request("r", 2), [head, tail], num_cached=1)
+    _build(scheduler, make_scheduler_output(preempted=["other"]))
+    assert len(handle.queries) == 2
+
+    # The head's confirmation expires before the tail's.
+    clock.now += 1.5
+    _build(scheduler, make_scheduler_output(preempted=["other"]))
+
+    assert len(handle.queries) == 3
+
+
 @pytest.mark.parametrize(
     ("option", "value"),
     [
