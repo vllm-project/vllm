@@ -104,6 +104,7 @@ from vllm.models.kimi_k3.amd.specialized_decode.mono.common.plan import (
     key_tuple,
     source_digest,
 )
+from vllm.v1.attention.ops.flydsl_kernels import _run_compiled
 
 TOPK = 2048  # the indexer's top-k: a row's indices at most
 TILE = _TILE  # the body's tokens a tile
@@ -868,4 +869,4 @@ def dsa_attn_launch(key: DsaAttnBuild, *, part_o, part_lse, **inputs):
     assert part_lse.is_contiguous()
     a = host_args(key, **inputs)
     a.update(part_o=part_o.data_ptr(), part_lse=part_lse.data_ptr())
-    build(key)(*ABI.pack(a), stream=torch.cuda.current_stream())
+    _run_compiled(build(key), *ABI.pack(a), torch.cuda.current_stream())

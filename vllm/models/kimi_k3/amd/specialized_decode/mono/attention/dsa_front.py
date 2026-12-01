@@ -157,6 +157,7 @@ from vllm.models.kimi_k3.amd.specialized_decode.mono.common.sync import (
     sreg,
 )
 from vllm.models.kimi_k3.amd.specialized_decode.mono.stages import gemv
+from vllm.v1.attention.ops.flydsl_kernels import _run_compiled
 
 RECORD = KVL + 16 + 2 * ROPE
 IH = 32
@@ -1756,8 +1757,8 @@ def dsa_front(
     else:
         assert idx_bt.dim() == 1
         bt_st = 0
-    f = build(key)
-    f(
+    _run_compiled(
+        build(key),
         prefix.data_ptr(),
         ptr(delta),
         blocks.data_ptr(),
@@ -1804,5 +1805,5 @@ def dsa_front(
         epoch.data_ptr(),
         health.data_ptr(),
         alarm,
-        stream=torch.cuda.current_stream(),
+        torch.cuda.current_stream(),
     )
