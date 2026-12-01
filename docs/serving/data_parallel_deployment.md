@@ -172,9 +172,8 @@ Tuning:
 
 Notes and limitations:
 
-- Requires `--data-parallel-size > 1` on a MoE model and cannot be combined with `--prefill-schedule-interval > 1`.
+- Requires `--data-parallel-size > 1` on a MoE model and cannot be combined with `--prefill-schedule-interval > 1` or `--pipeline-parallel-size > 1`.
 - Performs a per-step DP CPU all-reduce (overriding `--dp-sync-interval`), which may add overhead on high-latency multi-node networks with very short decode steps.
-- With `--pipeline-parallel-size > 1`, overlapped pipeline stages add noise to the online step-cost fit (a startup warning is logged).
 - The step-cost model is calibrated for text prefills; multimodal vision encoder time is not modeled separately.
 - Every request weighs the same: with `--scheduling-policy priority`, a high-priority request is held as long as any other.
 - Has no effect on prefill-only or decode-only instances of disaggregated serving.

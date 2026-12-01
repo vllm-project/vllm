@@ -1440,10 +1440,9 @@ class VllmConfig:
                 "(data_parallel_size > 1) on a MoE model."
             )
         if self.parallel_config.pipeline_parallel_size > 1:
-            logger.warning(
-                "enable_prefill_hold with pipeline_parallel_size > 1 "
-                "measures overlapped pipeline stage intervals, which can "
-                "increase step-cost model noise."
+            raise ValueError(
+                "enable_prefill_hold cannot be combined with "
+                "pipeline_parallel_size > 1."
             )
         kv_transfer_config = self.kv_transfer_config
         if kv_transfer_config is not None and (

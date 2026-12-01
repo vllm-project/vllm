@@ -315,6 +315,14 @@ def test_requires_dp_on_a_moe_model(monkeypatch, dp_size: int, is_moe: bool):
         create_scheduler(enable_prefill_hold=True, data_parallel_size=dp_size)
 
 
+def test_rejects_pipeline_parallelism():
+    """Overlapped pipeline stages break the hold's step-cost model."""
+    with pytest.raises(ValueError, match="pipeline_parallel_size"):
+        create_scheduler(
+            enable_prefill_hold=True, data_parallel_size=2, pipeline_parallel_size=2
+        )
+
+
 def test_local_row_effective_budget_and_long_prefill_threshold():
     """Effective budget deducts running decodes, and `long_prefill_token_threshold`
     caps single-step `x`."""
