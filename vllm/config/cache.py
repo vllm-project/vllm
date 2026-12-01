@@ -213,7 +213,8 @@ class CacheConfig:
 
     An explicit value fails at startup if prefix-cache hits would fall back
     to the scheduler block size (for example, when a sliding-window group
-    requires block-aligned lookups).
+    requires block-aligned lookups), or if it is not a multiple of the prefill
+    checkpoint alignment of the Mamba layers (64 for GDN).
 
     This equals to the `hash_block_size` used throughout the KV cache code.
     """

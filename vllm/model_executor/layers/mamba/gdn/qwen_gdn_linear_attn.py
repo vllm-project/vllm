@@ -907,9 +907,6 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 and current_platform.is_cuda_alike()
             ):
                 self._checkpoint_alignment = FLA_CHUNK_SIZE
-                # The chunk kernel also stores states inside a chunk, so an
-                # offset only has to cover the conv window.
-                self.min_unaligned_checkpoint_offset = self.conv_kernel_size - 1
             elif self.gdn_prefill_backend == "sycl":
                 from vllm._xpu_ops import SYCL_GDN_CHECKPOINT_ALIGNMENT
 

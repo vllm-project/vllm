@@ -511,7 +511,8 @@ def test_triton_replayssm_prefix_hit_inside_block_matches_baseline(
     """A prefix-cache hit on a prefix-match-unit boundary inside a Mamba block
     resumes a request whose last prompt token runs as a one-token decode, in a
     copied state block whose ring cursor an earlier request left behind."""
-    unit = 16
+    # GDN needs a multiple of its 64-token prefill checkpoint alignment.
+    unit = 64 if model_name in (GDN_MODEL, QWEN4_EXP_MODEL) else 16
     sampling = SamplingParams(temperature=0.0, max_tokens=32, logprobs=5)
     outputs: dict[bool, list] = {}
     for use_replayssm in (False, True):
