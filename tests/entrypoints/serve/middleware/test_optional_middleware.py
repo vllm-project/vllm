@@ -20,6 +20,7 @@ from vllm.benchmarks.sweep.server import ServerProcess
 # Since we are not testing any chat functionality,
 # using a chat capable model is overkill.
 MODEL_NAME = "vllm/multilingual-e5-small"
+SWEEP_MODEL_NAME = "vllm/tiny-random-LlamaForCausalLM"
 
 
 @pytest.fixture(scope="module")
@@ -160,11 +161,31 @@ def test_cache_reset_without_developer_mode(
     )
 
 
-@pytest.mark.parametrize(
-    "server", [["--enable-cache-reset", "--api-key", "test"]], indirect=True
-)
-def test_sweep_retries_failed_cleanup_results(server, tmp_path, monkeypatch):
+@pytest.fixture(scope="module")
+def sweep_server():
+    with RemoteOpenAIServer(
+        SWEEP_MODEL_NAME,
+        [
+            "--dtype",
+            "float16",
+            "--max-model-len",
+            "128",
+            "--enforce-eager",
+            "--max-num-seqs",
+            "2",
+            "--kv-cache-memory-bytes",
+            "16777216",
+            "--enable-cache-reset",
+            "--api-key",
+            "test",
+        ],
+    ) as remote_server:
+        yield remote_server
+
+
+def test_sweep_retries_failed_cleanup_results(sweep_server, tmp_path, monkeypatch):
     """Resume must rerun real inference whose cleanup failed, then publish it."""
+    server = sweep_server
     monkeypatch.setenv("VLLM_USE_RUST_BENCH", "0")
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     dataset = tmp_path / "prompts.jsonl"
@@ -174,27 +195,31 @@ def test_sweep_retries_failed_cleanup_results(server, tmp_path, monkeypatch):
         "bench",
         "serve",
         "--model",
-        MODEL_NAME,
+        SWEEP_MODEL_NAME,
         "--backend",
-        "openai-embeddings",
+        "openai",
         "--endpoint",
-        "/v1/embeddings",
+        "/v1/completions",
         "--base-url",
         server.url_root,
         "--dataset-name",
         "custom",
         "--dataset-path",
         str(dataset),
+        "--custom-output-len",
+        "1",
+        "--temperature",
+        "0",
         "--skip-tokenizer-init",
         "--skip-chat-template",
         "--num-prompts",
         "1",
         "--ready-check-timeout-sec",
         "0",
-        "--header",
+        "--hea",
         "Authorization=Bearer test",
     ]
-    server_cmd = ["vllm", "serve", MODEL_NAME, "--port", str(server.port)]
+    server_cmd = ["vllm", "serve", SWEEP_MODEL_NAME, "--port", str(server.port)]
     kwargs = dict(
         serve_comb=ParameterSweepItem(),
         bench_comb=ParameterSweepItem(),
@@ -263,6 +288,45 @@ def test_sweep_retries_failed_cleanup_results(server, tmp_path, monkeypatch):
     assert resumed[0] == partial_rows[0]
     assert all(row["completed"] == 1 for row in resumed)
     assert not (partial / "run=1.failure.json").exists()
+
+    cached = tmp_path / "cached"
+    cached_kwargs = {**kwargs, "base_path": cached}
+    prefix_calls = 0
+    fail_all = False
+
+    def lose_prefix_reset(response, **_):
+        nonlocal prefix_calls
+        if response.request.path_url == "/reset_prefix_cache":
+            prefix_calls += 1
+            if prefix_calls == 1 or fail_all:
+                response.close()
+                raise requests.ConnectionError("simulated reset response failure")
+
+    cached_rows: list[dict[str, object]] = []
+    with requests.Session() as session:
+        session.hooks["response"].append(lose_prefix_reset)
+        interrupted = ServerProcess(server_cmd, [], show_stdout=True, session=session)
+        saved = run_comb(interrupted, bench_cmd, **cached_kwargs)
+        assert [row["run_number"] for row in saved] == [1]
+        assert saved[0]["completed"] == 1
+        fail_all = True
+        with server_error_handler(
+            serve_comb=ParameterSweepItem(),
+            experiment_dir=cached,
+            continue_on_error=True,
+            all_data=cached_rows,
+        ):
+            cached_rows.extend(run_comb(interrupted, bench_cmd, **cached_kwargs))
+    assert cached_rows == saved
+    assert json.loads((cached / "summary.json").read_text()) == saved
+    assert (cached / "run=0.failure.json").exists()
+    assert not (cached / "run=0.json").exists()
+    assert not (cached / "run=1.failure.json").exists()
+    resumed = run_comb(recovered, bench_cmd, **cached_kwargs)
+    assert [row["run_number"] for row in resumed] == [0, 1]
+    assert all(row["completed"] == 1 for row in resumed)
+    assert resumed[1] == saved[0]
+    assert not (cached / "run=0.failure.json").exists()
 
 
 @pytest.mark.asyncio

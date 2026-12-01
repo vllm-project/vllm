@@ -15,7 +15,9 @@ from vllm.utils.import_utils import PlaceholderModule
 from .param_sweep import ParameterSweep, ParameterSweepItem
 from .serve import (
     SweepServeArgs,
+    _comb_is_valid,
     _get_comb_base_path,
+    _load_completed_runs,
     _ServerResetError,
     run_comb,
     server_ctx,
@@ -52,6 +54,69 @@ def _estimate_workload_avg(
 ):
     total = sum(_estimate_workload_value(run, workload_var) for run in runs)
     return total / len(runs)
+
+
+def _get_dataset_size(bench_cmd: list[str], bench_comb: ParameterSweepItem) -> int:
+    if "num_prompts" in bench_comb:
+        return int(bench_comb["num_prompts"])  # type: ignore
+    for i, arg in enumerate(bench_cmd):
+        if arg == "--num-prompts" and i + 1 < len(bench_cmd):
+            return int(bench_cmd[i + 1])
+        if arg.startswith("--num-prompts="):
+            return int(arg.split("=", 1)[1])
+    return DEFAULT_NUM_PROMPTS
+
+
+def _inter_workload_values(serial: int, batch: int, workload_iters: int) -> list[int]:
+    values = np.linspace(serial, batch, workload_iters)[1:-1]
+    return sorted(set(map(round, values)))
+
+
+def _load_completed_workloads(
+    serve_comb: ParameterSweepItem,
+    bench_comb: ParameterSweepItem,
+    bench_cmd: list[str],
+    link_vars: list[tuple[str, str]],
+    experiment_dir: Path,
+    num_runs: int,
+    workload_var: WorkloadVariable,
+    workload_iters: int,
+) -> list[dict[str, object]]:
+    def load(bench_params: ParameterSweepItem, value: int):
+        overrides = bench_params | {workload_var: value}
+        if not _comb_is_valid(serve_comb, overrides, link_vars):
+            return []
+        return _load_completed_runs(
+            _get_comb_base_path(
+                experiment_dir,
+                serve_comb,
+                bench_params,
+                extra_parts=("WL-", f"{workload_var}={value}"),
+            ),
+            serve_comb,
+            overrides,
+            num_runs,
+        )
+
+    try:
+        dataset_size = _get_dataset_size(bench_cmd, bench_comb)
+    except (TypeError, ValueError, OverflowError):
+        return []
+    serial = load(bench_comb | {"max_concurrency": 1}, 1)
+    batch = load(bench_comb | {"max_concurrency": dataset_size}, dataset_size)
+    intermediate: list[dict[str, object]] = []
+    if serial and batch:
+        try:
+            values = _inter_workload_values(
+                math.ceil(_estimate_workload_avg(serial, workload_var)),
+                math.floor(_estimate_workload_avg(batch, workload_var)),
+                workload_iters,
+            )
+        except (KeyError, TypeError, ValueError, OverflowError):
+            values = []
+        for value in values:
+            intermediate.extend(load(bench_comb, value))
+    return serial + intermediate + batch
 
 
 def run_comb_workload(
@@ -113,17 +178,7 @@ def explore_comb_workloads(
     if workload_iters < 2:
         raise ValueError("`workload_iters` should be at least 2")
 
-    dataset_size = DEFAULT_NUM_PROMPTS
-    if "num_prompts" in bench_comb:
-        dataset_size = int(bench_comb["num_prompts"])  # type: ignore
-    else:
-        for i, arg in enumerate(bench_cmd):
-            if arg == "--num-prompts" and i + 1 < len(bench_cmd):
-                dataset_size = int(bench_cmd[i + 1])
-                break
-            elif arg.startswith("--num-prompts="):
-                dataset_size = int(arg.split("=", 1)[1])
-                break
+    dataset_size = _get_dataset_size(bench_cmd, bench_comb)
 
     print(f"Dataset size: {dataset_size}")
 
@@ -183,10 +238,9 @@ def explore_comb_workloads(
 
         # Avoid duplicated runs for intermediate values if the range between
         # `serial_workload_value` and `batch_workload_value` is small
-        inter_workload_values = np.linspace(
+        inter_workload_values = _inter_workload_values(
             serial_workload_value, batch_workload_value, workload_iters
-        )[1:-1]
-        inter_workload_values = sorted(set(map(round, inter_workload_values)))
+        )
 
         for inter_workload_value in inter_workload_values:
             print(f"Exploring: {workload_var}={inter_workload_value}")
@@ -246,12 +300,31 @@ def explore_combs_workloads(
 
     all_data = list[dict[str, object]]()
     for serve_comb in serve_params:
+        server_data: list[dict[str, object]] = []
+
+        def completed_runs(serve_comb: ParameterSweepItem = serve_comb):
+            return [
+                row
+                for bench_comb in bench_params
+                for row in _load_completed_workloads(
+                    serve_comb,
+                    bench_comb,
+                    bench_cmd,
+                    link_vars,
+                    experiment_dir,
+                    num_runs,
+                    workload_var,
+                    workload_iters,
+                )
+            ]
+
         with (
             server_error_handler(
                 serve_comb=serve_comb,
                 experiment_dir=experiment_dir,
                 continue_on_error=continue_on_error,
-                all_data=all_data,
+                all_data=server_data,
+                completed_runs=completed_runs,
             ),
             server_ctx(
                 serve_cmd,
@@ -262,6 +335,8 @@ def explore_combs_workloads(
                 bench_params=bench_params,
                 experiment_dir=experiment_dir,
                 dry_run=dry_run,
+                num_runs=num_runs,
+                warmup_num_prompts=warmup_num_prompts,
             ) as server,
         ):
             for bench_comb in bench_params:
@@ -281,7 +356,8 @@ def explore_combs_workloads(
                 )
 
                 if comb_data is not None:
-                    all_data.extend(comb_data)
+                    server_data.extend(comb_data)
+        all_data.extend(server_data)
 
     if dry_run:
         return None

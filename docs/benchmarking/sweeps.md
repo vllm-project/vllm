@@ -99,6 +99,9 @@ successful retries clear that marker. Partial summaries do not prevent retries.
 If a later reset and its recovery both fail, earlier completed runs remain in
 the combination summary and aggregate output. Failed and unattempted runs remain
 retryable with `--resume`.
+This includes completed results from previous invocations that have not yet been
+revisited in the current sweep. If a resumed sweep is interrupted again, another
+`--resume` still retries the remaining missing or failed runs.
 
 Both options are also supported by `vllm bench sweep serve_workload`.
 In either sweep mode, an unrecovered built-in reset failure stops measurements
@@ -125,6 +128,8 @@ cleanup scope.
     `127.0.0.1` or `::1`. Credentials from other benchmark hosts are not forwarded.
     This also applies when `VLLM_USE_RUST_BENCH=1` delegates the benchmark to Rust.
     Python uses the last `--header` group, while Rust combines repeated groups.
+    Python's accepted option abbreviations have the same effect on destination
+    and header selection for inference and cache resets.
     Use a single `--header` followed by all header values for portable commands.
     Cache resets do not follow redirects and must return HTTP 2xx directly.
     Prefix-cache resets must report

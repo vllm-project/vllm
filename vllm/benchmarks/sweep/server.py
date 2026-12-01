@@ -180,20 +180,26 @@ class ServerProcess:
         ):
             return None
 
-        # The Rust benchmark accepts options unknown to the Python CLI.
-        parser = ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
-        parser.add_argument("--base-url", "--base_url")
-        parser.add_argument("--host", default="127.0.0.1")
-        parser.add_argument("--port", type=int, default=8000)
-        parser.add_argument("--endpoint", default="/v1/completions")
-        # Rust appends repeated --header options; Python keeps the last group.
-        parser.add_argument(
-            "--header",
-            nargs="*",
-            action="extend" if envs.VLLM_USE_RUST_BENCH else "store",
-        )
         try:
-            args, _ = parser.parse_known_args(bench_cmd[3:])
+            if envs.VLLM_USE_RUST_BENCH:
+                # Rust accepts options unknown to Python and appends header groups.
+                parser = ArgumentParser(
+                    add_help=False, allow_abbrev=False, exit_on_error=False
+                )
+                parser.add_argument("--base-url", "--base_url")
+                parser.add_argument("--host", default="127.0.0.1")
+                parser.add_argument("--port", type=int, default=8000)
+                parser.add_argument("--endpoint", default="/v1/completions")
+                parser.add_argument("--header", nargs="*", action="extend")
+                args, _ = parser.parse_known_args(bench_cmd[3:])
+            else:
+                from vllm.benchmarks.serve import add_cli_args
+                from vllm.utils.argparse_utils import FlexibleArgumentParser
+
+                # Resolve abbreviations against the complete Python option set.
+                python_parser = FlexibleArgumentParser(exit_on_error=False)
+                add_cli_args(python_parser)
+                args = python_parser.parse_args(bench_cmd[3:])
             headers = parse_request_headers(args.header)
             if headers is None or "Authorization" not in headers:
                 return None
@@ -215,7 +221,7 @@ class ServerProcess:
                 and bench_port == server_url.port
             ):
                 return None
-        except (ArgumentError, ValueError):
+        except (ArgumentError, ValueError, SystemExit):
             return None
 
         return headers["Authorization"]
