@@ -143,7 +143,8 @@ class LoRAModel:
                 continue
             module_name, _ = parse_fine_tuned_lora_name(lora_module, weights_mapper)
             # A LoRA of a module the model splits is checked as its pieces
-            rows = split_rows(module_name) if split_rows else None
+            peft_module_name, _ = parse_fine_tuned_lora_name(lora_module)
+            rows = split_rows(peft_module_name) if split_rows else None
             for name in rows or [module_name]:
                 base_name = name.rsplit(".", 1)[-1]
                 # Case for expert lora weights
@@ -202,6 +203,7 @@ class LoRAModel:
         modules_to_save_names = peft_helper.modules_to_save or []
         full_parameters: dict[str, dict[str, torch.Tensor]] = {}
         loras: dict[str, LoRALayerWeights] = {}
+        peft_module_names: dict[str, str] = {}
         for tensor_name, tensor in tensors.items():
             if moe_ep_spec is not None and _is_remote_expert_key(
                 tensor_name, moe_ep_spec
@@ -224,6 +226,7 @@ class LoRAModel:
             if module_name not in loras:
                 # rank/alpha patterns refer to the names before weights mapping
                 peft_module_name, _ = parse_fine_tuned_lora_name(tensor_name)
+                peft_module_names[module_name] = peft_module_name
                 loras[module_name] = LoRALayerWeights.from_config(
                     module_name, peft_helper, peft_module_name
                 )
@@ -251,7 +254,7 @@ class LoRAModel:
         # rows, with the same `lora_A`, rank and scaling
         if split_rows is not None:
             for module_name in list(loras):
-                if rows := split_rows(module_name):
+                if rows := split_rows(peft_module_names[module_name]):
                     sizes = [n for n in rows.values() if n is not None]
                     # `None` rows: not on this rank, so it stays unsplit and unused
                     if len(sizes) < len(rows):

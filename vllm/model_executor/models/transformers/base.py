@@ -1063,24 +1063,27 @@ class Base(
         return loader.load_weights(weights, mapper=mapper)
 
     def lora_split_rows(self, module_name: str) -> dict[str, int | None] | None:
-        """The modules a converter splits `module_name`'s weight into (e.g. Molmo2's
-        fused `att_proj`), with their rows, `None` for one not on this rank. The LoRA
-        rename mapper has already applied the renamings to `module_name`."""
-        weight_names = self._split_weight_names(f"{module_name}.weight", [])
+        """The modules a converter splits the adapter's `module_name` into (e.g.
+        Molmo2's fused `att_proj`), named as the LoRA rename mapper names modules, with
+        their rows, `None` for one not on this rank."""
+        weight_names = self._split_weight_names(f"{module_name}.weight")
         if weight_names is None:
             return None
+        # The renamings are applied with the converters, like for the weights
+        mapper = self.hf_to_vllm_mapper.get_rename_mapper()
+        mapper = replace(mapper, orig_to_new_renaming=[])
+        pieces = mapper.apply_dict({weight: weight for weight in weight_names})
         return {
-            weight.removesuffix(".weight"): (
+            name.removesuffix(".weight"): (
                 self._output_size(weight) if self._loaded_by(weight) else None
             )
-            for weight in weight_names
+            for name, weight in pieces.items()
         }
 
-    def _split_weight_names(
-        self, weight: str, renamings: list[WeightRenaming]
-    ) -> list[str] | None:
-        """The weights a converter splits `weight` into, after `renamings`. `None`
-        unless a converter splits it into several."""
+    def _split_weight_names(self, weight: str) -> list[str] | None:
+        """The weights a converter splits the checkpoint's `weight` into, after the
+        renamings. `None` unless a converter splits it into several."""
+        renamings = self.hf_to_vllm_mapper.orig_to_new_renaming
         converters = self.weight_converters
         renamed, pattern = rename_source_key(weight, renamings, converters)
         if pattern is None:
@@ -1145,7 +1148,7 @@ class Base(
             module, _, param_name = name.rpartition(".")
             if param_name == "weight":
                 return None
-            weight_names = self._split_weight_names(f"{module}.weight", renamings)
+            weight_names = self._split_weight_names(f"{module}.weight")
             if not weight_names or (loader := self._loaded_by(weight_names[0])) is None:
                 return None
             if (param := getattr(loader[0], param_name, None)) is None:
