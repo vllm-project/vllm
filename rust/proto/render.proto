@@ -67,7 +67,9 @@ message RenderResponse {
   // - `token_ids` is the rendered prompt, already truncated.
   // - `decoding.structured_output` is the effective structured-output
   //   constraint: the body's, or the output grammar the tool-call parser built
-  //   around it.
+  //   around it. The body's constraint options (`disable_any_whitespace`,
+  //   `disable_additional_properties`, `whitespace_pattern`) are not carried:
+  //   the engine takes them from its own `--structured-outputs-config`.
   // - `media` holds the preprocessed media items, ordered by their placeholder
   //   ranges in `token_ids`. Their inline kwargs total at most 16 MiB, the
   //   most Inference.Generate accepts; larger media fail with
