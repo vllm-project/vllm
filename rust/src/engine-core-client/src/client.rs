@@ -1028,15 +1028,24 @@ impl EngineCoreClient {
         Ok(())
     }
 
-    /// Finish the current weight update.
-    pub async fn finish_weight_update(&self) -> Result<()> {
-        self.collective_rpc(
-            "finish_weight_update",
-            None,
-            Vec::<JsonValue>::new(),
-            BTreeMap::<String, JsonValue>::new(),
-        )
-        .await?;
+    /// Finish the current weight update on every engine and, once all have
+    /// finished, commit `weight_version`, if given, on each. Repeating a
+    /// finish that committed this version does nothing.
+    pub async fn finish_weight_update(&self, weight_version: Option<&str>) -> Result<()> {
+        // Fails if any engine fails, so no engine commits a version another
+        // one did not finish.
+        self.inner
+            .call_utility::<(), _>(
+                "finish_weight_update",
+                (weight_version,),
+                Some(self.inner.readiness().recheck_after_call()),
+            )
+            .await?;
+        if let Some(weight_version) = weight_version {
+            self.inner
+                .call_utility::<(), _>("commit_weight_version", (weight_version,), None)
+                .await?;
+        }
         Ok(())
     }
 

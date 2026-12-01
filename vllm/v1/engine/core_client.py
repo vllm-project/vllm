@@ -242,6 +242,11 @@ class EngineCoreClient(ABC):
     def get_weight_version(self) -> str:
         raise NotImplementedError
 
+    def finish_weight_update(self, weight_version: str | None = None) -> None:
+        """Finish the weight update on every engine, then commit its version, if
+        given, once all have finished."""
+        raise NotImplementedError
+
     async def execute_dummy_batch_async(self) -> None:
         raise NotImplementedError
 
@@ -255,6 +260,11 @@ class EngineCoreClient(ABC):
         raise NotImplementedError
 
     async def get_weight_version_async(self) -> str:
+        raise NotImplementedError
+
+    async def finish_weight_update_async(
+        self, weight_version: str | None = None
+    ) -> None:
         raise NotImplementedError
 
     def abort_requests(self, request_ids: list[str]) -> None:
@@ -504,6 +514,11 @@ class InprocClient(EngineCoreClient):
 
     def get_weight_version(self) -> str:
         return self.engine_core.get_weight_version()
+
+    def finish_weight_update(self, weight_version: str | None = None) -> None:
+        self.engine_core.finish_weight_update(weight_version)
+        if weight_version is not None:
+            self.engine_core.commit_weight_version(weight_version)
 
     def add_lora(self, lora_request: LoRARequest) -> bool:
         return self.engine_core.add_lora(lora_request)
@@ -1173,6 +1188,11 @@ class SyncMPClient(MPClient):
     def get_weight_version(self) -> str:
         return self.call_utility("get_weight_version")
 
+    def finish_weight_update(self, weight_version: str | None = None) -> None:
+        self.call_utility("finish_weight_update", weight_version)
+        if weight_version is not None:
+            self.call_utility("commit_weight_version", weight_version)
+
     def collective_rpc(
         self,
         method: str | Callable[..., _R],
@@ -1476,6 +1496,16 @@ class AsyncMPClient(MPClient):
 
     async def get_weight_version_async(self) -> str:
         return await self.call_utility_consensus_async("get_weight_version")
+
+    async def finish_weight_update_async(
+        self, weight_version: str | None = None
+    ) -> None:
+        # With data parallelism, each call reaches every engine and fails if
+        # any engine fails, so no engine commits a version another one did not
+        # finish.
+        await self.call_utility_async("finish_weight_update", weight_version)
+        if weight_version is not None:
+            await self.call_utility_async("commit_weight_version", weight_version)
 
     async def add_lora_async(self, lora_request: LoRARequest) -> bool:
         return await self.call_utility_async("add_lora", lora_request)
