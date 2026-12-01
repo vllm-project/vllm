@@ -165,8 +165,9 @@ class SdsaFixture:
         ops.reshape_and_cache_flash(key, value, cache_k, cache_v, slots, *writer_args)
         keys, scales = prefill.indexer_pages(k_cache, self.sdsa.indexer_dtype)
         page, offset = slots // PAGE, slots % PAGE  # the page views are not flat
-        if scales is None:  # BF16 keys, as they are
-            keys[page, offset] = index_key
+        if scales is None:  # BF16 keys as they are, FP8 ones in E4M3 (exact here)
+            key_bytes = index_key.to(keys.dtype).view(torch.uint8)
+            keys.view(torch.uint8)[page, offset] = key_bytes
             return
         one = torch.ones(1, device="cuda")  # NVFP4 keys, through vLLM's quantizer
         values, block_scales = ops.scaled_fp4_quant(
@@ -303,7 +304,7 @@ class SdsaFixture:
 @pytest.mark.parametrize("spec", SHAPES, ids=[spec.name for spec in SHAPES])
 @pytest.mark.parametrize(
     ("indexer_dtype", "prefill_core"),
-    [("nvfp4", "union"), ("nvfp4", "token"), ("bf16", "union")],
+    [("nvfp4", "union"), ("nvfp4", "token"), ("bf16", "union"), ("fp8", "token")],
 )
 @torch.inference_mode()
 def test_sdsa_matches_reference(
@@ -401,7 +402,7 @@ def test_selector_repairs_rows_that_miss(
 )
 @pytest.mark.parametrize(
     ("indexer_dtype", "kv_cache_dtype"),
-    [("nvfp4", "auto"), ("nvfp4", "fp8"), ("bf16", "auto")],
+    [("nvfp4", "auto"), ("nvfp4", "fp8"), ("bf16", "auto"), ("fp8", "fp8")],
 )
 @torch.inference_mode()
 def test_decode_cudagraph_replays_changed_metadata(

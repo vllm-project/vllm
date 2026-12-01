@@ -8,7 +8,6 @@ import pytest
 import torch
 
 from vllm.config import CompilationConfig, CompilationMode
-from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.models.nemotron_shortcut.nvidia.sdsa import (
     SdsaAttention,
     SdsaConfig,
@@ -21,38 +20,47 @@ from vllm.models.nemotron_shortcut.nvidia.sdsa.attention import (
 
 from ..configuration_nemotron4 import Nemotron4TextConfig as TextConfig
 
-# Stand-ins for the indexer's key projection: BF16, quantized or not.
-UNQUANTIZED = SimpleNamespace(
-    quant_method=UnquantizedLinearMethod(), params_dtype=torch.bfloat16
+# Stand-ins for the model config: a BF16 checkpoint, and ModelOpt ones whose KV
+# cache is FP8 or NVFP4.
+BF16 = SimpleNamespace(hf_config=SimpleNamespace(), dtype=torch.bfloat16)
+FP8_KV = SimpleNamespace(
+    hf_config=SimpleNamespace(
+        quantization_config={"quant_method": "modelopt", "kv_cache_quant_algo": "FP8"}
+    ),
+    dtype=torch.bfloat16,
 )
-QUANTIZED = SimpleNamespace(quant_method=object(), params_dtype=torch.bfloat16)
+NVFP4_KV = SimpleNamespace(
+    hf_config=SimpleNamespace(
+        quantization_config={"quant_method": "modelopt", "kv_cache_quant_algo": "NVFP4"}
+    ),
+    dtype=torch.bfloat16,
+)
 
 
 def test_sdsa_config_comes_from_the_model_config() -> None:
     """K is index_topk and the sdsa_* fields set the rest, "auto" when the
     config does not have them, as checkpoints' configs do not. An "auto" k cache
-    dtype is NVFP4 if the checkpoint quantizes the indexer's key projection,
-    BF16 if not; a set one wins."""
+    dtype is the checkpoint's KV cache format, FP8 or NVFP4, and BF16 for a
+    checkpoint without one; a set one wins."""
     config = TextConfig(index_topk=512, sdsa_prefill_core="token")
     expected = SdsaConfig(top_k=512, indexer_dtype="bf16", prefill_core="token")
-    assert get_sdsa_config(config, UNQUANTIZED) == expected
+    assert get_sdsa_config(config, BF16) == expected
     config = TextConfig(index_topk=2048)
-    assert get_sdsa_config(config, QUANTIZED).indexer_dtype == "nvfp4"
+    assert get_sdsa_config(config, FP8_KV).indexer_dtype == "fp8"
+    assert get_sdsa_config(config, NVFP4_KV).indexer_dtype == "nvfp4"
     config = TextConfig(index_topk=2048, sdsa_indexer_dtype="bf16")
-    assert get_sdsa_config(config, QUANTIZED).indexer_dtype == "bf16"
+    assert get_sdsa_config(config, NVFP4_KV).indexer_dtype == "bf16"
 
 
 def test_sdsa_config_refuses_what_sdsa_does_not_have() -> None:
     """A K other than 512 or 2048, a core that SDSA does not have, and a BF16 k
     cache for a model that is not BF16."""
     with pytest.raises(ValueError, match="index_topk"):
-        get_sdsa_config(TextConfig(index_topk=1024), UNQUANTIZED)
+        get_sdsa_config(TextConfig(index_topk=1024), BF16)
     config = TextConfig(index_topk=512, sdsa_prefill_core="fa5")
     with pytest.raises(ValueError, match="prefill_core"):
-        get_sdsa_config(config, UNQUANTIZED)
-    float16 = SimpleNamespace(
-        quant_method=UnquantizedLinearMethod(), params_dtype=torch.float16
-    )
+        get_sdsa_config(config, BF16)
+    float16 = SimpleNamespace(hf_config=SimpleNamespace(), dtype=torch.float16)
     with pytest.raises(ValueError, match="BF16 model"):
         get_sdsa_config(TextConfig(index_topk=512), float16)
 
