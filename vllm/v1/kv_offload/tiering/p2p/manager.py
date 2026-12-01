@@ -24,7 +24,6 @@ from vllm.v1.kv_offload.base import (
     OffloadKey,
     OffloadPolicy,
     ReqContext,
-    RequestOffloadingContext,
     ScheduleEndContext,
 )
 from vllm.v1.kv_offload.config import OffloadAccessMode
@@ -32,6 +31,7 @@ from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.tiering.base import (
     JobResult,
     SecondaryTierManager,
+    SecondaryTierRequestContext,
     TransferJob,
 )
 from vllm.v1.kv_offload.tiering.p2p.control import ControlTransport, ZmqTransport
@@ -431,6 +431,8 @@ class P2PSecondaryTierManager(SecondaryTierManager):
         # at the top of the next ``serve_external_requests`` where the
         # handle is valid.
         self._failed_serve_ctxs: list[ReqContext] = []
+        # Reaped sessions whose queued demands are not reported yet.
+        self._reaped_sessions: list[P2PSession] = []
         # transfer_id → (peer_id, store job_ids, retained_at) for transfers
         # of reaped sessions that may still be writing; see _poll_retained.
         self._retained: dict[int, tuple[str, frozenset[int], float]] = {}
@@ -473,7 +475,7 @@ class P2PSecondaryTierManager(SecondaryTierManager):
         return LookupResult.HIT
 
     @override
-    def on_new_request(self, req_context: ReqContext) -> RequestOffloadingContext:
+    def on_new_request(self, req_context: ReqContext) -> SecondaryTierRequestContext:
         """Parse kv_transfer_params once and open the outbound session.
 
         Parses the P2P routing state onto `req_context` (cached for the
@@ -488,6 +490,9 @@ class P2PSecondaryTierManager(SecondaryTierManager):
         Producer-leg requests (`remote_decoder` present) ask for
         REQUEST_LEVEL: the peer needs every block of the request, not just
         the ones this request computed.
+
+        Requests without a `remote_decoder` opt out of cascades of newly
+        stored primary chunks, since there is no destination to receive them.
         """
         _annotate_req_context(req_context)
         source = req_context.get_state(P2PSourceInfo)
@@ -497,8 +502,8 @@ class P2PSecondaryTierManager(SecondaryTierManager):
                 self._failed_req_ids.add(source.kv_request_id)
         dest = req_context.get_state(P2PDestInfo)
         if dest is not None and dest.kv_request_id:
-            return RequestOffloadingContext(policy=OffloadPolicy.REQUEST_LEVEL)
-        return RequestOffloadingContext()
+            return SecondaryTierRequestContext(policy=OffloadPolicy.REQUEST_LEVEL)
+        return SecondaryTierRequestContext(receives_stores=dest is not None)
 
     @override
     def on_request_finished(self, req_context: ReqContext) -> None:
@@ -784,6 +789,12 @@ class P2PSecondaryTierManager(SecondaryTierManager):
             session.serve_external_requests(parent)
 
     @override
+    def report_demand(self, parent: ParentManager) -> None:
+        for session in (*self._reaped_sessions, *self._sessions.values()):
+            session.report_demand(parent)
+        self._reaped_sessions.clear()
+
+    @override
     def on_schedule_end(self, context: ScheduleEndContext) -> None:
         # Flush any p2p lookups aggregated during this step.
         # One LookupMsg per (peer, kv_request_id) with unsent entries;
@@ -937,6 +948,7 @@ class P2PSecondaryTierManager(SecondaryTierManager):
             return
         for pid in dead:
             session = self._sessions.pop(pid)
+            self._reaped_sessions.append(session)
             # Purge any kv_request_id → session entries pointing at this
             # session so subsequent submit_stores fall back to the unbound
             # path (which will time out into failure if no peer rebinds).
@@ -1142,6 +1154,7 @@ class P2PSecondaryTierManager(SecondaryTierManager):
             return
         for pid in idle:
             session = self._sessions.pop(pid)
+            self._reaped_sessions.append(session)
             stale_kv_ids = [
                 kid for kid, s in self._kv_to_session.items() if s is session
             ]
