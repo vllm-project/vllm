@@ -195,6 +195,10 @@ pub struct EngineCoreClientConfig {
     /// `SchedulerStats` nor request lifecycle events, so frontend metrics
     /// derived from them are not exported.
     pub engine_stats_enabled: bool,
+    /// Whether to assign each engine a private KV event address during the
+    /// handshake under [`TransportMode::HandshakeOwner`], so it publishes KV
+    /// events to this frontend.
+    pub assign_kv_event_addresses: bool,
 }
 
 impl EngineCoreClientConfig {
@@ -216,6 +220,7 @@ impl EngineCoreClientConfig {
             model_name: String::new(),
             client_index: 0,
             engine_stats_enabled: true,
+            assign_kv_event_addresses: false,
         }
     }
 
@@ -389,6 +394,7 @@ impl EngineCoreClient {
                     local_input_address.as_deref(),
                     local_output_address.as_deref(),
                     enable_inproc_coordinator,
+                    config.assign_kv_event_addresses,
                     *ready_timeout,
                 )
                 .await?

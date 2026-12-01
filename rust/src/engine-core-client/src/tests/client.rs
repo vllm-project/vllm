@@ -338,6 +338,7 @@ fn handshake_test_config(
         model_name: model_name.to_string(),
         client_index,
         engine_stats_enabled: true,
+        assign_kv_event_addresses: false,
     }
 }
 
@@ -369,6 +370,7 @@ fn bootstrapped_test_config(
         model_name: "test-model".to_string(),
         client_index,
         engine_stats_enabled: true,
+        assign_kv_event_addresses: false,
     }
 }
 
@@ -422,6 +424,7 @@ fn client_config_validates_bootstrapped_dp_range() {
         model_name: "test-model".to_string(),
         client_index: 0,
         engine_stats_enabled: true,
+        assign_kv_event_addresses: false,
     };
     config.validate().expect("frontend may own a subset of global DP ranks");
 

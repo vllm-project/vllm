@@ -171,6 +171,7 @@ pub async fn connect_handshake(
     local_input_address: Option<&str>,
     local_output_address: Option<&str>,
     enable_inproc_coordinator: bool,
+    assign_kv_event_addresses: bool,
     ready_timeout: Duration,
 ) -> Result<ConnectedTransport> {
     if engine_count == 0 {
@@ -266,7 +267,8 @@ pub async fn connect_handshake(
                     &engine_id,
                     &input_address,
                     &output_address,
-                    kv_event_address(local_input_address, engines.len()),
+                    assign_kv_event_addresses
+                        .then(|| kv_event_address(local_input_address, engines.len())),
                     coordinator.as_ref(),
                     &parallel_config,
                 )
@@ -614,7 +616,7 @@ async fn send_init_message(
     engine_id: &EngineId,
     input_address: &str,
     output_address: &str,
-    kv_events: String,
+    kv_events: Option<String>,
     coordinator: Option<&CoordinatorBootstrap>,
     parallel_config: &HandshakeParallelConfig,
 ) -> Result<()> {
@@ -625,7 +627,7 @@ async fn send_init_message(
             coordinator_input: coordinator.map(|c| c.input_address.clone()),
             coordinator_output: coordinator.map(|c| c.output_address.clone()),
             frontend_stats_publish_address: coordinator.map(|c| c.frontend_publish_address.clone()),
-            kv_events: Some(kv_events),
+            kv_events,
         },
         parallel_config: parallel_config.clone(),
     };

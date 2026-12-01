@@ -65,8 +65,9 @@ publishing credentials.
 `KvEvents.SubscribeKvEvents` streams the KV cache events of an engine started
 with `--kv-events-config '{"enable_kv_cache_events": true}'`, one stream per
 data-parallel rank, with the same batches and sequence numbers as the engine's
-ZMQ publisher. Nothing else needs configuring: at startup the frontend gives
-each engine a private events address, which the publisher binds in addition to
+ZMQ publisher. Start the frontend with `--grpc-port`; no separate KV event
+port needs configuring: at startup the frontend gives each engine a private
+events address, which the publisher binds in addition to
 its configured endpoint: IPC when every engine it connects to runs on its node,
 and TCP on each engine's own node otherwise (under
 `VLLM_USE_RUST_FRONTEND=1 vllm serve`, only for the engines on other nodes).
