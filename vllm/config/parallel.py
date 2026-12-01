@@ -214,6 +214,13 @@ class EPLBConfig:
     persistent CPU subprocess per worker. The policy and its CPU inputs must
     be serializable. Synchronous and profiling calls stay in the worker."""
 
+    layers_per_chunk: int | None = Field(default=None, gt=0)
+    """Synchronous EPLB only: migrate this many MoE layers per engine step,
+    committing each chunk before the next forward, instead of all layers in
+    one step. Spreads the migration stall over several steps. None migrates
+    every layer at once. The next rearrangement interval starts after the last
+    chunk is committed."""
+
     policy: EPLBPolicyOption | str | None = None
     """Built-in or platform-defined policy name. None selects the platform default
     ("default" on built-in platforms). Validated by the platform.
@@ -735,6 +742,13 @@ class ParallelConfig:
                 )
             if not self.enable_expert_parallel:
                 raise ValueError("enable_expert_parallel must be True to use EPLB.")
+            if self.eplb_config.layers_per_chunk is not None and (
+                self.eplb_config.use_async or self.enable_elastic_ep
+            ):
+                raise ValueError(
+                    "eplb_config.layers_per_chunk applies to synchronous EPLB "
+                    "without elastic EP; set use_async=false."
+                )
             # The EP group spans the TP x PCP x DP ranks. EPLB therefore needs
             # TP, PCP, or DP > 1.
             if (
