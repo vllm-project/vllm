@@ -853,12 +853,17 @@ def test_flashinfer_autotune_cache_hash_covers_flashinfer_and_the_environment(
     monkeypatch: pytest.MonkeyPatch,
 ):
     """A table tuned by another FlashInfer version or GPU arch, or under another
-    value of a variable a kernel reads, is not reused; per-pod variables do not
-    change the key."""
+    value of a variable a kernel reads, or with other ops skipped, is not
+    reused; per-pod and per-job variables and file locations do not change the
+    key."""
     from vllm.model_executor.warmup import flashinfer_autotune_cache as cache
 
     config = SimpleNamespace(
-        cache_config=SimpleNamespace(mamba_block_size=None, kv_cache_layout=None),
+        cache_config=SimpleNamespace(
+            mamba_block_size=None,
+            kv_cache_layout=None,
+            enable_extensible_kv_cache=False,
+        ),
         compute_hash=lambda include_version=True: "abc123",
         compile_factors=lambda include_version=True: {"id": "abc123"},
         model_config=None,
@@ -879,6 +884,12 @@ def test_flashinfer_autotune_cache_hash_covers_flashinfer_and_the_environment(
     assert cache.flashinfer_autotune_cache_hash(runner) != base
     monkeypatch.delenv("AUTOTUNE_TEST_KERNEL_VARIANT")
 
+    monkeypatch.setattr(cache.envs, "VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS", ["fp4_gemm"])
+    assert cache.flashinfer_autotune_cache_hash(runner) != base
+    monkeypatch.setattr(cache.envs, "VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS", None)
+
     monkeypatch.setenv("POD_NAME", "worker-x7k2p")
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "3")
+    monkeypatch.setenv("SLURM_JOB_ID", "34870")
+    monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", "/scratch/elsewhere/inductor")
     assert cache.flashinfer_autotune_cache_hash(runner) == base

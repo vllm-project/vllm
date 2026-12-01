@@ -39,16 +39,21 @@ logger = init_logger(__name__)
 
 PLAN_SCHEMA_VERSION = 2
 
-# Environment variables that differ between the processes, hosts or pods of one
-# deployment (ranks, device lists and rendezvous, pod identity, Kubernetes
-# service links) or that carry credentials: they never change what a worker
-# measures or tunes.
+# Environment variables that differ between the processes, hosts, pods or jobs
+# of one deployment (ranks, device lists and rendezvous, pod and job identity,
+# Kubernetes service links, the user's shell), that only say where files live
+# (caches, dumps, temporary files), or that carry credentials: they never
+# change what a worker measures or tunes.
 _ENV_NOT_FACTORS = re.compile(
     r"^(RANK|LOCAL_RANK|GROUP_RANK|ROLE_RANK|WORLD_SIZE|LOCAL_WORLD_SIZE"
     r"|.*_VISIBLE_DEVICES"
     r"|GROUP_WORLD_SIZE|ROLE_WORLD_SIZE|MASTER_ADDR|MASTER_PORT|TORCHELASTIC_.*"
-    r"|HOSTNAME|PWD|OLDPWD|SHLVL|_|TERM|POD_.*|NODE_NAME|.*HOST_IP"
+    r"|SLURM_.*|SLURMD_.*|PMIX?_.*|OMPI_.*|ENROOT_.*|PYXIS_.*"
+    r"|HOSTNAME|HOME|USER|LOGNAME|MAIL|SHELL|PWD|OLDPWD|SHLVL|_|TERM|LS_COLORS"
+    r"|SSH_.*|XDG_.*|TMPDIR|TMP|TEMP"
+    r"|POD_.*|NODE_NAME|.*HOST_IP|OTEL_.*|DD_.*"
     r"|KUBERNETES_.*|.*_SERVICE_(HOST|PORT)(_.*)?|.*_PORT_[0-9]+_(TCP|UDP|SCTP)(_.*)?"
+    r"|.*_CACHE|.*_CACHE_(DIR|ROOT|PATH|HOME)|.*_DUMP_DIR|HF_HOME"
     r"|.*(TOKEN|SECRET|PASSWORD|CREDENTIAL|API_KEY).*)$"
 )
 
@@ -80,9 +85,6 @@ def memory_sizing_factors(vllm_config: VllmConfig) -> dict:
     return {
         "gpu_memory_utilization": getattr(cache, "gpu_memory_utilization", None),
         "num_gpu_blocks_override": getattr(cache, "num_gpu_blocks_override", None),
-        "enable_extensible_kv_cache": getattr(
-            cache, "enable_extensible_kv_cache", None
-        ),
         "max_num_scheduled_tokens": getattr(
             scheduler, "max_num_scheduled_tokens", None
         ),
@@ -197,12 +199,23 @@ def _applicable_kv_cache_memory_bytes(
     return kv_bytes
 
 
+def _startup_plan_applies(worker: "Worker") -> bool:
+    """`VLLM_ENABLE_STARTUP_PLAN=1`, and the KV cache is sized by profiling: not
+    by `--kv-cache-memory`, and not by an extensible KV cache, which is sized
+    from the memory free after CUDA graph capture and rejects
+    `kv_cache_memory_bytes`."""
+    return bool(
+        envs.VLLM_ENABLE_STARTUP_PLAN
+        and not worker.cache_config.enable_extensible_kv_cache
+    )
+
+
 def maybe_apply_startup_plan(worker: "Worker") -> None:
-    """If enabled and `--kv-cache-memory` was not set explicitly, apply a
-    persisted plan by setting `worker.cache_config.kv_cache_memory_bytes`.
-    No-op unless `VLLM_ENABLE_STARTUP_PLAN=1`."""
+    """If the startup plan applies and `--kv-cache-memory` was not set
+    explicitly, apply a persisted plan by setting
+    `worker.cache_config.kv_cache_memory_bytes`."""
     if (
-        not envs.VLLM_ENABLE_STARTUP_PLAN
+        not _startup_plan_applies(worker)
         or worker.cache_config.kv_cache_memory_bytes is not None
     ):
         return
@@ -235,9 +248,9 @@ def maybe_apply_startup_plan(worker: "Worker") -> None:
 
 def maybe_save_startup_plan(worker: "Worker", kv_cache_memory_bytes: int) -> None:
     """Atomically persist this boot's profiling result for future boots.
-    No-op unless `VLLM_ENABLE_STARTUP_PLAN=1`; failures are logged,
-    never raised."""
-    if not envs.VLLM_ENABLE_STARTUP_PLAN:
+    No-op unless the startup plan applies; failures are logged, never
+    raised."""
+    if not _startup_plan_applies(worker):
         return
     fingerprint = compute_plan_fingerprint(
         worker.vllm_config,

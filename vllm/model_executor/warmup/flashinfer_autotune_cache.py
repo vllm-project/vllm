@@ -102,12 +102,17 @@ def flashinfer_autotune_cache_hash(runner: "GPUModelRunner") -> str:
         factors = {**factors, "moe_routed": True}
     # The tables hold FlashInfer's choice of kernel for each shape: another
     # FlashInfer version or GPU arch, or an environment variable a kernel
-    # reads, can change what wins or what a choice means.
+    # reads, can change what wins or what a choice means. A table tuned with
+    # ops skipped has no entries for them, and a hit skips all tuning.
+    from vllm.model_executor.warmup.kernel_warmup import (
+        _flashinfer_autotune_skip_ops,
+    )
     from vllm.v1.worker.startup_plan import environment_factors
 
     factors = {
         **factors,
         "flashinfer": _flashinfer_identity(),
+        "skip_ops": sorted(_flashinfer_autotune_skip_ops(runner) or ()),
         "env": environment_factors(),
     }
     return hash_factors(factors)
