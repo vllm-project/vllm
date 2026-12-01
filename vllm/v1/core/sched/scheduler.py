@@ -585,6 +585,7 @@ class Scheduler(SchedulerInterface):
         num_new_tokens: int,
         num_new_local_computed_tokens: int = 0,
         num_external_computed_tokens: int = 0,
+        max_request_tokens: int | None = None,
     ) -> int:
         """Clip a prefill chunk so it ends where Mamba state must be cached.
 
@@ -643,7 +644,13 @@ class Scheduler(SchedulerInterface):
         # to the boundary. A block too wide for one chunk advances sub-block
         # and re-aligns at the next boundary.
         if end < prefill_end:
-            max_prefill_tokens = self.max_num_scheduled_tokens
+            # The most one step can give this request; drafting slots can make
+            # it smaller than max_num_scheduled_tokens.
+            max_prefill_tokens = (
+                self.max_num_scheduled_tokens
+                if max_request_tokens is None
+                else max_request_tokens
+            )
             long_prefill_threshold = self.scheduler_config.long_prefill_token_threshold
             if long_prefill_threshold > 0:
                 max_prefill_tokens = min(max_prefill_tokens, long_prefill_threshold)
@@ -761,6 +768,7 @@ class Scheduler(SchedulerInterface):
             token_budget = 0
         if self.pp_microbatch_cap is not None and token_budget > 0:
             token_budget = self.pp_microbatch_cap.apply(token_budget)
+        max_request_tokens = min(token_budget, input_budget - draft_slots)
 
         # Encoder-related.
         scheduled_encoder_inputs: dict[str, list[int]] = {}
@@ -859,7 +867,7 @@ class Scheduler(SchedulerInterface):
             # Apply Mamba alignment before encoder caps.
             if self.need_mamba_block_aligned_split:
                 num_new_tokens = self._mamba_block_aligned_split(
-                    request, num_new_tokens
+                    request, num_new_tokens, 0, 0, max_request_tokens
                 )
 
             # Schedule encoder inputs.
@@ -1421,6 +1429,7 @@ class Scheduler(SchedulerInterface):
                             num_new_tokens,
                             num_new_local_computed_tokens,
                             num_external_computed_tokens,
+                            max_request_tokens,
                         )
                         if num_new_tokens == 0:
                             break
