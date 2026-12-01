@@ -490,7 +490,7 @@ def test_model_config_generation_fallback_forwards_code_revision():
             return_value=PreTrainedConfig(),
         ) as get_config,
     ):
-        ModelConfig._load_generation_config(model_config)
+        ModelConfig.load_generation_config(model_config)
 
     get_config.assert_called_once_with(
         "org/model",

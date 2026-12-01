@@ -36,14 +36,11 @@ _HIDDEN_FIELDS = frozenset({"hf_config", "static_forward_context"})
 def resolved_config_json(vllm_config: "VllmConfig", backends: WorkerBackends) -> str:
     """The config of one engine. A non-MoE DP rank runs as an independent
     engine, so it shows a DP size of 1."""
-    model_config = vllm_config.model_config
-    generation_config = {
-        "source": model_config.get_generation_config_source(),
-        "sampling_params": model_config.get_diff_sampling_param(),
-    }
+    generation_config, source = vllm_config.model_config.load_generation_config()
     config = {
         "vllm_config": vllm_config,
         "generation_config": generation_config,
+        "generation_config_source": source,
         "backends": backends,
     }
     return json.dumps(config, default=_to_json, skipkeys=True)

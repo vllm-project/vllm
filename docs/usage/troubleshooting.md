@@ -53,16 +53,11 @@ For the full module tree instead, set `VLLM_LOG_MODEL_INSPECTION=1` or call `LLM
 
 ## Check the resolved configuration
 
-After loading a model, vLLM logs the configuration it ends up running with as one JSON line that starts with `Resolved config after model load:`. Many settings are only resolved while the model is loaded, so this line can differ from the arguments you passed. It is on by default and logged once at INFO.
-
-To read it, copy the JSON into a file and query it, e.g. with `jq`:
+After loading a model, vLLM logs the configuration it runs with as one JSON line at INFO, which can differ from the arguments you passed. It covers the engine's configs (including the draft model's), the generation config and its source, and the selected backends. Secrets are left out. Query it e.g. with `jq`:
 
 ```bash
-grep -o 'Resolved config after model load: .*' server.log | sed 's/^[^{]*//' > resolved.json
-jq 'keys' resolved.json
+grep -o 'Resolved config after model load: .*' server.log | sed 's/^[^{]*//' | jq 'keys'
 ```
-
-It covers the configs of the engine (including the draft model's with speculative decoding), the default sampling parameters with the source they were loaded from, and the backends the layers selected. Secrets such as `--hf-token` are left out.
 
 ## Enable more logging
 

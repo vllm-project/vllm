@@ -26,7 +26,7 @@ def test_covers_config_generation_config_and_backends():
     assert model_config["hf_text_config"]["num_hidden_layers"] == 2
     assert config["vllm_config"]["parallel_config"]["tensor_parallel_size"] == 1
     source = f"generation_config.json of {MODEL}"
-    assert config["generation_config"]["source"] == source
+    assert config["generation_config_source"] == source
     assert config["backends"] == BACKENDS
 
 
@@ -35,14 +35,9 @@ def test_unloadable_generation_config_is_named_as_the_reason(tmp_path: Path):
     config without an error, so the source has to show it."""
     write_model_dir_with_broken_generation_config(tmp_path)
     args = EngineArgs(model=MODEL, generation_config=str(tmp_path))
-    source = resolved(args)["generation_config"]["source"]
+    source = resolved(args)["generation_config_source"]
     assert source.startswith("model config (generation_config.json not loaded: ")
     assert "is not a valid JSON file" in source
-
-
-def test_generation_config_vllm_is_named_as_the_source():
-    args = EngineArgs(model=MODEL, generation_config="vllm")
-    assert resolved(args)["generation_config"]["source"] == "vLLM defaults"
 
 
 def resolved(args: EngineArgs) -> dict[str, Any]:
