@@ -139,6 +139,27 @@ def test_build_pooling_cursor_caches_cpu_status() -> None:
     assert cursor[1:].get_finished_mask() == [False, False]
 
 
+@pytest.mark.cpu_test
+def test_selected_token_scores_respect_request_boundaries() -> None:
+    from vllm.model_executor.models.transformers.pooling import SelectedTokenScores
+
+    pooler = SelectedTokenScores(torch.nn.ReLU(), "label_positions")
+    hidden = torch.tensor([[1.0], [2.0], [3.0], [-4.0], [5.0]])
+    warmup = PoolingParams(task="classify")
+    scored = PoolingParams(task="classify", extra_kwargs={"label_positions": [1, 0]})
+    for params, expected in (
+        ([warmup, scored], [[0.0], [5.0, 0.0]]),
+        ([warmup, warmup], [[0.0], [0.0]]),
+    ):
+        outputs = pooler(hidden, _make_metadata([3, 2], pooling_params=params))
+        assert [output.tolist() for output in outputs] == expected
+
+    # Packed position 3 exists but belongs to the next request.
+    invalid = PoolingParams(task="classify", extra_kwargs={"label_positions": [3]})
+    with pytest.raises(ValueError, match="label_positions"):
+        pooler(hidden, _make_metadata([3, 2], pooling_params=[invalid, scored]))
+
+
 def test_pooling_params_update_combines_token_id_requirements() -> None:
     update = PoolingParamsUpdate() | PoolingParamsUpdate(requires_token_ids=True)
     params = PoolingParams(task="embed")
