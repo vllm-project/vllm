@@ -479,11 +479,10 @@ vllm serve PelaAI/KnowLine-35B-A3B-Gen1.5 \
   `instructions` return 400, since the prompt is fixed. Other
   `chat_template_kwargs` reach the template, with thinking off.
 - The OpenAI-style `/v1/decisions` serves the model too, with the stock
-  question types (at most 26 options, the stock confidence). An option
-  line shows the option's value (a choice's JSON-encoded, a score's
-  label), then `:` and its description when it has one; a predicate
-  reads like a `/v1/systemone` noul question. Prefer `/v1/systemone`
-  for the trained answer shapes.
+  question types (at most 26 options, the stock confidence). A choice's
+  option shows its JSON-encoded value alone or with `: description`;
+  scores and predicates read as the trained shapes. Prefer
+  `/v1/systemone` for the trained answer shapes.
 
 ### Mammoth-1 and Elephant-1
 

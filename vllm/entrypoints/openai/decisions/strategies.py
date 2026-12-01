@@ -1745,6 +1745,11 @@ class KnowLineStrategy(ReadStrategy):
         if question.type.name == "noul":
             qtype = self.question_types["noul"]
             options = tuple(qtype.parse_options(question.id, None))
+        elif question.type.name == "score":
+            qtype = self.question_types["score"]
+            options = tuple(
+                qtype.parse_options(question.id, [o.text for o in question.options])
+            )
         else:
             qtype = question.type
             options = question.options

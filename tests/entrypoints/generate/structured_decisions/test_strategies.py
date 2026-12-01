@@ -2691,11 +2691,12 @@ def test_knowline_renders_decisions_options_without_empty_descriptions():
             },
         ],
     )
+    strategy, _ = knowline_strategy(KnowLineMockTok())
     choice, score = (
-        knowline.question_block(make_read_question(i, q, 255))
+        knowline.question_block(strategy._as_trained(make_read_question(i, q, 255)))
         for i, q in enumerate(request.questions)
     )
     assert choice == (
         'Question: Which team?\nOptions:\nA. "billing"\nB. "shipping": parcels'
     )
-    assert score == "Question: How urgent?\nOptions:\nA. low\nB. high: today"
+    assert score == "Question: How urgent?\nOptions:\nA. 0: low\nB. 1: high - today"
