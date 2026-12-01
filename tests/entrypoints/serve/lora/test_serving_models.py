@@ -3,7 +3,7 @@
 
 from http import HTTPStatus
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -22,6 +22,7 @@ from vllm.entrypoints.serve.lora.protocol import (
 )
 from vllm.exceptions import VLLMNotFoundError
 from vllm.lora.request import LoRARequest
+from vllm.lora.resolver import LoRAResolver, LoRAResolverRegistry
 
 MODEL_NAME = "vllm/tiny-random-LlamaForCausalLM"
 BASE_MODEL_PATHS = [BaseModelPath(name=MODEL_NAME, model_path=MODEL_NAME)]
@@ -159,6 +160,47 @@ async def test_unload_lora_adapter_not_found():
     assert isinstance(response, ErrorResponse)
     assert response.error.type == "NotFoundError"
     assert response.error.code == HTTPStatus.NOT_FOUND
+
+
+@pytest.mark.asyncio
+async def test_resolve_lora_clears_load_inplace_before_caching(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Resolver preload consumes load_inplace so cached hits do not force reload."""
+    seen_load_inplace: list[bool] = []
+
+    class _InplaceResolver(LoRAResolver):
+        async def resolve_lora(
+            self, base_model_name: str, lora_name: str
+        ) -> LoRARequest | None:
+            if lora_name == "resolved-adapter":
+                return LoRARequest(
+                    lora_name=lora_name,
+                    lora_int_id=1,
+                    lora_path="/path/to/adapter",
+                    load_inplace=True,
+                )
+            return None
+
+    monkeypatch.setitem(
+        LoRAResolverRegistry.resolvers,
+        "test_inplace_resolver",
+        _InplaceResolver(),
+    )
+    serving_models, mock_engine_client = await _async_serving_models_init_with_mock()
+    mock_engine_client.model_config.model = MODEL_NAME
+
+    async def _record_add_lora(req: LoRARequest) -> bool:
+        seen_load_inplace.append(req.load_inplace)
+        return True
+
+    mock_engine_client.add_lora = AsyncMock(side_effect=_record_add_lora)
+
+    resolved = await serving_models.resolve_lora("resolved-adapter")
+    assert isinstance(resolved, LoRARequest)
+    assert seen_load_inplace == [True]
+    assert resolved.load_inplace is False
+    assert serving_models.lora_requests["resolved-adapter"].load_inplace is False
 
 
 class _ConcretePoolingServing(PoolingBaseServing):
