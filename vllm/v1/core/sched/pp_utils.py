@@ -60,6 +60,11 @@ class PPMicrobatchCap:
         for request in itertools.chain(*waiting_queues):
             if prefill >= budget * self.pp_size:
                 break  # cap already at the full budget
+            if request.status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR:
+                structured_output = request.structured_output_request
+                grammar = structured_output.grammar if structured_output else None
+                if grammar is None or isinstance(grammar, Exception):
+                    continue
             prefill += num_prefill_tokens(request)
         # num_prefill_lookahead: the MTP lookahead reservation must leave a token.
         cap = max(
