@@ -123,21 +123,6 @@ def qwen4_mega_moe_weights(
     return weights
 
 
-_last_dp_max: tuple[weakref.ref[torch.Tensor], int] | None = None
-
-
-def _max_dp_tokens(num_tokens_across_dp: torch.Tensor) -> int:
-    """`int(num_tokens_across_dp.max())`, once for all the layers of a
-    forward: the tensor is built per forward."""
-    global _last_dp_max
-    if _last_dp_max is None or _last_dp_max[0]() is not num_tokens_across_dp:
-        _last_dp_max = (
-            weakref.ref(num_tokens_across_dp),
-            int(num_tokens_across_dp.max()),
-        )
-    return _last_dp_max[1]
-
-
 class Qwen4MegaMoELayer:
     """One MoE layer on the EP group's shared megakernel workspace."""
 
@@ -164,7 +149,7 @@ class Qwen4MegaMoELayer:
         if is_forward_context_available():
             dp_metadata = get_forward_context().dp_metadata
             if dp_metadata is not None:
-                max_dp_tokens = _max_dp_tokens(dp_metadata.num_tokens_across_dp_cpu)
+                max_dp_tokens = int(dp_metadata.num_tokens_across_dp_cpu.max())
                 return cdiv(max_dp_tokens, self._sp_size)
         return num_tokens
 

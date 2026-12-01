@@ -506,7 +506,7 @@ def _race_stress(
         # nothing public can do: wrap the methods the runtime launches them
         # through and delay with torch.cuda._sleep (captured into the graph).
         stall = {"where": None, "cycles": 0}
-        launchers = {"_compute": "inside", "_combine_into": "after"}
+        launchers = {"_tc": "inside", "_fc1": "inside", "_combine_into": "after"}
         originals = {name: getattr(workspace, name) for name in launchers}
 
         def stalled(name):

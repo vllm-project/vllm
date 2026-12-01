@@ -14,9 +14,8 @@ tune a workspace through its `overrides` at creation or its `tuning`, never
 through the environment.
 """
 
-import functools
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from collections.abc import Mapping
+from dataclasses import dataclass
 
 import cuda.bindings.driver as cuda
 import cutlass.cute as cute
@@ -30,7 +29,6 @@ from vllm.utils.math_utils import round_up
 from .combine import Combine
 from .dispatch import DispatchPush, DispatchSort
 from .gemm import api as gemm_api
-from .gemm.api import current_stream
 from .layout import (
     DISPATCH_SENTINEL,
     EP_SIZES,
@@ -99,26 +97,8 @@ class Qwen4MegaMoEWeights:
     a2_gscale: torch.Tensor
 
 
-@dataclass(slots=True)
-class _Layer:
-    """A bound layer: its weights, TcGemm descriptors and launch plans by
-    variant set id."""
-
-    weights: Qwen4MegaMoEWeights
-    tmaps: tuple[torch.Tensor, torch.Tensor]
-    plans: dict[int, "_Plan"] = field(default_factory=dict)
-
-
-@dataclass(slots=True)
-class _Plan:
-    """The launches of a layer's call with one variant set: every argument
-    but the token tensors, their count and the stream is bound here."""
-
-    dispatch: Callable
-    dispatch_args: tuple
-    compute: tuple[gemm_api.Launcher, ...]
-    combine: Callable
-    combine_args: tuple
+def _stream() -> cuda.CUstream:
+    return cuda.CUstream(torch.cuda.current_stream().cuda_stream)
 
 
 class Qwen4MegaMoEWorkspace:
@@ -222,18 +202,12 @@ class Qwen4MegaMoEWorkspace:
         self._direct_bases = tuple(
             p + sl.comb + self.rank * self.cap * ROW_BYTES for p in ptrs
         ) + (0,) * (max(EP_SIZES) - geo.num_ranks)
-        self._device_index = (
-            device.index
-            if device.index is not None
-            else torch.accelerator.current_device_index()
-        )
-        # compiled kernels by constructor arguments, compiled on first use
-        # (warmup runs before CUDA-graph capture)
+        # variant -> compiled kernel, compiled on first use (warmup
+        # runs before CUDA-graph capture).
         self._dispatch_fns: dict = {}
         self._combine_fns: dict = {}
         self._tc_fns: dict = {}
-        # bound layers by id(weights)
-        self._layers: dict[int, _Layer] = {}
+        self._tc_tmaps: dict = {}
 
     def destroy(self) -> None:
         self.handle = None
@@ -258,58 +232,22 @@ class Qwen4MegaMoEWorkspace:
             )
         check_landing_rows(tuning, self.geo.num_ranks)
         self._tuning = tuning
-        # hint -> id of its variant set, the sets by id and by value
-        self._variant_ids: dict[int, int] = {}
-        self._variant_sets: list[Variants] = []
-        self._variant_index: dict[Variants, int] = {}
-        for layer in getattr(self, "_layers", {}).values():
-            layer.plans.clear()
-
-    def _variant_id(self, hint: int) -> int:
-        vid = self._variant_ids.get(hint)
-        if vid is None:
-            v = select_variants(self._tuning, hint)
-            vid = self._variant_index.setdefault(v, len(self._variant_sets))
-            if vid == len(self._variant_sets):
-                self._variant_sets.append(v)
-            self._variant_ids[hint] = vid
-        return vid
+        self._variants: dict[int, Variants] = {}
 
     def variants(self, hint: int) -> Variants:
         """`select_variants` of the workspace's tuning, cached per hint."""
-        return self._variant_sets[self._variant_id(hint)]
+        v = self._variants.get(hint)
+        if v is None:
+            v = self._variants[hint] = select_variants(self._tuning, hint)
+        return v
 
     def warmup_hints(self) -> list[int]:
         """The first token-count hint of each distinct set of kernel
         variants up to the capacity."""
-        first: dict[int, int] = {}
+        first: dict[Variants, int] = {}
         for hint in range(1, self.cap + 1):
-            first.setdefault(self._variant_id(hint), hint)
+            first.setdefault(self.variants(hint), hint)
         return sorted(first.values())
-
-    @property
-    def num_layers(self) -> int:
-        """Layers bound to the workspace."""
-        return len(self._layers)
-
-    def compiled_kernels(self) -> dict[str, frozenset]:
-        """Keys of the kernels compiled so far: the workspace's DispatchSort,
-        Combine and TcGemm variants and the process's FC1 and FC2 GEMMs."""
-        return {
-            "DispatchSort": frozenset(self._dispatch_fns),
-            "Combine": frozenset(self._combine_fns),
-            "TcGemm": frozenset(self._tc_fns),
-            "FC1": frozenset(gemm_api._fc1_cache),
-            "FC2": frozenset(gemm_api._fc2_cache),
-        }
-
-    def bind(self, w: Qwen4MegaMoEWeights) -> None:
-        """Register a layer's weights before it runs: builds their TMA
-        descriptors for `TcGemm` (a host-to-device copy, which graph capture
-        does not allow). The descriptors and the layer's launch plans hold
-        the weights' addresses, so their tensors must not be replaced."""
-        if id(w) not in self._layers:
-            self._layers[id(w)] = _Layer(w, tensor_maps(w.w13, w.w2))
 
     def _ctas(self, small: bool, few: bool) -> int:
         """CTAs of DispatchSort or Combine: one per SM unless `small`."""
@@ -323,8 +261,8 @@ class Qwen4MegaMoEWorkspace:
         if fn is None:
             kernel = DispatchSort(self.cap, self.geo, num_ctas, **variant)
             z64, z32 = Int64(0), Int32(0)
-            args = (z64, z64, z64, z32, z64, z64, z32, z64)
-            fn = self._dispatch_fns[key] = self._compile(kernel, args)
+            fn = cute.compile(kernel, z64, z64, z64, z32, z64, z64, z32, z64, _stream())
+            self._dispatch_fns[key] = fn
         return fn
 
     def _combine_kernel(self, num_ctas: int, **variant):
@@ -333,24 +271,22 @@ class Qwen4MegaMoEWorkspace:
         if fn is None:
             kernel = Combine(self.cap, self.geo, num_ctas, **variant)
             z64, z32 = Int64(0), Int32(0)
-            args = (z64, z64, z32, z64, z64, z32, z64)
-            fn = self._combine_fns[key] = self._compile(kernel, args)
+            fn = cute.compile(kernel, z64, z64, z32, z64, z64, z32, z64, _stream())
+            self._combine_fns[key] = fn
         return fn
 
-    def _compile(self, kernel, args: tuple):
-        """`kernel` compiled for typed example `args` and a stream; the
-        result takes plain ints and the stream."""
-        return cute.compile(
-            kernel,
-            *args,
-            current_stream(self._device_index),
-            options="--enable-tvm-ffi",
-        )
-
-    def _fc1_launcher(self, w: Qwen4MegaMoEWeights, v: Variants):
+    def _fc1(
+        self,
+        w: Qwen4MegaMoEWeights,
+        stream: bool,
+        evict_first: bool,
+        pair: bool,
+        sfa_warp: bool,
+        early: bool,
+    ) -> None:
         lws = self.lws.data_ptr()
         wait = (0, 0, 0)
-        if v.stream:
+        if stream:
             local = self.buf.data_ptr()
             wait = (
                 local + self.sl.grp_flag,
@@ -359,13 +295,13 @@ class Qwen4MegaMoEWorkspace:
             )
         prefetch_tables = None
         prefetch_tiles = 0
-        if v.early_trigger:
+        if early:
             prefetch_tiles = _FC1_GUESSED_PREFETCH_TILES
-        elif not v.stream:
+        elif not stream:
             prefetch_tables = (lws + self.ll.tables_ready, lws + self.ll.epoch)
             prefetch_tiles = _FC1_PREFETCH_TILES
 
-        return gemm_api.fc1_launcher(
+        gemm_api.fc1(
             a=self.recv_x,
             b=w.w13,
             a_scale=self.recv_sf,
@@ -380,23 +316,23 @@ class Qwen4MegaMoEWorkspace:
             global_scale=w.a2_gscale,
             topk=SLOTS,
             mma_tiler_mn=(TILE_M, _TILE_N),
-            cluster_shape_mn=(2, 1) if v.pair else (1, 1),
-            stream_group=_STREAM_GROUP if v.stream else 0,
+            cluster_shape_mn=(2, 1) if pair else (1, 1),
+            stream_group=_STREAM_GROUP if stream else 0,
             stream_sources=self.geo.num_ranks,
             stream_wait=wait,
-            pusher=self._pusher if v.stream else None,
+            pusher=self._pusher if stream else None,
             push_args=(self.peers.data_ptr(), self.rank, lws + self.ll.fc1_ctr),
-            evict_first_b=v.evict_first,
+            evict_first_b=evict_first,
             prefetch_first_tiles=prefetch_tiles,
-            mcast_tiles=2 if v.pair else 0,
-            sfa_warp=v.sfa_warp,
+            mcast_tiles=2 if pair else 0,
+            sfa_warp=sfa_warp,
             prefetch_tables=prefetch_tables,
         )
 
-    def _fc2_launcher(self, w: Qwen4MegaMoEWeights, v: Variants):
+    def _fc2(self, w: Qwen4MegaMoEWeights, direct: bool, evict_first: bool) -> None:
         """FC2's CTAs L2-prefetch the weights of their first tile while FC1
         finishes."""
-        return gemm_api.fc2_launcher(
+        gemm_api.fc2(
             a=self.inter,
             b=w.w2,
             a_scale=self.inter_sf,
@@ -412,38 +348,68 @@ class Qwen4MegaMoEWorkspace:
             cluster_shape_mn=(1, 2),
             direct_write_home_rank=(
                 (self.lws.data_ptr() + self.ll.rlocal, self._direct_bases, self.cap)
-                if v.direct
+                if direct
                 else None
             ),
-            evict_first_b=v.evict_first,
+            evict_first_b=evict_first,
         )
 
-    def _tc_launcher(self, layer: "_Layer", v: Variants):
-        """With own tables (`tc_own_hint` > 0) TcGemm builds its tables from
-        the received routing; then DispatchSort launches it at its start and
-        it waits for the exchange itself (with `lamport_rows`: polls the
+    @property
+    def num_layers(self) -> int:
+        """Layers bound to the workspace."""
+        return len(self._tc_tmaps)
+
+    def compiled_kernels(self) -> dict[str, frozenset]:
+        """Keys of the kernels compiled so far: the workspace's DispatchSort,
+        Combine and TcGemm variants and the process's FC1 and FC2 GEMMs."""
+        return {
+            "DispatchSort": frozenset(self._dispatch_fns),
+            "Combine": frozenset(self._combine_fns),
+            "TcGemm": frozenset(self._tc_fns),
+            "FC1": frozenset(gemm_api._fc1_cache),
+            "FC2": frozenset(gemm_api._fc2_cache),
+        }
+
+    def bind(self, w: Qwen4MegaMoEWeights) -> None:
+        """Register a layer's weights before it runs: builds their TMA
+        descriptors for `TcGemm` (a host-to-device copy, which graph capture
+        does not allow)."""
+        if w.w13.data_ptr() not in self._tc_tmaps:
+            self._tc_tmaps[w.w13.data_ptr()] = tensor_maps(w.w13, w.w2)
+
+    def _tc(
+        self,
+        w: Qwen4MegaMoEWeights,
+        evict_first: bool,
+        own_hint: int,
+        lamport: bool,
+    ):
+        """`own_hint` > 0: TcGemm builds its tables from the received routing
+        of up to that many tokens per source; then DispatchSort launches it at
+        its start and it waits for the exchange itself (`lamport`: polls the
         Lamport dispatch's landing rows)."""
-        w = layer.weights
-        tmap13, tmap2 = layer.tmaps
-        addrs = (
-            self.buf.data_ptr(),
-            self.rank,
-            self.lws.data_ptr(),
-            tmap13.data_ptr(),
-            w.w13_sf.data_ptr(),
-            tmap2.data_ptr(),
-            w.w2_sf.data_ptr(),
-            w.fc1_alpha.data_ptr(),
-            w.fc2_alpha.data_ptr(),
-            w.a2_gscale.data_ptr(),
-            self.acc.data_ptr(),
-            self.inter.data_ptr(),
-            self.inter_sf.data_ptr(),
-            self.tc_job_flags.data_ptr(),
-            self.tc_flags.data_ptr(),
-        )
-        lamport = v.lamport_rows > 0
-        key = (v.evict_first, v.tc_own_hint, lamport)
+        maps = self._tc_tmaps.get(w.w13.data_ptr())
+        if maps is None:
+            raise RuntimeError("qwen4_mega_moe: bind() a layer's weights first")
+        tmap13, tmap2 = maps
+        args = [
+            Int64(self.buf.data_ptr()),
+            Int32(self.rank),
+            Int64(self.lws.data_ptr()),
+            Int64(tmap13.data_ptr()),
+            Int64(w.w13_sf.data_ptr()),
+            Int64(tmap2.data_ptr()),
+            Int64(w.w2_sf.data_ptr()),
+            Int64(w.fc1_alpha.data_ptr()),
+            Int64(w.fc2_alpha.data_ptr()),
+            Int64(w.a2_gscale.data_ptr()),
+            Int64(self.acc.data_ptr()),
+            Int64(self.inter.data_ptr()),
+            Int64(self.inter_sf.data_ptr()),
+            Int64(self.tc_job_flags.data_ptr()),
+            Int64(self.tc_flags.data_ptr()),
+        ]
+        key = (evict_first, own_hint, lamport)
         fn = self._tc_fns.get(key)
         if fn is None:
             k = TcGemm(
@@ -451,56 +417,12 @@ class Qwen4MegaMoEWorkspace:
                 self.cap,
                 self.geo,
                 self.geo.num_ranks * self._tc_tokens,
-                own_hint=min(v.tc_own_hint, self.cap),
-                evict_first=v.evict_first,
+                own_hint=min(own_hint, self.cap),
+                evict_first=evict_first,
                 lamport=lamport,
             )
-            args = tuple(Int32(a) if i == 1 else Int64(a) for i, a in enumerate(addrs))
-            fn = self._tc_fns[key] = self._compile(k, args)
-        return functools.partial(fn, *addrs)
-
-    def _plan(self, layer: "_Layer", vid: int) -> "_Plan":
-        """The launches of one layer's calls with one variant set."""
-        v = self._variant_sets[vid]
-        t = self._tuning
-        w = layer.weights
-        dispatch = self._dispatch_kernel(
-            self._ctas(v.small_dispatch, v.few_ctas),
-            pdl=not v.stream,
-            direct_write_home_rank=v.direct,
-            stream_group=_STREAM_GROUP if v.stream else 0,
-            early_groups=_STREAM_EARLY // _STREAM_GROUP if v.stream else 0,
-            early_trigger=v.early_trigger or v.own_tables,
-            pair_order=v.pair,
-            sort=not v.own_tables,
-            lamport_rows=v.lamport_rows,
-        )
-        combine = self._combine_kernel(
-            self._ctas(v.small_combine, v.few_ctas),
-            dyn=v.dyn,
-            direct_write_home_rank=v.direct,
-            chunked=v.chunked,
-            num_chunks=t.num_chunks,
-            reduce_warps=t.reduce_warps,
-            reduce_split=v.reduce_split,
-            lamport=v.lamport,
-            lamport_rows=v.lamport_rows,
-        )
-        compute: tuple[gemm_api.Launcher, ...]
-        if v.tc:
-            compute = (self._tc_launcher(layer, v),)
-        else:
-            compute = (self._fc1_launcher(w, v), self._fc2_launcher(w, v))
-        shared = (self.peers.data_ptr(), self.rank, self.lws.data_ptr())
-        plan = _Plan(
-            dispatch,
-            (w.a1_gscale.data_ptr(), *shared),
-            compute,
-            combine,
-            (self.acc.data_ptr(), *shared),
-        )
-        layer.plans[vid] = plan
-        return plan
+            fn = self._tc_fns[key] = cute.compile(k, *args, _stream())
+        fn(*args, _stream())
 
     def run(
         self,
@@ -525,39 +447,59 @@ class Qwen4MegaMoEWorkspace:
         assert output.is_contiguous()
         topk_weights = topk_weights.float().contiguous()
         hs = hidden_states.contiguous()
-        layer = self._layers.get(id(w))
-        if layer is None or layer.weights is not w:
-            raise RuntimeError("qwen4_mega_moe: bind() a layer's weights first")
-        vid = self._variant_id(hint)
-        plan = layer.plans.get(vid) or self._plan(layer, vid)
-        stream = current_stream(self._device_index)
-        plan.dispatch(
-            hs.data_ptr(),
-            topk_ids.data_ptr(),
-            topk_weights.data_ptr(),
-            m,
-            *plan.dispatch_args,
-            stream,
+        v = self.variants(hint)
+        disp = self._dispatch_kernel(
+            self._ctas(v.small_dispatch, v.few_ctas),
+            pdl=not v.stream,
+            direct_write_home_rank=v.direct,
+            stream_group=_STREAM_GROUP if v.stream else 0,
+            early_groups=_STREAM_EARLY // _STREAM_GROUP if v.stream else 0,
+            early_trigger=v.early_trigger or v.own_tables,
+            pair_order=v.pair,
+            sort=not v.own_tables,
+            lamport_rows=v.lamport_rows,
         )
-        self._compute(plan, stream)
-        self._combine_into(plan, output, topk_ids, m, stream)
+        comb = self._combine_kernel(
+            self._ctas(v.small_combine, v.few_ctas),
+            dyn=v.dyn,
+            direct_write_home_rank=v.direct,
+            chunked=v.chunked,
+            num_chunks=self._tuning.num_chunks,
+            reduce_warps=self._tuning.reduce_warps,
+            reduce_split=v.reduce_split,
+            lamport=v.lamport,
+            lamport_rows=v.lamport_rows,
+        )
+        disp(
+            Int64(hs.data_ptr()),
+            Int64(topk_ids.data_ptr()),
+            Int64(topk_weights.data_ptr()),
+            Int32(m),
+            Int64(w.a1_gscale.data_ptr()),
+            Int64(self.peers.data_ptr()),
+            Int32(self.rank),
+            Int64(self.lws.data_ptr()),
+            _stream(),
+        )
+        if v.tc:
+            self._tc(w, v.evict_first, v.tc_own_hint, v.lamport_rows > 0)
+        else:
+            self._fc1(w, v.stream, v.evict_first, v.pair, v.sfa_warp, v.early_trigger)
+            self._fc2(w, v.direct, v.evict_first)
+        return self._combine_into(comb, output, topk_ids, m)
+
+    def _combine_into(self, comb, output, topk_ids, m: int) -> torch.Tensor:
+        comb(
+            Int64(output.data_ptr()),
+            Int64(topk_ids.data_ptr()),
+            Int32(m),
+            Int64(self.acc.data_ptr()),
+            Int64(self.peers.data_ptr()),
+            Int32(self.rank),
+            Int64(self.lws.data_ptr()),
+            _stream(),
+        )
         return output
-
-    def _compute(self, plan: "_Plan", stream: cuda.CUstream) -> None:
-        for launch in plan.compute:
-            launch(stream)
-
-    def _combine_into(
-        self,
-        plan: "_Plan",
-        output: torch.Tensor,
-        topk_ids: torch.Tensor,
-        m: int,
-        stream: cuda.CUstream,
-    ) -> None:
-        plan.combine(
-            output.data_ptr(), topk_ids.data_ptr(), m, *plan.combine_args, stream
-        )
 
 
 _WORKSPACES: dict[tuple[str, int], Qwen4MegaMoEWorkspace] = {}
