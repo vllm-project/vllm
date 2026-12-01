@@ -57,6 +57,10 @@ from vllm.utils.torch_utils import (
 from vllm.v1.engine.utils import get_engine_process_shutdown_timeout
 
 if TYPE_CHECKING:
+    from vllm.distributed.device_communicators.cuda_communicator import (
+        CudaCommunicator,
+    )
+    from vllm.distributed.parallel_state import GroupCoordinator
     from vllm.model_executor.kernels.linear import _KernelT
 
 logger = init_logger(__name__)
@@ -1356,6 +1360,17 @@ def _test_rendezvous_path(token: int | str) -> str:
     return f"{tempfile.gettempdir()}/vllm_dist_test_{token}"
 
 
+def cuda_communicator(group: "GroupCoordinator") -> "CudaCommunicator":
+    """Return `group.device_communicator`, checked to be a `CudaCommunicator`."""
+    from vllm.distributed.device_communicators.cuda_communicator import (
+        CudaCommunicator,
+    )
+
+    communicator = group.device_communicator
+    assert isinstance(communicator, CudaCommunicator)
+    return communicator
+
+
 def init_test_distributed_environment(
     tp_size: int,
     pp_size: int,
@@ -1457,7 +1472,12 @@ def multi_process_parallel(
     world_size = data_parallel_size * tp_size * pp_size
     # One CPU per rank: Ray prestarts a worker process per CPU, and hundreds of
     # them starve the next test's ray.init past its 30 s GCS startup timeout.
-    ray.init(num_cpus=world_size, runtime_env={"env_vars": env_vars})
+    ray_init_kwargs = {"num_cpus": world_size}
+    # Ray only detects XPUs as GPU resources when dpctl is installed, so
+    # declare the available GPUs explicitly to avoid that dependency.
+    if current_platform.is_xpu():
+        ray_init_kwargs["num_gpus"] = current_platform.device_count()
+    ray.init(runtime_env={"env_vars": env_vars}, **ray_init_kwargs)
 
     distributed_init_port = get_open_port()
     # Separate port for the DP master group; only used when data_parallel_size > 1.
@@ -1500,7 +1520,7 @@ def assert_rocm_custom_allreduce_backend_state(
 ) -> None:
     from vllm.distributed.parallel_state import get_tp_group
 
-    device_communicator = get_tp_group().device_communicator
+    device_communicator = cuda_communicator(get_tp_group())
     aiter_ar_comm = device_communicator.aiter_ar_comm
     if use_aiter_custom_ar:
         assert aiter_ar_comm is not None, "AITER CustomAllreduce was not initialized."
@@ -1616,8 +1636,11 @@ def wait_for_gpu_memory_to_clear(
         and envs.VLLM_WORKER_MULTIPROC_METHOD != "spawn"
     ):
         # HIP memory queries initialize HIP, which forces vLLM to spawn instead
-        # of fork its engine processes; poll from a forked child instead.
-        with ProcessPoolExecutor(max_workers=1, mp_context=get_context("fork")) as pool:
+        # of fork its engine processes; poll from a child instead. Spawn it: HIP
+        # may already be initialized outside torch, and a forked child can't use it.
+        with ProcessPoolExecutor(
+            max_workers=1, mp_context=get_context("spawn")
+        ) as pool:
             pool.submit(
                 _wait_for_gpu_memory_to_clear_with_hip,
                 devices=devices,

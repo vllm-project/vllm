@@ -276,11 +276,14 @@ def test_kv_cache_guard_accepts_only_dense_bf16_lbhnc() -> None:
     lbhnc = torch.empty(10, 2, 16, 128, dtype=torch.bfloat16, device="meta")
     assert kv_cache_refusal(lbhnc, 2) is None
     lhbnc = torch.empty(2, 10, 16, 128, dtype=torch.bfloat16, device="meta")
-    assert kv_cache_refusal(lhbnc.transpose(0, 1), 2).startswith("kv:stride")
+    assert (reason := kv_cache_refusal(lhbnc.transpose(0, 1), 2)) is not None
+    assert reason.startswith("kv:stride")
     fp8 = torch.empty(10, 2, 16, 128, dtype=torch.float8_e4m3fn, device="meta")
-    assert kv_cache_refusal(fp8, 2).startswith("kv:torch.float8")
+    assert (reason := kv_cache_refusal(fp8, 2)) is not None
+    assert reason.startswith("kv:torch.float8")
     block32 = torch.empty(10, 2, 32, 128, dtype=torch.bfloat16, device="meta")
-    assert kv_cache_refusal(block32, 2).startswith("kv:shape")
+    assert (reason := kv_cache_refusal(block32, 2)) is not None
+    assert reason.startswith("kv:shape")
     assert kv_cache_refusal(torch.empty(0, dtype=torch.bfloat16), 2) == "kv:unbound"
 
 
@@ -450,6 +453,19 @@ def test_layer_guards_follow_the_weight_finalize(tiny_model) -> None:
 
 
 @requires_gfx950
+def test_pooler_uses_the_default_gemm_dispatch_on_the_tiny_model(tiny_model) -> None:
+    """The model as built on this GPU (CDNA4) keeps no PyTorch-linear pin."""
+    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+    from vllm.models.muse_spark.amd.model import MuseSparkTorchLinearMethod
+
+    moe = tiny_model.layers[1].feed_forward
+    # MuseSparkTorchLinearMethod subclasses UnquantizedLinearMethod, so rule it out.
+    for projection in (moe.pooler, moe.unpooler):
+        assert isinstance(projection.quant_method, UnquantizedLinearMethod)
+        assert not isinstance(projection.quant_method, MuseSparkTorchLinearMethod)
+
+
+@requires_gfx950
 def test_weight_views_alias_the_rank_slices(tiny_model) -> None:
     """The launches read vLLM's parameters in place; only the norm
     multipliers are copies. Rank 1 of 2 reads the second row half."""
@@ -553,7 +569,7 @@ class StockLaunches:
         self.model, self.dims, self.bnd = model, dims, bnd
         self.calls: list[tuple[str, dict]] = []
         self.pending: dict[int, dict] = {}
-        self.kernels = MonoKernels(
+        self.kernels = MonoKernels(  # type: ignore[call-arg]
             *(_Kernel(self, name) for name in ("k3", "k5", "k5m")), _AttnFrag()
         )
 
