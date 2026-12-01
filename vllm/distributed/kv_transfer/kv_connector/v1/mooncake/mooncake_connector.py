@@ -1275,7 +1275,8 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
 
     @property
     def supports_transfer_polling(self) -> bool:
-        return True
+        # Keep layerwise completion accounting on its existing step path.
+        return not self._layerwise
 
     @property
     def supports_divergent_local_hybrid_hits(self) -> bool:
@@ -2404,7 +2405,9 @@ class MooncakeConnectorWorker:
                 for _ in range(self.num_sender_tasks)
             ]
             if not self._layerwise:
-                sender_tasks.append(asyncio.create_task(self._expire_sends_periodically()))
+                sender_tasks.append(
+                    asyncio.create_task(self._expire_sends_periodically())
+                )
             ready_event.set()
             while True:
                 identity, metadata_bytes = await sock.recv_multipart()
@@ -4467,10 +4470,7 @@ class MooncakeConnectorWorker:
 
     def _get_finished_layerwise(self) -> tuple[set[str] | None, set[str] | None]:
         if not self.is_kv_producer:
-            future = asyncio.run_coroutine_threadsafe(
-                self.fetch_finished_recving_reqs(), self.receiver_loop
-            )
-            return None, future.result() or None
+            return None, _drain(self.finished_recving_reqs) or None
         self._apply_lease_renewals()
         if self.pcp_rank != 0:
             replica_finished: set[str] = set()
