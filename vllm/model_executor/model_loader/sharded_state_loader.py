@@ -239,10 +239,27 @@ class ShardedStateLoader(BaseModelLoader):
         )
         filepaths = []
         if is_runai_obj_uri(local_model_path):
+            base_uri = local_model_path.rstrip("/")
+            rel_pattern = rendered_pattern.lstrip("/")
+            pattern_dir = posixpath.dirname(rel_pattern)
+            # runai_model_streamer.list_safetensors is non-recursive, so descend
+            # into any literal subdirectory prefix in a custom shard pattern.
+            list_uri = (
+                f"{base_uri}/{pattern_dir}"
+                if pattern_dir and not glob.has_magic(pattern_dir)
+                else local_model_path
+            )
+            base_prefix = f"{base_uri}/"
+            base_prefix_lower = base_prefix.lower()
             filepaths = sorted(
                 path
-                for path in list_safetensors(local_model_path)
-                if fnmatch.fnmatch(posixpath.basename(path), rendered_pattern)
+                for path in list_safetensors(list_uri)
+                if fnmatch.fnmatch(
+                    path[len(base_prefix) :]
+                    if path.lower().startswith(base_prefix_lower)
+                    else posixpath.basename(path),
+                    rel_pattern,
+                )
             )
         else:
             filepaths = glob.glob(
