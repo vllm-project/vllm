@@ -15,6 +15,9 @@ from vllm.models.qwen4_exp.common.qsa_indexer import (
     QSAIndexerMetadataBuilder,
     qsa_kv_cache_dtype,
 )
+from vllm.models.qwen4_exp.nvidia import (
+    model as _qwen4_exp_model,  # noqa: F401
+)
 from vllm.models.qwen4_exp.nvidia import qsa_indexer
 from vllm.models.qwen4_exp.nvidia.ops import qsa as qsa_ops
 from vllm.models.qwen4_exp.nvidia.ops import qsa_fp8 as qsa_fp8_ops
@@ -1852,7 +1855,6 @@ def test_qsa_hisparse_prefill_ignores_unused_request_table_rows(
     from vllm.config import AttentionConfig, HiSparseConfig, set_current_vllm_config
     from vllm.engine.arg_utils import EngineArgs
     from vllm.forward_context import set_forward_context
-    from vllm.models.qwen4_exp.nvidia.model import get_qsa_topk_buffer_width
     from vllm.models.qwen4_exp.nvidia.qsa import Qwen4ExpQSAAttention
     from vllm.utils.torch_utils import set_default_torch_dtype
     from vllm.v1.attention.backend import CommonAttentionMetadata
@@ -1904,7 +1906,7 @@ def test_qsa_hisparse_prefill_ignores_unused_request_table_rows(
             layer_id=0,
             topk_indices_buffer=torch.empty(
                 vllm_config.scheduler_config.max_num_batched_tokens,
-                get_qsa_topk_buffer_width(config),
+                _qwen4_exp_model.get_qsa_topk_buffer_width(config),
                 dtype=torch.int32,
             ),
             prefix="model.layers.0.self_attn",
