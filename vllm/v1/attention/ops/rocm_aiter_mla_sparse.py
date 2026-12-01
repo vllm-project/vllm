@@ -282,7 +282,10 @@ def indexer_k_quant_and_cache_triton(
     )
 
 
-@triton.jit
+# Sizes change with every prefill chunk; specializing them recompiles mid-serving.
+@triton.jit(
+    do_not_specialize=["num_tokens", "num_batches", "block_table_width", "num_blocks"]
+)
 def _cp_gather_indexer_quant_cache_kernel(
     kv_cache_ptr,  # [n_blks,blk_size//tile_blk,head_dim//16B,tile_blk,16B]
     # [n_blks, blk_size, head_dim]
@@ -365,7 +368,7 @@ def _cp_gather_indexer_quant_cache_kernel(
     tl.store(dst_k_ptr + offset, val, mask=valid_block)
 
 
-@triton.jit(do_not_specialize=["num_batches"])
+@triton.jit(do_not_specialize=["num_batches", "block_table_width", "num_blocks"])
 def _cp_gather_indexer_quant_cache_gfx950_kernel(
     kv_cache_ptr,  # [n_blks,blk_size//tile_blk,head_dim//16B,tile_blk,16B]
     # [n_blks, blk_size, head_dim]
@@ -384,8 +387,8 @@ def _cp_gather_indexer_quant_cache_gfx950_kernel(
     BLOCK_TILE_SIZE: tl.constexpr,
     HEAD_TILE_SIZE: tl.constexpr,
     num_batches,
-    BLOCK_TABLE_WIDTH: tl.constexpr,
-    NUM_BLOCKS: tl.constexpr,
+    block_table_width,
+    num_blocks,
 ):
     tid = tl.program_id(0)
     offset = tl.arange(0, HEAD_DIM)
@@ -403,7 +406,7 @@ def _cp_gather_indexer_quant_cache_gfx950_kernel(
     valid_block_table = (
         valid_token
         & (block_table_id >= 0)
-        & (block_table_id < BLOCK_TABLE_WIDTH)
+        & (block_table_id < block_table_width)
         & (block_offset >= 0)
         & (block_offset < block_size)
     )
@@ -412,7 +415,7 @@ def _cp_gather_indexer_quant_cache_gfx950_kernel(
     block_id = tl.load(
         block_table_ptr + block_table_offset, mask=valid_block_table, other=-1
     )
-    valid_block = valid_block_table & (block_id >= 0) & (block_id < NUM_BLOCKS)
+    valid_block = valid_block_table & (block_id >= 0) & (block_id < num_blocks)
     # The packed KV layout makes per-block strides large
     # enough that block_id * stride can exceed 32-bit range.
     safe_block_id = tl.where(valid_block, block_id, 0).to(tl.int64)
@@ -1446,8 +1449,10 @@ def rocm_aiter_sparse_attn_indexer(
     cp_interleave: int = 1,
 ) -> torch.Tensor:
     from vllm._aiter_ops import rocm_aiter_ops
-    from vllm.model_executor.layers.sparse_attn_indexer import _merge_dcp_topk_global
-    from vllm.utils.math_utils import cdiv
+    from vllm.model_executor.layers.sparse_attn_indexer import (
+        _merge_dcp_topk_global,
+        dcp_decode_logits_width,
+    )
 
     if dcp_world_size > 1 and (compress_ratio != 1 or candidate_blocks is not None):
         raise NotImplementedError(
@@ -1455,10 +1460,8 @@ def rocm_aiter_sparse_attn_indexer(
         )
 
     # Decode scores only this rank's keys; keep the bound valid for graph replay.
-    decode_max_model_len = (
-        cdiv(max_model_len, dcp_world_size * cp_interleave) * cp_interleave
-        if dcp_world_size > 1
-        else max_model_len
+    decode_max_model_len = dcp_decode_logits_width(
+        max_model_len, dcp_world_size, cp_interleave
     )
 
     # careful! this will be None in dummy run
