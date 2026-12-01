@@ -7,20 +7,28 @@ import torch
 from tests.v1.core.utils import create_requests, new_kv_cache_group
 from vllm.config import (
     CacheConfig,
+    CUDAGraphMode,
     KVTransferConfig,
     ModelConfig,
     ParallelConfig,
     SchedulerConfig,
     SpeculativeConfig,
     VllmConfig,
+    set_current_vllm_config,
 )
+from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.mamba.abstract import get_mamba_num_speculative_blocks
+from vllm.v1.attention.backends.cpu_attn import CPUAttentionBackend
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
 )
 from vllm.v1.structured_output import StructuredOutputManager
+from vllm.v1.worker.gpu.block_table import BlockTables
+from vllm.v1.worker.gpu.input_batch import InputBatch
+from vllm.v1.worker.gpu.model_states.default import DefaultModelState
+from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 
 DFLASH_TARGET_DIR = "Qwen/Qwen3-8B"
 DFLASH_DRAFT_DIR = "z-lab/Qwen3-8B-DFlash-b16"
@@ -44,6 +52,98 @@ def _dflash_speculative_config(
         num_speculative_tokens=num_speculative_tokens,
         **kwargs,
     )
+
+
+def test_dflash_graph_context_overflow_writes_each_slot_once():
+    num_reqs, previous_k, current_k = 2, 3, 1
+    num_tokens = num_reqs * (previous_k + 1)
+    block_size = 32
+    device = torch.device("cpu")
+    speculative_config = _dflash_speculative_config(num_speculative_tokens=current_k)
+    model_config = speculative_config.target_model_config
+    config = VllmConfig(
+        model_config=model_config,
+        speculative_config=speculative_config,
+        cache_config=CacheConfig(block_size=block_size),
+        scheduler_config=SchedulerConfig(
+            max_num_seqs=num_reqs,
+            max_num_batched_tokens=2 * num_tokens,
+            max_model_len=model_config.max_model_len,
+            is_encoder_decoder=False,
+        ),
+    )
+    config.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
+    speculator = DFlashSpeculator(config, device)
+    assert speculator._aux_staging is not None
+    num_aux = speculator._aux_staging.shape[1] // model_config.get_hidden_size()
+    num_graph_tokens = num_reqs * (current_k + 1)
+    cache = torch.full((num_tokens,), -1.0)
+    writes = torch.zeros(num_tokens, dtype=torch.long)
+    with set_current_vllm_config(config):
+        layer = Attention(
+            num_heads=1,
+            head_size=64,
+            scale=0.125,
+            cache_config=config.cache_config,
+            attn_backend=CPUAttentionBackend,
+            prefix="draft.context",
+        )
+
+    class ContextModel(torch.nn.Module):
+        def combine_hidden_states(self, hidden_states):
+            return hidden_states.reshape(len(hidden_states), num_aux, -1).sum(dim=1)
+
+        def precompute_and_store_context_kv(self, hidden_states, positions, slots):
+            cache[slots] = hidden_states[:, 0].float() + positions
+            writes.index_add_(0, slots, torch.ones_like(slots))
+
+    speculator.model = ContextModel()
+    speculator.draft_attn_layer_names = {layer.layer_name}
+    layer_config = layer.get_kv_cache_config(config)
+    assert layer_config is not None
+    speculator.set_attn(
+        DefaultModelState(config, speculator.model, None, device),
+        KVCacheConfig(
+            num_blocks=1,
+            kv_cache_tensors=[],
+            kv_cache_groups=[new_kv_cache_group([layer.layer_name], layer_config.spec)],
+        ),
+        BlockTables(
+            [block_size],
+            num_reqs,
+            config.scheduler_config.max_num_batched_tokens,
+            [1],
+            device,
+        ),
+        speculator.input_buffers,
+        [],
+        [block_size],
+    )
+    batch = InputBatch.make_dummy(num_reqs, num_tokens, speculator.input_buffers)
+    rows = torch.arange(num_tokens)
+    slots = rows.flip(0)
+    speculator._context_slot_mappings[0, :num_tokens].copy_(slots)
+    speculator.context_positions[:num_tokens].copy_(rows)
+    aux = [
+        (rows[:, None] + i).expand(-1, model_config.get_hidden_size())
+        for i in range(num_aux)
+    ]
+    expected = sum(x[:, 0] for x in aux).float() + rows
+    speculator._prepare_graph_replay(
+        batch, num_reqs, speculator.hidden_states, aux, torch.zeros(num_reqs), False
+    )
+    torch.testing.assert_close(
+        cache[slots[:num_graph_tokens]], torch.full((num_graph_tokens,), -1.0)
+    )
+    torch.testing.assert_close(
+        cache[slots[num_graph_tokens:]], expected[num_graph_tokens:], rtol=0, atol=0
+    )
+
+    speculator._prepare_graph_forward(
+        num_reqs, speculator.num_query_per_req, attn_metadata=None
+    )
+    torch.testing.assert_close(writes, torch.ones_like(writes), rtol=0, atol=0)
+    torch.testing.assert_close(cache[slots], expected, rtol=0, atol=0)
 
 
 def _create_dflash_scheduler(

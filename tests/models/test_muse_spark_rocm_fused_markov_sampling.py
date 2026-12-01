@@ -158,6 +158,7 @@ def _speculator(
             )
         },
     )()
+    s.num_draft_steps = N_SPEC
     s._anchor_idx = torch.arange(MAX_REQS, dtype=torch.int64, device=device) * N_SPEC
     s.draft_tokens = torch.zeros(MAX_REQS, N_SPEC, dtype=torch.int64, device=device)
     return s
