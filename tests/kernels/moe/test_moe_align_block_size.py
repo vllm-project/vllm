@@ -219,6 +219,56 @@ def torch_moe_align_block_size(
     return sorted_token_ids, expert_ids, num_tokens_post_pad
 
 
+def test_moe_align_ops_reject_nonpositive_block_size():
+    """block_size <= 0 must fail in the custom op, before any division.
+
+    The Python wrappers divide while sizing outputs, so they never reach the
+    kernel. Call torch.ops so a zero block size cannot hang the device or
+    SIGFPE the process. block_size=16 is the same shape as the hang repro and
+    must still launch.
+    """
+    topk_ids = torch.zeros((8, 4), dtype=torch.int32, device="cuda")
+    sorted_ids = torch.zeros((152,), dtype=torch.int32, device="cuda")
+    expert_ids = torch.zeros((10,), dtype=torch.int32, device="cuda")
+    num_tokens_post_pad = torch.zeros((1,), dtype=torch.int32, device="cuda")
+    torch.ops._moe_C.moe_align_block_size(
+        topk_ids, 8, 16, sorted_ids, expert_ids, num_tokens_post_pad, None, None
+    )
+    torch.accelerator.synchronize()
+    for block_size in (0, -1):
+        with pytest.raises(RuntimeError, match="block_size should be greater than 0"):
+            torch.ops._moe_C.moe_align_block_size(
+                topk_ids,
+                8,
+                block_size,
+                sorted_ids,
+                expert_ids,
+                num_tokens_post_pad,
+                None,
+                None,
+            )
+
+    # B=2, max_tokens_per_batch=128, block_size=16 -> 256 sorted ids, 16 blocks.
+    batch_tokens = torch.zeros((2,), dtype=torch.int32, device="cuda")
+    batched_sorted = torch.zeros((256,), dtype=torch.int32, device="cuda")
+    batched_ids = torch.zeros((16,), dtype=torch.int32, device="cuda")
+    batched_post_pad = torch.zeros((1,), dtype=torch.int32, device="cuda")
+    torch.ops._moe_C.batched_moe_align_block_size(
+        128, 16, batch_tokens, batched_sorted, batched_ids, batched_post_pad
+    )
+    torch.accelerator.synchronize()
+    for block_size in (0, -1):
+        with pytest.raises(RuntimeError, match="block_size should be greater than 0"):
+            torch.ops._moe_C.batched_moe_align_block_size(
+                128,
+                block_size,
+                batch_tokens,
+                batched_sorted,
+                batched_ids,
+                batched_post_pad,
+            )
+
+
 def test_moe_align_block_size_rejects_noncontiguous_topk_ids():
     wide_topk_ids = torch.arange(16, device="cuda", dtype=torch.int32).reshape(2, 8) % 4
     topk_ids = wide_topk_ids[:, :4]

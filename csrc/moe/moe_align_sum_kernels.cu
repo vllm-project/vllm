@@ -677,6 +677,7 @@ void moe_align_block_size(torch::stable::Tensor topk_ids, int64_t num_experts,
                           torch::stable::Tensor num_tokens_post_pad,
                           std::optional<torch::stable::Tensor> maybe_expert_map,
                           std::optional<torch::stable::Tensor> scatter_idx) {
+  STD_TORCH_CHECK(block_size > 0, "block_size should be greater than 0. ");
   STD_TORCH_CHECK(topk_ids.is_contiguous(), "topk_ids must be contiguous");
   const torch::stable::accelerator::DeviceGuard device_guard(
       topk_ids.get_device_index());
@@ -793,6 +794,7 @@ void batched_moe_align_block_size(int64_t max_tokens_per_batch,
                                   torch::stable::Tensor sorted_ids,
                                   torch::stable::Tensor batch_ids,
                                   torch::stable::Tensor num_tokens_post_pad) {
+  STD_TORCH_CHECK(block_size > 0, "block_size should be greater than 0. ");
   namespace batched_kernel = vllm::moe::batched_moe_align_block_size;
 
   const torch::stable::accelerator::DeviceGuard device_guard(
