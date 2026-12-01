@@ -80,7 +80,7 @@ vllm serve Intel/DeepSeek-R1-0528-Qwen3-8B-int4-AutoRound \
 `VLLM_XPU_INC_WNA16_MOE_W4A8=1` to also use W4A8. The INT8 prepack adds
 roughly 2x the packed INT4 expert-weight storage. Unsupported layers fall
 back to W4A16 when available. Mixed precision does not support CPU weight
-offloading.
+offloading or sleep mode. To bypass ARK, set `VLLM_XPU_INC_WNA16_BACKEND=w4a16`.
 
 With explicit phase counts, prefill uses W4A8 and decode uses W4A16. With
 `TRITON_ATTN`, or when counts are otherwise unavailable, an eager batch uses

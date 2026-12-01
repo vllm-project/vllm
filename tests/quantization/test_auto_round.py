@@ -3141,3 +3141,28 @@ def test_e2e_ark_moe_generation(vllm_runner, monkeypatch) -> None:
     token_ids, text = output[0]
     assert len(token_ids) > 1
     assert text.strip()
+
+
+@pytest.mark.usefixtures("require_ark_moe")
+def test_e2e_ark_moe_rejects_sleep_mode(vllm_runner, monkeypatch) -> None:
+    monkeypatch.setenv(_BACKEND_ENV, "ark")
+    monkeypatch.setenv(_BACKEND_MOE_W4A8_ENV, "1")
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+
+    with (
+        pytest.raises(
+            NotImplementedError,
+            match=r"ARK W4A8 MoE does not support sleep mode\..*"
+            r"VLLM_XPU_INC_WNA16_BACKEND=w4a16 to bypass ARK",
+        ),
+        vllm_runner(
+            "INCModel/Qwen3-30B-A3B-12L-W4A16-test",
+            dtype="bfloat16",
+            max_model_len=512,
+            enforce_eager=True,
+            attention_backend="TRITON_ATTN",
+            gpu_memory_utilization=0.6,
+            enable_sleep_mode=True,
+        ),
+    ):
+        pass

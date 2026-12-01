@@ -4,6 +4,7 @@
 from typing import TYPE_CHECKING
 
 from vllm import envs
+from vllm.config import get_current_vllm_config_or_none
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 
@@ -199,6 +200,19 @@ class INCWna16Scheme(INCScheme):
                                 exc,
                             )
                         else:
+                            vllm_config = get_current_vllm_config_or_none()
+                            if (
+                                vllm_config is not None
+                                and vllm_config.model_config is not None
+                                and vllm_config.model_config.enable_sleep_mode
+                            ):
+                                raise NotImplementedError(
+                                    "ARK W4A8 MoE does not support sleep mode. "
+                                    "Disable sleep mode or set "
+                                    "VLLM_XPU_INC_WNA16_BACKEND=w4a16 "
+                                    "to bypass ARK."
+                                )
+
                             from vllm.model_executor.offloader.base import (
                                 NoopOffloader,
                                 get_offloader,
