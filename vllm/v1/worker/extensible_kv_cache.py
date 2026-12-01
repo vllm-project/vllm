@@ -138,6 +138,9 @@ class ExtensibleKVCache:
         # sized; None leaves it unlimited.
         self.torch_memory_limit: int | None = None
         self._released_torch_memory_limit: int | None = None
+        # Bytes torch's caching allocator and the KV cache may hold together,
+        # measured after warmup.
+        self.torch_and_kv_budget: int | None = None
         self.buffer = ExtensibleTensor(
             self.size,
             device=device,
@@ -557,6 +560,15 @@ def extend_kv_cache(
         defragment=registers_kv_cache_memory(runner.vllm_config),
         shrink=True,
     )
+    if (budget := kv_cache.torch_and_kv_budget) is not None:
+        # Ranks agree on the smallest block count, so torch gets what this
+        # rank's cache could have held beyond it.
+        torch_memory_limit = max(
+            budget - kv_cache.physical_bytes,
+            torch.accelerator.memory_reserved(runner.device),
+        )
+        kv_cache.set_torch_memory_limit(torch_memory_limit)
+        logger.info("Torch may reserve up to %s GiB.", format_gib(torch_memory_limit))
     runner.kv_cache_config.num_blocks = kv_cache.num_committed_blocks
     logger.info(
         "Extended KV cache to %d blocks (%.2f GiB).",
@@ -656,7 +668,7 @@ def measure_kv_cache_blocks(
     Keeps free the larger of reserved_headroom_bytes (the profiled or warmup
     allocated peak) and torch_reserve_growth_bytes. Torch's cache is emptied
     first: its blocks may not fit the large workspaces the first real steps
-    allocate. Then caps torch's caching allocator to leave
+    allocate. `extend_kv_cache` then caps torch's caching allocator to leave
     KV_CACHE_NON_TORCH_RESERVE_BYTES free for allocations outside it.
     """
     torch.accelerator.synchronize()
@@ -705,21 +717,20 @@ def measure_kv_cache_blocks(
         getattr(vllm_config.parallel_config, "_api_process_count", 1),
     )
     num_blocks = kv_cache.blocks_within(kv_cache_bytes)
-    # Torch may grow into what stays free once the cache is extended, less the
-    # memory kept for multimodal IPC and for allocations outside torch.
-    left_free = (
-        free_memory
-        - (kv_cache.physical_bytes_for(num_blocks) - kv_cache.physical_bytes)
+    # Everything but the memory kept for multimodal IPC and for allocations
+    # outside torch.
+    kv_cache.torch_and_kv_budget = (
+        torch.accelerator.memory_reserved(device)
+        + free_memory
+        + kv_cache.physical_bytes
         - (available - kv_cache_bytes)
         - KV_CACHE_NON_TORCH_RESERVE_BYTES
     )
-    torch_memory_limit = torch.accelerator.memory_reserved(device) + max(left_free, 0)
-    kv_cache.set_torch_memory_limit(torch_memory_limit)
     logger.info(
         "Memory after warmup: %s GiB free, %s GiB committed to the KV cache, "
         "%s GiB kept for transient activations (%s GiB allocated at peak, "
         "%s GiB of torch reservation growth); %d KV cache blocks (%s GiB) "
-        "fit within the requested %s GiB. Torch may reserve up to %s GiB.",
+        "fit within the requested %s GiB.",
         format_gib(free_memory),
         format_gib(kv_cache.physical_bytes),
         format_gib(max(transient_peak, kv_cache.torch_reserve_growth_bytes)),
@@ -728,7 +739,6 @@ def measure_kv_cache_blocks(
         num_blocks,
         format_gib(num_blocks * kv_cache.bytes_per_block),
         format_gib(requested_memory),
-        format_gib(torch_memory_limit),
     )
     return num_blocks
 

@@ -13,6 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from torch.multiprocessing.reductions import StorageWeakRef
 
 import vllm.utils.gpu_sync_debug as gsd
 from vllm.config import (
@@ -22,7 +23,11 @@ from vllm.config import (
     SchedulerConfig,
     VllmConfig,
 )
+from vllm.model_executor.layers.attention import mla_attention
 from vllm.model_executor.layers.attention.mla_attention import (
+    MLACommonBaseImpl,
+    MLACommonMetadata,
+    MLACommonPrefillMetadata,
     accumulate_mla_context_chunk,
     build_mla_chunked_context_metadata,
     init_mla_context_partial,
@@ -32,6 +37,7 @@ from vllm.model_executor.layers.attention.sparse_mla_attention import (
     SparseMLACommonMetadata,
     SparseMLACommonMetadataBuilder,
 )
+from vllm.model_executor.layers.linear import ColumnParallelLinear
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_random_seed
 from vllm.v1.attention.backend import CommonAttentionMetadata
@@ -397,6 +403,94 @@ def test_continuation_merge_matches_an_out_of_place_merge():
         torch.accelerator.synchronize()
         torch.testing.assert_close(output, expected)
         torch.testing.assert_close(output_lse, expected_lse)
+
+
+def test_prefill_holds_one_up_projection_at_a_time(dist_init, monkeypatch):
+    """The up-projected K/V of a full context chunk are a prefill's largest
+    transients. Neither the new tokens' nor an earlier chunk's may still be
+    allocated when the next chunk is up-projected."""
+    num_heads, head_dim, kv_lora_rank = 2, 8, 4
+    held: list[StorageWeakRef] = []
+    num_held_at_projection: list[int] = []
+
+    kv_b_proj = ColumnParallelLinear(
+        kv_lora_rank,
+        num_heads * 2 * head_dim,
+        bias=False,
+        disable_tp=True,
+        params_dtype=torch.float32,
+    )
+    kv_b_proj.register_forward_pre_hook(
+        lambda *_: num_held_at_projection.append(sum(not ref.expired() for ref in held))
+    )
+
+    class PrefillBackend:
+        def run_prefill_new_tokens(self, q, k, v, **kwargs):
+            # V is a view of the `kv_b_proj` output it keeps alive.
+            held.extend(StorageWeakRef(t.untyped_storage()) for t in (k, v))
+            return torch.zeros_like(q), torch.zeros(num_heads, len(q))
+
+        def run_prefill_context_chunk(self, chunk, q, k, v):
+            return self.run_prefill_new_tokens(q, k, v)
+
+    class Impl(MLACommonBaseImpl):
+        _use_flashinfer_concat_mla_k = False
+        dcp_world_size = 1
+
+        def forward_mqa(self, *args, **kwargs):
+            raise NotImplementedError
+
+    monkeypatch.setattr(
+        mla_attention.ops, "gather_and_maybe_dequant_cache", lambda **kwargs: None
+    )
+    monkeypatch.setattr(mla_attention, "merge_attn_states", lambda **kwargs: None)
+    chunked_context = build_chunked_context([1024, 1024], [4, 4], 1024)
+    assert chunked_context is not None
+    assert len(chunked_context.chunks) == 2
+    chunked_context.workspace = torch.zeros(1024, kv_lora_rank + head_dim // 2)
+    impl = Impl(
+        num_heads=num_heads,
+        head_size=kv_lora_rank + head_dim // 2,
+        scale=1.0,
+        num_kv_heads=1,
+        kv_cache_dtype="auto",
+        kv_lora_rank=kv_lora_rank,
+        qk_nope_head_dim=head_dim,
+        qk_rope_head_dim=head_dim // 2,
+        qk_head_dim=head_dim + head_dim // 2,
+        v_head_dim=head_dim,
+        kv_b_proj=kv_b_proj,
+    )
+    query_start_loc = torch.tensor([0, 4, 8])
+    impl.forward_mha(
+        q=torch.zeros(8, num_heads, head_dim + head_dim // 2),
+        kv_c_normed=torch.zeros(8, kv_lora_rank),
+        k_pe=torch.zeros(8, 1, head_dim // 2),
+        kv_c_and_k_pe_cache=torch.empty(0),
+        attn_metadata=MLACommonMetadata(
+            num_reqs=2,
+            max_query_len=4,
+            max_seq_len=1028,
+            num_actual_tokens=8,
+            query_start_loc=query_start_loc,
+            slot_mapping=torch.arange(8),
+            num_decodes=0,
+            num_decode_tokens=0,
+            num_prefills=2,
+            prefill=MLACommonPrefillMetadata(
+                block_table=torch.zeros(2, 65, dtype=torch.int32),
+                query_start_loc=query_start_loc,
+                max_query_len=4,
+                chunked_context=chunked_context,
+                q_data_type=torch.float32,
+                prefill_backend=PrefillBackend(),
+            ),
+        ),
+        k_scale=torch.ones(1),
+        output=torch.zeros(8, num_heads * head_dim),
+    )
+
+    assert num_held_at_projection == [0, 0, 0]
 
 
 def test_tail_splitting_minimizes_chunks():
