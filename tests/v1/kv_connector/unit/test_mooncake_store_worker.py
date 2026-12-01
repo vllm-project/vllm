@@ -4618,6 +4618,9 @@ def _register_with_mocked_threads(
 def _refresh_group_tp_replication_factors(
     worker: mooncake_store_worker.MooncakeStoreWorker,
 ) -> None:
+    worker._kv_cache_config = replace(
+        worker._kv_cache_config, kv_cache_groups=list(worker._kv_cache_groups)
+    )
     worker._group_tp_replication_factors = (
         worker._compute_group_tp_replication_factors()
     )

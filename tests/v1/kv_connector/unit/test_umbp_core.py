@@ -171,7 +171,7 @@ def test_external_hit_uses_the_same_lookahead_policy_as_core():
     # Force the hybrid coordinator path with a second group.
     group = kv_config.kv_cache_groups[0]
     kv_config.kv_cache_groups.append(
-        replace(group, kv_cache_specs={"draft": group.distinct_specs[0]})
+        replace(group, kv_cache_specs={"draft": next(iter(group.kv_cache_specs.values()))})
     )
     codec = BlockIdentityCodec(UMBPNamespace("lookahead-hit"))
     init_none_hash(sha256)

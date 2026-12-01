@@ -223,6 +223,7 @@ class SchedulerOffloadConfig(NamedTuple):
                         f"tokens_per_chunk ({config.tokens_per_chunk})."
                     )
 
+        model = kv_cache_config.whole_model
         return cls(
             num_workers=vllm_config.parallel_config.world_size,
             kv_group_configs=kv_group_configs,
@@ -237,14 +238,16 @@ class SchedulerOffloadConfig(NamedTuple):
             sync_load_budget_bytes=int(
                 spec.extra_config.get("sync_load_budget_bytes", 0)
             ),
+            # The worker of the pipeline stage with the most bytes per token.
             kv_bytes_per_token=max(
                 sum(
-                    groups[g.group_id].page_size_bytes // g.tokens_per_block
+                    view.kv_cache_groups[g.group_id].page_size_bytes
+                    // g.tokens_per_block
                     for g in spec.config.groups
                 )
-                for groups in (
-                    [stage.kv_cache_groups for stage in kv_cache_config.pipeline_stages]
-                    or [tuple(kv_cache_config.kv_cache_groups)]
+                for view in (
+                    [model.for_stage(i) for i in range(len(model.pipeline_stages))]
+                    or [kv_cache_config]
                 )
             ),
             num_hash_lookahead_tokens=vllm_config.num_hash_lookahead_tokens,

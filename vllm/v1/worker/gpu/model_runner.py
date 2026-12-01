@@ -781,7 +781,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             max_num_batched_tokens=self.max_num_tokens,
             max_num_blocks_per_group=max_num_blocks_per_group,
             device=self.device,
-            slot_mapping_enabled=[g.uses_slot_mapping for g in kv_cache_groups],
+            slot_mapping_enabled=[
+                g.uses_slot_mapping for g in kv_cache_config.whole_model.kv_cache_groups
+            ],
             dcp_sharded=[g.dcp_sharded for g in kv_cache_groups],
             sliding_window_reach=[g.sliding_window_reach for g in kv_cache_groups],
             cp_size=self.dcp_size,

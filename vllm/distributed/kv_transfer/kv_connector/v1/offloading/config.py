@@ -159,7 +159,7 @@ def build_offloading_config(
 
     worker_kv_bytes_per_block = 0
     kv_tp_replicas = kv_cache_config.kv_tp_replicas
-    stages = kv_cache_config.pipeline_stages
+    stages = kv_cache_config.whole_model.pipeline_stages
     if (
         kv_cache_config.hisparse_host_num_blocks is None
         and kv_cache_config.num_blocks > 0

@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Container, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import IntEnum, StrEnum, unique
 from fractions import Fraction
@@ -700,9 +700,6 @@ class KVCacheGroup:
     # source group after a connector load.
     enable_kv_transfer: bool = True
     role: KVCacheGroupRole = KVCacheGroupRole.DEFAULT
-    # The whole group's distinct specs, set on a group projected onto a
-    # pipeline stage.
-    unprojected_specs: tuple[KVCacheSpec, ...] = field(default=(), compare=False)
 
     @classmethod
     def from_layers(
@@ -730,13 +727,13 @@ class KVCacheGroup:
     def layer_names(self) -> list[str]:
         return list(self.kv_cache_specs)
 
-    @property
-    def distinct_specs(self) -> tuple[KVCacheSpec, ...]:
-        """The distinct specs of the whole group's layers, for what kinds of
-        cache it holds. The same on every pipeline stage, unlike
-        `kv_cache_specs`."""
-        return self.unprojected_specs or tuple(
-            dict.fromkeys(self.kv_cache_specs.values())
+    def for_layers(self, layers: Container[str]) -> KVCacheGroup:
+        """The group holding only those of its layers in `layers`."""
+        return replace(
+            self,
+            kv_cache_specs={
+                name: spec for name, spec in self.kv_cache_specs.items() if name in layers
+            },
         )
 
     @property
@@ -763,7 +760,7 @@ class KVCacheGroup:
     @property
     def uses_slot_mapping(self) -> bool:
         return self.manager_cls.uses_slot_mapping and any(
-            spec.uses_slot_mapping for spec in self.distinct_specs
+            spec.uses_slot_mapping for spec in self.kv_cache_specs.values()
         )
 
     def max_allocated_blocks_per_request(self, vllm_config: VllmConfig) -> int:
@@ -830,23 +827,26 @@ class KVCacheStage:
     bytes_per_block: int
     """Bytes one block takes in the device KV cache of each worker of the
     stage: the size the engine core plans that worker's `num_blocks` with."""
-    kv_cache_groups: tuple[KVCacheGroup, ...]
-    """The model's KV cache groups, holding only the layers of this stage."""
+    layers: Mapping[str, int]
+    """The stage's layers, each with the index of its KV cache group."""
+    kv_cache_tensors: tuple[KVCacheTensor, ...]
+    """How each worker of the stage places its layers' KV cache."""
 
 
 @dataclass
 class KVCacheConfig:
-    """The KV cache configuration of a model."""
+    """The KV cache configuration of the whole model, which the scheduler holds,
+    or a pipeline stage's view of it (`for_stage`), which its workers hold."""
 
     num_blocks: int
     """The number of KV cache blocks"""
     kv_cache_tensors: list[KVCacheTensor]
     """How should model runner initialize the KV cache tensors for each layer.
-    Empty for the scheduler, which allocates none."""
+    Empty for the whole model, whose stages place their own."""
     kv_cache_groups: list[KVCacheGroup]
     """
-    The kv cache groups of the model, holding the layers of the worker's
-    pipeline stage, or every layer for the scheduler.
+    The kv cache groups of the model, holding every layer, or only the stage's
+    layers in a stage's view.
     For models with only one type of attention, there is only one group that
     contains all layers.
     For models with multiple types of attention, there will be multiple groups,
@@ -873,19 +873,50 @@ class KVCacheConfig:
     """Consecutive TP ranks holding identical KV for every layer (1: none)."""
 
     pipeline_stages: tuple[KVCacheStage, ...] = ()
-    """The KV cache of every pipeline stage, by PP rank, resolved by the engine
-    core so that both halves of a KV connector see every stage."""
+    """The KV cache of every pipeline stage, by PP rank; set on the whole
+    model's configuration."""
+
+    model: KVCacheConfig | None = field(default=None, compare=False, repr=False)
+    """The whole model's configuration, in a pipeline stage's view of it."""
+
+    stage: int = field(default=0, compare=False, repr=False)
+    """The pipeline stage this is the view of, with `model` set."""
 
     needs_kv_cache_zeroing: bool = field(init=False)
     """Whether newly allocated attention blocks must be zeroed before use.
 
-    Resolved across workers before scheduler projection and worker initialization.
+    Resolved for the whole model from every stage's layers.
     """
 
     def __post_init__(self) -> None:
         self.needs_kv_cache_zeroing = (
             self.has_mamba_layers or self.has_mixed_precision_kv_cache
         )
+
+    @property
+    def whole_model(self) -> KVCacheConfig:
+        """The whole model's configuration: every layer in its groups and every
+        pipeline stage in `pipeline_stages`."""
+        return self if self.model is None else self.model
+
+    def for_stage(self, stage: int) -> KVCacheConfig:
+        """The view of this whole model's configuration that the workers of
+        pipeline stage `stage` allocate: groups holding only the stage's layers,
+        and the stage's tensors."""
+        kv_cache_stage = self.pipeline_stages[stage]
+        view = replace(
+            self,
+            kv_cache_tensors=list(kv_cache_stage.kv_cache_tensors),
+            kv_cache_groups=[
+                group.for_layers(kv_cache_stage.layers)
+                for group in self.kv_cache_groups
+            ],
+            pipeline_stages=(),
+            model=self,
+            stage=stage,
+        )
+        view.needs_kv_cache_zeroing = self.needs_kv_cache_zeroing
+        return view
 
     @cached_property
     def transfer_group_ids(self) -> tuple[int, ...]:

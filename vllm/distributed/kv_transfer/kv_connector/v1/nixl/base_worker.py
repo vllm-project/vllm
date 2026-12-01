@@ -804,7 +804,7 @@ class NixlBaseConnectorWorker:
         self.kv_cache_config = kv_cache_config
         transfer_block_sizes = [
             group.block_size
-            for group in kv_cache_config.transfer_groups
+            for group in kv_cache_config.whole_model.transfer_groups
             if get_representative_spec_type(group) is not MambaSpec
             and not issubclass(group.manager_cls, CircularBufferManager)
         ]
@@ -1184,12 +1184,12 @@ class NixlBaseConnectorWorker:
 
         self._group_spec_types = tuple(
             get_representative_spec_type(g)
-            for g in self.kv_cache_config.transfer_groups
+            for g in self.kv_cache_config.whole_model.transfer_groups
         )
         # MLA drafts running at DCP=1 under a DCP target: a DCP peer holds
         # them in full on every rank.
         self._dcp_replicated_groups = get_dcp_replicated_group_ids(
-            self.kv_cache_config.transfer_groups
+            self.kv_cache_config.whole_model.transfer_groups
         )
         # Per-region MLA flag, 1:1 with block_len_per_layer. True -> REPLICATE
         # (MLA), False -> SPLIT (head-sharded full-attn). Mixed only for models
@@ -4054,7 +4054,7 @@ class NixlBaseConnectorWorker:
         # Mamba blocks have no logical<>physical discrepancy (block-size=1)
         physical_block_ids = []
         for i, group in enumerate(block_ids):
-            transfer_group = self.kv_cache_config.transfer_groups[i]
+            transfer_group = self.kv_cache_config.whole_model.transfer_groups[i]
             if _is_ssm_spec(get_representative_spec_type(transfer_group)):
                 physical_block_ids.append(group)
             else:

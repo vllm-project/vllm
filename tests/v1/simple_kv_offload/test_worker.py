@@ -43,7 +43,6 @@ from vllm.distributed.kv_transfer.kv_transfer_state import (
 from vllm.v1.core.kv_cache_planning import (
     can_share_block_table,
     get_kv_cache_config_from_groups,
-    get_pipeline_stages,
 )
 from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
@@ -601,13 +600,12 @@ def test_cpu_blocks_follow_the_planned_pipeline_stages(
     vllm_config.cache_config.kv_cache_layout = layout.name
     vllm_config.parallel_config.pipeline_parallel_size = 2
     kv_cache_configs = get_kv_cache_configs(vllm_config, layer_configs, [2**22] * 2)
-    stages = get_pipeline_stages(vllm_config, kv_cache_configs)
+    stages = kv_cache_configs[0].whole_model.pipeline_stages
     page = full.spec.page_size_bytes
     assert [stage.bytes_per_block for stage in stages] == [page, 2 * page]
 
     monkeypatch.setattr("vllm.v1.simple_kv_offload.worker.PIN_MEMORY", False)
     for kv_cache_config, stage in zip(kv_cache_configs, stages):
-        kv_cache_config.pipeline_stages = stages
         kv_caches = allocate_kv_cache(kv_cache_config, torch.device("cuda"), layout)
         worker = _make_worker(kv_cache_config, 4 * 2 * page)
         try:

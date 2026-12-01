@@ -850,7 +850,7 @@ def _make_dcp_shaped_hybrid_scheduler(
             group,
             kv_cache_specs={
                 "mamba_layer": replace(
-                    group.distinct_specs[0], block_size=recurrent_block_size
+                    group.kv_cache_specs["mamba_layer"], block_size=recurrent_block_size
                 )
             },
             block_size=recurrent_block_size,

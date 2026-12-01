@@ -39,7 +39,6 @@ from vllm.v1.kv_cache_interface import (
     KVCacheGroupRole,
     KVCacheLayerConfig,
     KVCacheSpec,
-    KVCacheStage,
     KVCacheTensor,
     MambaSpec,
     MLAAttentionSpec,
@@ -311,21 +310,6 @@ def _parallelism_agnostic(
     ).parallel.is_parallelism_agnostic
 
 
-def _scheduler_kv_cache_config(kv_cache_config: KVCacheConfig) -> KVCacheConfig:
-    """The scheduler's config for a single-stage worker. Like the engine core,
-    give both the stage's block size in bytes, here read from the worker's
-    tensors when it has any."""
-    if kv_cache_config.kv_cache_tensors:
-        kv_cache_config.pipeline_stages = (
-            KVCacheStage(
-                bytes_per_block=kv_cache_config.kv_cache_tensors[0].size
-                // kv_cache_config.num_blocks,
-                kv_cache_groups=tuple(kv_cache_config.kv_cache_groups),
-            ),
-        )
-    return generate_scheduler_kv_cache_config([kv_cache_config])
-
-
 def _replicated_layout(
     kv_cache_config: KVCacheConfig,
     *,
@@ -360,7 +344,7 @@ def _replicated_layout(
     # Scheduler and Worker offload config
     worker_offload_config = build_offloading_config(config, kv_cache_config)
     scheduler_offload_config = build_offloading_config(
-        config, _scheduler_kv_cache_config(kv_cache_config)
+        config, generate_scheduler_kv_cache_config([kv_cache_config])
     )
     # Verify that the Worker and Scheduler agree on replication.
     # and worker-bytes-per-block
@@ -1294,7 +1278,7 @@ def test_canonical_mla_dsa_rows_are_tp_independent(tp_size, scheduler):
         kv_cache_groups=[uniform],
     )
     if scheduler:
-        kv_cache_config = _scheduler_kv_cache_config(kv_cache_config)
+        kv_cache_config = generate_scheduler_kv_cache_config([kv_cache_config])
     config = _make_vllm_config(
         tensor_parallel_size=tp_size,
         extra_config={"canonical_layout": True, "cpu_bytes_to_use": 196608 * 8},

@@ -284,7 +284,7 @@ def test_hisparse_packs_hot_layers_up_to_largest_device_page(
     hot_groups = [g for g in groups if issubclass(g.manager_cls, HiSparseHotManager)]
     assert len(hot_groups) == 1
     assert len(hot_groups[0].layer_names) == 2
-    (hot_spec,) = hot_groups[0].distinct_specs
+    (hot_spec,) = set(hot_groups[0].kv_cache_specs.values())
     assert hot_spec.get_block_stride_alignment() == hot_alignment
     (indexer_group,) = (
         g for g in groups if g.role == KVCacheGroupRole.HISPARSE_INDEXER

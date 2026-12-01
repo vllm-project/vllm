@@ -2875,9 +2875,9 @@ def test_scheduler_sizes_by_the_largest_pipeline_stage() -> None:
     num_gpu_blocks = 16
     cpu_capacity = 4 * _BYTES_PER_BLOCK
     light = _make_kv_cache_config(num_gpu_blocks, num_groups=1)
-    light.pipeline_stages = (
-        KVCacheStage(_BYTES_PER_BLOCK, tuple(light.kv_cache_groups)),
-        KVCacheStage(3 * _BYTES_PER_BLOCK, tuple(light.kv_cache_groups)),
+    light.pipeline_stages = tuple(
+        KVCacheStage(bytes_per_block, layers={}, kv_cache_tensors=())
+        for bytes_per_block in (_BYTES_PER_BLOCK, 3 * _BYTES_PER_BLOCK)
     )
 
     sched = SimpleCPUOffloadScheduler(

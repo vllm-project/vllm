@@ -1297,44 +1297,67 @@ def _project_kv_cache_groups_to_worker(
         The projected KV cache groups containing only this worker's layers.
 
     """
-    projected_groups: list[KVCacheGroup] = []
-    for group in global_kv_cache_groups:
-        worker_layer_names = [
-            layer_name for layer_name in group.layer_names if layer_name in worker_spec
-        ]
-        if len(worker_layer_names) == len(group.layer_names):
-            projected_groups.append(group)
-            continue
-        projected_groups.append(
-            replace(
-                group,
-                kv_cache_specs={
-                    name: group.kv_cache_specs[name] for name in worker_layer_names
-                },
-                unprojected_specs=group.distinct_specs,
-            )
-        )
-    return projected_groups
+    return [group.for_layers(worker_spec) for group in global_kv_cache_groups]
 
 
-def get_pipeline_stages(
+def _whole_model_views(
+    builder: KVCacheConfigBuilder,
     vllm_config: VllmConfig,
     kv_cache_configs: list[KVCacheConfig],
-) -> tuple[KVCacheStage, ...]:
-    """The KV cache of every pipeline stage, described by the first worker of
-    each stage (workers are ordered by PP rank, then by PCP and TP rank)."""
-    pipeline_parallel_size = vllm_config.parallel_config.pipeline_parallel_size
-    workers_per_stage = len(kv_cache_configs) // pipeline_parallel_size
-    builder = get_kv_cache_config_builder(vllm_config)
-    return tuple(
-        KVCacheStage(
-            bytes_per_block=_pool_bytes_per_block_from_builder(
-                builder, vllm_config, config.kv_cache_groups
-            ),
-            kv_cache_groups=tuple(config.kv_cache_groups),
+) -> list[KVCacheConfig]:
+    """Each worker's configuration as its pipeline stage's view of one
+    configuration of the whole model. The workers of a stage hold the same
+    layers; stages come in PP rank order, as the workers do."""
+    worker_layers = [
+        frozenset(name for group in config.kv_cache_groups for name in group.layer_names)
+        for config in kv_cache_configs
+    ]
+    stages: dict[frozenset[str], KVCacheConfig] = {}
+    for layers, config in zip(worker_layers, kv_cache_configs):
+        stages.setdefault(layers, config)
+    stage_ids = {layers: i for i, layers in enumerate(stages)}
+    stage_configs = list(stages.values())
+    groups = [
+        replace(
+            group,
+            kv_cache_specs={
+                name: spec
+                for config in stage_configs
+                for name, spec in config.kv_cache_groups[i].kv_cache_specs.items()
+            },
         )
-        for config in kv_cache_configs[::workers_per_stage]
+        for i, group in enumerate(kv_cache_configs[0].kv_cache_groups)
+    ]
+    parallel_config = vllm_config.parallel_config
+    model = replace(
+        kv_cache_configs[0],
+        kv_cache_tensors=[],
+        kv_cache_groups=groups,
+        kv_tp_replicas=kv_cache_groups_tp_replicas(
+            groups,
+            parallel_config.tensor_parallel_size,
+            parallel_config.decode_context_parallel_size,
+        ),
+        pipeline_stages=tuple(
+            KVCacheStage(
+                bytes_per_block=_pool_bytes_per_block_from_builder(
+                    builder, vllm_config, config.kv_cache_groups
+                ),
+                layers={
+                    name: group_id
+                    for group_id, group in enumerate(config.kv_cache_groups)
+                    for name in group.layer_names
+                },
+                kv_cache_tensors=tuple(config.kv_cache_tensors),
+            )
+            for config in stage_configs
+        ),
     )
+    # Every worker receives the scheduler's new_block_ids_to_zero.
+    model.needs_kv_cache_zeroing = any(
+        config.needs_kv_cache_zeroing for config in stage_configs
+    )
+    return [model.for_stage(stage_ids[layers]) for layers in worker_layers]
 
 
 def get_kv_cache_configs(
@@ -1362,6 +1385,8 @@ def get_kv_cache_configs(
        different PP stages are similar.)
     5. Change the num_blocks of each worker to the smallest among all workers
        and shrink tensor sizes proportionally to avoid allocating unused memory.
+    6. Combine them into one configuration of the whole model, of which each
+       worker gets its pipeline stage's view.
 
     Args:
         vllm_config: The global VllmConfig
@@ -1372,7 +1397,7 @@ def get_kv_cache_configs(
         global_kv_cache_groups: From `get_global_kv_cache_groups`.
 
     Returns:
-        The generated KVCacheConfigs for each worker.
+        Each worker's view of the whole model's KVCacheConfig.
 
     """
     builder = get_kv_cache_config_builder(vllm_config)
@@ -1467,19 +1492,7 @@ def get_kv_cache_configs(
             min_num_blocks,
         )
 
-    for kv_cache_config in kv_cache_configs:
-        kv_cache_config.kv_tp_replicas = kv_cache_groups_tp_replicas(
-            kv_cache_config.kv_cache_groups,
-            vllm_config.parallel_config.tensor_parallel_size,
-            vllm_config.parallel_config.decode_context_parallel_size,
-        )
-
-    # Every worker receives the scheduler's new_block_ids_to_zero.
-    needs_kv_cache_zeroing = any(cfg.needs_kv_cache_zeroing for cfg in kv_cache_configs)
-    for cfg in kv_cache_configs:
-        cfg.needs_kv_cache_zeroing = needs_kv_cache_zeroing
-
-    return kv_cache_configs
+    return _whole_model_views(builder, vllm_config, kv_cache_configs)
 
 
 def resolve_mamba_block_size(
@@ -1607,16 +1620,28 @@ def shrink_kv_cache_configs(
     reservation). Raises if max_model_len no longer fits.
     """
     builder = get_kv_cache_config_builder(vllm_config)
-    for kv_cache_config in kv_cache_configs:
-        assert num_blocks <= kv_cache_config.num_blocks
-        kv_cache_config.kv_cache_tensors = [
+
+    def shrink(tensors: Sequence[KVCacheTensor], reserved: int) -> list[KVCacheTensor]:
+        return [
             tensor
             if tensor.host_resident
-            else replace(
-                tensor, size=num_blocks * tensor.size // kv_cache_config.num_blocks
-            )
-            for tensor in kv_cache_config.kv_cache_tensors
+            else replace(tensor, size=num_blocks * tensor.size // reserved)
+            for tensor in tensors
         ]
+
+    for kv_cache_config in kv_cache_configs:
+        reserved = kv_cache_config.num_blocks
+        assert num_blocks <= reserved
+        kv_cache_config.kv_cache_tensors = shrink(
+            kv_cache_config.kv_cache_tensors, reserved
+        )
+        kv_cache_config.pipeline_stages = tuple(
+            replace(
+                stage,
+                kv_cache_tensors=tuple(shrink(stage.kv_cache_tensors, reserved)),
+            )
+            for stage in kv_cache_config.pipeline_stages
+        )
         groups = kv_cache_config.kv_cache_groups
         if groups:
             # The null block is held back by the BlockPool, as in the capacity

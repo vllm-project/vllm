@@ -66,6 +66,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheGroup,
     KVCacheLayerConfig,
     KVCacheLayout,
+    KVCacheStage,
     KVCacheTensor,
     MambaSpec,
     MLAAttentionSpec,
@@ -1044,6 +1045,30 @@ def test_padded_kernel_rows_reject_a_peer_with_another_row_layout(peer):
         worker.add_remote_agent(meta, remote_tp_rank=0, **peer)
 
 
+def _pp_stage_kv_cache_config(
+    num_blocks: int, tensors: list[KVCacheTensor], groups: list[KVCacheGroup]
+) -> KVCacheConfig:
+    """A PP stage worker's view of a model whose groups are `groups`; the stage
+    holds the layers `tensors` place."""
+    layers = {
+        name: group_id
+        for group_id, group in enumerate(groups)
+        for name in group.layer_names
+        if any(name in tensor.layers for tensor in tensors)
+    }
+    stage = KVCacheStage(
+        bytes_per_block=sum(
+            groups[group_id].kv_cache_specs[name].page_size_bytes
+            for name, group_id in layers.items()
+        ),
+        layers=layers,
+        kv_cache_tensors=tuple(tensors),
+    )
+    return KVCacheConfig(
+        num_blocks, [], groups, pipeline_stages=(stage,)
+    ).for_stage(0)
+
+
 # Kimi K3 with a FLASH_ATTN DSpark draft, scaled down: the MLA target takes
 # 4-token kernel blocks, the draft keeps one 16-token row per block (2 heads x
 # 5 B, token-major), padded from 160 B to the shared 192 B page.
@@ -1087,9 +1112,9 @@ def _whole_row_draft_worker(
         ),
     }
     caches = {name: views[name](t) for name, t in raw.items()}
-    kv_cache_config = KVCacheConfig(
-        num_blocks=num_blocks,
-        kv_cache_tensors=[
+    kv_cache_config = _pp_stage_kv_cache_config(
+        num_blocks,
+        [
             KVCacheTensor(
                 size=t.nbytes,
                 layers=[name],
@@ -1098,13 +1123,8 @@ def _whole_row_draft_worker(
             )
             for name, t in raw.items()
         ],
-        kv_cache_groups=[
-            KVCacheGroup(
-                {name: spec} if name in layers else {},
-                FullAttentionManager.config(),
-                _ROW_BLOCK,
-                unprojected_specs=(spec,),
-            )
+        [
+            KVCacheGroup({name: spec}, FullAttentionManager.config(), _ROW_BLOCK)
             for name, spec in (("target", target), ("draft", draft))
         ],
     )
@@ -2987,28 +3007,22 @@ def _make_pp_attn_worker(
     kwargs = dict(
         block_size=block_size, num_kv_heads=1, head_size=8, dtype=torch.float16
     )
-    target = [name for name in _PP_TARGET_LAYERS if name in layer_names]
-    draft = [_PP_DRAFT_LAYER] if _PP_DRAFT_LAYER in layer_names else []
     spec = AttentionSpec(**kwargs)
     full = FullAttentionManager.config()
 
     def make_group(names, manager_config):
-        # As projected onto a PP stage: it keeps the whole group's specs, so a
-        # stage holding none of the group's layers still knows its cache kind.
-        return KVCacheGroup(
-            dict.fromkeys(names, spec),
-            manager_config,
-            block_size,
-            unprojected_specs=(spec,),
-        )
+        return KVCacheGroup(dict.fromkeys(names, spec), manager_config, block_size)
 
     if hma:
-        groups = [
-            make_group(target, full),
-            make_group(draft, SlidingWindowManager.config(sliding_window=8)),
+        model_groups = [
+            make_group(_PP_TARGET_LAYERS, full),
+            make_group(
+                [_PP_DRAFT_LAYER], SlidingWindowManager.config(sliding_window=8)
+            ),
         ]
     else:
-        groups = [make_group(target + draft, full)]
+        model_groups = [make_group([*_PP_TARGET_LAYERS, _PP_DRAFT_LAYER], full)]
+    groups = [group.for_layers(layer_names) for group in model_groups]
     page = spec.page_size_bytes
     raw: torch.Tensor | None = None
     tensors: list[KVCacheTensor] = []
@@ -3063,7 +3077,9 @@ def _make_pp_attn_worker(
         patch("threading.Thread"),
     ):
         worker = NixlPullConnectorWorker(
-            config, engine_id, KVCacheConfig(num_blocks, tensors, groups)
+            config,
+            engine_id,
+            _pp_stage_kv_cache_config(num_blocks, tensors, model_groups),
         )
         worker.register_kv_caches(caches)
     return worker

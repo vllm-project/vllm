@@ -41,7 +41,6 @@ from vllm.v1.core.kv_cache_planning import (
     _estimate_max_model_len_from_groups,
     can_share_block_table,
     get_kv_cache_groups,
-    get_pipeline_stages,
     kv_cache_groups_tp_replicas,
 )
 from vllm.v1.core.kv_cache_utils import (
@@ -55,7 +54,6 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     HiSparseResidentManager,
     MambaManager,
     SlidingWindowManager,
-    get_kv_cache_kind,
 )
 from vllm.v1.hisparse.layout import (
     get_hisparse_kv_cache_groups,
@@ -71,7 +69,6 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     MLAAttentionSpec,
     SparseCacheRole,
-    prefix_lookup_groups,
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
@@ -807,16 +804,16 @@ def test_pipeline_stages_describe_every_stage():
     vllm_config.parallel_config.pipeline_parallel_size = 2
     kv_cache_configs = get_kv_cache_configs(vllm_config, layer_configs, [2**30] * 4)
 
-    stages = get_pipeline_stages(vllm_config, kv_cache_configs)
+    stages = kv_cache_configs[0].whole_model.pipeline_stages
 
     page = kv_cache_planning._get_layer_block_stride(layer.spec)
     assert [stage.bytes_per_block for stage in stages] == [2 * page, 3 * page]
 
 
-def test_scheduler_kv_cache_config_holds_every_pp_stage():
-    """The scheduler decides for the whole model, so its groups hold the layers
-    of every PP stage even when stage 0 has no layer of some kind; it allocates
-    no tensors."""
+def test_workers_hold_views_of_one_whole_model_config():
+    """The scheduler holds one KV cache config of the whole model and every
+    worker its PP stage's view of it, so whole-model facts read the same on
+    every stage, even one holding no layer of some kind."""
     attn = new_kv_cache_spec()
     mamba = MambaSpec(
         block_size=attn.block_size,
@@ -825,59 +822,25 @@ def test_scheduler_kv_cache_config_holds_every_pp_stage():
     )
     stage0 = {"attn0": full_layer(attn), "attn1": full_layer(attn)}
     stage1 = {"attn2": full_layer(attn), "mamba": mamba_layer(mamba)}
+    layer_configs = [stage0, stage0, stage1, stage1]
     vllm_config = VllmConfig(model_config=ModelConfig(max_model_len=512))
     vllm_config.cache_config.kv_cache_layout = "LBNHC"
-    kv_cache_configs = get_kv_cache_configs(
-        vllm_config, [stage0, stage0, stage1, stage1], [2**30] * 4
-    )
+    kv_cache_configs = get_kv_cache_configs(vllm_config, layer_configs, [2**30] * 4)
 
     scheduler = generate_scheduler_kv_cache_config(kv_cache_configs)
 
-    assert [group.layer_names for group in scheduler.kv_cache_groups] == [
-        group0.layer_names + group1.layer_names
-        for group0, group1 in zip(
-            kv_cache_configs[0].kv_cache_groups, kv_cache_configs[2].kv_cache_groups
-        )
-    ]
+    assert sorted(
+        name for group in scheduler.kv_cache_groups for name in group.layer_names
+    ) == ["attn0", "attn1", "attn2", "mamba"]
     assert scheduler.kv_cache_tensors == []
+    for config, layers in zip(kv_cache_configs, layer_configs):
+        assert config == scheduler.for_stage(config.stage)
+        assert config.whole_model.kv_cache_groups == scheduler.kv_cache_groups
+        assert {
+            name for group in config.kv_cache_groups for name in group.layer_names
+        } == set(layers)
     assert not kv_cache_configs[0].has_mamba_layers
-    assert scheduler.has_mamba_layers
-
-
-@pytest.mark.parametrize("stage_layers", [["other"], ["mixed_mla", "attn1"]])
-def test_group_on_pp_stage_keeps_the_whole_groups_specs(stage_layers):
-    """A PP stage holding none or only some of a group's layers answers what
-    the whole group holds."""
-    global_groups = [
-        KVCacheGroup.from_layers(
-            {
-                "mixed_mla": full_layer(new_mla_spec()),
-                "mixed_attn": full_layer(new_kv_cache_spec()),
-            }
-        ),
-        new_kv_cache_group(["mla"], new_mla_spec()),
-        new_kv_cache_group(["attn1", "attn2"], new_kv_cache_spec()),
-        new_kv_cache_group(["attn3"], new_kv_cache_spec(num_kv_heads=4)),
-        new_kv_cache_group(["mamba"], new_mamba_spec()),
-    ]
-    projected = kv_cache_planning._project_kv_cache_groups_to_worker(
-        global_groups, dict.fromkeys(stage_layers, full_layer(new_kv_cache_spec()))
-    )
-
-    def kinds(groups):
-        return [get_kv_cache_kind(g.manager_config, g.distinct_specs) for g in groups]
-
-    assert [g.layer_names for g in projected] == [
-        [name for name in g.layer_names if name in stage_layers] for g in global_groups
-    ]
-    assert [g.distinct_specs for g in projected] == [
-        g.distinct_specs for g in global_groups
-    ]
-    assert kinds(projected) == kinds(global_groups)
-    assert [g.uses_slot_mapping for g in projected] == [
-        g.uses_slot_mapping for g in global_groups
-    ]
-    assert prefix_lookup_groups(projected) == prefix_lookup_groups(global_groups)
+    assert kv_cache_configs[0].whole_model.has_mamba_layers
 
 
 def test_kv_cache_config_skips_uniform_group_owned_by_other_pp_stage():
