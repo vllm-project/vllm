@@ -5679,8 +5679,10 @@ dependencies = [
  "futures",
  "half",
  "image",
+ "indexmap 2.13.0",
  "itertools 0.14.0",
  "llm-multimodal",
+ "memchr",
  "minijinja",
  "minijinja-contrib",
  "ndarray",
@@ -5727,6 +5729,7 @@ dependencies = [
  "itertools 0.14.0",
  "mimalloc",
  "native-tls",
+ "reqwest 0.12.28",
  "rlimit",
  "serde",
  "serde_json",
@@ -5744,9 +5747,11 @@ dependencies = [
  "vllm-engine-core-client",
  "vllm-managed-engine",
  "vllm-mm-cache",
+ "vllm-remote-llm",
  "vllm-server",
  "vllm-text",
  "vllm-tracing",
+ "zeromq",
 ]
 
 [[package]]
@@ -5917,6 +5922,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "vllm-remote-llm"
+version = "0.1.0"
+dependencies = [
+ "asynk-strim-attr",
+ "futures",
+ "prost-types",
+ "serde_json",
+ "thiserror-ext",
+ "tokio",
+ "tokio-util",
+ "tonic",
+ "tonic-health",
+ "uuid",
+ "vllm-engine-core-client",
+ "vllm-llm",
+ "vllm-proto",
+]
+
+[[package]]
 name = "vllm-server"
 version = "0.1.0"
 dependencies = [
@@ -5979,6 +6003,7 @@ dependencies = [
  "vllm-proto",
  "vllm-text",
  "vllm-tokenizer",
+ "vllm-tracing",
  "zeromq",
 ]
 
