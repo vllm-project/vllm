@@ -319,7 +319,7 @@ def _requantized_on_cdna4(layer: "DeepseekV4DecoderLayer") -> str | None:
     linears = [] if sh is None else [sh.gate_up_proj, sh.down_proj]
     linears += [getattr(layer.attn, n) for n in ATTN_LINEARS_942]
     for linear in linears:
-        if getattr(linear.quant_method, "requantization_source", None):
+        if getattr(linear.quant_method, "requantization_source", None) is not None:
             return (
                 f"needs the checkpoint's MXFP8 {linear.prefix} on CDNA4, where "
                 "online quantization is slower. Drop --quantization-config or "

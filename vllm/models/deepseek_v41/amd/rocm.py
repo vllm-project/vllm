@@ -694,10 +694,10 @@ class DeepseekV41ROCMAiterSparseSWABackend(DeepseekSparseSWABackend):
 def _refuse_requantized_wo_a(wo_a: torch.nn.Module) -> None:
     # Only CDNA3 keeps wo_a on the checkpoint's method; the other wo_a paths
     # read its MXFP8 block scales.
-    if getattr(wo_a.quant_method, "requantization_source", None):
+    if getattr(wo_a.quant_method, "requantization_source", None) is not None:
         raise ValueError(
             f"Online quantization of {wo_a.prefix} is only supported on CDNA3; "
-            "on CDNA4 it is slower than the checkpoint's MXFP8 kernels. "
+            "it is slower on CDNA4 and untested on other GPUs. "
             "Drop --quantization-config."
         )
 
