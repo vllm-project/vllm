@@ -23,11 +23,6 @@ Many classification models support both (sequence) classification and token clas
 
 ### Named Entity Recognition (NER)
 
-The [Transformers modeling backend](../supported_models.md#transformers) can run
-DistilBERT and ModernBERT token-classification checkpoints with their trained
-Hugging Face heads. Choose `model_impl="transformers"` to use that backend when a
-native vLLM implementation is also available.
-
 For implementation examples, see:
 
 Offline: [examples/pooling/token_classify/ner_offline.py](../../../examples/pooling/token_classify/ner_offline.py)
