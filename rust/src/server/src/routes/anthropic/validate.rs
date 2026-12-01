@@ -7,7 +7,6 @@ use super::types::{
     ContextEdit, ContextManagementInput, MessagesInput, MessagesRequest, ThinkingConfig,
 };
 use crate::error::{ApiError, bail_invalid_request};
-use crate::lora::LoraModelResolution;
 
 pub(super) fn validate_messages_request(request: &MessagesRequest) -> Result<(), ApiError> {
     if let Some(ThinkingConfig::Enabled { budget_tokens, .. }) = &request.input.thinking
@@ -38,15 +37,11 @@ fn reject_unsupported_fields(request: &MessagesRequest) -> Result<(), ApiError> 
     Ok(())
 }
 
-pub(super) fn validate_messages_input(
-    input: &MessagesInput,
-    model: &LoraModelResolution,
-) -> Result<(), ApiError> {
+pub(super) fn validate_messages_input(input: &MessagesInput) -> Result<(), ApiError> {
     validate_context_edits(input.context_management.as_ref())?;
     if input.model.is_empty() {
         bail_invalid_request!(param = "model", "model must be non-empty");
     }
-    model.model_names.check(Some(&input.model))?;
     if let Some(ThinkingConfig::Enabled { budget_tokens, .. }) = &input.thinking
         && *budget_tokens < 1024
     {
