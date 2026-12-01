@@ -554,14 +554,30 @@ def test_kvcr_tier_serves_primary_pin_request(
     assert list(tier.get_finished_jobs()) == [JobResult(11, True)]
 
 
-def test_kvcr_telemetry_is_opt_in_and_namespaced_at_vllm_boundary(monkeypatch):
+@pytest.mark.parametrize(
+    ("metric_name", "labelnames", "labels", "value"),
+    [
+        ("kvcr_transfer_blocks", ("operation",), ("remote_deliver",), 2),
+        (
+            "kvcr_unserved_blocks",
+            ("scope", "reason"),
+            ("remote_deliver", "not_resident"),
+            128,
+        ),
+    ],
+    ids=["transfer-blocks", "unserved-blocks"],
+)
+def test_kvcr_telemetry_is_opt_in_and_namespaced_at_vllm_boundary(
+    monkeypatch, metric_name, labelnames, labels, value
+):
     """Keep telemetry opt-in and namespace metrics only at the vLLM boundary."""
     assert KVCRSecondaryTierManager.build_metric_definitions({}) == {}
     definitions = KVCRSecondaryTierManager.build_metric_definitions(
         {"enable_telemetry": True}
     )
     assert "vllm:kvcr_duration_seconds" in definitions
-    assert "vllm:kvcr_transfer_blocks" in definitions
+    namespaced_name = f"vllm:{metric_name}"
+    assert definitions[namespaced_name].labelnames == labelnames
 
     kvcr = RecordingKVCR()
     tier = _make_tier(monkeypatch, kvcr, enable_telemetry=True)
@@ -569,51 +585,13 @@ def test_kvcr_telemetry_is_opt_in_and_namespaced_at_vllm_boundary(monkeypatch):
     assert bindings is not None
     assert bindings.stats_factory is not None
     stats = bindings.stats_factory()
-    stats.increase_counter(
-        "kvcr_transfer_blocks",
-        2,
-        ("remote_deliver",),
-    )
+    stats.increase_counter(metric_name, value, labels)
     kvcr.stats = stats
 
     returned = tier.get_stats()
 
     assert returned is stats
-    assert returned.reduce() == {"vllm:kvcr_transfer_blocks:('remote_deliver',)": 2}
-
-
-def test_kvcr_unserved_blocks_metric_is_defined(monkeypatch):
-    """Every metric KVCR reports needs a definition at the vLLM boundary.
-
-    KVCR counts blocks a remote operation could not serve as
-    kvcr_unserved_blocks{scope, reason}. Without a definition, the Prometheus
-    logger's observe() fails on the first undelivered block.
-    """
-    definitions = KVCRSecondaryTierManager.build_metric_definitions(
-        {"enable_telemetry": True}
-    )
-    unserved = definitions["vllm:kvcr_unserved_blocks"]
-    assert unserved.labelnames == ("scope", "reason")
-
-    kvcr = RecordingKVCR()
-    tier = _make_tier(monkeypatch, kvcr, enable_telemetry=True)
-    bindings = kvcr.constructor_bindings
-    assert bindings is not None
-    assert bindings.stats_factory is not None
-    stats = bindings.stats_factory()
-    stats.increase_counter(
-        "kvcr_unserved_blocks",
-        128,
-        ("remote_deliver", "not_resident"),
-    )
-    kvcr.stats = stats
-
-    reported = tier.get_stats()
-
-    assert reported is stats
-    assert reported.reduce() == {
-        "vllm:kvcr_unserved_blocks:('remote_deliver', 'not_resident')": 128
-    }
+    assert returned.reduce() == {f"{namespaced_name}:{labels}": value}
 
 
 @pytest.mark.parametrize(
