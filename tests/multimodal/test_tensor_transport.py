@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Tests for client-processed multimodal tensors loaded from S3."""
+"""Tests for client-processed multimodal tensors loaded from S3 and Azure Blob."""
 
 import asyncio
 import gc
@@ -18,18 +18,13 @@ from safetensors.torch import save as save_safetensors
 from vllm.config.mm_tensor_refs import MMTensorRefsConfig
 from vllm.exceptions import RetryableRequestError
 from vllm.multimodal import azure_transport, s3_transport
-from vllm.multimodal.azure_transport import (
-    AzureBlobMMReader,
-    AzureBlobMMReference,
-)
-from vllm.multimodal.s3_transport import (
-    S3MMReader,
-    S3MMReference,
-)
+from vllm.multimodal.azure_transport import AzureBlobMMReader, AzureBlobMMReference
+from vllm.multimodal.s3_transport import S3MMReader, S3MMReference
 from vllm.multimodal.tensor_transport import (
     MMTensorMemoryBudget,
     MMTensorTransportError,
     MultiStoreMMReader,
+    ObjectStorageMMReference,
     ReleasingStream,
     run_in_read_slot,
     validate_mm_tensor_request_size,
@@ -39,6 +34,7 @@ from vllm.utils.import_utils import PlaceholderModule
 pytestmark = pytest.mark.cpu_test
 
 URI = "s3://tensor-bucket/tenant/mm/request/image-0"
+AZURE_URI = "az://tensor-container/tenant/mm/request/image-0"
 
 
 class FakeBody(io.BytesIO):
@@ -70,6 +66,61 @@ class FakeS3Client:
         return {"Body": self.body, "ContentLength": self.content_length}
 
 
+class FakeAzureStream:
+    def __init__(self, payload: bytes, size: int | None):
+        self._payload = payload
+        self.properties = type("_Props", (), {"size": size})()
+        self.closed = False
+
+    def chunks(self):
+        step = max(1, len(self._payload) // 2)
+        for i in range(0, len(self._payload), step):
+            yield self._payload[i : i + step]
+
+    def close(self):
+        self.closed = True
+
+
+class FakeAzureBlobServiceClient:
+    def __init__(
+        self,
+        payload: bytes | None,
+        content_length: int | None = None,
+        error: Exception | None = None,
+    ):
+        self.stream = (
+            None if payload is None else FakeAzureStream(payload, content_length)
+        )
+        self.error = error
+        self.calls: list[dict[str, str]] = []
+        self.download_kwargs: list[dict[str, int | None]] = []
+
+    def get_blob_client(self, *, container: str, blob: str):
+        self.calls.append({"container": container, "blob": blob})
+        parent = self
+
+        class _BlobClient:
+            def download_blob(
+                self,
+                *,
+                offset: int | None = None,
+                length: int | None = None,
+                max_concurrency: int = 1,
+            ):
+                parent.download_kwargs.append(
+                    {
+                        "offset": offset,
+                        "length": length,
+                        "max_concurrency": max_concurrency,
+                    }
+                )
+                if parent.error is not None:
+                    raise parent.error
+                return parent.stream
+
+        return _BlobClient()
+
+
 def _tensors() -> dict[str, torch.Tensor]:
     return {
         "pixel_values": torch.arange(12, dtype=torch.float32).reshape(3, 4),
@@ -83,9 +134,12 @@ def _reference(
     uri: str = URI,
     nbytes: int | None = None,
     digest: str | None = None,
-) -> S3MMReference:
-    return S3MMReference(
-        uri=uri,
+    store: str = "s3",
+) -> ObjectStorageMMReference:
+    cls = S3MMReference if store == "s3" else AzureBlobMMReference
+    default_uri = URI if store == "s3" else AZURE_URI
+    return cls(
+        uri=default_uri if uri is URI and store == "az" else uri,
         format="safetensors-v1",
         nbytes=len(payload) if nbytes is None else nbytes,
         digest=hashlib.sha256(payload).hexdigest() if digest is None else digest,
@@ -98,42 +152,83 @@ CONFIG = MMTensorRefsConfig(
     max_request_bytes=3 * 1024**2,
     max_reserved_bytes=6 * 1024**2,
 )
+AZURE_CONFIG = MMTensorRefsConfig(
+    azure_allowed_uri_prefix="az://tensor-container/tenant/mm",
+    max_object_bytes=1024**2,
+    max_request_bytes=3 * 1024**2,
+    max_reserved_bytes=6 * 1024**2,
+)
 
 
-def _reader(client=None, config=CONFIG) -> S3MMReader:
-    return S3MMReader(config, object() if client is None else client)
+def _reader(client=None, config=None, store: str = "s3"):
+    if store == "s3":
+        return S3MMReader(config or CONFIG, object() if client is None else client)
+    return AzureBlobMMReader(
+        config or AZURE_CONFIG, object() if client is None else client
+    )
 
 
-def test_reader_reads_at_most_declared_size_and_decodes():
+def _http_error(store: str, status: int) -> Exception:
+    if store == "s3":
+        code = "NoSuchKey" if status == 404 else "SlowDown"
+        return ClientError(
+            {"Error": {"Code": code}, "ResponseMetadata": {"HTTPStatusCode": status}},
+            "GetObject",
+        )
+    err = HttpResponseError(message=f"HTTP {status}")
+    err.status_code = status
+    return err
+
+
+def _fake_client(store: str, payload=None, content_length=None, error=None):
+    cls = FakeS3Client if store == "s3" else FakeAzureBlobServiceClient
+    return cls(payload, content_length=content_length, error=error)
+
+
+@pytest.mark.parametrize("store", ["s3", "az"])
+def test_reader_reads_at_most_declared_size_and_decodes(store):
     expected = _tensors()
     payload = save_safetensors(expected)
-    client = FakeS3Client(payload, content_length=len(payload))
+    client = _fake_client(store, payload, content_length=len(payload))
 
-    tensors = _reader(client).read(_reference(payload))
+    tensors = _reader(client, store=store).read(_reference(payload, store=store))
 
-    assert client.calls == [
-        {"Bucket": "tensor-bucket", "Key": "tenant/mm/request/image-0"}
-    ]
-    assert client.body is not None
-    assert client.body.read_sizes == [len(payload) + 1]
-    assert client.body.closed
+    if store == "s3":
+        assert client.calls == [
+            {"Bucket": "tensor-bucket", "Key": "tenant/mm/request/image-0"}
+        ]
+        assert client.body is not None and client.body.read_sizes == [len(payload) + 1]
+        assert client.body.closed
+    else:
+        assert client.calls == [
+            {"container": "tensor-container", "blob": "tenant/mm/request/image-0"}
+        ]
+        assert client.download_kwargs == [
+            {"offset": 0, "length": len(payload) + 1, "max_concurrency": 1}
+        ]
+        assert client.stream is not None and client.stream.closed
     assert tensors.keys() == expected.keys()
     assert all(torch.equal(tensors[k], v) for k, v in expected.items())
 
 
+@pytest.mark.parametrize("store", ["s3", "az"])
 @pytest.mark.parametrize(
-    "uri",
+    "uri_template",
     [
-        "s3://other-bucket/tenant/mm/request/image-0",
-        "s3://tensor-bucket/other/request/image-0",
-        "s3://tensor-bucket/tenant/mm-elsewhere/image-0",
-        "s3://tensor-bucket/tenant/mm/../other/image-0",
-        "https://tensor-bucket/tenant/mm/request/image-0",
+        "{scheme}://other-bucket/tenant/mm/request/image-0",
+        "{scheme}://{root}/other/request/image-0",
+        "{scheme}://{root}/tenant/mm-elsewhere/image-0",
+        "{scheme}://{root}/tenant/mm/../other/image-0",
+        "https://{root}/tenant/mm/request/image-0",
     ],
 )
-def test_reference_outside_allowed_prefix_is_rejected(uri):
-    with pytest.raises(ValueError, match="configured prefix|Invalid S3 URI"):
-        _reader().validate(_reference(b"x", uri=uri))
+def test_reference_outside_allowed_prefix_is_rejected(store, uri_template):
+    root = "tensor-bucket" if store == "s3" else "tensor-container"
+    uri = uri_template.format(scheme=store, root=root)
+    with pytest.raises(
+        ValueError, match="configured prefix|Invalid S3 URI|Invalid Azure Blob URI"
+    ):
+        _reader(store=store).validate(_reference(b"x", uri=uri, store=store))
 
 
 @pytest.mark.parametrize(
@@ -156,13 +251,14 @@ def test_config_rejects_bad_settings(fields, match):
         MMTensorRefsConfig(**fields)
 
 
-def test_bucket_only_prefix_allows_any_key():
-    config = MMTensorRefsConfig(s3_allowed_uri_prefix="s3://tensor-bucket")
-
-    assert _reader(config=config).validate(_reference(b"x", uri=URI)) == (
-        "tensor-bucket",
-        "tenant/mm/request/image-0",
-    )
+@pytest.mark.parametrize("store", ["s3", "az"])
+def test_bucket_only_prefix_allows_any_key(store):
+    root = "tensor-bucket" if store == "s3" else "tensor-container"
+    key = "s3_allowed_uri_prefix" if store == "s3" else "azure_allowed_uri_prefix"
+    config = MMTensorRefsConfig(**{key: f"{store}://{root}"})
+    assert _reader(config=config, store=store).validate(
+        _reference(b"x", store=store)
+    ) == (root, "tenant/mm/request/image-0")
 
 
 def test_reference_over_size_limit_is_rejected():
@@ -170,27 +266,22 @@ def test_reference_over_size_limit_is_rejected():
         _reader().validate(_reference(b"x", nbytes=1024**2 + 1))
 
 
+@pytest.mark.parametrize("store", ["s3", "az"])
 @pytest.mark.parametrize(
-    ("status", "code", "expected"),
+    ("status", "expected"),
     [
-        (404, "NoSuchKey", MMTensorTransportError),
-        (503, "SlowDown", RetryableRequestError),
+        (404, MMTensorTransportError),
+        (503, RetryableRequestError),
+        (429, RetryableRequestError),
     ],
 )
-def test_reader_maps_store_errors_by_status(status, code, expected):
-    error = ClientError(
-        {"Error": {"Code": code}, "ResponseMetadata": {"HTTPStatusCode": status}},
-        "GetObject",
-    )
-    reader = _reader(FakeS3Client(None, error=error))
-
+def test_reader_maps_store_errors_by_status(store, status, expected):
+    client = _fake_client(store, error=_http_error(store, status))
     with pytest.raises(expected, match="Could not load"):
-        reader.read(_reference(b"x"))
+        _reader(client, store=store).read(_reference(b"x", store=store))
 
 
-UNAVAILABLE = f"Could not load multimodal tensor object '{URI}'"
-
-
+@pytest.mark.parametrize("store", ["s3", "az"])
 @pytest.mark.parametrize(
     ("served", "content_length", "digest"),
     [
@@ -202,40 +293,56 @@ UNAVAILABLE = f"Could not load multimodal tensor object '{URI}'"
         ("payload", "declared", "0" * 64),
     ],
 )
-def test_reader_errors_dont_reveal_the_object(served, content_length, digest):
+def test_reader_errors_dont_reveal_the_object(store, served, content_length, digest):
     """Missing and mismatched objects fail alike, without their size or status."""
     payload = save_safetensors(_tensors())
     body = {"payload": payload, "short": payload[:-1], "long": payload + b"x"}
     if served == "missing":
-        error = ClientError(
-            {
-                "Error": {"Code": "NoSuchKey"},
-                "ResponseMetadata": {"HTTPStatusCode": 404},
-            },
-            "GetObject",
-        )
-        client = FakeS3Client(None, error=error)
+        client = _fake_client(store, error=_http_error(store, 404))
     else:
         length = len(payload) if content_length == "declared" else content_length
-        client = FakeS3Client(body[served], content_length=length)
+        client = _fake_client(store, body[served], content_length=length)
 
+    ref = _reference(payload, digest=digest, store=store)
     with pytest.raises(MMTensorTransportError) as excinfo:
-        _reader(client).read(_reference(payload, digest=digest))
+        _reader(client, store=store).read(ref)
 
-    assert str(excinfo.value) == UNAVAILABLE
-    if client.body is not None:
-        assert client.body.closed
+    assert str(excinfo.value) == f"Could not load multimodal tensor object '{ref.uri}'"
+    handle = client.body if store == "s3" else client.stream
+    if handle is not None:
+        assert handle.closed
 
 
-def test_reader_without_boto3_fails_at_startup_not_per_request(monkeypatch):
-    """Without boto3, a bad reference is still a 400; only the client needs it."""
-    monkeypatch.setattr(s3_transport, "boto3", PlaceholderModule("boto3_missing"))
-    monkeypatch.setattr(s3_transport, "botocore", PlaceholderModule("botocore_missing"))
+@pytest.mark.parametrize("store", ["s3", "az"])
+def test_reader_without_sdk_fails_at_startup_not_per_request(store, monkeypatch):
+    """Without optional SDKs, a bad reference is still 400; only client init fails."""
+    if store == "s3":
+        monkeypatch.setattr(s3_transport, "boto3", PlaceholderModule("boto3_missing"))
+        monkeypatch.setattr(
+            s3_transport, "botocore", PlaceholderModule("botocore_missing")
+        )
+        bad_uri, cls, cfg = "s3://other-bucket/k", S3MMReader, CONFIG
+    else:
+        monkeypatch.setattr(
+            azure_transport,
+            "RequestsTransport",
+            PlaceholderModule("azure_core_missing").placeholder_attr(
+                "RequestsTransport"
+            ),
+        )
+        monkeypatch.setattr(
+            azure_transport,
+            "BlobServiceClient",
+            PlaceholderModule("azure_blob_missing").placeholder_attr(
+                "BlobServiceClient"
+            ),
+        )
+        bad_uri, cls, cfg = "az://other-container/k", AzureBlobMMReader, AZURE_CONFIG
 
     with pytest.raises(ValueError, match="configured prefix"):
-        _reader().read(_reference(b"x", uri="s3://other-bucket/k"))
+        _reader(store=store).read(_reference(b"x", uri=bad_uri, store=store))
     with pytest.raises(ImportError):
-        S3MMReader(CONFIG)
+        cls(cfg)
 
 
 @pytest.mark.parametrize(
@@ -250,6 +357,23 @@ def test_reader_rejects_bad_payload(payload, match):
 
     with pytest.raises(MMTensorTransportError, match=match):
         _reader(client).read(_reference(payload))
+
+
+def test_multi_store_reader_dispatches_and_rejects_unconfigured_schemes():
+    expected = _tensors()
+    payload = save_safetensors(expected)
+    s3_client = FakeS3Client(payload, content_length=len(payload))
+    az_client = FakeAzureBlobServiceClient(payload, content_length=len(payload))
+
+    router = MultiStoreMMReader(
+        {"s3": _reader(s3_client, store="s3"), "az": _reader(az_client, store="az")}
+    )
+    assert router.read(_reference(payload, store="s3")).keys() == expected.keys()
+    assert router.read(_reference(payload, store="az")).keys() == expected.keys()
+
+    azure_only = MultiStoreMMReader({"az": _reader(az_client, store="az")})
+    with pytest.raises(ValueError, match="Unsupported multimodal tensor URI scheme"):
+        azure_only.validate(_reference(payload, store="s3"))
 
 
 def test_request_size_limit_counts_every_reference():
@@ -386,214 +510,3 @@ async def test_reads_run_on_the_given_executor():
             executor=executor,
         )
     assert name.startswith("test-read")
-
-
-# ---------------------------------------------------------------------------
-# Azure Blob Storage transport and multi-store dispatch tests
-# ---------------------------------------------------------------------------
-
-AZURE_URI = "az://tensor-container/tenant/mm/request/image-0"
-AZURE_UNAVAILABLE = f"Could not load multimodal tensor object '{AZURE_URI}'"
-AZURE_CONFIG = MMTensorRefsConfig(
-    azure_allowed_uri_prefix="az://tensor-container/tenant/mm",
-    max_object_bytes=1024**2,
-    max_request_bytes=3 * 1024**2,
-    max_reserved_bytes=6 * 1024**2,
-)
-
-
-class FakeAzureStream:
-    def __init__(self, payload: bytes, size: int | None):
-        self._payload = payload
-        self.properties = type("_Props", (), {"size": size})()
-        self.closed = False
-
-    def chunks(self):
-        step = max(1, len(self._payload) // 2)
-        for i in range(0, len(self._payload), step):
-            yield self._payload[i : i + step]
-
-    def close(self):
-        self.closed = True
-
-
-class FakeAzureBlobServiceClient:
-    def __init__(
-        self,
-        payload: bytes | None,
-        content_length: int | None = None,
-        error: Exception | None = None,
-    ):
-        self.stream = (
-            None if payload is None else FakeAzureStream(payload, content_length)
-        )
-        self.error = error
-        self.calls: list[dict[str, str]] = []
-        self.download_kwargs: list[dict[str, int | None]] = []
-
-    def get_blob_client(self, *, container: str, blob: str):
-        self.calls.append({"container": container, "blob": blob})
-        parent = self
-
-        class _BlobClient:
-            def download_blob(
-                self,
-                *,
-                offset: int | None = None,
-                length: int | None = None,
-                max_concurrency: int = 1,
-            ):
-                parent.download_kwargs.append(
-                    {
-                        "offset": offset,
-                        "length": length,
-                        "max_concurrency": max_concurrency,
-                    }
-                )
-                if parent.error is not None:
-                    raise parent.error
-                return parent.stream
-
-        return _BlobClient()
-
-
-def _azure_reference(
-    payload: bytes,
-    *,
-    uri: str = AZURE_URI,
-    nbytes: int | None = None,
-    digest: str | None = None,
-) -> AzureBlobMMReference:
-    return AzureBlobMMReference(
-        uri=uri,
-        format="safetensors-v1",
-        nbytes=len(payload) if nbytes is None else nbytes,
-        digest=hashlib.sha256(payload).hexdigest() if digest is None else digest,
-    )
-
-
-def _azure_reader(client=None, config=AZURE_CONFIG) -> AzureBlobMMReader:
-    return AzureBlobMMReader(config, object() if client is None else client)
-
-
-def test_azure_reader_reads_and_decodes():
-    expected = _tensors()
-    payload = save_safetensors(expected)
-    client = FakeAzureBlobServiceClient(payload, content_length=len(payload))
-
-    tensors = _azure_reader(client).read(_azure_reference(payload))
-
-    assert client.calls == [
-        {"container": "tensor-container", "blob": "tenant/mm/request/image-0"}
-    ]
-    assert client.download_kwargs == [
-        {"offset": 0, "length": len(payload) + 1, "max_concurrency": 1}
-    ]
-    assert client.stream is not None and client.stream.closed
-    assert tensors.keys() == expected.keys()
-    assert all(torch.equal(tensors[k], v) for k, v in expected.items())
-
-    # Container-only prefix allows any blob in that container.
-    container_only = MMTensorRefsConfig(
-        azure_allowed_uri_prefix="az://tensor-container"
-    )
-    assert _azure_reader(config=container_only).validate(_azure_reference(b"x")) == (
-        "tensor-container",
-        "tenant/mm/request/image-0",
-    )
-
-
-@pytest.mark.parametrize(
-    "uri",
-    [
-        "az://other-container/tenant/mm/request/image-0",
-        "az://tensor-container/other/request/image-0",
-        "az://tensor-container/tenant/mm-elsewhere/image-0",
-        "az://tensor-container/tenant/mm/../other/image-0",
-        "s3://tensor-container/tenant/mm/request/image-0",
-    ],
-)
-def test_azure_reference_outside_allowed_prefix_is_rejected(uri):
-    with pytest.raises(ValueError, match="configured prefix|Invalid Azure Blob URI"):
-        _azure_reader().validate(_azure_reference(b"x", uri=uri))
-
-
-@pytest.mark.parametrize(
-    ("status", "expected"),
-    [
-        (404, MMTensorTransportError),
-        (503, RetryableRequestError),
-        (429, RetryableRequestError),
-    ],
-)
-def test_azure_reader_maps_http_errors_by_status(status, expected):
-    error = HttpResponseError(message=f"HTTP {status}")
-    error.status_code = status
-    with pytest.raises(expected, match="Could not load"):
-        _azure_reader(FakeAzureBlobServiceClient(None, error=error)).read(
-            _azure_reference(b"x")
-        )
-
-
-@pytest.mark.parametrize(
-    ("served", "content_length", "digest"),
-    [
-        ("missing", None, None),
-        ("payload", None, None),
-        ("payload", 1, None),
-        ("short", "declared", None),
-        ("long", "declared", None),
-        ("payload", "declared", "0" * 64),
-    ],
-)
-def test_azure_reader_errors_dont_reveal_the_blob(served, content_length, digest):
-    payload = save_safetensors(_tensors())
-    body = {"payload": payload, "short": payload[:-1], "long": payload + b"x"}
-    if served == "missing":
-        error = HttpResponseError(message="BlobNotFound")
-        error.status_code = 404
-        client = FakeAzureBlobServiceClient(None, error=error)
-    else:
-        length = len(payload) if content_length == "declared" else content_length
-        client = FakeAzureBlobServiceClient(body[served], content_length=length)
-
-    with pytest.raises(MMTensorTransportError) as excinfo:
-        _azure_reader(client).read(_azure_reference(payload, digest=digest))
-
-    assert str(excinfo.value) == AZURE_UNAVAILABLE
-    if client.stream is not None:
-        assert client.stream.closed
-
-
-def test_azure_reader_without_sdk_fails_at_startup_not_per_request(monkeypatch):
-    monkeypatch.setattr(
-        azure_transport,
-        "RequestsTransport",
-        PlaceholderModule("azure_core_missing").placeholder_attr("RequestsTransport"),
-    )
-    monkeypatch.setattr(
-        azure_transport,
-        "BlobServiceClient",
-        PlaceholderModule("azure_blob_missing").placeholder_attr("BlobServiceClient"),
-    )
-    with pytest.raises(ValueError, match="configured prefix"):
-        _azure_reader().read(_azure_reference(b"x", uri="az://other-container/k"))
-    with pytest.raises(ImportError):
-        AzureBlobMMReader(AZURE_CONFIG)
-
-
-def test_multi_store_reader_dispatches_and_rejects_unconfigured_schemes():
-    expected = _tensors()
-    payload = save_safetensors(expected)
-    s3_client = FakeS3Client(payload, content_length=len(payload))
-    az_client = FakeAzureBlobServiceClient(payload, content_length=len(payload))
-
-    router = MultiStoreMMReader(
-        {"s3": _reader(s3_client), "az": _azure_reader(az_client)}
-    )
-    assert router.read(_reference(payload)).keys() == expected.keys()
-    assert router.read(_azure_reference(payload)).keys() == expected.keys()
-
-    azure_only = MultiStoreMMReader({"az": _azure_reader(az_client)})
-    with pytest.raises(ValueError, match="Unsupported multimodal tensor URI scheme"):
-        azure_only.validate(_reference(payload))
