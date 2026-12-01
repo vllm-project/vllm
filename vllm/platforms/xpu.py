@@ -150,6 +150,7 @@ class XPUPlatform(Platform):
         "gpt_oss_mxfp4",
         "modelopt",
         "modelopt_mxfp8",
+        "modelopt_mixed",
         "compressed-tensors",
     ]
 

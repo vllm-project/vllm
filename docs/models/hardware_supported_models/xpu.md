@@ -67,6 +67,19 @@ Note: Online FP8 = [Online Quantization](https://docs.vllm.ai/en/latest/features
 Qwen3.5 models on XPU use eager execution. MoE decode fusion is opt-in; see the
 [configuration and supported deployments](https://github.com/vllm-project/vllm/blob/main/vllm/models/qwen3_5/xpu/specialized_decode/README.md).
 
+Mistral Large 4 text generation, including DSpark speculative decoding, is
+experimental on XPU. It has been validated on truncated checkpoints of
+`mistralai/Mistral-Large-4-1T-A52B` (FP8), `mistralai/Mistral-Large-4-1T-A52B-NVFP4`
+(NVFP4 experts run on a W4A16 Triton kernel) and
+`RedHatAI/Mistral-Large-4-1T-A52B-MXFP4xFP8`. Known limitations:
+
+- the latent KV cache stays in bfloat16 (FP8 latent caches such as
+  `--kv-cache-dtype fp8_ds_mla` are not supported on XPU yet);
+- image inputs are not supported yet: the Pixtral vision encoder output differs
+  from CUDA on XPU;
+- DSpark with `RedHatAI/Mistral-Large-4-1T-A52B-MXFP4xFP8` is not supported
+  (its draft weights are quantized, the DSpark draft is built in bfloat16).
+
 ### Embedding and Reranker Language Models
 
 | Model                   | Architecture                   | Dtype           |
