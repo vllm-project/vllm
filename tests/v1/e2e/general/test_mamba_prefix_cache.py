@@ -63,6 +63,10 @@ cur_step_action: StepAction | None = None
 step_actions: list[StepAction] = []
 
 
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or torch.accelerator.device_count() < 4,
+    reason="Requires 4 CUDA GPUs for TP4/DCP2.",
+)
 @create_new_process_for_each_test()
 def test_mamba_decode_common_boundary(monkeypatch: pytest.MonkeyPatch):
     """DCP decode retains a state reachable through full attention blocks;
@@ -107,7 +111,6 @@ def test_mamba_decode_common_boundary(monkeypatch: pytest.MonkeyPatch):
         assert processed + 64 < engine.llm_engine.model_config.max_model_len
         expected_hit = processed // alignment * alignment
         assert expected_hit < processed // mamba_block * mamba_block
-        print(f"{sizes=}, {mamba_block=}, {alignment=}, {processed=}, {expected_hit=}")
 
         seed = engine.get_tokenizer().encode(
             "A careful engineer checks the measurements before drawing a conclusion. "
