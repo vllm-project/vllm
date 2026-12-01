@@ -18,7 +18,7 @@ from transformers import (
 
 from vllm.transformers_utils.config import get_sentence_transformer_tokenizer_config
 
-from .protocol import TokenizerLike
+from .protocol import TokenizerLike, supports_prompt_offsets
 
 HfTokenizer: TypeAlias = PythonBackend | TokenizersBackend
 _T = TypeVar("_T", bound=TokenizerLike)
@@ -142,7 +142,7 @@ def hf_singleton_text_mismatch(
     """Rule out literal matches both with and without zero-width source slots."""
     if not _has_standard_hf_decode(tokenizer):
         return False
-    if callable(getattr(tokenizer, "decode_prompt_with_offsets", None)) or (
+    if supports_prompt_offsets(tokenizer) or (
         getattr(tokenizer.clean_up_tokenization, "__func__", None)
         is not TokenizersBackend.clean_up_tokenization
     ):

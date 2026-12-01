@@ -43,7 +43,7 @@ from vllm.tokenizers.detokenizer_utils import (
     decode_sentencepiece_with_offsets,
     decode_utf8_with_offsets,
 )
-from vllm.tokenizers.protocol import TokenizerLike
+from vllm.tokenizers.protocol import SupportsPromptOffsets, TokenizerLike
 
 if TYPE_CHECKING:
     import llguidance
@@ -228,7 +228,7 @@ def tekken_convert_tokens_to_string(
 _TEMPLATE_ONLY_KWARGS = ("cohere_format", "enable_thinking")
 
 
-class MistralTokenizer(TokenizerLike):
+class MistralTokenizer(TokenizerLike, SupportsPromptOffsets):
     IS_MISTRAL_TOKENIZER = True  # used by vllm.utils.mistral
 
     @classmethod
