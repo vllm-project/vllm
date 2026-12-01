@@ -117,7 +117,8 @@ class OffloadingParallelConfig:
 @dataclass(frozen=True, slots=True)
 class OffloadingConfig:
     groups: tuple[OffloadingGroupConfig, ...]
-    # KV bytes stored by one worker per block.
+    # KV bytes stored by one worker per block, for the pipeline stage with the
+    # largest blocks.
     worker_kv_bytes_per_block: int
     # Whether the scheduler emits KV cache events. When true,
     # the offloading backend should emit events as well.

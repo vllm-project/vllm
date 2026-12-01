@@ -2,13 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """KV-Cache Utilities."""
 
-import copy
 import hashlib
 import math
 import os
 import weakref
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -1174,7 +1173,8 @@ def get_max_concurrency_for_kv_cache_config(
 def generate_scheduler_kv_cache_config(
     kv_cache_configs: list[KVCacheConfig],
 ) -> KVCacheConfig:
-    """Generate the KV cache configuration for the scheduler."""
+    """Generate the KV cache configuration for the scheduler: its groups hold the
+    layers of every worker, and it has no tensors to allocate."""
     assert all(
         [cfg.num_blocks == kv_cache_configs[0].num_blocks for cfg in kv_cache_configs]
     )
@@ -1182,9 +1182,27 @@ def generate_scheduler_kv_cache_config(
         cfg.hisparse_host_num_blocks == kv_cache_configs[0].hisparse_host_num_blocks
         for cfg in kv_cache_configs
     )
-    # Worker configs share scheduler geometry and the resolved zeroing
-    # decision, so use an arbitrary one to initialize the scheduler.
-    cfg = copy.deepcopy(kv_cache_configs[0])
+    groups = [
+        replace(
+            group,
+            kv_cache_specs={
+                name: spec
+                for config in kv_cache_configs
+                for name, spec in config.kv_cache_groups[i].kv_cache_specs.items()
+            },
+            unprojected_specs=(),
+        )
+        for i, group in enumerate(kv_cache_configs[0].kv_cache_groups)
+    ]
+    # Worker configs share the remaining fields and the resolved zeroing
+    # decision, so take them from an arbitrary one.
+    cfg = replace(
+        kv_cache_configs[0],
+        kv_cache_tensors=[],
+        kv_cache_groups=groups,
+        kv_tp_replicas=math.gcd(*(c.kv_tp_replicas for c in kv_cache_configs)),
+    )
+    cfg.needs_kv_cache_zeroing = kv_cache_configs[0].needs_kv_cache_zeroing
     return cfg
 
 

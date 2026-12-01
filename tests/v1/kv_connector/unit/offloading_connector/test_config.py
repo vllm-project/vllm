@@ -39,6 +39,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheGroupRole,
     KVCacheLayerConfig,
     KVCacheSpec,
+    KVCacheStage,
     KVCacheTensor,
     MambaSpec,
     MLAAttentionSpec,
@@ -310,6 +311,19 @@ def _parallelism_agnostic(
     ).parallel.is_parallelism_agnostic
 
 
+def _scheduler_kv_cache_config(kv_cache_config: KVCacheConfig) -> KVCacheConfig:
+    """The scheduler's config for a single-stage worker, which the engine core
+    gives the stage's block size in bytes like every worker."""
+    kv_cache_config.pipeline_stages = (
+        KVCacheStage(
+            bytes_per_block=kv_cache_config.kv_cache_tensors[0].size
+            // kv_cache_config.num_blocks,
+            kv_cache_groups=tuple(kv_cache_config.kv_cache_groups),
+        ),
+    )
+    return generate_scheduler_kv_cache_config([kv_cache_config])
+
+
 def _replicated_layout(
     kv_cache_config: KVCacheConfig,
     *,
@@ -344,7 +358,7 @@ def _replicated_layout(
     # Scheduler and Worker offload config
     worker_offload_config = build_offloading_config(config, kv_cache_config)
     scheduler_offload_config = build_offloading_config(
-        config, generate_scheduler_kv_cache_config([kv_cache_config])
+        config, _scheduler_kv_cache_config(kv_cache_config)
     )
     # Verify that the Worker and Scheduler agree on replication.
     # and worker-bytes-per-block
@@ -497,6 +511,52 @@ def test_worker_kv_bytes_preserves_tensor_layout(packed: bool):
     assert offloading_config.worker_kv_bytes_per_block == 16
     assert offloading_config.parallel.world_size == 6
     assert offloading_config.cache.blocks_per_chunk == 2
+
+
+@pytest.mark.parametrize("stage_layers", [(3, 5), (5, 3)])
+def test_pipeline_stages_size_cpu_chunks_alike(stage_layers: tuple[int, int]):
+    """The scheduler and the workers of every PP stage reserve CPU space per
+    block for the stage with the largest blocks, so they agree on the number of
+    chunks and the row layout; that stage also bounds the per-worker bytes of a
+    synchronous load."""
+    spec = _full_attention_spec()
+    page = spec.page_size_bytes
+    num_blocks = 4
+    workers = []
+    for stage, num_layers in enumerate(stage_layers):
+        layers = [f"stage{stage}.layer{i}" for i in range(num_layers)]
+        tensor = KVCacheTensor(
+            size=num_layers * page * num_blocks,
+            layers=layers,
+            layer_stride=page * num_blocks,
+            block_stride=page,
+        )
+        workers.append(
+            KVCacheConfig(
+                num_blocks=num_blocks,
+                kv_cache_tensors=[tensor],
+                kv_cache_groups=[make_kv_cache_group(layers, spec)],
+            )
+        )
+    stages = tuple(
+        KVCacheStage(num_layers * page, tuple(cfg.kv_cache_groups))
+        for num_layers, cfg in zip(stage_layers, workers)
+    )
+    for cfg in workers:
+        cfg.pipeline_stages = stages
+    config = _make_vllm_config(
+        extra_config={"cpu_bytes_to_use": 1 << 30}, pipeline_parallel_size=2
+    )
+
+    for kv_cache_config in (generate_scheduler_kv_cache_config(workers), *workers):
+        offloading_config = build_offloading_config(config, kv_cache_config)
+        assert offloading_config.worker_kv_bytes_per_block == max(stage_layers) * page
+        offload_state = SchedulerOffloadConfig.from_spec(
+            MockOffloadingSpec(offloading_config), config, kv_cache_config
+        )
+        assert offload_state.kv_bytes_per_token == (
+            max(stage_layers) * page // spec.block_size
+        )
 
 
 def test_offloading_skips_scratch_group():
@@ -1278,7 +1338,7 @@ def test_canonical_mla_dsa_rows_are_tp_independent(tp_size, scheduler):
         kv_cache_groups=[uniform],
     )
     if scheduler:
-        kv_cache_config = generate_scheduler_kv_cache_config([kv_cache_config])
+        kv_cache_config = _scheduler_kv_cache_config(kv_cache_config)
     config = _make_vllm_config(
         tensor_parallel_size=tp_size,
         extra_config={"canonical_layout": True, "cpu_bytes_to_use": 196608 * 8},

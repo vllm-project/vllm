@@ -353,8 +353,10 @@ class EngineCore:
         kv_cache_configs = get_kv_cache_configs(
             vllm_config, layer_configs, available_gpu_memory, global_kv_cache_groups
         )
+        pipeline_stages = get_pipeline_stages(vllm_config, kv_cache_configs)
         for kv_cache_config in kv_cache_configs:
             kv_cache_config.kv_cache_layout = vllm_config.cache_config.kv_cache_layout
+            kv_cache_config.pipeline_stages = pipeline_stages
 
         # If auto-fit reduced max_model_len, sync the new value to workers.
         # This is needed because workers were spawned before memory profiling
@@ -396,14 +398,12 @@ class EngineCore:
             scheduler_block_size,
             hash_block_size,
         )
-        pipeline_stages = get_pipeline_stages(vllm_config, kv_cache_configs)
-        # The scheduler's config is a deep copy taken before these are resolved,
-        # so set them there too: the KV connector's scheduler side reads the same
-        # fields as its workers.
+        # The scheduler's config is built before these are resolved, so set them
+        # there too: the KV connector's scheduler side reads the same fields as
+        # its workers.
         for kv_cache_config in (*kv_cache_configs, scheduler_kv_cache_config):
             kv_cache_config.hash_block_size = hash_block_size
             kv_cache_config.cache_hit_alignment_tokens = cache_hit_alignment_tokens
-            kv_cache_config.pipeline_stages = pipeline_stages
 
         self.model_executor.initialize_from_config(kv_cache_configs)
         compilation_times = []

@@ -22,8 +22,12 @@ def num_offload_blocks(
     return max(1, capacity_bytes // largest)
 
 
-def gpu_total_bytes(gpu_config: KVCacheConfig) -> int:
+def gpu_bytes_per_block(gpu_config: KVCacheConfig) -> int:
+    """GPU KV cache bytes per block of the pipeline stage with the largest
+    blocks; without `pipeline_stages`, of this config's tensors."""
+    if gpu_config.pipeline_stages:
+        return max(stage.bytes_per_block for stage in gpu_config.pipeline_stages)
     assert len(gpu_config.kv_cache_tensors) > 0
     # Every KVCacheTensor describes placement within the same backing allocation,
     # so its size is the total GPU KV cache size.
-    return gpu_config.kv_cache_tensors[0].size
+    return gpu_config.kv_cache_tensors[0].size // gpu_config.num_blocks

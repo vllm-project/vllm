@@ -159,16 +159,22 @@ def build_offloading_config(
 
     worker_kv_bytes_per_block = 0
     kv_tp_replicas = kv_cache_config.kv_tp_replicas
+    stages = kv_cache_config.pipeline_stages
     if (
         kv_cache_config.hisparse_host_num_blocks is None
         and kv_cache_config.num_blocks > 0
-        and kv_cache_config.kv_cache_tensors
+        and (stages or kv_cache_config.kv_cache_tensors)
     ):
         # Scratch filtering must preserve the scheduler/worker allocation stride.
+        # The scheduler and every worker size CPU chunks by the pipeline stage
+        # with the largest blocks, so their chunk counts and row layouts match.
         # Every KVCacheTensor describes placement within the same backing allocation,
         # so its size is the total, not a per-tensor share.
-        total_gpu_kv_bytes = kv_cache_config.kv_cache_tensors[0].size
-        worker_kv_bytes_per_block = total_gpu_kv_bytes // kv_cache_config.num_blocks
+        worker_kv_bytes_per_block = (
+            max(stage.bytes_per_block for stage in stages)
+            if stages
+            else kv_cache_config.kv_cache_tensors[0].size // kv_cache_config.num_blocks
+        )
     elif kv_cache_config.num_blocks > 0:
         worker_kv_bytes_per_block = sum(
             group.page_size_bytes for _, group in selected_groups

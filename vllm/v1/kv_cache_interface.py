@@ -830,6 +830,8 @@ class KVCacheStage:
     bytes_per_block: int
     """Bytes one block takes in the device KV cache of each worker of the
     stage: the size the engine core plans that worker's `num_blocks` with."""
+    kv_cache_groups: tuple[KVCacheGroup, ...]
+    """The model's KV cache groups, holding only the layers of this stage."""
 
 
 @dataclass
@@ -839,10 +841,12 @@ class KVCacheConfig:
     num_blocks: int
     """The number of KV cache blocks"""
     kv_cache_tensors: list[KVCacheTensor]
-    """How should model runner initialize the KV cache tensors for each layer"""
+    """How should model runner initialize the KV cache tensors for each layer.
+    Empty for the scheduler, which allocates none."""
     kv_cache_groups: list[KVCacheGroup]
     """
-    The kv cache groups of the model.
+    The kv cache groups of the model, holding the layers of the worker's
+    pipeline stage, or every layer for the scheduler.
     For models with only one type of attention, there is only one group that
     contains all layers.
     For models with multiple types of attention, there will be multiple groups,
