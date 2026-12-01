@@ -3,12 +3,140 @@
 
 import pytest
 import torch
-from transformers import AutoModel
+from transformers import AutoConfig, AutoModel, AutoTokenizer
 
 from vllm import PoolingParams
 from vllm.config import PoolerConfig
 
 from ...utils import check_embeddings_close
+
+
+@pytest.mark.core_model
+@pytest.mark.parametrize(
+    "model_type,modes,shared,buckets,conv,device,dtype",
+    [
+        ("deberta", ["p2c", "c2p"], False, -1, 0, "cpu", torch.float32),
+        ("deberta-v2", None, False, -1, 0, "cpu", torch.float32),
+        ("deberta-v2", [], False, -1, 0, "cpu", torch.float32),
+        ("deberta-v2", ["c2p"], False, -1, 0, "cpu", torch.float32),
+        ("deberta-v2", ["p2c"], True, -1, 0, "cpu", torch.float32),
+        ("deberta-v2", ["c2p", "p2c"], False, -1, 0, "cpu", torch.float32),
+        ("deberta-v2", ["p2c", "c2p"], True, 8, 3, "cpu", torch.float32),
+        ("deberta-v2", ["p2c", "c2p"], True, 8, 0, "cpu", torch.float32),
+        *[
+            ("deberta-v2", ["p2c", "c2p"], True, 8, 0, "cuda", dtype)
+            for dtype in (torch.float32, torch.float16, torch.bfloat16)
+        ],
+    ],
+)
+@torch.inference_mode()
+def test_deberta_padded_encoder_matches_hf(
+    tmp_path, dist_init, model_type, modes, shared, buckets, conv, device, dtype
+):
+    from contextlib import nullcontext
+
+    from tests.models.test_utils import raise_if_cuda_sync
+    from vllm.config import ModelConfig, VllmConfig, set_current_vllm_config
+    from vllm.model_executor.model_loader.utils import process_weights_after_loading
+    from vllm.model_executor.models.transformers import TransformersPaddedEmbeddingModel
+
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA is required")
+    if dtype == torch.bfloat16 and torch.cuda.get_device_capability()[0] < 8:
+        pytest.skip("bfloat16 requires Ampere or newer")
+    torch.manual_seed(42)
+    config = AutoConfig.for_model(
+        model_type,
+        vocab_size=64,
+        hidden_size=32,
+        num_attention_heads=4,
+        num_hidden_layers=2,
+        intermediate_size=64,
+        max_position_embeddings=32,
+        position_biased_input=model_type == "deberta",
+        relative_attention=modes is not None,
+        pos_att_type=modes,
+        share_att_key=shared,
+        position_buckets=buckets,
+        conv_kernel_size=conv,
+        norm_rel_ebd="layer_norm" if buckets > 0 else "none",
+    )
+    reference = AutoModel.from_config(config).eval().to(device=device, dtype=dtype)
+    reference.save_pretrained(tmp_path)
+    model_config = ModelConfig(str(tmp_path), runner="pooling", dtype=dtype)
+    assert model_config.architecture == "TransformersPaddedEmbeddingModel"
+    vllm_config = VllmConfig(model_config=model_config)
+    lengths = torch.tensor([32, 3, 1])
+    # 36 real tokens fit, but not a single 3 x 32 padded batch.
+    vllm_config.scheduler_config.max_num_batched_tokens = 36
+    with set_current_vllm_config(vllm_config):
+        model = (
+            TransformersPaddedEmbeddingModel(vllm_config=vllm_config)
+            .eval()
+            .to(device=device, dtype=dtype)
+        )
+    model.load_weights(reference.state_dict().items())
+    process_weights_after_loading(model, model_config, torch.device(device))
+
+    ids = torch.randint(1, config.vocab_size, (3, 32), device=device)
+    mask = torch.arange(32, device=device) < lengths.to(device)[:, None]
+    positions = (mask.cumsum(1) - 1)[mask]
+    embeds = reference.get_input_embeddings()(ids)
+    embeds[0, 0, 0] = -1  # Distinguish supplied embeddings from an ID lookup.
+    for name, data in (("input_ids", ids), ("inputs_embeds", embeds)):
+        expected = reference(
+            **{name: data}, attention_mask=mask.long()
+        ).last_hidden_state[mask]
+        packed = data[mask]
+        padded = torch.cat([packed, torch.zeros_like(packed[:2])])
+        runner_positions = torch.nn.functional.pad(positions, (0, 2))
+        with raise_if_cuda_sync() if device == "cuda" else nullcontext():
+            hidden = model(
+                input_ids=padded if name == "input_ids" else None,
+                inputs_embeds=padded if name == "inputs_embeds" else None,
+                positions=runner_positions,
+                sequence_lengths_cpu=lengths,
+            )
+        atol = 1e-5 if device == "cpu" else 3e-2 if dtype == torch.bfloat16 else 3e-3
+        torch.testing.assert_close(hidden[:-2], expected, atol=atol, rtol=atol)
+        assert torch.count_nonzero(hidden[-2:]) == 0
+    if device == "cpu":
+        # CPU runners can reconstruct boundaries from positions alone.
+        solo = torch.cat(
+            [
+                reference(row[None, :n]).last_hidden_state[0]
+                for row, n in zip(ids, lengths.tolist(), strict=True)
+            ]
+        )
+        torch.testing.assert_close(
+            model(input_ids=ids[mask], positions=positions), solo
+        )
+
+
+@pytest.mark.core_model
+def test_deberta_embed_defaults_to_normalized_cls(vllm_runner):
+    checkpoint = "microsoft/deberta-v3-xsmall"
+    prompts = ["Barack Obama was born in Hawaii.", "Hello!"]
+    reference = AutoModel.from_pretrained(checkpoint, dtype=torch.float32).eval()
+    tokenizer = AutoTokenizer.from_pretrained(checkpoint)
+    with torch.inference_mode():
+        expected = torch.stack(
+            [
+                reference(**tokenizer(text, return_tensors="pt")).last_hidden_state[
+                    0, 0
+                ]
+                for text in prompts
+            ]
+        )
+    del reference
+    with vllm_runner(checkpoint, dtype="float32", max_model_len=32) as runner:
+        actual = runner.embed(prompts)
+    torch.testing.assert_close(
+        torch.tensor(actual),
+        torch.nn.functional.normalize(expected),
+        atol=1e-4,
+        rtol=1e-4,
+    )
 
 
 @pytest.mark.cpu_test

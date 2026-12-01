@@ -36,7 +36,6 @@ from vllm.model_executor.models.transformers.padded_encoder import PaddedEncoder
 from vllm.model_executor.models.transformers.pooling import (
     EmbeddingMixin,
     SequenceClassificationMixin,
-    TokenClassificationMixin,
 )
 from vllm.model_executor.models.transformers.transcription import (
     TranscriptionMixin,
@@ -202,10 +201,6 @@ class TransformersMoEEmbeddingModel(EmbeddingMixin, MoEMixin): ...
     dummy_inputs=MultiModalDummyInputsBuilder,
 )
 class TransformersMultiModalEmbeddingModel(EmbeddingMixin, MultiModalMixin): ...
-
-
-# Token classification models
-class TransformersForTokenClassification(TokenClassificationMixin, LegacyMixin): ...
 
 
 # Sequence classification models
