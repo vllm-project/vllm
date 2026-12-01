@@ -20,9 +20,10 @@ class WaitingPrefillEstimator:
         self._cached_tokens = weakref.WeakKeyDictionary[Request, tuple[int, int, int]]()
 
     def num_prefill_tokens(self, request: Request) -> int:
-        """Estimated tokens left to prefill for a waiting request: those neither
-        prefix-cached nor already computed (e.g. loaded by a KV connector)."""
-        done = max(self._num_cached_tokens(request), request.num_computed_tokens)
+        """Estimated tokens left to prefill for a waiting request: those not
+        already computed (e.g. loaded by a KV connector), which the scheduler
+        resumes from without a prefix-cache lookup, or else not prefix-cached."""
+        done = request.num_computed_tokens or self._num_cached_tokens(request)
         return max(0, request.num_tokens - done)
 
     def _num_cached_tokens(self, request: Request) -> int:
