@@ -140,6 +140,9 @@ class AsyncOutput(AsyncModelRunnerOutput):
         self.num_verified_tokens_per_req = num_verified_tokens_per_req
         # Blocking (sleep) event to avoid busy-polling the accelerator driver lock.
         self.copy_event = torch.Event(blocking=True)
+        # Set when the scheduler must not see this output before the drafter's
+        # KV writes complete (see GPUModelRunner._fence_drafter).
+        self.drafter_done: torch.Event | None = None
         self._has_fault: torch.Tensor | None = None
         self._has_fault_gpu: torch.Tensor | None = None
         if check_ep_fault:
@@ -194,6 +197,8 @@ class AsyncOutput(AsyncModelRunnerOutput):
     def get_output(self) -> ModelRunnerOutput:
         try:
             self.copy_event.synchronize()
+            if self.drafter_done is not None:
+                self.drafter_done.synchronize()
         finally:
             if self.take_kv_transfer_results is not None:
                 # Include transfers that finished while the GPU ran this step.
