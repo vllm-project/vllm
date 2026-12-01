@@ -40,7 +40,7 @@ You can compute pairwise similarity scores to build a similarity matrix using th
 | `BertModel` | BERT-based | `BAAI/bge-base-en-v1.5`, `Snowflake/snowflake-arctic-embed-xs`, etc. | ✅︎ | |
 | `BertSpladeSparseEmbeddingModel` | SPLADE | `naver/splade-v3` | | |
 | `BgeM3EmbeddingModel` | BGE-M3 | `BAAI/bge-m3` | | |
-| `DebertaModel`, `DebertaV2Model` | DeBERTa-v1/v2 (padded Transformers encoder fallback) | `microsoft/deberta-base`, `microsoft/deberta-v3-xsmall` | | |
+| `DebertaModel`, `DebertaV2Model` | DeBERTa-based | `microsoft/deberta-base`, `microsoft/deberta-v3-xsmall`, etc. | | |
 | `Gemma2Model`<sup>C</sup> | Gemma 2-based | `BAAI/bge-multilingual-gemma2`, etc. | ✅︎ | ✅︎ |
 | `Gemma3TextModel`<sup>C</sup> | Gemma 3-based | `google/embeddinggemma-300m`, etc. | ✅︎ | ✅︎ |
 | `GteModel` | Arctic-Embed-2.0-M | `Snowflake/snowflake-arctic-embed-m-v2.0`. | ✅︎ | |
@@ -56,14 +56,6 @@ You can compute pairwise similarity scores to build a similarity matrix using th
 | `VoyageQwen3BidirectionalEmbedModel`<sup>C</sup> | Voyage Qwen3-based with bidirectional attention | `voyageai/voyage-4-nano`, etc. | ✅︎ | ✅︎ |
 | `XLMRobertaModel` | XLMRobertaModel-based | `BAAI/bge-m3` (see note), `intfloat/multilingual-e5-base`, `jinaai/jina-embeddings-v3` (see note), etc. | ✅︎ | |
 | `*Model`<sup>C</sup>, `*ForCausalLM`<sup>C</sup>, etc. | Generative models | N/A | \* | \* |
-
-!!! note
-    `vllm serve microsoft/deberta-v3-xsmall` automatically selects the padded
-    Transformers encoder and defaults to normalized CLS embeddings. This path
-    supports built-in DeBERTa-v1/v2 base encoders that cannot use packed
-    attention, not arbitrary Hugging Face models, task heads, or remote code.
-    It runs complete prompts eagerly, with tensor and pipeline parallel size 1,
-    without prefix caching or chunked prefill.
 
 !!! note
     The second-generation GTE model (mGTE-TRM) is named `NewModel`. The name `NewModel` is too generic, you should set `--hf-overrides '{"architectures": ["GteNewModel"]}'` to specify the use of the `GteNewModel` architecture.
