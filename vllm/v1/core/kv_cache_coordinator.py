@@ -635,6 +635,7 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
             )
         )
         cache_hit_alignment_tokens = self._cache_hit_alignment_tokens
+        # Common full-block grid across cacheable groups for decode resume.
         decode_resume_alignment_tokens = math.lcm(*cacheable_block_sizes)
         for manager in self.single_type_managers:
             manager.cache_hit_alignment_tokens = cache_hit_alignment_tokens

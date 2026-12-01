@@ -1949,6 +1949,7 @@ class MambaManager(SingleTypeKVCacheManager):
         self.keep_decode_resume_state = (
             self.enable_caching and self.retention_interval is not None
         )
+        # Common full-block grid across cacheable groups (set by coordinator).
         self.decode_resume_alignment_tokens = self.scheduler_block_size
         self.cached_blocks_this_step: set[BlockHashWithGroupId] = set()
         if self.prefix_caching:
