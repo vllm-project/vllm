@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-# XPU copy of vllm/models/mistral/nvidia/ops/ssmax.py (94e09ea83c).
+# XPU copy of vllm/models/mistral/nvidia/ops/ssmax.py (2cbf899168).
 """SSMax query scaling `q *= s * log(pos + 1) + b`, alone or fused with RoPE.
 
 bf16 only. Every kernel reproduces the unfused rounding: the scale is computed

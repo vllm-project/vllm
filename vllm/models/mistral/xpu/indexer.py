@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-# XPU copy of vllm/models/mistral/nvidia/indexer.py (94e09ea83c).
+# XPU copy of vllm/models/mistral/nvidia/indexer.py (2cbf899168).
 """DSA lightning indexer and its FP8 key cache."""
 
 import torch
@@ -58,7 +58,9 @@ def unfused_q_rope_quant(
     `fused_indexer_q_rope_quant` of the NVIDIA package."""
     num_heads, head_dim = q.shape[1:]
     if rotary_emb is not None:
-        # fp32 RoPE, one rounding: the rounding of the fused kernel.
+        # fp32 RoPE rounded once to bf16, as in the fused kernel; its fma
+        # evaluation can still differ by one bf16 ulp (rare one-step FP8
+        # code differences).
         rope_dim = rotary_emb.cos_sin_cache.shape[1]
         q_pe = q[..., :rope_dim].float()
         q_pe, _ = rotary_emb.forward_native(

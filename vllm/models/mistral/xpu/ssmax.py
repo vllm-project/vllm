@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-# XPU copy of vllm/models/mistral/nvidia/ssmax.py (94e09ea83c).
+# XPU copy of vllm/models/mistral/nvidia/ssmax.py (2cbf899168).
 """Scalable-softmax (SSMax) query scaling."""
 
 import torch

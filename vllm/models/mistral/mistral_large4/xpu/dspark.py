@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-# XPU copy of vllm/models/mistral/mistral_large4/nvidia/dspark.py (94e09ea83c).
+# XPU copy of vllm/models/mistral/mistral_large4/nvidia/dspark.py (2cbf899168).
 """Mistral Large 4 DSpark draft model (dense MLA backbone + Markov head).
 
 Draft layers are non-causal dense MLA blocks with the target's attention

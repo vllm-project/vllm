@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-# XPU copy of vllm/models/mistral/nvidia/ops/indexer.py (94e09ea83c).
+# XPU copy of vllm/models/mistral/nvidia/ops/indexer.py (2cbf899168).
 """DSA indexer Q/K epilogues.
 
 Q: SSMax, optional RoPE and per-head UE8M0 FP8 quantization in one launch,
@@ -255,8 +255,9 @@ def indexer_q_launch_path(
         # FIXME(triton-xpu): the descriptor path of the NoPE variant measured
         # 1.16-1.53x slower than the pointer path (autotuned on both sides) on
         # an Arc Pro B70, although the same tile loads and stores alone take
-        # the same time either way. Default it back to `launch_path` once the
-        # Triton XPU backend issue is fixed.
+        # the same time either way. Default it back to `launch_path` once
+        # https://github.com/intel/intel-xpu-backend-for-triton/issues/9092
+        # is fixed.
         from vllm import envs
 
         td = td and envs.VLLM_TRITON_USE_TD is True

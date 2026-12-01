@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-# XPU copy of vllm/models/mistral/nvidia/ops/__init__.py (94e09ea83c).
+# XPU copy of vllm/models/mistral/nvidia/ops/__init__.py (2cbf899168).
 """Hand-fused eager kernels for Mistral models.
 
 `VLLM_ML4_FUSIONS` selects them: a comma-separated subset of
