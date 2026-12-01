@@ -1199,6 +1199,24 @@ class BaseRenderer(ABC, Generic[_T]):
 
         return mm_inputs
 
+    @staticmethod
+    def _attach_prompt_metadata(
+        engine_input: TokensInput | MultiModalInput, prompt: TokensPrompt
+    ) -> TokensInput | MultiModalInput:
+        if (prompt_text := prompt.get("prompt")) is not None:
+            engine_input["prompt"] = prompt_text
+        if cache_salt := prompt.get("cache_salt"):
+            engine_input["cache_salt"] = cache_salt
+        if engine_input["type"] == "token":
+            if (offsets := prompt.get("prompt_token_offsets")) is not None:
+                engine_input["prompt_token_offsets"] = offsets
+            if (added := prompt.get("prompt_added_token_mask")) is not None:
+                engine_input["prompt_added_token_mask"] = added
+            if (echo_mask := prompt.get("prompt_echo_mask")) is not None:
+                engine_input["prompt_echo_mask"] = echo_mask
+
+        return engine_input
+
     def _process_tokens(
         self,
         prompt: TokensPrompt,
@@ -1223,22 +1241,7 @@ class BaseRenderer(ABC, Generic[_T]):
         else:
             engine_input = tokens_input(prompt_token_ids)
 
-        if (prompt_text := prompt.get("prompt")) is not None:
-            engine_input["prompt"] = prompt_text
-        if cache_salt := prompt.get("cache_salt"):
-            engine_input["cache_salt"] = cache_salt
-        # Narrow the union — `prompt_token_offsets` is only on TokensInput.
-        if engine_input["type"] == "token" and (
-            (offsets := prompt.get("prompt_token_offsets")) is not None
-        ):
-            engine_input["prompt_token_offsets"] = offsets
-
-        if engine_input["type"] == "token" and (
-            (echo_mask := prompt.get("prompt_echo_mask")) is not None
-        ):
-            engine_input["prompt_echo_mask"] = echo_mask
-
-        return engine_input
+        return self._attach_prompt_metadata(engine_input, prompt)
 
     def _process_embeds(self, prompt: EmbedsPrompt) -> EmbedsInput:
         if not self.model_config.enable_prompt_embeds:
@@ -1295,22 +1298,7 @@ class BaseRenderer(ABC, Generic[_T]):
         else:
             engine_input = tokens_input(prompt_token_ids)
 
-        if (prompt_text := prompt.get("prompt")) is not None:
-            engine_input["prompt"] = prompt_text
-        if cache_salt := prompt.get("cache_salt"):
-            engine_input["cache_salt"] = cache_salt
-        # Narrow the union — `prompt_token_offsets` is only on TokensInput.
-        if engine_input["type"] == "token" and (
-            (offsets := prompt.get("prompt_token_offsets")) is not None
-        ):
-            engine_input["prompt_token_offsets"] = offsets
-
-        if engine_input["type"] == "token" and (
-            (echo_mask := prompt.get("prompt_echo_mask")) is not None
-        ):
-            engine_input["prompt_echo_mask"] = echo_mask
-
-        return engine_input
+        return self._attach_prompt_metadata(engine_input, prompt)
 
     def _truncate_expanded_prompt(
         self,

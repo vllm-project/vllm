@@ -224,6 +224,21 @@ async def test_echo_generation_boundary_without_prompt_alignment(client, stream)
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "server", [("facebook/opt-125m", "unicode_trimmed_server_args")], indirect=True
+)
+@pytest.mark.parametrize("stream", [False, True])
+async def test_echo_literal_special_with_added_bos(client, server, stream):
+    model = (await client.models.list()).data[0].id
+    prompt = "</s>𐍈�a"
+    reference, text, offsets, _ = await _get_echo_logprobs(
+        client, model, prompt, stream, 1, {}
+    )
+    assert text == prompt + reference.text
+    assert offsets == [0, 0, 4, 4, 4, 4, 5, 6, len(prompt)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "server,contextual",
     [
         (("facebook/opt-125m", "unicode_trimmed_server_args"), True),

@@ -52,6 +52,7 @@ from vllm.renderers.chat_utils.content_parser import (
 from vllm.tokenizers.hf import (
     HfTokenizer,
     encode_with_special_tokens_mask,
+    get_encoding_added_token_mask,
     get_encoding_offsets,
 )
 from vllm.tokenizers.protocol import TokenizerLike
@@ -1111,6 +1112,13 @@ def tokenize_prompt(
         ),
     )
     token_ids = tokenized["prompt_token_ids"]
+    if (
+        want_offsets
+        and params.retain_token_offsets
+        and (added := get_encoding_added_token_mask(encoding))
+        and any(added)
+    ):
+        tokenized["prompt_added_token_mask"] = added
     if (
         want_special_tokens_mask
         and (mask := encoding.get("special_tokens_mask")) is not None

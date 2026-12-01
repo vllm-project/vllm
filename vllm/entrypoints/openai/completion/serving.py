@@ -156,10 +156,15 @@ _PromptOffsets = list[int] | _EchoFallback | None
 
 
 def _reported_token_pieces(
-    tokenizer: TokenizerLike, token_ids: list[int], rows: PromptLogprobs
+    tokenizer: TokenizerLike,
+    token_ids: list[int],
+    rows: PromptLogprobs,
+    added: list[int] | None = None,
 ) -> Iterable[str | None]:
     for i, (tid, row) in enumerate(zip(token_ids, rows)):
-        if row is None and i == 0:
+        if added is not None and added[i]:
+            yield ""
+        elif row is None and i == 0:
             yield tokenizer.decode(tid)  # The first token has no prompt logprob.
         else:
             lp = row.get(tid) if row is not None else None
@@ -188,12 +193,16 @@ def _get_prompt_text_offsets(
     if tokenizer is None or not token_ids:
         return None
     source_offsets = None
+    added = None
     if prompt_logprobs is not None and (
         not text.isascii() or len(prompt_logprobs) != len(token_ids)
     ):
         prompt_logprobs = None
     if prompt_input is not None and prompt_input["type"] == "token":
         if source_text == text and prompt_input["prompt_token_ids"] == token_ids:
+            added = prompt_input.get("prompt_added_token_mask")
+            if added is not None and len(added) != len(token_ids):
+                added = None
             source_offsets = prompt_input.get("prompt_token_offsets")
             if source_offsets is not None and len(source_offsets) != len(token_ids):
                 source_offsets = None
@@ -202,6 +211,8 @@ def _get_prompt_text_offsets(
                 i for i in range(len(token_ids)) if i >= len(echo_mask) or echo_mask[i]
             ]
             token_ids = [token_ids[i] for i in visible]
+            if added is not None:
+                added = [added[i] for i in visible]
             if prompt_logprobs is not None:
                 prompt_logprobs = [prompt_logprobs[i] for i in visible]
             if source_offsets is not None:
@@ -210,10 +221,11 @@ def _get_prompt_text_offsets(
         return None
     if prompt_logprobs is not None and (
         matched := _match_token_pieces(
-            text, _reported_token_pieces(tokenizer, token_ids, prompt_logprobs)
+            text, _reported_token_pieces(tokenizer, token_ids, prompt_logprobs, added)
         )
     ):
         return matched
+
     untrimmed_source = None
     if source_offsets is not None:
         untrimmed_source = _has_untrimmed_source_offsets(tokenizer)
@@ -221,9 +233,12 @@ def _get_prompt_text_offsets(
             starts = _get_source_text_offsets(text, source_offsets)
             if starts is not None:
                 return starts
-    for skip_special_tokens in (False, True):
+
+    def match_decoded(
+        mask: list[int] | None = None, *, skip: bool = False
+    ) -> list[int] | None:
         decoded = decode_token_ids_with_offsets(
-            tokenizer, token_ids, skip_special_tokens=skip_special_tokens
+            tokenizer, token_ids, special_tokens_mask=mask, skip_special_tokens=skip
         )
         if (
             decoded is not None
@@ -231,6 +246,14 @@ def _get_prompt_text_offsets(
             and len(decoded[1]) == len(token_ids)
         ):
             return [*decoded[1], len(text)]
+        return None
+
+    # A position mask preserves a literal copy of an added BOS/EOS token.
+    if added is not None and (matched := match_decoded(added)):
+        return matched
+    for skip in (False, True):
+        if matched := match_decoded(skip=skip):
+            return matched
     # Some policies echo literal vocabulary pieces rather than decoded bytes.
     pieces = batch_decode_singleton_tokens(tokenizer, token_ids)
     if pieces is not None:
