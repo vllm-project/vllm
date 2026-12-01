@@ -6,7 +6,7 @@ meta:
   provider: "RecursiveSI"
   description: "39.8B-parameter (2.5B active) MoE with hybrid sliding-window / full attention, reasoning and tool calling; BF16 and NVFP4 checkpoints on a single Blackwell GPU."
   date_added: 2026-10-18
-  date_updated: 2026-11-17
+  date_updated: 2026-12-04
   tasks:
     - text
   performance_headline: "Single GB200, NVFP4: ~2.0 ms per output token at batch 1 with 100K context"
@@ -14,6 +14,7 @@ meta:
   default_hardware: gb200
   hardware:
     gb200: verified
+    arc_pro_b70: verified
 
 model:
   model_id: "RecursiveSI/flint"
@@ -43,6 +44,8 @@ variants:
   default:
     precision: bf16
     vram_minimum_gb: 96
+    # 79.6 GB of weights: four 32 GB Arc Pro B70 cards at least.
+    tp: { default: 1, arc_pro_b70: 4 }
     description: "BF16 safetensors (79.6 GB of weights)."
   nvfp4:
     model_id: "RecursiveSI/flint-nvfp4-gguf"
@@ -77,6 +80,17 @@ guide: |
   checkpoints. On a single GPU the Flint kernels are always used (fused MoE, small-batch CuTe GEMV,
   CuTe decode attention, low-latency decode path for <= 8 requests); TP > 1 and expert parallelism
   fall back to stock vLLM layers and are not validated.
+
+  ### Intel XPU
+
+  The BF16 checkpoint runs on Intel Arc Pro B70 (32 GB) with TP=4 or TP=8; the weights do not
+  fit on fewer than four cards. Use the `vllm/vllm-openai-xpu:nightly` image. On XPU:
+
+  - Only the BF16 checkpoint is supported (`--dtype bfloat16`); the NVFP4 GGUF checkpoint and
+    other quantizations are rejected at startup.
+  - The KV cache must be BF16 (the default `--kv-cache-dtype auto`).
+  - The attention backend must be FLASH_ATTN, the XPU default. `VLLM_BATCH_INVARIANT=1` selects
+    TRITON_ATTN on XPU and is therefore not supported.
 
   ## Launch
 

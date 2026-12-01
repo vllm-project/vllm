@@ -32,6 +32,7 @@ Note: Online FP8 = [Online Quantization](https://docs.vllm.ai/en/latest/features
 | Qwen/QwQ-32B                                    | QwenForCausalLM                                  | BF16/Online FP8       |
 | deepseek-ai/DeepSeek-V2-Lite                    | DeepSeekForCausalLM                              | BF16/Online FP8       |
 | deepseek-ai/DeepSeek-V4-Flash                   | DeepseekV4ForCausalLM                            | BF16/Online FP8       |
+| RecursiveSI/flint                               | FlintForCausalLM                                 | BF16                  |
 | meta-llama/Llama-3.1-8B-Instruct                | LlamaForCausalLM                                 | BF16/Online FP8       |
 | microsoft/Phi-3.5-mini-instruct                 | Phi3ForCausalLM                                  | BF16/Online FP8       |
 | THUDM/GLM-4-9B-chat                             | GLMForCausalLM                                   | BF16/Online FP8       |
