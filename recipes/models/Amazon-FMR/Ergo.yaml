@@ -22,11 +22,10 @@ model:
   model_id: "Amazon-FMR/Ergo"
   min_vllm_version: "nightly"
   nightly_required: true
-  # TODO(public image): replace with the public tag once published.
-  docker_image: "inferactinc/dev:aag-ergo1-day0-x86_64-cu13-7fd7b0f"
+  docker_image: "vllm/vllm-openai:amazon-fmr-ergo"
   install:
     docker:
-      note: "Serve from the Ergo day-0 image; no pip wheel is available yet."
+      note: "Serve from the dedicated Ergo image; no pip wheel is available yet."
     pip: false
   default_frontend: rust
   architecture: moe
@@ -366,7 +365,7 @@ presets:
 guide: |
   ## Runtime
 
-  Use the Ergo day-0 image until Ergo support is in a vLLM release: `inferactinc/dev:aag-ergo1-day0-x86_64-cu13-7fd7b0f` on x86_64 (B300, H200) and `inferactinc/dev:aag-ergo1-day0-arm64-cu13-7fd7b0f` on arm64 (GB300, GB200).
+  Use the dedicated Ergo image `vllm/vllm-openai:amazon-fmr-ergo` until Ergo support is in a vLLM release. The tag is multi-arch: x86_64 (B300, H200) and arm64 (GB300, GB200).
 
   ## Overview
 
