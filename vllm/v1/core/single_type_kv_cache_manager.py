@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final
 
 from vllm.distributed.kv_events import MEDIUM_CPU
 from vllm.utils.gc_utils import untracked_list
-from vllm.utils.math_utils import cdiv
+from vllm.utils.math_utils import cdiv, round_down
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
@@ -1890,8 +1890,9 @@ class MambaManager(SingleTypeKVCacheManager):
         params = config.params
         assert isinstance(params, MambaManager.Params)
         if params.enable_prefix_caching:
-            # Common decode boundaries keep an older state through a crossing's
-            # source/destination pair when the attention block grid is coarser.
+            # A decode-resume pin on a coarser common grid coexists with the
+            # running source/destination pair. Mamba and attention share a token
+            # block size, so in practice this means DCP > 1 or a lowered Mamba block.
             dcp_size = vllm_config.parallel_config.decode_context_parallel_size
             attn_block_size = vllm_config.cache_config.block_size or block_size
             decode_hold = int(
@@ -1921,7 +1922,7 @@ class MambaManager(SingleTypeKVCacheManager):
         assert isinstance(params, MambaManager.Params)
         if params.enable_prefix_caching:
             # Block table rows are position-indexed over the full sequence
-            # even though only a bounded number of state blocks are
+            # even though only 2 + num_speculative_blocks state blocks are
             # resident at a time (earlier states are nulled out by
             # remove_skipped_blocks), so the row length must cover max_len
             # rather than max_allocated_blocks_per_request.
@@ -1949,8 +1950,6 @@ class MambaManager(SingleTypeKVCacheManager):
         self.keep_decode_resume_state = (
             self.enable_caching and self.retention_interval is not None
         )
-        # Common full-block grid across cacheable groups (set by coordinator).
-        self.decode_resume_alignment_tokens = self.scheduler_block_size
         self.cached_blocks_this_step: set[BlockHashWithGroupId] = set()
         if self.prefix_caching:
             # Mapping from request ID to the index of the block
@@ -2154,7 +2153,12 @@ class MambaManager(SingleTypeKVCacheManager):
             blocks[i] = self._null_block
         if freed:
             self.block_pool.free_blocks(freed)
-        self._num_retired_blocks[request_id] = last_block
+        # Keep a held pin inside the range so it is retired once superseded.
+        self._num_retired_blocks[request_id] = (
+            resume_idx
+            if resume_idx is not None and first_block <= resume_idx < last_block
+            else last_block
+        )
 
     def remove_skipped_blocks(
         self,
@@ -2172,16 +2176,8 @@ class MambaManager(SingleTypeKVCacheManager):
                 and resume_idx < len(blocks)
                 and not blocks[resume_idx].is_null
             ):
-                prev_idx = self._decode_resume_blocks.get(request_id)
-                if (
-                    prev_idx is not None
-                    and prev_idx != resume_idx
-                    and not blocks[prev_idx].is_null
-                ):
-                    self.block_pool.free_blocks([blocks[prev_idx]])
-                    blocks[prev_idx] = self._null_block
-                # Preserve exactly one common-boundary state; retire the
-                # intervening states normally as the running state advances.
+                # Hold one common-boundary state; `_remove_blocks_in_range`
+                # retires the previous one and the states in between.
                 self._decode_resume_blocks[request_id] = resume_idx
         super().remove_skipped_blocks(
             request_id, processed_computed_tokens, num_prompt_tokens
@@ -2590,11 +2586,7 @@ class MambaManager(SingleTypeKVCacheManager):
     ) -> int | None:
         """Index of the state block at the latest common boundary past the
         prompt, or `None` if there is none."""
-        boundary = (
-            processed_tokens
-            // self.decode_resume_alignment_tokens
-            * self.decode_resume_alignment_tokens
-        )
+        boundary = round_down(processed_tokens, self.scheduler_block_size)
         idx = boundary // self.block_size - 1
         if idx < num_prompt_tokens // self.block_size:
             return None

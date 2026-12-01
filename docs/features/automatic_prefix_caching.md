@@ -33,9 +33,7 @@ Choose a value that divides the block size of every prefix-cacheable KV cache gr
 
 ### Decode checkpoint alignment
 
-Under sparse retention (`--prefix-cache-retention-interval 0` or a positive interval), a finished request retains its latest decode checkpoint on the common block grid of all prefix-cacheable groups. Because DCP scales sharded attention blocks while Mamba state stays replicated (for example, 640-token Mamba blocks alongside 5,120-token DCP8 attention blocks), decode retains the latest common boundary so follow-up turns can resume through completed attention blocks without partial decode keys.
-
-A matching continuation reprocesses at most the suffix after that common boundary (assuming the checkpoint was materialized, its lookahead hash is ready, and it was not evicted). Sliding-window and dense retention behavior are unchanged.
+Under sparse retention, a finished request retains its latest decode checkpoint on the common block grid of all KV cache groups. With DCP, attention blocks are larger than Mamba blocks, so a follow-up turn resumes from that boundary and reprocesses at most one common block of old tokens.
 
 ### Superseded Mamba state eviction
 
