@@ -457,6 +457,16 @@ fn to_finish_info(finished: &Finished, token_ids: &[u32]) -> Result<pb::FinishIn
         kv_transfer_params: finished.kv_transfer_params.as_deref().and_then(json_to_proto_struct),
         ec_transfer_params: finished.ec_transfer_params.as_deref().and_then(json_to_proto_struct),
         num_cached_tokens: Some(finished.usage.prompt_cache_usage.cached_token_count as u32),
+        weight_versions: finished.weight_versions.as_ref().map(|spans| pb::WeightVersionSpans {
+            spans: spans
+                .iter()
+                .map(|span| pb::WeightVersionSpan {
+                    version: span.version.to_string(),
+                    start: span.start as u32,
+                    end: span.end as u32,
+                })
+                .collect(),
+        }),
     })
 }
 
