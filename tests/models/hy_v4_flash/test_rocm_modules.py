@@ -574,7 +574,7 @@ def test_latent_up_proj_reduce_commutative_and_residual(
     from vllm.model_executor.layers.quantization.fp8 import Fp8Config
     from vllm.models.hy_v4.amd.model import _normalize_hyv4_config
     from vllm.models.hy_v4_flash.amd.moe import HYV4FlashMoE
-    from vllm.models.hy_v4_flash.nvidia.moe import LatentUpProjection
+    from vllm.models.hy_v4_flash.common.moe import LatentUpProjection
 
     config = _normalize_hyv4_config(moe_vllm_config.model_config.hf_text_config)
     quant_config = Fp8Config(
