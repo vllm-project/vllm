@@ -129,8 +129,8 @@ class GPUWatermarkSampler(Sampler):
     ) -> tuple[torch.Tensor, Callable[[], None] | None]:
         """+inf at the watermarked sample plus temperature 0 makes the greedy
         rejection path accept only that sample. Call the returned restore after
-        ``rejection_sample``: ``processed_logits`` can be the raw logits, which
-        ``_verify_in_chunks`` reads later.
+        `rejection_sample`: `processed_logits` can be the raw logits, which
+        `_verify_in_chunks` reads later.
         """
         temperature = self.sampling_states.temperature.gpu
         enabled = self.watermarking.np[idx_mapping_np] & (
