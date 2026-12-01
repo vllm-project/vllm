@@ -28,8 +28,8 @@ which the runtime's per-route hash does on average. The shipped
 `configs/expert_plan_S49.npz` is
 `--slots 49 --mode 2d --draft-mode all` (draft slots 17) on the counts of
 `tests/models/deepseek_v41/amd/data/expert_counts_agentx_c1024.npz`;
-`configs/expert_plan_S49_c512.npz` is the same on
-`expert_counts_agentx_c512.npz`.
+`configs/expert_plan_S49_c512.npz` and `configs/expert_plan_S49_c256.npz` are
+the same on `expert_counts_agentx_c512.npz` and `expert_counts_agentx_c256.npz`.
 
 Usage:
     python -m vllm.models.deepseek_v41.amd.akr_eplb_plan \\

@@ -97,22 +97,24 @@ the noise floor of uniform routing.
 ```
 
 - A bare file name is a plan shipped in
-  `vllm/models/deepseek_v41/amd/configs/`; anything else is a path. Both
+  `vllm/models/deepseek_v41/amd/configs/`; anything else is a path. All
   shipped plans have S = 49 backbone slots per rank (17 for the DSpark draft
-  layers) and were fitted on InferenceX AgentX, which is why neither is the
+  layers) and were fitted on InferenceX AgentX, which is why none is the
   default:
 
   | Plan | Fitted at concurrency |
   | --- | --- |
   | `expert_plan_S49.npz` | 1024 |
   | `expert_plan_S49_c512.npz` | 512 |
+  | `expert_plan_S49_c256.npz` | 256 |
 
 - Use the plan fitted at the concurrency you serve. The expert popularity,
   and with it the best placement, shifts with the batch mix: on the c512
   counts, `expert_plan_S49.npz` leaves a decode rank load max/mean of 1.15
   (draft layers 1.35), where the c512 plan reaches 1.00. Decode is where this
-  shows: at c512 the c512 plan improves p90 interactivity by 4.5% over
-  `expert_plan_S49.npz` (AgentX, 3600 s).
+  shows: over `expert_plan_S49.npz` (AgentX, 3600 s), the c512 plan improves
+  p90 interactivity by 4.5% at c512 and the c256 plan by 1.6% at c256, where
+  the smaller decode batches make the MoE less sensitive to the token split.
 - The routers keep choosing logical experts; right before dispatch each id is
   remapped to one of its replicas by a hash of the route (deterministic, CUDA
   graph safe, uniform over the replicas). Replicas hold the same weights; the
@@ -155,8 +157,9 @@ the noise floor of uniform routing.
 
 The shipped plans are reproducible: `--slots 49` with
 `--counts tests/models/deepseek_v41/amd/data/expert_counts_agentx_c1024.npz`
-(`expert_plan_S49.npz`) or `.../expert_counts_agentx_c512.npz`
-(`expert_plan_S49_c512.npz`) writes the same arrays.
+(`expert_plan_S49.npz`), `.../expert_counts_agentx_c512.npz`
+(`expert_plan_S49_c512.npz`) or `.../expert_counts_agentx_c256.npz`
+(`expert_plan_S49_c256.npz`) writes the same arrays.
 
 ### Plan file format
 

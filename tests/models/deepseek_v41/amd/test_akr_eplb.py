@@ -30,6 +30,12 @@ SHIPPED_PLANS = [
             os.path.dirname(__file__), "data", "expert_counts_agentx_c512.npz"
         ),
     ),
+    (
+        os.path.join(P.CONFIG_DIR, "expert_plan_S49_c256.npz"),
+        os.path.join(
+            os.path.dirname(__file__), "data", "expert_counts_agentx_c256.npz"
+        ),
+    ),
 ]
 
 
@@ -253,7 +259,7 @@ def test_aiter_profile_registration(monkeypatch):
     mc.build_mega_moe_bundle_plan.cache_clear()
 
 
-@pytest.mark.parametrize("shipped,counts", SHIPPED_PLANS, ids=["c1024", "c512"])
+@pytest.mark.parametrize("shipped,counts", SHIPPED_PLANS, ids=["c1024", "c512", "c256"])
 def test_shipped_plan_balances_measured_load(shipped, counts):
     """Routes drawn from the measured per-layer expert popularity through the
     replica selection: the per-rank load max/mean drops well below identity."""
@@ -279,7 +285,7 @@ def test_shipped_plan_balances_measured_load(shipped, counts):
     assert np.mean(lam_pl) < 1.12 and np.mean(lam_pl) < np.mean(lam_id) - 0.2
 
 
-@pytest.mark.parametrize("shipped,counts", SHIPPED_PLANS, ids=["c1024", "c512"])
+@pytest.mark.parametrize("shipped,counts", SHIPPED_PLANS, ids=["c1024", "c512", "c256"])
 def test_planner_reproduces_shipped_plan(shipped, counts, tmp_path, capsys):
     """The planner CLI on the measured counts writes the shipped plan's
     arrays, bit for bit."""
