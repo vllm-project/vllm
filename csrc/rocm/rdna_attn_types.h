@@ -21,4 +21,16 @@ enum class Dtype : int { kFp16 = 0, kBf16 = 1 };
 enum class Arch : int { kGfx1151 = 0, kGfx1150 = 1, kGfx1201 = 2 };
 inline constexpr int kNumArches = 3;
 
+// VGPRs a SIMD lane on the family's archs.
+constexpr int lane_vgprs(Arch a) {
+  switch (a) {
+    case Arch::kGfx1151:
+    case Arch::kGfx1201:
+      return 1536;
+    case Arch::kGfx1150:
+      return 1024;
+  }
+  return 0;
+}
+
 }  // namespace rdna

@@ -20,6 +20,9 @@ struct PrefillBatchConfig {
   int head_group;     // 0: the build's
 };
 
+// Written by tools/tune.py --apply of benchmarks/kernels/rocm_rdna_hip_attn in
+// ROCm/vllm (gfx11 branch, ec6160c6eb): gfx1151's tuned on a Radeon 8060S,
+// gfx1150's on a Radeon 890M, gfx1201's on a Radeon RX 9070 XT.
 // One table per Arch (rdna_attn_types.h), each complete; a GPU family's
 // entries are built for its archs only. One entry per line, in
 // PrefillBatchConfig order.
@@ -2431,21 +2434,10 @@ inline constexpr PrefillBatchConfig kGfx1201PrefillBatchConfigs[] = {
 };
 // clang-format on
 
-// The table of GPU family A.
-template <Arch A>
-constexpr const auto& prefill_batch_configs() {
-  if constexpr (A == Arch::kGfx1151)
-    return kGfx1151PrefillBatchConfigs;
-  else if constexpr (A == Arch::kGfx1150)
-    return kGfx1150PrefillBatchConfigs;
-  else
-    return kGfx1201PrefillBatchConfigs;
-}
-
-// The tables by Arch.
-inline constexpr std::span<const PrefillBatchConfig>
-    kPrefillBatchConfigs[kNumArches] = {kGfx1151PrefillBatchConfigs,
-                                        kGfx1150PrefillBatchConfigs,
-                                        kGfx1201PrefillBatchConfigs};
+// The tables, in Arch order.
+inline constexpr std::span<const PrefillBatchConfig> kPrefillBatchConfigs[] = {
+    kGfx1151PrefillBatchConfigs, kGfx1150PrefillBatchConfigs,
+    kGfx1201PrefillBatchConfigs};
+static_assert(std::size(kPrefillBatchConfigs) == kNumArches);
 
 }  // namespace rdna

@@ -44,8 +44,8 @@ _CONFIG_ENTRY = re.compile(r"^\s*\{([\w:, ]+)\},$")
     "kind, shape_fields",
     [("decode", 7), ("decode_batch", 7), ("prefill", 6), ("prefill_batch", 5)],
 )
-def test_gfx1150_configs_cover_the_same_shapes(kind, shape_fields):
-    """gfx1150's tables serve the shapes gfx1151's serve."""
+def test_family_configs_cover_the_same_shapes(kind, shape_fields):
+    """gfx1150's and gfx1201's tables serve the shapes gfx1151's serve."""
     csrc = Path(__file__).resolve().parents[3] / "csrc" / "rocm"
     text = (csrc / f"rdna_{kind}_configs.h").read_text()
     shapes = {}
@@ -57,7 +57,8 @@ def test_gfx1150_configs_cover_the_same_shapes(kind, shape_fields):
                 if m
             ]
             shapes[name[1]] = {tuple(e[:shape_fields]) for e in entries}
-    assert shapes["Gfx1151"] and shapes["Gfx1151"] == shapes["Gfx1150"]
+    assert shapes["Gfx1151"]
+    assert shapes["Gfx1151"] == shapes["Gfx1150"] == shapes["Gfx1201"]
 
 
 def _built(dtype=torch.float16, batch=0, **want):

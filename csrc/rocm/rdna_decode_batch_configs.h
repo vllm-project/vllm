@@ -8,6 +8,9 @@
 
 namespace rdna {
 
+// Written by tools/tune.py --apply of benchmarks/kernels/rocm_rdna_hip_attn in
+// ROCm/vllm (gfx11 branch, ec6160c6eb): gfx1151's tuned on a Radeon 8060S,
+// gfx1150's on a Radeon 890M, gfx1201's on a Radeon RX 9070 XT.
 // One table per Arch (rdna_attn_types.h), each complete; a GPU family's
 // entries are built for its archs only. One entry per line, in DecodeConfig
 // order.
@@ -2038,20 +2041,10 @@ inline constexpr DecodeConfig kGfx1201DecodeBatchConfigs[] = {
 };
 // clang-format on
 
-// The table of GPU family A.
-template <Arch A>
-constexpr const auto& decode_batch_configs() {
-  if constexpr (A == Arch::kGfx1151)
-    return kGfx1151DecodeBatchConfigs;
-  else if constexpr (A == Arch::kGfx1150)
-    return kGfx1150DecodeBatchConfigs;
-  else
-    return kGfx1201DecodeBatchConfigs;
-}
-
-// The tables by Arch.
-inline constexpr std::span<const DecodeConfig> kDecodeBatchConfigs[kNumArches] =
-    {kGfx1151DecodeBatchConfigs, kGfx1150DecodeBatchConfigs,
-     kGfx1201DecodeBatchConfigs};
+// The tables, in Arch order.
+inline constexpr std::span<const DecodeConfig> kDecodeBatchConfigs[] = {
+    kGfx1151DecodeBatchConfigs, kGfx1150DecodeBatchConfigs,
+    kGfx1201DecodeBatchConfigs};
+static_assert(std::size(kDecodeBatchConfigs) == kNumArches);
 
 }  // namespace rdna
