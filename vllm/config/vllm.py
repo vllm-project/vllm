@@ -2162,6 +2162,16 @@ class VllmConfig:
                 "Modify KVEventsConfig.enable_kv_cache_events "
                 "to True to enable."
             )
+        if (
+            self.kv_events_config is not None
+            and self.kv_events_config.grpc_snapshot
+            and not self.kv_events_config.enable_kv_cache_events
+        ):
+            logger.warning_once(
+                "KV cache snapshots need KV cache events, which are disabled. "
+                "Modify KVEventsConfig.enable_kv_cache_events "
+                "to True to enable."
+            )
         current_platform.check_and_update_config(self)
 
         # After the platform hook, which has the last word on async scheduling.

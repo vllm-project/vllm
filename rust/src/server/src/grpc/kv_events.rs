@@ -55,8 +55,8 @@ struct Publisher {
     /// Started with the service when `blocks` are kept, so that they hold the
     /// engine's first batch; otherwise by the first subscriber.
     relay: OnceCell<KvEventRelay>,
-    /// The blocks the engine's device cache holds, kept unless the engine's
-    /// `grpc_snapshot` is off.
+    /// The blocks the engine's device cache holds, kept only when the engine's
+    /// `grpc_snapshot` is on.
     blocks: Option<Arc<Mutex<Blocks>>>,
     /// Held while a snapshot is sent: each holds a copy of `blocks`.
     one_snapshot: Arc<tokio::sync::Mutex<()>>,
@@ -178,8 +178,8 @@ impl pb::kv_events_server::KvEvents for KvEventsServiceImpl {
         let publisher = self.publisher(rank)?;
         let blocks = publisher.blocks.clone().ok_or_else(|| {
             Status::failed_precondition(format!(
-                "KV cache snapshots of rank {rank} are turned off: `grpc_snapshot` is false in \
-                 --kv-events-config"
+                "KV cache snapshots of rank {rank} are off, as by default; turn them on with \
+                 `\"grpc_snapshot\": true` in --kv-events-config"
             ))
         })?;
         if publisher.relay.get().is_none() {

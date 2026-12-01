@@ -350,7 +350,7 @@ class ZmqEventPublisher(EventPublisher):
         max_queue_size: int = 100_000,
         topic: str = "",
         frontend_endpoint: str | None = None,
-        grpc_snapshot: bool = True,
+        grpc_snapshot: bool = False,
     ) -> None:
         # Storage
         super().__init__(data_parallel_rank)

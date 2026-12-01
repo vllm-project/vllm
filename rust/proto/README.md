@@ -94,8 +94,13 @@ client that loaded one can therefore drop such a block while the cache still
 holds a copy. If the frontend itself misses batches, its snapshots say
 `complete: false` until the engine clears its cache.
 
-Snapshots are on whenever KV cache events are. They cost frontend memory for
-every block the cache holds: about 160 bytes plus 3 bytes per token, and more
-for a block with extra keys of its own, such as a multimodal one. To turn them
-off, set `"grpc_snapshot": false` in `--kv-events-config`; the call then fails
-with `FAILED_PRECONDITION`, and the event stream is unaffected.
+Snapshots are off by default; the call then fails with `FAILED_PRECONDITION`,
+and the event stream is unaffected. They cost frontend memory for every block
+the cache holds: about 160 bytes plus 3 bytes per token, and more for a block
+with extra keys of its own, such as a multimodal one. To turn them on, set
+`"grpc_snapshot": true` next to `"enable_kv_cache_events": true`:
+
+```bash
+vllm-rs serve MODEL --grpc-port 50051 \
+  --kv-events-config '{"enable_kv_cache_events": true, "grpc_snapshot": true}'
+```
