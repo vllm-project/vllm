@@ -1656,6 +1656,13 @@ def try_get_optimal_moe_config(
     if config is None:
         E, N = _moe_config_shape(w2_shape, dtype)
         config = get_default_config(M, E, N, w1_shape[2], top_k, dtype, block_shape)
+        logger.info_once(
+            "Using default MoE config for w2_shape=%s, dtype=%s, M=%d, block_shape=%s",
+            w2_shape,
+            dtype,
+            M,
+            tuple(block_shape) if block_shape is not None else None,
+        )
     return config
 
 
