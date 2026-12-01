@@ -54,7 +54,7 @@ class ClassifierWithReshape(nn.Module):
 
 
 @attn_type("encoder_only")
-class PaddedEncoder(Base):
+class DebertaEncoderMixin(Base):
     """Run HF DeBERTa encoders on bounded, right-padded batches of full prompts."""
 
     def __init__(self, *, vllm_config: "VllmConfig", prefix: str = ""):
@@ -134,14 +134,14 @@ class PaddedEncoder(Base):
             assert positions.is_cpu
             starts = (positions.flatten() == 0).nonzero().flatten()
             sequence_lengths_cpu = starts.diff(append=starts.new_tensor([len(tokens)]))
-        lengths = sequence_lengths_cpu.tolist()
+        lengths = sequence_lengths_cpu
         total = sum(lengths)
         groups = self._encode(tokens[:total], lengths)
         hidden = groups[0] if len(groups) == 1 else torch.cat(groups)
         padding = tokens.shape[0] - total
         return F.pad(hidden, (0, 0, 0, padding)) if padding else hidden
 
-    def _encode(self, tokens: Tensor, lengths: list[int]) -> list[Tensor]:
+    def _encode(self, tokens: Tensor, lengths: Tensor) -> list[Tensor]:
         batch, width = len(lengths), max(lengths)
         if batch > 1 and batch * width > self.max_batch_tokens:
             mid = batch // 2
