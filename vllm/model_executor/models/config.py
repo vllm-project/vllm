@@ -1103,6 +1103,19 @@ class HrmTextForCausalLMConfig(VerifyAndUpdateConfig):
             vllm_config.cache_config.enable_prefix_caching = False
 
 
+class PaddedEncoderConfig(VerifyAndUpdateConfig):
+    @staticmethod
+    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        # The padded encoder batch shape depends on the individual prompt lengths.
+        model_config.enforce_eager = True
+
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        # Every scheduled request must contain its complete bidirectional prompt.
+        vllm_config.cache_config.enable_prefix_caching = False
+        vllm_config.scheduler_config.enable_chunked_prefill = False
+
+
 class GptOssForCausalLMConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_model_config(model_config: "ModelConfig") -> None:
@@ -2100,6 +2113,8 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "Gemma4ForConditionalGeneration": Gemma4Config,
     "Gemma4ForSlotDecision": Gemma4ForSlotDecisionConfig,
     "Gemma4UnifiedForConditionalGeneration": Gemma4Config,
+    "TransformersPaddedEmbeddingModel": PaddedEncoderConfig,
+    "Gliner2ForSchemaExtraction": PaddedEncoderConfig,
     "Glm5NextForCausalLM": Glm5NextModelConfig,
     "Glm5NextForConditionalGeneration": Glm5NextModelConfig,
     "GlmMoeDsaForCausalLM": GlmMoeDsaForCausalLM,

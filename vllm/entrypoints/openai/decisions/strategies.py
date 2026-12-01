@@ -16,6 +16,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import cached_property, partial
+from itertools import accumulate
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, TypeVar
 
@@ -23,6 +24,7 @@ import numpy as np
 import regex as re
 import torch
 from PIL import Image
+from pydantic import JsonValue
 from transformers import TokenizersBackend
 from transformers.utils import cached_file
 
@@ -62,7 +64,9 @@ from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.sampling_params import MAX_LOGPROB_TOKEN_IDS, SamplingParams
 from vllm.tasks import SupportedTask
 from vllm.tokenizers import TokenizerLike
+from vllm.tokenizers.hf import HfTokenizer
 from vllm.utils.async_utils import make_async
+from vllm.utils.collection_utils import flatten_2d_lists
 from vllm.utils.math_utils import round_up
 from vllm.v1.core.sched.prefix_lm_scheduler import PREFIX_LM_LEN, prefix_lm_salt
 
@@ -160,6 +164,8 @@ def state_text(state: Any) -> str:
 class ReadStrategy(ABC):
     #: The engine task reads run as.
     task: ClassVar[SupportedTask] = "generate"
+    #: Opt pooling strategies into /v1/decisions and /v1/systemone.
+    serves_pooling_decisions: ClassVar[bool] = False
     #: The modalities a request may attach media of.
     modalities: frozenset[str] = frozenset()
     #: Whether read_joint answers several questions from one canvas.
@@ -2238,7 +2244,115 @@ class SlotLMStrategy(NextTokenStrategy):
         ]
 
 
+class GLiNER2DecideStrategy(ReadStrategy):
+    task: ClassVar[SupportedTask] = "classify"
+    serves_pooling_decisions = True
+
+    def __init__(self, context: ReadContext):
+        super().__init__(context)
+        tokenizer = context.online_renderer.renderer.get_tokenizer()
+        if not isinstance(tokenizer, HfTokenizer):
+            raise ValueError("GLiNER2.5 Decide requires a Hugging Face tokenizer")
+        self.tokenizer = tokenizer
+        word = r"[\w\p{M}\u200c\u200d]"
+        self.words = re.compile(
+            rf"https?://[^\s]+|www\.[^\s]+|[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{{2,}}"
+            rf"|@[a-z0-9_]+|{word}+(?:[-_]{word}+)*|\S",
+            re.IGNORECASE,
+        )
+
+    def _encode_questions(
+        self,
+        state: str,
+        questions: list[Question],
+        instructions: str | None,
+    ) -> tuple[list[int], list[int]]:
+        """Build the schema/text prompt and locate each label token in option order."""
+        tokens: list[str] = []
+        label_positions: list[int] = []
+        for question in questions:
+            if tokens:
+                tokens.append("[SEP_STRUCT]")
+            prompt = "\n".join(filter(None, (instructions, question.instructions)))
+            header = f"{question.id}: {prompt}" if prompt else question.id
+            for option in question.options:
+                if option.description is not None:
+                    header += f" [DESCRIPTION] {option.name}: {option.description}"
+            tokens.extend(["(", "[P]", header, "("])
+            for option in question.options:
+                label_positions.append(len(tokens))
+                tokens.extend(("[L]", option.name))
+            tokens.extend([")", ")"])
+        tokens.append("[SEP_TEXT]")
+        text = state if state.endswith((".", "!", "?")) else state + "."
+        tokens.extend(token.lower() for token in self.words.findall(text))
+
+        encoded = self.tokenizer(
+            tokens, add_special_tokens=False, return_attention_mask=False
+        )["input_ids"]
+        offsets = list(accumulate(map(len, encoded), initial=0))
+        return flatten_2d_lists(encoded), [offsets[p] for p in label_positions]
+
+    def limits(self) -> DecisionLimits:
+        return DecisionLimits(max_questions=64, max_options=26)
+
+    def num_requests(self, questions: list[Question], joint: bool = False) -> int:
+        return 1
+
+    async def read(
+        self,
+        questions: list[Question],
+        instructions: str | None,
+        state: str,
+        *,
+        request_id: str,
+        chat_template_kwargs: Mapping[str, JsonValue] | None,
+        lora_request: LoRARequest | None,
+        priority: int,
+        cache_salt: str | None = None,
+        trace_headers: Mapping[str, str] | None = None,
+        media: Mapping[str, Sequence[str]] | None = None,
+    ) -> list[QuestionRead]:
+        if media or chat_template_kwargs or cache_salt is not None:
+            raise StructuredDecisionError(
+                "GLiNER2.5 Decide accepts text only, without chat options "
+                "or cache salts"
+            )
+        ids, positions = self._encode_questions(state, questions, instructions)
+        if len(ids) > self.context.engine_client.model_config.max_model_len:
+            raise StructuredDecisionError(
+                "GLiNER2.5 Decide input exceeds max_model_len"
+            )
+        result = None
+        async for output in self.context.engine_client.encode(
+            tokens_input(ids),
+            PoolingParams(
+                task="classify",
+                use_activation=False,
+                extra_kwargs={"label_positions": positions},
+            ),
+            request_id,
+            lora_request=lora_request,
+            trace_headers=trace_headers,
+            priority=priority,
+        ):
+            result = output
+        if result is None or result.error is not None or result.outputs.data is None:
+            raise RuntimeError("GLiNER2.5 Decide returned no classification logits")
+        groups = result.outputs.data.split([len(q.options) for q in questions])
+        return [
+            QuestionRead(
+                probs=label_softmax(logits.tolist()),
+                label_mass=1.0,
+                argmax_is_label=True,
+                input_tokens=len(ids) if index == 0 else 0,
+            )
+            for index, logits in enumerate(groups)
+        ]
+
+
 READ_STRATEGIES: dict[str, type[ReadStrategy]] = {
+    "Gliner2ForSchemaExtraction": GLiNER2DecideStrategy,
     "ClefFlashForJointSchema": ClefFlashStrategy,
     "ClefOmniForJointSchema": JointSchemaStrategy,
     "D3ForSequenceClassification": D3Strategy,

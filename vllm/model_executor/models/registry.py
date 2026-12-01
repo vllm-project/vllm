@@ -312,6 +312,7 @@ _TOKEN_CLASSIFICATION_MODELS = {
 _SEQUENCE_CLASSIFICATION_MODELS = {
     "BertForSequenceClassification": ("bert", "BertForSequenceClassification"),
     "GPT2ForSequenceClassification": ("gpt2", "GPT2ForSequenceClassification"),
+    "Gliner2ForSchemaExtraction": ("gliner2", "Gliner2ForSchemaExtraction"),
     "GteForSequenceClassification": ("bert_with_rope", "GteForSequenceClassification"),
     "GteNewForSequenceClassification": (
         "bert_with_rope",
@@ -893,10 +894,19 @@ _TRANSFORMERS_BACKEND_MODELS = {
     ),
     # Embedding models
     "TransformersEmbeddingModel": ("transformers", "TransformersEmbeddingModel"),
+    "TransformersPaddedEmbeddingModel": (
+        "transformers",
+        "TransformersPaddedEmbeddingModel",
+    ),
     "TransformersMoEEmbeddingModel": ("transformers", "TransformersMoEEmbeddingModel"),
     "TransformersMultiModalEmbeddingModel": (
         "transformers",
         "TransformersMultiModalEmbeddingModel",
+    ),
+    # Token classification models
+    "TransformersForTokenClassification": (
+        "transformers",
+        "TransformersForTokenClassification",
     ),
     # Sequence classification models
     "TransformersForSequenceClassification": (
@@ -1406,6 +1416,29 @@ class _ModelRegistry:
 
         return _try_inspect_model_cls(model_arch, self.models[model_arch])
 
+    def is_padded_transformers_encoder(
+        self, architecture: str, model_config: ModelConfig
+    ) -> bool:
+        config = model_config.hf_config
+        if (
+            architecture not in {"DebertaModel", "DebertaV2Model"}
+            or architecture in self.models
+            or config is not model_config.hf_text_config
+            or model_config.trust_remote_code
+            or getattr(config, "auto_map", None)
+            or getattr(config, "is_decoder", False)
+            or getattr(config, "is_encoder_decoder", False)
+        ):
+            return False
+        # Match the built-in model *and* its config, and prefer packed attention
+        # if a future Transformers implementation supports it.
+        cls: type[transformers.PreTrainedModel] = getattr(transformers, architecture)
+        return (
+            type(config) is cls.config_class
+            and not cls.is_backend_compatible()
+            and not cls._can_set_attn_implementation()
+        )
+
     def _try_resolve_transformers(
         self,
         architecture: str,
@@ -1415,6 +1448,9 @@ class _ModelRegistry:
             return architecture
         if supported := _TRANSFORMERS_SUPPORTED_MODELS.get(architecture):
             return supported[1]
+
+        if self.is_padded_transformers_encoder(architecture, model_config):
+            return "TransformersPaddedEmbeddingModel"
 
         if not model_config.trust_remote_code:
             # `architectures` may name a class that Transformers doesn't have, so use

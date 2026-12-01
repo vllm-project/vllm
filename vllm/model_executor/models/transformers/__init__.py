@@ -32,9 +32,11 @@ from vllm.model_executor.models.transformers.multimodal import (
     MultiModalProcessingInfo,
     MultiModalProcessor,
 )
+from vllm.model_executor.models.transformers.padded_encoder import PaddedEncoder
 from vllm.model_executor.models.transformers.pooling import (
     EmbeddingMixin,
     SequenceClassificationMixin,
+    TokenClassificationMixin,
 )
 from vllm.model_executor.models.transformers.transcription import (
     TranscriptionMixin,
@@ -174,6 +176,23 @@ class TransformersMultiModalMoEForCausalLM(MoEMixin, MultiModalMixin, CausalMixi
 class TransformersEmbeddingModel(EmbeddingMixin, LegacyMixin): ...
 
 
+class TransformersPaddedEmbeddingModel(PaddedEncoder, EmbeddingMixin):
+    def __init__(self, *, vllm_config, prefix: str = ""):
+        super().__init__(vllm_config=vllm_config, prefix=prefix)
+        # Don't load sibling .bin files (e.g. a tokenizer or pretraining generator).
+        if vllm_config.load_config.load_format in ("auto", "hf"):
+            self.allow_patterns_overrides = [
+                "model.safetensors",
+                "model-*.safetensors",
+                "*.safetensors",
+                "pytorch_model.bin",
+                "pytorch_model-*.bin",
+                "*.pt",
+            ]
+        self.ignore_unexpected_prefixes.extend(("lm_predictions.", "mask_predictions."))
+        self.ignore_unexpected_suffixes.append("embeddings.word_embeddings._weight")
+
+
 class TransformersMoEEmbeddingModel(EmbeddingMixin, MoEMixin): ...
 
 
@@ -183,6 +202,10 @@ class TransformersMoEEmbeddingModel(EmbeddingMixin, MoEMixin): ...
     dummy_inputs=MultiModalDummyInputsBuilder,
 )
 class TransformersMultiModalEmbeddingModel(EmbeddingMixin, MultiModalMixin): ...
+
+
+# Token classification models
+class TransformersForTokenClassification(TokenClassificationMixin, LegacyMixin): ...
 
 
 # Sequence classification models
