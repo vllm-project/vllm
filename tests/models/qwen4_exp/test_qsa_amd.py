@@ -584,7 +584,7 @@ def test_qsa_mqa_paged_matches_reference(
     else:
         num_requests = {"decode1": 1, "decode_max": max_rows}.get(case, max_rows + 1)
         lengths = torch.randint(1, 1500, (num_requests,)).tolist()
-        positions = [[n - 1] for n in lengths]
+        positions = [range(n - 1, n) for n in lengths]
 
     _check_mqa_paged_against_reference(
         positions, lengths, 2, dtype, single_row_decode=case != "mixed"
