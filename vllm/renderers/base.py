@@ -465,28 +465,6 @@ class BaseRenderer(ABC, Generic[_T]):
             defaults, default_mm_processor_kwargs=mm_processor_kwargs
         )
 
-    def resolve_pooling_chat_params(
-        self,
-        chat_params: ChatParams,
-        *,
-        template_config: "ChatTemplateConfig",
-    ) -> ChatParams:
-        """Validate and resolve template parameters for a pooling chat request."""
-        self.validate_chat_template(
-            chat_params.chat_template,
-            chat_params.chat_template_kwargs,
-            template_config=template_config,
-        )
-        self.validate_request_chat_template_kwargs(chat_params.chat_template_kwargs)
-        return self.resolve_chat_params(
-            chat_params,
-            template_config=template_config,
-            template_kwargs={
-                "tools": template_config.tool_dicts,
-                "tokenize": self.is_mistral_tokenizer,
-            },
-        )
-
     def warmup(self, chat_params: ChatParams | None = None) -> None:
         """Warm up this renderer to avoid first-request latency.
 

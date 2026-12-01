@@ -309,9 +309,7 @@ class AnthropicServingMessages(OpenAIServingChat):
             merge = not cls._renderer_keeps_inline_system(online_renderer)
         else:
             merge = any(
-                cls._detect_merge_inline_system(
-                    renderer.resolve_chat_template(tools)
-                )
+                cls._detect_merge_inline_system(renderer.resolve_chat_template(tools))
                 for tools in tool_variants
             )
         if merge:
