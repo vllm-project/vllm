@@ -1794,19 +1794,28 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             SEQ_PARALLEL_MIN_ROWS,
             mbt,
         )
-        if vllm_config.attention_config.dsv4_rowlocal_input:
+        if vllm_config.attention_config.dsv4_rowlocal_attention:
+            from vllm.v1.attention.backends.mla.indexer import dsa_indexer_uses_fp4
+
             layers = list(islice(self.layers, self.start_layer, self.end_layer))
             armed = sum(
                 getattr(layer.attn, "_sp_rowlocal_input", False) for layer in layers
             )
-            logger.info(
-                "dsv4_rowlocal_input: compressor window shard and row-local layer "
-                "input requested on rank %d in %d of %d layers (decided per "
-                "compress ratio at the first sequence-parallel step)",
-                get_tensor_model_parallel_rank(),
-                armed,
-                len(layers),
-            )
+            if armed:
+                logger.info(
+                    "rowlocal_input: compressor window shard and row-local layer "
+                    "input armed on rank %d in %d of %d layers (decided per "
+                    "compress ratio at the first sequence-parallel step)",
+                    get_tensor_model_parallel_rank(),
+                    armed,
+                    len(layers),
+                )
+            elif dsa_indexer_uses_fp4(vllm_config):
+                logger.info_once(
+                    "rowlocal_input: off with the MXFP4 indexer cache; set "
+                    "indexer_kv_dtype=fp8 to also shard the compressors and skip "
+                    "the layer-input gather"
+                )
         self._sp_moe = self._sp_moe_requested
         if not self._sp_moe:
             return

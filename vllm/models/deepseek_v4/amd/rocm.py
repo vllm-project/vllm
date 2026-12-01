@@ -973,9 +973,9 @@ _ROWLOCAL_WARMED: set[int] = set()
 # Compress ratios whose windowed prefill top-k stream was logged.
 _ROWLOCAL_RAGGED_WINDOW_LOGGED: set[int] = set()
 
-# dsv4_rowlocal_input: no layer-input gather; ranks exchange only the rows their
+# Row-local input: no layer-input gather; ranks exchange only the rows their
 # compressor windows read, then all-gather their per-row projection results.
-ROWLOCAL_INPUT_LABEL = "dsv4_rowlocal_input"
+ROWLOCAL_INPUT_LABEL = "rowlocal_input"
 _ROWLOCAL_INPUT_LOGGED = [False]
 _ROWLOCAL_INPUT_CHECKED: set[int] = set()
 # compress ratio -> whether its layers take the compressor shard.
@@ -1102,7 +1102,7 @@ class DeepseekV4ROCMAiterMLAAttention(DeepseekV4Attention):
     _sp_step: SeqParallelStep | None = None
     # forward receives this rank's own input rows instead of all M rows.
     _sp_input_rows = False
-    # dsv4_rowlocal_input armed for this layer.
+    # Row-local input armed for this layer.
     _sp_rowlocal_input = False
 
     def _get_indexer_cls(self, vllm_config: VllmConfig) -> type[DeepseekV4Indexer]:
@@ -1162,13 +1162,10 @@ class DeepseekV4ROCMAiterMLAAttention(DeepseekV4Attention):
         self._wo_a_full_e8m0_scale: torch.Tensor | None = None
         if vllm_config.attention_config.dsv4_rowlocal_attention:
             self._init_rowlocal_full(vllm_config)
-        if vllm_config.attention_config.dsv4_rowlocal_input:
-            if not vllm_config.attention_config.dsv4_rowlocal_attention:
-                logger.warning_once(
-                    "%s ignored: needs dsv4_rowlocal_attention", ROWLOCAL_INPUT_LABEL
-                )
-            elif self._rowlocal_full:
-                self._sp_rowlocal_input = True
+        # Row-local input rides on row-local attention. With the MXFP4 indexer
+        # cache only the C128 layers could take it, which costs more than it saves.
+        if self._rowlocal_full and not dsa_indexer_uses_fp4(vllm_config):
+            self._sp_rowlocal_input = True
 
     def _init_rowlocal_full(self, vllm_config: VllmConfig) -> None:
         """Register a backbone layer's full wq_b / wo_a / wo_b / attn_sink, only
@@ -1438,16 +1435,13 @@ class DeepseekV4ROCMAiterMLAAttention(DeepseekV4Attention):
             if ratio not in _SP_COMP_SHARD_DECIDED:
                 _SP_COMP_SHARD_DECIDED[ratio] = ok
                 logger.info(
-                    "%s: C%d layers %s on rank %d%s",
+                    "%s: C%d layers %s on rank %d",
                     ROWLOCAL_INPUT_LABEL,
                     ratio,
                     "take the compressor shard and row-local input"
                     if ok
                     else "keep the gathered layer input and TP compressors",
                     get_tensor_model_parallel_rank(),
-                    ""
-                    if ok or idx is None or not idx.compressor.use_fp4_cache
-                    else " (MXFP4 indexer cache; use indexer_kv_dtype=fp8)",
                 )
         return ok
 

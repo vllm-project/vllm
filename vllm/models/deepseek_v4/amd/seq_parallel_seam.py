@@ -867,7 +867,7 @@ class SeqParallelStep:
         return self.comm.tp.all_gather(xs.contiguous(), dim=0)[: self.m]
 
 
-# dsv4_rowlocal_input: each prefill window is compressed on one owner rank; rows a
+# Row-local input: each prefill window is compressed on one owner rank; rows a
 # later step reads (chunk tails, C4 pre-hit states, decode rows) stay replicated.
 SP_COMPRESSOR_SHARD_LABEL = "sp_compressor_shard"
 
