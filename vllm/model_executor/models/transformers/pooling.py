@@ -161,48 +161,53 @@ class RetrievalMixin(SupportsLateInteraction, VllmModelForPooling, Base):
     such as ColPali and ColQwen2. `self.model` is that VLM."""
 
     def __init__(self, *, vllm_config: "VllmConfig", prefix: str = ""):
-        config = vllm_config.model_config.hf_config
+        model_config = vllm_config.model_config
+        config = model_config.hf_config
+        pooler_config = model_config.pooler_config
+        assert pooler_config is not None
+
+        # The VLM, the prefix it is saved under and the projection of its hidden
+        # states can only be inferred from the `ForRetrieval` class, which
+        # `AutoModel` has no mapping for.
+        with torch.device("meta"):
+            retrieval_model = AutoModelForPreTraining.from_config(
+                config,
+                dtype=model_config.dtype,
+                trust_remote_code=model_config.trust_remote_code,
+            )
+        vlm_prefix = retrieval_model.base_model_prefix
+        heads = dict(retrieval_model.named_children())
+        vlm = heads.pop(vlm_prefix, None)
+        if vlm is None or len(heads) != 1:
+            raise ValueError(
+                f"Expected {type(retrieval_model).__name__} to hold a base model "
+                f"and one projection, but found {vlm_prefix=} and {list(heads)}."
+            )
+        ((projector_name, projector),) = heads.items()
+
         # Keep the architecture so that the processor can still be resolved
         vlm_vllm_config = vllm_config.with_hf_config(
-            config.vlm_config, architectures=config.architectures
+            vlm.config, architectures=config.architectures
         )
         # Skip VllmModelForPooling.__init__ and call the next class in MRO
         super(VllmModelForPooling, self).__init__(
             vllm_config=vlm_vllm_config, prefix=prefix
         )
 
-        pooler_config = vllm_config.model_config.pooler_config
-        assert pooler_config is not None
-
-        # The projection and the prefix the VLM is saved under can only be inferred
-        # from the `ForRetrieval` class, which `AutoModel` has no mapping for.
-        with torch.device("meta"):
-            retrieval_model = AutoModelForPreTraining.from_config(
-                config,
-                dtype=self.model_config.dtype,
-                trust_remote_code=self.model_config.trust_remote_code,
-            )
-
-        self.embedding_proj_layer = retrieval_model.embedding_proj_layer
-        self.init_parameters(
-            self.embedding_proj_layer, dtype=self.model_config.head_dtype
-        )
+        # Under its own name, which is the one it is saved under
+        self.add_module(projector_name, projector)
+        self.init_parameters(projector, dtype=self.model_config.head_dtype)
 
         # The VLM's own renamings expect names without the prefix it is saved under
         conversions = get_checkpoint_conversion_mapping(config.model_type) or []
         renamings = [c for c in conversions if isinstance(c, WeightRenaming)]
-        vlm_prefix = rf"^{retrieval_model.base_model_prefix}\."
-        renamings.append(WeightRenaming(vlm_prefix, ""))
+        renamings.append(WeightRenaming(rf"^{vlm_prefix}\.", ""))
         mapper = self.hf_to_vllm_mapper
         renamings.extend(mapper.orig_to_new_renaming)
         self.hf_to_vllm_mapper = replace(mapper, orig_to_new_renaming=renamings)
 
         self.pooler = DispatchPooler(
-            {
-                "token_embed": pooler_for_token_embed(
-                    pooler_config, projector=self.embedding_proj_layer
-                )
-            }
+            {"token_embed": pooler_for_token_embed(pooler_config, projector=projector)}
         )
 
     @classmethod
