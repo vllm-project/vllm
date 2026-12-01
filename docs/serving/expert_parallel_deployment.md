@@ -175,16 +175,6 @@ Behavior:
 - Draft and MTP expert layers use the target's `--moe-backend` unless `--speculative-config` sets `moe_backend` and the speculative method applies it; DSpark does not, so its drafts always use the target's. For example, with DeepSeek-V4.1-Flash-NVFP4 and `--speculative-config '{"method": "dspark", ...}'`, both the target's NVFP4 experts and the draft's MXFP4 experts run on this backend.
 - Not supported on SM107 with this backend: EPLB, and reloading weights (`reload_weights`). The `flashinfer_moe_ep_mega_deep_gemm` backend does not support SM107.
 
-### FlashInfer MegaMoE memory
-
-The FlashInfer MoE-EP megakernels (`--moe-backend flashinfer_moe_ep_*`) hold device memory outside PyTorch (the NVSHMEM runtime and NCCL communicators), which vLLM counts as consumed when it sizes the KV cache. The CuTeDSL megakernels (`flashinfer_moe_ep_cutedsl`) bootstrap over the EP group's CPU process group, so FlashInfer's start-up needs no NCCL communicator for the EP group (526 MiB per GPU on H200, unless EPLB is enabled). The settings below return more of that memory to the KV cache. None of them changes a kernel or an output.
-
-- `NVSHMEM_DISABLE_NCCL=1`: NVSHMEM creates no NCCL communicators for its predefined teams. The megakernels call no NVSHMEM collective, and PyTorch's own NCCL process groups are not affected.
-- `NVSHMEM_CUMEM_GRANULARITY=134217728`: NVSHMEM commits its symmetric heap in 128 MiB chunks instead of 512 MiB.
-- `NVSHMEM_MAX_TEAMS=8`: NVSHMEM reserves synchronization space on the symmetric heap for 8 team slots instead of 32. Raise it if NVSHMEM reports `No more teams available` at initialization.
-
-Export the `NVSHMEM_*` variables before vLLM starts, so that every worker inherits them. Together they returned about 2 GiB per GPU on H200. They have been used on Hopper only.
-
 ## Multi-Node Deployment
 
 For multi-node deployment, use the DeepEP communication kernel with one of two modes (see [Backend Selection Guide](#backend-selection-guide) above).
