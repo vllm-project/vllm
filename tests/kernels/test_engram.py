@@ -478,7 +478,17 @@ def _engram_aheads(tp_size, max_tokens, min_tokens, part_heads, n_hash_cols, lay
         )
         peer = SimpleNamespace(bytes=bufs[rank].view(torch.uint8), addresses=addresses)
         aheads.append(
-            EngramAhead(engram, layer_idx, max_tokens, min_tokens, rank, tp_size, peer)
+            # One stream per rank, as each rank's process has its own.
+            EngramAhead(
+                engram,
+                layer_idx,
+                max_tokens,
+                min_tokens,
+                rank,
+                tp_size,
+                peer,
+                torch.cuda.Stream(),
+            )
         )
     return aheads, rows, weights
 

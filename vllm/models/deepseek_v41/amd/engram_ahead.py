@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Engram head exchange and WKV GEMM ahead of the decoder layers on gfx950.
+"""Engram head exchange and WKV GEMM ahead of the decoder layers on CDNA3/4.
 
 With the TP-sharded gate (`RocmEngram`), an Engram layer's head all-gather and
 its `wkv` GEMM (each rank's dim slice) read only the step's hash rows, so they
-can run on a side stream behind the decoder layers before it; only the gate's
+can run on the aux stream behind the decoder layers before it; only the gate's
 all-gather, which needs the layer's hidden states, stays inline. The head
 exchange must not be a collective there: a collective kernel waits on the GPU
 for its peers, and one on a side stream next to the main stream's TP
@@ -22,6 +22,9 @@ For the Engram layer at index L:
 
 A rank pushes again only in the next step, after its main stream passed layer
 L's TP collectives, which every peer reaches only after its GEMM read the heads.
+
+The aux stream's other users on this model (shared experts, mHC overlap) only
+take it in steps below the minimum here.
 """
 
 from typing import Protocol
@@ -34,6 +37,7 @@ from vllm.logger import init_logger
 from vllm.models.deepseek_v41.amd.engram import RocmEngram
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
+from vllm.utils.torch_utils import aux_stream
 
 logger = init_logger(__name__)
 
@@ -81,26 +85,31 @@ def _push_rows_kernel(
 def _supported(
     vllm_config: VllmConfig, engram: RocmEngram, layer_idx: int, replay_start: int
 ) -> bool:
-    """Only for a `wkv` whose kernels keep no state shared with other streams:
-    the ROCm MXFP8 quantize and GEMM (AITER's split-K buffers are per stream)."""
+    """CDNA3/4 with the sharded gate (`kv_shards > 1`), for a `wkv` whose
+    kernels keep no state shared with other streams: the ROCm MXFP8 kernels
+    (AITER's split-K buffers and PyTorch's BLAS workspaces are per stream)."""
     if not current_platform.is_rocm():
         return False
     from vllm.model_executor.kernels.linear.mxfp8.aiter_flydsl import (
         AiterFlyDSLMxfp8LinearKernel,
     )
+    from vllm.model_executor.kernels.linear.mxfp8.emulation import (
+        EmulationMxfp8LinearKernel,
+    )
     from vllm.model_executor.kernels.linear.mxfp8.rocm_native import (
         RocmDotScaledMxfp8LinearKernel,
     )
-    from vllm.platforms.rocm import on_gfx950
 
     table = engram.embed_tokens
     parallel_config = vllm_config.parallel_config
     kernel = getattr(getattr(engram.wkv, "quant_method", None), "kernel", None)
+    stream_safe = (
+        AiterFlyDSLMxfp8LinearKernel,
+        RocmDotScaledMxfp8LinearKernel,
+        EmulationMxfp8LinearKernel,
+    )
     return (
-        on_gfx950()
-        and isinstance(
-            kernel, (RocmDotScaledMxfp8LinearKernel, AiterFlyDSLMxfp8LinearKernel)
-        )
+        isinstance(kernel, stream_safe)
         and engram.kv_shards > 1
         and table.tp_size > 1
         and table.dp_size == 1
@@ -118,7 +127,7 @@ def _supported(
 
 class EngramAhead:
     """Runs one Engram layer's head exchange and `wkv` GEMM ahead of the
-    decoder layers, through `peer`: every rank's buffer of at least
+    decoder layers on `stream`, through `peer`: every rank's buffer of at least
     `buffer_bytes(...)`, mapped on every rank."""
 
     def __init__(
@@ -130,6 +139,7 @@ class EngramAhead:
         rank: int,
         tp_size: int,
         peer: _PeerMemory,
+        stream: torch.cuda.Stream,
     ) -> None:
         table = engram.embed_tokens
         self.engram = engram
@@ -144,7 +154,7 @@ class EngramAhead:
         self.heads = peer.bytes.view(torch.bfloat16)[
             : max_tokens * tp_size * self.head_cols
         ].view(max_tokens, tp_size * self.head_cols)
-        self.stream = torch.cuda.Stream(device=peer.bytes.device)
+        self.stream = stream
         self._heads_pushed = torch.cuda.Event()
         self._kv_ready = torch.cuda.Event()
         self._kv: torch.Tensor | None = None
@@ -227,10 +237,14 @@ def maybe_create_engram_ahead(
     configuration applies, which every rank decides alike."""
     if not _supported(vllm_config, engram, layer_idx, replay_start):
         return None
-    from vllm.models.deepseek_v41.amd.mono.common.peer_memory import (
-        MonoUnsupported,
-        PeerBuffer,
-    )
+    try:
+        from vllm.models.deepseek_v41.amd.mono.common.peer_memory import (
+            MonoUnsupported,
+            PeerBuffer,
+        )
+    except ImportError as err:
+        logger.warning_once("Engram layer %d runs inline: %s", layer_idx, err)
+        return None
 
     tp_group = get_tp_group()
     max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
@@ -264,4 +278,5 @@ def maybe_create_engram_ahead(
         tp_group.rank_in_group,
         tp_group.world_size,
         peer,
+        aux_stream(),
     )
