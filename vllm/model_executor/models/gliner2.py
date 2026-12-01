@@ -8,9 +8,9 @@ from torch import nn
 from transformers import DebertaV2Config
 
 from vllm.config import VllmConfig
+from vllm.model_executor.layers.pooler import SelectedTokenScorePooler
 from vllm.model_executor.models.interfaces_base import VllmModelForPooling
-from vllm.model_executor.models.transformers.padded_encoder import PaddedEncoder
-from vllm.model_executor.models.transformers.pooling import SelectedTokenScores
+from vllm.model_executor.models.transformers.pooling import PaddedEncoder
 from vllm.model_executor.models.utils import WeightsMapper
 
 
@@ -25,7 +25,9 @@ class Gliner2ForSchemaExtraction(PaddedEncoder, VllmModelForPooling):
         classifier = nn.Sequential(
             nn.Linear(width, 2 * width), nn.ReLU(), nn.Linear(2 * width, 1)
         )
-        self.pooler = SelectedTokenScores(classifier, positions_key="label_positions")
+        self.pooler = SelectedTokenScorePooler(
+            classifier, positions_key="label_positions"
+        )
 
     @cached_property
     def _from_config_kwargs(self) -> dict:
@@ -43,7 +45,7 @@ class Gliner2ForSchemaExtraction(PaddedEncoder, VllmModelForPooling):
         self.hf_to_vllm_mapper = WeightsMapper(
             orig_to_new_prefix={
                 "encoder.": "model.",
-                "classifier.": "pooler.head.classifier.",
+                "classifier.": "pooler.classifier.",
                 "count_embed.": None,
                 "count_pred.": None,
                 "span_rep.": None,

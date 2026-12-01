@@ -13,7 +13,10 @@ from transformers import PreTrainedConfig
 
 import vllm.envs as envs
 from vllm.config import PoolerConfig, set_current_vllm_config
-from vllm.model_executor.layers.pooler import PoolingParamsUpdate
+from vllm.model_executor.layers.pooler import (
+    PoolingParamsUpdate,
+    SelectedTokenScorePooler,
+)
 from vllm.model_executor.layers.pooler.activations import PoolerNormalize
 from vllm.model_executor.layers.pooler.seqwise.heads import EmbeddingPoolerHead
 from vllm.model_executor.layers.pooler.seqwise.methods import (
@@ -141,9 +144,7 @@ def test_build_pooling_cursor_caches_cpu_status() -> None:
 
 @pytest.mark.cpu_test
 def test_selected_token_scores_respect_request_boundaries() -> None:
-    from vllm.model_executor.models.transformers.pooling import SelectedTokenScores
-
-    pooler = SelectedTokenScores(torch.nn.ReLU(), "label_positions")
+    pooler = SelectedTokenScorePooler(torch.nn.ReLU(), "label_positions")
     hidden = torch.tensor([[1.0], [2.0], [3.0], [-4.0], [5.0]])
     warmup = PoolingParams(task="classify")
     scored = PoolingParams(task="classify", extra_kwargs={"label_positions": [1, 0]})

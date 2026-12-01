@@ -5,10 +5,12 @@ from collections.abc import Mapping, Set
 from itertools import groupby
 
 import torch
+import torch.nn as nn
 
 from vllm.config import PoolerConfig
 from vllm.model_executor.layers.pooler import PoolingParamsUpdate
 from vllm.tasks import PoolingTask
+from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.pool.metadata import PoolingMetadata
 
 from .abstract import Pooler, PoolerOutput
@@ -167,6 +169,50 @@ class IdentityPooler(Pooler):
         return hidden_states
 
 
+class SelectedTokenScorePooler(Pooler):
+    """One scalar logit per requested token position, grouped by request."""
+
+    def __init__(self, classifier: nn.Module, positions_key: str):
+        super().__init__()
+        self.classifier = classifier
+        self.positions_key = positions_key
+
+    def get_supported_tasks(self) -> set[PoolingTask]:
+        return {"classify"}
+
+    def forward(
+        self, hidden_states: torch.Tensor, metadata: PoolingMetadata
+    ) -> list[torch.Tensor]:
+        cursor = metadata.get_pooling_cursor()
+        if cursor.is_partial_prefill():
+            raise ValueError("Selected-token scoring requires complete prompts")
+        indices: list[int] = []
+        counts: list[int] = []
+        offset = 0
+        lengths = cursor.num_scheduled_tokens_cpu.tolist()
+        for length, params in zip(lengths, metadata.pooling_params, strict=True):
+            if params.extra_kwargs is None:  # Runner warmup.
+                counts.append(0)
+            else:
+                positions = params.extra_kwargs.get(self.positions_key)
+                if (
+                    not isinstance(positions, list)
+                    or not positions
+                    or any(type(i) is not int or not 0 <= i < length for i in positions)
+                ):
+                    raise ValueError(
+                        f"Expected valid {self.positions_key} within the prompt"
+                    )
+                indices.extend(offset + i for i in positions)
+                counts.append(len(positions))
+            offset += length
+        if not indices:
+            return list(hidden_states.new_zeros((len(counts), 1)).unbind())
+        rows = async_tensor_h2d(indices, hidden_states.device, torch.long)
+        scores = self.classifier(hidden_states.index_select(0, rows)).flatten()
+        return [s if s.numel() else scores.new_zeros(1) for s in scores.split(counts)]
+
+
 class BOSEOSFilter(Pooler):
     """Filters the BOS and EOS token results from outputs."""
 
@@ -260,4 +306,10 @@ class BgeM3Pooler(Pooler):
         return s
 
 
-__all__ = ["BOSEOSFilter", "DispatchPooler", "IdentityPooler", "BgeM3Pooler"]
+__all__ = [
+    "BOSEOSFilter",
+    "DispatchPooler",
+    "IdentityPooler",
+    "BgeM3Pooler",
+    "SelectedTokenScorePooler",
+]
