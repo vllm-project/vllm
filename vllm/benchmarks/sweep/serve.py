@@ -251,10 +251,13 @@ def server_ctx(
     server_ready_timeout: int = 300,
     num_runs: int = 3,
     warmup_num_prompts: int = 0,
+    needs_server: bool | None = None,
 ):
-    if not _comb_needs_server(
-        serve_comb, bench_params, experiment_dir, num_runs, warmup_num_prompts
-    ):
+    if needs_server is None:
+        needs_server = _comb_needs_server(
+            serve_comb, bench_params, experiment_dir, num_runs, warmup_num_prompts
+        )
+    if not needs_server:
         return contextlib.nullcontext()
 
     return run_server(

@@ -339,6 +339,85 @@ def test_reset_failure_preserves_completed_summary_rows(
     assert not list(output.rglob("*.failure.json"))
 
 
+@pytest.mark.parametrize(
+    "workload_var,workload_iters,warmup",
+    [("max_concurrency", 2, 0), ("max_concurrency", 4, 1), ("request_rate", 4, 1)],
+)
+def test_cached_workload_resume_needs_no_server(
+    tmp_path, sweep_commands, workload_var, workload_iters, warmup
+):
+    """Cached workload plans rebuild offline; missing results still need execution."""
+    script, events = sweep_commands
+    port = get_open_ports_list(1)[0]
+    allow = tmp_path / "allow"
+    allow.touch()
+    output = tmp_path / "results"
+    kwargs = dict(
+        serve_cmd=[
+            str(script),
+            "serve",
+            "--events",
+            str(events),
+            "--allow-resets",
+            str(allow),
+        ],
+        bench_cmd=[str(script), "bench", "--num-prompts", "4"],
+        after_bench_cmd=[],
+        show_stdout=True,
+        server_ready_timeout=10,
+        serve_params=ParameterSweep.from_records(
+            [{"port": port, "reset_result": "false"}]
+        ),
+        bench_params=ParameterSweep.from_records([{"port": port}]),
+        link_vars=[("port", "port")],
+        workload_var=workload_var,
+        workload_iters=workload_iters,
+        experiment_dir=output,
+        num_runs=1,
+        warmup_num_prompts=warmup,
+        dry_run=False,
+        continue_on_error=False,
+    )
+    original = explore_combs_workloads(**kwargs)
+    assert len(original) == workload_iters
+    offline = script.with_name("offline")
+    script.rename(offline)
+    before = events.read_text()
+    (output / "summary.csv").unlink()
+    resumed = explore_combs_workloads(**kwargs)
+    pd.testing.assert_frame_equal(resumed, original, check_exact=True)
+    assert len(pd.read_csv(output / "summary.csv")) == workload_iters
+    assert events.read_text() == before
+
+    result = next(
+        output.rglob(
+            f"*WL--{workload_var}=2/run=0.json" if workload_iters > 2 else "run=0.json"
+        )
+    )
+    saved = result.read_text()
+    for invalid in ("missing", "marked", "malformed", "warmup"):
+        if invalid == "warmup" and not warmup:
+            continue
+        victim = result.parent / "warmup.json" if invalid == "warmup" else result
+        contents = victim.read_text()
+        marker = victim.with_name(victim.stem + ".failure.json")
+        if invalid == "marked":
+            marker.write_text("{}")
+        elif invalid == "malformed":
+            victim.write_text("[]")
+        else:
+            victim.unlink()
+        with pytest.raises(FileNotFoundError):
+            explore_combs_workloads(**kwargs)
+        marker.unlink(missing_ok=True)
+        victim.write_text(contents)
+    assert result.read_text() == saved
+    offline.rename(script)
+    result.unlink()
+    repaired = explore_combs_workloads(**kwargs)
+    pd.testing.assert_frame_equal(repaired, original, check_exact=True)
+
+
 def test_resume_after_interruption_runs_missing_measurements(tmp_path, sweep_commands):
     """A partial summary cannot certify completion after a retry is interrupted."""
     script, events = sweep_commands

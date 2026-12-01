@@ -17,6 +17,7 @@ from .serve import (
     SweepServeArgs,
     _comb_is_valid,
     _get_comb_base_path,
+    _load_completed_run,
     _load_completed_runs,
     _ServerResetError,
     run_comb,
@@ -81,26 +82,47 @@ def _load_completed_workloads(
     num_runs: int,
     workload_var: WorkloadVariable,
     workload_iters: int,
+    *,
+    require_complete: bool = False,
+    warmup_num_prompts: int = 0,
 ) -> list[dict[str, object]]:
     def load(bench_params: ParameterSweepItem, value: int):
         overrides = bench_params | {workload_var: value}
         if not _comb_is_valid(serve_comb, overrides, link_vars):
             return []
-        return _load_completed_runs(
-            _get_comb_base_path(
-                experiment_dir,
-                serve_comb,
-                bench_params,
-                extra_parts=("WL-", f"{workload_var}={value}"),
-            ),
+        base_path = _get_comb_base_path(
+            experiment_dir,
+            serve_comb,
+            bench_params,
+            extra_parts=("WL-", f"{workload_var}={value}"),
+        )
+        rows = _load_completed_runs(
+            base_path,
             serve_comb,
             overrides,
             num_runs,
         )
+        if require_complete:
+            if len(rows) != num_runs:
+                raise ValueError("Workload results are incomplete")
+            if (
+                warmup_num_prompts > 0
+                and _load_completed_run(
+                    base_path / "warmup.json",
+                    serve_comb,
+                    overrides | {"num_prompts": warmup_num_prompts},
+                    -1,
+                )
+                is None
+            ):
+                raise ValueError("Workload warmup is incomplete")
+        return rows
 
     try:
         dataset_size = _get_dataset_size(bench_cmd, bench_comb)
     except (TypeError, ValueError, OverflowError):
+        if require_complete:
+            raise
         return []
     serial = load(bench_comb | {"max_concurrency": 1}, 1)
     batch = load(bench_comb | {"max_concurrency": dataset_size}, dataset_size)
@@ -113,6 +135,8 @@ def _load_completed_workloads(
                 workload_iters,
             )
         except (KeyError, TypeError, ValueError, OverflowError):
+            if require_complete:
+                raise
             values = []
         for value in values:
             intermediate.extend(load(bench_comb, value))
@@ -302,7 +326,11 @@ def explore_combs_workloads(
     for serve_comb in serve_params:
         server_data: list[dict[str, object]] = []
 
-        def completed_runs(serve_comb: ParameterSweepItem = serve_comb):
+        def completed_runs(
+            serve_comb: ParameterSweepItem = serve_comb,
+            *,
+            require_complete: bool = False,
+        ):
             return [
                 row
                 for bench_comb in bench_params
@@ -315,8 +343,17 @@ def explore_combs_workloads(
                     num_runs,
                     workload_var,
                     workload_iters,
+                    require_complete=require_complete,
+                    warmup_num_prompts=warmup_num_prompts,
                 )
             ]
+
+        try:
+            completed_runs(require_complete=True)
+        except (KeyError, TypeError, ValueError, OverflowError):
+            needs_server = True
+        else:
+            needs_server = False
 
         with (
             server_error_handler(
@@ -337,6 +374,7 @@ def explore_combs_workloads(
                 dry_run=dry_run,
                 num_runs=num_runs,
                 warmup_num_prompts=warmup_num_prompts,
+                needs_server=needs_server,
             ) as server,
         ):
             for bench_comb in bench_params:
