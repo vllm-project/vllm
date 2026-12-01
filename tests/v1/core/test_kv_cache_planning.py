@@ -13,6 +13,7 @@ import vllm.v1.core.kv_cache_utils as kv_cache_utils
 from tests.v1.core.utils import (
     chunked_local_layer,
     full_layer,
+    get_kv_cache_config,
     get_kv_cache_configs,
     mamba_layer,
     new_kv_cache_group,
@@ -42,9 +43,6 @@ from vllm.v1.core.kv_cache_planning import (
     can_share_block_table,
     get_kv_cache_groups,
     kv_cache_groups_tp_replicas,
-)
-from vllm.v1.core.kv_cache_utils import (
-    generate_scheduler_kv_cache_config,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
@@ -802,9 +800,8 @@ def test_pipeline_stages_describe_every_stage():
     vllm_config = VllmConfig(model_config=ModelConfig(max_model_len=512))
     vllm_config.cache_config.kv_cache_layout = "LBNHC"
     vllm_config.parallel_config.pipeline_parallel_size = 2
-    kv_cache_configs = get_kv_cache_configs(vllm_config, layer_configs, [2**30] * 4)
 
-    stages = kv_cache_configs[0].whole_model.pipeline_stages
+    stages = get_kv_cache_config(vllm_config, layer_configs, [2**30] * 4).pipeline_stages
 
     page = kv_cache_planning._get_layer_block_stride(layer.spec)
     assert [stage.bytes_per_block for stage in stages] == [2 * page, 3 * page]
@@ -825,22 +822,27 @@ def test_workers_hold_views_of_one_whole_model_config():
     layer_configs = [stage0, stage0, stage1, stage1]
     vllm_config = VllmConfig(model_config=ModelConfig(max_model_len=512))
     vllm_config.cache_config.kv_cache_layout = "LBNHC"
-    kv_cache_configs = get_kv_cache_configs(vllm_config, layer_configs, [2**30] * 4)
 
-    scheduler = generate_scheduler_kv_cache_config(kv_cache_configs)
+    kv_cache_config, worker_stages = kv_cache_planning.get_kv_cache_config(
+        vllm_config,
+        layer_configs,
+        [2**30] * 4,
+        kv_cache_planning.get_global_kv_cache_groups(vllm_config, layer_configs),
+    )
 
     assert sorted(
-        name for group in scheduler.kv_cache_groups for name in group.layer_names
+        name for group in kv_cache_config.kv_cache_groups for name in group.layer_names
     ) == ["attn0", "attn1", "attn2", "mamba"]
-    assert scheduler.kv_cache_tensors == []
-    for config, layers in zip(kv_cache_configs, layer_configs):
-        assert config == scheduler.for_stage(config.stage)
-        assert config.whole_model.kv_cache_groups == scheduler.kv_cache_groups
+    assert kv_cache_config.kv_cache_tensors == []
+    assert worker_stages == [0, 0, 1, 1]
+    for stage, layers in zip(worker_stages, layer_configs):
+        view = kv_cache_config.for_stage(stage)
+        assert view.whole_model is kv_cache_config
         assert {
-            name for group in config.kv_cache_groups for name in group.layer_names
+            name for group in view.kv_cache_groups for name in group.layer_names
         } == set(layers)
-    assert not kv_cache_configs[0].has_mamba_layers
-    assert kv_cache_configs[0].whole_model.has_mamba_layers
+    assert not kv_cache_config.for_stage(0).has_mamba_layers
+    assert kv_cache_config.has_mamba_layers
 
 
 def test_kv_cache_config_skips_uniform_group_owned_by_other_pp_stage():
@@ -2317,10 +2319,9 @@ def test_dflash_drafter_sliding_window_layers_back_only_their_tail(
         "layers.1": target_layer,
         "draft.0": draft_layer,
     }
-    configs = get_kv_cache_configs(config, [layers], [2**30])
     manager_config_by_layer = {
         name: group.manager_config
-        for group in generate_scheduler_kv_cache_config(configs).kv_cache_groups
+        for group in get_kv_cache_config(config, [layers], [2**30]).kv_cache_groups
         for name in group.layer_names
     }
 
@@ -2391,10 +2392,9 @@ def test_kv_tp_replicas(monkeypatch, specs, expected):
     )
     vllm_config.cache_config.kv_cache_layout = "LBNHC"
     mem = sum(lc.spec.page_size_bytes for lc in specs.values()) * 10
-    configs = get_kv_cache_configs(vllm_config, [specs], [mem])
-    assert configs[0].kv_tp_replicas == expected
-    scheduler = generate_scheduler_kv_cache_config(configs)
-    assert scheduler.kv_tp_replicas == expected
+    kv_cache_config = get_kv_cache_config(vllm_config, [specs], [mem])
+    assert kv_cache_config.kv_tp_replicas == expected
+    assert kv_cache_config.for_stage(0).kv_tp_replicas == expected
 
 
 @pytest.mark.parametrize(
@@ -2446,15 +2446,11 @@ def test_shrink_kv_cache_configs_keeps_tensors_and_checks_fit():
     config = kv_cache_planning.get_kv_cache_config_from_groups(
         vllm_config, groups, num_blocks=16
     )
-    scheduler_config = generate_scheduler_kv_cache_config([config])
     assert config.num_blocks == 16
     tensors_before = copy.deepcopy(config.kv_cache_tensors)
 
-    kv_cache_planning.shrink_kv_cache_configs(
-        vllm_config, [config, scheduler_config], 10
-    )
+    kv_cache_planning.shrink_kv_cache_configs(vllm_config, [config], 10)
     assert config.num_blocks == 10
-    assert scheduler_config.num_blocks == 10
     assert config.kv_cache_tensors == [
         replace(tensor, size=tensor.size * 10 // 16) for tensor in tensors_before
     ]
@@ -2481,19 +2477,16 @@ def test_finalize_extensible_kv_cache_keeps_measured_count():
     config = kv_cache_planning.get_kv_cache_config_from_groups(
         vllm_config, groups, num_blocks=capacity
     )
-    scheduler_config = generate_scheduler_kv_cache_config([config])
 
     measured = [
         CompilationTimes(0.0, 0.0, num_kv_blocks=num_blocks)
         for num_blocks in (999, 997)
     ]
     assert (
-        kv_cache_planning.finalize_extensible_kv_cache(
-            vllm_config, [config], scheduler_config, measured
-        )
+        kv_cache_planning.finalize_extensible_kv_cache(vllm_config, config, measured)
         == 997
     )
-    assert config.num_blocks == scheduler_config.num_blocks == 997
+    assert config.num_blocks == 997
     assert vllm_config.cache_config.num_gpu_blocks == 997
 
 
@@ -2512,11 +2505,9 @@ def test_finalize_extensible_kv_cache_refits_auto_max_model_len():
     config = kv_cache_planning.get_kv_cache_config_from_groups(
         vllm_config, groups, num_blocks=32
     )
-    scheduler_config = generate_scheduler_kv_cache_config([config])
-
     measured = [CompilationTimes(0.0, 0.0, num_kv_blocks=9)]
     kv_cache_planning.finalize_extensible_kv_cache(
-        vllm_config, [config], scheduler_config, measured
+        vllm_config, config, measured
     )
     # 8 usable blocks besides the null block.
     assert vllm_config.model_config.max_model_len == spec.block_size * 8
@@ -2546,12 +2537,10 @@ def test_finalize_extensible_kv_cache_auto_max_model_len_warns_when_short(
     config = kv_cache_planning.get_kv_cache_config_from_groups(
         vllm_config, groups, num_blocks=32
     )
-    scheduler_config = generate_scheduler_kv_cache_config([config])
-
     caplog_vllm.clear()
     measured = [CompilationTimes(0.0, 0.0, num_kv_blocks=9)]
     kv_cache_planning.finalize_extensible_kv_cache(
-        vllm_config, [config], scheduler_config, measured
+        vllm_config, config, measured
     )
     assert vllm_config.model_config.max_model_len == fitted
     records = [
@@ -2582,13 +2571,11 @@ def test_finalize_extensible_kv_cache_auto_max_model_len_no_room():
     config = kv_cache_planning.get_kv_cache_config_from_groups(
         vllm_config, groups, num_blocks=32
     )
-    scheduler_config = generate_scheduler_kv_cache_config([config])
-
     # Only the null block fits.
     measured = [CompilationTimes(0.0, 0.0, num_kv_blocks=1)]
     with pytest.raises(ValueError, match="gpu_memory_utilization"):
         kv_cache_planning.finalize_extensible_kv_cache(
-            vllm_config, [config], scheduler_config, measured
+            vllm_config, config, measured
         )
 
 

@@ -223,7 +223,6 @@ class SchedulerOffloadConfig(NamedTuple):
                         f"tokens_per_chunk ({config.tokens_per_chunk})."
                     )
 
-        model = kv_cache_config.whole_model
         return cls(
             num_workers=vllm_config.parallel_config.world_size,
             kv_group_configs=kv_group_configs,
@@ -245,10 +244,7 @@ class SchedulerOffloadConfig(NamedTuple):
                     // g.tokens_per_block
                     for g in spec.config.groups
                 )
-                for view in (
-                    [model.for_stage(i) for i in range(len(model.pipeline_stages))]
-                    or [kv_cache_config]
-                )
+                for view in kv_cache_config.whole_model.stage_views()
             ),
             num_hash_lookahead_tokens=vllm_config.num_hash_lookahead_tokens,
             cache_hit_alignment_tokens=cache_hit_alignment,

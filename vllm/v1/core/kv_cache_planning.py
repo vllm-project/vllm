@@ -1300,14 +1300,14 @@ def _project_kv_cache_groups_to_worker(
     return [group.for_layers(worker_spec) for group in global_kv_cache_groups]
 
 
-def _whole_model_views(
+def _whole_model_config(
     builder: KVCacheConfigBuilder,
     vllm_config: VllmConfig,
     kv_cache_configs: list[KVCacheConfig],
-) -> list[KVCacheConfig]:
-    """Each worker's configuration as its pipeline stage's view of one
-    configuration of the whole model. The workers of a stage hold the same
-    layers; stages come in PP rank order, as the workers do."""
+) -> tuple[KVCacheConfig, list[int]]:
+    """The configuration of the whole model that the workers' configurations
+    are views of, and the pipeline stage of each worker. The workers of a stage
+    hold the same layers; stages come in PP rank order, as the workers do."""
     worker_layers = [
         frozenset(
             name for group in config.kv_cache_groups for name in group.layer_names
@@ -1359,16 +1359,16 @@ def _whole_model_views(
     model.needs_kv_cache_zeroing = any(
         config.needs_kv_cache_zeroing for config in stage_configs
     )
-    return [model.for_stage(stage_ids[layers]) for layers in worker_layers]
+    return model, [stage_ids[layers] for layers in worker_layers]
 
 
-def get_kv_cache_configs(
+def get_kv_cache_config(
     vllm_config: VllmConfig,
     layer_configs: list[dict[str, KVCacheLayerConfig]],
     available_memory: list[int],
     global_kv_cache_groups: list[KVCacheGroup],
-) -> list[KVCacheConfig]:
-    """Generates the KV cache configurations for a model.
+) -> tuple[KVCacheConfig, list[int]]:
+    """Generates the KV cache configuration of a model.
     Since we use a shared centralized controller for all workers, we need the
     `kv_cache_config` to be consistent across all workers to make sure
     the KV cache allocation can be applied to all workers. However, different
@@ -1387,8 +1387,8 @@ def get_kv_cache_configs(
        different PP stages are similar.)
     5. Change the num_blocks of each worker to the smallest among all workers
        and shrink tensor sizes proportionally to avoid allocating unused memory.
-    6. Combine them into one configuration of the whole model, of which each
-       worker gets its pipeline stage's view.
+    6. Combine them into one configuration of the whole model; each worker
+       allocates its pipeline stage's view of it (`KVCacheConfig.for_stage`).
 
     Args:
         vllm_config: The global VllmConfig
@@ -1399,7 +1399,8 @@ def get_kv_cache_configs(
         global_kv_cache_groups: From `get_global_kv_cache_groups`.
 
     Returns:
-        Each worker's view of the whole model's KVCacheConfig.
+        The KVCacheConfig of the whole model, and the pipeline stage of each
+        worker.
 
     """
     builder = get_kv_cache_config_builder(vllm_config)
@@ -1494,7 +1495,7 @@ def get_kv_cache_configs(
             min_num_blocks,
         )
 
-    return _whole_model_views(builder, vllm_config, kv_cache_configs)
+    return _whole_model_config(builder, vllm_config, kv_cache_configs)
 
 
 def resolve_mamba_block_size(
@@ -1661,14 +1662,13 @@ def shrink_kv_cache_configs(
 
 def finalize_extensible_kv_cache(
     vllm_config: VllmConfig,
-    kv_cache_configs: list[KVCacheConfig],
-    scheduler_kv_cache_config: KVCacheConfig,
+    kv_cache_config: KVCacheConfig,
     compilation_times: list["CompilationTimes"],
 ) -> int:
     """Settle the KV cache size from the memory workers measured after warmup.
 
-    Every rank must agree on one block count, so the minimum becomes the
-    scheduler's num_blocks; the caller commits it on the workers.
+    Every rank must agree on one block count, so the minimum becomes the whole
+    model's num_blocks; the caller commits it on the workers.
     """
     # No measurements: the elastic-EP scale-up path skips warmup. Elastic EP
     # leaves the extensible KV cache off, so this branch is not reached; it
@@ -1678,27 +1678,27 @@ def finalize_extensible_kv_cache(
         for times in compilation_times
         if times.num_kv_blocks is not None
     )
-    num_blocks = min(block_counts, default=scheduler_kv_cache_config.num_blocks)
-    num_blocks = min(num_blocks, scheduler_kv_cache_config.num_blocks)
+    num_blocks = min(block_counts, default=kv_cache_config.num_blocks)
+    num_blocks = min(num_blocks, kv_cache_config.num_blocks)
     if vllm_config.model_config.original_max_model_len == -1:
         # The context length was fitted to the reserved capacity, before CUDA
         # graphs and warmup took their share; fit it again to the measured one.
         builder = get_kv_cache_config_builder(vllm_config)
-        groups_per_worker = [config.kv_cache_groups for config in kv_cache_configs]
+        groups_per_stage = [
+            view.kv_cache_groups for view in kv_cache_config.stage_views()
+        ]
         available_memory = [
             (num_blocks - 1)
             * _pool_bytes_per_block_from_builder(builder, vllm_config, groups)
             if groups
             else 0
-            for groups in groups_per_worker
+            for groups in groups_per_stage
         ]
         _auto_fit_max_model_len(
-            builder, vllm_config, groups_per_worker, available_memory, after_warmup=True
+            builder, vllm_config, groups_per_stage, available_memory, after_warmup=True
         )
-    shrink_kv_cache_configs(
-        vllm_config, kv_cache_configs + [scheduler_kv_cache_config], num_blocks
-    )
+    shrink_kv_cache_configs(vllm_config, [kv_cache_config], num_blocks)
     vllm_config.cache_config.num_gpu_blocks = num_blocks
-    if scheduler_kv_cache_config.kv_cache_groups:
-        update_kv_cache_capacity(vllm_config, scheduler_kv_cache_config)
+    if kv_cache_config.kv_cache_groups:
+        update_kv_cache_capacity(vllm_config, kv_cache_config)
     return num_blocks

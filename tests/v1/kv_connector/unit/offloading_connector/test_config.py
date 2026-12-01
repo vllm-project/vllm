@@ -23,7 +23,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import round_up
 from vllm.v1.core.kv_cache_planning import kv_cache_groups_tp_replicas
-from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
     HiSparseResidentManager,
@@ -341,23 +340,7 @@ def _replicated_layout(
         config.parallel_config.decode_context_parallel_size,
     )
 
-    # Scheduler and Worker offload config
-    worker_offload_config = build_offloading_config(config, kv_cache_config)
-    scheduler_offload_config = build_offloading_config(
-        config, generate_scheduler_kv_cache_config([kv_cache_config])
-    )
-    # Verify that the Worker and Scheduler agree on replication.
-    # and worker-bytes-per-block
-    assert (
-        worker_offload_config.replicated_layout
-        == scheduler_offload_config.replicated_layout
-    )
-    assert (
-        worker_offload_config.worker_kv_bytes_per_block
-        == scheduler_offload_config.worker_kv_bytes_per_block
-    )
-
-    return worker_offload_config.replicated_layout
+    return build_offloading_config(config, kv_cache_config).replicated_layout
 
 
 _SWA_MLA_PAGE = _MLA_PAGE
@@ -604,11 +587,7 @@ def test_hisparse_partial_group_size_survives_scheduler_flattening():
 
     config = _make_vllm_config()
     worker = build_offloading_config(config, kv_cache_config)
-    scheduler = build_offloading_config(
-        config, generate_scheduler_kv_cache_config([kv_cache_config])
-    )
 
-    assert worker.worker_kv_bytes_per_block == scheduler.worker_kv_bytes_per_block
     assert worker.worker_kv_bytes_per_block == indexer.page_size_bytes
 
 
@@ -1258,8 +1237,7 @@ def test_canonical_layout_certifies_v2_model_runner():
 
 
 @pytest.mark.parametrize("tp_size", [1, 2, 4])
-@pytest.mark.parametrize("scheduler", [False, True])
-def test_canonical_mla_dsa_rows_are_tp_independent(tp_size, scheduler):
+def test_canonical_mla_dsa_rows_are_tp_independent(tp_size):
     specs = {
         f"l{i}": _mla_spec(block_size=64, head_size=size, dtype=torch.uint8)
         for i, size in enumerate([656] * 4 + [132] * 3)
@@ -1277,8 +1255,6 @@ def test_canonical_mla_dsa_rows_are_tp_independent(tp_size, scheduler):
         ],
         kv_cache_groups=[uniform],
     )
-    if scheduler:
-        kv_cache_config = generate_scheduler_kv_cache_config([kv_cache_config])
     config = _make_vllm_config(
         tensor_parallel_size=tp_size,
         extra_config={"canonical_layout": True, "cpu_bytes_to_use": 196608 * 8},

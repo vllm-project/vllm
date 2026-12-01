@@ -60,13 +60,12 @@ from vllm.v1.core import kv_cache_utils
 from vllm.v1.core.kv_cache_planning import (
     finalize_extensible_kv_cache,
     get_global_kv_cache_groups,
-    get_kv_cache_configs,
+    get_kv_cache_config,
     resolve_mamba_block_size,
 )
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     frontend_block_hashes,
-    generate_scheduler_kv_cache_config,
     get_request_block_hasher,
     init_none_hash,
     resolve_cache_hit_alignment_tokens,
@@ -349,8 +348,11 @@ class EngineCore:
         # Track max_model_len before KV cache config to detect auto-fit changes
         max_model_len_before = vllm_config.model_config.max_model_len
 
-        kv_cache_configs = get_kv_cache_configs(
+        scheduler_kv_cache_config, worker_stages = get_kv_cache_config(
             vllm_config, layer_configs, available_gpu_memory, global_kv_cache_groups
+        )
+        scheduler_kv_cache_config.kv_cache_layout = (
+            vllm_config.cache_config.kv_cache_layout
         )
 
         # If auto-fit reduced max_model_len, sync the new value to workers.
@@ -360,10 +362,6 @@ class EngineCore:
         if max_model_len_after != max_model_len_before:
             self.collective_rpc("update_max_model_len", args=(max_model_len_after,))
 
-        scheduler_kv_cache_config = generate_scheduler_kv_cache_config(kv_cache_configs)
-        scheduler_kv_cache_config.kv_cache_layout = (
-            vllm_config.cache_config.kv_cache_layout
-        )
         vllm_config.cache_config.num_gpu_blocks = scheduler_kv_cache_config.num_blocks
         kv_cache_groups = scheduler_kv_cache_config.kv_cache_groups
         if kv_cache_groups:
@@ -400,22 +398,17 @@ class EngineCore:
         scheduler_kv_cache_config.cache_hit_alignment_tokens = (
             cache_hit_alignment_tokens
         )
-        # Each worker allocates its pipeline stage's view of the resolved config.
-        kv_cache_configs = [
-            scheduler_kv_cache_config.for_stage(kv_cache_config.stage)
-            for kv_cache_config in kv_cache_configs
-        ]
 
-        self.model_executor.initialize_from_config(kv_cache_configs)
+        # Each worker allocates its pipeline stage's view of the config.
+        self.model_executor.initialize_from_config(
+            [scheduler_kv_cache_config.for_stage(stage) for stage in worker_stages]
+        )
         compilation_times = []
         if not envs.VLLM_ELASTIC_EP_SCALE_UP_LAUNCH:
             compilation_times = self.model_executor.compile_or_warm_up_model()
         if extensible:
             num_blocks = finalize_extensible_kv_cache(
-                vllm_config,
-                kv_cache_configs,
-                scheduler_kv_cache_config,
-                compilation_times,
+                vllm_config, scheduler_kv_cache_config, compilation_times
             )
             max_model_len = vllm_config.model_config.max_model_len
             if max_model_len != max_model_len_after:

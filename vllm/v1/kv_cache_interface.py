@@ -881,9 +881,6 @@ class KVCacheConfig:
     model: KVCacheConfig | None = field(default=None, compare=False, repr=False)
     """The whole model's configuration, in a pipeline stage's view of it."""
 
-    stage: int = field(default=0, compare=False, repr=False)
-    """The pipeline stage this is the view of, with `model` set."""
-
     needs_kv_cache_zeroing: bool = field(init=False)
     """Whether newly allocated attention blocks must be zeroed before use.
 
@@ -915,10 +912,14 @@ class KVCacheConfig:
             ],
             pipeline_stages=(),
             model=self,
-            stage=stage,
         )
         view.needs_kv_cache_zeroing = self.needs_kv_cache_zeroing
         return view
+
+    def stage_views(self) -> list[KVCacheConfig]:
+        """Every pipeline stage's view of this whole model's configuration; the
+        configuration itself when it describes no stages."""
+        return [self.for_stage(i) for i in range(len(self.pipeline_stages))] or [self]
 
     @cached_property
     def transfer_group_ids(self) -> tuple[int, ...]:

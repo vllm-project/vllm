@@ -489,14 +489,30 @@ def new_mla_spec(cache_dtype_str=None, block_size: int = 16):
     )
 
 
+def get_kv_cache_config(
+    vllm_config: VllmConfig,
+    layer_configs: list[dict[str, KVCacheLayerConfig]],
+    available_memory: list[int],
+) -> KVCacheConfig:
+    """The whole model's config."""
+    return kv_cache_planning.get_kv_cache_config(
+        vllm_config,
+        layer_configs,
+        available_memory,
+        kv_cache_planning.get_global_kv_cache_groups(vllm_config, layer_configs),
+    )[0]
+
+
 def get_kv_cache_configs(
     vllm_config: VllmConfig,
     layer_configs: list[dict[str, KVCacheLayerConfig]],
     available_memory: list[int],
 ) -> list[KVCacheConfig]:
-    return kv_cache_planning.get_kv_cache_configs(
+    """Each worker's view of the whole model's config."""
+    kv_cache_config, worker_stages = kv_cache_planning.get_kv_cache_config(
         vllm_config,
         layer_configs,
         available_memory,
         kv_cache_planning.get_global_kv_cache_groups(vllm_config, layer_configs),
     )
+    return [kv_cache_config.for_stage(stage) for stage in worker_stages]
