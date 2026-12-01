@@ -24,6 +24,7 @@ from tests.v1.attention.utils import (
 from vllm import _custom_ops as ops
 from vllm.config import CUDAGraphMode
 from vllm.config.vllm import VllmConfig, set_current_vllm_config
+from vllm.forward_context import ForwardContext, override_forward_context
 from vllm.model_executor.layers.attention import mla_attention as mla_attention_module
 from vllm.model_executor.layers.attention.mla_attention import (
     MLAAttention,
@@ -660,6 +661,125 @@ def test_aiter_fused_rope_kv_cache_decode_query_matches_unfused_ops(
         ref[..., kv_lora_rank:].view(torch.uint8),
     )
     assert torch.equal(kv_cache, ref_cache)
+
+
+def _deferrable_mla_layer(num_padded_heads: int | None) -> MLAAttention:
+    """An MLAAttention with only the state defer_rope_kv_cache_update and
+    _take_deferred_rope_kv_cache read, with the AITER rope + KV-cache decode
+    query enabled and an impl that pads the query to num_padded_heads."""
+    layer = MLAAttention.__new__(MLAAttention)
+    torch.nn.Module.__init__(layer)
+    layer.layer_name = "model.layers.0.self_attn.attn"
+    layer.qk_rope_head_dim = 64
+    layer.is_aiter_fused_rope_kv_cache_decode_query_enabled = True
+    layer.kv_b_proj = torch.nn.Module()
+    layer.impl = SimpleNamespace(
+        decode_query_padded_num_heads=lambda attn_metadata: num_padded_heads
+    )
+    return layer
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "mode, change, deferred",
+    [
+        (CUDAGraphMode.NONE, None, True),
+        (CUDAGraphMode.FULL, None, True),
+        (CUDAGraphMode.PIECEWISE, None, False),
+        (CUDAGraphMode.NONE, "ubatch", False),
+        (CUDAGraphMode.NONE, "prefill", False),
+        (CUDAGraphMode.NONE, "fp32_cos_sin_cache", False),
+        (CUDAGraphMode.NONE, "unpadded_query", False),
+        (CUDAGraphMode.NONE, "kv_b_proj_lora", False),
+        (CUDAGraphMode.NONE, "disabled", False),
+    ],
+)
+def test_defer_rope_kv_cache_update_hands_off_only_what_forward_impl_takes(
+    mode, change, deferred
+):
+    """fused_rope_unified_mla_kv_cache_update skips concat_and_cache_mla_rope_fused
+    exactly when defer_rope_kv_cache_update returns True. A True must leave a
+    record in the forward context that forward_impl takes once, and every step
+    the fused AITER decode query cannot serve must return False with no record."""
+    layer = _deferrable_mla_layer(None if change == "unpadded_query" else 16)
+    if change == "kv_b_proj_lora":
+        layer.kv_b_proj.apply_mla_absorbed_kv_b_lora = lambda *args, **kwargs: None
+    if change == "disabled":
+        layer.is_aiter_fused_rope_kv_cache_decode_query_enabled = False
+    attn_metadata = SimpleNamespace(
+        num_prefills=1 if change == "prefill" else 0,
+        num_decode_tokens=3 if change == "prefill" else 4,
+        num_actual_tokens=4,
+    )
+    cos_sin_dtype = torch.float32 if change == "fp32_cos_sin_cache" else torch.bfloat16
+    cos_sin_cache = torch.zeros(8, 64, dtype=cos_sin_dtype)
+    positions = torch.zeros(4, dtype=torch.long)
+    slot_mapping = torch.zeros(4, dtype=torch.long)
+    forward_context = ForwardContext(
+        no_compile_layers={},
+        attn_metadata={},
+        slot_mapping={},
+        cudagraph_runtime_mode=mode,
+        ubatch_slices=[] if change == "ubatch" else None,
+    )
+
+    with override_forward_context(forward_context):
+        assert (
+            layer.defer_rope_kv_cache_update(
+                attn_metadata,
+                positions,
+                cos_sin_cache,
+                False,
+                slot_mapping,
+                torch.ones(1, dtype=torch.float32),
+            )
+            is deferred
+        )
+        record = layer._take_deferred_rope_kv_cache()
+        assert (record is not None) is deferred
+        if record is not None:
+            assert record.positions is positions
+            assert record.slot_mapping is slot_mapping
+            assert record.num_padded_heads == 16
+        assert layer._take_deferred_rope_kv_cache() is None
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "num_heads, padded_num_heads, variant, expected",
+    [
+        (8, 0, None, 16),
+        (8, 16, None, 16),
+        (8, 32, None, 32),
+        (32, 48, None, None),
+        (8, 16, "dcp_segmented", None),
+        (8, 16, "gluon_decode", None),
+    ],
+)
+def test_aiter_decode_query_padded_num_heads_matches_forward_mqa(
+    num_heads, padded_num_heads, variant, expected
+):
+    """The fused decode query is built with this head count, so it must be the
+    count AiterMLAImpl._forward_mqa pads to (decode.padded_num_heads, else the
+    next multiple of 16), or None when _forward_mqa reads the unpadded query or
+    tiles heads instead of repeating them."""
+    rocm_aiter_mla = pytest.importorskip(
+        "vllm.v1.attention.backends.mla.rocm_aiter_mla"
+    )
+    impl = object.__new__(rocm_aiter_mla.AiterMLAImpl)
+    impl.num_heads = num_heads
+    impl.dcp_world_size = 1
+    route = rocm_aiter_mla._DCPDecodeRoute
+    decode = SimpleNamespace(
+        use_gluon_decode=variant == "gluon_decode",
+        use_gluon_verify=False,
+        dcp_route=route.SEGMENTED if variant == "dcp_segmented" else route.PLAIN,
+        padded_num_heads=padded_num_heads,
+    )
+
+    assert impl.decode_query_padded_num_heads(SimpleNamespace(decode=decode)) == (
+        expected
+    )
 
 
 # Validate parameter combinations during collection, before GPU fixtures run.
