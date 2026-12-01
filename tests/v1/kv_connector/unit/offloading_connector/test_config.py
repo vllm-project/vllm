@@ -312,15 +312,17 @@ def _parallelism_agnostic(
 
 
 def _scheduler_kv_cache_config(kv_cache_config: KVCacheConfig) -> KVCacheConfig:
-    """The scheduler's config for a single-stage worker, which the engine core
-    gives the stage's block size in bytes like every worker."""
-    kv_cache_config.pipeline_stages = (
-        KVCacheStage(
-            bytes_per_block=kv_cache_config.kv_cache_tensors[0].size
-            // kv_cache_config.num_blocks,
-            kv_cache_groups=tuple(kv_cache_config.kv_cache_groups),
-        ),
-    )
+    """The scheduler's config for a single-stage worker. Like the engine core,
+    give both the stage's block size in bytes, here read from the worker's
+    tensors when it has any."""
+    if kv_cache_config.kv_cache_tensors:
+        kv_cache_config.pipeline_stages = (
+            KVCacheStage(
+                bytes_per_block=kv_cache_config.kv_cache_tensors[0].size
+                // kv_cache_config.num_blocks,
+                kv_cache_groups=tuple(kv_cache_config.kv_cache_groups),
+            ),
+        )
     return generate_scheduler_kv_cache_config([kv_cache_config])
 
 
