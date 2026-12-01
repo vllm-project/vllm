@@ -476,6 +476,8 @@ vLLM assumes that its cache directories are **private and trusted**. Cache conte
 
 **Do not share vLLM cache directories with untrusted users or mount them from untrusted storage.** Treat the cache directory with the same care as the vLLM installation itself.
 
+Use [`ExampleConnector`](../features/disagg_prefill.md) only in a trusted test environment. It writes KV cache data to disk. Set `shared_storage_path` to a private directory shared by the vLLM processes running the test.
+
 ### Cache Directory Configuration
 
 Most cache paths default to subdirectories under a single root. Changing `VLLM_CACHE_ROOT` changes the default location for all features that inherit from it. When `torch.compile` caching is enabled (the default), vLLM also redirects `TRITON_CACHE_DIR` into this tree. If compile caching is disabled, Triton falls back to its own default location (`~/.triton/cache`).
