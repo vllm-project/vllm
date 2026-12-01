@@ -169,7 +169,7 @@ pytest -s -v tests/test_logger.py
     `python3-dev` with `sudo apt install python3-dev`.
 
 !!! warning "Warnings"
-    Currently, the repository is not fully checked by `mypy`.
+    Currently, only `vllm/` and `tests/` are checked by `mypy`.
 
     ---
 
