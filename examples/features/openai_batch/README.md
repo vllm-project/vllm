@@ -311,47 +311,21 @@ az storage blob upload \
 ```python
 import datetime
 from azure.identity import DefaultAzureCredential
-from azure.storage.blob import (
-    BlobSasPermissions,
-    BlobServiceClient,
-    generate_blob_sas,
-)
+from azure.storage.blob import BlobSasPermissions, BlobServiceClient, generate_blob_sas
 
-account_name = "MY_ACCOUNT"
-container_name = "MY_CONTAINER"
-input_blob = "MY_INPUT_FILE.jsonl"
-output_blob = "MY_OUTPUT_FILE.jsonl"
-
-account_url = f"https://{account_name}.blob.core.windows.net"
+account, container = "MY_ACCOUNT", "MY_CONTAINER"
+account_url = f"https://{account}.blob.core.windows.net"
 client = BlobServiceClient(account_url=account_url, credential=DefaultAzureCredential())
 now = datetime.datetime.now(datetime.timezone.utc)
 expiry = now + datetime.timedelta(hours=1)
-delegation_key = client.get_user_delegation_key(
-    key_start_time=now - datetime.timedelta(minutes=5),
-    key_expiry_time=expiry,
-)
+udk = client.get_user_delegation_key(now - datetime.timedelta(minutes=5), expiry)
 
-input_sas = generate_blob_sas(
-    account_name=account_name,
-    container_name=container_name,
-    blob_name=input_blob,
-    user_delegation_key=delegation_key,
-    permission=BlobSasPermissions(read=True),
-    expiry=expiry,
-)
-output_sas = generate_blob_sas(
-    account_name=account_name,
-    container_name=container_name,
-    blob_name=output_blob,
-    user_delegation_key=delegation_key,
-    permission=BlobSasPermissions(create=True, write=True),
-    expiry=expiry,
-)
-
-input_url = f"{account_url}/{container_name}/{input_blob}?{input_sas}"
-output_url = f"{account_url}/{container_name}/{output_blob}?{output_sas}"
-print(f"export input_url='{input_url}'")
-print(f"export output_url='{output_url}'")
+for var, blob, perm in [
+    ("input_url", "MY_INPUT_FILE.jsonl", BlobSasPermissions(read=True)),
+    ("output_url", "MY_OUTPUT_FILE.jsonl", BlobSasPermissions(create=True, write=True)),
+]:
+    sas = generate_blob_sas(account, container, blob, user_delegation_key=udk, permission=perm, expiry=expiry)
+    print(f"export {var}='{account_url}/{container}/{blob}?{sas}'")
 ```
 
 ### Step 3: Run the batch runner using your SAS URLs

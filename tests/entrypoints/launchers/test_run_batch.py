@@ -29,6 +29,7 @@ from vllm.entrypoints.launchers.run_batch import (
     BatchRequestInput,
     BatchRequestOutput,
     BatchTranscriptionRequest,
+    _get_upload_headers,
     batch_output_writer,
     dispatch_batch,
     download_bytes_from_url,
@@ -1391,56 +1392,32 @@ async def test_upload_data_error_includes_awaited_response_body():
     assert "coroutine" not in message
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "output_url",
+    ("output_url", "expected"),
     [
-        "https://myacct.blob.core.windows.net/mycontainer/output.jsonl?sig=abc",
-        "https://myacct.blob.core.usgovcloudapi.net/mycontainer/output.jsonl?sig=abc",
-        "https://myacct.blob.core.chinacloudapi.cn/mycontainer/output.jsonl?sig=abc",
-        "https://myacct.z12.blob.storage.azure.net/mycontainer/output.jsonl?sig=abc",
+        (
+            "https://a.blob.core.windows.net/c/out.jsonl?sig=x",
+            {"x-ms-blob-type": "BlockBlob"},
+        ),
+        (
+            "https://a.blob.core.usgovcloudapi.net/c/out.jsonl?sig=x",
+            {"x-ms-blob-type": "BlockBlob"},
+        ),
+        (
+            "https://a.blob.core.chinacloudapi.cn/c/out.jsonl?sig=x",
+            {"x-ms-blob-type": "BlockBlob"},
+        ),
+        (
+            "https://a.z12.blob.storage.azure.net/c/out.jsonl?sig=x",
+            {"x-ms-blob-type": "BlockBlob"},
+        ),
+        ("https://s3.us-west-2.amazonaws.com/b/out.jsonl", None),
+        ("https://storage.googleapis.com/b/out.jsonl", None),
+        ("https://evil-blob.core.windows.net.example.com/c/out.jsonl", None),
     ],
 )
-@pytest.mark.parametrize("from_file", [False, True])
-async def test_upload_data_sets_azure_blob_type_header(output_url, from_file, tmp_path):
-    """Azure Blob Storage PUT requests include x-ms-blob-type: BlockBlob."""
-    session = _make_aiohttp_put_session(status=201)
-    data_or_file = "payload"
-    if from_file:
-        path = tmp_path / "output.jsonl"
-        path.write_text(data_or_file, encoding="utf-8")
-        data_or_file = str(path)
-
-    with patch(
-        "vllm.entrypoints.launchers.run_batch.aiohttp.ClientSession",
-        return_value=session,
-    ):
-        await upload_data(output_url, data_or_file, from_file=from_file)
-
-    assert session.put.call_count == 1
-    assert session.put.call_args.kwargs["headers"] == {"x-ms-blob-type": "BlockBlob"}
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "output_url",
-    [
-        "https://s3.us-west-2.amazonaws.com/my-bucket/output.jsonl?X-Amz-Signature=abc",
-        "https://storage.googleapis.com/my-bucket/output.jsonl?X-Goog-Signature=abc",
-        "https://evil-blob.core.windows.net.example.com/container/output.jsonl",
-    ],
-)
-async def test_upload_data_omits_azure_headers_for_non_azure_urls(output_url):
-    """Non-Azure presigned URLs do not receive Azure-specific PUT headers."""
-    session = _make_aiohttp_put_session(status=200)
-    with patch(
-        "vllm.entrypoints.launchers.run_batch.aiohttp.ClientSession",
-        return_value=session,
-    ):
-        await upload_data(output_url, b"payload", from_file=False)
-
-    assert session.put.call_count == 1
-    assert session.put.call_args.kwargs["headers"] is None
+def test_get_upload_headers(output_url, expected):
+    assert _get_upload_headers(output_url) == expected
 
 
 @pytest.mark.asyncio
@@ -1448,32 +1425,21 @@ async def test_upload_data_omits_azure_headers_for_non_azure_urls(output_url):
 async def test_batch_output_writer_azure_blob_put_end_to_end(
     tmp_path, monkeypatch, use_tmp_dir
 ):
-    """End-to-end regression: real dispatch_batch -> batch_output_writer -> HTTP PUT.
-
-    The local HTTP server enforces Azure Blob Storage's mandatory
-    ``x-ms-blob-type: BlockBlob`` header on PUT requests, rejecting requests
-    without it with HTTP 400.
-    """
+    """End-to-end PUT via dispatch_batch -> batch_output_writer against a local
+    HTTP server requiring Azure's x-ms-blob-type: BlockBlob header."""
     received: dict[str, object] = {}
 
     class _AzureBlobHandler(BaseHTTPRequestHandler):
         def do_PUT(self):
-            length = int(self.headers.get("Content-Length", "0"))
-            body = self.rfile.read(length)
-            blob_type = self.headers.get("x-ms-blob-type")
-            if blob_type != "BlockBlob":
-                err = (
-                    b"<Error><Code>MissingRequiredHeader</Code>"
-                    b"<HeaderName>x-ms-blob-type</HeaderName></Error>"
-                )
+            body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            if self.headers.get("x-ms-blob-type") != "BlockBlob":
+                err = b"<Error><Code>MissingRequiredHeader</Code></Error>"
                 self.send_response(400)
                 self.send_header("Content-Length", str(len(err)))
                 self.end_headers()
                 self.wfile.write(err)
                 return
-            received["path"] = self.path
-            received["blob_type"] = blob_type
-            received["body"] = body.decode("utf-8")
+            received.update(path=self.path, body=body.decode("utf-8"))
             self.send_response(201)
             self.send_header("Content-Length", "0")
             self.end_headers()
@@ -1486,32 +1452,34 @@ async def test_batch_output_writer_azure_blob_put_end_to_end(
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
 
-    # Route the test hostnames to the local HTTP server without mocking aiohttp.
     real_getaddrinfo = socket.getaddrinfo
-
-    def _fake_getaddrinfo(host, port_arg, *args, **kwargs):
-        if host in ("testacct.blob.core.windows.net", "other.example.com"):
-            return real_getaddrinfo("127.0.0.1", port_arg, *args, **kwargs)
-        return real_getaddrinfo(host, port_arg, *args, **kwargs)
-
-    monkeypatch.setattr(socket, "getaddrinfo", _fake_getaddrinfo)
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, p, *a, **kw: real_getaddrinfo(
+            "127.0.0.1"
+            if host in ("testacct.blob.core.windows.net", "other.example.com")
+            else host,
+            p,
+            *a,
+            **kw,
+        ),
+    )
     monkeypatch.setattr(
         run_batch_module,
         "run_one_request",
         AsyncMock(side_effect=lambda req_json, _: _response(req_json)),
     )
     monkeypatch.setattr(
-        "vllm.entrypoints.launchers.run_batch.asyncio.sleep",
-        AsyncMock(),
+        "vllm.entrypoints.launchers.run_batch.asyncio.sleep", AsyncMock()
     )
 
     input_path = _write_batch(tmp_path, [json.dumps(r) for r in _chat_requests(2)])
     tmp_dir = str(tmp_path) if use_tmp_dir else None
     azure_url = (
-        f"http://testacct.blob.core.windows.net:{port}"
-        "/vllm-test/output.jsonl?sp=cw&sig=test"
+        f"http://testacct.blob.core.windows.net:{port}/c/output.jsonl?sp=cw&sig=test"
     )
-    non_azure_url = f"http://other.example.com:{port}/vllm-test/output.jsonl"
+    non_azure_url = f"http://other.example.com:{port}/c/output.jsonl"
 
     try:
         with open(input_path, encoding="utf-8") as input_file:
@@ -1520,15 +1488,13 @@ async def test_batch_output_writer_azure_blob_put_end_to_end(
                     input_file, output_file, {}, BatchProgressTracker(), max_inflight=2
                 )
 
-        assert received["blob_type"] == "BlockBlob"
-        assert received["path"] == "/vllm-test/output.jsonl?sp=cw&sig=test"
+        assert received["path"] == "/c/output.jsonl?sp=cw&sig=test"
         lines = [
             BatchRequestOutput.model_validate_json(line).custom_id
             for line in str(received["body"]).strip().splitlines()
         ]
         assert lines == ["request-0", "request-1"]
 
-        # Confirm the server actually rejects PUTs lacking x-ms-blob-type.
         with pytest.raises(Exception, match="MissingRequiredHeader"):
             async with batch_output_writer(non_azure_url, tmp_dir) as output_file:
                 print('{"custom_id": "request-0"}', file=output_file)
