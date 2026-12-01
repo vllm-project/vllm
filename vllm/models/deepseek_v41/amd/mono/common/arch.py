@@ -7,14 +7,14 @@ otherwise for the GPU it finds. The kernels were written for gfx950 (MI355X).
 gfx942 (MI300X, MI325X) lacks several instructions they use: the scaled
 f8f6f4 MFMA, the 16x16x32 bf16 MFMA, v_permlane16_swap / v_permlane32_swap
 and the OCP FP8 conversions. Its FP8 format is FNUZ (bias 8, no negative
-zero, 0x80 is NaN) instead of OCP. The helpers that differ test ``GFX942``
+zero, 0x80 is NaN) instead of OCP. The helpers that differ test `GFX942`
 and take another code path there.
 
 The kernels place one resident CTA per compute unit, so the grid width
-``BLOCKS`` is the GPU's compute-unit count. MI355X and MI350X (gfx950) and the
-gfx942 parts have 256 CUs; MI350P (gfx950) has 128. ``resolve_tiling`` picks
-the tiling for a ``(arch, compute units)`` pair and the runner hands the device
-modules the chosen ``BLOCKS`` through ``MONO_BLOCKS_ENV`` before FlyDSL traces
+`BLOCKS` is the GPU's compute-unit count. MI355X and MI350X (gfx950) and the
+gfx942 parts have 256 CUs; MI350P (gfx950) has 128. `resolve_tiling` picks
+the tiling for a `(arch, compute units)` pair and the runner hands the device
+modules the chosen `BLOCKS` through `MONO_BLOCKS_ENV` before FlyDSL traces
 them (they cannot import this host module).
 """
 
@@ -64,12 +64,12 @@ def target_arch() -> str:
 
 
 def resolve_tiling(arch: str, cus: int) -> tuple[int, int, int]:
-    """The ``(BLOCKS, THREADS, WAVES)`` tiling for a GPU.
+    """The `(BLOCKS, THREADS, WAVES)` tiling for a GPU.
 
     Args:
         arch: The gfx architecture, lowercased and without a feature suffix,
-            as ``target_arch`` returns it.
-        cus: The GPU's compute-unit count (``BLOCKS``: one resident CTA each).
+            as `target_arch` returns it.
+        cus: The GPU's compute-unit count (`BLOCKS`: one resident CTA each).
 
     Returns:
         The grid width, workgroup width, and wave count the kernels build with.
@@ -78,6 +78,7 @@ def resolve_tiling(arch: str, cus: int) -> tuple[int, int, int]:
         ValueError: The architecture, or its compute-unit count, is one the
             tiling is not validated for. A count with a known but unimplemented
             tiling (MI350P) names the work it needs.
+
     """
     family = arch.lower().split(":")[0]
     retune = _NEEDS_RETUNE.get((family, cus))
@@ -98,8 +99,8 @@ def resolve_tiling(arch: str, cus: int) -> tuple[int, int, int]:
 
 
 def tiling() -> tuple[int, int, int]:
-    """The tiling for this process: the runner's ``MONO_BLOCKS_ENV`` grid width,
-    else the one ``resolve_tiling`` picks from the GPU. The device modules read
+    """The tiling for this process: the runner's `MONO_BLOCKS_ENV` grid width,
+    else the one `resolve_tiling` picks from the GPU. The device modules read
     the env the runner sets, since they cannot import the host platform."""
     blocks = os.environ.get(MONO_BLOCKS_ENV)
     if blocks is not None:
