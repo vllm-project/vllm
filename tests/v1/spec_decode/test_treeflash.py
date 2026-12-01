@@ -17,6 +17,9 @@ from torch import nn
 
 from tests.models.nemotron_h.utils import (
     CHAIN,
+    N_NODES,
+    SIX_CARRIES,
+    random_tree,
     requires_cuda,
     requires_tree_kernels,
     root_path,
@@ -42,11 +45,7 @@ from vllm.v1.worker.gpu.spec_decode.treeflash.commit import (
     KeyValueCommit,
     MambaCommit,
 )
-from vllm.v1.worker.gpu.spec_decode.treeflash.tree import (
-    N_NODES,
-    TreeState,
-    chain_structure,
-)
+from vllm.v1.worker.gpu.spec_decode.treeflash.tree import TreeState, chain_structure
 from vllm.v1.worker.gpu.spec_decode.treeflash.verify_state import TreeVerifyState
 from vllm.v1.worker.gpu.states import RequestState
 
@@ -60,6 +59,9 @@ ALL_TREES = [
     (-1, *parents)
     for parents in itertools.product(*(range(i) for i in range(1, N_NODES)))
 ]
+# 4096 trees of 12 nodes (11 drafts).
+TREES_12 = [random_tree(seed, 12) for seed in range(4096)]
+CHAIN_12 = tuple(range(-1, 11))
 
 
 def walk_reference(parent, tokens, draws):
@@ -95,14 +97,14 @@ def make_acceptor(sampling_params=None, use_fp64_gumbel=False):
     )
     sampler.add_request(0, sampling_params or SamplingParams())
     sampler.apply_staged_writes()
-    tree = TreeState(1, device)
+    tree = TreeState(1, device, N_NODES)
     return TreeAcceptor(sampler, make_speculative_config(), device, tree), tree
 
 
-def make_speculative_config(tree_head="head.pt"):
+def make_speculative_config(tree_head="head.pt", num_nodes=N_NODES):
     return SimpleNamespace(
         tree_head=tree_head,
-        num_speculative_tokens=N_NODES - 1,
+        num_speculative_tokens=num_nodes - 1,
         enable_adaptive_verification=False,
         rejection_sample_method="standard",
         fly_entropy_threshold=0.3,
@@ -172,7 +174,7 @@ class StandInAttention(Attention):
 LAYERS = ("mixer", "attn")
 
 
-def make_server(events=None):
+def make_server(events=None, num_nodes=N_NODES):
     """Server configuration and target model of one Mamba2 and one attention
     layer, named `LAYERS`, as the fields that the model state and its add-on
     read. `events` takes the `bind_tree` calls of the two layers."""
@@ -182,7 +184,7 @@ def make_server(events=None):
     model.attn = StandInAttention(events)
     vllm_config = SimpleNamespace(
         scheduler_config=SimpleNamespace(max_num_seqs=1),
-        speculative_config=make_speculative_config(),
+        speculative_config=make_speculative_config(num_nodes=num_nodes),
         compilation_config=SimpleNamespace(
             cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
             static_forward_context={"mixer": model.mixer, "attn": model.attn},
@@ -192,26 +194,28 @@ def make_server(events=None):
 
 
 @requires_cuda
-@pytest.mark.parametrize("num_rows", [N_NODES, 5])
-def test_walk_matches_reference(num_rows):
+@pytest.mark.parametrize(
+    ("num_nodes", "num_rows"), [(N_NODES, N_NODES), (N_NODES, 5), (12, 12), (12, 7)]
+)
+def test_walk_matches_reference(num_nodes, num_rows):
     """Fewer rows than nodes: a short step, verified and walked as a chain."""
     device = torch.device("cuda")
-    if num_rows == N_NODES:
-        trees = ALL_TREES
+    if num_rows == num_nodes:
+        trees = ALL_TREES if num_nodes == N_NODES else TREES_12
         # The structure as the stage kernel derives it, which
         # `test_treeflash_tree.py` checks on every tree.
         structure = staged_tree(trees).structure
     else:
-        trees = [CHAIN] * 256
-        structure = chain_structure(len(trees), device)
+        trees = [CHAIN if num_nodes == N_NODES else CHAIN_12] * 256
+        structure = chain_structure(len(trees), num_nodes, device)
     vocab = 3  # small, so that many drafts match
     generator = torch.Generator().manual_seed(num_rows)
     shape = (len(trees), num_rows)
     tokens = torch.randint(vocab, shape, generator=generator, dtype=torch.int32)
     draws = torch.randint(vocab, shape, generator=generator)
-    path = torch.zeros(len(trees), N_NODES, dtype=torch.int32, device=device)
+    path = torch.zeros(len(trees), num_nodes, dtype=torch.int32, device=device)
     count = torch.zeros(len(trees), dtype=torch.int32, device=device)
-    node_tokens = torch.zeros(len(trees), N_NODES, dtype=torch.int64, device=device)
+    node_tokens = torch.zeros(len(trees), num_nodes, dtype=torch.int64, device=device)
 
     sampled, num_sampled = walk_tree(
         draws.flatten().to(device),
@@ -340,43 +344,50 @@ def test_rejection_sampler_serves_a_padded_prompt_tail(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("num_rows", "batch", "layers_with_metadata", "staged"),
+    ("drafted", "num_rows", "batch", "layers_with_metadata", "staged"),
     [
         # The batches the runner sends to the uniform 8-row decode graph.
-        pytest.param(N_NODES, {}, LAYERS, TREE, id="decode"),
+        pytest.param(TREE, N_NODES, {}, LAYERS, TREE, id="decode"),
+        # With 11 drafts: the 12-row decode graph, and 8 rows are no tree step.
+        pytest.param(SIX_CARRIES, 12, {}, LAYERS, SIX_CARRIES, id="decode-12"),
+        pytest.param(SIX_CARRIES, N_NODES, {}, LAYERS, None, id="8-rows-of-12"),
         # The tree kernels also verify these two: they must not run in the
         # tree that the step before left behind.
         pytest.param(
-            N_NODES, {"has_prefill": True}, LAYERS, CHAIN, id="padded_prompt_tail"
+            TREE, N_NODES, {"has_prefill": True}, LAYERS, CHAIN, id="padded_prompt_tail"
         ),
         # Graph capture and other dummy batches.
-        pytest.param(N_NODES, {"num_draft_tokens": 0}, LAYERS, CHAIN, id="no_drafts"),
+        pytest.param(
+            TREE, N_NODES, {"num_draft_tokens": 0}, LAYERS, CHAIN, id="no_drafts"
+        ),
         # An 8-token prompt chunk has the shape of a decode step, and the
         # attention metadata builder counts it as one.
         pytest.param(
+            TREE,
             N_NODES,
             {"has_prefill": True, "decode_graph_eligible": False},
             LAYERS,
             None,
             id="prompt_chunk",
         ),
-        pytest.param(5, {}, LAYERS, None, id="short_step"),
+        pytest.param(TREE, 5, {}, LAYERS, None, id="short_step"),
         # Memory profiling builds no metadata for the Mamba layers.
-        pytest.param(N_NODES, {}, ("attn",), None, id="memory_profiling"),
+        pytest.param(TREE, N_NODES, {}, ("attn",), None, id="memory_profiling"),
     ],
 )
 def test_tree_step_is_the_uniform_decode_of_one_request(
-    monkeypatch, num_rows, batch, layers_with_metadata, staged
+    monkeypatch, drafted, num_rows, batch, layers_with_metadata, staged
 ):
     """`active` is the one flag the tree layers and the acceptor read. A
     replay of the decode graph runs the tree kernels whatever the flag says,
     so it is set with the runner's rule for that graph, and a tree step
-    without a draft tree is staged as the chain. `staged` is the tree handed
-    to the stage kernel, None on a step that is no tree step."""
-    vllm_config, model = make_server()
+    without a draft tree is staged as the chain. `drafted` is the drafter's
+    tree, which sizes the server; `staged` is the tree handed to the stage
+    kernel, None on a step that is no tree step."""
+    vllm_config, model = make_server(num_nodes=len(drafted))
     tree_verify = TreeVerifyState(vllm_config, model, torch.device("cpu"))
     tree = tree_verify.tree
-    tree.parent.copy_(torch.tensor([TREE]))
+    tree.parent.copy_(torch.tensor([drafted]))
     tree.commit_pending = True
     stages = []  # per call of the stage kernel: the tree and the argument
     monkeypatch.setattr(
@@ -690,6 +701,7 @@ def speculator(monkeypatch, server_config):
 
     def init_base(self, vllm_config, device):
         self.device = device
+        self.num_speculative_steps = N_NODES - 1
 
     monkeypatch.setattr(lilicorr.LiLiCorrSpeculator, "__init__", init_base)
     req_states = SimpleNamespace()
@@ -701,7 +713,7 @@ def test_speculator_takes_the_tree_of_the_model_state(monkeypatch, speculator):
     the target's model state owns. A model state without the add-on (a model
     wrapper that does not name `NemotronHModelState`) is refused."""
     monkeypatch.setattr(DFlashSpeculator, "set_attn", lambda *args: None)
-    tree = TreeState(1, torch.device("cpu"))
+    tree = TreeState(1, torch.device("cpu"), N_NODES)
 
     with pytest.raises(ValueError, match="tree_head requires a target model"):
         speculator.set_attn(SimpleNamespace(), None, None, None, [], [])
@@ -720,7 +732,7 @@ def test_accepted_path_rows_are_gathered_once(speculator):
     path; the next draft's context then reads that path as a row prefix."""
     hidden_states = torch.arange(10.0)[:, None]
     speculator.hidden_states = hidden_states.clone()
-    speculator.tree = tree = TreeState(1, torch.device("cpu"))
+    speculator.tree = tree = TreeState(1, torch.device("cpu"), N_NODES)
     tree.path.copy_(torch.tensor([[0, 2, 5, 3, 4, 5, 6, 7]]))
     tree.count.fill_(2)
     updates = []

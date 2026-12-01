@@ -14,6 +14,8 @@ import torch
 
 import vllm.v1.worker.gpu.spec_decode.treeflash.commit as treeflash_commit
 from tests.models.nemotron_h.utils import (
+    N_NODES,
+    SIX_CARRIES,
     random_tree,
     requires_cuda,
     root_path,
@@ -24,11 +26,7 @@ from vllm.v1.worker.gpu.spec_decode.treeflash.commit import (
     KeyValueCommit,
     MambaCommit,
 )
-from vllm.v1.worker.gpu.spec_decode.treeflash.tree import (
-    CONV_HISTORY,
-    N_NODES,
-    TreeState,
-)
+from vllm.v1.worker.gpu.spec_decode.treeflash.tree import CONV_HISTORY, TreeState
 
 pytestmark = requires_cuda
 
@@ -37,14 +35,12 @@ DEVICE = "cuda"
 # moved in its own slots only. The cache sizes below are Nemotron-H's.
 NUM_REQS = 2
 
-# Mamba2, in bfloat16: states of 2 MiB and conv lines of two history columns
-# and one column per verify row.
+# Mamba2, in bfloat16 or float32: states of 2 or 4 MiB and conv lines of two
+# history columns and one column per verify row.
 NUM_HEADS, HEAD_DIM, STATE_SIZE = 128, 64, 128
 CONV_DIM = 10240
 FIRST_ROW_COLUMN = CONV_HISTORY - 1
 CONV_COLUMNS = FIRST_ROW_COLUMN + N_NODES
-# The null block, 8 state slots per request and a block that no request holds.
-NUM_MAMBA_BLOCKS = 1 + NUM_REQS * N_NODES + 1
 
 # Key/value, as FlashInfer sees it: pages of 64 tokens, 2 heads, the fp8 key
 # and value of a token in one row of 256 bytes. A block of the cache manager
@@ -89,6 +85,9 @@ TREES = [
     pytest.param([-1, 0, 0, 2, 2, 4, 5, 0], id="late_child"),
     pytest.param([-1, 0, 0, 1, 2, 3, 4, 5], id="interleaved_chains"),
     *(pytest.param(random_tree(seed), id=f"random_{seed}") for seed in range(2)),
+    # 12 nodes.
+    pytest.param(list(SIX_CARRIES), id="six_carries"),
+    pytest.param(list(random_tree(0, 12)), id="random12"),
 ]
 
 
@@ -128,34 +127,43 @@ def bound_key_value_commit(tree: TreeState, caches) -> KeyValueCommit:
     return commit
 
 
-def mamba_step(dim_first: bool = False):
+def mamba_step(
+    dim_first: bool = False,
+    num_nodes: int = N_NODES,
+    ssm_dtype: torch.dtype = torch.bfloat16,
+):
     """The Mamba2 caches of the layers and the metadata of a step of the two
     requests: per layer the conv state and the SSM state, and per cache group
     the state slots of the requests."""
-    conv_shape = (CONV_DIM, CONV_COLUMNS) if dim_first else (CONV_COLUMNS, CONV_DIM)
-    ssm_shape = (NUM_HEADS, HEAD_DIM, STATE_SIZE)
+    columns = FIRST_ROW_COLUMN + num_nodes
+    conv_shape = (CONV_DIM, columns) if dim_first else (columns, CONV_DIM)
+    # SSM states as 16-bit words.
+    ssm_shape = (NUM_HEADS, HEAD_DIM, STATE_SIZE * ssm_dtype.itemsize // 2)
+    # The null block, the state slots of the requests and a block that no
+    # request holds.
+    num_blocks = 1 + NUM_REQS * num_nodes + 1
     torch.manual_seed(0)
     caches = [
         tuple(
             torch.randint(
                 -(2**15),
                 2**15,
-                (NUM_MAMBA_BLOCKS, *shape),
+                (num_blocks, *shape),
                 dtype=torch.int16,
                 device=DEVICE,
-            ).view(torch.bfloat16)
-            for shape in (conv_shape, ssm_shape)
+            ).view(dtype)
+            for shape, dtype in ((conv_shape, torch.bfloat16), (ssm_shape, ssm_dtype))
         )
         for _ in MAMBA_LAYERS
     ]
     slots = torch.arange(
-        1, 1 + NUM_REQS * N_NODES, dtype=torch.int32, device=DEVICE
-    ).view(NUM_REQS, N_NODES)
+        1, 1 + NUM_REQS * num_nodes, dtype=torch.int32, device=DEVICE
+    ).view(NUM_REQS, num_nodes)
     # The slots of the second group in a buffer with more columns, as a
-    # metadata builder may keep them: its rows are not 8 elements apart.
+    # metadata builder may keep them: its rows are not N elements apart.
     wide_slots = torch.zeros_like(slots).repeat(1, 2)
-    wide_slots[:, :N_NODES] = slots.flip(0, 1)
-    group_slots = [slots, wide_slots[:, :N_NODES]]
+    wide_slots[:, :num_nodes] = slots.flip(0, 1)
+    group_slots = [slots, wide_slots[:, :num_nodes]]
     attn_metadata = {
         name: SimpleNamespace(state_indices_tensor_d=group_slots[i % 2])
         for i, name in enumerate(MAMBA_LAYERS)
@@ -191,10 +199,10 @@ def expected_mamba_caches(
     return expected
 
 
-def key_value_step():
+def key_value_step(num_nodes: int = N_NODES):
     """The key/value caches of the layers after the write of a step of the
     two requests, and the metadata of the step: per cache group the cache
-    slots of the 8 rows of each request, which continue its context."""
+    slots of the N rows of each request, which continue its context."""
     torch.manual_seed(0)
     caches = [
         (
@@ -214,7 +222,7 @@ def key_value_step():
     for blocks in group_blocks:
         slots = []
         for request_blocks, context_len in zip(blocks, CONTEXT_LENS):
-            for position in range(context_len, context_len + N_NODES):
+            for position in range(context_len, context_len + num_nodes):
                 block = request_blocks[position // BLOCK_TOKENS]
                 slots.append(block * BLOCK_TOKENS + position % BLOCK_TOKENS)
         group_slots.append(torch.tensor(slots, device=DEVICE))
@@ -231,7 +239,7 @@ def expected_key_value_caches(after_step, attn_metadata, paths):
     row `path[k]`, at the slot of row `k`. A negative slot is padding."""
     expected = snapshot(after_step)
     for name, (step_cache,), (cache,) in zip(ATTENTION_LAYERS, after_step, expected):
-        slots = attn_metadata[name].slot_mapping.view(NUM_REQS, N_NODES).tolist()
+        slots = attn_metadata[name].slot_mapping.view(NUM_REQS, -1).tolist()
         for req, path in enumerate(paths):
             for k, node in enumerate(path):
                 src, dst = slots[req][node], slots[req][k]
@@ -249,27 +257,33 @@ def assert_committed(caches, expected) -> None:
 
 
 @pytest.mark.parametrize(
-    ("parent", "dim_first"),
+    ("parent", "dim_first", "ssm_dtype"),
     [
-        *(pytest.param(*tree.values, False, id=f"{tree.id}-SD") for tree in TREES),
+        *(
+            pytest.param(*tree.values, False, torch.bfloat16, id=f"{tree.id}-SD")
+            for tree in TREES
+        ),
         # The layout only changes the strides that the commit reads: one tree.
-        pytest.param(SHIFTED_CHAIN, True, id="shifted_chain-DS"),
+        pytest.param(SHIFTED_CHAIN, True, torch.bfloat16, id="shifted_chain-DS"),
+        # So does an fp32 state, moved as bytes.
+        pytest.param(list(SIX_CARRIES), False, torch.float32, id="six_carries-fp32"),
     ],
 )
-def test_mamba_commit_moves_every_root_path(monkeypatch, parent, dim_first):
+def test_mamba_commit_moves_every_root_path(monkeypatch, parent, dim_first, ssm_dtype):
     """The acceptance can stop at any node, at the root when no draft is
     accepted: the commit of every root path leaves the states and the conv
     columns of the path where a chain step leaves them, and nothing else
     changes. Both layouts of the conv state are served through its strides."""
     monkeypatch.setattr(treeflash_commit, "is_conv_state_dim_first", lambda: dim_first)
+    num_nodes = len(parent)
     tree = staged_tree([parent] * NUM_REQS)
-    caches, attn_metadata = mamba_step(dim_first)
+    caches, attn_metadata = mamba_step(dim_first, num_nodes, ssm_dtype)
     mamba_commit = bound_mamba_commit(tree, caches)
     after_step = snapshot(caches)
     state_col = tree.state_col.tolist()
 
-    for node in range(N_NODES):
-        paths = [root_path(parent, node), root_path(parent, N_NODES - 1 - node)]
+    for node in range(num_nodes):
+        paths = [root_path(parent, node), root_path(parent, num_nodes - 1 - node)]
         accept(tree, paths)
         restore(caches, after_step)
 
@@ -288,13 +302,14 @@ def test_key_value_commit_moves_every_root_path(parent):
     """The commit of every root path leaves the keys and values of the path
     at `P .. P + count`, and nothing else changes: not the context before
     `P`, not the rejected rows behind `P + count`."""
+    num_nodes = len(parent)
     tree = staged_tree([parent] * NUM_REQS)
-    caches, attn_metadata = key_value_step()
+    caches, attn_metadata = key_value_step(num_nodes)
     key_value_commit = bound_key_value_commit(tree, caches)
     after_step = snapshot(caches)
 
-    for node in range(N_NODES):
-        paths = [root_path(parent, node), root_path(parent, N_NODES - 1 - node)]
+    for node in range(num_nodes):
+        paths = [root_path(parent, node), root_path(parent, num_nodes - 1 - node)]
         accept(tree, paths)
         restore(caches, after_step)
 
@@ -371,7 +386,7 @@ def test_mamba_commit_reads_the_state_slots_of_each_step():
 
 def test_bind_refuses_caches_that_one_launch_cannot_address():
     """A commit kernel takes the strides of one cache for all layers."""
-    tree = TreeState(1, torch.device("cpu"))
+    tree = TreeState(1, torch.device("cpu"), N_NODES)
     names = ["layer.0", "layer.1"]
     config = cache_config(names)
     conv_state = torch.zeros(2, CONV_COLUMNS, 16, dtype=torch.bfloat16)

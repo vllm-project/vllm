@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """CuTe DSL kernel of the TreeFlash tree head network.
 
-One launch scores every candidate of the 7 draft rows under every parent slot
+One launch scores every candidate of the K draft rows under every parent slot
 (`TreeHeadNetwork.forward` in `nvidia/tree_head.py`). With K = 20 candidates,
 R the projection rank, and for draft row j, parent slot s and candidate c
 (`ids` / `lp`: the lattice row; tau: the token of the parent slot, a candidate
@@ -28,12 +28,12 @@ is absent. The hedge then mixes the kept candidates with the target sampler's
 draw among them, in double precision: with p = exp(S), mass = sum of p and
 draw = softmax(S + noise) over the kept candidates,
 
-    out[j, s, c] = log((1 - HEDGE_WEIGHT) p + HEDGE_WEIGHT mass draw)
+    out[j, s, c] = log((1 - w) p + w mass draw)
 
-for a kept candidate and S otherwise. Zero noise leaves S unchanged up to
-rounding.
+for a kept candidate and S otherwise, w being the hedge weight. Zero noise
+leaves S unchanged up to rounding.
 
-Launch geometry: grid (7 rows, 3 blocks of 7 parent slots), 1024 threads. In
+Launch geometry: grid (K rows, 3 blocks of 7 parent slots), 1024 threads. In
 the per-slot phases warp q of a block owns the block's slot q and lane c of
 the warp owns candidate c (lane K the "none" entry).
 """
@@ -63,10 +63,8 @@ from vllm.model_executor.warmup.jit_warmup_cutedsl_helper import (
     VllmCuTeDSLJitKernel,
 )
 from vllm.models.nemotron_h.nvidia.tree_head import (
-    HEDGE_WEIGHT,
     MARKOV_SLOTS,
     NUM_CANDIDATES,
-    NUM_DRAFTS,
     NUM_PARENT_SLOTS,
     TokenTables,
     TreeHeadWeights,
@@ -186,17 +184,21 @@ class TreeHeadNetworkKernel(VllmCuTeDSLJitKernel["TreeHeadNetworkKernel.CompileK
     @dataclass(frozen=True)
     class CompileKey:
         # Sizes of the head's checkpoint: projection rank, width of the MLP's
-        # hidden layer, and number of MLP inputs that come from the drafter row.
+        # hidden layer, number of MLP inputs that come from the drafter row,
+        # and draft rows; then the weight of the hedge.
         rank: int
         hidden_width: int
         feature_width: int
+        num_drafts: int
+        hedge_weight: float
 
     @staticmethod
     def kernel(compile_key: CompileKey) -> Any:
         rank = compile_key.rank
         hidden_width = compile_key.hidden_width
         feature_width = compile_key.feature_width
-        num_rows, num_cands = NUM_DRAFTS, NUM_CANDIDATES
+        num_rows, num_cands = compile_key.num_drafts, NUM_CANDIDATES
+        hedge_weight = compile_key.hedge_weight
         threads = TreeHeadNetworkKernel.threads
         warps = threads // _WARP
         slots = TreeHeadNetworkKernel.slots_per_block
@@ -461,8 +463,8 @@ class TreeHeadNetworkKernel(VllmCuTeDSLJitKernel["TreeHeadNetworkKernel.CompileK
                     if draws > Float64(0.0):
                         share = draw / draws
                     score = cute.math.log(
-                        Float64(1.0 - HEDGE_WEIGHT) * prob
-                        + Float64(HEDGE_WEIGHT) * mass * share
+                        Float64(1.0 - hedge_weight) * prob
+                        + Float64(hedge_weight) * mass * share
                     )
                 if is_candidate:
                     out[row, slot, lane] = score
@@ -539,21 +541,41 @@ class TreeHeadNetworkKernel(VllmCuTeDSLJitKernel["TreeHeadNetworkKernel.CompileK
         return host_entrypoint
 
     def dispatch(  # type: ignore[override]
-        self, *, rank: int, hidden_width: int, feature_width: int
+        self,
+        *,
+        rank: int,
+        hidden_width: int,
+        feature_width: int,
+        num_drafts: int,
+        hedge_weight: float,
     ) -> CompileKey:
         return self.CompileKey(
-            rank=rank, hidden_width=hidden_width, feature_width=feature_width
+            rank=rank,
+            hidden_width=hidden_width,
+            feature_width=feature_width,
+            num_drafts=num_drafts,
+            hedge_weight=hedge_weight,
         )
 
     def get_warmup_keys(
-        self, *, rank: int, hidden_width: int, feature_width: int
+        self,
+        *,
+        rank: int,
+        hidden_width: int,
+        feature_width: int,
+        num_drafts: int,
+        hedge_weight: float,
     ) -> list[CompileKey]:
         return self._trace_dispatch(self.dispatch)(
-            rank=rank, hidden_width=hidden_width, feature_width=feature_width
+            rank=rank,
+            hidden_width=hidden_width,
+            feature_width=feature_width,
+            num_drafts=num_drafts,
+            hedge_weight=hedge_weight,
         )
 
     def warmup_inputs(self, compile_key: CompileKey) -> tuple[Any, ...]:
-        d, k, s = NUM_DRAFTS, NUM_CANDIDATES, NUM_PARENT_SLOTS
+        d, k, s = compile_key.num_drafts, NUM_CANDIDATES, NUM_PARENT_SLOTS
         rank = compile_key.rank
         hidden = compile_key.hidden_width
         feat = compile_key.feature_width
@@ -619,19 +641,23 @@ class TreeHeadNetworkKernel(VllmCuTeDSLJitKernel["TreeHeadNetworkKernel.CompileK
         weights: TreeHeadWeights,
         token_tables: TokenTables,
         out: torch.Tensor,
+        hedge_weight: float,
     ) -> CuTeDSLLaunchSpec["TreeHeadNetworkKernel.CompileKey"]:
         """Score every candidate of one draft step under every parent slot.
 
         The arguments of `TreeHeadNetwork.forward` as contiguous CUDA tensors,
-        with `hidden` the projected drafter rows (fp32 [7, rank]) and the
+        with `hidden` the projected drafter rows (fp32 [K, rank]) and the
         Markov tables one by one: the successors of a token in the request's
         text and their counts, the target's top next tokens after it and
-        their probabilities. An id of -1 marks an empty entry.
+        their probabilities. An id of -1 marks an empty entry. Then the
+        weight of the hedge.
         """
         compile_key = self.dispatch(
             rank=hidden.shape[1],
             hidden_width=weights.b1.shape[0],
             feature_width=weights.wm.shape[0],
+            num_drafts=hidden.shape[0],
+            hedge_weight=hedge_weight,
         )
         launch_args = (
             ids,

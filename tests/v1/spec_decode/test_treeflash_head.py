@@ -9,6 +9,7 @@ import heapq
 import itertools
 import math
 
+import pytest
 import torch
 
 from tests.models.nemotron_h.utils import (
@@ -16,6 +17,8 @@ from tests.models.nemotron_h.utils import (
     HEAD_HIDDEN_SIZE,
     HEAD_SCORE_ATOL,
     HEAD_SERVED_SIZES,
+    HEDGE_WEIGHT,
+    NUM_DRAFTS,
     HeadStep,
     head_reference,
     head_state,
@@ -27,13 +30,11 @@ from vllm.models.nemotron_h.nvidia.tree_head import (
     MARKOV_SLOTS,
     NUCLEUS_TOP_P,
     NUM_CANDIDATES,
-    NUM_DRAFTS,
     NUM_PARENT_SLOTS,
     TreeHeadNetwork,
 )
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
 from vllm.v1.worker.gpu.spec_decode.treeflash.head import TreeHead
-from vllm.v1.worker.gpu.spec_decode.treeflash.tree import N_NODES
 
 pytestmark = requires_cuda
 
@@ -66,11 +67,12 @@ def _reference_lattice(logits: torch.Tensor):
 def _reference_tree(ids, scores):
     """Best-first tree over nested lists `ids[row][c]`, `scores[row][slot][c]`.
 
-    The root (slot 20, score 0) offers its 20 children; 7 times the best
-    offer, the earliest among equals, becomes the next node and offers its
-    own children. An offer whose score is NaN ranks last. Returns the tokens
-    of nodes 1..7 and the parents.
+    The root (slot 20, score 0) offers its 20 children; K (the rows) times the
+    best offer, the earliest among equals, becomes the next node and offers
+    its own children. An offer whose score is NaN ranks last. Returns the
+    tokens of nodes 1..K and the parents.
     """
+    num_nodes = len(ids) + 1
     tokens, parent, depth, score = [], [-1], [0], [0.0]
     slot = [NUM_PARENT_SLOTS - 1]
     heap: list = []
@@ -84,14 +86,14 @@ def _reference_tree(ids, scores):
             heapq.heappush(heap, (-value, next(offers), node, c))
 
     offer(0)
-    while len(parent) < N_NODES:
+    while len(parent) < num_nodes:
         neg_score, _, node, c = heapq.heappop(heap)
         tokens.append(ids[depth[node]][c])
         parent.append(node)
         depth.append(depth[node] + 1)
         score.append(-neg_score)
         slot.append(c)
-        if len(parent) < N_NODES:
+        if len(parent) < num_nodes:
             offer(len(parent) - 1)
     return tokens, parent
 
@@ -133,7 +135,7 @@ class _MarkovReference:
         self._count([*path_tokens, bonus])
         # Stamps only order the entries of a row: a tree takes the stamps of
         # all its depths, however many of them it commits.
-        self.clock += N_NODES
+        self.clock += len(node_tokens)
 
 
 def _reference_top_rows(logits: torch.Tensor):
@@ -151,18 +153,18 @@ class _FixedScores(torch.nn.Module):
     scores it is given and keeps the root and the drafter rows of its call."""
 
     vocab_size = VOCAB
-    num_drafts = NUM_DRAFTS
     num_candidates = NUM_CANDIDATES
     num_parent_slots = NUM_PARENT_SLOTS
     markov_slots = MARKOV_SLOTS
     nucleus_top_p = NUCLEUS_TOP_P
 
-    def __init__(self):
+    def __init__(self, num_drafts: int = NUM_DRAFTS):
         super().__init__()
-        shape = (NUM_DRAFTS, NUM_PARENT_SLOTS, NUM_CANDIDATES)
+        self.num_drafts = num_drafts
+        shape = (num_drafts, NUM_PARENT_SLOTS, NUM_CANDIDATES)
         self.register_buffer("scores", torch.zeros(shape, dtype=torch.float64))
         self.register_buffer("root", torch.zeros(1, dtype=torch.int64))
-        self.register_buffer("hidden", torch.zeros(NUM_DRAFTS, HIDDEN_SIZE))
+        self.register_buffer("hidden", torch.zeros(num_drafts, HIDDEN_SIZE))
 
     def forward(self, ids, lp, root, hidden, kept, noise, markov, out):
         out.copy_(self.scores)
@@ -180,24 +182,31 @@ def _random_logits(
 
 
 def _random_hidden(
-    generator: torch.Generator, hidden_size: int = HIDDEN_SIZE
+    generator: torch.Generator,
+    hidden_size: int = HIDDEN_SIZE,
+    num_drafts: int = NUM_DRAFTS,
 ) -> torch.Tensor:
-    hidden = torch.randn(NUM_DRAFTS, hidden_size, generator=generator)
+    hidden = torch.randn(num_drafts, hidden_size, generator=generator)
     return hidden.to("cuda", torch.bfloat16)
 
 
 class _Request:
     """Sampling buffers of one request, as the drafter keeps them."""
 
-    def __init__(self, temperature: float = 1.0, use_fp64: bool = False):
+    def __init__(
+        self,
+        temperature: float = 1.0,
+        use_fp64: bool = False,
+        num_drafts: int = NUM_DRAFTS,
+    ):
         dev = "cuda"
         self.seeds = torch.tensor([1234], device=dev)
         self.temperature = torch.tensor([temperature], device=dev)
-        self.sample_pos = 100 + torch.arange(1, N_NODES, device=dev)
-        self.mapping = torch.zeros(NUM_DRAFTS, dtype=torch.int32, device=dev)
+        self.sample_pos = 100 + torch.arange(1, num_drafts + 1, device=dev)
+        self.mapping = torch.zeros(num_drafts, dtype=torch.int32, device=dev)
         self.use_fp64 = use_fp64
-        self.parent = torch.zeros(N_NODES, dtype=torch.int32, device=dev)
-        self.drafts = torch.zeros(NUM_DRAFTS, dtype=torch.int64, device=dev)
+        self.parent = torch.zeros(num_drafts + 1, dtype=torch.int32, device=dev)
+        self.drafts = torch.zeros(num_drafts, dtype=torch.int64, device=dev)
 
     def draft(self, head, hidden, logits, root):
         head.draft(
@@ -220,19 +229,20 @@ def _root(token: int) -> torch.Tensor:
 
 def _random_path(parent, generator: torch.Generator) -> list[int]:
     """The root path of a random node of the tree `parent`."""
-    return root_path(parent, int(torch.randint(N_NODES, (1,), generator=generator)))
+    node = int(torch.randint(len(parent), (1,), generator=generator))
+    return root_path(parent, node)
 
 
 def _update_tables(head, reference, node_tokens, path, logits):
     """Fold a verified tree into the head's Markov tables and, if given, the
     reference's: `path` is the accepted node at each depth, `logits` the
     target's rows."""
-    count = len(path) - 1
+    count, num_nodes = len(path) - 1, len(node_tokens)
     top_ids, top_probs = _reference_top_rows(logits)
     accepted = [node_tokens[node] for node in path]
     bonus = int(top_ids[path[-1], 0])
-    sampled = accepted[1:] + [bonus] + [-1] * (N_NODES - count - 1)
-    path = path + list(range(count + 1, N_NODES))
+    sampled = accepted[1:] + [bonus] + [-1] * (num_nodes - count - 1)
+    path = path + list(range(count + 1, num_nodes))
     head.update(
         logits,
         torch.tensor([node_tokens], device="cuda"),
@@ -249,7 +259,7 @@ def _assert_noise_is_the_target_samplers(head, request):
     candidate with the largest noise. A draw is keyed by the position before
     the sampled token: for the candidates, the position of their parent row."""
     winners = head.ids.gather(1, head.noise.argmax(-1, keepdim=True))[:, 0]
-    flat = torch.full((NUM_DRAFTS, head.vocab_size), -math.inf, device="cuda")
+    flat = torch.full((head.num_drafts, head.vocab_size), -math.inf, device="cuda")
     flat.scatter_(1, head.ids, 0.0)
     draws = gumbel_sample(
         flat,
@@ -314,14 +324,15 @@ def test_lattice_matches_reference():
         _assert_lattice(head, logits)
 
 
-def test_builder_matches_reference():
+@pytest.mark.parametrize("num_drafts", [NUM_DRAFTS, 11])
+def test_builder_matches_reference(num_drafts: int):
     """Exact: the builder only adds and compares the fp64 scores it is given."""
-    network = _FixedScores().cuda()
+    network = _FixedScores(num_drafts).cuda()
     head = TreeHead(network, torch.device("cuda"))
     generator = torch.Generator().manual_seed(2)
-    request = _Request()
-    hidden = _random_hidden(generator)
-    logits = _random_logits(NUM_DRAFTS, generator)
+    request = _Request(num_drafts=num_drafts)
+    hidden = _random_hidden(generator, num_drafts=num_drafts)
+    logits = _random_logits(num_drafts, generator)
     request.draft(head, hidden, logits, _root(0))
     # The lattice does not depend on the scores.
     ids = head.ids.tolist()
@@ -333,7 +344,7 @@ def test_builder_matches_reference():
         assert request.parent.tolist() == parent
         assert request.drafts.tolist() == tokens
 
-    shape = (NUM_DRAFTS, NUM_PARENT_SLOTS, NUM_CANDIDATES)
+    shape = (num_drafts, NUM_PARENT_SLOTS, NUM_CANDIDATES)
     # Random scores: mixed trees, a few levels deep.
     for _ in range(8):
         build(-torch.rand(shape, generator=generator, dtype=torch.float64))
@@ -342,7 +353,7 @@ def test_builder_matches_reference():
     scores = -torch.ones(shape, dtype=torch.float64)
     scores[..., 3] = 0.0
     build(scores)
-    assert request.parent.tolist() == list(range(-1, NUM_DRAFTS))
+    assert request.parent.tolist() == list(range(-1, num_drafts))
     assert request.drafts.tolist() == [row[3] for row in ids]
     # Scores on a coarse grid: offers of different nodes tie.
     for _ in range(8):
@@ -355,10 +366,10 @@ def test_builder_matches_reference():
     scores[torch.rand(shape, generator=generator) < 0.4] = math.nan
     build(scores)
     # All NaN: equal offers go to the earliest, so the tree is the other
-    # extreme, the root's first 7 children in candidate order.
+    # extreme, the root's first K children in candidate order.
     build(torch.full(shape, math.nan, dtype=torch.float64))
-    assert request.parent.tolist() == [-1] + [0] * NUM_DRAFTS
-    assert request.drafts.tolist() == ids[0][:NUM_DRAFTS]
+    assert request.parent.tolist() == [-1] + [0] * num_drafts
+    assert request.drafts.tolist() == ids[0][:num_drafts]
 
 
 def test_noise_is_the_target_samplers():
@@ -377,10 +388,12 @@ def test_noise_is_the_target_samplers():
     assert not head.noise.any()
 
 
-def test_markov_tables_match_reference():
+@pytest.mark.parametrize("num_drafts", [NUM_DRAFTS, 11])
+def test_markov_tables_match_reference(num_drafts: int):
     """A request update by update, then the start of the next one. The tables
     are updated in place: a recorded draft reads them at their addresses."""
-    head = TreeHead(_FixedScores().cuda(), torch.device("cuda"))
+    num_nodes = num_drafts + 1
+    head = TreeHead(_FixedScores(num_drafts).cuda(), torch.device("cuda"))
     addresses = [table.data_ptr() for table in head.markov]
     generator = torch.Generator().manual_seed(4)
     reference = _MarkovReference()
@@ -392,10 +405,10 @@ def test_markov_tables_match_reference():
     for step in range(8):
         parent = [-1] + [
             int(torch.randint(node, (1,), generator=generator))
-            for node in range(1, N_NODES)
+            for node in range(1, num_nodes)
         ]
-        node_tokens = torch.randint(COMMON, (N_NODES,), generator=generator).tolist()
-        logits = _random_logits(N_NODES, generator)
+        node_tokens = torch.randint(COMMON, (num_nodes,), generator=generator).tolist()
+        logits = _random_logits(num_nodes, generator)
         # The target's logits come in the model dtype or in fp32.
         logits = logits if step % 2 else logits.float()
         path = _random_path(parent, generator)
@@ -412,10 +425,10 @@ def test_markov_tables_match_reference():
     head.start_request(next_prompt.cuda())
     reference.prompt(next_prompt.tolist())
     full, empty, used = int(next_prompt[0]), VOCAB - 1, int(prompt[0])
-    logits = _random_logits(N_NODES, generator)
+    logits = _random_logits(num_nodes, generator)
     logits[-1, 0] = 30.0
-    node_tokens = [full, full, full, empty, used, full, empty, used]
-    for path in ([0, 3, 4], list(range(N_NODES))):
+    node_tokens = ([full, full, full, empty, used, full, empty, used] * 2)[:num_nodes]
+    for path in ([0, 3, 4], list(range(num_nodes))):
         _update_tables(head, reference, node_tokens, path, logits)
     _assert_markov_tables(head, reference)
     assert [table.data_ptr() for table in head.markov] == addresses
@@ -447,7 +460,7 @@ def test_draft_in_a_cuda_graph_follows_its_inputs():
         hidden.copy_(_random_hidden(generator))
         root.fill_(step + 1)
         request.seeds.fill_(step)
-        request.sample_pos.add_(N_NODES)
+        request.sample_pos.add_(NUM_DRAFTS + 1)
         scores = -torch.rand(shape, generator=generator, dtype=torch.float64)
         network.scores.copy_(scores)
         graph.replay()
@@ -462,33 +475,37 @@ def test_draft_in_a_cuda_graph_follows_its_inputs():
 
 
 @requires_tree_kernels
-def test_draft_with_the_head_network():
+@pytest.mark.parametrize(
+    ("num_drafts", "hedge_weight"), [(NUM_DRAFTS, HEDGE_WEIGHT), (11, 0.7)]
+)
+def test_draft_with_the_head_network(num_drafts: int, hedge_weight: float):
     """The runtime with the real `TreeHeadNetwork`, whose launch checks the
     dtype, shape and contiguity of the runtime's buffers: the scores are the
     network's reference on the runtime's own lattice, noise and Markov
-    tables, and the tree is the builder's on those scores."""
+    tables, and the tree is the builder's on those scores. The LiLiCorr
+    heads' depth and hedge, then 11 drafts with hedge weight 0.7."""
     # A vocabulary of three lattice blocks, the last one partial.
     vocab = 5000
     generator = torch.Generator().manual_seed(6)
-    state = head_state(generator, *HEAD_SERVED_SIZES)
+    state = head_state(generator, *HEAD_SERVED_SIZES, num_drafts=num_drafts)
     embedding = torch.randn(vocab, HEAD_EMBED_DIM, generator=generator)
     embedding = embedding.cuda().bfloat16()
-    network = TreeHeadNetwork(state, embedding, torch.device("cuda"))
+    network = TreeHeadNetwork(state, embedding, torch.device("cuda"), hedge_weight)
     head = TreeHead(network, torch.device("cuda"))
-    request = _Request()
+    request = _Request(num_drafts=num_drafts)
     head.start_request(torch.randint(COMMON, (2000,), generator=generator).cuda())
 
     # The last root is not a token: dummy batches feed arbitrary ids.
     for token in (3, 7, vocab + 7):
-        hidden = _random_hidden(generator, HEAD_HIDDEN_SIZE)
-        logits = _random_logits(NUM_DRAFTS, generator, vocab)
+        hidden = _random_hidden(generator, HEAD_HIDDEN_SIZE, num_drafts)
+        logits = _random_logits(num_drafts, generator, vocab)
         request.draft(head, hidden, logits, _root(token))
 
         root = torch.tensor([min(token, vocab - 1)], device="cuda")
         step = HeadStep(
             head.ids, head.lp, root, hidden, head.kept, head.noise, head.markov, None
         )
-        expected = head_reference(state, embedding, step)
+        expected = head_reference(state, embedding, step, hedge_weight)
         torch.testing.assert_close(head.scores, expected, atol=HEAD_SCORE_ATOL, rtol=0)
         tokens, parent = _reference_tree(head.ids.tolist(), head.scores.tolist())
         assert request.parent.tolist() == parent
@@ -497,6 +514,5 @@ def test_draft_with_the_head_network():
         # The next draft reads the tables as this verified tree leaves them.
         node_tokens = [int(root), *tokens]
         path = _random_path(parent, generator)
-        _update_tables(
-            head, None, node_tokens, path, _random_logits(N_NODES, generator, vocab)
-        )
+        logits = _random_logits(num_drafts + 1, generator, vocab)
+        _update_tables(head, None, node_tokens, path, logits)

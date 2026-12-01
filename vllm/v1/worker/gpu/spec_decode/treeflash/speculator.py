@@ -18,7 +18,7 @@ from vllm.v1.worker.gpu.model_states.interface import ModelState
 from vllm.v1.worker.gpu.sample.logits_processor.loader import LOGITSPROCS_GROUP
 from vllm.v1.worker.gpu.spec_decode.lilicorr.speculator import LiLiCorrSpeculator
 from vllm.v1.worker.gpu.spec_decode.treeflash.head import TreeHead
-from vllm.v1.worker.gpu.spec_decode.treeflash.tree import N_NODES, TreeState
+from vllm.v1.worker.gpu.spec_decode.treeflash.tree import TreeState
 from vllm.v1.worker.utils import AttentionGroup
 
 if TYPE_CHECKING:
@@ -76,10 +76,11 @@ class TreeFlashSpeculator(LiLiCorrSpeculator):
 
     A `LiLiCorrSpeculator` because the drafter, its inputs and its loading
     are LiLiCorr's; only the proposal differs. The tree head arranges the
-    pending token and 7 draft tokens as a tree: the draft tokens are the
-    nodes 1..7 in node order, and the parents go to the `TreeState` of the
-    target's model state. The head's Markov tables are rebuilt when a request
-    finishes its prefill and updated after every verified tree.
+    pending token and K = `num_speculative_tokens` draft tokens as a tree: the
+    draft tokens are the nodes 1..K in node order, and the parents go to the
+    `TreeState` of the target's model state. The head's Markov tables are
+    rebuilt when a request finishes its prefill and updated after every
+    verified tree.
     """
 
     _speculator_name = "TreeFlash"
@@ -95,11 +96,12 @@ class TreeFlashSpeculator(LiLiCorrSpeculator):
         # reads no anchor, so the per-step copy is dropped.
         self._num_rejected = None
         self.tree: TreeState | None = None
+        num_nodes = self.num_speculative_steps + 1
         # Parent of every node of the proposed tree: the row of the shared
         # tree once the model state hands it over.
-        self._parent = torch.zeros(N_NODES, dtype=torch.int32, device=device)
+        self._parent = torch.zeros(num_nodes, dtype=torch.int32, device=device)
         # Verify rows that hold the accepted path; the chain at rest.
-        self._chain_rows = torch.arange(N_NODES, dtype=torch.int32, device=device)
+        self._chain_rows = torch.arange(num_nodes, dtype=torch.int32, device=device)
         self._accepted_rows = self._chain_rows.clone()
 
     def load_draft_model(
@@ -123,6 +125,8 @@ class TreeFlashSpeculator(LiLiCorrSpeculator):
             embedding.weight[: embedding.num_embeddings],
             self.hidden_size,
             self.device,
+            self.num_speculative_steps,
+            self.speculative_config.tree_hedge_weight,
         )
         self.head = TreeHead(network, self.device)
         return model
@@ -203,7 +207,7 @@ class TreeFlashSpeculator(LiLiCorrSpeculator):
     def _gather_accepted_rows(self) -> None:
         """Move the hidden rows of the accepted path to the front, where the
         context K/V write expects the accepted rows; once per verified tree."""
-        rows = self.hidden_states[:N_NODES]
+        rows = self.hidden_states[: len(self._chain_rows)]
         rows.copy_(rows.index_select(0, self._accepted_rows))
         self._accepted_rows.copy_(self._chain_rows)
 
@@ -211,7 +215,7 @@ class TreeFlashSpeculator(LiLiCorrSpeculator):
         self, logits: torch.Tensor, node_tokens: torch.Tensor, sampled: torch.Tensor
     ) -> None:
         """Take a verified tree from the acceptor: the target's `logits` of
-        the 8 nodes, the node tokens and the sampled tokens, int64 [1, 8]."""
+        the N nodes, the node tokens and the sampled tokens, int64 [1, N]."""
         tree = self.tree
         assert tree is not None
         path = tree.path[0]

@@ -48,7 +48,7 @@ def _tree_head_config(
             {"architecture": "DFlash2DraftModel"},
             "method='dflash' with a LiLiCorr draft model",
         ),
-        ({"num_speculative_tokens": 15}, "num_speculative_tokens=7"),
+        ({"num_speculative_tokens": 31}, "num_speculative_tokens <= 30"),
         ({"enable_adaptive_verification": True}, "enable_adaptive_verification=False"),
         (
             {"num_speculative_tokens_per_batch_size": [(1, 8, 7)]},
@@ -72,6 +72,17 @@ def test_tree_head_rejects_unsupported_setups(overrides, unmet):
 def test_tree_head_is_validated_at_construction():
     with pytest.raises(ValueError, match="tree_head requires method='dflash'"):
         SpeculativeConfig(method="ngram", num_speculative_tokens=7, tree_head=TREE_HEAD)
+    with pytest.raises(ValueError, match="tree_hedge_weight"):
+        SpeculativeConfig(
+            method="ngram", num_speculative_tokens=7, tree_hedge_weight=1.5
+        )
+
+
+@pytest.mark.parametrize("num_speculative_tokens", [1, 11, 30])
+def test_tree_head_takes_any_depth_of_the_kernels(num_speculative_tokens):
+    """The head's depth, checked against its checkpoint at load."""
+    config = _tree_head_config(num_speculative_tokens=num_speculative_tokens)
+    config._verify_tree_head()
 
 
 @pytest.mark.parametrize(

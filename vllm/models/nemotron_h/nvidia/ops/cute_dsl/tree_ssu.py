@@ -32,18 +32,12 @@ from vllm.model_executor.warmup.jit_warmup_cutedsl_helper import (
 )
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
-# What the kernel is built for: the rows of a request on a tree step, and
-# the fp32 states that can be parked at one time.
-NUM_NODES = 8
-NUM_CARRY_SLOTS = NUM_NODES // 2
-
 # A block of 128 threads owns 16 state rows of one head, 8 lanes of a warp
 # share a row, and a thread keeps its eighth of the row in fp32 registers from
-# the first node to the last. 128 threads are also one per node and row, which
-# is how the block stages its inputs.
+# the first node to the last.
 _ROWS_PER_BLOCK = 16
-_THREADS = NUM_NODES * _ROWS_PER_BLOCK
-_LANES_PER_ROW = _THREADS // _ROWS_PER_BLOCK
+_LANES_PER_ROW = 8
+_THREADS = _ROWS_PER_BLOCK * _LANES_PER_ROW
 # Declared to the launch as the blocks that must fit one SM, which bounds the
 # registers and the shared memory the compiler may give a block. A speed hint.
 _MIN_BLOCKS_PER_SM = 4
@@ -52,11 +46,12 @@ _MIN_BLOCKS_PER_SM = 4
 class TreeSelectiveStateUpdateKernel(
     VllmCuTeDSLJitKernel["TreeSelectiveStateUpdateKernel.CompileKey"]
 ):
-    """Selective state update of the 8 tree nodes of each request.
+    """Selective state update of the N tree nodes of each request.
 
     The nodes are visited in node order with the running state in fp32
-    registers. A state reaches a child in fp32 and is rounded to bf16, to
-    nearest even, only where it is stored. Compute capability 10.x.
+    registers. A state reaches a child in fp32 and, in a bf16 pool, is
+    rounded to bf16, to nearest even, only where it is stored. Compute
+    capability 10.x.
     """
 
     @dataclass(frozen=True)
@@ -65,26 +60,36 @@ class TreeSelectiveStateUpdateKernel(
         head_dim: int
         state_size: int
         num_groups: int
+        # Rows of a request; the states that can be parked at one time are
+        # half of them (`TreeState`).
+        num_nodes: int
+        # bfloat16 or float32.
+        state_dtype: torch.dtype
 
     @staticmethod
     def kernel(compile_key: CompileKey) -> Any:
         num_heads = compile_key.num_heads
         head_dim = compile_key.head_dim
         state_size = compile_key.state_size
+        num_nodes = compile_key.num_nodes
+        num_carry_slots = num_nodes // 2
+        fp32_state = compile_key.state_dtype == torch.float32
         if (
             head_dim % _ROWS_PER_BLOCK
             or state_size % (8 * _LANES_PER_ROW)
             or num_heads % compile_key.num_groups
+            or compile_key.state_dtype not in (torch.bfloat16, torch.float32)
         ):
             raise ValueError(
                 f"TreeSelectiveStateUpdateKernel requires head_dim % {_ROWS_PER_BLOCK} "
-                f"== 0, state_size % {8 * _LANES_PER_ROW} == 0 and num_heads % "
-                f"num_groups == 0, got {compile_key}"
+                f"== 0, state_size % {8 * _LANES_PER_ROW} == 0, num_heads % "
+                f"num_groups == 0 and a bf16 or fp32 state, got {compile_key}"
             )
         heads_per_group = num_heads // compile_key.num_groups
         blocks_per_head = head_dim // _ROWS_PER_BLOCK
         # What a thread holds of its state row: fp32 values, and the same as
-        # 16-byte chunks of 8 bf16 values.
+        # 16-byte chunks of 8 bf16 values. An fp32 state moves each chunk as
+        # two 16-byte chunks of 4 values.
         values = state_size // _LANES_PER_ROW
         chunks = values // 8
         # 16-byte chunks of a row of B or C, and of the output rows of a block.
@@ -121,42 +126,49 @@ class TreeSelectiveStateUpdateKernel(
             # touch consecutive words, and parking costs no bank conflict.
             s_carry = smem.allocate_tensor(
                 Float32,
-                cute.make_layout((_THREADS, values, NUM_CARRY_SLOTS)),
+                cute.make_layout((_THREADS, values, num_carry_slots)),
                 byte_alignment=16,
             )
             s_b = smem.allocate_tensor(
-                BFloat16, cute.make_layout((state_size, NUM_NODES)), byte_alignment=16
+                BFloat16, cute.make_layout((state_size, num_nodes)), byte_alignment=16
             )
             s_c = smem.allocate_tensor(
-                BFloat16, cute.make_layout((state_size, NUM_NODES)), byte_alignment=16
+                BFloat16, cute.make_layout((state_size, num_nodes)), byte_alignment=16
             )
             s_x = smem.allocate_tensor(
                 Float32,
-                cute.make_layout((_ROWS_PER_BLOCK, NUM_NODES)),
+                cute.make_layout((_ROWS_PER_BLOCK, num_nodes)),
                 byte_alignment=16,
             )
             s_y = smem.allocate_tensor(
                 Float32,
-                cute.make_layout((_ROWS_PER_BLOCK, NUM_NODES)),
+                cute.make_layout((_ROWS_PER_BLOCK, num_nodes)),
                 byte_alignment=16,
             )
-            s_dt = smem.allocate_tensor(Float32, cute.make_layout((NUM_NODES,)), 16)
-            s_decay = smem.allocate_tensor(Float32, cute.make_layout((NUM_NODES,)), 16)
-            s_load = smem.allocate_tensor(Int32, cute.make_layout((NUM_NODES,)), 16)
-            s_save = smem.allocate_tensor(Int32, cute.make_layout((NUM_NODES,)), 16)
-            s_slot = smem.allocate_tensor(Int32, cute.make_layout((NUM_NODES,)), 16)
+            s_dt = smem.allocate_tensor(Float32, cute.make_layout((num_nodes,)), 16)
+            s_decay = smem.allocate_tensor(Float32, cute.make_layout((num_nodes,)), 16)
+            s_load = smem.allocate_tensor(Int32, cute.make_layout((num_nodes,)), 16)
+            s_save = smem.allocate_tensor(Int32, cute.make_layout((num_nodes,)), 16)
+            s_slot = smem.allocate_tensor(Int32, cute.make_layout((num_nodes,)), 16)
 
-            # bf16 moves in 16-byte chunks, as four words of two values each.
+            # bf16 moves in 16-byte chunks, as four words of two values each,
+            # an fp32 state in 16-byte chunks of four values.
             copy_chunk = cute.make_copy_atom(
                 cute.nvgpu.CopyUniversalOp(), Uint32, num_bits_per_copy=128
             )
-            state_chunks = cute.logical_divide(state, (None, None, None, 8))
+            copy_fp32 = cute.make_copy_atom(
+                cute.nvgpu.CopyUniversalOp(), Float32, num_bits_per_copy=128
+            )
+            state_chunks = cute.logical_divide(
+                state, (None, None, None, 4 if fp32_state else 8)
+            )
             b_chunks = cute.logical_divide(b, (None, None, 8))
             c_chunks = cute.logical_divide(c, (None, None, 8))
             out_row_chunks = cute.logical_divide(out, (None, None, 8))
             s_b_chunks = cute.logical_divide(s_b, (8, None))
             s_c_chunks = cute.logical_divide(s_c, (8, None))
             words = cute.make_rmem_tensor((4,), Uint32)
+            fp32_words = cute.make_rmem_tensor((4,), Float32)
             b_words = cute.make_rmem_tensor((4,), Uint32)
             c_words = cute.make_rmem_tensor((4,), Uint32)
             h = cute.make_rmem_tensor((values,), Float32)
@@ -172,8 +184,8 @@ class TreeSelectiveStateUpdateKernel(
 
             # Stage what the threads of the block share. B and C of the
             # request's rows: one 16-byte chunk per thread and pass.
-            for staged in cutlass.range_constexpr(0, NUM_NODES * row_chunks, _THREADS):
-                if staged + thread < NUM_NODES * row_chunks:
+            for staged in cutlass.range_constexpr(0, num_nodes * row_chunks, _THREADS):
+                if staged + thread < num_nodes * row_chunks:
                     bc_node = (staged + thread) // row_chunks
                     bc_chunk = (staged + thread) % row_chunks
                     b_chunk = b_chunks[first_row + bc_node, group, (None, bc_chunk)]
@@ -184,15 +196,20 @@ class TreeSelectiveStateUpdateKernel(
                     s_c_chunk = s_c_chunks[(None, bc_chunk), bc_node]
                     cute.copy(copy_chunk, cute.recast_tensor(c_chunk, Uint32), words)
                     cute.copy(copy_chunk, words, cute.recast_tensor(s_c_chunk, Uint32))
-            # x of the block's rows for every node: one value per thread.
-            x_node = thread // _ROWS_PER_BLOCK
-            x_row = thread % _ROWS_PER_BLOCK
-            s_x[x_row, x_node] = x[
-                first_row + x_node, head, block * _ROWS_PER_BLOCK + x_row
-            ].to(Float32)
+            # x of the block's rows for every node: one value per thread and
+            # pass.
+            for staged in cutlass.range_constexpr(
+                0, num_nodes * _ROWS_PER_BLOCK, _THREADS
+            ):
+                if staged + thread < num_nodes * _ROWS_PER_BLOCK:
+                    x_node = (staged + thread) // _ROWS_PER_BLOCK
+                    x_row = (staged + thread) % _ROWS_PER_BLOCK
+                    s_x[x_row, x_node] = x[
+                        first_row + x_node, head, block * _ROWS_PER_BLOCK + x_row
+                    ].to(Float32)
             # Per node: dt, the decay exp(A * dt) and the plan, with the pool
             # slot already resolved. Thread i serves node i.
-            if thread < NUM_NODES:
+            if thread < num_nodes:
                 dt_row = dt[first_row + thread, head].to(Float32)
                 dt_raw = dt_row + dt_bias[head].to(Float32)
                 # softplus as the stock kernels spell it, so that dt is the
@@ -213,22 +230,34 @@ class TreeSelectiveStateUpdateKernel(
             h.fill(0.0)
             if start_slot != NULL_BLOCK_ID:
                 for chunk in cutlass.range_constexpr(chunks):
-                    start_chunk = state_chunks[
-                        Int64(start_slot),
-                        head,
-                        row,
-                        (None, chunk * _LANES_PER_ROW + lane),
-                    ]
-                    cute.copy(
-                        copy_chunk, cute.recast_tensor(start_chunk, Uint32), words
-                    )
-                    for pair in cutlass.range_constexpr(4):
-                        start_even, start_odd = cvt.bf16x2_to_fp32x2(words[pair])
-                        h[chunk * 8 + 2 * pair] = start_even
-                        h[chunk * 8 + 2 * pair + 1] = start_odd
+                    if cutlass.const_expr(fp32_state):
+                        for half in cutlass.range_constexpr(2):
+                            start_chunk = state_chunks[
+                                Int64(start_slot),
+                                head,
+                                row,
+                                (None, 2 * (chunk * _LANES_PER_ROW + lane) + half),
+                            ]
+                            cute.copy(copy_fp32, start_chunk, fp32_words)
+                            for i in cutlass.range_constexpr(4):
+                                h[chunk * 8 + 4 * half + i] = fp32_words[i]
+                    else:
+                        start_chunk = state_chunks[
+                            Int64(start_slot),
+                            head,
+                            row,
+                            (None, chunk * _LANES_PER_ROW + lane),
+                        ]
+                        cute.copy(
+                            copy_chunk, cute.recast_tensor(start_chunk, Uint32), words
+                        )
+                        for pair in cutlass.range_constexpr(4):
+                            start_even, start_odd = cvt.bf16x2_to_fp32x2(words[pair])
+                            h[chunk * 8 + 2 * pair] = start_even
+                            h[chunk * 8 + 2 * pair + 1] = start_odd
             cute.arch.sync_threads()
 
-            for node in cutlass.range_constexpr(NUM_NODES):
+            for node in cutlass.range_constexpr(num_nodes):
                 # A thread only loads carry values it parked itself, so the
                 # node loop needs no barrier.
                 load_slot = s_load[node]
@@ -276,30 +305,44 @@ class TreeSelectiveStateUpdateKernel(
                     for value in cutlass.range_constexpr(values):
                         s_carry[thread, value, save_slot] = h[value]
 
-                # The state of the node, rounded to nearest even, into its
-                # pool slot. A slot on the null block is skipped, as in the
-                # stock kernel.
+                # The state of the node into its pool slot, a bf16 one rounded
+                # to nearest even. A slot on the null block is skipped, as in
+                # the stock kernel.
                 slot = s_slot[node]
                 if slot != NULL_BLOCK_ID:
                     for chunk in cutlass.range_constexpr(chunks):
-                        for pair in cutlass.range_constexpr(4):
-                            words[pair] = cvt.fp32x2_to_bf16x2(
-                                h[chunk * 8 + 2 * pair], h[chunk * 8 + 2 * pair + 1]
+                        if cutlass.const_expr(fp32_state):
+                            for half in cutlass.range_constexpr(2):
+                                for i in cutlass.range_constexpr(4):
+                                    fp32_words[i] = h[chunk * 8 + 4 * half + i]
+                                node_chunk = state_chunks[
+                                    Int64(slot),
+                                    head,
+                                    row,
+                                    (None, 2 * (chunk * _LANES_PER_ROW + lane) + half),
+                                ]
+                                cute.copy(copy_fp32, fp32_words, node_chunk)
+                        else:
+                            for pair in cutlass.range_constexpr(4):
+                                words[pair] = cvt.fp32x2_to_bf16x2(
+                                    h[chunk * 8 + 2 * pair], h[chunk * 8 + 2 * pair + 1]
+                                )
+                            node_chunk = state_chunks[
+                                Int64(slot),
+                                head,
+                                row,
+                                (None, chunk * _LANES_PER_ROW + lane),
+                            ]
+                            cute.copy(
+                                copy_chunk,
+                                words,
+                                cute.recast_tensor(node_chunk, Uint32),
                             )
-                        node_chunk = state_chunks[
-                            Int64(slot),
-                            head,
-                            row,
-                            (None, chunk * _LANES_PER_ROW + lane),
-                        ]
-                        cute.copy(
-                            copy_chunk, words, cute.recast_tensor(node_chunk, Uint32)
-                        )
 
             # The output rows of the block, rounded to nearest even: one
             # 16-byte chunk per thread.
             cute.arch.sync_threads()
-            if thread < NUM_NODES * out_chunks:
+            if thread < num_nodes * out_chunks:
                 out_node = thread // out_chunks
                 out_chunk = thread % out_chunks
                 for pair in cutlass.range_constexpr(4):
@@ -363,12 +406,16 @@ class TreeSelectiveStateUpdateKernel(
         head_dim: int,
         state_size: int,
         num_groups: int,
+        num_nodes: int,
+        state_dtype: torch.dtype,
     ) -> CompileKey:
         return self.CompileKey(
             num_heads=num_heads,
             head_dim=head_dim,
             state_size=state_size,
             num_groups=num_groups,
+            num_nodes=num_nodes,
+            state_dtype=state_dtype,
         )
 
     def get_warmup_keys(
@@ -378,13 +425,18 @@ class TreeSelectiveStateUpdateKernel(
         head_dim: int,
         state_size: int,
         num_groups: int,
+        num_nodes: int,
+        state_dtype: torch.dtype,
     ) -> list[CompileKey]:
-        """The key of one Mamba2 layer, from the shape it has on this rank."""
+        """The key of one Mamba2 layer, from the shape it has on this rank,
+        on steps of `num_nodes` rows."""
         return self._trace_dispatch(self.dispatch)(
             num_heads=num_heads,
             head_dim=head_dim,
             state_size=state_size,
             num_groups=num_groups,
+            num_nodes=num_nodes,
+            state_dtype=state_dtype,
         )
 
     def warmup_inputs(self, compile_key: CompileKey) -> tuple[Any, ...]:
@@ -392,11 +444,12 @@ class TreeSelectiveStateUpdateKernel(
         head_dim = compile_key.head_dim
         state_size = compile_key.state_size
         rows = cute.sym_int()
+        fp32_state = compile_key.state_dtype == torch.float32
 
         def table() -> Any:
             # At least one row per request, in any row stride.
             return make_fake_tensor(
-                Int32, (cute.sym_int(), NUM_NODES), (cute.sym_int(), 1)
+                Int32, (cute.sym_int(), compile_key.num_nodes), (cute.sym_int(), 1)
             )
 
         def groups() -> Any:
@@ -414,12 +467,12 @@ class TreeSelectiveStateUpdateKernel(
 
         return (
             # state: the pool, one block per slot, in the block stride of the
-            # cache.
+            # cache, 16-byte aligned.
             make_fake_tensor(
-                BFloat16,
+                Float32 if fp32_state else BFloat16,
                 (cute.sym_int(), num_heads, head_dim, state_size),
                 (
-                    cute.sym_int64(divisibility=8),
+                    cute.sym_int64(divisibility=4 if fp32_state else 8),
                     head_dim * state_size,
                     state_size,
                     1,
@@ -475,17 +528,17 @@ class TreeSelectiveStateUpdateKernel(
         carry_save: torch.Tensor,
         state_col: torch.Tensor,
     ) -> CuTeDSLLaunchSpec["TreeSelectiveStateUpdateKernel.CompileKey"]:
-        """Run the state update of a tree step: 8 rows per request, row
-        `cu_seqlens[r] + i` being node `i` of request `r`.
+        """Run the state update of a tree step: N rows per request (N the
+        columns of the plan tables), row `cu_seqlens[r] + i` being node `i`
+        of request `r`.
 
         The operands are those of the decode branch of `MambaMixer2`, not
         expanded, then the plan, which is trusted: a carry slot outside
-        `[0, NUM_CARRY_SLOTS)` or a column outside `[0, NUM_NODES)` is not
-        caught.
+        `[0, N // 2)` or a column outside `[0, N)` is not caught.
 
         Args:
-            state: bf16 `[blocks, num_heads, head_dim, state_size]`, 16-byte
-                aligned: the pool of SSM states.
+            state: bf16 or fp32 `[blocks, num_heads, head_dim, state_size]`,
+                16-byte aligned: the pool of SSM states.
             x: bf16 `[rows, num_heads, head_dim]`.
             dt: bf16 `[rows, num_heads]`.
             A: float32 `[num_heads]`.
@@ -493,26 +546,26 @@ class TreeSelectiveStateUpdateKernel(
             C: as `B`.
             D: bf16 `[num_heads]`.
             dt_bias: bf16 `[num_heads]`.
-            state_indices: int32 `[num_reqs, 8]`. A request starts from the
+            state_indices: int32 `[num_reqs, N]`. A request starts from the
                 slot in column `max(num_accepted_tokens - 1, 0)`; on the null
                 block it starts from zeros and stores no state.
             num_accepted_tokens: int32 `[num_reqs]`.
             cu_seqlens: int32 `[num_reqs + 1]`.
             out: bf16 `[rows, num_heads, head_dim]`, 16-byte aligned rows.
-            carry_load: int32 `[num_reqs, 8]`; per node -1 to continue the
+            carry_load: int32 `[num_reqs, N]`; per node -1 to continue the
                 running state, or the carry slot that holds the parent's state.
-            carry_save: int32 `[num_reqs, 8]`; per node -1, or the carry slot
+            carry_save: int32 `[num_reqs, N]`; per node -1, or the carry slot
                 to park the node's state in.
-            state_col: int32 `[num_reqs, 8]`; per node the column of
+            state_col: int32 `[num_reqs, N]`; per node the column of
                 `state_indices` whose pool slot takes the node's state.
 
         """
-        # The compiled entry cannot see that the rows are 8 per request and
+        # The compiled entry cannot see that the rows are N per request and
         # that every table has a row for every request.
-        num_reqs = cu_seqlens.shape[0] - 1
-        if x.shape[0] != num_reqs * NUM_NODES:
+        num_reqs, num_nodes = cu_seqlens.shape[0] - 1, state_col.shape[1]
+        if x.shape[0] != num_reqs * num_nodes:
             raise ValueError(
-                f"TreeSelectiveStateUpdateKernel requires {NUM_NODES} rows per "
+                f"TreeSelectiveStateUpdateKernel requires {num_nodes} rows per "
                 f"request, got {x.shape[0]} rows for {num_reqs} requests"
             )
         tables = (state_indices, num_accepted_tokens, carry_load, carry_save, state_col)
@@ -527,6 +580,8 @@ class TreeSelectiveStateUpdateKernel(
             head_dim=x.shape[2],
             state_size=state.shape[3],
             num_groups=B.shape[1],
+            num_nodes=num_nodes,
+            state_dtype=state.dtype,
         )
         launch_args = (
             state,

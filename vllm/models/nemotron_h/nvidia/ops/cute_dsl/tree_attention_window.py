@@ -68,18 +68,17 @@ class TreeAttentionWindowKernel(
     row may not use is never read: its position can lie before the request.
     """
 
-    # What the kernel is built for: the rows of a request on a tree step.
-    num_nodes = 8
-
     @dataclass(frozen=True)
     class CompileKey:
         num_heads: int
         num_kv_heads: int
         head_size: int
+        # The rows of a request on a tree step.
+        num_nodes: int
 
     @staticmethod
     def kernel(compile_key: CompileKey) -> Any:
-        num_nodes = TreeAttentionWindowKernel.num_nodes
+        num_nodes = compile_key.num_nodes
         num_heads = compile_key.num_heads
         head_size = compile_key.head_size
         if num_heads % compile_key.num_kv_heads != 0 or head_size % 128 != 0:
@@ -246,18 +245,25 @@ class TreeAttentionWindowKernel(
         return host_entrypoint
 
     def dispatch(  # type: ignore[override]
-        self, *, num_heads: int, num_kv_heads: int, head_size: int
+        self, *, num_heads: int, num_kv_heads: int, head_size: int, num_nodes: int
     ) -> CompileKey:
         return self.CompileKey(
-            num_heads=num_heads, num_kv_heads=num_kv_heads, head_size=head_size
+            num_heads=num_heads,
+            num_kv_heads=num_kv_heads,
+            head_size=head_size,
+            num_nodes=num_nodes,
         )
 
     def get_warmup_keys(
-        self, *, num_heads: int, num_kv_heads: int, head_size: int
+        self, *, num_heads: int, num_kv_heads: int, head_size: int, num_nodes: int
     ) -> list[CompileKey]:
-        """The key of an attention layer with these head counts and sizes."""
+        """The key of an attention layer with these head counts and sizes, on
+        steps of `num_nodes` rows."""
         return self._trace_dispatch(self.dispatch)(
-            num_heads=num_heads, num_kv_heads=num_kv_heads, head_size=head_size
+            num_heads=num_heads,
+            num_kv_heads=num_kv_heads,
+            head_size=head_size,
+            num_nodes=num_nodes,
         )
 
     def warmup_inputs(self, compile_key: CompileKey) -> tuple[Any, ...]:
@@ -297,7 +303,7 @@ class TreeAttentionWindowKernel(
             # block_tables, seq_lens, ancestors
             per_request(cute.sym_int()),
             make_fake_tensor(Int32, (num_reqs,), (1,)),
-            per_request(self.num_nodes),
+            per_request(compile_key.num_nodes),
             # prefix_lse, output
             make_fake_tensor(
                 Float32, (cute.sym_int(), num_heads), (cute.sym_int64(), 1)
@@ -356,6 +362,7 @@ class TreeAttentionWindowKernel(
             num_heads=query.shape[1],
             num_kv_heads=kv_cache.shape[1],
             head_size=query.shape[2],
+            num_nodes=ancestors.shape[1],
         )
         launch_args = (
             query,

@@ -705,11 +705,19 @@ class SpeculativeConfig:
 
     tree_head: str | None = None
     """Path to a TreeFlash tree-head checkpoint. When set, the LiLiCorr drafter
-    proposes an 8-node draft tree (the pending token plus 7 draft tokens)
-    instead of a chain, the target verifies the tree in one forward pass and
-    drafts are accepted by sample-and-match. Only supported for a Nemotron-H
-    target on a GPU with compute capability 10.x, method="dflash" with a
-    LiLiCorr draft model and a single running request."""
+    proposes a draft tree of num_speculative_tokens + 1 nodes (the pending
+    token plus one node per draft token) instead of a chain, the target
+    verifies the tree in one forward pass and drafts are accepted by
+    sample-and-match. num_speculative_tokens must equal the depth of the
+    checkpoint. Only supported for a Nemotron-H target on a GPU with compute
+    capability 10.x, method="dflash" with a LiLiCorr draft model and a single
+    running request."""
+
+    tree_hedge_weight: float = Field(default=0.5, ge=0.0, le=1.0)
+    """Mixture weight w of the tree head's hedge, (1 - w) * q + w * M * c: q is
+    a candidate's head probability, c its share under the target sampler's
+    noise and M the probability mass of the kept candidates. A constant of the
+    head's training; only read with tree_head."""
 
     speculator_options: dict[str, Any] | None = None
     """Options for a custom speculator, interpreted by its `SpeculatorConfig`,
@@ -2079,9 +2087,10 @@ class SpeculativeConfig:
                 self.method == "dflash"
                 and "LiLiCorrDraftModel" in self.draft_model_config.architectures
             ),
-            # The tree fills the 8 verify rows of every step: the pending token
-            # plus 7 draft tokens.
-            "num_speculative_tokens=7": self.num_speculative_tokens == 7,
+            # The tree fills the verify rows of every step: the pending token
+            # plus one node per draft token. A node's root path is a bit set
+            # in an int32 (treeflash/tree.py): at most 31 nodes.
+            "num_speculative_tokens <= 30": self.num_speculative_tokens <= 30,
             "enable_adaptive_verification=False": not self.enable_adaptive_verification,
             "no num_speculative_tokens_per_batch_size": (
                 not self.uses_dynamic_speculative_decoding()

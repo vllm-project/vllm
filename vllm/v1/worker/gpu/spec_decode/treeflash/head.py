@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Runtime of the TreeFlash tree head: from the drafter's 7 mask-slot rows to
-an 8-node tree.
+"""Runtime of the TreeFlash tree head: from the drafter's K mask-slot rows to
+a tree of K + 1 nodes, K being the depth of the head's checkpoint.
 
 A draft step is the lattice (the 20 best tokens of each drafter row, logit
 descending then token id ascending, with their log-probabilities and
@@ -16,7 +16,6 @@ import torch
 
 from vllm.triton_utils import tl, triton
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_noise
-from vllm.v1.worker.gpu.spec_decode.treeflash.tree import N_NODES
 
 # Logits that one program of `_block_top_k_kernel` scans.
 _BLOCK_SIZE = 2048
@@ -348,6 +347,7 @@ def _markov_update_kernel(
     transition_ids_ptr,
     transition_probs_ptr,
     NUM_NODES: tl.constexpr,
+    NODE_LANES: tl.constexpr,  # NUM_NODES rounded up to a power of two
     SLOTS: tl.constexpr,
     TOP_P: tl.constexpr,
     BLOCK_LANES: tl.constexpr,
@@ -364,8 +364,9 @@ def _markov_update_kernel(
     """
     node = tl.program_id(0)
     lane = tl.arange(0, SLOTS)
-    nodes = tl.arange(0, NUM_NODES)
-    tokens = tl.load(tokens_ptr + nodes)
+    nodes = tl.arange(0, NODE_LANES)
+    is_node = nodes < NUM_NODES
+    tokens = tl.load(tokens_ptr + nodes, mask=is_node, other=-1)
     token = tl.load(tokens_ptr + node)
 
     values, ids, log_partition = _merge_block_top_k(
@@ -392,7 +393,9 @@ def _markov_update_kernel(
     # The committed text: tokens[path[k]] for k <= count, then the bonus token.
     count = tl.load(count_ptr)
     text = tl.load(
-        tokens_ptr + tl.load(path_ptr + nodes), mask=nodes <= count, other=-1
+        tokens_ptr + tl.load(path_ptr + nodes, mask=is_node, other=0),
+        mask=nodes <= count,
+        other=-1,
     )
     source = tl.load(
         tokens_ptr + tl.load(path_ptr + node), mask=node <= count, other=-1
@@ -440,15 +443,12 @@ class TreeHead:
         """Allocate the buffers of one request for `network`, which is called
         as `network(ids, lp, root, hidden, kept, noise, markov, out)` and
         whose `num_drafts`, `num_candidates`, `num_parent_slots`,
-        `markov_slots`, `nucleus_top_p` and `vocab_size` size them."""
-        if network.num_drafts != N_NODES - 1:
-            raise ValueError(
-                f"tree_head requires a head network of {N_NODES - 1} draft rows, "
-                f"one per tree depth, got {network.num_drafts}"
-            )
+        `markov_slots`, `nucleus_top_p` and `vocab_size` size them. A tree
+        has one node per draft row and the root."""
         self.network = network
         self.vocab_size: int = network.vocab_size
         self.num_drafts: int = network.num_drafts
+        self.num_nodes = self.num_drafts + 1
         self.num_candidates: int = network.num_candidates
         self.num_parent_slots: int = network.num_parent_slots
         self.markov_slots: int = network.markov_slots
@@ -469,13 +469,13 @@ class TreeHead:
         d, k = self.num_drafts, self.num_candidates
         self._root = zeros(1, dtype=torch.int64)
         self._lattice_blocks = block_lists(d, k)
-        # Per drafter row [7, 20]: the candidate tokens, their log-probabilities,
+        # Per drafter row [K, 20]: the candidate tokens, their log-probabilities,
         # 1 for those in the nucleus of the row, the sampler's noise at each.
         self.ids = zeros(d, k, dtype=torch.int64)
         self.lp = zeros(d, k, dtype=torch.float32)
         self.kept = zeros(d, k, dtype=torch.uint8)
         self.noise = zeros(d, k, dtype=torch.float64)
-        # [7, 21, 20]: the network's log-probability of each candidate under
+        # [K, 21, 20]: the network's log-probability of each candidate under
         # each parent slot.
         self.scores = zeros(d, self.num_parent_slots, k, dtype=torch.float64)
         # [vocab, 8] each: the successors seen after a token in the request's
@@ -489,7 +489,7 @@ class TreeHead:
         ]
         # Last stamp given to a pair of the request's text.
         self._clock = 0
-        self._transition_blocks = block_lists(N_NODES, self.markov_slots)
+        self._transition_blocks = block_lists(self.num_nodes, self.markov_slots)
 
     def _block_top_k(
         self, logits: torch.Tensor, blocks: tuple[torch.Tensor, ...]
@@ -508,16 +508,16 @@ class TreeHead:
 
     def draft(
         self,
-        hidden: torch.Tensor,  # [7, hidden_size], the drafter's mask-slot rows
-        logits: torch.Tensor,  # [7, vocab], their LM-head logits
+        hidden: torch.Tensor,  # [K, hidden_size], the drafter's mask-slot rows
+        logits: torch.Tensor,  # [K, vocab], their LM-head logits
         root: torch.Tensor,  # [1], the pending token
         seeds: torch.Tensor,  # int64 [max_num_reqs]
         temperature: torch.Tensor,  # fp32 [max_num_reqs]
-        sample_pos: torch.Tensor,  # int64 [7], position of each draft slot
-        sample_idx_mapping: torch.Tensor,  # [7], request slot, -1 if inert
+        sample_pos: torch.Tensor,  # int64 [K], position of each draft slot
+        sample_idx_mapping: torch.Tensor,  # [K], request slot, -1 if inert
         use_fp64_gumbel: bool,
-        parent: torch.Tensor,  # out, int32 [8]: parent of each node, root -1
-        drafts: torch.Tensor,  # out, int64 [7]: tokens of nodes 1..7
+        parent: torch.Tensor,  # out, int32 [K + 1]: parent of each node, root -1
+        drafts: torch.Tensor,  # out, int64 [K]: tokens of nodes 1..K
     ) -> None:
         """Build the next tree. Device work only, with no host sync."""
         # Graph capture and dummy batches feed arbitrary ids.
@@ -565,12 +565,12 @@ class TreeHead:
             self.ids,
             parent,
             drafts,
-            NUM_NODES=N_NODES,
+            NUM_NODES=self.num_nodes,
             NUM_CANDIDATES=num_candidates,
             NUM_PARENT_SLOTS=self.num_parent_slots,
             LOWEST_SCORE=_LOWEST_SCORE,
             # Every node but the last offers its candidates.
-            BLOCK_OFFERS=triton.next_power_of_2((N_NODES - 1) * num_candidates),
+            BLOCK_OFFERS=triton.next_power_of_2(self.num_drafts * num_candidates),
             num_warps=1,
         )
 
@@ -597,15 +597,15 @@ class TreeHead:
 
     def update(
         self,
-        logits: torch.Tensor,  # [8, vocab], the target's rows in node order
-        tokens: torch.Tensor,  # int64 [1, 8], the token of each node
-        path: torch.Tensor,  # int32 [8], the accepted node at each depth
+        logits: torch.Tensor,  # [K + 1, vocab], the target's rows in node order
+        tokens: torch.Tensor,  # int64 [1, K + 1], the token of each node
+        path: torch.Tensor,  # int32 [K + 1], the accepted node at each depth
         count: torch.Tensor,  # int32 [1], the accepted draft nodes
-        sampled: torch.Tensor,  # int64 [1, 8], accepted tokens, then the bonus
+        sampled: torch.Tensor,  # int64 [1, K + 1], accepted tokens, then the bonus
     ) -> None:
         """Fold a verified tree into the Markov tables."""
         self._block_top_k(logits, self._transition_blocks)
-        _markov_update_kernel[(N_NODES,)](
+        _markov_update_kernel[(self.num_nodes,)](
             *self._transition_blocks,
             self._num_blocks,
             tokens,
@@ -615,11 +615,12 @@ class TreeHead:
             self._clock,
             self.vocab_size,
             *self.markov,
-            NUM_NODES=N_NODES,
+            NUM_NODES=self.num_nodes,
+            NODE_LANES=triton.next_power_of_2(self.num_nodes),
             SLOTS=self.markov_slots,
             TOP_P=self.nucleus_top_p,
             BLOCK_LANES=triton.next_power_of_2(self._num_blocks),
             num_warps=1,
         )
-        # The accepted count is on the device: a tree takes 8 stamps.
-        self._clock += N_NODES
+        # The accepted count is on the device: a tree takes K + 1 stamps.
+        self._clock += self.num_nodes

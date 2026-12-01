@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The tree causal conv update against `causal_conv1d_update`: node `i` gets
 the last row of the chain on its root path from the same conv line, and the
-line is left as that kernel leaves it after the same 8 rows."""
+line is left as that kernel leaves it after the same N rows (8, 12 and the
+largest tree)."""
 
 from dataclasses import dataclass
 
@@ -14,10 +15,13 @@ from tests.models.nemotron_h.utils import (
     DEVICE,
     HAS_TREE_KERNELS,
     INTERLEAVED_CHAINS,
+    N_NODES,
+    SIX_CARRIES,
     SKIP_REASON,
     STAR,
     assert_within_bf16_rounding,
     differing,
+    random_tree,
     root_path,
     staged_tree,
 )
@@ -34,13 +38,11 @@ from vllm.models.nemotron_h.nvidia.ops.cute_dsl.tree_causal_conv1d import (  # n
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID  # noqa: E402
 from vllm.v1.worker.gpu.spec_decode.treeflash.tree import (  # noqa: E402
     CONV_HISTORY,
-    N_NODES,
+    MAX_NUM_NODES,
 )
 
 DTYPE = torch.bfloat16
 KERNEL_WIDTH = CONV_HISTORY + 1
-# A conv line holds the last 3 tokens and the 7 drafts of a step.
-STATE_LEN = CONV_HISTORY + N_NODES - 1
 # The Mamba2 layer of Nemotron 3.5 Super: 128 heads of 64, 8 groups, state 128.
 INTERMEDIATE = 128 * 64
 CONV_DIM = INTERMEDIATE + 2 * 8 * 128
@@ -49,8 +51,9 @@ NUM_HEADS = 128
 
 @dataclass
 class Step:
-    """Inputs of one decode step of `num_reqs` requests of 8 rows."""
+    """Inputs of one decode step of `num_reqs` requests of `num_nodes` rows."""
 
+    num_nodes: int
     x: torch.Tensor
     conv_cache: torch.Tensor
     weight: torch.Tensor
@@ -68,23 +71,28 @@ def _randn(*shape: int) -> torch.Tensor:
     return torch.randn(*shape, device=DEVICE).to(DTYPE)
 
 
-def _make_step(num_accepted_tokens: list[int], dim_first: bool = False) -> Step:
+def _make_step(
+    num_accepted_tokens: list[int], dim_first: bool = False, num_nodes: int = N_NODES
+) -> Step:
     """Random inputs of a step; request `b` owns conv line `b + 1`."""
     torch.manual_seed(0)
     num_reqs = len(num_accepted_tokens)
     # As in `MambaMixer2`, the conv input is a slice of the projected states.
-    projected = _randn(num_reqs * N_NODES, INTERMEDIATE + CONV_DIM + NUM_HEADS)
-    line_shape = (CONV_DIM, STATE_LEN) if dim_first else (STATE_LEN, CONV_DIM)
+    projected = _randn(num_reqs * num_nodes, INTERMEDIATE + CONV_DIM + NUM_HEADS)
+    # A conv line holds the last 3 tokens and the drafts of a step.
+    state_len = CONV_HISTORY + num_nodes - 1
+    line_shape = (CONV_DIM, state_len) if dim_first else (state_len, CONV_DIM)
     return Step(
+        num_nodes=num_nodes,
         x=projected[:, INTERMEDIATE : INTERMEDIATE + CONV_DIM],
         # Block 0 is the null block.
         conv_cache=_randn(1 + num_reqs, *line_shape),
         weight=_randn(CONV_DIM, KERNEL_WIDTH),
         bias=_randn(CONV_DIM),
         # Only the first of the 8 state slots of a request holds its conv line.
-        conv_state_indices=_int32([[b + 1] * N_NODES for b in range(num_reqs)]),
+        conv_state_indices=_int32([[b + 1] * num_nodes for b in range(num_reqs)]),
         num_accepted_tokens=_int32(num_accepted_tokens),
-        query_start_loc=_int32([b * N_NODES for b in range(num_reqs + 1)]),
+        query_start_loc=_int32([b * num_nodes for b in range(num_reqs + 1)]),
     )
 
 
@@ -127,7 +135,7 @@ def _chain_conv(
     """`causal_conv1d_update` on the rows `path` of request `req`, as a chain
     on a copy of the conv state: output rows, state after."""
     conv_cache = step.conv_cache.clone()
-    first_row = req * N_NODES
+    first_row = req * step.num_nodes
     # A copy: `causal_conv1d_update` writes its output over its input.
     rows = step.x[[first_row + node for node in path]]
     out = causal_conv1d_update(
@@ -139,7 +147,7 @@ def _chain_conv(
         conv_state_indices=step.conv_state_indices[req : req + 1],
         num_accepted_tokens=step.num_accepted_tokens[req : req + 1],
         query_start_loc=_int32([0, len(path)]),
-        max_query_len=N_NODES,
+        max_query_len=step.num_nodes,
     )
     return out, conv_cache
 
@@ -150,9 +158,10 @@ def _assert_rows_match_chain(
     """Every node of request `req` has the last row of the chain on its root
     path. Both kernels round every product to bf16 and sum in fp32 in the same
     order: at most 1 element in 1,000 may differ at all."""
-    for node in range(N_NODES):
+    num_nodes = step.num_nodes
+    for node in range(num_nodes):
         expected = _chain_conv(step, req, root_path(parent, node))[0][-1]
-        assert_within_bf16_rounding(out[req * N_NODES + node], expected, 1e-3)
+        assert_within_bf16_rounding(out[req * num_nodes + node], expected, 1e-3)
 
 
 @pytest.mark.parametrize("dim_first", [False, True], ids=["SD", "DS"])
@@ -167,6 +176,11 @@ def _assert_rows_match_chain(
         # The committed window at the first and at the last place of the line.
         pytest.param(INTERLEAVED_CHAINS, 1, id="window_first"),
         pytest.param(INTERLEAVED_CHAINS, N_NODES, id="window_last"),
+        pytest.param(SIX_CARRIES, 3, id="six_carries"),
+        pytest.param(random_tree(5, 12), 12, id="random12_window_last"),
+        pytest.param(random_tree(6, MAX_NUM_NODES), 3, id="random_max"),
+        # Fewer nodes than history columns.
+        pytest.param((-1, 0), 1, id="two_nodes"),
     ],
 )
 def test_rows_and_line_match_chain(
@@ -176,10 +190,10 @@ def test_rows_and_line_match_chain(
     root path, and the line holds c_1, c_2 and the raw rows in node order,
     whatever the tree: what `causal_conv1d_update` leaves after the same 8
     rows. No other line changes."""
-    step = _make_step([num_accepted_tokens], dim_first)
+    step = _make_step([num_accepted_tokens], dim_first, len(parent))
     out, conv_cache = _tree_conv(step, [parent])
     _assert_rows_match_chain(out, step, 0, parent)
-    _, chain_cache = _chain_conv(step, 0, list(range(N_NODES)))
+    _, chain_cache = _chain_conv(step, 0, list(range(len(parent))))
     assert differing(conv_cache, chain_cache) == 0
 
 

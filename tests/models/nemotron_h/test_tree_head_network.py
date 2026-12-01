@@ -12,6 +12,8 @@ from tests.models.nemotron_h.utils import (
     HEAD_HIDDEN_SIZE,
     HEAD_SCORE_ATOL,
     HEAD_SERVED_SIZES,
+    HEDGE_WEIGHT,
+    NUM_DRAFTS,
     HeadStep,
     assert_within_bf16_rounding,
     head_reference,
@@ -23,24 +25,28 @@ from vllm.models.nemotron_h.nvidia.tree_head import (
     MARKOV_SLOTS,
     NUCLEUS_TOP_P,
     NUM_CANDIDATES,
-    NUM_DRAFTS,
     NUM_PARENT_SLOTS,
     TreeHeadNetwork,
     load_head_checkpoint,
 )
 
 VOCAB = 2048
-# (projection rank, MLP hidden width, hidden-feature width): the sizes of the
-# served head, then sizes that are no multiples of a warp (32 lanes), with
-# more hidden units than a kernel block has threads (1024).
-HEAD_SIZES = [HEAD_SERVED_SIZES, (80, 1100, 5)]
+# ((projection rank, MLP hidden width, hidden-feature width), draft rows,
+# hedge weight): the sizes of the served head, then sizes that are no
+# multiples of a warp (32 lanes), with more hidden units than a kernel block
+# has threads (1024), then the served sizes at 11 drafts and hedge weight 0.7.
+HEADS = [
+    (HEAD_SERVED_SIZES, NUM_DRAFTS, HEDGE_WEIGHT),
+    ((80, 1100, 5), NUM_DRAFTS, HEDGE_WEIGHT),
+    (HEAD_SERVED_SIZES, 11, 0.7),
+]
 # Tokens that the lattice rows, the root and the Markov tables draw from, so
 # that rows share tokens with their neighbours, their parents and the tables.
 COMMON = 48
 
 
-def _random_step(generator: torch.Generator) -> HeadStep:
-    d, k = NUM_DRAFTS, NUM_CANDIDATES
+def _random_step(generator: torch.Generator, num_drafts: int) -> HeadStep:
+    d, k = num_drafts, NUM_CANDIDATES
     ids = torch.stack(
         [torch.randperm(COMMON, generator=generator)[:k] for _ in range(d)]
     )
@@ -92,11 +98,13 @@ def test_checkpoint_validation(tmp_path):
     state = head_state(torch.Generator().manual_seed(0), *HEAD_SERVED_SIZES)
     path = str(tmp_path / "head.pt")
 
-    def load(state=state, embed_dim=HEAD_EMBED_DIM):
+    def load(state=state, embed_dim=HEAD_EMBED_DIM, num_drafts=NUM_DRAFTS):
         torch.save({"state": state}, path)
-        return load_head_checkpoint(path, embed_dim, HEAD_HIDDEN_SIZE)
+        return load_head_checkpoint(path, embed_dim, HEAD_HIDDEN_SIZE, num_drafts)
 
     assert load().keys() == state.keys()
+    with pytest.raises(ValueError, match="7 draft rows, num_speculative_tokens is 11"):
+        load(num_drafts=11)
     # A head with other parts has other tensors.
     other = {k: v for k, v in state.items() if k != "alpha"} | {"beta": state["bn"]}
     with pytest.raises(ValueError, match=r"missing \['alpha'\], unexpected \['beta'\]"):
@@ -105,13 +113,18 @@ def test_checkpoint_validation(tmp_path):
         load(embed_dim=HEAD_EMBED_DIM + 1)
     torch.save(state, path)
     with pytest.raises(ValueError, match="requires a tree-head checkpoint"):
-        load_head_checkpoint(path, HEAD_EMBED_DIM, HEAD_HIDDEN_SIZE)
+        load_head_checkpoint(path, HEAD_EMBED_DIM, HEAD_HIDDEN_SIZE, NUM_DRAFTS)
     # Raised before the checkpoint is read (the path does not exist): nothing
     # later checks the dtype of the embedding the token tables are built from.
     embedding = torch.zeros(VOCAB, HEAD_EMBED_DIM)
     with pytest.raises(ValueError, match="requires a bfloat16 target"):
         TreeHeadNetwork.from_checkpoint(
-            "unread.pt", embedding, HEAD_HIDDEN_SIZE, torch.device("cpu")
+            "unread.pt",
+            embedding,
+            HEAD_HIDDEN_SIZE,
+            torch.device("cpu"),
+            NUM_DRAFTS,
+            HEDGE_WEIGHT,
         )
 
 
@@ -123,7 +136,13 @@ def test_head_beyond_shared_memory_is_refused():
     )
 
     with pytest.raises(ValueError, match="bytes of shared memory per block"):
-        TreeHeadNetworkKernel().warmup(rank=16384, hidden_width=512, feature_width=32)
+        TreeHeadNetworkKernel().warmup(
+            rank=16384,
+            hidden_width=512,
+            feature_width=32,
+            num_drafts=NUM_DRAFTS,
+            hedge_weight=HEDGE_WEIGHT,
+        )
 
 
 @requires_tree_kernels
@@ -147,42 +166,48 @@ def test_token_tables_do_not_depend_on_the_chunking(monkeypatch):
 
 @pytest.fixture(scope="module")
 def head(request, tmp_path_factory):
-    """A random head of the requested sizes on a small vocabulary, with its
-    state dict and the token embedding."""
+    """A random head of the requested sizes, depth and hedge on a small
+    vocabulary, with its state dict and the token embedding."""
+    (rank, hidden, feat), num_drafts, hedge_weight = request.param
     generator = torch.Generator().manual_seed(0)
-    state = head_state(generator, *request.param)
+    state = head_state(generator, rank, hidden, feat, num_drafts)
     path = tmp_path_factory.mktemp("treeflash") / "head.pt"
     torch.save({"state": state}, path)
     embedding = (
         torch.randn(VOCAB, HEAD_EMBED_DIM, generator=generator).cuda().bfloat16()
     )
     network = TreeHeadNetwork.from_checkpoint(
-        str(path), embedding, HEAD_HIDDEN_SIZE, torch.device("cuda")
+        str(path),
+        embedding,
+        HEAD_HIDDEN_SIZE,
+        torch.device("cuda"),
+        num_drafts,
+        hedge_weight,
     )
     return network, state, embedding
 
 
 @requires_tree_kernels
-@pytest.mark.parametrize("head", HEAD_SIZES, indirect=True, ids=str)
+@pytest.mark.parametrize("head", HEADS, indirect=True, ids=str)
 def test_scores_match_reference(head):
     """The forward against the reference, eagerly and replayed from a CUDA
     graph with the inputs of later steps. The rows of a step share tokens with
     their neighbours, their parents and the Markov tables."""
     network, state, embedding = head
     generator = torch.Generator().manual_seed(1)
-    step = _random_step(generator)
+    step = _random_step(generator, network.num_drafts)
     network(*step)
-    expected = head_reference(state, embedding, step)
+    expected = head_reference(state, embedding, step, network.hedge_weight)
     torch.testing.assert_close(step.out, expected, atol=HEAD_SCORE_ATOL, rtol=0)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         network(*step)
     for _ in range(2):
-        other = _random_step(generator)
+        other = _random_step(generator, network.num_drafts)
         for buffer, value in zip(step[:6], other[:6]):
             buffer.copy_(value)
         for buffer, value in zip(step.markov, other.markov):
             buffer.copy_(value)
         graph.replay()
-        expected = head_reference(state, embedding, other)
+        expected = head_reference(state, embedding, other, network.hedge_weight)
         torch.testing.assert_close(step.out, expected, atol=HEAD_SCORE_ATOL, rtol=0)

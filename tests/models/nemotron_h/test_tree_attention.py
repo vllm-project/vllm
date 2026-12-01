@@ -23,10 +23,12 @@ from tests.models.nemotron_h.utils import (
     FP8,
     HAS_TREE_KERNELS,
     HEAD_SIZE,
+    N_NODES,
     NUM_HEADS,
     NUM_KV_HEADS,
     PAGE_TOKENS,
     PAGES_PER_BLOCK,
+    SIX_CARRIES,
     SKIP_REASON,
     SPLIT,
     STAR,
@@ -35,6 +37,7 @@ from tests.models.nemotron_h.utils import (
     differing,
     make_impl,
     random_fp8,
+    random_tree,
     rel_rms,
     root_path,
     staged_tree,
@@ -48,7 +51,6 @@ from vllm.models.nemotron_h.nvidia.ops.cute_dsl.tree_attention_window import (  
     _TREE_ATTENTION_WINDOW_KERNEL,
 )
 from vllm.v1.attention.backends.registry import AttentionBackendEnum  # noqa: E402
-from vllm.v1.worker.gpu.spec_decode.treeflash.tree import N_NODES  # noqa: E402
 
 # (tree, committed tokens), each with what it is there for.
 CASES = [
@@ -64,6 +66,10 @@ CASES = [
     # The window lies across the request's first and second block, which are
     # neighbours in the cache (pages 842 and 843).
     pytest.param(BUSHY, BLOCK_TOKENS - 4, id="bushy-across-blocks"),
+    # 12 rows: a short context, the window across a page boundary, many pages.
+    pytest.param(random_tree(2, 12), 5, id="random12-5-tokens"),
+    pytest.param(SIX_CARRIES, 60, id="six-carries-across-pages"),
+    pytest.param(random_tree(3, 12), 4000, id="random12-many-pages"),
 ]
 
 
@@ -121,10 +127,11 @@ def window_merge_reference(
 def exact_rows(step: VerifyStep) -> torch.Tensor:
     """Attention of every node over the committed context and its root path,
     in float64 from the cached fp8 bytes."""
-    num_tokens = step.prefix_len + N_NODES
-    visible = torch.ones((N_NODES, num_tokens), dtype=torch.bool, device=DEVICE)
+    num_nodes = step.num_nodes
+    num_tokens = step.prefix_len + num_nodes
+    visible = torch.ones((num_nodes, num_tokens), dtype=torch.bool, device=DEVICE)
     visible[:, step.prefix_len :] = False
-    for node in range(N_NODES):
+    for node in range(num_nodes):
         path = torch.tensor(root_path(step.parent, node), device=DEVICE)
         visible[node, step.prefix_len + path] = True
     tokens = step.read(torch.arange(num_tokens, device=DEVICE))
@@ -146,7 +153,7 @@ def _assert_kernel_matches_torch_form(
 ) -> None:
     """The kernel alone, on random queries, prefix rows and prefix LSE."""
     head_size = kv_cache.shape[3] // 2
-    rows = len(seq_lens) * N_NODES
+    rows = len(seq_lens) * len(parents[0])
     query = random_fp8((rows, num_heads, head_size), 1.0, seed=0)
     lens = torch.tensor(seq_lens, dtype=torch.int32, device=DEVICE)
     ancestors = staged_tree(parents).ancestors
@@ -186,8 +193,11 @@ def _assert_kernel_matches_torch_form(
     assert_within_bf16_rounding(output, expected.to(torch.bfloat16), 1e-3)
 
 
+@pytest.mark.parametrize(
+    "parents", [[SPLIT, BUSHY], [SIX_CARRIES, random_tree(4, 12)]], ids=["8", "12"]
+)
 @torch.inference_mode()
-def test_window_kernel_other_geometry() -> None:
+def test_window_kernel_other_geometry(parents: list[tuple[int, ...]]) -> None:
     """The kernel takes its head counts, head size, page size and number of
     requests from its arguments: 12 query heads on 4 key/value heads of size
     256, 16-token pages, two requests (one with a short context)."""
@@ -199,9 +209,7 @@ def test_window_kernel_other_geometry() -> None:
     block_tables = torch.stack(
         [torch.randperm(num_pages, generator=generator) for _ in range(2)]
     ).to(device=DEVICE, dtype=torch.int32)
-    _assert_kernel_matches_torch_form(
-        12, kv_cache, block_tables, [300, 13], [SPLIT, BUSHY]
-    )
+    _assert_kernel_matches_torch_form(12, kv_cache, block_tables, [300, 13], parents)
 
 
 @torch.inference_mode()
@@ -242,7 +250,7 @@ def test_tree_rows_are_as_exact_as_chain_rows(
     """
     step = VerifyStep(parent, prefix_len)
     step_rows, step_exact = step.tree_rows(), exact_rows(step)
-    for leaf in sorted(set(range(N_NODES)) - set(parent)):
+    for leaf in sorted(set(range(len(parent))) - set(parent)):
         path = root_path(parent, leaf)
         tree_rows, exact = step_rows[path], step_exact[path]
         chain_rows = step.chain_rows(path)
@@ -256,14 +264,25 @@ def test_tree_rows_are_as_exact_as_chain_rows(
 # blocks that are not neighbours in the cache.
 SEAM_PREFIX_LENS = [1, 7, 8, 60, 68, 2 * BLOCK_TOKENS + 3]
 SEAM_TREES = {"chain": CHAIN, "bushy": BUSHY}
+# With 12 rows the prefix part is used from 12 committed tokens on.
+SEAM_CASES = [
+    *(
+        pytest.param(parent, prefix_len, id=f"{name}-{prefix_len}")
+        for name, parent in SEAM_TREES.items()
+        for prefix_len in SEAM_PREFIX_LENS
+    ),
+    *(
+        pytest.param(SIX_CARRIES, prefix_len, id=f"six_carries-{prefix_len}")
+        for prefix_len in [1, 11, 12, 60, 2 * BLOCK_TOKENS + 3]
+    ),
+]
 
 
 def fp8_bytes(values: torch.Tensor) -> torch.Tensor:
     return values.to(DEVICE).to(FP8).view(torch.uint8)
 
 
-@pytest.mark.parametrize("prefix_len", SEAM_PREFIX_LENS)
-@pytest.mark.parametrize("parent", list(SEAM_TREES.values()), ids=list(SEAM_TREES))
+@pytest.mark.parametrize(("parent", "prefix_len"), SEAM_CASES)
 @torch.inference_mode()
 def test_every_visible_key_is_counted_once(
     parent: tuple[int, ...], prefix_len: int
@@ -289,7 +308,8 @@ def test_every_visible_key_is_counted_once(
     step.query.view(torch.uint8).copy_(hot)
     tokens = [torch.cat([hot, fp8_bytes(unit)]) for unit in torch.eye(HEAD_SIZE)[:2]]
     step.write(torch.tensor([0], device=DEVICE), tokens[0])
-    for p in range(max(prefix_len - N_NODES - 1, 1), prefix_len + N_NODES):
+    num_nodes = len(parent)
+    for p in range(max(prefix_len - num_nodes - 1, 1), prefix_len + num_nodes):
         position = torch.tensor([p], device=DEVICE)
         cold = step.read(position)
         step.write(position, tokens[1])
@@ -297,7 +317,7 @@ def test_every_visible_key_is_counted_once(
         step.write(position, cold)
         visible = [
             p < prefix_len or p - prefix_len in root_path(parent, node)
-            for node in range(N_NODES)
+            for node in range(num_nodes)
         ]
         expected = torch.tensor(visible, device=DEVICE)[:, None].float()
         count = weights[..., 1] / weights[..., 0]

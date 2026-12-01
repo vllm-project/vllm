@@ -13,11 +13,7 @@ from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.kv_cache_interface import KVCacheConfig
-from vllm.v1.worker.gpu.spec_decode.treeflash.tree import (
-    CONV_HISTORY,
-    N_NODES,
-    TreeState,
-)
+from vllm.v1.worker.gpu.spec_decode.treeflash.tree import CONV_HISTORY, TreeState
 from vllm.v1.worker.mamba_utils import _memcpy_u64_tiled
 
 # Programs that share the move of one Mamba2 state.
@@ -114,6 +110,7 @@ def _mamba_commit_kernel(
     num_reqs,
     num_state_programs,
     N: tl.constexpr,
+    NODE_LANES: tl.constexpr,  # N rounded up to a power of two
     FIRST_ROW_COL: tl.constexpr,
     NULL_BLOCK: tl.constexpr,
     STATE_TILES: tl.constexpr,
@@ -177,8 +174,8 @@ def _mamba_commit_kernel(
         ).to(tl.int64)
         # Element-wise copies of the raw bits.
         conv_cache = tl.load(conv_addr_ptr + conv_layer).to(tl.pointer_type(tl.uint16))
-        k = tl.arange(0, N)
-        conv_node = tl.load(path_ptr + conv_req * N + k)
+        k = tl.arange(0, NODE_LANES)
+        conv_node = tl.load(path_ptr + conv_req * N + k, mask=k < N, other=0)
         conv_node = tl.minimum(tl.maximum(conv_node, 0), N - 1)
         moved = (
             (k >= 1)
@@ -210,6 +207,7 @@ def _key_value_commit_kernel(
     stride_head,
     stride_token,
     N: tl.constexpr,
+    NODE_LANES: tl.constexpr,  # N rounded up to a power of two
     NUM_HEADS: tl.constexpr,
     PAGE_TOKENS: tl.constexpr,
     ROW_BYTES: tl.constexpr,
@@ -224,12 +222,12 @@ def _key_value_commit_kernel(
     slots = (
         tl.load(slot_mapping_addr_ptr + layer).to(tl.pointer_type(tl.int64)) + req * N
     )
-    k = tl.arange(0, N)
-    node = tl.load(path_ptr + req * N + k)
+    k = tl.arange(0, NODE_LANES)
+    node = tl.load(path_ptr + req * N + k, mask=k < N, other=0)
     # Entries behind `count` are stale: clamped, they stay in range.
     node = tl.minimum(tl.maximum(node, 0), N - 1)
     src = tl.load(slots + node)
-    dst = tl.load(slots + k)
+    dst = tl.load(slots + k, mask=k < N, other=-1)
     # A negative slot pads the rows of dummy batches and is never touched.
     moved = (
         (k >= 1)
@@ -254,7 +252,7 @@ class MambaCommit:
 
     A tree step leaves the state of node `i` in slot
     `state_indices[b, state_col[b, i]]` and the conv line of request `b` as
-    `[c_1, c_2, x_0, .., x_7]`. For `k = 1 .. count`:
+    `[c_1, c_2, x_0, .., x_{N-1}]`. For `k = 1 .. count`:
 
     * `slot[k] <- slot[state_col[path[k]]]`, `k` ascending: a slot can be the
       source of one depth and the destination of a later one, and
@@ -282,7 +280,7 @@ class MambaCommit:
         ]
         ssm_states = [ssm for _, ssm in kv_caches]
         conv_state, ssm_state = conv_states[0], ssm_states[0]
-        num_columns = CONV_HISTORY - 1 + N_NODES
+        num_columns = CONV_HISTORY - 1 + self.tree.num_nodes
         ssm_block_bytes = ssm_state.stride(0) * ssm_state.element_size()
         supported = (
             # One launch takes one set of strides for all layers.
@@ -308,7 +306,7 @@ class MambaCommit:
         self._state_bytes = ssm_state[0].numel() * ssm_state.element_size()
         self._conv_addr = address_table(conv_states)
         self._ssm_addr = address_table(ssm_states)
-        # The state indices of a step, int32 [num_reqs, 8], per cache group.
+        # The state indices of a step, int32 [num_reqs, N], per cache group.
         self._state_indices = _StepTable(
             kv_cache_config, layer_names, torch.int32, ssm_state.device
         )
@@ -343,7 +341,8 @@ class MambaCommit:
             stride_conv_col,
             self._num_reqs,
             self._num_state_programs,
-            N=N_NODES,
+            N=tree.num_nodes,
+            NODE_LANES=triton.next_power_of_2(tree.num_nodes),
             FIRST_ROW_COL=CONV_HISTORY - 1,
             NULL_BLOCK=NULL_BLOCK_ID,
             STATE_TILES=_STATE_TILES,
@@ -394,7 +393,7 @@ class KeyValueCommit:
             stride * cache.element_size() for stride in cache.stride()[:3]
         ]
         self._cache_addr = address_table(kv_caches)
-        # The slot mapping of a step, int64 [num_reqs * 8], per cache group.
+        # The slot mapping of a step, int64 [num_reqs * N], per cache group.
         self._slot_mapping = _StepTable(
             kv_cache_config, layer_names, torch.int64, cache.device
         )
@@ -418,7 +417,8 @@ class KeyValueCommit:
             stride_page,
             stride_head,
             stride_token,
-            N=N_NODES,
+            N=tree.num_nodes,
+            NODE_LANES=triton.next_power_of_2(tree.num_nodes),
             NUM_HEADS=self._num_heads,
             PAGE_TOKENS=self._page_tokens,
             ROW_BYTES=self._row_bytes,

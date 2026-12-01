@@ -2,8 +2,9 @@
 
 TreeFlash extends [LiLiCorr](lilicorr.md) drafting from a chain to a tree. In
 each decode step the drafter runs once and a small tree head turns its per-slot
-candidates into an 8-node tree: the pending token plus 7 draft tokens, the same
-8 target rows as a 7-token chain. The target model scores the whole tree in one
+candidates into a tree: the pending token plus one node per draft token, the
+same target rows as a chain of `num_speculative_tokens` tokens (8 rows for a
+head of depth 7, as below). The target model scores the whole tree in one
 forward pass, and the deepest root path that matches the target's own draws is
 accepted. Sibling nodes cover alternative continuations, so more tokens are
 accepted per step from the same number of target rows.
@@ -35,7 +36,8 @@ unset. `--language-model-only` and the drafter's `attention_backend` are the
 setup TreeFlash was validated with.
 
 Without `tree_head` the same command serves the LiLiCorr chain and no TreeFlash
-module is imported.
+module is imported. `num_speculative_tokens` is the depth of the tree head, and
+`tree_hedge_weight` (default 0.5) the weight of its hedge in training.
 
 ## How a step works
 
@@ -140,9 +142,9 @@ vLLM's. The checks run at several points of start-up, so fixing one error can
 reveal the next. Model Runner V2 is required: vLLM refuses a LiLiCorr drafter
 on Model Runner V1.
 
-- `"method": "dflash"` with a LiLiCorr draft model,
-  `"num_speculative_tokens": 7`, greedy draft sampling and standard rejection
-  sampling (both defaults), no adaptive verification and no
+- `"method": "dflash"` with a LiLiCorr draft model, `num_speculative_tokens`
+  equal to the depth of the tree head and at most 30, greedy draft sampling and
+  standard rejection sampling (both defaults), no adaptive verification and no
   `num_speculative_tokens_per_batch_size`.
 - A Nemotron-H target whose model dtype is bfloat16, on a GPU with compute
   capability 10.x, and `--max-num-seqs 1`.
@@ -152,8 +154,8 @@ on Model Runner V1.
   trtllm-gen decode kernel (the default on compute capability 10.x); no
   sliding-window attention and no fused attention output quantization.
 - `--mamba-backend flashinfer` with `--mamba-ssu-algorithm auto` (the default),
-  bfloat16 Mamba conv and SSM states (the default for a bfloat16 model), no
-  Mamba cache stochastic rounding and no ReplaySSM.
+  a bfloat16 Mamba conv state, a bfloat16 or float32 SSM state, no Mamba cache
+  stochastic rounding and no ReplaySSM.
 - Tensor, pipeline, data and context parallel sizes of 1.
 - Full CUDA graphs for decode steps: `cudagraph_mode` `FULL_AND_PIECEWISE` (the
   default) or `FULL_DECODE_ONLY`, with the attention ops among
@@ -190,9 +192,10 @@ on Model Runner V1.
       structured outputs and are rejected.
     - Server-side defaults count: if the server's generation config sets a
       penalty, send the neutral value with each request.
-- Steps that are not an 8-row decode step, such as prompt chunks and a step
-  that the model's context limit cuts short, run the chain forward; drafts from
-  the tree head are then matched as a chain, still by sample-and-match.
+- Steps that are not a decode step of all tree rows, such as prompt chunks and
+  a step that the model's context limit cuts short, run the chain forward;
+  drafts from the tree head are then matched as a chain, still by
+  sample-and-match.
 - Not validated: GPUs other than GB300 (compute capability 10.3), LoRA
   adapters, multimodal inputs, and a server with prefix caching disabled
   (`--no-enable-prefix-caching`).
@@ -202,8 +205,8 @@ on Model Runner V1.
 `tree_head` is a local file written by `torch.save`: a dict whose `state` entry
 holds the head's tensors by name, read with `weights_only=True`. Start-up fails
 with an error that names the tensors in question unless `state` holds exactly
-the head's tensors, in shapes that fit the head's fixed sizes (7 draft rows, 20
-candidates per row), the target's token embedding width and the drafter's
+the head's tensors, in shapes that fit `num_speculative_tokens` draft rows, 20
+candidates per row, the target's token embedding width and the drafter's
 hidden width; a head too large for the shared memory of the head kernel is
 refused as well. Tensor dtypes are converted, not checked. The head's constants
 are those of `vllm/models/nemotron_h/nvidia/tree_head.py`, whatever the head

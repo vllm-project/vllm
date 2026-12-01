@@ -5,7 +5,8 @@
 The reference for a node is FlashInfer's `selective_state_update` run as a
 chain on the rows of its root path. Both evaluate one fp32 recurrence with
 their own `exp` and `log`: within bf16 rounding, with at most 2e-3 of an output
-row and 1e-3 of a stored state in other bits (4.9e-4 and 1.3e-4 on these inputs).
+row and 1e-3 of a stored bf16 state in other bits (4.9e-4 and 1.3e-4 on these
+inputs). Trees of 8 and 12 nodes and the largest, with bf16 and fp32 states.
 """
 
 import pytest
@@ -18,12 +19,16 @@ from tests.models.nemotron_h.utils import (
     HAS_TREE_KERNELS,
     INTERLEAVED_CHAINS,
     LATE_CHILD,
+    N_NODES,
+    SIX_CARRIES,
     SKIP_REASON,
     STAR,
+    assert_state_matches,
     assert_within_bf16_rounding,
     random_tree,
     root_path,
     stage,
+    state_slots,
 )
 
 if not HAS_TREE_KERNELS:
@@ -39,7 +44,7 @@ from vllm.models.nemotron_h.nvidia.ops.cute_dsl.tree_ssu import (  # noqa: E402
 )
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID  # noqa: E402
 from vllm.v1.worker.gpu.spec_decode.treeflash.tree import (  # noqa: E402
-    N_NODES,
+    MAX_NUM_NODES,
     TreeState,
 )
 
@@ -65,8 +70,14 @@ def _int32(values: list) -> torch.Tensor:
 class TreeStep:
     """The operands of one tree step, at fixed addresses."""
 
-    def __init__(self, num_reqs: int = 1, num_blocks: int | None = None) -> None:
-        rows = num_reqs * N_NODES
+    def __init__(
+        self,
+        num_reqs: int = 1,
+        num_blocks: int | None = None,
+        num_nodes: int = N_NODES,
+        state_dtype: torch.dtype = DTYPE,
+    ) -> None:
+        rows = num_reqs * num_nodes
 
         def empty(*shape: int, dtype: torch.dtype = DTYPE) -> torch.Tensor:
             return torch.empty(*shape, dtype=dtype, device=DEVICE)
@@ -77,7 +88,7 @@ class TreeStep:
             NUM_HEADS,
             HEAD_DIM,
             STATE_SIZE,
-            dtype=DTYPE,
+            dtype=state_dtype,
             device=DEVICE,
         )
         self.x = empty(rows, NUM_HEADS, HEAD_DIM)
@@ -87,14 +98,14 @@ class TreeStep:
         self.C = empty(rows, NUM_GROUPS, STATE_SIZE)
         self.D = empty(NUM_HEADS)
         self.dt_bias = empty(NUM_HEADS)
-        self.state_indices = empty(num_reqs, N_NODES, dtype=torch.int32)
+        self.state_indices = empty(num_reqs, num_nodes, dtype=torch.int32)
         self.num_accepted_tokens = empty(num_reqs, dtype=torch.int32)
         self.cu_seqlens = torch.arange(
-            0, rows + 1, N_NODES, dtype=torch.int32, device=DEVICE
+            0, rows + 1, num_nodes, dtype=torch.int32, device=DEVICE
         )
         self.out = empty(rows, NUM_HEADS, HEAD_DIM)
         # The plan of the step: the tables of the staged trees.
-        self.tree = TreeState(num_reqs, DEVICE)
+        self.tree = TreeState(num_reqs, DEVICE, num_nodes)
         # Per request: the state the step starts from, None on the null block.
         self.start: list[torch.Tensor | None] = []
 
@@ -159,13 +170,11 @@ def _chain(
     Returns the output rows and the states it stored for them. A chain that
     starts on the null block (`start` is None) stores none.
     """
-    num_rows = len(rows)
-    state = torch.zeros(
-        1 + N_NODES, NUM_HEADS, HEAD_DIM, STATE_SIZE, dtype=DTYPE, device=DEVICE
-    )
-    blocks = [NULL_BLOCK_ID] * N_NODES
+    num_rows, num_nodes = len(rows), step.tree.num_nodes
+    state = step.state.new_zeros(1 + num_nodes, NUM_HEADS, HEAD_DIM, STATE_SIZE)
+    blocks = [NULL_BLOCK_ID] * num_nodes
     if start is not None:
-        blocks = list(range(1, N_NODES + 1))
+        blocks = list(range(1, num_nodes + 1))
         state[blocks[0]] = start
     state_indices = _int32([blocks])
     out = torch.empty(num_rows, NUM_HEADS, HEAD_DIM, dtype=DTYPE, device=DEVICE)
@@ -194,9 +203,10 @@ def _assert_matches_chain(step: TreeStep, trees: list[tuple[int, ...]]) -> None:
     on its root path."""
     state_indices = step.state_indices.tolist()
     state_col = step.tree.state_col.tolist()
+    num_nodes = step.tree.num_nodes
     for request, parent in enumerate(trees):
-        first_row = request * N_NODES
-        for node in range(N_NODES):
+        first_row = request * num_nodes
+        for node in range(num_nodes):
             rows = [first_row + n for n in root_path(parent, node)]
             chain_out, chain_states = _chain(step, step.start[request], rows)
             assert_within_bf16_rounding(
@@ -204,7 +214,7 @@ def _assert_matches_chain(step: TreeStep, trees: list[tuple[int, ...]]) -> None:
             )
             if step.start[request] is not None:
                 slot = state_indices[request][state_col[request][node]]
-                assert_within_bf16_rounding(
+                assert_state_matches(
                     step.state[slot], chain_states[-1], STATE_MAX_DIFFERING
                 )
 
@@ -223,15 +233,25 @@ def _assert_matches_chain(step: TreeStep, trees: list[tuple[int, ...]]) -> None:
             pytest.param(random_tree(seed), seed, id=f"random_{seed}")
             for seed in range(N_NODES + 1)
         ),
+        # 12 nodes, as many carries as a tree of 12 can need.
+        pytest.param(SIX_CARRIES, 7, id="six_carries"),
+        *(
+            pytest.param(random_tree(seed, 12), seed, id=f"random12_{seed}")
+            for seed in range(0, 13, 3)
+        ),
+        pytest.param(random_tree(0, MAX_NUM_NODES), 30, id="random_max"),
     ],
 )
+@pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32], ids=str)
 def test_tree_matches_chain_on_every_root_path(
-    parent: tuple[int, ...], num_accepted: int
+    parent: tuple[int, ...], num_accepted: int, state_dtype: torch.dtype
 ):
     """The recurrence, the carry plan, the slot of a node and the start slot."""
-    step = TreeStep()
+    num_nodes = len(parent)
+    step = TreeStep(num_nodes=num_nodes, state_dtype=state_dtype)
+    slots = SLOTS if num_nodes == N_NODES else state_slots(num_nodes)
     # Other operands for every start slot.
-    step.load([parent], [num_accepted], [SLOTS], seed=num_accepted)
+    step.load([parent], [num_accepted], [slots], seed=num_accepted)
     step.run()
     _assert_matches_chain(step, [parent])
 
@@ -277,7 +297,12 @@ def test_cuda_graph_replay_reads_the_plan_and_operands_of_the_step():
 def test_unsupported_layer_is_refused_at_warmup():
     """The layer sizes of another model are refused at start-up, not served."""
     layer = dict(
-        num_heads=NUM_HEADS, head_dim=24, state_size=STATE_SIZE, num_groups=NUM_GROUPS
+        num_heads=NUM_HEADS,
+        head_dim=24,
+        state_size=STATE_SIZE,
+        num_groups=NUM_GROUPS,
+        num_nodes=N_NODES,
+        state_dtype=DTYPE,
     )
     with pytest.raises(ValueError, match="head_dim % 16 == 0"):
         TreeSelectiveStateUpdateKernel().warmup(**layer)

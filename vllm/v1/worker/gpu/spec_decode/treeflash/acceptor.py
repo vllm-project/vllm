@@ -17,7 +17,6 @@ from vllm.v1.worker.gpu.spec_decode.rejection_sampler import (
     gather_draft_sampled,
 )
 from vllm.v1.worker.gpu.spec_decode.treeflash.tree import (
-    N_NODES,
     TreeState,
     TreeStructure,
     gather_lanes,
@@ -39,24 +38,28 @@ def _walk_kernel(
     count_ptr,  # [num_reqs] int32
     node_tokens_ptr,  # [num_reqs, N] int64
     N: tl.constexpr,
+    NODE_LANES: tl.constexpr,  # N rounded up to a power of two
 ):
     req = tl.program_id(0)
-    node = tl.arange(0, N)
+    node = tl.arange(0, NODE_LANES)
+    is_node = node < N
     # Row i of the request is node i; a short step has fewer rows than nodes.
     first_row = tl.load(cu_num_logits_ptr + req)
-    in_step = node < tl.load(cu_num_logits_ptr + req + 1) - first_row
+    in_step = is_node & (node < tl.load(cu_num_logits_ptr + req + 1) - first_row)
     draw = tl.load(draws_ptr + first_row + node, mask=in_step, other=-1)
     token = tl.load(tokens_ptr + first_row + node, mask=in_step, other=-1)
     token = token.to(tl.int64)
-    parent = tl.load(parent_ptr + req * N + node).to(tl.int64)
-    depth = tl.load(depth_ptr + req * N + node).to(tl.int64)
-    ancestors = tl.load(ancestors_ptr + req * N + node).to(tl.int64)
+    bit = tl.full([NODE_LANES], 1, dtype=tl.int64) << node.to(tl.int64)
+    # A lane past the last node is never accepted: its root path is itself.
+    parent = tl.load(parent_ptr + req * N + node, mask=is_node, other=0).to(tl.int64)
+    depth = tl.load(depth_ptr + req * N + node, mask=is_node, other=0).to(tl.int64)
+    ancestors = tl.load(ancestors_ptr + req * N + node, mask=is_node, other=0)
+    ancestors = tl.where(is_node, ancestors.to(tl.int64), bit)
 
     # A node is accepted iff every node on its root path, itself included,
     # carries the token that its parent's row drew.
     parent_draw = gather_lanes(draw, tl.maximum(parent, 0), node)
     matched = ((token == parent_draw) | (node == 0)) & in_step
-    bit = tl.full([N], 1, dtype=tl.int64) << node.to(tl.int64)
     matched_bits = tl.sum(tl.where(matched, bit, 0), axis=0)
     accepted = (ancestors & ~matched_bits) == 0
 
@@ -65,7 +68,9 @@ def _walk_kernel(
     best = tl.max(score, axis=0)
     stop = tl.min(tl.where(score == best, node, N), axis=0).to(tl.int64)
     count = tl.sum(tl.where(node == stop, depth, 0), axis=0)
-    root_path = tl.load(ancestor_at_depth_ptr + req * N * N + stop * N + node)
+    root_path = tl.load(
+        ancestor_at_depth_ptr + req * N * N + stop * N + node, mask=is_node, other=0
+    )
     path = tl.where(node <= count, tl.maximum(root_path, 0), node.to(tl.int64))
 
     # Emit the tokens of the accepted draft nodes, then the draw after the
@@ -76,11 +81,11 @@ def _walk_kernel(
     sampled = tl.where(node < count, next_token, -1)
     sampled = tl.where(node == count, bonus, sampled)
 
-    tl.store(sampled_ptr + req * N + node, sampled)
+    tl.store(sampled_ptr + req * N + node, sampled, mask=is_node)
     tl.store(num_sampled_ptr + req, (count + 1).to(tl.int32))
-    tl.store(path_ptr + req * N + node, path.to(tl.int32))
+    tl.store(path_ptr + req * N + node, path.to(tl.int32), mask=is_node)
     tl.store(count_ptr + req, count.to(tl.int32))
-    tl.store(node_tokens_ptr + req * N + node, token)
+    tl.store(node_tokens_ptr + req * N + node, token, mask=is_node)
 
 
 def walk_tree(
@@ -98,8 +103,8 @@ def walk_tree(
     num_sampled)` in the form of `rejection_sample`: the accepted tokens, then
     the draw after the last accepted node. One launch, no host sync.
     """
-    num_reqs = cu_num_logits.shape[0] - 1
-    sampled = draws.new_empty(num_reqs, N_NODES)
+    num_reqs, num_nodes = cu_num_logits.shape[0] - 1, path.shape[1]
+    sampled = draws.new_empty(num_reqs, num_nodes)
     num_sampled = draws.new_empty(num_reqs, dtype=torch.int32)
     _walk_kernel[(num_reqs,)](
         draws,
@@ -111,7 +116,8 @@ def walk_tree(
         path,
         count,
         node_tokens,
-        N=N_NODES,
+        N=num_nodes,
+        NODE_LANES=triton.next_power_of_2(num_nodes),
         num_warps=1,
     )
     return sampled, num_sampled

@@ -13,11 +13,7 @@ from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.models.nemotron_h.nvidia.ops.cute_dsl.tree_causal_conv1d import (
     _TREE_CAUSAL_CONV1D_KERNEL,
 )
-from vllm.models.nemotron_h.nvidia.ops.cute_dsl.tree_ssu import (
-    _TREE_SSU_KERNEL,
-    NUM_CARRY_SLOTS,
-    NUM_NODES,
-)
+from vllm.models.nemotron_h.nvidia.ops.cute_dsl.tree_ssu import _TREE_SSU_KERNEL
 from vllm.v1.attention.backends.mamba2_attn import Mamba2AttentionMetadata
 
 if TYPE_CHECKING:
@@ -43,15 +39,19 @@ class TreeMambaMixer2(MambaMixer2):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self.tree: TreeState | None = None
+        # The rows of a tree step: the pending token and one per draft token.
+        self.num_tree_nodes = self.num_spec + 1
         self._check_tree_requirements()
         _TREE_CAUSAL_CONV1D_KERNEL.register_warmup(
-            dim=self.tped_conv_size, num_nodes=NUM_NODES
+            dim=self.tped_conv_size, num_nodes=self.num_tree_nodes
         )
         _TREE_SSU_KERNEL.register_warmup(
             num_heads=self.num_heads // self.tp_size,
             head_dim=self.head_dim,
             state_size=self.ssm_state_size,
             num_groups=self.n_groups // self.tp_size,
+            num_nodes=self.num_tree_nodes,
+            state_dtype=self.get_state_dtype()[1],
         )
 
     def _check_tree_requirements(self) -> None:
@@ -69,14 +69,14 @@ class TreeMambaMixer2(MambaMixer2):
             "the default Mamba SSU algorithm (--mamba-ssu-algorithm auto)": (
                 mamba_config.ssu_algorithm in (None, "auto")
             ),
-            # Activations, conv lines and SSM states are bfloat16, rounded to
-            # nearest even.
+            # Activations and conv lines are bfloat16, rounded to nearest
+            # even; SSM states are bfloat16, so rounded, or float32.
             "a bfloat16 model": self.model_config.dtype == torch.bfloat16,
             "a bfloat16 Mamba conv state (--mamba-cache-dtype)": (
                 conv_state_dtype == torch.bfloat16
             ),
-            "a bfloat16 Mamba SSM state (--mamba-ssm-cache-dtype)": (
-                ssm_state_dtype == torch.bfloat16
+            "a bfloat16 or float32 Mamba SSM state (--mamba-ssm-cache-dtype)": (
+                ssm_state_dtype in (torch.bfloat16, torch.float32)
             ),
             "no Mamba cache stochastic rounding": (
                 not mamba_config.enable_stochastic_rounding
@@ -94,7 +94,8 @@ class TreeMambaMixer2(MambaMixer2):
 
     def bind_tree(self, tree: "TreeState") -> None:
         """Take the tree state whose plan the layer executes on tree steps."""
-        built_for = (NUM_NODES, NUM_CARRY_SLOTS, _CONV_TAPS - 1)
+        num_nodes = self.num_tree_nodes
+        built_for = (num_nodes, num_nodes // 2, _CONV_TAPS - 1)
         sizes = (tree.num_nodes, tree.num_carry_slots, tree.conv_history)
         if sizes != built_for:
             raise ValueError(

@@ -19,11 +19,17 @@ from tests.models.nemotron_h.utils import (
     DEVICE,
     HAS_TREE_KERNELS,
     LATE_CHILD,
+    N_NODES,
+    SIX_CARRIES,
     SKIP_REASON,
     STAR,
     VerifyStep,
+    assert_state_matches,
     assert_within_bf16_rounding,
+    random_tree,
     root_path,
+    speculative_config,
+    state_slots,
 )
 
 if not HAS_TREE_KERNELS:
@@ -56,7 +62,6 @@ from vllm.v1.attention.backends.mamba2_attn import (  # noqa: E402
 )
 from vllm.v1.worker.gpu.spec_decode.treeflash.tree import (  # noqa: E402
     CONV_HISTORY,
-    N_NODES,
     TreeState,
 )
 from vllm.v1.worker.gpu.spec_decode.treeflash.verify_state import (  # noqa: E402
@@ -72,7 +77,6 @@ INTERMEDIATE = NUM_HEADS * HEAD_DIM
 CONV_DIM = INTERMEDIATE + 2 * NUM_GROUPS * STATE_SIZE
 # Columns of a conv line: the history that stays, then one per verify row.
 FIRST_ROW_COLUMN = CONV_HISTORY - 1
-CONV_COLUMNS = FIRST_ROW_COLUMN + N_NODES
 # The state slots of the request, in an order that is not the order of the
 # rows. Block 0 is the null block.
 SLOTS = [5, 2, 7, 1, 8, 3, 6, 4]
@@ -94,9 +98,13 @@ class MambaLayer:
         cache: dict | None = None,
         model_dtype: torch.dtype = DTYPE,
         mixer: dict | None = None,
+        num_nodes: int = N_NODES,
     ) -> None:
         flashinfer = MambaConfig(backend=MambaBackendEnum.FLASHINFER)
         self.config = VllmConfig(mamba_config=flashinfer)
+        self.config.speculative_config = speculative_config(num_nodes)
+        self.num_nodes = num_nodes
+        self.slots = SLOTS if num_nodes == N_NODES else state_slots(num_nodes)
         mamba_config = self.config.mamba_config
         # Set after the fact: a configuration checks some of these itself.
         for section, values in (
@@ -141,17 +149,22 @@ class MambaLayer:
             weight.copy_(self.randn(*weight.shape))
         layer.A.copy_(-self.randn(NUM_HEADS).float().abs() - 0.5)
 
-        num_blocks = 1 + N_NODES
+        num_blocks = 1 + num_nodes
+        conv_columns = FIRST_ROW_COLUMN + num_nodes
         conv_shape = (
-            (num_blocks, CONV_DIM, CONV_COLUMNS)
+            (num_blocks, CONV_DIM, conv_columns)
             if is_conv_state_dim_first()
-            else (num_blocks, CONV_COLUMNS, CONV_DIM)
+            else (num_blocks, conv_columns, CONV_DIM)
         )
         layer.kv_cache = (
             self.randn(*conv_shape),
-            self.randn(num_blocks, NUM_HEADS, HEAD_DIM, STATE_SIZE),
+            self.randn(num_blocks, NUM_HEADS, HEAD_DIM, STATE_SIZE).to(
+                layer.get_state_dtype()[1]
+            ),
         )
-        self.state_indices = torch.tensor([SLOTS], dtype=torch.int32, device=DEVICE)
+        self.state_indices = torch.tensor(
+            [self.slots], dtype=torch.int32, device=DEVICE
+        )
         self.num_accepted_tokens = torch.zeros(1, dtype=torch.int32, device=DEVICE)
         self.seq_lens = torch.full((1,), 100, dtype=torch.int32, device=DEVICE)
 
@@ -159,8 +172,8 @@ class MambaLayer:
         return torch.randn(shape, device=DEVICE, generator=self._generator).to(DTYPE)
 
     def rows(self) -> torch.Tensor:
-        """The projected states of the 8 rows of a step."""
-        return self.randn(N_NODES, INTERMEDIATE + CONV_DIM + NUM_HEADS)
+        """The projected states of the N rows of a step."""
+        return self.randn(self.num_nodes, INTERMEDIATE + CONV_DIM + NUM_HEADS)
 
     def metadata(self, num_rows: int) -> Mamba2AttentionMetadata:
         """The metadata of a decode step of the request with `num_rows` rows."""
@@ -219,9 +232,18 @@ class Step:
     one Mamba2 layer and one attention layer behind a `TreeVerifyState`."""
 
     def __init__(
-        self, monkeypatch: pytest.MonkeyPatch, parent: tuple[int, ...], prefix_len: int
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        parent: tuple[int, ...],
+        prefix_len: int,
+        ssm_cache_dtype: str = "bfloat16",
     ) -> None:
-        self.mamba = MambaLayer(monkeypatch)
+        num_nodes = len(parent)
+        self.mamba = MambaLayer(
+            monkeypatch,
+            cache={"mamba_ssm_cache_dtype": ssm_cache_dtype},
+            num_nodes=num_nodes,
+        )
         self.attention = VerifyStep(parent, prefix_len)
         model = nn.Module()
         model.mamba = self.mamba.mixer
@@ -230,6 +252,7 @@ class Step:
         # The fields of a server configuration that the add-on reads.
         config = SimpleNamespace(
             scheduler_config=SimpleNamespace(max_num_seqs=1),
+            speculative_config=speculative_config(num_nodes),
             compilation_config=SimpleNamespace(
                 cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
                 static_forward_context=layers,
@@ -246,15 +269,15 @@ class Step:
         self.tree.parent.copy_(torch.tensor([parent]))
         batch = SimpleNamespace(
             num_reqs=1,
-            num_tokens=N_NODES,
-            num_scheduled_tokens=np.array([N_NODES]),
-            num_draft_tokens=N_NODES - 1,
+            num_tokens=num_nodes,
+            num_scheduled_tokens=np.array([num_nodes]),
+            num_draft_tokens=num_nodes - 1,
             has_prefill=False,
             decode_graph_eligible=True,
             seq_lens=self.attention.seq_lens,
         )
         metadata = {
-            MAMBA: self.mamba.metadata(N_NODES),
+            MAMBA: self.mamba.metadata(num_nodes),
             ATTENTION: self.attention.metadata,
         }
         self.state.record_step(batch, metadata)
@@ -268,20 +291,24 @@ def accept(tree: TreeState, path: list[int]) -> None:
     tree.commit_pending = True
 
 
-def conv_line(caches: tuple[torch.Tensor, ...]) -> torch.Tensor:
+def conv_line(caches: tuple[torch.Tensor, ...], line: int) -> torch.Tensor:
     """The conv line of the request as (dim, columns)."""
     conv_state = caches[0] if is_conv_state_dim_first() else caches[0].transpose(1, 2)
-    return conv_state[SLOTS[0]]
+    return conv_state[line]
 
 
 @pytest.mark.parametrize(
-    ("parent", "accepted", "prefix_len"),
+    ("parent", "accepted", "prefix_len", "ssm_cache_dtype"),
     [
         # 0-2-4-5-6: every accepted draft is off the spine, and moves across a
         # page boundary of the key/value cache.
-        pytest.param(LATE_CHILD, 6, 60, id="late_child"),
+        pytest.param(LATE_CHILD, 6, 60, "bfloat16", id="late_child"),
         # One draft accepted, behind a context shorter than the step.
-        pytest.param(STAR, 5, 5, id="star"),
+        pytest.param(STAR, 5, 5, "bfloat16", id="star"),
+        pytest.param(LATE_CHILD, 6, 60, "float32", id="late_child-fp32"),
+        # 12 nodes: 0-1-2-3-4-11 is off the spine from depth 5 on.
+        pytest.param(SIX_CARRIES, 11, 60, "float32", id="six_carries-fp32"),
+        pytest.param(random_tree(1, 12), 10, 5, "bfloat16", id="random12"),
     ],
 )
 @torch.inference_mode()
@@ -290,9 +317,11 @@ def test_layers_verify_and_commit_a_tree_step(
     parent: tuple[int, ...],
     accepted: int,
     prefix_len: int,
+    ssm_cache_dtype: str,
 ) -> None:
-    step = Step(monkeypatch, parent, prefix_len)
+    step = Step(monkeypatch, parent, prefix_len, ssm_cache_dtype)
     mamba, attention = step.mamba, step.attention
+    slots = mamba.slots
     caches = mamba.mixer.kv_cache
     start = tuple(cache.clone() for cache in caches)
     rows = mamba.rows()
@@ -301,15 +330,15 @@ def test_layers_verify_and_commit_a_tree_step(
     # on its root path.
     output = mamba.step(rows, NUM_ACCEPTED)
     state_col = step.tree.state_col[0].tolist()
-    for node in range(N_NODES):
+    for node in range(len(parent)):
         path = root_path(parent, node)
         chain_output, chain_caches = mamba.chain_step(start, rows[path], NUM_ACCEPTED)
         assert_within_bf16_rounding(
             output[node], chain_output[-1], OUTPUT_MAX_DIFFERING
         )
-        assert_within_bf16_rounding(
-            caches[1][SLOTS[state_col[node]]],
-            chain_caches[1][SLOTS[len(path) - 1]],
+        assert_state_matches(
+            caches[1][slots[state_col[node]]],
+            chain_caches[1][slots[len(path) - 1]],
             STATE_MAX_DIFFERING,
         )
 
@@ -325,11 +354,12 @@ def test_layers_verify_and_commit_a_tree_step(
     _, chain_caches = mamba.chain_step(start, rows[path], NUM_ACCEPTED)
     columns = slice(0, FIRST_ROW_COLUMN + len(path))
     assert torch.equal(
-        conv_line(caches)[:, columns], conv_line(chain_caches)[:, columns]
+        conv_line(caches, slots[0])[:, columns],
+        conv_line(chain_caches, slots[0])[:, columns],
     )
     for depth in range(len(path)):
-        assert_within_bf16_rounding(
-            caches[1][SLOTS[depth]], chain_caches[1][SLOTS[depth]], STATE_MAX_DIFFERING
+        assert_state_matches(
+            caches[1][slots[depth]], chain_caches[1][slots[depth]], STATE_MAX_DIFFERING
         )
     committed = attention.kv_cache.clone()
     attention.kv_cache.copy_(before)
@@ -337,9 +367,14 @@ def test_layers_verify_and_commit_a_tree_step(
     assert torch.equal(committed, attention.kv_cache)
 
 
+@pytest.mark.parametrize(
+    ("parent", "ssm_cache_dtype"),
+    [(LATE_CHILD, "bfloat16"), (SIX_CARRIES, "float32")],
+    ids=["8-bf16", "12-fp32"],
+)
 @torch.inference_mode()
 def test_tree_step_compiles_no_kernel_after_warmup(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, parent: tuple[int, ...], ssm_cache_dtype: str
 ) -> None:
     """The keys that the layers register for warm-up are those a step launches."""
     kernels = (
@@ -351,7 +386,7 @@ def test_tree_step_compiles_no_kernel_after_warmup(
         monkeypatch.setattr(kernel, "_compiled_cache", {})
     registry = JitWarmupRegistry(VllmConfig())
     with registry.activate():
-        step = Step(monkeypatch, LATE_CHILD, 60)
+        step = Step(monkeypatch, parent, 60, ssm_cache_dtype)
     registry.warmup()
 
     def fail(compile_key):
@@ -379,8 +414,8 @@ UNSUPPORTED = {
         {"cache": {"mamba_cache_dtype": "float32"}},
     ),
     "ssm-state-dtype": (
-        "a bfloat16 Mamba SSM state",
-        {"cache": {"mamba_ssm_cache_dtype": "float32"}},
+        "a bfloat16 or float32 Mamba SSM state",
+        {"cache": {"mamba_ssm_cache_dtype": "float16"}},
     ),
     "stochastic-rounding": (
         "no Mamba cache stochastic rounding",

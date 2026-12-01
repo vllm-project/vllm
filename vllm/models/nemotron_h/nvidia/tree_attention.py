@@ -72,16 +72,19 @@ class TreeVerifyFlashInferImpl(FlashInferImpl):
         }
         if unmet := [name for name, met in requirements.items() if not met]:
             raise ValueError(f"tree_head requires {'; '.join(unmet)}")
+        # The rows of a tree step: the pending token and one per draft token.
+        self.num_tree_nodes = vllm_config.num_speculative_tokens + 1
         _TREE_ATTENTION_WINDOW_KERNEL.register_warmup(
             num_heads=self.num_heads,
             num_kv_heads=self.num_kv_heads,
             head_size=self.head_size,
+            num_nodes=self.num_tree_nodes,
         )
 
     def bind_tree(self, tree: "TreeState") -> None:
         """Attach the tree whose `active`, `ancestors` (int32 `[1, N]`) and
         `prefix_lens` (int32 `[1]`) tree steps read."""
-        num_nodes = _TREE_ATTENTION_WINDOW_KERNEL.num_nodes
+        num_nodes = self.num_tree_nodes
         num_reqs = tree.ancestors.shape[0]
         if tree.num_nodes != num_nodes or num_reqs != 1:
             raise ValueError(

@@ -20,11 +20,7 @@ from vllm.v1.worker.gpu.spec_decode.treeflash.commit import (
     KeyValueCommit,
     MambaCommit,
 )
-from vllm.v1.worker.gpu.spec_decode.treeflash.tree import (
-    N_NODES,
-    TreeState,
-    TreeVerifyLayer,
-)
+from vllm.v1.worker.gpu.spec_decode.treeflash.tree import TreeState, TreeVerifyLayer
 from vllm.v1.worker.utils import get_uniform_decode_token_count
 
 
@@ -38,7 +34,7 @@ class TreeVerifyState:
     built) and `postprocess_state` to `commit_step` (before its own, which
     reads the state slot of the accepted position).
 
-    The FULL CUDA graph of one request with 8 rows holds the tree kernels and
+    The FULL CUDA graph of one request with N rows holds the tree kernels and
     a replay runs no Python of the layers: `tree.active` is computed with the
     runner's own rule for that graph.
     """
@@ -50,7 +46,14 @@ class TreeVerifyState:
         `ValueError` unless every layer with a cache is one."""
         self.vllm_config = vllm_config
         self.device = device
-        self.tree = TreeState(vllm_config.scheduler_config.max_num_seqs, device)
+        speculative_config = vllm_config.speculative_config
+        assert speculative_config is not None
+        # The pending token and one node per draft token.
+        self.tree = TreeState(
+            vllm_config.scheduler_config.max_num_seqs,
+            device,
+            speculative_config.num_speculative_tokens + 1,
+        )
 
         # The name under which a layer's cache and metadata are looked up.
         self._layers = vllm_config.compilation_config.static_forward_context
@@ -119,7 +122,7 @@ class TreeVerifyState:
     ) -> None:
         """Decide whether this step is a tree step and stage its tree.
 
-        A tree step is one request whose 8 rows run as a uniform decode and
+        A tree step is one request whose N rows run as a uniform decode and
         whose tree layers got metadata. Without a draft tree (a prompt tail
         padded with placeholder drafts, capture and other dummy batches) it
         is staged as the chain.
@@ -133,7 +136,7 @@ class TreeVerifyState:
             input_batch.decode_graph_eligible,
         )
         tree.active = (
-            uniform_token_count == N_NODES
+            uniform_token_count == tree.num_nodes
             and input_batch.num_reqs == 1
             # Memory profiling runs the Mamba layers without metadata.
             and attn_metadata.keys() >= self._layer_names

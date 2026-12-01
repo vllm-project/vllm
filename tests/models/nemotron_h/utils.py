@@ -15,15 +15,10 @@ import torch
 import torch.nn.functional as F
 
 from vllm.config import VllmConfig, set_current_vllm_config
-from vllm.models.nemotron_h.nvidia.tree_head import (
-    HEDGE_WEIGHT,
-    NUM_CANDIDATES,
-    NUM_DRAFTS,
-    NUM_PARENT_SLOTS,
-)
+from vllm.models.nemotron_h.nvidia.tree_head import NUM_CANDIDATES, NUM_PARENT_SLOTS
 from vllm.platforms import current_platform
 from vllm.utils.import_utils import has_cutedsl
-from vllm.v1.worker.gpu.spec_decode.treeflash.tree import N_NODES, TreeState
+from vllm.v1.worker.gpu.spec_decode.treeflash.tree import TreeState
 
 # The tree kernels are CuTe DSL kernels for compute capability 10.x.
 HAS_TREE_KERNELS = (
@@ -39,6 +34,11 @@ requires_cuda = pytest.mark.skipif(
 
 DEVICE = torch.device("cuda")
 FP8 = torch.float8_e4m3fn
+# The trees of the LiLiCorr heads: the root and 7 draft nodes, the hedge of
+# their training.
+N_NODES = 8
+NUM_DRAFTS = N_NODES - 1
+HEDGE_WEIGHT = 0.5
 
 # Draft trees as the parent of every node; node 0 is the root.
 CHAIN = (-1, 0, 1, 2, 3, 4, 5, 6)
@@ -54,11 +54,20 @@ INTERLEAVED_CHAINS = (-1, 0, 0, 1, 2, 3, 4, 5)
 # Root paths 0-1-2-3-6 and 0-1-2-3-4-5-7.
 SPLIT = (-1, 0, 1, 2, 3, 4, 3, 5)
 BUSHY = (-1, 0, 0, 1, 3, 3, 0, 4)
+# 12 nodes (11 drafts): nodes 0-5 are parked at once, the most a tree of
+# 12 nodes can need.
+SIX_CARRIES = (-1, 0, 1, 2, 3, 4, 0, 5, 1, 2, 3, 4)
 
 
-def random_tree(seed: int) -> tuple[int, ...]:
+def random_tree(seed: int, num_nodes: int = N_NODES) -> tuple[int, ...]:
     rng = random.Random(seed)
-    return (-1, *(rng.randrange(node) for node in range(1, N_NODES)))
+    return (-1, *(rng.randrange(node) for node in range(1, num_nodes)))
+
+
+def state_slots(num_nodes: int) -> list[int]:
+    """State slots of a request, in an order that is not the order of the
+    rows; block 0 is the null block."""
+    return [5 * i % num_nodes + 1 for i in range(num_nodes)]
 
 
 def root_path(parent: Sequence[int], node: int) -> list[int]:
@@ -78,12 +87,12 @@ def stage(
     tree.parent.copy_(torch.tensor(parents, dtype=torch.int32))
     tree.active = True
     if seq_lens is None:
-        seq_lens = torch.full_like(tree.prefix_lens, 2 * N_NODES)
+        seq_lens = torch.full_like(tree.prefix_lens, 2 * tree.num_nodes)
     tree.stage(seq_lens)
 
 
 def staged_tree(parents: Sequence[Sequence[int]]) -> TreeState:
-    tree = TreeState(len(parents), DEVICE)
+    tree = TreeState(len(parents), DEVICE, len(parents[0]))
     stage(tree, parents)
     return tree
 
@@ -106,6 +115,23 @@ def assert_within_bf16_rounding(
     assert differing(actual, expected) <= max_differing
 
 
+# Bounds of an fp32 state against the stock kernel's: of the value, and of the
+# rms of the state (on the test inputs at most 5.6e-6 of the rms differ).
+FP32_STATE_RTOL, FP32_STATE_ATOL = 1e-4, 1e-5
+
+
+def assert_state_matches(
+    actual: torch.Tensor, expected: torch.Tensor, max_differing: float
+) -> None:
+    """A bf16 state within bf16 rounding; an fp32 state, never rounded, within
+    the fp32 rounding of the two kernels' `exp`, `log` and sums."""
+    if actual.dtype == torch.bfloat16:
+        assert_within_bf16_rounding(actual, expected, max_differing)
+    else:
+        atol = FP32_STATE_ATOL * expected.square().mean().sqrt().item()
+        torch.testing.assert_close(actual, expected, rtol=FP32_STATE_RTOL, atol=atol)
+
+
 # An attention layer in Super's geometry with an fp8 cache.
 NUM_HEADS = 32
 NUM_KV_HEADS = 2
@@ -124,8 +150,10 @@ BMM1 = HEAD_SIZE**-0.5 * Q_SCALE * K_SCALE
 BMM2 = V_SCALE
 
 
-def make_impl(vllm_config: VllmConfig | None = None, **layer_args):
-    """The tree impl of the attention layer."""
+def make_impl(
+    vllm_config: VllmConfig | None = None, num_nodes: int = N_NODES, **layer_args
+):
+    """The tree impl of the attention layer, for trees of `num_nodes`."""
     from vllm.models.nemotron_h.nvidia.tree_attention import (
         TreeVerifyFlashInferBackend,
     )
@@ -140,8 +168,15 @@ def make_impl(vllm_config: VllmConfig | None = None, **layer_args):
         "kv_cache_dtype": "fp8",
     }
     # The impl takes fp8 queries only when it is built under a config.
-    with set_current_vllm_config(vllm_config or VllmConfig()):
+    vllm_config = vllm_config or VllmConfig()
+    vllm_config.speculative_config = speculative_config(num_nodes)
+    with set_current_vllm_config(vllm_config):
         return TreeVerifyFlashInferBackend.get_impl_cls()(**(args | layer_args))
+
+
+def speculative_config(num_nodes: int) -> SimpleNamespace:
+    """The field of a speculative configuration that sizes the tree layers."""
+    return SimpleNamespace(num_speculative_tokens=num_nodes - 1)
 
 
 def random_fp8(shape: tuple[int, ...], std: float, seed: int) -> torch.Tensor:
@@ -157,7 +192,7 @@ def rel_rms(rows: torch.Tensor, expected: torch.Tensor) -> float:
 
 class VerifyStep:
     """A verify step of one request on the attention layer: `prefix_len`
-    committed tokens in the request's blocks, then the 8 rows of the tree
+    committed tokens in the request's blocks, then the N rows of the tree
     `parent` in node order. Every tensor a step reads keeps its address."""
 
     def __init__(self, parent: tuple[int, ...], prefix_len: int) -> None:
@@ -182,8 +217,9 @@ class VerifyStep:
             blocks[pages // PAGES_PER_BLOCK] * PAGES_PER_BLOCK + pages % PAGES_PER_BLOCK
         )
         self.seq_lens = torch.zeros(1, dtype=torch.int32, device=DEVICE)
+        self.num_nodes = num_nodes = len(parent)
         self.query = torch.zeros(
-            (N_NODES, NUM_HEADS, HEAD_SIZE), dtype=FP8, device=DEVICE
+            (num_nodes, NUM_HEADS, HEAD_SIZE), dtype=FP8, device=DEVICE
         )
         self.output = torch.zeros_like(self.query, dtype=torch.bfloat16)
         self.layer = SimpleNamespace(
@@ -192,17 +228,17 @@ class VerifyStep:
             _k_scale_float=K_SCALE,
             _v_scale_float=V_SCALE,
         )
-        self.tree = TreeState(1, DEVICE)
-        self.impl = make_impl()
+        self.tree = TreeState(1, DEVICE, num_nodes)
+        self.impl = make_impl(num_nodes=num_nodes)
         self.impl.bind_tree(self.tree)
         self.metadata = FlashInferMetadata(
             kv_cache_layout=KVCacheLayout.LBHNC,
-            num_actual_tokens=N_NODES,
-            slot_mapping=torch.zeros(N_NODES, dtype=torch.int64, device=DEVICE),
+            num_actual_tokens=num_nodes,
+            slot_mapping=torch.zeros(num_nodes, dtype=torch.int64, device=DEVICE),
             q_data_type_prefill=FP8,
             q_data_type_decode=FP8,
             num_decodes=1,
-            num_decode_tokens=N_NODES,
+            num_decode_tokens=num_nodes,
             num_prefills=0,
             num_prefill_tokens=0,
             causal=True,
@@ -212,7 +248,7 @@ class VerifyStep:
                 block_tables=self.block_tables,
                 seq_lens=self.seq_lens,
                 max_seq_len=MAX_SEQ_LEN,
-                q_len_per_req=N_NODES,
+                q_len_per_req=num_nodes,
             ),
         )
         self.stage(parent, prefix_len)
@@ -223,15 +259,17 @@ class VerifyStep:
         attention spreads from 0 to 1 over the heads."""
         self.parent = parent
         self.prefix_len = prefix_len
-        self.seq_lens.fill_(prefix_len + N_NODES)
+        self.seq_lens.fill_(prefix_len + self.num_nodes)
         stage(self.tree, [parent], self.seq_lens)
-        self.positions = prefix_len + torch.arange(N_NODES, device=DEVICE)
+        self.positions = prefix_len + torch.arange(self.num_nodes, device=DEVICE)
         pages, offsets = self.slots(self.positions)
         self.metadata.slot_mapping.copy_(pages * PAGE_TOKENS + offsets)
         query = random_fp8(tuple(self.query.shape), 2.0, seed=prefix_len)
         self.query.view(torch.uint8).copy_(query.view(torch.uint8))
         window = torch.arange(
-            max(prefix_len - N_NODES + 1, 0), prefix_len + N_NODES, device=DEVICE
+            max(prefix_len - self.num_nodes + 1, 0),
+            prefix_len + self.num_nodes,
+            device=DEVICE,
         )
         shape = (len(window), NUM_KV_HEADS, HEAD_SIZE)
         key_std = max(0.5, (math.log(max(prefix_len, 2)) + 0.5) / 3)
@@ -274,7 +312,7 @@ class VerifyStep:
         nodes = self.read(self.positions)
         query = self.query.view(torch.uint8).clone()
         # The rows behind the path are filler.
-        order = path + [0] * (N_NODES - len(path))
+        order = path + [0] * (self.num_nodes - len(path))
         self.write(self.positions[: len(path)], nodes[path])
         self.query.view(torch.uint8).copy_(query[order])
         self.tree.active = False
@@ -297,9 +335,13 @@ HEAD_SCORE_ATOL = 1e-4
 
 
 def head_state(
-    generator: torch.Generator, rank: int, hidden: int, feat: int
+    generator: torch.Generator,
+    rank: int,
+    hidden: int,
+    feat: int,
+    num_drafts: int = NUM_DRAFTS,
 ) -> dict[str, torch.Tensor]:
-    d, k, s = NUM_DRAFTS, NUM_CANDIDATES, NUM_PARENT_SLOTS
+    d, k, s = num_drafts, NUM_CANDIDATES, NUM_PARENT_SLOTS
     # (shape, scale, offset): small layers, and wide ones scaled by their
     # fan-in, keep the scores well conditioned.
     spec = {
@@ -350,7 +392,7 @@ def _rms_normalize(x: torch.Tensor) -> torch.Tensor:
 def _parent_tokens(ids: torch.Tensor, root: torch.Tensor) -> torch.Tensor:
     """Token of every parent slot: a candidate of the previous row for slots
     0..19 of rows 1.., the root otherwise."""
-    parent = root.expand(NUM_DRAFTS, NUM_PARENT_SLOTS).clone()
+    parent = root.expand(len(ids), NUM_PARENT_SLOTS).clone()
     parent[1:, :NUM_CANDIDATES] = ids[:-1]
     return parent
 
@@ -399,8 +441,8 @@ def _head_tables(state, embedding: torch.Tensor) -> list[torch.Tensor]:
 
 def _head_scores(state, tables, step: HeadStep, feature: torch.Tensor):
     """The head network: log-probability of every candidate under every parent
-    slot, [7, 21, 20]."""
-    d, k, s = NUM_DRAFTS, NUM_CANDIDATES, NUM_PARENT_SLOTS
+    slot, [K, 21, 20]."""
+    d, k, s = len(step.ids), NUM_CANDIDATES, NUM_PARENT_SLOTS
     ids, lp, root = step.ids, step.lp, step.root
     w = {name: value.cuda() for name, value in state.items()}
     cand_v, cand_u, bias = tables
@@ -450,21 +492,23 @@ def _head_scores(state, tables, step: HeadStep, feature: torch.Tensor):
     return torch.cat([z, zn[..., None]], -1).log_softmax(-1)[..., :k]
 
 
-def _head_hedge(scores, kept, noise):
+def _head_hedge(scores, kept, noise, hedge_weight):
     """Mix the kept candidates with the sampler's draw among them: with
     q = exp(S), log((1 - w) q + w sum(q) softmax(S + noise)); float64."""
     kept = kept.bool()[:, None, :].expand_as(scores)
     q = scores.exp()
     mass = torch.where(kept, q, 0.0).sum(-1, keepdim=True)
     noised = torch.where(kept, scores + noise[:, None, :], -math.inf)
-    mixed = (1 - HEDGE_WEIGHT) * q + HEDGE_WEIGHT * mass * noised.softmax(-1)
+    mixed = (1 - hedge_weight) * q + hedge_weight * mass * noised.softmax(-1)
     return torch.where(kept, mixed.log(), scores)
 
 
-def head_reference(state, embedding: torch.Tensor, step: HeadStep) -> torch.Tensor:
+def head_reference(
+    state, embedding: torch.Tensor, step: HeadStep, hedge_weight: float = HEDGE_WEIGHT
+) -> torch.Tensor:
     """What the head network computes for one forward, by the readable
-    definitions above: the hedged scores, float64 [7, 21, 20]."""
+    definitions above: the hedged scores, float64 [K, 21, 20]."""
     feature = _head_feature(step.markov, step.ids, step.root)
     tables = _head_tables(state, embedding)
     scores = _head_scores(state, tables, step, feature)
-    return _head_hedge(scores.double(), step.kept, step.noise)
+    return _head_hedge(scores.double(), step.kept, step.noise, hedge_weight)
