@@ -251,6 +251,55 @@ def test_cpu_fp8_block_scaled_mm_linear_kernel(
 
     assert kernel_out.dtype == out_dtype
     torch.testing.assert_close(kernel_out, ref_out, rtol=0.02, atol=0.01)
+@requires_cpu_fp8_w8a16
+@pytest.mark.parametrize("M", [4, 8])
+@pytest.mark.parametrize(
+    "weight_byte",
+    [
+        0x00,  # +0
+        0x80,  # -0
+        0x01,  # smallest subnormal, +2^-9
+        0x81,  # smallest subnormal, -2^-9
+        0x07,  # largest subnormal, 7 * 2^-9
+        0x08,  # smallest normal, 2^-6 (control: already exact)
+    ],
+)
+def test_cpu_fp8_scaled_mm_zero_and_subnormal_weights(M: int, weight_byte: int):
+    """Regression test for https://github.com/vllm-project/vllm/issues/70950.
+
+    `CVT_FP8_TO_BF16_EXT` decoded FP8 E4M3 +/-0 as +/-2^-7 (times the block
+    scale) and subnormals as (1 + m/8) * 2^-7 instead of m * 2^-9. All-ones
+    activations with K=128 make the expected outputs exact: all-zero weights
+    give 0, all-0x01 weights give 128 * 2^-9 = 0.25. M=4 exercises the
+    tinygemm path, M=8 the brgemm path.
+    """
+    out_dtype = torch.bfloat16
+    N, K = 128, 128
+    block_size = BLOCK_SIZE
+
+    x = torch.ones(M, K, dtype=out_dtype)
+    fp8_weight = torch.full((N, K), weight_byte, dtype=torch.uint8).view(
+        torch.float8_e4m3fn
+    )
+    scales = torch.ones(1, 1, dtype=torch.float32)
+
+    ref_out = ref_fp8_block_scaled_mm(
+        x, fp8_weight, scales, block_size, None, out_dtype
+    )
+
+    packed_weight = torch.ops._C.convert_weight_packed(fp8_weight)
+    kernel_out = ops.fp8_scaled_mm_cpu(
+        x,
+        packed_weight,
+        scales,
+        block_size,
+        None,
+        out_dtype,
+        True,
+    )
+
+    assert kernel_out.dtype == out_dtype
+    torch.testing.assert_close(kernel_out, ref_out, rtol=0, atol=1e-6)
 
 
 def quantize_weight_per_tensor_fp8(

@@ -15,6 +15,7 @@
 
 #include <ATen/cpu/vec/functional.h>
 #include <ATen/cpu/vec/vec.h>
+#include <cstdint>
 #if defined(CPU_CAPABILITY_AVX512)
 #include <immintrin.h>
 #endif
@@ -171,20 +172,40 @@ inline __m512bh CVT_FP8_TO_BF16(__m256i a) {
 // we mapped cuda implementation from below link and vectorized with avx512:
 // https://github.com/thu-pacman/chitu/blob/1ed2078ec26581ebdca05b7306d4385f86edaa7c/csrc/cuda/marlin/marlin_gemm/dequant.h#L387
 //
+// The shift-and-bias mapping is exact for normals, but it also maps
+// exponent-field-0 lanes to (1 + m/8) * 2^-7 (after the kFP8_BIAS multiply),
+// so +/-0 decodes as +/-2^-7 and subnormals decode as (1 + m/8) * 2^-7
+// instead of m * 2^-9. Lanes with a zero exponent field are corrected with
+// a lookup of the exact pre-bias bf16 value: entry m holds bf16(m / 2), so
+// the kFP8_BIAS multiply yields the exact subnormal value m * 2^-9, and
+// entry 0 is +0.0, so +/-0 lanes keep their sign and decode to +/-0.0.
 inline __attribute__((always_inline)) __m512bh CVT_FP8_TO_BF16_EXT(__m256i a) {
   const __m512i mask0 = _mm512_set1_epi16(0x80);  // sign bit
   const __m512i mask1 = _mm512_set1_epi16(0x7F);  // exponent and mantissa
   const __m512i mask2 = _mm512_set1_epi16(0x4000);
+  // bf16(m / 2) for m = 0..7, indexed by the fp8 mantissa; entries 8..31
+  // are never selected (masked out by is_exp0) and read as +0.0.
+  alignas(64) static const uint16_t subnorm_lut_values[32] = {
+      0x0000, 0x3F00, 0x3F80, 0x3FC0, 0x4000, 0x4020, 0x4040, 0x4060,
+      0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000,
+      0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000,
+      0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000};
+  const __m512i subnorm_lut = _mm512_loadu_si512(subnorm_lut_values);
 
   __m512i x = _mm512_cvtepu8_epi16(a);
   __m512i vsign = _mm512_and_si512(x, mask0);
   vsign = _mm512_slli_epi16(vsign, 8);
 
   __m512i vexp_and_mant = _mm512_and_si512(x, mask1);
+  // (x & 0x7F) < 8 iff the exponent field is zero.
+  __mmask32 is_exp0 = _mm512_cmplt_epu16_mask(vexp_and_mant, _mm512_set1_epi16(8));
+  __m512i subnorm = _mm512_permutexvar_epi16(vexp_and_mant, subnorm_lut);
   vexp_and_mant = _mm512_slli_epi16(vexp_and_mant, 4);
 
   // _MM_TERNLOG_A | _MM_TERNLOG_B | _MM_TERNLOG_C: 0b11111110
-  return (__m512bh)(_mm512_ternarylogic_epi32(vsign, mask2, vexp_and_mant, 0b11111110));
+  __m512i result = _mm512_ternarylogic_epi32(vsign, mask2, vexp_and_mant, 0b11111110);
+  result = _mm512_mask_mov_epi16(result, is_exp0, _mm512_or_si512(subnorm, vsign));
+  return (__m512bh)result;
 }
 
 // bias for conversion of fp8 to bf16 1/256 in float32

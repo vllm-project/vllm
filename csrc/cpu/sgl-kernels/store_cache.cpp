@@ -51,10 +51,9 @@ inline void apply_gptj_rope_inplace(float* __restrict__ x, const float* __restri
 // RNE rounding via bit manipulation instead of a per-element scalar
 // `at::Float8_e4m3fn` cast. Subnormal-magnitude fp8 lanes are flushed to
 // zero (matches SGLang's own convention, `cvt_fp32x16_to_fp8x16`) --
-// vLLM's own AVX512 dequant of this cache (`flash_mla.cpp`'s
-// `CVT_FP8_TO_BF16_EXT`) doesn't reconstruct exact subnormal magnitudes
-// either way, so there is nothing to preserve by rounding them exactly on
-// the write side.
+// the AVX512 dequant (`flash_mla.cpp`'s `CVT_FP8_TO_BF16_EXT`) decodes
+// subnormals exactly, so this flush is a quantization choice, not a
+// round-trip limitation.
 #if defined(CPU_CAPABILITY_AVX512)
 
 // Vectorized float32x16 -> fp8_e4m3fn x16 using AVX512 bit manipulation.
