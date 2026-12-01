@@ -81,10 +81,10 @@ class FSOffloadingManager(OffloadingManager):
     def commit_hits(
         self, keys: Collection[OffloadKey], req_context: ReqContext
     ) -> Mapping[OffloadKey, CacheHitSource] | None:
-        # No pins yet: an indexed key is committable, even while still stored.
-        if not keys or any(
-            key not in self._index and key not in self._storing for key in keys
-        ):
+        # Nothing to pin, and the bounded index may already have dropped a key
+        # the lookup just found: trust the lookup, as a missing file fails the
+        # load like any other read error.
+        if not keys:
             return None
         return dict.fromkeys(keys, CacheHitSource.DISK)
 
