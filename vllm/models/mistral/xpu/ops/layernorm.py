@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-# XPU copy of vllm/models/mistral/nvidia/ops/layernorm.py (94e09ea83c).
+# XPU copy of vllm/models/mistral/nvidia/ops/layernorm.py (2cbf899168).
 """One-launch LayerNorm: fp32 statistics and affine, output in the input dtype.
 
 Adapted for XPU: a tensor-descriptor path (`USE_TD`, RFC

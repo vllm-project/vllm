@@ -158,9 +158,9 @@ def use_nvfp4_moe_td(weight: torch.Tensor, use_td: bool | None = None) -> bool:
     # FIXME(triton-xpu): the tensor-descriptor path is off by default here.
     # The descriptor load of the [BLOCK_N, BLOCK_K // 2] uint8 weight tile
     # lowers to one-row 2D block reads (1 byte per lane), which makes this
-    # kernel 2.4x slower than the pointer loads and Inkling-2-Mini ~30 %
-    # slower end to end on an Arc Pro B70. Default it back to
-    # `use_kernel_td(use_td)` once the Triton XPU backend issue is fixed.
+    # kernel 2.4x slower than the pointer loads on an Arc Pro B70. Default it
+    # back to `use_kernel_td(use_td)` once
+    # https://github.com/intel/intel-xpu-backend-for-triton/issues/9082 is fixed.
     if use_td is None:
         from vllm import envs
 

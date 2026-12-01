@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-# XPU copy of vllm/models/mistral/nvidia/moe.py (94e09ea83c).
+# XPU copy of vllm/models/mistral/nvidia/moe.py (2cbf899168).
 
 
 import torch
