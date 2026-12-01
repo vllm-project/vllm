@@ -420,3 +420,23 @@ def test_alloc_registered_host_tensor(device):
     torch.accelerator.synchronize(buf.device)
     assert int(buf.sum(dtype=torch.int64)) == 3 * nbytes
     del buf
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA only.")
+def test_registered_host_tensor_is_unregistered_on_free():
+    # A freed KV cache (e.g. the one used to profile CUDA graph memory) must not
+    # stay registered: a later mapping at the same address could not register.
+    import gc
+
+    from vllm.v1.worker.gpu.host_pinned_kv import alloc_registered_host_tensor
+
+    buf = alloc_registered_host_tensor(4 << 20)
+    view = buf[:16]
+    address = buf.data_ptr()
+    del buf
+    gc.collect()
+    assert int(view.sum()) == 0  # views keep the registered mapping alive
+    del view
+    gc.collect()
+    err = torch.cuda.cudart().cudaHostUnregister(address)
+    assert err.value == 713  # cudaErrorHostMemoryNotRegistered

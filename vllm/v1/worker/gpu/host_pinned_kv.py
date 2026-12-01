@@ -18,10 +18,23 @@ from vllm.v1.simple_kv_offload.host_buffer import alloc_host_buffer
 logger = init_logger(__name__)
 
 
+def _unregister(address: int) -> None:
+    # Like cudaFreeHost: wait for GPU work on the memory, then drop the
+    # registration, or a later mapping at the same address cannot register.
+    try:
+        torch.accelerator.synchronize()
+        torch.cuda.cudart().cudaHostUnregister(address)
+    except Exception as e:  # e.g. CUDA already torn down at exit
+        logger.debug("cudaHostUnregister of the KV cache failed: %s", e)
+
+
 def alloc_registered_host_tensor(nbytes: int) -> torch.Tensor:
     """Zeroed int8 CUDA view of `nbytes` of THP-backed system memory registered
-    with cudaHostRegister. The view keeps the host mapping alive."""
+    with cudaHostRegister. The view keeps the host mapping alive, and the
+    registration is dropped when the mapping is released."""
     logger.info_once("KV cache host-pinned: THP-backed memory, cudaHostRegister.")
-    host = alloc_host_buffer(nbytes, transparent_hugepages=True)[:nbytes]
+    host = alloc_host_buffer(
+        nbytes, transparent_hugepages=True, on_release=_unregister
+    )[:nbytes]
     pin_tensor(host)
     return get_accelerator_view_from_cpu_tensor(host)
