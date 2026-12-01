@@ -1188,7 +1188,9 @@ def _pin_sampler(watermarking, temperatures, contexts, scope="none"):
         seeds=SimpleNamespace(gpu=torch.zeros(len(temperatures), dtype=torch.int64)),
     )
     sampler.use_fp64_gumbel = False
-    sampler._get_contexts = lambda *args: torch.tensor(contexts)
+    sampler._get_contexts = (  # type: ignore[method-assign]
+        lambda *args: torch.tensor(contexts)
+    )
     return sampler
 
 
@@ -1323,7 +1325,9 @@ def test_model_runner_sampler_watermarker_follows_draft_sample_method(
 
     mrv2.GPUModelRunner.load_model(runner)
 
+    assert isinstance(runner.sampler, GPUWatermarkSampler)
     assert type(runner.sampler.watermarker) is watermarker_type
+    assert runner.rejection_sampler is not None
     assert runner.rejection_sampler.sampler is runner.sampler
 
 
