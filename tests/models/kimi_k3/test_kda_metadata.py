@@ -54,6 +54,7 @@ PRUNED_METADATA_FIELDS = {
     "chunk_indices",
     "chunk_offsets",
     "prefill_query_start_loc",
+    "prefill_query_start_loc_cpu",
     "prefill_state_indices",
     "prefill_has_initial_state",
     "spec_sequence_masks",
