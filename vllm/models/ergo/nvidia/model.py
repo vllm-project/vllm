@@ -138,6 +138,8 @@ class ErgoDecoderLayer(nn.Module):
     }
 )
 class ErgoModel(nn.Module, EagleModelMixin):
+    supports_aux_hidden_states_over_pp = True
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
         config: ErgoConfig = vllm_config.model_config.hf_config
@@ -211,8 +213,7 @@ class ErgoModel(nn.Module, EagleModelMixin):
         for layer_id in range(self.start_layer, self.end_layer):
             layer = self.layers[layer_id]
             # The aux state of layer i is the output of layer i - 1.
-            if layer_id in self.aux_hidden_state_layers:
-                aux_hidden_states.append(residual.to(self.dtype))
+            self._take_aux_hidden_state(aux_hidden_states, layer_id, residual)
             if layer_id + 1 < self.end_layer:
                 next_norm = self.layers[layer_id + 1].attention_norm
             elif get_pp_group().is_last_rank:
@@ -222,11 +223,29 @@ class ErgoModel(nn.Module, EagleModelMixin):
             residual, hidden_states = layer(
                 positions, residual, hidden_states, next_norm
             )
+        self._take_aux_hidden_state(aux_hidden_states, self.end_layer, residual)
         if not get_pp_group().is_last_rank:
-            return IntermediateTensors({"residual": residual})
+            return IntermediateTensors(
+                {
+                    "residual": residual,
+                    **self.pack_local_aux_hidden_states(aux_hidden_states),
+                }
+            )
         if aux_hidden_states:
             return hidden_states, aux_hidden_states
         return hidden_states
+
+    def _take_aux_hidden_state(
+        self,
+        aux_hidden_states: list[torch.Tensor],
+        layer_id: int,
+        residual: torch.Tensor,
+    ) -> None:
+        if (
+            layer_id >= self._aux_first_local_layer
+            and layer_id in self.aux_hidden_state_layers
+        ):
+            aux_hidden_states.append(residual.to(self.dtype))
 
 
 class ErgoForCausalLM(nn.Module, SupportsPP, SupportsEagle3, MixtureOfExperts):
