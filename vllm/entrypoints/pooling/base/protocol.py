@@ -10,8 +10,8 @@ from vllm.config import ModelConfig
 from vllm.entrypoints.generate.base.protocol import validate_cache_salt
 from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel
 from vllm.exceptions import VLLMValidationError
-from vllm.renderers import BaseRenderer, ChatParams, TokenizeParams, merge_kwargs
-from vllm.renderers.chat_utils import ChatCompletionMessageParam, ChatTemplateConfig
+from vllm.renderers import ChatParams, TokenizeParams, merge_kwargs
+from vllm.renderers.chat_utils import ChatCompletionMessageParam
 from vllm.tasks import check_removed_pooling_task
 from vllm.utils import random_uuid
 from vllm.utils.serial_utils import EmbedDType, EncodingFormat, Endianness
@@ -316,16 +316,8 @@ class ChatRequestOptionsMixin(OpenAIBaseModel):
             self.add_special_tokens = False
         return self
 
-    def build_chat_params(
-        self, renderer: BaseRenderer, template_config: ChatTemplateConfig
-    ) -> ChatParams:
-        renderer.validate_chat_template(
-            self.chat_template,
-            self.chat_template_kwargs,
-            template_config=template_config,
-        )
-        renderer.validate_request_chat_template_kwargs(self.chat_template_kwargs)
-        params = ChatParams(
+    def build_chat_params(self) -> ChatParams:
+        return ChatParams(
             chat_template=self.chat_template,
             chat_template_kwargs=merge_kwargs(
                 self.chat_template_kwargs,
@@ -335,14 +327,6 @@ class ChatRequestOptionsMixin(OpenAIBaseModel):
                 ),
             ),
             media_io_kwargs=self.media_io_kwargs,
-        )
-        return renderer.resolve_chat_params(
-            params,
-            template_config=template_config,
-            template_kwargs={
-                "tools": template_config.tool_dicts,
-                "tokenize": renderer.is_mistral_tokenizer,
-            },
         )
 
 

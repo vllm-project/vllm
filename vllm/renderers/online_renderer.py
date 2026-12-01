@@ -64,11 +64,7 @@ from vllm.renderers.chat_utils import (
     ConversationMessage,
     has_non_text_content,
 )
-from vllm.renderers.hf import (
-    HfRenderer,
-    resolve_chat_template,
-    resolve_chat_template_content_format,
-)
+from vllm.renderers.hf import HfRenderer, resolve_chat_template_content_format
 from vllm.renderers.inputs.preprocess import (
     extract_prompt_components,
     parse_model_prompt,
@@ -405,12 +401,7 @@ class OnlineRenderer:
         renderer = self.renderer
         if not isinstance(renderer, HfRenderer) or renderer.tokenizer is None:
             return False
-        chat_template = resolve_chat_template(
-            renderer.tokenizer,
-            self.chat_template_config.chat_template,
-            tool_dicts,
-            model_config=self.model_config,
-        )
+        chat_template = renderer.resolve_chat_template(tool_dicts)
         if chat_template is None or "tool_reference" not in chat_template:
             return False
         content_format = resolve_chat_template_content_format(

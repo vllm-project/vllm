@@ -86,8 +86,8 @@ class PoolingIOProcessor:
         requests: Sequence[AnyRenderParam]
 
         if isinstance(request, PoolingChatLikeRequest):
-            chat_params = request.build_chat_params(
-                self.renderer, self.chat_template_config
+            chat_params = self.renderer.resolve_pooling_chat_params(
+                request.build_chat_params(), template_config=self.chat_template_config
             )
             num_requests = 1
             chat_tok_params = request.build_tok_params(

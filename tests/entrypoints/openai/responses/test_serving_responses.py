@@ -478,11 +478,7 @@ async def test_online_renderer_tool_search_output_follows_template(
     )
     renderer.renderer.tokenizer = MagicMock()
     renderer.exclude_tools_when_tool_choice_none = exclude_tools
-    monkeypatch.setattr(
-        online_renderer_module,
-        "resolve_chat_template",
-        MagicMock(return_value=chat_template),
-    )
+    renderer.renderer.resolve_chat_template.return_value = chat_template
     monkeypatch.setattr(
         online_renderer_module,
         "resolve_chat_template_content_format",

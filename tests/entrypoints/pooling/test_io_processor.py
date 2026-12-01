@@ -41,7 +41,9 @@ def renderer() -> Iterator[HfRenderer]:
 def test_rejects_untrusted_request_chat_template(renderer: HfRenderer):
     request = ChatRequestOptionsMixin(chat_template="template")
     with pytest.raises(VLLMValidationError) as exc_info:
-        request.build_chat_params(renderer, ChatTemplateConfig())
+        renderer.resolve_pooling_chat_params(
+            request.build_chat_params(), template_config=ChatTemplateConfig()
+        )
 
     assert str(exc_info.value) == (
         "Chat template is passed with request, but "
@@ -61,8 +63,9 @@ def test_pooling_chat_uses_explicit_template_config(renderer: HfRenderer):
         default_chat_template_kwargs={"enable_thinking": False},
     )
 
-    params = ChatRequestOptionsMixin(chat_template="").build_chat_params(
-        renderer, config
+    request = ChatRequestOptionsMixin(chat_template="")
+    params = renderer.resolve_pooling_chat_params(
+        request.build_chat_params(), template_config=config
     )
 
     assert params.chat_template == "pooling"

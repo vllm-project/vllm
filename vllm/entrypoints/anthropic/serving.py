@@ -58,7 +58,7 @@ from vllm.exceptions import VLLMValidationError
 from vllm.inputs import EngineInput
 from vllm.logger import init_logger
 from vllm.renderers.chat_utils.types import ConversationMessage
-from vllm.renderers.hf import HfRenderer, resolve_chat_template
+from vllm.renderers.hf import HfRenderer
 from vllm.renderers.inputs.preprocess import (
     extract_prompt_components,
     parse_dec_only_prompt,
@@ -310,12 +310,7 @@ class AnthropicServingMessages(OpenAIServingChat):
         else:
             merge = any(
                 cls._detect_merge_inline_system(
-                    resolve_chat_template(
-                        renderer.tokenizer,
-                        online_renderer.chat_template_config.chat_template,
-                        tools,
-                        model_config=online_renderer.model_config,
-                    )
+                    renderer.resolve_chat_template(tools)
                 )
                 for tools in tool_variants
             )

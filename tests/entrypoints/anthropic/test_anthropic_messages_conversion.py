@@ -1526,18 +1526,12 @@ class TestDetectMergeInlineSystem:
         import vllm.entrypoints.anthropic.serving as serving_mod
         from vllm.renderers.hf import HfRenderer
 
-        monkeypatch.setattr(
-            serving_mod, "resolve_chat_template", lambda *a, **kw: resolved
-        )
         mock_logger = MagicMock()
         monkeypatch.setattr(serving_mod, "logger", mock_logger)
         renderer = MagicMock(spec=HfRenderer)
         renderer.tokenizer = MagicMock()
-        online_renderer = SimpleNamespace(
-            renderer=renderer,
-            chat_template=None,
-            model_config=None,
-        )
+        renderer.resolve_chat_template.return_value = resolved
+        online_renderer = SimpleNamespace(renderer=renderer)
         assert (
             AnthropicServingMessages._should_merge_inline_system(online_renderer)
             is expected

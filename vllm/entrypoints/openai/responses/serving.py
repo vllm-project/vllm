@@ -452,7 +452,6 @@ class OpenAIServingResponses(GenerateBaseServing):
                 if envs.VLLM_USE_EXPERIMENTAL_PARSER_CONTEXT:
                     # This is a feature in development for parsing
                     # tokens during generation instead of at the end
-                    template_config = self.online_renderer.chat_template_config
                     context = ParsableContext(
                         response_messages=messages,
                         tokenizer=tokenizer,
@@ -460,10 +459,6 @@ class OpenAIServingResponses(GenerateBaseServing):
                         request=request,
                         response_parser=response_parser,
                         available_tools=available_tools,
-                        chat_template=template_config.chat_template,
-                        chat_template_content_format=(
-                            template_config.chat_template_content_format
-                        ),
                         enable_auto_tools=self.enable_auto_tools,
                     )
                 else:
