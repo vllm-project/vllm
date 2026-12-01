@@ -1,21 +1,55 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""
-Lightweight mmap-backed shared memory region for encoder cache (EC) data.
+"""Lightweight mmap-backed shared memory region for encoder cache (EC) data.
 
 Modeled after SharedOffloadRegion (vllm/v1/kv_offload/cpu/) but simplified
 for EC: flat shared layout, no multi-tensor cursor, no block_size_factor.
 """
 
+import errno
 import mmap
 import os
 import time
+from collections.abc import Callable
 
+import numpy as np
 import torch
 
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
+
+# MADV_POPULATE_WRITE was added in Linux 5.14 (value 23).
+_MADV_POPULATE_WRITE = getattr(mmap, "MADV_POPULATE_WRITE", 23)
+
+
+def _madvise_populate_write(mmap_obj: mmap.mmap, offset: int, length: int) -> None:
+    mmap_obj.madvise(_MADV_POPULATE_WRITE, offset, length)
+
+
+def _fallback_populate_write(mmap_obj: mmap.mmap, offset: int, length: int) -> None:
+    # Touch one byte per page via a read-modify-write so existing bytes are
+    # preserved — a peer worker may have already written EC data into this
+    # shared mmap by the time we run on a kernel without MADV_POPULATE_WRITE.
+    arr = np.frombuffer(mmap_obj, dtype=np.uint8)
+    arr[offset : offset + length : mmap.PAGESIZE] |= 0
+
+
+def _get_populate_write_fn(
+    mmap_obj: mmap.mmap,
+) -> Callable[[mmap.mmap, int, int], None]:
+    """Select the pre-faulting method once for this mmap."""
+    try:
+        _madvise_populate_write(mmap_obj, 0, mmap.PAGESIZE)
+    except OSError as e:
+        if e.errno != errno.EINVAL:
+            raise
+        logger.warning(
+            "MADV_POPULATE_WRITE is not supported; falling back to per-page "
+            "writes for EC mmap pre-population. Startup may be slower."
+        )
+        return _fallback_populate_write
+    return _madvise_populate_write
 
 
 def _wait_for_file_size(fd: int, expected_size: int, timeout: float = 30.0):
@@ -93,8 +127,8 @@ class ECSharedRegion:
         )
 
         if self._is_creator:
-            _MADV_POPULATE_WRITE = getattr(mmap, "MADV_POPULATE_WRITE", 23)
-            self._mmap_obj.madvise(_MADV_POPULATE_WRITE, 0, total_size_bytes)
+            populate_write_fn = _get_populate_write_fn(self._mmap_obj)
+            populate_write_fn(self._mmap_obj, 0, total_size_bytes)
 
         # (num_blocks, block_size_bytes) int8 tensor over the mmap buffer.
         self.blocks: torch.Tensor = torch.frombuffer(
@@ -126,8 +160,13 @@ class ECSharedRegion:
             logger.debug("cudaHostRegister %.2f MB", self._blocks_nbytes / 1e6)
             self._is_pinned = True
 
-    def cleanup(self) -> None:
-        """Tear down the region. Lifecycle method; no concurrent access."""
+    def cleanup(self, keep_mapping: bool = False) -> None:
+        """Tear down the region. Lifecycle method; no concurrent access.
+
+        With `keep_mapping`, only the file name is removed: a transfer that
+        could not be cancelled may still write into the memory, so it stays
+        mapped until the process exits.
+        """
         logger.info("Starting ECSharedRegion cleanup...")
         if self._is_creator:
             try:
@@ -138,6 +177,13 @@ class ECSharedRegion:
                     "Failed to unlink path %s", self._mmap_path, exc_info=True
                 )
             self._is_creator = False
+        if keep_mapping:
+            logger.warning(
+                "Keeping EC region %s mapped until exit: a transfer into it "
+                "may still be in flight",
+                self._mmap_path,
+            )
+            return
         if self._is_pinned:
             result = torch.cuda.cudart().cudaHostUnregister(self._blocks_ptr)
             if result.value != 0:
