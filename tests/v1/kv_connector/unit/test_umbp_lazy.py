@@ -6,6 +6,7 @@ The scheduler scans the eviction end of the real `BlockPool` free queue, so
 these tests drive a real pool and real `Request` objects through it.
 """
 
+from concurrent.futures import Future
 from types import SimpleNamespace
 
 import pytest
@@ -19,6 +20,7 @@ from tests.v1.kv_connector.umbp_test_utils import (
     _SchedulerHandle,
     _vllm_config,
     complete_store,
+    make_request,
     make_scheduler_output,
 )
 from tests.v1.kv_connector.unit.utils import create_vllm_config, set_mtp_config
@@ -157,6 +159,27 @@ def _free_queue(pool: BlockPool) -> list[int]:
 def _after_free(scheduler) -> None:
     """End a step without store completions, as core does after freeing."""
     scheduler.update_connector_output(KVConnectorOutput())
+
+
+def _free_cached_blocks(pool: BlockPool, count: int) -> list[KVCacheBlock]:
+    """Free `count` cached one-block prompts, oldest first, without chains."""
+    blocks = pool.get_new_blocks(count)
+    for index, block in enumerate(blocks):
+        _cache(pool, _request(f"cached{index}", 1, first_token=1000 * index), [block])
+    pool.free_blocks(blocks)
+    return blocks
+
+
+def _finish_lookups(scheduler, monkeypatch) -> list[tuple[list, Future]]:
+    """Run async lookups on futures the test completes."""
+    lookups: list[tuple[list, Future]] = []
+
+    def submit(fn, objects):
+        lookups.append((objects, Future()))
+        return lookups[-1][1]
+
+    monkeypatch.setattr(scheduler._lookup_executor, "submit", submit)
+    return lookups
 
 
 def _take_empty_blocks(pool: BlockPool) -> None:
@@ -782,3 +805,175 @@ def test_lazy_offload_backs_off_the_scan_after_free_too(lazy_scheduler, clock):
     clock.now += umbp_scheduler._LAZY_RETRY_INITIAL_S
     _after_free(scheduler)
     assert [plan.block_id for plan in _build(scheduler).store_plans] == [block.block_id]
+
+
+# The derived window of these tests: 2 * cdiv(max_num_batched_tokens=64, 16).
+_DERIVED_WINDOW = 8
+
+
+@pytest.mark.parametrize(("window_max", "widened"), [(48, 40), (16, 16)])
+def test_lazy_window_widens_to_the_allocation_peak(lazy_scheduler, window_max, widened):
+    scheduler, pool = lazy_scheduler(
+        num_gpu_blocks=64, lazy_offload_window_max_blocks=window_max
+    )
+    _free_cached_blocks(pool, 48)
+    _take_empty_blocks(pool)
+
+    assert len(_build(scheduler).store_plans) == _DERIVED_WINDOW
+    # A step that allocates 20 blocks doubles to a 40-block window.
+    step = make_scheduler_output(scheduled_tokens={"r": 20 * _BLOCK_SIZE})
+    assert len(_build(scheduler, step).store_plans) == widened
+
+
+def test_lazy_configured_scan_size_does_not_widen(lazy_scheduler):
+    scheduler, pool = lazy_scheduler(
+        num_gpu_blocks=64, lazy_offload_max_blocks=_DERIVED_WINDOW
+    )
+    _free_cached_blocks(pool, 48)
+    _take_empty_blocks(pool)
+
+    step = make_scheduler_output(scheduled_tokens={"r": 20 * _BLOCK_SIZE})
+    assert len(_build(scheduler, step).store_plans) == _DERIVED_WINDOW
+
+
+def test_lazy_window_counts_external_loads(lazy_scheduler):
+    scheduler, pool = lazy_scheduler(num_gpu_blocks=64)
+    loaded = _request("loaded", 20, first_token=9000)
+    blocks = pool.get_new_blocks(20)
+    _free_cached_blocks(pool, 40)
+    _take_empty_blocks(pool)
+
+    scheduler.update_state_after_alloc(
+        loaded, KVCacheBlocks((blocks,)), 20 * _BLOCK_SIZE
+    )
+
+    assert len(_build(scheduler).store_plans) == 40
+
+
+def test_lazy_window_covers_the_loads_of_finished_lookups(lazy_scheduler, monkeypatch):
+    scheduler, pool = lazy_scheduler(num_gpu_blocks=64, lookup_async=True)
+    lookups = _finish_lookups(scheduler, monkeypatch)
+    _free_cached_blocks(pool, 48)
+    _take_empty_blocks(pool)
+    for index, request_id in enumerate(("hit", "failed", "running")):
+        request = _request(request_id, 21, first_token=10000 * (index + 1))
+        assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
+    hit, failed, _ = lookups
+    hit[1].set_result([True] * len(hit[0]))
+    failed[1].set_exception(TimeoutError("lookup timeout"))
+
+    assert len(_build(scheduler).store_plans) == _DERIVED_WINDOW + len(hit[0])
+
+
+def test_lazy_window_counts_block_ends_of_partial_hash_lookups(
+    lazy_scheduler, monkeypatch
+):
+    """Hybrid models look up hash blocks; only the one ending a block is stored."""
+    scheduler, pool = lazy_scheduler(
+        vllm_config=_vllm_config(
+            {"mode": "embedded", "lazy_offload": True, "lookup_async": True},
+            prefix_match_unit=4,
+        ),
+        kv_cache_config=_hybrid_kv_cache_config(),
+        num_gpu_blocks=64,
+    )
+    lookups = _finish_lookups(scheduler, monkeypatch)
+    _free_cached_blocks(pool, 48)
+    _take_empty_blocks(pool)
+    request = make_request(
+        "r", num_tokens=49, block_hashes=[bytes([index]) for index in range(12)]
+    )
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
+    # The attention group's 12 hash blocks come first: two full blocks, then a
+    # miss. The Mamba group's state is not counted.
+    [(objects, future)] = lookups
+    attention = [False, False, False, True] * 2 + [False] * 4
+    future.set_result(attention + [True] * (len(objects) - len(attention)))
+
+    # Derived window: 2 * (cdiv(64, 16) attention + 2 Mamba) blocks.
+    assert len(_build(scheduler).store_plans) == 12 + 2
+
+
+def test_lazy_pins_stay_under_the_cap(lazy_scheduler):
+    handle = _SchedulerHandle({})
+    scheduler, pool = lazy_scheduler(
+        handle, num_gpu_blocks=16, lazy_offload_max_pinned_blocks=2
+    )
+    blocks = [block.block_id for block in _free_cached_blocks(pool, 4)]
+    _take_empty_blocks(pool)
+
+    first = _build(scheduler)
+    assert [block_id for block_id, _ in _planned(first)] == blocks[:2]
+    # While every pin is in use the scan neither plans nor looks up.
+    queries = len(handle.queries)
+    assert _build(scheduler).store_plans == []
+    assert len(handle.queries) == queries
+
+    complete_store(scheduler, first.store_event)
+    assert [block_id for block_id, _ in _planned(_build(scheduler))] == blocks[2:]
+
+
+def test_lazy_scan_stops_at_the_pin_budget(lazy_scheduler):
+    """Misses past the budget are looked up once pins free up, not every time."""
+    handle = _SchedulerHandle({})
+    scheduler, pool = lazy_scheduler(
+        handle, num_gpu_blocks=16, lazy_offload_max_pinned_blocks=3
+    )
+    blocks = [block.block_id for block in _free_cached_blocks(pool, 12)]
+    _take_empty_blocks(pool)
+
+    # Twice the budget is looked up; the misses past the budget wait.
+    first = _build(scheduler)
+    assert [block_id for block_id, _ in _planned(first)] == blocks[:3]
+    assert [len(keys) for keys in handle.queries] == [6]
+
+    # The stored blocks are confirmed; the rest of the 8-block window is not.
+    complete_store(scheduler, first.store_event)
+    assert [len(keys) for keys in handle.queries] == [6, 5]
+    assert [block_id for block_id, _ in _planned(_build(scheduler))] == blocks[3:6]
+
+
+class _ResidentHandle(_SchedulerHandle):
+    """Every key is in the pool."""
+
+    def __init__(self):
+        super().__init__({})
+
+    def lookup(self, keys):
+        self.queries.append(list(keys))
+        return [True] * len(keys)
+
+
+def test_lazy_recheck_looks_up_only_the_derived_window_again(lazy_scheduler, clock):
+    handle = _ResidentHandle()
+    scheduler, pool = lazy_scheduler(handle, num_gpu_blocks=64)
+    _free_cached_blocks(pool, 48)
+    _take_empty_blocks(pool)
+    step = make_scheduler_output(scheduled_tokens={"r": 20 * _BLOCK_SIZE})
+    _build(scheduler, step)
+    assert len(handle.queries[-1]) == 40
+
+    clock.now += umbp_scheduler._LAZY_RECHECK_S
+    _build(scheduler, step)
+
+    assert len(handle.queries[-1]) == _DERIVED_WINDOW
+
+
+@pytest.mark.parametrize(
+    ("option", "value"),
+    [
+        ("lazy_offload_window_max_blocks", -1),
+        ("lazy_offload_window_max_blocks", "16"),
+        ("lazy_offload_window_max_blocks", True),
+        ("lazy_offload_max_pinned_blocks", 0),
+        ("lazy_offload_max_pinned_blocks", 2.5),
+    ],
+)
+def test_lazy_offload_rejects_invalid_window_options(lazy_scheduler, option, value):
+    with pytest.raises(ValueError, match=option):
+        lazy_scheduler(**{option: value})
+
+
+def test_lazy_offload_validates_the_pin_cap_without_widening(lazy_scheduler):
+    with pytest.raises(ValueError, match="lazy_offload_max_pinned_blocks"):
+        lazy_scheduler(lazy_offload_max_blocks=4, lazy_offload_max_pinned_blocks=0)
