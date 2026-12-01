@@ -511,6 +511,20 @@ class LoRAModelManager:
 
             is_classifier_head = module_name in self.supported_modules_to_save
 
+            # Rewire aliases of an already-wrapped module before any
+            # target/supported filtering: an alias's attribute name may differ
+            # from the adapter-visible name, so it would otherwise be skipped
+            # by the filter below and silently bypass LoRA. Only the canonical
+            # path stays in `self.modules`; tracking the alias would make
+            # `activate_adapter` reset it and wipe the canonical weights.
+            # `lm_head` is exempt so its branch still rewires
+            # `logits_processor`.
+            existing_wrapper = wrapped_by_id.get(id(module))
+            if existing_wrapper is not None and "lm_head" not in module_name:
+                parent = self.model.get_submodule(_parent_module(module_name))
+                setattr(parent, module_name.rpartition(".")[-1], existing_wrapper)
+                continue
+
             if self.lora_config.target_modules is None:
                 if not is_supported_lora_module(
                     module_name,
@@ -548,23 +562,6 @@ class LoRAModelManager:
                     " %s will be ignored.",
                     module_name,
                 )
-                continue
-
-            existing_wrapper = wrapped_by_id.get(id(module))
-            if existing_wrapper is not None and "lm_head" not in module_name:
-                # Same underlying module was already wrapped under another
-                # path (e.g. a MoE gate held both directly on the block and
-                # inside the MoE runner). The adapter targets the canonical
-                # path (`mlp.gate`); rewire the alias attribute
-                # (`runner.gate`) to the SAME wrapper so the forward path
-                # through the alias still applies LoRA, but do NOT add a
-                # second entry to self.modules — otherwise `activate_adapter`
-                # would call `reset_lora` on the alias and wipe the weights
-                # just set under the canonical name,  because the alias can't
-                # load LoRA weights due to name mismatch.
-                parent = self.model.get_submodule(_parent_module(module_name))
-                # reference
-                setattr(parent, module_name.rpartition(".")[-1], existing_wrapper)
                 continue
 
             parts = module_name.split(".")[-1]
