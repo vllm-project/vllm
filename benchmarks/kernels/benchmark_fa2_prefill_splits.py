@@ -25,7 +25,7 @@ Usage:
     python benchmarks/kernels/benchmark_fa2_prefill_splits.py --no-flashinfer
     python benchmarks/kernels/benchmark_fa2_prefill_splits.py --out results.json
 
-`--quick` runs head dim 128 at page size 16 only. `--no-flashinfer` skips the
+`--quick` runs head dim 128 at page size 64 only. `--no-flashinfer` skips the
 FlashInfer arm, which needs nvcc and ninja to JIT-compile.
 """
 
@@ -279,15 +279,15 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--shapes", default=",".join(SHAPES))
     ap.add_argument(
-        "--pages", default="16,64", help="KV block sizes; vLLM's CUDA default is 16"
+        "--pages", default="16,64", help="KV block sizes; vLLM's default is 64"
     )
     ap.add_argument("--rounds", type=int, default=3)
     ap.add_argument("--no-flashinfer", action="store_true")
-    ap.add_argument("--quick", action="store_true", help="hd128, page 16 only")
+    ap.add_argument("--quick", action="store_true", help="hd128, page 64 only")
     ap.add_argument("--out", default=None)
     args = ap.parse_args()
     if args.quick:
-        args.shapes, args.pages = "hd128", "16"
+        args.shapes, args.pages = "hd128", "64"
 
     torch.set_default_device("cuda")
     meta = metadata()

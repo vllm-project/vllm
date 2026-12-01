@@ -958,8 +958,14 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
                     self.aot_schedule = False
                     aot_schedule = False
 
-        # 0 means use FA3's heuristics, not CG compatible
-        max_num_splits = self.prefill_num_splits if max_query_len > 1 else 0
+        # 0 lets FA pick num_splits (not CG compatible). The smaller FA2 tile
+        # is slower on decode-like rows, so only use it when every row fills
+        # one 64-row M tile.
+        max_num_splits = 0
+        if self.prefill_num_splits and max_query_len >= 64:
+            query_lens = common_attn_metadata.query_start_loc_cpu[: num_reqs + 1].diff()
+            if int(query_lens.min()) >= 64:
+                max_num_splits = self.prefill_num_splits
         if (
             self.use_full_cuda_graph
             and self.max_cudagraph_size is not None
