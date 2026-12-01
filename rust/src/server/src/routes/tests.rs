@@ -39,7 +39,7 @@ use vllm_engine_core_client::protocol::logprobs::{
 };
 use vllm_engine_core_client::protocol::lora::LoraRequest;
 use vllm_engine_core_client::protocol::multimodal::{
-    MmField, MmKwargValue, MmKwargsItem, MmModality,
+    MmBatchedField, MmField, MmFieldElem, MmKwargValue, MmKwargsItem, MmModality,
 };
 use vllm_engine_core_client::protocol::output::{
     EngineCoreFinishReason, EngineCoreOutput, EngineCoreOutputs, RequestBatchOutputs, RequestError,
@@ -60,6 +60,7 @@ use vllm_llm::{
     BoxGenerateOutputStream, EngineCoreLlm, GenerateRequest, Llm, LlmFingerprint, LlmInfo,
 };
 use vllm_metrics::METRICS;
+use vllm_mm_cache::{MmCacheConfig, MmProcessorShmCache};
 use vllm_text::tokenizer::DynTokenizer;
 use vllm_text::{Prompt, TextBackend, TextLlm, TextRequestProcessor};
 use vllm_tokenizer::test_utils::TestTokenizer;
@@ -1151,8 +1152,6 @@ async fn unimplemented_python_routes_return_not_implemented() {
         ("POST", "/v1/messages"),
         ("POST", "/v1/messages/count_tokens"),
         ("POST", "/v1/chat/completions/batch"),
-        ("POST", "/v1/decisions"),
-        ("POST", "/v1/systemone"),
         ("POST", "/scale_elastic_ep"),
         ("POST", "/is_scaling_elastic_ep"),
     ] {
@@ -6710,6 +6709,74 @@ async fn render_chat_mm_cache_keys_keep_uuids_apart_from_content_hashes() {
     assert_eq!(uuid_key, format!("uuid:{content_key}"));
 }
 
+/// Render on the engine-backed server returns tensors even with the shm
+/// processor cache: its handles are only readable by the engine's workers,
+/// and nothing would consume them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn render_chat_bypasses_shm_processor_cache() {
+    use base64::Engine as _;
+
+    let cache = Arc::new(
+        MmProcessorShmCache::create(MmCacheConfig {
+            shm_name: MmCacheConfig::unique_shm_name(),
+            data_buffer_size: 64 << 20,
+            max_object_size: 16 << 20,
+        })
+        .expect("create shm cache"),
+    );
+    cache.set_n_readers(1);
+    let state_cache = cache.clone();
+    let (state, engine_task) = test_admin_state_with_backend_and_engine_script(
+        default_ready_response(),
+        Arc::new(FakeChatBackend::with_multimodal_model_info(
+            qwen_multimodal_model_info(),
+        )),
+        move |mut state| {
+            state.chat = state.chat.with_mm_processor_cache(Some(state_cache));
+            state
+        },
+        |_, _| boxed_test_future(async {}),
+    )
+    .await;
+    let mut app = build_router_with_gates(
+        state,
+        RouteGates {
+            scale_out: true,
+            ..RouteGates::default()
+        },
+    );
+
+    let (status, rendered) = post_json(
+        &mut app,
+        "/v1/chat/completions/render",
+        json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "describe "},
+                {"type": "image_url", "image_url": {"url": TINY_PNG_DATA_URI}, "uuid": "image-1"}
+            ]}],
+            "max_completion_tokens": 8
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{rendered}");
+    let kwargs_data = rendered["features"]["kwargs_data"]["image"][0]
+        .as_str()
+        .expect("kwargs_data string");
+    let item = crate::mm_wire::decode_kwargs(
+        &base64::engine::general_purpose::STANDARD.decode(kwargs_data).expect("base64"),
+    )
+    .expect("decode kwargs");
+    assert!(item.contains_key("pixel_values"), "{:?}", item.keys());
+    assert_eq!(
+        cache.cached_len(),
+        0,
+        "render must not put into the shm cache"
+    );
+    engine_task.await.expect("mock engine task");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn non_stream_chat_rejects_when_image_count_exceeds_limit_mm_per_prompt() {
@@ -7832,6 +7899,211 @@ async fn health_endpoint_returns_503_after_engine_core_dead_sentinel() {
         Some(vllm_engine_core_client::Error::EngineCoreDead)
     ));
 
+    engine_task.await.expect("mock engine task");
+}
+
+/// The status and JSON body of a `/health_generate` call; `None` for an empty
+/// body.
+async fn health_generate(
+    app: &axum::Router,
+    query: &str,
+) -> (StatusCode, Option<serde_json::Value>) {
+    let response = app
+        .clone()
+        .call(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/health_generate{query}"))
+                .body(Body::empty())
+                .expect("build request"),
+        )
+        .await
+        .expect("call app");
+    let status = response.status();
+    let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+    let body = (!body.is_empty()).then(|| serde_json::from_slice(&body).expect("json body"));
+    (status, body)
+}
+
+/// Receive one `check_health_generate` utility call and return its call ID.
+async fn recv_health_generate_call(dealer: &mut DealerSocket) -> u64 {
+    let utility = recv_engine_message(dealer).await;
+    let payload = decode_value(&utility[1]).expect("decode utility payload");
+    let array = payload.as_array().expect("utility payload array");
+    assert_eq!(array[2], Value::from("check_health_generate"));
+    assert_eq!(array[3], Value::Array(vec![]));
+    array[1].as_u64().expect("call id")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn health_generate_returns_ok_when_the_engine_can_run_the_model() {
+    let (app, engine_task) = test_admin_app_with_engine_script(|dealer, push| {
+        boxed_test_future(async move {
+            for state in ["ok", "busy"] {
+                let call_id = recv_health_generate_call(dealer).await;
+                send_outputs(push, utility_outputs(call_id, utility_result_value(state))).await;
+            }
+        })
+    })
+    .await;
+
+    for _ in 0..2 {
+        assert_eq!(health_generate(&app, "").await, (StatusCode::OK, None));
+    }
+    engine_task.await.expect("mock engine task");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn health_generate_reports_a_sleeping_engine() {
+    let (app, engine_task) = test_admin_app_with_engine_script(|dealer, push| {
+        boxed_test_future(async move {
+            let call_id = recv_health_generate_call(dealer).await;
+            send_outputs(
+                push,
+                utility_outputs(call_id, utility_result_value("sleeping")),
+            )
+            .await;
+        })
+    })
+    .await;
+
+    assert_eq!(
+        health_generate(&app, "").await,
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some(json!({
+                "status": "not_ready",
+                "reason": "sleeping",
+                "message": "Engine is sleeping or paused (engine ranks: [0])",
+                "engine_ranks": [0],
+            }))
+        )
+    );
+    engine_task.await.expect("mock engine task");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn health_generate_reports_a_failed_probe() {
+    let (app, engine_task) = test_admin_app_with_engine_script(|dealer, push| {
+        boxed_test_future(async move {
+            let call_id = recv_health_generate_call(dealer).await;
+            let output = UtilityCallOutput {
+                output: UtilityOutput {
+                    call_id: call_id.into(),
+                    failure_message: Some("Forward probe failed on worker 0".to_owned()),
+                    result: None,
+                },
+                ..Default::default()
+            };
+            send_outputs(push, output.into()).await;
+        })
+    })
+    .await;
+
+    let (status, body) = health_generate(&app, "").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let body = body.expect("json body");
+    assert_eq!(body["reason"], "probe_failed");
+    assert_eq!(body["message"], "Health check failed (engine ranks: [0])");
+    assert_eq!(body["engine_ranks"], json!([0]));
+    let error = body["error"].as_str().expect("error string");
+    assert!(
+        error.contains("Forward probe failed on worker 0"),
+        "{error}"
+    );
+    engine_task.await.expect("mock engine task");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn health_generate_reports_a_probe_timeout() {
+    let (app, engine_task) = test_admin_app_with_engine_script(|dealer, _push| {
+        boxed_test_future(async move {
+            // Never answered.
+            recv_health_generate_call(dealer).await;
+        })
+    })
+    .await;
+
+    assert_eq!(
+        health_generate(&app, "?timeout_s=0.05").await,
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some(json!({
+                "status": "not_ready",
+                "reason": "probe_timeout",
+                "message": "Health check timed out after 0.05s (engine ranks: [0])",
+                "engine_ranks": [0],
+                "timeout_s": 0.05,
+            }))
+        )
+    );
+    engine_task.await.expect("mock engine task");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn health_generate_rejects_a_non_positive_timeout() {
+    let (app, engine_task) =
+        test_admin_app_with_engine_script(|_dealer, _push| boxed_test_future(async move {})).await;
+
+    for timeout in ["0", "-1", "nan"] {
+        let (status, body) = health_generate(&app, &format!("?timeout_s={timeout}")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{timeout}");
+        assert_eq!(
+            body.expect("json body")["error"]["param"],
+            "query.timeout_s",
+            "{timeout}"
+        );
+    }
+    engine_task.await.expect("mock engine task");
+}
+
+#[tokio::test]
+async fn render_server_health_generate_is_ready_and_validates_its_query() {
+    let app = test_render_app();
+    assert_eq!(
+        health_generate(&app, "?timeout_s=1").await,
+        (StatusCode::OK, None)
+    );
+    let (status, body) = health_generate(&app, "?timeout_s=0").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body.expect("json body")["error"]["param"],
+        "query.timeout_s"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn health_generate_reports_a_dead_engine() {
+    let (app, state, engine_task) = test_health_app_with_engine_script(|push| {
+        boxed_test_future(async move {
+            push.send(ZmqMessage::from(ENGINE_CORE_DEAD_SENTINEL.to_vec()))
+                .await
+                .expect("send sentinel");
+        })
+    })
+    .await;
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while state.engine_core_client().is_healthy() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("wait for unhealthy client");
+
+    assert_eq!(
+        health_generate(&app, "").await,
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some(json!({"status": "not_ready", "reason": "engine_dead"}))
+        )
+    );
     engine_task.await.expect("mock engine task");
 }
 
@@ -11605,6 +11877,105 @@ async fn reset_mm_cache_route_sends_expected_utility_call() {
     engine_task.await.expect("mock engine task");
 }
 
+/// `/reset_mm_cache` must also clear the frontend-side (P0) shm cache, so
+/// both sides of the cache stay in sync.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn reset_mm_cache_route_clears_shm_processor_cache() {
+    use llm_multimodal::{Modality, PromptReplacement};
+
+    let cache = Arc::new(
+        MmProcessorShmCache::create(MmCacheConfig {
+            shm_name: MmCacheConfig::unique_shm_name(),
+            data_buffer_size: 1 << 20,
+            max_object_size: 1 << 17,
+        })
+        .expect("create shm cache"),
+    );
+    cache.set_n_readers(1);
+    let item: MmKwargsItem = [(
+        "image_grid_thw".to_string(),
+        MmFieldElem {
+            data: Some(MmKwargValue::List(vec![
+                MmKwargValue::Int(1),
+                MmKwargValue::Int(2),
+                MmKwargValue::Int(3),
+            ])),
+            field: MmField::Batched(MmBatchedField { keep_on_cpu: false }),
+        },
+    )]
+    .into_iter()
+    .collect();
+    let replacement = Arc::new(PromptReplacement::repeated(
+        Modality::Image,
+        "<image>",
+        1,
+        2,
+    ));
+    let cached_replacement = Arc::downgrade(&replacement);
+    let (stored, _) = cache.put_or_inline(
+        "mm-hash-0",
+        (item, replacement),
+        std::num::NonZeroUsize::MIN,
+    );
+    assert!(
+        stored.contains_key("address"),
+        "item should be stored in shm"
+    );
+    assert!(cache.is_cached("mm-hash-0"));
+
+    let state_cache = cache.clone();
+    let (state, engine_task) = test_admin_state_with_backend_and_engine_script(
+        default_ready_response(),
+        Arc::new(FakeChatBackend::new()),
+        move |mut state| {
+            state.chat = state.chat.with_mm_processor_cache(Some(state_cache));
+            state
+        },
+        |dealer, push| {
+            boxed_test_future(async move {
+                let utility = recv_engine_message(dealer).await;
+                assert_eq!(utility[0].as_ref(), &[0x03]);
+
+                let payload = decode_value(&utility[1]).expect("decode utility payload");
+                let array = payload.as_array().expect("utility payload array");
+                let call_id = array[1].as_u64().expect("call id");
+
+                assert_eq!(array[2], Value::from("reset_mm_cache"));
+                assert_eq!(array[3], Value::Array(Vec::new()));
+
+                send_outputs(push, utility_outputs(call_id, utility_none_result())).await;
+            })
+        },
+    )
+    .await;
+    let mut app = build_router_with_gates(
+        state,
+        RouteGates {
+            dev_mode: true,
+            ..RouteGates::default()
+        },
+    );
+
+    let response = app
+        .call(
+            Request::builder()
+                .method("POST")
+                .uri("/reset_mm_cache")
+                .body(Body::empty())
+                .expect("build request"),
+        )
+        .await
+        .expect("call app");
+
+    let status = response.status();
+    let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert!(!cache.is_cached("mm-hash-0"), "shm cache should be cleared");
+    assert!(cached_replacement.upgrade().is_none());
+    engine_task.await.expect("mock engine task");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn reset_encoder_cache_route_sends_expected_utility_call() {
@@ -12785,6 +13156,16 @@ impl Llm for UnavailableLlm {
         self.readiness.subscribe()
     }
 
+    async fn check_health_generate(
+        &self,
+        _timeout: std::time::Duration,
+    ) -> Result<(), vllm_llm::NotReady> {
+        Err(vllm_llm::NotReady::ProbeFailed {
+            engine_ranks: vec![0],
+            error: "no engine can take the request".to_string(),
+        })
+    }
+
     async fn generate_n(
         &self,
         _request: GenerateRequest,
@@ -12812,14 +13193,14 @@ fn test_llm_info() -> LlmInfo {
         supports_lora: true,
         allow_missing_mm_embeddings: false,
         vllm_version: "test".to_string(),
-        fingerprint: LlmFingerprint {
+        fingerprint: Some(LlmFingerprint {
             vllm_version: "test".to_string(),
             config_hash: None,
             tensor_parallel_size: 1,
             pipeline_parallel_size: 1,
             data_parallel_size: 1,
             enable_expert_parallel: false,
-        },
+        }),
     }
 }
 
@@ -12856,6 +13237,13 @@ impl Llm for StreamErrorLlm {
 
     fn subscribe_readiness(&self) -> tokio::sync::watch::Receiver<bool> {
         self.health.subscribe()
+    }
+
+    async fn check_health_generate(
+        &self,
+        _timeout: std::time::Duration,
+    ) -> Result<(), vllm_llm::NotReady> {
+        Ok(())
     }
 
     async fn generate_n(
@@ -13031,6 +13419,12 @@ async fn llm_without_engine_core_serves_generation_routes_only() {
         .await
         .expect("call app");
     assert_eq!(response.status(), StatusCode::OK);
+
+    // Generation readiness is the `Llm`'s to answer.
+    let (status, body) = health_generate(&app, "").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let body = body.expect("json body");
+    assert_eq!(body["reason"], "probe_failed");
 
     // Generation goes through the `Llm`, and its unavailability maps to 503.
     let (status, body) = post_json(
@@ -14052,12 +14446,13 @@ async fn tokenize_allows_prompts_at_or_above_max_model_len() {
     assert_eq!(chat_json["max_model_len"], 4);
 }
 
-/// Like Python's `TokenizeParams` check, chat and completions reject a
-/// requested output budget above the context window before submitting. The
-/// mock engine answers the first request, so a submitted one returns 200.
+/// Like Python's `TokenizeParams` check, chat, completions and responses
+/// reject a requested output budget above the context window before
+/// submitting. The mock engine answers the first request, so a submitted one
+/// returns 200.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn chat_and_completions_reject_max_tokens_above_max_model_len() {
+async fn openai_routes_reject_max_tokens_above_max_model_len() {
     let (mut app, _engine_task) = test_app_with_engine_handle().await;
     let max_tokens = DEFAULT_MOCK_MAX_MODEL_LEN + 1;
 
@@ -14083,6 +14478,10 @@ async fn chat_and_completions_reject_max_tokens_above_max_model_len() {
             "/v1/completions",
             json!({"model": "Qwen/Qwen1.5-0.5B-Chat", "prompt": "hello", "max_tokens": max_tokens}),
         ),
+        (
+            "/v1/responses",
+            json!({"model": "Qwen/Qwen1.5-0.5B-Chat", "input": "hello", "max_output_tokens": max_tokens}),
+        ),
     ] {
         let (status, json) = post_json(&mut app, uri, body).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {json}");
@@ -14091,7 +14490,8 @@ async fn chat_and_completions_reject_max_tokens_above_max_model_len() {
     expect_test::expect![[r#"
         {"error":{"message":"max_completion_tokens=1048577 cannot be greater than max_model_len=1048576. Please request fewer output tokens.","type":"BadRequestError","param":"max_completion_tokens","code":400}}
         {"error":{"message":"max_completion_tokens=1048577 cannot be greater than max_model_len=1048576. Please request fewer output tokens.","type":"BadRequestError","param":"max_completion_tokens","code":400}}
-        {"error":{"message":"max_tokens=1048577 cannot be greater than max_model_len=1048576. Please request fewer output tokens.","type":"BadRequestError","param":"max_tokens","code":400}}"#]].assert_eq(&errors.join("\n"));
+        {"error":{"message":"max_tokens=1048577 cannot be greater than max_model_len=1048576. Please request fewer output tokens.","type":"BadRequestError","param":"max_tokens","code":400}}
+        {"error":{"message":"max_output_tokens=1048577 cannot be greater than max_model_len=1048576. Please request fewer output tokens.","type":"BadRequestError","param":"max_output_tokens","code":400}}"#]].assert_eq(&errors.join("\n"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -15899,6 +16299,81 @@ async fn n_is_checked_like_python_sampling_params() {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{uri} {body}");
         assert_eq!(json["error"]["message"], expected_message, "{uri} {body}");
     }
+}
+
+/// Like Python's `VLLM_MAX_COMPLETION_PROMPTS` check, a completions batch of more
+/// prompts than the server allows is a 400 before anything is submitted. A
+/// single prompt, a flat token-ID list included, is never counted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn completions_prompt_batch_follows_max_completion_prompts_option() {
+    // Each mock engine answers one request; a bounded wait turns a batch that
+    // reaches it by mistake into a failure instead of a hang.
+    async fn post(
+        app: &mut axum::Router,
+        uri: &str,
+        prompt: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
+        let body = json!({"model": "Qwen/Qwen1.5-0.5B-Chat", "prompt": prompt});
+        tokio::time::timeout(Duration::from_secs(10), post_json(app, uri, body))
+            .await
+            .expect("the request completes")
+    }
+    async fn app_with_limit(max_completion_prompts: i64) -> (axum::Router, MockEngineTask) {
+        let (chat, engine_task) = test_models_with_engine_outputs_and_backend(
+            format!("engine-openai-max-completion-prompts-{max_completion_prompts}").into_bytes(),
+            default_stream_output_specs(),
+            Arc::new(FakeChatBackend::new()),
+        )
+        .await;
+        let app = build_router(Arc::new(
+            AppState::new(vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()], chat)
+                .with_api_server_options(ApiServerOptions {
+                    max_completion_prompts,
+                    enable_scale_out: true,
+                    ..Default::default()
+                }),
+        ));
+        (app, engine_task)
+    }
+
+    let (mut app, _engine_task) = test_app().await;
+    let (status, json) = post(&mut app, "/v1/completions", json!(vec!["hi"; 1025])).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+    expect_test::expect![[r#"{"error":{"message":"prompt list length 1025 exceeds the maximum allowed count of 1024. To increase this limit, set the VLLM_MAX_COMPLETION_PROMPTS environment variable.","type":"BadRequestError","param":"prompt","code":400}}"#]].assert_eq(&json.to_string());
+
+    let (mut app, _engine_task) = app_with_limit(1).await;
+    for prompt in [json!(["hello", "world"]), json!([[104, 105], [33]])] {
+        let (status, json) = post(&mut app, "/v1/completions", prompt.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{prompt}");
+        assert_eq!(json["error"]["param"], "prompt", "{prompt}");
+        assert_eq!(
+            json["error"]["message"],
+            "prompt list length 2 exceeds the maximum allowed count of 1. To increase this \
+             limit, set the VLLM_MAX_COMPLETION_PROMPTS environment variable.",
+            "{prompt}"
+        );
+    }
+    // Render leaves the bound to `/v1/completions`, which fans the prompts out
+    // to the engine; each rendered request carries one prompt.
+    let (status, json) = post(
+        &mut app,
+        "/v1/completions/render",
+        json!(["hello", "world"]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json.as_array().map(Vec::len), Some(2), "{json}");
+    // A batch at the limit is served.
+    let (status, json) = post(&mut app, "/v1/completions", json!(["hello"])).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+
+    // Like Python, a limit of 0 rejects every batch but no single prompt.
+    let (mut app, _engine_task) = app_with_limit(0).await;
+    let (status, json) = post(&mut app, "/v1/completions", json!(["hello"])).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+    let (status, json) = post(&mut app, "/v1/completions", json!([104, 105, 33])).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
