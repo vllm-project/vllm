@@ -275,6 +275,7 @@ multimodal_features = [
             "is_embed": None,
         },
         "mm_hash": "processor-hash",
+        "is_metadata_only": False,
     }
 ]
 multimodal_request_wire = [

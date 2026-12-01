@@ -6661,6 +6661,7 @@ async fn generate_accepts_metadata_only_features_with_ec_transfer_params() {
                 features[0].mm_position.offset as u64,
                 placeholder["offset"].as_u64().unwrap()
             );
+            assert!(features[0].is_metadata_only);
             let data = features[0].data.as_ref().expect("feature data");
             assert_eq!(data.keys().collect::<Vec<_>>(), ["image_grid_thw"]);
             let extra_args = request

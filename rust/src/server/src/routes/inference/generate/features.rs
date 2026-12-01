@@ -200,6 +200,7 @@ impl MultiModalFeatures {
                         "features.kwargs_data or mm_metadata items must be set; cache-only multimodal features are not supported."
                     );
                 }
+                let is_metadata_only = kwargs.is_none();
                 let mut data = kwargs
                     .map(|item| decode_kwargs(&item, "kwargs_data"))
                     .transpose()?
@@ -228,6 +229,7 @@ impl MultiModalFeatures {
                         length: placeholder.length,
                         is_embed,
                     },
+                    is_metadata_only,
                 });
             }
         }
@@ -340,6 +342,7 @@ mod tests {
                 length,
                 is_embed: is_embed.map(|mask| WireTensor::from_bool(vec![length], mask).unwrap()),
             },
+            is_metadata_only: false,
         }
     }
 
@@ -466,6 +469,7 @@ mod tests {
         let rebuilt = decoded.into_prepared().unwrap();
         let mut expected = prepared;
         expected[0].data.as_mut().unwrap().remove("pixel_values");
+        expected[0].is_metadata_only = true;
         assert_eq!(rebuilt, expected);
     }
 
@@ -541,6 +545,22 @@ mod tests {
         assert_eq!(response.error.param.as_deref(), Some("features"));
         assert!(response.error.message.contains("kwargs_refs"), "{error:?}");
         assert!(with_refs(serde_json::Value::Null).is_ok());
+    }
+
+    /// Only the item without kwargs tells the engine that its data cannot be
+    /// encoded, as Python's `metadata_only_indices` does.
+    #[test]
+    fn only_items_without_kwargs_are_marked_metadata_only() {
+        let prepared = vec![
+            metadata_feature(MmModality::Image, 1, true),
+            metadata_feature(MmModality::Image, 4, true),
+        ];
+        let mut features = MultiModalFeatures::from_prepared(prepared, MmPayload::Tensors).unwrap();
+        features.kwargs_data.as_mut().unwrap().get_mut(&MmModality::Image).unwrap()[1] = None;
+
+        let rebuilt = features.into_prepared().unwrap();
+        let flags = rebuilt.iter().map(|feature| feature.is_metadata_only).collect::<Vec<_>>();
+        assert_eq!(flags, [false, true]);
     }
 
     #[test]

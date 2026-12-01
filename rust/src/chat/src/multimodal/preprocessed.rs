@@ -216,6 +216,7 @@ mod tests {
                 is_embed: None,
             },
             mm_hash: Some("processor-hash".to_owned()),
+            is_metadata_only: false,
         }
     }
 

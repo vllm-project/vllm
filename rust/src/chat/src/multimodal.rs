@@ -1285,6 +1285,7 @@ impl MultimodalModelInfo {
                     identifier: item.mm_hash.clone(),
                     mm_position: range,
                     mm_hash: Some(item.mm_hash),
+                    is_metadata_only: false,
                 });
             }
         }

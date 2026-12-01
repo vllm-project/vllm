@@ -1292,6 +1292,7 @@ mod tests {
                 is_embed: None,
             },
             mm_hash: None,
+            is_metadata_only: false,
         };
         let features = vec![
             feature(MmModality::Image, 8, 2),
@@ -1342,6 +1343,7 @@ mod tests {
                 is_embed: Some(WireTensor::from_bool(vec![4], mask.clone()).unwrap()),
             },
             mm_hash: None,
+            is_metadata_only: false,
         }];
 
         let info = extract_mm_response_info(Some(&features)).expect("metadata");

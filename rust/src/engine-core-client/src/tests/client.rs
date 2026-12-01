@@ -223,6 +223,7 @@ fn sample_multimodal_request() -> EngineCoreRequest {
                 is_embed: None,
             },
             mm_hash: Some("processor-hash".to_string()),
+            is_metadata_only: false,
         }]),
         sampling_params: None,
         pooling_params: None,
