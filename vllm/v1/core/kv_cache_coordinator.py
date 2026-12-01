@@ -8,6 +8,7 @@ from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
+    ExternalComputedBlocks,
     KVCacheBlock,
     partial_hash_hits_enabled,
 )
@@ -154,6 +155,7 @@ class KVCacheCoordinator(ABC):
         num_tokens_main_model: int,
         apply_admission_cap: bool = False,
         prefill_end: int = 0,
+        external_computed_blocks: ExternalComputedBlocks | None = None,
     ) -> int:
         """Get the number of device blocks needed to be allocated for the request.
 
@@ -180,6 +182,8 @@ class KVCacheCoordinator(ABC):
                 retention Mamba reserves a prefill checkpoint only on the chunk
                 reaching it; under dense retention every chunk publishes a
                 state, so it is ignored (0).
+            external_computed_blocks: Optional per-group plan for the external
+                range (see `ExternalComputedBlocks`).
 
         Returns:
             The number of blocks to allocate.
@@ -189,6 +193,27 @@ class KVCacheCoordinator(ABC):
         if self.retention_interval != 0:
             prefill_end = 0
         for i, manager in enumerate(self.single_type_managers):
+            plan = external_computed_blocks[i] if external_computed_blocks else None
+            if plan is not None:
+                # The group's estimate counts every external position as a
+                # new block (Mamba caps it at its one boundary block). Each
+                # adopted resident block replaces one of them, and counts
+                # only if touching it takes it out of the free queue.
+                num_new = manager.get_num_blocks_to_allocate(
+                    request_id,
+                    num_tokens,
+                    new_computed_blocks[i],
+                    total_computed_tokens,
+                    num_local_computed_tokens,
+                    num_tokens_main_model,
+                    apply_admission_cap=apply_admission_cap,
+                    prefill_end=prefill_end,
+                )
+                adopted = [b for b in plan if b is not None and not b.is_null]
+                num_blocks_to_allocate += max(num_new - len(adopted), 0) + sum(
+                    b.ref_cnt == 0 for b in adopted
+                )
+                continue
             if isinstance(manager, CrossAttentionManager):
                 # For cross-attention, we issue a single static allocation
                 # of blocks based on the number of encoder input tokens.
@@ -229,6 +254,7 @@ class KVCacheCoordinator(ABC):
         num_external_computed_tokens: int,
         num_tokens_main_model: int,
         skip_zeroing_group_ids: tuple[int, ...] = (),
+        external_computed_blocks: ExternalComputedBlocks | None = None,
     ) -> None:
         """Add the new computed blocks to the request. Optionally allocate new
             blocks for external computed tokens (if any).
@@ -242,6 +268,9 @@ class KVCacheCoordinator(ABC):
             num_tokens_main_model: The target-token end of this step.
             skip_zeroing_group_ids: Groups whose external-token blocks are
                 written by an async load and must not be zeroed.
+            external_computed_blocks: Optional per-group plan for the external
+                range. A planned group adopts its resident blocks there and
+                allocates new blocks only where the plan says so.
 
         """
         # A running request is already tracked in num_cached_block and won't
@@ -264,8 +293,29 @@ class KVCacheCoordinator(ABC):
                 num_local_computed_tokens,
                 num_external_computed_tokens,
             )
+        if external_computed_blocks is not None:
+            # Adopted resident blocks of the external range are touched in the
+            # same first phase, before any group allocates.
+            assert num_external_computed_tokens > 0
+            for manager, plan in zip(
+                self.single_type_managers, external_computed_blocks, strict=True
+            ):
+                if plan is not None:
+                    manager.block_pool.touch(
+                        [b for b in plan if b is not None and not b.is_null]
+                    )
         if num_external_computed_tokens > 0:
             for i, manager in enumerate(self.single_type_managers):
+                if external_computed_blocks is not None and (
+                    (plan := external_computed_blocks[i]) is not None
+                ):
+                    manager.adopt_external_computed_blocks(
+                        request_id,
+                        num_local_computed_tokens,
+                        plan,
+                        record_for_zeroing=i not in skip_zeroing_group_ids,
+                    )
+                    continue
                 manager.allocate_external_computed_blocks(
                     request_id,
                     num_local_computed_tokens,
@@ -429,6 +479,7 @@ class KVCacheCoordinator(ABC):
         block_hashes: list[BlockHash],
         max_cache_hit_length: int,
         num_request_tokens: int | None = None,
+        block_pool: BlockPool | None = None,
     ) -> tuple[tuple[list[KVCacheBlock], ...], int, int]:
         """Returns the per-group hit blocks, the hit length, and the number of
         `num_uncached_common_prefix_tokens` (a shared prefix that a
@@ -438,6 +489,10 @@ class KVCacheCoordinator(ABC):
         `block_hashes`. `None` means `max_cache_hit_length + 1`, which is
         at most the request length: an underestimate only asks for more blocks,
         while an overestimate could skip blocks a draft reads.
+
+        `block_pool` replaces the managers' pool as the source of cached
+        blocks, e.g. a view over several tiers. Only its `get_cached_block`,
+        `null_block` and `hash_block_size` are used.
         """
         pass
 
@@ -485,6 +540,7 @@ class KVCacheCoordinatorNoPrefixCache(KVCacheCoordinator):
         block_hashes: list[BlockHash],
         max_cache_hit_length: int,
         num_request_tokens: int | None = None,
+        block_pool: BlockPool | None = None,
     ) -> tuple[tuple[list[KVCacheBlock], ...], int, int]:
         blocks: tuple[list[KVCacheBlock], ...] = tuple(
             [] for _ in range(self.num_single_type_manager)
@@ -541,12 +597,13 @@ class UnitaryKVCacheCoordinator(KVCacheCoordinator):
         block_hashes: list[BlockHash],
         max_cache_hit_length: int,
         num_request_tokens: int | None = None,
+        block_pool: BlockPool | None = None,
     ) -> tuple[tuple[list[KVCacheBlock], ...], int, int]:
         hit_blocks, hit_length = self.single_type_managers[0].find_longest_cache_hit(
             block_hashes=block_hashes,
             max_length=max_cache_hit_length,
             kv_cache_group_ids=[0],
-            block_pool=self.block_pool,
+            block_pool=block_pool if block_pool is not None else self.block_pool,
             block_size=self.group_block_size,
             manager_config=self.manager_config,
             alignment_tokens=self.block_size,
@@ -692,6 +749,7 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         block_hashes: list[BlockHash],
         max_cache_hit_length: int,
         num_request_tokens: int | None = None,
+        block_pool: BlockPool | None = None,
     ) -> tuple[tuple[list[KVCacheBlock], ...], int, int]:
         """Find the longest cache hit using an iterative fixed-point algorithm.
 
@@ -704,6 +762,8 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
             block_hashes: The block hashes of the request.
             max_cache_hit_length: The maximum length of the cache hit.
             num_request_tokens: The request length; see the base class.
+            block_pool: Optional source of cached blocks replacing the
+                managers' pool; see the base class.
 
         Returns:
             A tuple containing:
@@ -746,7 +806,9 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
                     block_hashes=block_hashes,
                     max_length=curr_hit_length,
                     kv_cache_group_ids=group_ids,
-                    block_pool=self.single_type_managers[first_group_id].block_pool,
+                    block_pool=block_pool
+                    if block_pool is not None
+                    else self.single_type_managers[first_group_id].block_pool,
                     block_size=block_size,
                     manager_config=manager_config,
                     alignment_tokens=self._cache_hit_alignment_tokens,

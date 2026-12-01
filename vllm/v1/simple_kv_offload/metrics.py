@@ -24,6 +24,7 @@ class MetricName:
 
     SAVE_OUTCOMES = "vllm:simple_kv_offload_save_outcomes_total"
     LOAD_BLOCKS = "vllm:simple_kv_offload_load_blocks_total"
+    JOINT_HIT_BLOCKS = "vllm:simple_kv_offload_joint_hit_blocks_total"
     USED_BLOCKS = "vllm:simple_kv_offload_used_blocks"
     PENDING_STORE_BLOCKS = "vllm:simple_kv_offload_pending_store_blocks"
     INFO = "vllm:simple_kv_offload_info"
@@ -200,6 +201,16 @@ class SimpleCPUOffloadPromMetrics(KVConnectorPromMetrics):
             ),
             labelnames=self._labelnames,
         )
+        self._counter_joint_hit_blocks = self._counter_cls(
+            name="vllm:simple_kv_offload_joint_hit_blocks_total",
+            documentation=(
+                "Blocks of joint GPU+CPU prefix hits beyond the local prefix, "
+                "counted when the hit is allocated. tier=gpu blocks are "
+                "adopted in place, tier=cpu blocks are loaded; kind is "
+                "attention (full-attention KV) or recurrent (Mamba state)."
+            ),
+            labelnames=self._labelnames + ["tier", "kind"],
+        )
         self._gauge_used_blocks = self._gauge_cls(
             name="vllm:simple_kv_offload_used_blocks",
             documentation=(
@@ -237,6 +248,7 @@ class SimpleCPUOffloadPromMetrics(KVConnectorPromMetrics):
         self._defs: dict[str, PromMetricT] = {
             MetricName.SAVE_OUTCOMES: self._counter_save_outcomes,
             MetricName.LOAD_BLOCKS: self._counter_load_blocks,
+            MetricName.JOINT_HIT_BLOCKS: self._counter_joint_hit_blocks,
             MetricName.USED_BLOCKS: self._gauge_used_blocks,
             MetricName.PENDING_STORE_BLOCKS: self._gauge_pending_store_blocks,
             MetricName.INFO: self._gauge_info,
@@ -244,6 +256,7 @@ class SimpleCPUOffloadPromMetrics(KVConnectorPromMetrics):
         self._num_label_values: dict[str, int] = {
             MetricName.SAVE_OUTCOMES: 1,
             MetricName.LOAD_BLOCKS: 0,
+            MetricName.JOINT_HIT_BLOCKS: 2,
             MetricName.USED_BLOCKS: 0,
             MetricName.PENDING_STORE_BLOCKS: 0,
             MetricName.INFO: len(INFO_LABELS),

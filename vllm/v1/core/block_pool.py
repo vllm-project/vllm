@@ -244,11 +244,42 @@ class BlockPool:
         )
 
         new_block_hashes = block_hashes[num_cached_blocks:]
+        # Appended per block below: much cheaper than packing the group id each time.
+        group_suffix = make_block_hash_with_group_id(BlockHash(b""), kv_cache_group_id)
+        # A KV connector hit can adopt blocks inside its external range that
+        # are already cached under exactly their own key (see
+        # `ExternalComputedBlocks`). They were published when first cached:
+        # cache only the runs between them.
+        adopted = [
+            i
+            for i, blk in enumerate(new_full_blocks)
+            if blk.block_hash is not None
+            and blk.block_hash
+            == BlockHashWithGroupId(new_block_hashes[i] + group_suffix)
+        ]
+        if adopted:
+            start = num_cached_blocks
+            for i in [*adopted, num_full_blocks - num_cached_blocks]:
+                end = num_cached_blocks + i
+                if end > start:
+                    self.cache_full_blocks(
+                        request,
+                        blocks,
+                        start,
+                        end,
+                        block_size,
+                        kv_cache_group_id,
+                        None
+                        if block_mask is None
+                        else block_mask[
+                            start - num_cached_blocks : end - num_cached_blocks
+                        ],
+                    )
+                start = end + 1
+            return
         new_hashes: list[ExternalBlockHash] | None = (
             [] if self.enable_kv_cache_events else None
         )
-        # Appended per block below: much cheaper than packing the group id each time.
-        group_suffix = make_block_hash_with_group_id(BlockHash(b""), kv_cache_group_id)
         for i, blk in enumerate(new_full_blocks):
             # Some blocks may be null or masked out when enabling sparse attention
             # like sliding window attention, or Mamba models with prefix caching.

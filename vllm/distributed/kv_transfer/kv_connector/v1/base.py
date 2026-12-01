@@ -68,6 +68,7 @@ if TYPE_CHECKING:
     from vllm.forward_context import ForwardContext
     from vllm.v1.core.block_pool import BlockPool
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
+    from vllm.v1.core.kv_cache_utils import ExternalComputedBlocks
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
 
@@ -565,6 +566,24 @@ class KVConnectorBase_V1(ABC):
 
         """
         return
+
+    def get_external_computed_blocks(
+        self, request: "Request", num_external_tokens: int
+    ) -> "ExternalComputedBlocks | None":
+        """Device-resident blocks the external range of a hit should adopt.
+
+        Called right before the scheduler allocates blocks for a request whose
+        `get_num_new_matched_tokens` returned a positive count, with the number
+        of external tokens the scheduler accepted. A connector whose hit spans
+        blocks already resident in the local device prefix cache as well as
+        blocks it transfers returns a per-group plan (see
+        `ExternalComputedBlocks`): the resident blocks are adopted by the
+        request instead of being reallocated and transferred. The connector
+        must keep them from being evicted until this call.
+
+        Returns None (the default) to allocate new blocks for the whole range.
+        """
+        return None
 
     def get_loaded_kv_cache_group_ids(self, request: "Request") -> tuple[int, ...]:
         """KV cache groups restored by this connector's load for `request`.
