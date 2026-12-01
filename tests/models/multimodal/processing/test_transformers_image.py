@@ -295,7 +295,7 @@ def test_spliced_prompt_matches_hf_expansion(model_id, prompt):
 
 @pytest.mark.skipif(
     Version(transformers.__version__) < Version("5.23.0"),
-    reason="Earlier versions count with the server's kwargs only",
+    reason="Per-request image processor kwargs need Transformers 5.23",
 )
 def test_image_rows_counted_with_request_kwargs():
     """Each image's rows are counted with the request's processor kwargs, which here

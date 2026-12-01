@@ -936,8 +936,7 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
         self, mm_data: Mapping[str, object], mm_kwargs: Mapping[str, object]
     ) -> list[int] | None:
         """Ask the HF processor how many rows of image data each image produces."""
-        images = mm_data.get("images")
-        if not isinstance(images, Iterable) or not images:
+        if not isinstance(images := mm_data.get("images"), Iterable) or not images:
             return None
         if mm_kwargs:
             Base.check_version("5.23.0", "per-request image processor kwargs")
