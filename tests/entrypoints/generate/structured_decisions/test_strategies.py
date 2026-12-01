@@ -987,50 +987,27 @@ async def test_d3_rejects_instructions(d3):
 
 
 @pytest.fixture
-def gliner2(engine_and_renderer):
-    engine, renderer = engine_and_renderer
-    return GLiNER2DecideStrategy(ReadContext(engine, renderer, None, "auto", {}))
+def gliner2(request):
+    from vllm.renderers import renderer_from_config
 
-
-def test_gliner2_batch_encoding_preserves_label_positions(gliner2):
-    questions = [
-        build_question("q", "choice", "Choose?", {"yes": "Approve", "no": None}, 26),
-        build_question("r", "choice", "?", {"a": None, "b": None}, 26),
-    ]
-    ids, positions = gliner2._encode_questions(
-        "The sky is blue. Email alice@example.com!", questions, None
+    config = ModelConfig(model="fastino/GLiNER2.5-Decide", dtype="float32")
+    renderer = renderer_from_config(VllmConfig(model_config=config))
+    request.addfinalizer(renderer.shutdown)
+    engine = MagicMock(
+        spec=EngineClient,
+        model_config=config,
+        renderer=renderer,
+        input_processor=None,
+        errored=False,
     )
-    pieces = ["(", "[P]", "q: Choose? [DESCRIPTION] yes: Approve", "("]
-    pieces += ["[L]", "yes", "[L]", "no", ")", ")", "[SEP_STRUCT]"]
-    pieces += ["(", "[P]", "r: ?", "(", "[L]", "a", "[L]", "b", ")", ")", "[SEP_TEXT]"]
-    pieces += ["the", "sky", "is", "blue", ".", "email", "alice@example.com", "!"]
-    expected_ids: list[int] = []
-    expected_positions = []
-    for piece in pieces:
-        if piece == "[L]":
-            expected_positions.append(len(expected_ids))
-        expected_ids.extend(gliner2.tokenizer.encode(piece, add_special_tokens=False))
-    assert ids == expected_ids
-    assert positions == expected_positions
-
-
-def test_gliner2_keeps_combining_marks_and_joiners_in_words(gliner2):
-    question = build_question("q", "choice", "", {"yes": None, "no": None}, 26)
-    ids, _ = gliner2._encode_questions(
-        "İstanbul, cafe\u0301 and family\u200dfriend", [question], None
+    online = OnlineRenderer(
+        config,
+        renderer,
+        request_logger=None,
+        chat_template=None,
+        chat_template_content_format="auto",
     )
-    words = ["i\u0307stanbul", ",", "cafe\u0301", "and", "family\u200dfriend", "."]
-    expected = [
-        subword_id
-        for word in words
-        for subword_id in gliner2.tokenizer.encode(word, add_special_tokens=False)
-    ]
-    assert ids[-len(expected) :] == expected
-
-
-@pytest.mark.asyncio
-async def test_gliner2_reads_questions_in_one_classify_request(gliner2):
-    engine = gliner2.context.engine_client
+    strategy = GLiNER2DecideStrategy(ReadContext(engine, online, None, "auto", {}))
     logits = torch.tensor([0.2, 0.5, 0.3, 0.75, 0.25, 0.1, 0.6, 0.3]).log()
 
     async def encode(prompt, params, request_id, **kwargs):
@@ -1039,16 +1016,49 @@ async def test_gliner2_reads_questions_in_one_classify_request(gliner2):
         )
 
     engine.encode.side_effect = encode
-    response = await serving(engine, gliner2).create_decision(
-        StructuredDecisionRequest(**D3_REQUEST)
+    return serving(engine, strategy), engine, renderer.get_tokenizer()
+
+
+@pytest.mark.parametrize("ending", ["!", ""], ids=["punctuated", "unpunctuated"])
+@pytest.mark.asyncio
+async def test_gliner2_reads_questions_in_one_classify_request(gliner2, ending):
+    service, engine, tokenizer = gliner2
+    state = "İstanbul cafe\u0301 a\u200db, alice@example.com" + ending
+    response = await service.create_decision(
+        StructuredDecisionRequest(state=state, questions=D3_REQUEST["questions"])
     )
     assert isinstance(response, StructuredDecisionResponse)
     engine.check_admission.assert_called_once_with(1)
     engine.encode.assert_called_once()
     prompt, params = engine.encode.call_args.args[:2]
     assert params.task == "classify" and params.use_activation is False
-    positions = params.extra_kwargs["label_positions"]
-    assert len(positions) == 8 and positions == sorted(positions)
+    team = (
+        "team: Which team? [DESCRIPTION] billing: payments "
+        "[DESCRIPTION] shipping: deliveries"
+    )
+    pieces = ["(", "[P]", team, "(", "[L]", "billing", "[L]", "shipping", "[L]", "x"]
+    pieces += [")", ")", "[SEP_STRUCT]", "(", "[P]", "urgent: Is it urgent?", "("]
+    pieces += ["[L]", "yes", "[L]", "no", ")", ")", "[SEP_STRUCT]"]
+    pieces += ["(", "[P]", "tone", "(", "[L]", "calm", "[L]", "annoyed"]
+    pieces += ["[L]", "furious", ")", ")", "[SEP_TEXT]"]
+    words = [
+        "i\u0307stanbul",
+        "cafe\u0301",
+        "a\u200db",
+        ",",
+        "alice@example.com",
+        ending or ".",
+    ]
+    ids = [
+        t
+        for piece in pieces + words
+        for t in tokenizer.encode(piece, add_special_tokens=False)
+    ]
+    assert prompt["prompt_token_ids"] == ids
+    label_id = tokenizer.convert_tokens_to_ids("[L]")
+    assert params.extra_kwargs["label_positions"] == [
+        i for i, t in enumerate(ids) if t == label_id
+    ]
     assert response.answers["team"]["probabilities"] == pytest.approx(
         {"billing": 0.2, "shipping": 0.5, "x": 0.3}
     )
@@ -1060,10 +1070,12 @@ async def test_gliner2_reads_questions_in_one_classify_request(gliner2):
 
 @pytest.mark.asyncio
 async def test_gliner2_rejects_chat_options(gliner2):
-    engine = gliner2.context.engine_client
-    response = await serving(engine, gliner2).create_decision(
+    service, engine, _ = gliner2
+    response = await service.create_decision(
         StructuredDecisionRequest(
-            **D3_REQUEST, chat_template_kwargs={"enable_thinking": True}
+            state="x",
+            questions=D3_REQUEST["questions"],
+            chat_template_kwargs={"enable_thinking": True},
         )
     )
     assert isinstance(response, ErrorResponse)
