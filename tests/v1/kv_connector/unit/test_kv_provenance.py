@@ -46,7 +46,12 @@ class TaggedKVConnector(MockKVConnector):
         return params.get(name, {}) if name else params
 
     def get_kv_provenance(self, request: Request) -> KVProvenance | None:
-        tag = self._params(request).get("provenance")
+        params = self._params(request)
+        sampling_params = request.sampling_params
+        seed = params.get("reject_seed")
+        if seed is not None and sampling_params and sampling_params.seed == seed:
+            raise RuntimeError("the connector rejects the request")
+        tag = params.get("provenance")
         return None if tag is None else KVProvenance(tag)
 
     def get_num_new_matched_tokens(
@@ -205,9 +210,13 @@ def test_multi_connector_keys_a_request_under_every_declared_provenance():
         assert num_hits(params) == 0
     assert num_hits({"a": a, "b": b}) == NUM_LOADED_TOKENS
 
-    # A lone tag passes through; two or more are keyed as a sorted json list.
-    assert _make_request(scheduler, {"b": b}).kv_provenance == "tb"
+    # The declared tags are keyed as one sorted json list, so a lone tag that
+    # spells another set of tags does not share that set's blocks.
+    assert _make_request(scheduler, {"a": a, "b": a}).kv_provenance == '["ta"]'
     assert _make_request(scheduler, {"a": a, "b": b}).kv_provenance == '["ta", "tb"]'
+    lone = {"provenance": '["tc", "td"]', "num_tokens": NUM_LOADED_TOKENS}
+    assert num_hits({"a": lone}) == NUM_LOADED_TOKENS
+    assert num_hits({"a": {"provenance": "tc"}, "b": {"provenance": "td"}}) == 0
 
 
 @pytest.mark.cpu_test
@@ -249,11 +258,18 @@ def test_llm_native_request_misses_kv_loaded_under_a_provenance(monkeypatch):
     loaded = {"num_tokens": NUM_LOADED_TOKENS, "provenance": "translated:a"}
     assert num_cached_tokens(loaded) == NUM_LOADED_TOKENS
     assert num_cached_tokens() == 0
-    # An invalid tag fails its own request and leaves no state behind.
-    for n in (1, 2):
-        with pytest.raises(ValueError, match="KVProvenance tag"):
-            num_cached_tokens({"provenance": ""}, n=n)
-        assert not llm.llm_engine.has_unfinished_requests()
+    # A request the connector rejects while it is created leaves no state
+    # behind: an invalid tag, and the second of two children (seed 0 + 1) after
+    # the first one reached the engine core.
+    client = llm.llm_engine.engine_core
+    assert isinstance(client, InprocClient)
+    with pytest.raises(ValueError, match="KVProvenance tag"):
+        num_cached_tokens({"provenance": ""})
+    with pytest.raises(RuntimeError, match="connector rejects"):
+        num_cached_tokens({"provenance": "t", "reject_seed": 1}, n=2)
+    assert not llm.llm_engine.has_unfinished_requests()
+    assert not llm.llm_engine.output_processor.parent_requests
+    assert not client.engine_core.scheduler.has_unfinished_requests()
     assert num_cached_tokens({"provenance": "translated:a"}) == NUM_LOADED_TOKENS
 
     # The engine core recomputes the hashes a frontend sent for a tagged prompt.
@@ -271,8 +287,6 @@ def test_llm_native_request_misses_kv_loaded_under_a_provenance(monkeypatch):
             block_hashes=block_hashes,
         )
 
-    client = llm.llm_engine.engine_core
-    assert isinstance(client, InprocClient)
     native, _ = client.engine_core.preprocess_add_request(engine_core_request(None))
     tagged, _ = client.engine_core.preprocess_add_request(
         engine_core_request({"provenance": "translated:a"}, list(native.block_hashes))
