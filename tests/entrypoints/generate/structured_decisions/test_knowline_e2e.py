@@ -51,9 +51,6 @@ def test_systemone_answers_a_question(server):
 
 
 def test_systemone_answers_130_options_without_flags(server):
-    # Above the 128-id cap the read used to mask the labels and needed
-    # --logprobs-mode processed_logprobs --max-logprobs 255; one read
-    # carries every label now, so no flag is needed.
     criteria = {f"opt{i}": f"outcome {i}" for i in range(130)}
     response = httpx.post(
         server.url_for("v1", "systemone"),
@@ -77,9 +74,7 @@ def test_systemone_answers_130_options_without_flags(server):
 
 
 def test_systemone_answers_the_mixed_130_and_5_request(server):
-    # The review's mixed request: 130 options next to 5 in one read, the
-    # case that 500'd on the removed V1 runner and still mixes
-    # LogprobTokenIdsState rows on V2.
+    # 130 options next to 5 in one read.
     criteria = {f"opt{i}": f"outcome {i}" for i in range(130)}
     small = {
         "yes": "a refund is owed",
@@ -116,9 +111,6 @@ def test_systemone_answers_the_mixed_130_and_5_request(server):
     small_answer = body["answers"]["small"]
     assert set(small_answer["probabilities"]) == set(small)
     assert small_answer["choice"] in small
-    # The probabilities are a softmax over the labels, so they sum to one
-    # by construction; the diagnostics carry the labels' share over the
-    # whole vocabulary, which is at most one.
     for answer in (big, small_answer):
         assert sum(answer["probabilities"].values()) == pytest.approx(1.0, abs=1e-3)
     for qid in ("big", "small"):

@@ -29,13 +29,9 @@ def init_decisions_state(
     try:
         strategy_cls = select_read_strategy(model_config, supported_tasks)
     except ValueError as e:
-        # Only a checkpoint that opted in by its marker expects the
-        # endpoints, so only its misconfiguration warns: a marker on an
-        # architecture the format cannot serve, a task the server does not
-        # serve, or a logprobs mode the reads cannot use. A stock model
-        # stays quiet whether it maps to no strategy or runs another task
-        # or logprobs mode (a pooling Qwen3-Embedding, --logprobs-mode
-        # processed_logits): one line per server start is noise.
+        # Only a checkpoint that opted in expects the endpoints, so its
+        # misconfiguration warns; a stock model logs at debug, as one log
+        # line per server start is noise.
         log = logger.warning if has_knowline_marker(model_config) else logger.debug
         log("Decisions endpoints disabled: %s", e)
         return None

@@ -1,23 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""KnowLine question types and prompt rendering for the decisions APIs.
-
-KnowLine-35B-A3B is a Qwen3.5-MoE checkpoint post-trained to answer decisions
-as the first token after a literal `Answer:`. This module writes the
-checkpoint's trained format, so picks and probabilities match its reference
-server: the state as chat turns, then one user turn carrying the instruction
-plus the question with its letter-labeled options (`A.`, `B.`, ...), the
-assistant opener with thinking off, and `Answer:`.
-
-The label set runs `A` to `Z` and then `AA` on, one token each right
-after `Answer:`; the strategy discovers it on the model's tokenizer at
-startup. A Gen1.5 checkpoint reads the state and the question a second time
-when the single-pass request fits the strategy's token bound.
-
-Answers keep the checkpoint's trained shapes: a noul's answer is the
-probability of true alone, and a choice's or score's `confidence` is a
-certainty proxy, one minus the normalized entropy of the labels.
-"""
+"""KnowLine question types and prompt rendering in the checkpoint's trained format."""
 
 import itertools
 import math
@@ -151,9 +134,8 @@ def question_block(question: Question) -> str:
             for i, o in enumerate(question.options)
         ]
     else:
-        # The OpenAI decisions API defaults a missing description to "", so
-        # its options show the value alone. A KnowLine choice keeps an
-        # explicit "" as "name: ", as the reference server does.
+        # The decisions API defaults a missing description to "", so foreign
+        # options show the value alone; a trained choice keeps "name: ".
         foreign = not isinstance(question.type, KnowLineChoice)
         texts = [
             o.name
@@ -352,9 +334,7 @@ def _scaffold(
         except Exception:  # roles the template rejects: one user message
             msgs = [{"role": "user", "content": render_value(state)}]
             text = tokenizer.apply_chat_template(_conv(msgs, m1, m2), **template_kwargs)
-    # tokenize=False asks for the rendered text; the fixed kwargs mean a
-    # request cannot flip it, but a server-side template that returns
-    # token ids anyway must fail here, not as a TypeError at the split.
+    # A server-side template may return token ids despite tokenize=False.
     if not isinstance(text, str):
         raise StructuredDecisionError("the chat template must render text")
     if text.count(m1) != 1 or (m2 is not None and text.count(m2) != 1):

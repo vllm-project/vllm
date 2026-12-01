@@ -145,9 +145,6 @@ class ReadStrategy(ABC):
     modalities: frozenset[str] = frozenset()
     #: Whether read_joint answers several questions from one canvas.
     joint_reads: bool = False
-    #: The question types this strategy parses and answers with, or None to
-    #: use the stock registry. A model whose answers follow its own contract,
-    #: like KnowLine's, serves its own.
     question_types: Mapping[str, QuestionType] | None = None
 
     def __init__(self, context: ReadContext):
@@ -1644,15 +1641,8 @@ class SlotLMStrategy(NextTokenStrategy):
 
 
 class KnowLineStrategy(ReadStrategy):
-    """KnowLine decision models: a Qwen3.5-MoE checkpoint post-trained to
-    answer a decision as the first token after a literal `Answer:`. The
-    prompt and the answers are the checkpoint's trained format (see
-    knowline.py), so picks and probabilities match the reference server
-    shipped with the checkpoint.
-
-    Each question is one read of its prompt, scored at the reply's first
-    token through `logprob_token_ids`, so the logprobs are the labels' over
-    the whole vocabulary. `MAX_LOGPROB_TOKEN_IDS` covers all 255 labels."""
+    """KnowLine checkpoints: each question is one read scored at the
+    reply's first token through `logprob_token_ids`."""
 
     #: The read-twice layout's bound, in tokens, when the checkpoint's
     #: marker does not carry its own.
@@ -1730,13 +1720,8 @@ class KnowLineStrategy(ReadStrategy):
         }
 
     def _as_trained(self, question: Question) -> Question:
-        """A foreign question in the trained shapes this model reads.
-
-        The decisions endpoint builds its reads with the stock types, whose
-        labels are the stock ones, not the discovered letters the model
-        replies with: the prompt would show labels the read never scores.
-        Its predicates build a criteria-less noul, whose trained shape is
-        the probe's own block, so the read stays in distribution."""
+        """Rebuild a stock question in the trained types, so the prompt
+        shows the discovered labels the read scores."""
         if isinstance(
             question.type,
             (knowline.KnowLineChoice, knowline.KnowLineNoul, knowline.KnowLineScore),
@@ -1801,9 +1786,7 @@ class KnowLineStrategy(ReadStrategy):
                     f"{self.max_model_len - 1} tokens, got {len(prompt_ids)}"
                 )
             engine_inputs.append(tokens_input(prompt_ids, cache_salt=cache_salt))
-            # The read scores the reply's logprobs, never its text;
-            # detokenizing would prime a decoder with the whole prompt
-            # on every read.
+            # Reads score logprobs only, so skip detokenizing the prompt.
             params.append(
                 SamplingParams(
                     max_tokens=1,

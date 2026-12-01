@@ -2171,9 +2171,7 @@ def test_only_an_opted_in_model_warns_when_decisions_are_off(caplog, monkeypatch
     assert len(logged()) == 1 and logged()[0].levelno == logging.WARNING
     assert "serves only" in logged()[0].getMessage()
 
-    # A stock model that maps to a strategy but never opted in stays at
-    # debug when the server runs another task (Qwen3-Embedding on the
-    # pooling runner) or a logits logprobs mode, like on main.
+    # A stock model that never opted in logs at debug.
     stock = SimpleNamespace(
         architecture="Qwen3ForCausalLM", logprobs_mode="raw_logprobs", hf_config=None
     )
