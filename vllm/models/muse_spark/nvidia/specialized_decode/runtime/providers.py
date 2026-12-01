@@ -284,6 +284,8 @@ class QkvAttention:
 
         attention = self.attn.attn
         kv_cache = attention.kv_cache
+        if isinstance(kv_cache, tuple):
+            kv_cache = kv_cache[0]
         if not isinstance(kv_cache, torch.Tensor) or kv_cache.numel() == 0:
             return
         if not cute_ops.kv_cache_layout_ok(attention, kv_cache):
@@ -318,6 +320,8 @@ class QkvAttention:
         from . import cute_ops
 
         _, _, kv_cache, slot_mapping = get_attention_context(self.layer_name)
+        if isinstance(kv_cache, tuple):
+            kv_cache = kv_cache[0]
         if slot_mapping is None or not cute_ops.supports_call(
             x,
             self.weight,

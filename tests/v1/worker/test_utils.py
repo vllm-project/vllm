@@ -1606,6 +1606,59 @@ def test_gdn_runtime_states_alias_planned_pages(layout, runner, num_blocks):
     assert torch.equal(raw, expected)
 
 
+@pytest.mark.parametrize("layout", list(KVCacheLayout))
+@pytest.mark.parametrize("blocks,heads", [(1, 1), (3, 2)])
+def test_dense_flash_bound_cache(layout, blocks, heads):
+    from vllm.forward_context import ForwardContext, override_forward_context
+    from vllm.model_executor.layers.attention import Attention
+    from vllm.model_executor.layers.attention.attention import get_attention_context
+    from vllm.utils.torch_utils import canonicalize_singleton_dim_strides
+    from vllm.v1.attention.backends.flash_attn import FlashAttentionBackend
+    from vllm.v1.kv_cache_interface import AttentionSpec
+
+    rows, width = 16, 64
+    spec = AttentionSpec(
+        block_size=rows, num_kv_heads=heads, head_size=width, dtype=torch.bfloat16
+    )
+    shape = (2, blocks, heads, rows, 2 * width)
+    order = layout.stride_order
+    raw = torch.zeros(16 + 2 * blocks * heads * rows * 2 * width, dtype=spec.dtype)
+    pages = (
+        raw[16:]
+        .view(tuple(shape[i] for i in order))
+        .permute(tuple(order.index(i) for i in range(5)))
+    )
+    layer = Attention.__new__(Attention)
+    torch.nn.Module.__init__(layer)
+    layer.attn_backend = FlashAttentionBackend
+    page = pages[1]
+    layer.bind_kv_cache(page, spec=spec, layout=layout)
+    assert isinstance(layer.kv_cache, tuple)
+    packed, k, v = layer.kv_cache
+    assert packed is page
+    expected_k, expected_v = pages[1].transpose(1, 2).split(width, dim=-1)
+    for bound, previous in zip((k, v), (expected_k, expected_v)):
+        previous = canonicalize_singleton_dim_strides(previous)
+        assert bound.shape == previous.shape
+        assert bound.stride() == previous.stride()
+        assert bound.data_ptr() == previous.data_ptr()
+
+    payload = torch.arange(k.numel()).reshape(k.shape).remainder(97).to(spec.dtype)
+    k.copy_(payload)
+    v.copy_(-payload)
+    ctx = ForwardContext(
+        no_compile_layers={"layer": layer},
+        attn_metadata={"layer": None},
+        slot_mapping={},
+    )
+    with override_forward_context(ctx):
+        _, _, bound_cache, _ = get_attention_context("layer")
+    assert bound_cache is layer.kv_cache
+    assert torch.equal(pages[1, ..., :width], payload.transpose(1, 2))
+    assert torch.equal(pages[1, ..., width:], -payload.transpose(1, 2))
+    assert not pages[0].any()
+
+
 @pytest.mark.parametrize("layout", [KVCacheLayout.BLHNC, KVCacheLayout.BLNHC])
 @pytest.mark.parametrize(
     "mode_name", ["int4_per_token_head", "int8_per_token_head", "fp8_per_token_head"]

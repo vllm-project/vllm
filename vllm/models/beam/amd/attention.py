@@ -158,15 +158,14 @@ class BeamAttention(nn.Module):
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
 
         kv_cache, slot_mapping = None, None
-        if (
-            self.fuse_kv_insert
-            and self.attn.kv_cache.dtype == q.dtype == torch.bfloat16
-        ):
+        bound = self.attn.kv_cache
+        packed_cache = bound[0] if isinstance(bound, tuple) else bound
+        if self.fuse_kv_insert and packed_cache.dtype == q.dtype == torch.bfloat16:
             slots = get_forward_context().slot_mapping
             if isinstance(slots, dict):
                 slot_mapping = slots.get(self.attn.layer_name)
                 if slot_mapping is not None:
-                    kv_cache = self.attn.kv_cache
+                    kv_cache = packed_cache
 
         rope = self.rotary_emb
         q, k = beam_qk_norm_rope(

@@ -116,7 +116,7 @@ class KVBlockZeroer:
         device: torch.device,
         attn_groups_iter: Iterable["AttentionGroup"],
         kernel_block_sizes: list[int],
-        static_forward_context: dict[str, Any],
+        kv_caches: dict[str, torch.Tensor],
         num_blocks: int,
         runner_only_attn_layers: set[str] | None = None,
     ) -> None:
@@ -164,12 +164,11 @@ class KVBlockZeroer:
             for layer_name in group.layer_names:
                 if layer_name in runner_only_attn_layers:
                     continue
-                kv = static_forward_context[layer_name].kv_cache
+                kv = kv_caches[layer_name]
                 if not isinstance(kv, torch.Tensor):
                     continue
                 if group.kernel_block_stride:
-                    # Bound views address kernel blocks; zero by manager block.
-                    kv = group.map_kv_cache_to_manager_blocks(kv, num_blocks)
+                    kv = group.padded_manager_page_view(kv)
                 if kv.device.type != self.device.type:
                     continue
                 dp = kv.data_ptr()
@@ -430,18 +429,16 @@ class AttentionGroup:
             (page_stride, *kv_cache.stride()[1:]),
         )
 
-    def map_kv_cache_to_manager_blocks(
-        self, kv_cache: torch.Tensor, num_blocks: int
-    ) -> torch.Tensor:
-        """Views a packed cache in kernel blocks as manager blocks."""
+    def padded_manager_page_view(self, kv_cache: torch.Tensor) -> torch.Tensor:
+        """Include padding between virtual kernel blocks in the manager page span."""
         assert self.kernel_block_stride
         spec = self.kv_cache_spec
         rows = cdiv(
             spec.page_size_bytes, spec.num_heads * spec.state_content_size_bytes
         )
         return kv_cache.as_strided(
-            (num_blocks, *kv_cache.shape[1:-2], rows, kv_cache.shape[-1]),
-            (kv_cache.stride(0) * self.kernel_block_stride, *kv_cache.stride()[1:]),
+            (*kv_cache.shape[:-2], rows, kv_cache.shape[-1]),
+            kv_cache.stride(),
         )
 
     def get_metadata_builder(self, ubatch_id: int = 0) -> AttentionMetadataBuilder:

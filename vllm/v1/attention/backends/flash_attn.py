@@ -75,6 +75,7 @@ from vllm.v1.attention.backend import (
 )
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
+    KVCacheLayout,
     KVCacheSpec,
     KVQuantMode,
     is_quantized_kv_cache,
@@ -393,6 +394,16 @@ class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"
         return self.kernel(q=q, k=k, v=v, **kwargs)
 
 
+def _dense_flash_kv_views(
+    page: torch.Tensor, head_size: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    key, value = page.transpose(1, 2).split(head_size, dim=-1)
+    # FA3/4 TMA loads require aligned strides even on size-one axes.
+    return canonicalize_singleton_dim_strides(key), canonicalize_singleton_dim_strides(
+        value
+    )
+
+
 class FlashAttentionBackend(AttentionBackend):
     supports_kv_cache_update_bypass: bool = True
 
@@ -404,6 +415,28 @@ class FlashAttentionBackend(AttentionBackend):
         "fp8",
         "fp8_e4m3",
     ]
+
+    @classmethod
+    def get_runtime_views(
+        cls,
+        kv_cache: torch.Tensor,
+        spec: KVCacheSpec,
+        layout: KVCacheLayout,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        # DiffKV and model-specific subclasses have their own cache writers.
+        if (
+            cls is FlashAttentionBackend
+            and type(spec) is AttentionSpec
+            and spec.kv_quant_mode == KVQuantMode.NONE
+            and spec.dtype == torch.bfloat16
+            and spec.head_size_v == spec.head_size
+            and spec.state_content_bytes is None
+            and spec.num_head_slots is None
+        ):
+            # Beam writes K and V through one packed pointer. FlashAttention
+            # reads and updates the same storage through separate K/V views.
+            return kv_cache, *_dense_flash_kv_views(kv_cache, spec.head_size)
+        return None
 
     @staticmethod
     def _get_sm90_fa4_fp8_kv_block_size(
@@ -1287,7 +1320,7 @@ class FlashAttentionImpl(AttentionImpl):
         query: torch.Tensor,
         key: torch.Tensor,
         value: torch.Tensor,
-        kv_cache: torch.Tensor,
+        kv_cache: torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor],
         attn_metadata: FlashAttentionMetadata,
         output: torch.Tensor,
         output_scale: torch.Tensor | None = None,
@@ -1355,25 +1388,10 @@ class FlashAttentionImpl(AttentionImpl):
                 layer,
             )
 
-        # (B, H, N, 2*D) -> ((B, N, H, D), (B, N, H, D))
-        key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
-        # Fix degenerate strides on size-1 dims (e.g. num_kv_heads=1 with TP).
-        # FA3/4 on H100+ uses TMA, which requires ≥16-byte stride alignment.
-        # See vllm.utils.torch_utils.canonicalize_singleton_dim_strides.
-        fixed_k = canonicalize_singleton_dim_strides(key_cache)
-        fixed_v = canonicalize_singleton_dim_strides(value_cache)
-        if fixed_k is not key_cache or fixed_v is not value_cache:
-            logger.debug(
-                "Canonicalized degenerate KV cache strides (FlashAttention): "
-                "shape=%s, key strides before=%s after=%s, "
-                "value strides before=%s after=%s",
-                key_cache.shape,
-                key_cache.stride(),
-                fixed_k.stride(),
-                value_cache.stride(),
-                fixed_v.stride(),
-            )
-        key_cache, value_cache = fixed_k, fixed_v
+        if isinstance(kv_cache, tuple):
+            _, key_cache, value_cache = kv_cache
+        else:
+            key_cache, value_cache = _dense_flash_kv_views(kv_cache, self.head_size)
 
         if is_quantized_kv_cache(self.kv_cache_dtype):
             # queries are quantized in the attention layer
@@ -1526,7 +1544,7 @@ class FlashAttentionImpl(AttentionImpl):
         layer: torch.nn.Module,
         key: torch.Tensor,
         value: torch.Tensor,
-        kv_cache: torch.Tensor,
+        kv_cache: torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor],
         slot_mapping: torch.Tensor,
     ) -> None:
         if self.attn_type in (AttentionType.ENCODER_ONLY, AttentionType.ENCODER):
@@ -1534,10 +1552,12 @@ class FlashAttentionImpl(AttentionImpl):
             # we use direct Q, K, V tensors without caching
             return
 
-        # Scatter write into the KV cache using slot_mapping indices.
-        # No TMA kernel is invoked here, so stride canonicalization is not needed.
-        # (B, H, N, 2*D) -> ((B, N, H, D), (B, N, H, D))
-        key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
+        if isinstance(kv_cache, tuple):
+            _, key_cache, value_cache = kv_cache
+        else:
+            key_cache, value_cache = kv_cache.transpose(1, 2).split(
+                self.head_size, dim=-1
+            )
 
         # Reshape the input keys and values and store them in the cache.
         # Skip this if sharing KV cache with an earlier attention layer.

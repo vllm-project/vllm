@@ -100,6 +100,8 @@ def dspark_qknorm_rope_kv_insert(
     _, layer, kv_cache, slot_mapping = get_attention_context(
         _resolve_layer_name(layer_name)
     )
+    if isinstance(kv_cache, tuple):
+        kv_cache = kv_cache[0]
     insert = slot_mapping is not None
     ops.fused_minimax_m3_qknorm_rope_kv_insert(
         qkv,
@@ -361,7 +363,10 @@ class MiniMaxM3DSparkModel(Qwen3DSparkModel):
     def _context_kv_writer(self) -> DSparkContextKVWriter | None:
         """The fused context K/V writer, or None where the base path runs."""
         if not hasattr(self, "_ctx_kv_writer"):
-            if any(a.kv_cache.numel() == 0 for a in self._attn_layers):
+            if any(
+                isinstance(a.kv_cache, torch.Tensor) and a.kv_cache.numel() == 0
+                for a in self._attn_layers
+            ):
                 return None  # KV caches not bound yet: decide once they are
             rotary_dim = self._rope_cos_sin_cache.shape[-1]
             supported = (

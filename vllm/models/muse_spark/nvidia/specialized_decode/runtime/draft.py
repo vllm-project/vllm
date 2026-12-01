@@ -493,6 +493,8 @@ class ContextKV:
         caches = []
         for attn in self.attn_layers:
             kv_cache = attn.kv_cache
+            if isinstance(kv_cache, tuple):
+                kv_cache = kv_cache[0]
             if not (
                 isinstance(kv_cache, torch.Tensor)
                 and kv_cache.dim() == 4
@@ -638,6 +640,8 @@ def _fused_qkv_projection(
     when the call is outside what the fused kernel covers."""
     attn = layer.self_attn
     _, _, kv_cache, slot_mapping = get_attention_context(attn.attn.layer_name)
+    if isinstance(kv_cache, tuple):
+        kv_cache = kv_cache[0]
     if slot_mapping is None or kv_cache.numel() == 0:
         return None
     cos_sin_cache = None

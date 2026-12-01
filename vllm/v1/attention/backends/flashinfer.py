@@ -668,10 +668,15 @@ class FlashInferBackend(AttentionBackend):
 
     @classmethod
     def get_runtime_views(
-        cls, kv_cache: torch.Tensor, spec: KVCacheSpec, layout: KVCacheLayout
+        cls,
+        kv_cache: torch.Tensor,
+        spec: KVCacheSpec,
+        layout: KVCacheLayout,
     ) -> tuple[torch.Tensor, ...] | None:
         if not isinstance(spec, AttentionSpec) or not spec.kv_quant_mode.is_nvfp4:
             return None
+        # The native cache writer addresses full packed head slots. FA2 append
+        # and FlashInfer attention consume separate FP4 data and block scales.
         (k, v), (ks, vs), _ = _nvfp4_kv_views(kv_cache, spec.num_kv_heads)
         return kv_cache, k, ks, v, vs
 

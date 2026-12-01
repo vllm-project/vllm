@@ -51,6 +51,8 @@ def fused_qk_norm_rope_kv_insert(
 ) -> torch.Tensor | None:
     """Norm/rotate and insert KV; return FP8 Q when all attention tokens use it."""
     metadata, attn_layer, kv_cache, slot_mapping = get_attention_context(layer_name)
+    if isinstance(kv_cache, tuple):
+        kv_cache = kv_cache[0]
 
     q_fp8 = None
     if attn_layer.attn_backend.get_name() == "FLASHINFER" and metadata is not None:

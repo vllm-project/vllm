@@ -14,7 +14,6 @@ from vllm.config import (
 )
 from vllm.config.vllm import VllmConfig
 from vllm.forward_context import (
-    ForwardContext,
     get_forward_context,
     get_layer_attn_metadata,
 )
@@ -770,40 +769,22 @@ class Attention(nn.Module, AttentionLayerBase):
 
 def get_attention_context(
     layer_name: str,
-) -> tuple[Any, "Attention | MLAAttention", torch.Tensor, torch.Tensor]:
-    """Extract attention context for a given layer.
-
-    This helper function extracts the attention metadata, attention layer
-    instance, KV cache tensor, and slot mapping for a specific layer.
-
-    Args:
-        layer_name: The name/identifier of the attention layer.
-
-    Returns:
-        A tuple containing:
-        - attn_metadata: Attention metadata for this specific layer, or None if
-            no metadata available
-        - attn_layer: The attention layer instance (Attention or MLAAttention)
-        - kv_cache: The KV cache tensor for current forward pass
-        - slot_mapping: The slot mapping for this specific layer
-
-        Note: attn_metadata may be None, but attn_layer and kv_cache are always
-        extracted from the forward context.
-
-    """
-    forward_context: ForwardContext = get_forward_context()
-    attn_metadata = get_layer_attn_metadata(forward_context, layer_name)
-    attn_layer: Attention | MLAAttention = forward_context.no_compile_layers[layer_name]
-    kv_cache = attn_layer.kv_cache
-    if isinstance(kv_cache, tuple) and isinstance(attn_layer, Attention):
-        # Fused ops consume the packed cache page.
-        kv_cache = kv_cache[0]
-    slot_mapping = forward_context.slot_mapping
-    assert isinstance(slot_mapping, dict), (
-        f"Expected slot_mapping to be a dict, got {type(slot_mapping)}. "
+) -> tuple[
+    Any,
+    "Attention | MLAAttention",
+    torch.Tensor | tuple[torch.Tensor, ...],
+    torch.Tensor | None,
+]:
+    """Look up the layer, its bound runtime cache, and the current step metadata."""
+    context = get_forward_context()
+    layer = context.no_compile_layers[layer_name]
+    assert isinstance(context.slot_mapping, dict)
+    return (
+        get_layer_attn_metadata(context, layer_name),
+        layer,
+        layer.kv_cache,
+        context.slot_mapping.get(layer_name),
     )
-    layer_slot_mapping = slot_mapping.get(layer_name)
-    return attn_metadata, attn_layer, kv_cache, layer_slot_mapping
 
 
 def unified_kv_cache_update(
@@ -815,7 +796,7 @@ def unified_kv_cache_update(
     the data dependency between them to ensure torch.compile preserves ordering.
     """
     layer_name = _resolve_layer_name(layer_name)
-    _, attn_layer, _, layer_slot_mapping = get_attention_context(layer_name)
+    _, attn_layer, kv_cache, layer_slot_mapping = get_attention_context(layer_name)
     if layer_slot_mapping is not None:
         assert hasattr(attn_layer.impl, "do_kv_cache_update"), (
             f"{attn_layer.impl.__class__.__name__} does not support kv cache update"
@@ -824,7 +805,7 @@ def unified_kv_cache_update(
             attn_layer,
             key,
             value,
-            attn_layer.kv_cache,
+            kv_cache,
             layer_slot_mapping,
         )
 
@@ -864,14 +845,14 @@ def unified_attention_with_output(
     # attention forward.
     del kv_cache_dummy_dep
     layer_name = _resolve_layer_name(layer_name)
-    attn_metadata, self, _, _ = get_attention_context(layer_name)
+    attn_metadata, self, kv_cache, _ = get_attention_context(layer_name)
 
     self.impl.forward(
         self,
         query,
         key,
         value,
-        self.kv_cache,
+        kv_cache,
         attn_metadata,
         output=output,
         output_scale=output_scale,

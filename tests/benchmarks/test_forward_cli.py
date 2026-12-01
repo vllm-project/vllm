@@ -593,7 +593,7 @@ def test_bench_packed_kv_blocks():
     group = AttentionGroup(CPUMLABackend, ["cache"], spec, 0, kernel_block_size=4)
     storage = torch.ones(16, 2, 1, 4, 8)
     manager_view = storage[:, 0]
-    kernel_view = group.map_kv_cache_to_kernel_blocks(manager_view)
+    group.map_kv_cache_to_kernel_blocks(manager_view)
     batch = build_batch(
         parse_case("decode=1@129"),
         [new_kv_cache_group(["cache"], spec)],
@@ -601,7 +601,7 @@ def test_bench_packed_kv_blocks():
         1000,
         np.random.default_rng(0),
     )
-    caches = {"cache": kernel_view}
+    caches = {"cache": manager_view}
     zero_kv_blocks(caches, [group], batch, 16)
     allocated = torch.zeros(storage.shape[0], dtype=torch.bool)
     for begin, end in batch.group_block_ranges[0]:
@@ -627,9 +627,17 @@ def test_padded_page_spreads_kernel_blocks():
     manager_view = storage.as_strided((4, 1, 4, 8), (60, 32, 8, 1))
     kernel_view = group.map_kv_cache_to_kernel_blocks(manager_view)
     assert kernel_view[:, 0, 0, 0].tolist() == list(range(0, 4 * 60 - 12, 12))
-    manager_view = group.map_kv_cache_to_manager_blocks(kernel_view, 4)
-    assert manager_view[:, 0, 0, 0].tolist() == [0, 60, 120, 180]
-    assert manager_view[0].numel() >= 3 * 12 + 8
+    from vllm.v1.worker.cpu.utils import CPUKVBlockZeroer
+
+    original = storage.clone()
+    zeroer = CPUKVBlockZeroer(
+        storage.device, [group], [4], {"cache": manager_view}, num_blocks=4
+    )
+    zeroer.zero_block_ids([2])
+    # All four physical kernel pages belong to logical block 2. The last
+    # twelve elements of its stride belong to the neighboring layer.
+    original[2, :48] = 0
+    assert torch.equal(storage, original)
 
 
 def test_bench_speculative_mamba_blocks():

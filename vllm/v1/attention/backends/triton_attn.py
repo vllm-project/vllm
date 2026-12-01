@@ -308,7 +308,10 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
 class TritonAttentionBackend(AttentionBackend):
     @classmethod
     def get_runtime_views(
-        cls, kv_cache: torch.Tensor, spec: KVCacheSpec, layout: KVCacheLayout
+        cls,
+        kv_cache: torch.Tensor,
+        spec: KVCacheSpec,
+        layout: KVCacheLayout,
     ) -> tuple[torch.Tensor, ...] | None:
         if (
             not isinstance(spec, AttentionSpec)

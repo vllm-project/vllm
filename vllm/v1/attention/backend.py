@@ -72,11 +72,15 @@ class AttentionBackend(ABC):
 
     @classmethod
     def get_runtime_views(
-        cls, kv_cache: torch.Tensor, spec: "KVCacheSpec", layout: KVCacheLayout
+        cls,
+        kv_cache: torch.Tensor,
+        spec: "KVCacheSpec",
+        layout: KVCacheLayout,
     ) -> tuple[torch.Tensor, ...] | None:
         """Return kernel-facing views, or None to use default binding.
 
-        For attention, the first entry is the packed cache tensor.
+        Attention backends that bind component views include the original
+        packed page as the first entry for model-side cache writers.
         """
         return None
 
