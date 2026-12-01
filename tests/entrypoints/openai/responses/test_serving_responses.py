@@ -74,7 +74,7 @@ from vllm.inputs import tokens_input
 from vllm.logprobs import Logprob as SampleLogprob
 from vllm.outputs import CompletionOutput, RequestOutput
 from vllm.parser.harmony import ChunkResult, HarmonyParser, Segment
-from vllm.renderers import TokenizeParams
+from vllm.renderers import BaseRenderer, TokenizeParams
 from vllm.renderers.online_renderer import (
     OnlineRenderer,
     _extract_allowed_tools_from_mcp_requests,
@@ -352,21 +352,27 @@ def test_response_created_event_uses_public_json_schema_alias() -> None:
 async def test_online_renderer_renders_non_harmony_responses_with_explicit_history(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    renderer = _new_online_renderer()
-    renderer.use_harmony = False
-    renderer.chat_template_config.chat_template = "server-template"
-    renderer.chat_template_config.chat_template_content_format = "string"
-    renderer.chat_template_config.default_chat_template_kwargs = {
-        "server_default": "kept"
-    }
-    renderer.parser = None
-    preprocess_chat = AsyncMock(
+    base_renderer = MagicMock(chat_template_config=None)
+    base_renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(
+        base_renderer
+    )
+    renderer = OnlineRenderer(
+        model_config=MockModelConfig(),
+        renderer=base_renderer,
+        request_logger=None,
+        chat_template_config=ChatTemplateConfig(
+            chat_template="server-template",
+            chat_template_content_format="string",
+            default_chat_template_kwargs={"server_default": "kept"},
+        ),
+    )
+    render_chat = AsyncMock(
         return_value=(
-            [],
+            [[]],
             [tokens_input([11, 12, 13], cache_salt="request-salt")],
         )
     )
-    monkeypatch.setattr(renderer, "preprocess_chat", preprocess_chat)
+    monkeypatch.setattr(base_renderer, "render_chat_async", render_chat)
     previous_messages = [
         {"role": "system", "content": "old instructions"},
         {"role": "user", "content": "first"},
@@ -413,11 +419,11 @@ async def test_online_renderer_renders_non_harmony_responses_with_explicit_histo
     assert previous_messages[0]["content"] == "old instructions"
     assert previous_outputs[0].content[0].text == "prior answer"
 
-    preprocess_kwargs = preprocess_chat.call_args.kwargs
-    assert preprocess_kwargs["default_template"] == "server-template"
-    assert preprocess_kwargs["default_template_content_format"] == "string"
-    assert preprocess_kwargs["default_template_kwargs"]["server_default"] == "kept"
-    assert preprocess_kwargs["default_template_kwargs"]["request_default"] == "kept"
+    chat_params = render_chat.call_args.args[1]
+    assert chat_params.chat_template == "server-template"
+    assert chat_params.chat_template_content_format == "string"
+    assert chat_params.chat_template_kwargs["server_default"] == "kept"
+    assert chat_params.chat_template_kwargs["request_default"] == "kept"
 
 
 _REFERENCE_TEMPLATE = "{{ m.content.0.type == 'tool_reference' }}"
@@ -968,7 +974,10 @@ class TestInitializeToolSessions:
         engine_client.model_config = model_config
 
         engine_client.input_processor = MagicMock()
-        engine_client.renderer = MagicMock()
+        engine_client.renderer = MagicMock(chat_template_config=None)
+        engine_client.renderer.resolve_chat_params = (
+            BaseRenderer.resolve_chat_params.__get__(engine_client.renderer)
+        )
 
         models = MagicMock()
 
@@ -1351,7 +1360,10 @@ class TestValidateGeneratorInput:
         engine_client.model_config = model_config
 
         engine_client.input_processor = MagicMock()
-        engine_client.renderer = MagicMock()
+        engine_client.renderer = MagicMock(chat_template_config=None)
+        engine_client.renderer.resolve_chat_params = (
+            BaseRenderer.resolve_chat_params.__get__(engine_client.renderer)
+        )
 
         models = MagicMock()
 
@@ -1411,7 +1423,10 @@ def _make_qwen3_serving() -> tuple[OpenAIServingResponses, _Qwen3FakeTokenizer]:
     model_config.get_diff_sampling_param.return_value = {}
     engine_client.model_config = model_config
     engine_client.input_processor = MagicMock()
-    engine_client.renderer = MagicMock()
+    engine_client.renderer = MagicMock(chat_template_config=None)
+    engine_client.renderer.resolve_chat_params = (
+        BaseRenderer.resolve_chat_params.__get__(engine_client.renderer)
+    )
 
     tokenizer = _Qwen3FakeTokenizer()
     engine_client.renderer.get_tokenizer.return_value = tokenizer
@@ -1803,7 +1818,10 @@ def _make_serving_instance(
     model_config.get_diff_sampling_param.return_value = {}
     engine_client.model_config = model_config
     engine_client.input_processor = MagicMock()
-    engine_client.renderer = MagicMock()
+    engine_client.renderer = MagicMock(chat_template_config=None)
+    engine_client.renderer.resolve_chat_params = (
+        BaseRenderer.resolve_chat_params.__get__(engine_client.renderer)
+    )
 
     return OpenAIServingResponses(
         engine_client=engine_client,

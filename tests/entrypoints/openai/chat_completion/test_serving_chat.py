@@ -51,6 +51,7 @@ from vllm.logprobs import Logprob
 from vllm.multimodal.inputs import PlaceholderRange
 from vllm.outputs import CompletionOutput, RequestOutput
 from vllm.parser import HarmonyParser
+from vllm.renderers import BaseRenderer
 from vllm.renderers.hf import HfRenderer
 from vllm.renderers.mistral import MistralRenderer
 from vllm.renderers.online_renderer import OnlineRenderer
@@ -986,6 +987,10 @@ async def test_chat_full_generator_gives_each_choice_parser_the_prompt():
     serving.chat_template_content_format = "auto"  # type: ignore[misc]  # Final attr
     serving.default_chat_template_kwargs = {}
     serving.online_renderer = MagicMock(reasoning_effort_map={})
+    serving.renderer = MagicMock(chat_template_config=None)
+    serving.renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(
+        serving.renderer
+    )
     request_output = _make_metrics_request_output()
     request_output.prompt_token_ids = [7, 8]
     request_output.outputs.append(

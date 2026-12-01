@@ -13,7 +13,7 @@ from vllm import (
 from vllm.config import VllmConfig
 from vllm.exceptions import VLLMValidationError
 from vllm.lora.request import LoRARequest
-from vllm.renderers import BaseRenderer, ChatParams, merge_kwargs
+from vllm.renderers import BaseRenderer, ChatParams
 from vllm.renderers.chat_utils import ChatTemplateConfig
 from vllm.renderers.chat_utils.chat_template import has_request_chat_template
 from vllm.renderers.chat_utils.item_tracker import (
@@ -275,16 +275,14 @@ class PoolingIOProcessor:
 
     def _build_chat_params(self, request: PoolingChatLikeRequest) -> ChatParams:
         config = self.chat_template_config
-        default_kwargs = merge_kwargs(
-            config.default_chat_template_kwargs,
-            dict(
-                tools=config.tool_dicts,
-                tokenize=is_mistral_tokenizer(self.renderer.tokenizer),
-            ),
+        return self.renderer.resolve_chat_params(
+            request.build_chat_params(),
+            fallback_config=config,
+            template_kwargs={
+                "tools": config.tool_dicts,
+                "tokenize": is_mistral_tokenizer(self.renderer.tokenizer),
+            },
         )
-        return request.build_chat_params(
-            config.chat_template, config.chat_template_content_format
-        ).with_defaults(default_kwargs)
 
     @cached_property
     def has_chat_template(self) -> bool:

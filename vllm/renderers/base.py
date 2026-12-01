@@ -66,7 +66,7 @@ from .inputs import (
     TokPrompt,
 )
 from .inputs.preprocess import extract_target_prompt
-from .params import ChatParams, TokenizeParams
+from .params import ChatParams, TokenizeParams, merge_kwargs
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -74,6 +74,7 @@ if TYPE_CHECKING:
         ChatCompletionMessageParam,
         ConversationMessage,
     )
+    from vllm.renderers.types import ChatTemplateConfig
 
 logger = init_logger(__name__)
 
@@ -149,6 +150,7 @@ class BaseRenderer(ABC, Generic[_T]):
             tokenizer = copy.copy(tokenizer)
             self._prepare_tokenizer(tokenizer)
         self.tokenizer = tokenizer
+        self.chat_template_config: "ChatTemplateConfig | None" = None
 
         # Background multimodal warmup task (a future returned by
         # _mm_executor) so it overlaps engine-core initialization while
@@ -403,7 +405,40 @@ class BaseRenderer(ABC, Generic[_T]):
             future.result()
             self._mm_warmup_future = None
 
-    def warmup(self, chat_params: ChatParams) -> None:
+    def set_chat_template_config(self, config: "ChatTemplateConfig | None") -> None:
+        """Replace startup template defaults, or clear them with None."""
+        self.chat_template_config = config
+
+    def resolve_chat_params(
+        self,
+        chat_params: ChatParams,
+        *,
+        fallback_config: "ChatTemplateConfig | None" = None,
+        config_override: "ChatTemplateConfig | None" = None,
+        template_kwargs: dict[str, Any] | None = None,
+        mm_processor_kwargs: dict[str, Any] | None = None,
+    ) -> ChatParams:
+        """Apply startup defaults to parameters built from a request."""
+        config = config_override or self.chat_template_config or fallback_config
+        defaults = None
+        if config is not None:
+            defaults = config.default_chat_template_kwargs
+            chat_params = replace(
+                chat_params,
+                chat_template=chat_params.chat_template or config.chat_template,
+                chat_template_content_format=(
+                    config.chat_template_content_format
+                    if chat_params.chat_template_content_format == "auto"
+                    else chat_params.chat_template_content_format
+                ),
+            )
+        if template_kwargs:
+            defaults = merge_kwargs(defaults, template_kwargs)
+        return chat_params.with_defaults(
+            defaults, default_mm_processor_kwargs=mm_processor_kwargs
+        )
+
+    def warmup(self, chat_params: ChatParams | None = None) -> None:
         """Warm up this renderer to avoid first-request latency.
 
         For chat requests:
@@ -416,6 +451,12 @@ class BaseRenderer(ABC, Generic[_T]):
         it — already ran it.
         """
         from vllm.exceptions import ChatTemplateResolutionError
+
+        if chat_params is None:
+            config = self.chat_template_config
+            chat_params = (
+                config.to_chat_params() if config is not None else ChatParams()
+            )
 
         # prevent MM processor hangs
         with set_default_torch_num_threads(1):

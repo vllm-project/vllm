@@ -58,11 +58,9 @@ from vllm.renderers import (
     BaseRenderer,
     TokenizeParams,
     map_reasoning_effort,
-    merge_kwargs,
 )
 from vllm.renderers.chat_utils import (
     ChatCompletionMessageParam,
-    ChatTemplateContentFormatOption,
     ConversationMessage,
     has_non_text_content,
 )
@@ -216,20 +214,17 @@ class OnlineRenderer:
         self.supports_code_interpreter = False
 
     def warmup(self) -> None:
-        self.renderer.warmup(self.chat_template_config.to_chat_params())
+        self.renderer.warmup()
 
     def effective_chat_template_kwargs(
         self, request: ChatCompletionRequest | ResponsesRequest
     ) -> dict[str, Any]:
-        return (
-            request.build_chat_params(
-                self.chat_template_config.chat_template,
-                self.chat_template_config.chat_template_content_format,
-                self.reasoning_effort_map,
-            )
-            .with_defaults(self.chat_template_config.default_chat_template_kwargs)
-            .chat_template_kwargs
+        chat_params = request.build_chat_params(
+            reasoning_effort_map=self.reasoning_effort_map,
         )
+        return self.renderer.resolve_chat_params(
+            chat_params, fallback_config=self.chat_template_config
+        ).chat_template_kwargs
 
     async def render_chat(
         self,
@@ -312,11 +307,6 @@ class OnlineRenderer:
             conversation, engine_inputs = await self.preprocess_chat(
                 request,
                 request.messages,
-                default_template=template_config.chat_template,
-                default_template_content_format=(
-                    template_config.chat_template_content_format
-                ),
-                default_template_kwargs=template_config.default_chat_template_kwargs,
                 tool_dicts=tool_dicts,
                 parser=self.parser,
                 skip_mm_cache=skip_mm_cache,
@@ -404,15 +394,9 @@ class OnlineRenderer:
                 else None
             ),
         )
-        chat_template_kwargs = self.effective_chat_template_kwargs(request)
         _, engine_inputs = await self.preprocess_chat(
             request,
             messages,
-            default_template=template_config.chat_template,
-            default_template_content_format=(
-                template_config.chat_template_content_format
-            ),
-            default_template_kwargs=chat_template_kwargs,
             tool_dicts=tool_dicts,
             parser=self.parser,
             skip_mm_cache=skip_mm_cache,
@@ -842,12 +826,10 @@ class OnlineRenderer:
         self,
         request: Any,
         messages: list[Any],
-        default_template: str | None,
-        default_template_content_format: ChatTemplateContentFormatOption,
-        default_template_kwargs: dict[str, Any] | None,
         tool_dicts: list[dict[str, Any]] | None = None,
         parser: type[Parser] | None = None,
         *,
+        chat_template_config: ChatTemplateConfig | None = None,
         skip_mm_cache: bool = False,
         tok_params: TokenizeParams | None = None,
     ) -> tuple[list[ConversationMessage], list[EngineInput]]:
@@ -861,17 +843,6 @@ class OnlineRenderer:
             media_io_kwargs=getattr(request, "media_io_kwargs", None),
             trust_request_mm_kwargs=self.mm_request_policy.trust_request_mm_kwargs,
         )
-        default_template_kwargs = merge_kwargs(
-            default_template_kwargs,
-            dict(
-                tools=tool_dicts,
-                tokenize=(
-                    is_mistral_tokenizer(renderer.tokenizer)
-                    or self.model_config.enable_prompt_embeds
-                ),
-            ),
-        )
-
         if tok_params is None:
             tok_params = request.build_tok_params(self.model_config)
         build_kwargs: dict[str, Any] = {}
@@ -879,11 +850,18 @@ class OnlineRenderer:
             request, (ChatCompletionRequest, ResponsesRequest, TokenizeChatRequest)
         ):
             build_kwargs["reasoning_effort_map"] = self.reasoning_effort_map
-        chat_params = request.build_chat_params(
-            default_template, default_template_content_format, **build_kwargs
-        ).with_defaults(
-            default_template_kwargs,
-            default_mm_processor_kwargs=getattr(request, "mm_processor_kwargs", None),
+        chat_params = renderer.resolve_chat_params(
+            request.build_chat_params(**build_kwargs),
+            fallback_config=self.chat_template_config,
+            config_override=chat_template_config,
+            template_kwargs={
+                "tools": tool_dicts,
+                "tokenize": (
+                    is_mistral_tokenizer(renderer.tokenizer)
+                    or self.model_config.enable_prompt_embeds
+                ),
+            },
+            mm_processor_kwargs=getattr(request, "mm_processor_kwargs", None),
         )
 
         reuse_ids = _reused_prompt_token_ids(request, renderer, messages)

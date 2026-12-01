@@ -61,6 +61,7 @@ from vllm.entrypoints.serve.exception_handling.handlers.validation import (
     validation_exception_handler,
 )
 from vllm.exceptions import VLLMValidationError
+from vllm.renderers import BaseRenderer
 from vllm.renderers.types import ChatTemplateConfig
 
 _convert = AnthropicServingMessages.to_chat_completion_request
@@ -1574,7 +1575,10 @@ class TestDetectMergeInlineSystem:
 
     def test_non_jinja_probe_uses_server_chat_template(self):
         """Renderers that honor --chat-template (e.g. Cohere) probe with it."""
-        renderer = MagicMock()
+        renderer = MagicMock(chat_template_config=None)
+        renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(
+            renderer
+        )
         renderer.render_messages.side_effect = ValueError
         online_renderer = SimpleNamespace(
             renderer=renderer,
@@ -1599,7 +1603,10 @@ class TestDetectMergeInlineSystem:
 
         mock_logger = MagicMock()
         monkeypatch.setattr(serving_mod, "logger", mock_logger)
-        renderer = MagicMock()
+        renderer = MagicMock(chat_template_config=None)
+        renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(
+            renderer
+        )
         renderer.render_messages.side_effect = ValueError
         online_renderer = SimpleNamespace(
             renderer=renderer,

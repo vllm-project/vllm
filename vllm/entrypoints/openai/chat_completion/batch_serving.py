@@ -118,11 +118,6 @@ class OpenAIServingChatBatch(OpenAIServingChat):
                 conversation, engine_prompts = await renderer.preprocess_chat(
                     single_request,
                     messages,
-                    default_template=template_config.chat_template,
-                    default_template_content_format=(
-                        template_config.chat_template_content_format
-                    ),
-                    default_template_kwargs=template_config.default_chat_template_kwargs,
                     tool_dicts=tool_dicts,
                     parser=parser,
                 )

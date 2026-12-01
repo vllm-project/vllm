@@ -70,6 +70,7 @@ from vllm.renderers.chat_utils import (
 )
 from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.renderers.params import TokenizeParams
+from vllm.renderers.types import ChatTemplateConfig
 from vllm.sampling_params import BeamSearchParams, SamplingParams
 from vllm.tokenizers import TokenizerLike
 from vllm.utils.collection_utils import as_list
@@ -201,15 +202,14 @@ class OpenAIServingChat(GenerateBaseServing):
     def _effective_chat_template_kwargs(
         self, request: ChatCompletionRequest
     ) -> dict[str, Any]:
-        return (
+        return self.renderer.resolve_chat_params(
             request.build_chat_params(
-                self.chat_template,
-                self.chat_template_content_format,
-                self.online_renderer.reasoning_effort_map,
-            )
-            .with_defaults(self.default_chat_template_kwargs)
-            .chat_template_kwargs
-        )
+                reasoning_effort_map=self.online_renderer.reasoning_effort_map,
+            ),
+            fallback_config=ChatTemplateConfig(
+                default_chat_template_kwargs=self.default_chat_template_kwargs
+            ),
+        ).chat_template_kwargs
 
     def _make_parser(
         self,

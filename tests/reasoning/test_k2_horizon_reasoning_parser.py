@@ -90,7 +90,7 @@ def test_reasoning_effort_precedence_and_default():
         chat_template_kwargs={"reasoning_effort": "low"},
     )
     resolved_kwargs = (
-        request.build_chat_params(None, "auto")
+        request.build_chat_params()
         .with_defaults({"reasoning_effort": "high"})
         .chat_template_kwargs
     )

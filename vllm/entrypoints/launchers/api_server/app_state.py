@@ -111,13 +111,13 @@ async def init_app_state(
         reasoning_effort_map=args.reasoning_effort_map,
         log_error_stack=args.log_error_stack,
     )
+    engine_client.renderer.set_chat_template_config(state.chat_template_config)
     state.online_renderer.warmup()
 
     state.online_derenderer = OnlineDerenderer(
         model_config=engine_client.model_config,
         renderer=engine_client.renderer,
         request_logger=request_logger,
-        chat_template_config=state.chat_template_config,
         response_role=args.response_role,
         enable_auto_tools=args.enable_auto_tool_choice,
         exclude_tools_when_tool_choice_none=args.exclude_tools_when_tool_choice_none,
@@ -133,10 +133,6 @@ async def init_app_state(
         state.openai_serving_models,
         state.online_renderer,
         request_logger=request_logger,
-        chat_template=resolved_chat_template,
-        chat_template_content_format=args.chat_template_content_format,
-        default_chat_template_kwargs=default_chat_template_kwargs,
-        trust_request_chat_template=args.trust_request_chat_template,
         max_tokenize_tokens=args.max_tokenize_tokens,
     )
 

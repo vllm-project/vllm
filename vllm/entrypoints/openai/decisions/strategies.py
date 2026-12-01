@@ -42,6 +42,7 @@ from vllm.renderers import ChatParams, TokenizeParams, merge_kwargs
 from vllm.renderers.chat_utils import ChatTemplateContentFormatOption
 from vllm.renderers.inputs.preprocess import extract_prompt_components
 from vllm.renderers.online_renderer import OnlineRenderer
+from vllm.renderers.types import ChatTemplateConfig
 from vllm.sampling_params import MAX_LOGPROB_TOKEN_IDS, SamplingParams
 from vllm.tasks import SupportedTask
 from vllm.tokenizers import TokenizerLike
@@ -82,6 +83,14 @@ class ReadContext:
     chat_template_content_format: ChatTemplateContentFormatOption
     default_chat_template_kwargs: dict[str, Any]
 
+    @property
+    def chat_template_config(self) -> ChatTemplateConfig:
+        return ChatTemplateConfig(
+            chat_template=self.chat_template,
+            chat_template_content_format=self.chat_template_content_format,
+            default_chat_template_kwargs=self.default_chat_template_kwargs,
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class DecisionLimits:
@@ -119,14 +128,8 @@ class ReadPromptRequest(OpenAIBaseModel):
     chat_template_kwargs: dict[str, Any] | None = None
     cache_salt: str | None = None
 
-    def build_chat_params(
-        self,
-        default_template: str | None,
-        default_template_content_format: ChatTemplateContentFormatOption,
-    ) -> ChatParams:
+    def build_chat_params(self) -> ChatParams:
         return ChatParams(
-            chat_template=default_template,
-            chat_template_content_format=default_template_content_format,
             chat_template_kwargs=merge_kwargs(
                 merge_kwargs({"enable_thinking": False}, self.chat_template_kwargs),
                 dict(add_generation_prompt=True, continue_final_message=False),
@@ -298,16 +301,20 @@ class NextTokenStrategy(ReadStrategy):
     def _generation_prompt(self) -> list[int]:
         """A chat prompt's ids up to the generation prompt, with thinking off."""
         context, tokenizer = self.context, self._tokenizer()
+        params = context.online_renderer.renderer.resolve_chat_params(
+            ChatParams(
+                chat_template_kwargs={
+                    "add_generation_prompt": True,
+                    "tokenize": True,
+                    "return_dict": False,
+                    "enable_thinking": False,
+                },
+            ),
+            config_override=context.chat_template_config,
+        )
         probe = tokenizer.apply_chat_template(
             [{"role": "user", "content": "x"}],
-            **{
-                **context.default_chat_template_kwargs,
-                "chat_template": context.chat_template,
-                "add_generation_prompt": True,
-                "tokenize": True,
-                "return_dict": False,
-                "enable_thinking": False,
-            },
+            **(params.chat_template_kwargs | {"chat_template": params.chat_template}),
         )
         if isinstance(probe, str):
             probe = tokenizer.encode(probe, add_special_tokens=False)
@@ -368,9 +375,7 @@ class NextTokenStrategy(ReadStrategy):
         _, (engine_input,) = await ctx.online_renderer.preprocess_chat(
             read_request,
             messages,
-            default_template=ctx.chat_template,
-            default_template_content_format=ctx.chat_template_content_format,
-            default_template_kwargs=ctx.default_chat_template_kwargs,
+            chat_template_config=ctx.chat_template_config,
             # A read that fails before it reaches the engine must not leave the
             # sender cache believing the engine has the images.
             skip_mm_cache=True,

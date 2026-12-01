@@ -58,7 +58,6 @@ from vllm.logprobs import Logprob, PromptLogprobs
 from vllm.outputs import CompletionOutput
 from vllm.parser import Parser, ParserManager
 from vllm.renderers import BaseRenderer
-from vllm.renderers.types import ChatTemplateConfig
 from vllm.tokenizers import TokenizerLike
 from vllm.tokenizers.detokenizer_utils import (
     INITIAL_INCREMENTAL_DETOKENIZATION_OFFSET,
@@ -80,7 +79,6 @@ class OnlineDerenderer:
         renderer: BaseRenderer,
         *,
         request_logger: RequestLogger | None,
-        chat_template_config: ChatTemplateConfig | None = None,
         response_role: str = "assistant",
         enable_auto_tools: bool = False,
         exclude_tools_when_tool_choice_none: bool = False,
@@ -96,7 +94,6 @@ class OnlineDerenderer:
         self.request_logger = request_logger
         self.return_tokens_as_token_ids = return_tokens_as_token_ids
         self.response_role = response_role
-        self.chat_template_config = chat_template_config or ChatTemplateConfig()
 
         # EOS ids the engine stops on, loaded once like InputProcessor does.
         self._eos_token_id = renderer.get_eos_token_id()
@@ -554,15 +551,10 @@ class OnlineDerenderer:
     ) -> dict[str, Any]:
         if self.use_harmony:
             return {}
-        return (
-            chat_request.build_chat_params(
-                self.chat_template_config.chat_template,
-                self.chat_template_config.chat_template_content_format,
-                self.reasoning_effort_map,
-            )
-            .with_defaults(self.chat_template_config.default_chat_template_kwargs)
-            .chat_template_kwargs
+        chat_params = chat_request.build_chat_params(
+            reasoning_effort_map=self.reasoning_effort_map,
         )
+        return self.renderer.resolve_chat_params(chat_params).chat_template_kwargs
 
     def _parse_and_assemble(
         self,

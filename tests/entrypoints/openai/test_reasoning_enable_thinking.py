@@ -41,17 +41,17 @@ class TestChatCompletionReasoningEffort:
     @pytest.mark.parametrize("effort", ["low", "medium", "high"])
     def test_non_none_effort_injects_enable_thinking_true(self, effort):
         request = _build_chat_request(reasoning_effort=effort)
-        params = request.build_chat_params(None, "auto")
+        params = request.build_chat_params()
         assert params.chat_template_kwargs["enable_thinking"] is True
 
     def test_none_effort_injects_enable_thinking_false(self):
         request = _build_chat_request(reasoning_effort="none")
-        params = request.build_chat_params(None, "auto")
+        params = request.build_chat_params()
         assert params.chat_template_kwargs["enable_thinking"] is False
 
     def test_no_effort_does_not_inject(self):
         request = _build_chat_request()
-        params = request.build_chat_params(None, "auto")
+        params = request.build_chat_params()
         assert "enable_thinking" not in params.chat_template_kwargs
 
     def test_explicit_user_kwarg_not_overridden(self):
@@ -59,12 +59,12 @@ class TestChatCompletionReasoningEffort:
             reasoning_effort="high",
             chat_template_kwargs={"enable_thinking": False},
         )
-        params = request.build_chat_params(None, "auto")
+        params = request.build_chat_params()
         assert params.chat_template_kwargs["enable_thinking"] is False
 
     def test_reasoning_effort_still_in_kwargs(self):
         request = _build_chat_request(reasoning_effort="high")
-        params = request.build_chat_params(None, "auto")
+        params = request.build_chat_params()
         assert params.chat_template_kwargs["reasoning_effort"] == "high"
 
     def test_effort_map_rewrites_listed_efforts_only(self):
@@ -72,11 +72,11 @@ class TestChatCompletionReasoningEffort:
         effort_map = {"medium": "low"}
 
         mapped = _build_chat_request(reasoning_effort="medium")
-        params = mapped.build_chat_params(None, "auto", effort_map)
+        params = mapped.build_chat_params(reasoning_effort_map=effort_map)
         assert params.chat_template_kwargs["reasoning_effort"] == "low"
 
         unmapped = _build_chat_request(reasoning_effort="high")
-        params = unmapped.build_chat_params(None, "auto", effort_map)
+        params = unmapped.build_chat_params(reasoning_effort_map=effort_map)
         assert params.chat_template_kwargs["reasoning_effort"] == "high"
 
     @pytest.mark.parametrize(
@@ -87,7 +87,7 @@ class TestChatCompletionReasoningEffort:
         self, effort, effort_map, enable_thinking
     ):
         request = _build_chat_request(reasoning_effort=effort)
-        params = request.build_chat_params(None, "auto", effort_map)
+        params = request.build_chat_params(reasoning_effort_map=effort_map)
         assert params.chat_template_kwargs["enable_thinking"] is enable_thinking
 
     def test_effort_map_leaves_chat_template_kwargs_alone(self):
@@ -95,7 +95,7 @@ class TestChatCompletionReasoningEffort:
         request = _build_chat_request(
             chat_template_kwargs={"reasoning_effort": "medium"},
         )
-        params = request.build_chat_params(None, "auto", {"medium": "low"})
+        params = request.build_chat_params(reasoning_effort_map={"medium": "low"})
         assert params.chat_template_kwargs["reasoning_effort"] == "medium"
 
 
@@ -107,19 +107,19 @@ class TestResponsesReasoningEffort:
         request = _build_responses_request(
             reasoning=Reasoning(effort=effort),
         )
-        params = request.build_chat_params(None, "auto")
+        params = request.build_chat_params()
         assert params.chat_template_kwargs["enable_thinking"] is True
 
     def test_none_effort_injects_enable_thinking_false(self):
         request = _build_responses_request(
             reasoning=Reasoning(effort="none"),
         )
-        params = request.build_chat_params(None, "auto")
+        params = request.build_chat_params()
         assert params.chat_template_kwargs["enable_thinking"] is False
 
     def test_no_reasoning_does_not_inject(self):
         request = _build_responses_request()
-        params = request.build_chat_params(None, "auto")
+        params = request.build_chat_params()
         assert "enable_thinking" not in params.chat_template_kwargs
 
     def test_explicit_user_kwarg_not_overridden(self):
@@ -127,19 +127,19 @@ class TestResponsesReasoningEffort:
             reasoning=Reasoning(effort="high"),
             chat_template_kwargs={"enable_thinking": False},
         )
-        params = request.build_chat_params(None, "auto")
+        params = request.build_chat_params()
         assert params.chat_template_kwargs["enable_thinking"] is False
 
     def test_reasoning_effort_still_in_kwargs(self):
         request = _build_responses_request(
             reasoning=Reasoning(effort="high"),
         )
-        params = request.build_chat_params(None, "auto")
+        params = request.build_chat_params()
         assert params.chat_template_kwargs["reasoning_effort"] == "high"
 
     def test_effort_map_rewrites_effort(self):
         request = _build_responses_request(
             reasoning=Reasoning(effort="medium"),
         )
-        params = request.build_chat_params(None, "auto", {"medium": "low"})
+        params = request.build_chat_params(reasoning_effort_map={"medium": "low"})
         assert params.chat_template_kwargs["reasoning_effort"] == "low"

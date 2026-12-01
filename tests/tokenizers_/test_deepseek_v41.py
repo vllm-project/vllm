@@ -234,7 +234,7 @@ def test_top_level_effort_overrides_template_effort():
         reasoning_effort="low",
         chat_template_kwargs={"reasoning_effort": 100},
     )
-    kwargs = request.build_chat_params(None, "auto").get_apply_chat_template_kwargs()
+    kwargs = request.build_chat_params().get_apply_chat_template_kwargs()
     assert "Reasoning Effort: 50 " in render(request.messages, **kwargs)
 
 
@@ -516,7 +516,7 @@ def test_continue_final_message_through_chat_request():
         ],
         continue_final_message=True,
     )
-    kwargs = request.build_chat_params(None, "auto").get_apply_chat_template_kwargs()
+    kwargs = request.build_chat_params().get_apply_chat_template_kwargs()
     assert render(request.messages, **kwargs).endswith("The answer is ")
 
 

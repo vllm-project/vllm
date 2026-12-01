@@ -10,7 +10,7 @@ import torch.nn.functional as F
 from vllm import PoolingParams, PoolingRequestOutput, TokensPrompt
 from vllm.exceptions import ChatTemplateResolutionError, VLLMValidationError
 from vllm.logger import init_logger
-from vllm.renderers import TokenizeParams, merge_kwargs
+from vllm.renderers import ChatParams, TokenizeParams, merge_kwargs
 from vllm.renderers.chat_utils import (
     ChatTemplateContentFormat,
     ChatTemplateContentFormatOption,
@@ -777,9 +777,11 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
         model_config = self.model_config
         tokenizer = self.tokenizer
 
-        chat_template_kwargs = merge_kwargs(
-            self.chat_template_config.default_chat_template_kwargs, chat_template_kwargs
-        )
+        chat_template_kwargs = self.renderer.resolve_chat_params(
+            ChatParams(),
+            fallback_config=self.chat_template_config,
+            template_kwargs=chat_template_kwargs,
+        ).chat_template_kwargs
         if chat_template is None and self.saved_chat_template is not None:
             chat_template = self.saved_chat_template
             chat_template_kwargs = merge_kwargs(

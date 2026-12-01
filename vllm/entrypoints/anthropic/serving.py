@@ -388,12 +388,10 @@ class AnthropicServingMessages(OpenAIServingChat):
             for role, marker in zip(("system", "user") * 2, markers)
         ]
         renderer = online_renderer.renderer
-        template_config = online_renderer.chat_template_config
-        params = ChatParams(
-            chat_template=template_config.chat_template,
-            chat_template_content_format=template_config.chat_template_content_format,
-            chat_template_kwargs={"add_generation_prompt": True},
-        ).with_defaults(template_config.default_chat_template_kwargs)
+        params = renderer.resolve_chat_params(
+            ChatParams(chat_template_kwargs={"add_generation_prompt": True}),
+            fallback_config=online_renderer.chat_template_config,
+        )
 
         def render(msgs: list[Any]) -> str:
             _, prompt = renderer.render_messages(msgs, params)

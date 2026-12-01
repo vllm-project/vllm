@@ -347,9 +347,6 @@ class TestCmplPath:
             online_renderer.preprocess_chat(
                 request,
                 [{"role": "user", "content": "hello"}],
-                default_template=None,
-                default_template_content_format="auto",
-                default_template_kwargs=None,
                 tok_params=object(),
             )
         )

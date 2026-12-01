@@ -21,10 +21,7 @@ from vllm.renderers import (
     map_reasoning_effort,
     merge_kwargs,
 )
-from vllm.renderers.chat_utils import (
-    ChatCompletionMessageParam,
-    ChatTemplateContentFormatOption,
-)
+from vllm.renderers.chat_utils import ChatCompletionMessageParam
 
 
 class TokenizeCompletionRequest(OpenAIBaseModel):
@@ -157,8 +154,6 @@ class TokenizeChatRequest(OpenAIBaseModel):
 
     def build_chat_params(
         self,
-        default_template: str | None,
-        default_template_content_format: ChatTemplateContentFormatOption,
         reasoning_effort_map: dict[str, str] | None = None,
     ) -> ChatParams:
         reasoning_effort = map_reasoning_effort(
@@ -179,8 +174,7 @@ class TokenizeChatRequest(OpenAIBaseModel):
             extra_kwargs["enable_thinking"] = reasoning_effort != "none"
 
         return ChatParams(
-            chat_template=self.chat_template or default_template,
-            chat_template_content_format=default_template_content_format,
+            chat_template=self.chat_template or None,
             chat_template_kwargs=merge_kwargs(
                 self.chat_template_kwargs,
                 extra_kwargs,

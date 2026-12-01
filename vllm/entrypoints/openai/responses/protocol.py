@@ -85,10 +85,7 @@ from vllm.renderers import (
     map_reasoning_effort,
     merge_kwargs,
 )
-from vllm.renderers.chat_utils import (
-    ChatCompletionMessageParam,
-    ChatTemplateContentFormatOption,
-)
+from vllm.renderers.chat_utils import ChatCompletionMessageParam
 from vllm.sampling_params import (
     RequestOutputKind,
     SamplingParams,
@@ -749,8 +746,6 @@ class ResponsesRequest(OpenAIBaseModel):
 
     def build_chat_params(
         self,
-        default_template: str | None,
-        default_template_content_format: ChatTemplateContentFormatOption,
         reasoning_effort_map: dict[str, str] | None = None,
     ) -> ChatParams:
         from .utils import should_continue_final_message
@@ -780,8 +775,6 @@ class ResponsesRequest(OpenAIBaseModel):
             extra_kwargs["enable_thinking"] = reasoning_effort != "none"
 
         return ChatParams(
-            chat_template=default_template,
-            chat_template_content_format=default_template_content_format,
             chat_template_kwargs=merge_kwargs(
                 self.chat_template_kwargs,
                 extra_kwargs,

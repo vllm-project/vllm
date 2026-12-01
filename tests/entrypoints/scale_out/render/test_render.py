@@ -39,6 +39,7 @@ from vllm.entrypoints.scale_out.token_in_token_out.protocol import (
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
 from vllm.entrypoints.serve.utils.api_utils import create_json_response
 from vllm.multimodal.utils import encode_image_url, encode_video_url
+from vllm.renderers import BaseRenderer
 from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.renderers.types import ChatTemplateConfig
 from vllm.sampling_params import SamplingParams
@@ -448,6 +449,10 @@ async def test_render_responses_carries_reasoning_parser_kwargs(
     online.chat_template_config.chat_template = None
     online.chat_template_config.chat_template_content_format = "auto"
     online.chat_template_config.default_chat_template_kwargs = {"enable_thinking": True}
+    online.renderer.chat_template_config = None
+    online.renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(
+        online.renderer
+    )
     monkeypatch.setattr(
         online,
         "effective_chat_template_kwargs",

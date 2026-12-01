@@ -253,8 +253,6 @@ def test_harmony_tokenize_and_count_tokens_max_limit():
     serving_tok = ServingTokenization(
         models=models,
         online_renderer=online_renderer,
-        chat_template=None,
-        chat_template_content_format="auto",
         max_tokenize_tokens=3,
     )
 

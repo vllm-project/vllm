@@ -580,9 +580,6 @@ async def test_online_renderer_rejects_mm_processor_kwargs_by_default():
         await online_renderer.preprocess_chat(
             request,
             request.messages,
-            default_template=None,
-            default_template_content_format="auto",
-            default_template_kwargs=None,
         )
 
 
@@ -609,9 +606,6 @@ async def test_online_renderer_rejects_media_io_kwargs_by_default():
         await online_renderer.preprocess_chat(
             request,
             request.messages,
-            default_template=None,
-            default_template_content_format="auto",
-            default_template_kwargs=None,
         )
 
 
