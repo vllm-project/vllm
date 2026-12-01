@@ -179,6 +179,10 @@ class TorchDistNcclEplbCommunicator(EplbCommunicator):
 class TorchDistGlooStagedEplbCommunicator(EplbCommunicator):
     """EPLB communicator using gloo P2P with CPU staging."""
 
+    @property
+    def needs_profile_buffer_reservation(self) -> bool:
+        return False
+
     def __init__(
         self,
         cpu_group: ProcessGroup,
