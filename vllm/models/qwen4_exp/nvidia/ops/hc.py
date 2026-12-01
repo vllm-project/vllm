@@ -184,9 +184,9 @@ def hc_gate_mix(x: torch.Tensor, gate: torch.Tensor, hc_count: int) -> torch.Ten
     return out
 
 
-# On B300 the fused kernel beats the GEMM + hc_gate_mix chain from M ~ 32
-# on (CUPTI, cold L2): 5.5x at M=32, ~5x at M=192.
-MIN_FUSED_UP_M = 48
+# Benchmarked on the full PDL chain (not isolated kernels), so the crossover
+# includes the early-trigger overlap.
+SM100_DOWN_MIN_M = 9
 
 
 def hc_down_silu_sm100_supported(
@@ -221,7 +221,7 @@ def hc_down_silu_sm100(
 
 
 @triton.jit(do_not_specialize=["num_tokens"])
-def _hc_up_gate_mix_sm90_kernel(
+def _hc_up_gate_mix_triton_kernel(
     lowrank,
     weight,
     xn,
@@ -233,13 +233,13 @@ def _hc_up_gate_mix_sm90_kernel(
     stride_weight_k: tl.constexpr,
     stride_xn_m: tl.constexpr,
     stride_xn_n: tl.constexpr,
+    HIDDEN: tl.constexpr,
+    RANK: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ):
     # Each output tile needs matching features from all four HC streams.
-    HIDDEN: tl.constexpr = 2560
-    RANK: tl.constexpr = 320
     HC: tl.constexpr = 4
     GROUP_M: tl.constexpr = 8
     tile = tl.program_id(0)
@@ -273,8 +273,8 @@ def _hc_up_gate_mix_sm90_kernel(
         )
         acc = tl.dot(a, tl.trans(w), acc)
 
-    # Match F.linear's bf16 output and the original stream accumulation order.
-    gate = tl.sigmoid(acc.to(tl.bfloat16).to(tl.float32))
+    # Match F.linear's rounded output and the original stream accumulation order.
+    gate = tl.sigmoid(acc.to(output.dtype.element_ty).to(tl.float32))
     x = tl.load(
         xn + rows[:, None] * stride_xn_m + gate_cols[None, :] * stride_xn_n,
         rows[:, None] < num_tokens,
@@ -297,55 +297,82 @@ def _hc_up_gate_mix_sm90_kernel(
     )
 
 
-def hc_up_gate_mix_supported(w_up: torch.Tensor, hc_count: int) -> bool:
+def hc_up_gate_mix_small_m_supported(w_up: torch.Tensor, hc_count: int) -> bool:
+    """`hc_up_gate_mix_small_m`: warp MMAs over 32-wide K tiles, 16 hidden
+    columns per CTA. Kept here so the check does not import CuTe DSL."""
+    width, rank = w_up.shape
     return (
-        (
-            current_platform.is_device_capability(90)
-            or (
-                current_platform.is_device_capability_family(100)
-                and hasattr(torch.ops._C, "qwen4_exp_hc_up_gate_mix")
-            )
-        )
+        current_platform.has_device_capability(80)
+        and hc_count == 4
+        and w_up.dtype in (torch.bfloat16, torch.float16)
+        and rank % 32 == 0
+        and width % 64 == 0
+    )
+
+
+def hc_up_gate_mix_tcgen05_supported(w_up: torch.Tensor, hc_count: int) -> bool:
+    return (
+        current_platform.is_device_capability_family(100)
+        and hasattr(torch.ops._C, "qwen4_exp_hc_up_gate_mix")
         and hc_count == 4
         and w_up.dtype == torch.bfloat16
         and tuple(w_up.shape) == (4 * 2560, 320)
     )
 
 
-def hc_up_gate_mix(
+def hc_up_gate_mix_tcgen05(
     lowrank: torch.Tensor, xn: torch.Tensor, w_up: torch.Tensor
 ) -> torch.Tensor:
-    """Fuse the BF16 up projection and gate mix for four streams, H=2560, K=320.
+    """tcgen05 up projection + gate mix for four streams, H=2560, K=320.
 
-    SM90 rounds the gate to BF16 before sigmoid. SM100 keeps it in FP32.
+    The gate stays in FP32. `w_up` must be a static weight: it is loaded
+    before the PDL wait.
     """
-    if current_platform.is_device_capability(90):
-        assert lowrank.shape == (xn.shape[0], 320)
-        assert xn.ndim == 2 and xn.shape[1] == 10240
-        assert w_up.shape == (10240, 320)
-        assert lowrank.dtype == xn.dtype == w_up.dtype == torch.bfloat16
-        assert lowrank.device == xn.device == w_up.device
-        out = xn.new_empty(xn.shape[0], 2560)
-        block_m, block_n, block_k = 64, 128, 32
-        grid = (triton.cdiv(xn.shape[0], block_m) * (xn.shape[1] // block_n),)
-        _hc_up_gate_mix_sm90_kernel[grid](
-            lowrank,
-            w_up,
-            xn,
-            out,
-            xn.shape[0],
-            *lowrank.stride(),
-            *w_up.stride(),
-            *xn.stride(),
-            block_m,
-            block_n,
-            block_k,
-            num_warps=4,
-            num_stages=4,
-        )
-        return out
     out = xn.new_empty(xn.shape[0], xn.shape[1] // 4)
     torch.ops._C.qwen4_exp_hc_up_gate_mix(out, lowrank, xn, w_up)
+    return out
+
+
+def hc_up_gate_mix_triton_supported(w_up: torch.Tensor, hc_count: int) -> bool:
+    """32-wide K tiles and 32 hidden columns per stream per tile."""
+    width, rank = w_up.shape
+    return (
+        hc_count == 4
+        and w_up.dtype in (torch.bfloat16, torch.float16)
+        and rank % 32 == 0
+        and width % 128 == 0
+    )
+
+
+def hc_up_gate_mix_triton(
+    lowrank: torch.Tensor, xn: torch.Tensor, w_up: torch.Tensor
+) -> torch.Tensor:
+    """Triton up projection + gate mix for four streams.
+
+    Rounds the gate to the input dtype before the sigmoid, as F.linear does.
+    """
+    hidden = xn.shape[1] // 4
+    rank = lowrank.shape[1]
+    out = xn.new_empty(xn.shape[0], hidden)
+    block_m, block_n, block_k = 64, 128, 32
+    grid = (triton.cdiv(xn.shape[0], block_m) * (xn.shape[1] // block_n),)
+    _hc_up_gate_mix_triton_kernel[grid](
+        lowrank,
+        w_up,
+        xn,
+        out,
+        xn.shape[0],
+        *lowrank.stride(),
+        *w_up.stride(),
+        *xn.stride(),
+        hidden,
+        rank,
+        block_m,
+        block_n,
+        block_k,
+        num_warps=4,
+        num_stages=4,
+    )
     return out
 
 
@@ -472,6 +499,8 @@ def _hc_combine_norm_kernel(
 
     if launch_pdl:
         tl.extra.cuda.gdc_wait()
+        # Early at every M on purpose: neutral at large M, faster at small M.
+        tl.extra.cuda.gdc_launch_dependents()
 
     # Start the uncached residual load first, then issue the other combine
     # loads before consuming any of them.
@@ -496,9 +525,6 @@ def _hc_combine_norm_kernel(
     out = out.to(tl.float32)
     sum_sq = tl.sum(tl.sum(out * out, axis=1), axis=0)
     rrms = tl.rsqrt(sum_sq / HC_DIM + EPS)
-
-    if launch_pdl:
-        tl.extra.cuda.gdc_launch_dependents()
 
     if inj_ptr is not None:
         # Loading the weight earlier helps decode but keeps the tile live across
