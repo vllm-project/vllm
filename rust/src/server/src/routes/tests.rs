@@ -6794,6 +6794,69 @@ async fn generate_accepts_metadata_only_features_with_ec_transfer_params() {
     engine_task.finish().await;
 }
 
+/// A language-model-only decode server has no multimodal processor; on a
+/// KV consumer it still takes items whose embeddings arrive by transfer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn generate_accepts_remote_prefill_metadata_only_features_without_a_processor() {
+    let mut rendered: serde_json::Value =
+        serde_json::from_slice(&render_image_chat(Some("metadata"), Some("image-1")).await)
+            .expect("decode render response");
+    rendered["kv_transfer_params"] = json!({"do_remote_prefill": true});
+    let mut ready = default_ready_response();
+    ready.allow_missing_mm_embeddings = true;
+
+    let (chat, engine_task) = test_models_with_ready_engine_outputs_and_backend(
+        b"engine-generate-metadata-only-language-model-only",
+        ready,
+        |request_id| engine_outputs_for_request(request_id, default_stream_output_specs()),
+        |request| {
+            let features = request.mm_features.as_ref().expect("multimodal features");
+            assert_eq!(features.len(), 1);
+            assert!(features[0].is_metadata_only);
+        },
+        Arc::new(FakeChatBackend::new()),
+    )
+    .await;
+
+    let (status, json) = post_json(
+        &mut multimodal_generate_app(chat),
+        "/inference/v1/generate",
+        rendered,
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{json}");
+    engine_task.finish().await;
+}
+
+/// Without a processor, an engine that does not accept missing embeddings
+/// still rejects metadata-only features, even with EC transfer params.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn generate_rejects_metadata_only_features_without_a_processor_or_consumer_role() {
+    let mut rendered: serde_json::Value =
+        serde_json::from_slice(&render_image_chat(Some("metadata"), Some("image-1")).await)
+            .expect("decode render response");
+    rendered["ec_transfer_params"] = json!({"do_remote_encode": false});
+    let (chat, _engine_task) = test_models_with_engine_outputs_and_backend(
+        b"engine-generate-metadata-only-no-processor",
+        default_stream_output_specs(),
+        Arc::new(FakeChatBackend::new()),
+    )
+    .await;
+
+    let (status, json) = post_json(
+        &mut multimodal_generate_app(chat),
+        "/inference/v1/generate",
+        rendered,
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+    assert_eq!(json["error"]["param"], "features");
+}
+
 /// A client `uuid` spelled like another item's content hash gets a different
 /// cache key, so it cannot hit that item's engine cache entries.
 #[tokio::test]

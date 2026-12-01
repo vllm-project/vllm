@@ -47,7 +47,7 @@ mod image;
 mod input;
 mod item;
 mod models;
-mod preprocessed;
+pub(crate) mod preprocessed;
 mod tensor;
 mod timing;
 mod video;
