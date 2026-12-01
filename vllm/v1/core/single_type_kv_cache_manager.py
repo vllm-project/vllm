@@ -3,7 +3,7 @@
 import itertools
 from abc import ABC, abstractmethod
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, Final
 
@@ -1967,10 +1967,6 @@ class MambaManager(SingleTypeKVCacheManager):
             self._tips: dict[BlockHash, BlockHash | None] = {}
             self._req_hit: dict[str, BlockHash] = {}
             self._req_tip: dict[str, tuple[int, BlockHash]] = {}
-            self._req_ext_hit_tokens: dict[str, int] = {}
-            self._tip_observers: list[
-                Callable[[Request, BlockHash | None, BlockHash | None], None]
-            ] = []
 
     def add_local_computed_blocks(
         self,
@@ -1985,15 +1981,14 @@ class MambaManager(SingleTypeKVCacheManager):
             num_local_computed_tokens,
             num_external_computed_tokens,
         )
-        if self.enable_caching:
-            if num_external_computed_tokens > 0:
-                self._req_ext_hit_tokens[request_id] = (
-                    num_local_computed_tokens + num_external_computed_tokens
-                )
-            elif new_computed_blocks and new_computed_blocks[-1].block_hash is not None:
-                self._req_hit[request_id] = get_block_hash(
-                    new_computed_blocks[-1].block_hash
-                )
+        if (
+            self.enable_caching
+            and new_computed_blocks
+            and new_computed_blocks[-1].block_hash is not None
+        ):
+            self._req_hit[request_id] = get_block_hash(
+                new_computed_blocks[-1].block_hash
+            )
 
     @classmethod
     def find_longest_cache_hit(
@@ -2488,7 +2483,6 @@ class MambaManager(SingleTypeKVCacheManager):
             self._producer_partial_tail_reqs.pop(request_id, None)
             self._req_hit.pop(request_id, None)
             self._req_tip.pop(request_id, None)
-            self._req_ext_hit_tokens.pop(request_id, None)
             # An offer is only guaranteed to hold committed bytes until the end
             # of the pass that made it. This request's blocks are going back to
             # the pool now, so drop its not-yet-offered hand-offs rather than
@@ -2605,31 +2599,19 @@ class MambaManager(SingleTypeKVCacheManager):
         if self.enable_caching:
             self._deprioritize_superseded_state(request)
 
-    def add_tip_observer(
-        self,
-        observer: Callable[[Request, BlockHash | None, BlockHash | None], None],
-    ) -> None:
-        """Register a callback notified with `(request, hit_hash, tip_hash)`
-        when a finished request advances this manager's Mamba tip chain."""
-        if self.prefix_caching and observer not in self._tip_observers:
-            self._tip_observers.append(observer)
-
     def _record_tip(self, request_id: str, block: KVCacheBlock) -> None:
         if block.block_hash is None or block.block_hash_num_tokens is None:
             return
-        block_hash = get_block_hash(block.block_hash)
-        if self._req_ext_hit_tokens.get(request_id) == block.block_hash_num_tokens:
-            self._req_ext_hit_tokens.pop(request_id)
-            self._req_hit[request_id] = block_hash
-            return
         prev = self._req_tip.get(request_id)
         if prev is None or block.block_hash_num_tokens > prev[0]:
-            self._req_tip[request_id] = (block.block_hash_num_tokens, block_hash)
+            self._req_tip[request_id] = (
+                block.block_hash_num_tokens,
+                get_block_hash(block.block_hash),
+            )
 
     def _deprioritize_superseded_state(self, request: Request) -> None:
         hit_hash = self._req_hit.pop(request.request_id, None)
         tip = self._req_tip.pop(request.request_id, None)
-        ext_hit_tokens = self._req_ext_hit_tokens.pop(request.request_id, None)
         if request.status not in (
             RequestStatus.FINISHED_STOPPED,
             RequestStatus.FINISHED_LENGTH_CAPPED,
@@ -2637,45 +2619,6 @@ class MambaManager(SingleTypeKVCacheManager):
         ):
             return
 
-        if (
-            hit_hash is None
-            and ext_hit_tokens is not None
-            and ext_hit_tokens > 0
-            and ext_hit_tokens % self.block_pool.hash_block_size == 0
-        ):
-            ext_idx = ext_hit_tokens // self.block_pool.hash_block_size - 1
-            if 0 <= ext_idx < len(request.block_hashes):
-                hit_hash = request.block_hashes[ext_idx]
-
-        tip_hash = tip[1] if tip is not None else None
-        self.advance_tip_chain(request, hit_hash, tip_hash)
-        for observer in self._tip_observers:
-            observer(request, hit_hash, tip_hash)
-
-    def advance_tip_chain(
-        self,
-        request: Request,
-        hit_hash: BlockHash | None,
-        tip_hash: BlockHash | None,
-        *,
-        extra_liveness_pool: BlockPool | None = None,
-    ) -> BlockHash | None:
-        """Advance the `k=1` Mamba tip chain and deprioritize any `t-2` state.
-
-        Args:
-            request: Finished request releasing its state.
-            hit_hash: Mamba checkpoint hash `request` resumed from, if any.
-            tip_hash: Deepest Mamba checkpoint hash `request` cached, if any.
-            extra_liveness_pool: Optional secondary block pool whose cached
-                blocks keep tracked tips alive during periodic compaction.
-
-        Returns:
-            The superseded `t-2` block hash if one was retired from tracking,
-            or `None`.
-
-        """
-        if not self.enable_caching:
-            return None
         pool = self.block_pool
         gids = [self.kv_cache_group_id]
         tips = self._tips
@@ -2692,10 +2635,10 @@ class MambaManager(SingleTypeKVCacheManager):
         if junction_hash is not None:
             tips.pop(junction_hash, None)
 
+        tip_hash = tip[1] if tip is not None else None
         if tip_hash is None or tip_hash in (hit_hash, junction_hash):
-            return None
+            return
 
-        superseded_hash: BlockHash | None = None
         if hit_hash is None or hit_hash not in tips:
             tips[tip_hash] = None
         elif (prev := tips[hit_hash]) == _FALLBACK_TIP:
@@ -2705,32 +2648,25 @@ class MambaManager(SingleTypeKVCacheManager):
         else:
             tips[hit_hash] = _FALLBACK_TIP
             tips[tip_hash] = hit_hash
-            if prev is not None and tips.pop(prev, None) is not None:
-                superseded_hash = prev
-                if stale := pool.get_cached_block(prev, gids):
-                    pool.deprioritize_blocks(stale)
+            if (
+                prev is not None
+                and tips.pop(prev, None) is not None
+                and (stale := pool.get_cached_block(prev, gids))
+            ):
+                pool.deprioritize_blocks(stale)
 
-        max_tips = pool.num_gpu_blocks + (
-            extra_liveness_pool.num_gpu_blocks if extra_liveness_pool is not None else 0
-        )
-        if len(tips) > max_tips:
+        if len(tips) > pool.num_gpu_blocks:
             self._tips = {
                 h: v
                 for h, v in tips.items()
                 if pool.get_cached_block(h, gids) is not None
-                or (
-                    extra_liveness_pool is not None
-                    and extra_liveness_pool.get_cached_block(h, gids) is not None
-                )
             }
-        return superseded_hash
 
     def reset_prefix_cache(self) -> None:
         if self.prefix_caching:
             self._tips.clear()
             self._req_hit.clear()
             self._req_tip.clear()
-            self._req_ext_hit_tokens.clear()
 
     def new_step_starts(self) -> None:
         self.cached_blocks_this_step.clear()

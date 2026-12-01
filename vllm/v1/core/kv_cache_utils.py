@@ -289,9 +289,6 @@ class FreeKVCacheBlockQueue:
         # First block inserted via append/append_n (the cached/evict-last tail).
         # Maintained so middle-tier blocks can be spliced before it in O(1).
         self._cached_head: KVCacheBlock | None = None
-        # First block in the middle deprioritized segment inserted via
-        # insert_before_cached(); segment spans [_deprioritized_head, _cached_head).
-        self._deprioritized_head: KVCacheBlock | None = None
         if self.num_free_blocks > 0:
             # Connect fake_head and fake_tail to the first and last block
             # respectively.
@@ -334,7 +331,10 @@ class FreeKVCacheBlockQueue:
         head.next_free_block = next_block
         next_block.prev_free_block = head
 
-        self._advance_heads_past(first_block, next_block)
+        if first_block is self._cached_head:
+            self._cached_head = (
+                next_block if next_block is not self.fake_free_list_tail else None
+            )
 
         # Remove the block from the linked list.
         first_block.prev_free_block = first_block.next_free_block = None
@@ -366,7 +366,10 @@ class FreeKVCacheBlockQueue:
             if next_block is not None:
                 self.fake_free_list_head.next_free_block = next_block
                 next_block.prev_free_block = self.fake_free_list_head
-            self._advance_heads_past(curr_block, next_block)
+            if curr_block is self._cached_head:
+                self._cached_head = (
+                    next_block if next_block is not self.fake_free_list_tail else None
+                )
             return [curr_block]
 
         # Pop n blocks from the head of the list
@@ -389,15 +392,6 @@ class FreeKVCacheBlockQueue:
             self._cached_head = (
                 curr_block if curr_block is not self.fake_free_list_tail else None
             )
-        if (
-            self._deprioritized_head is not None
-            and self._deprioritized_head.prev_free_block is None
-        ):
-            self._deprioritized_head = (
-                curr_block
-                if curr_block not in (self._cached_head, self.fake_free_list_tail)
-                else None
-            )
         return ret
 
     def remove(self, block: KVCacheBlock) -> None:
@@ -419,7 +413,10 @@ class FreeKVCacheBlockQueue:
         # Link the next block to the previous block.
         next_block.prev_free_block = prev_block
 
-        self._advance_heads_past(block, next_block)
+        if block is self._cached_head:
+            self._cached_head = (
+                next_block if next_block is not self.fake_free_list_tail else None
+            )
 
         # Remove the block from the linked list.
         block.prev_free_block = block.next_free_block = None
@@ -521,35 +518,10 @@ class FreeKVCacheBlockQueue:
             prev_block = block
         prev_block.next_free_block = target
         target.prev_free_block = prev_block
-        if self._deprioritized_head is None:
-            self._deprioritized_head = blocks[0]
         self.num_free_blocks += len(blocks)
-
-    def _advance_heads_past(
-        self, removed: KVCacheBlock, next_block: KVCacheBlock | None
-    ) -> None:
-        if removed is self._cached_head:
-            self._cached_head = (
-                next_block if next_block is not self.fake_free_list_tail else None
-            )
-        if removed is self._deprioritized_head:
-            self._deprioritized_head = (
-                next_block
-                if next_block not in (self._cached_head, self.fake_free_list_tail)
-                else None
-            )
-
-    @property
-    def cached_head(self) -> KVCacheBlock | None:
-        return self._cached_head
-
-    @property
-    def deprioritized_head(self) -> KVCacheBlock | None:
-        return self._deprioritized_head
 
     def reset_cached_head(self) -> None:
         self._cached_head = None
-        self._deprioritized_head = None
 
     def get_all_free_blocks(self) -> list[KVCacheBlock]:
         """Get all free blocks in the free list. Mainly used for testing.
