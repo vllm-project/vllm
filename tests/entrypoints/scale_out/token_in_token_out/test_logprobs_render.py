@@ -456,6 +456,10 @@ def test_packed_top_k_rows_of_other_width_fail():
         ({"sampling_params": {"logprobs": 0}}, "got 0"),
         ({"sampling_params": {"logprobs": -1}}, "got -1"),
         ({"sampling_params": {"logprobs": 2, "prompt_logprobs": 1}}, "prompt"),
+        (
+            {"sampling_params": {"logprobs": 2, "logprob_token_ids": [7, 9]}},
+            "logprob_token_ids",
+        ),
     ],
 )
 def test_packed_top_k_logprobs_invalid_requests(fields, message):

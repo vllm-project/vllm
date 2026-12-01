@@ -504,6 +504,11 @@ class GenerateRequest(BaseModel):
                 "packed_top_k_logprobs is not supported with "
                 "sampling_params.prompt_logprobs"
             )
+        if self.sampling_params.logprob_token_ids is not None:
+            raise ValueError(
+                "packed_top_k_logprobs is not supported with "
+                "sampling_params.logprob_token_ids"
+            )
         return self
 
     @model_validator(mode="after")
