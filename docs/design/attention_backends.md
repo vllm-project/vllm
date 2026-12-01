@@ -212,13 +212,6 @@ FlashInfer's Cake FMHA kernels (`backend="cake"`) instead of trtllm-gen, on
 NVIDIA SM100 and SM103 GPUs. FlashInfer picks the Cake route for each call;
 shapes outside Cake's optimized routes run on its slow reference kernel.
 
-For example, Nemotron 3.5 Super with an NVFP4 KV cache on SM100 needs a
-FlashInfer build with `flashinfer.cake_fmha_super_nvfp4` and 128-token blocks:
-
-```bash
-vllm serve <model> --kv-cache-dtype nvfp4 --block-size 128 --attention-backend CAKE
-```
-
 ## MiniMax M3 Sparse Attention Backends
 
 Block-sparse GQA backend used by MiniMax M3 sparse ("lightning indexer")
