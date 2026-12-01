@@ -731,6 +731,22 @@ class ResponsesRequest(OpenAIBaseModel):
     def _normalize_prompt_cache_retention(cls, value: object) -> object:
         return "in_memory" if value == "in-memory" else value
 
+    @field_validator("top_logprobs", mode="before")
+    @classmethod
+    def _validate_top_logprobs(cls, value: object) -> object:
+        if value is not None and (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or isinstance(value, float)
+            and not value.is_integer()
+        ):
+            raise VLLMValidationError(
+                "`top_logprobs` must be an integer.",
+                parameter="top_logprobs",
+                value=value,
+            )
+        return value
+
     def build_chat_params(
         self,
         default_template: str | None,
