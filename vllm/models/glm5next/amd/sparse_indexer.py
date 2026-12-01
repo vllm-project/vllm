@@ -10,6 +10,7 @@ from vllm._aiter_ops import rocm_aiter_ops
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import CUDAGraphMode, get_current_vllm_config_or_none
 from vllm.forward_context import get_forward_context
+from vllm.logger import init_logger
 from vllm.model_executor.custom_op import CustomOp
 from vllm.model_executor.layers.indexer_topk import get_indexer_topk
 from vllm.models.glm5next.amd.ops import kpool_compress as kpool_ops
@@ -43,8 +44,16 @@ from vllm.v1.attention.ops.common import pack_seq_triton, unpack_seq_triton
 from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
     _decode_logits_workspace,
     _max_decode_logits_rows,
+    exchange_shardq_topk,
+    indexer_shardq_enabled,
+    reserve_shardq_exchange,
 )
 from vllm.v1.worker.workspace import current_workspace_manager
+
+logger = init_logger(__name__)
+
+# Below this the exchange costs more than the split saves.
+_SHARDQ_MIN_SEQ_LEN = 16384
 
 _GFX950_KPOOL_AITER_MAX_POOLS = 256 * 1024  # (1M ctx)
 _GFX950_KPOOL_AITER_MIN_POOLS = 16 * 1024
@@ -212,6 +221,10 @@ def sparse_attn_indexer_kpool(
         _ = torch.empty(
             prefill_cap_elems, dtype=torch.uint8, device=hidden_states.device
         )
+        # The pool ids exchanged under ShardQ: this rank's rows, then every
+        # rank's.
+        pool_ids = topk_indices_buffer[:, : topk_tokens // index_kpool]
+        reserve_shardq_exchange(k_cache_prefix, pool_ids, pool_ids)
 
         return topk_indices_buffer
     attn_metadata_narrowed = attn_metadata[k_cache_prefix]
@@ -337,6 +350,22 @@ def sparse_attn_indexer_kpool(
             _pos = positions[num_decode_tokens:num_tokens].to(torch.int32)
             _buf = topk_indices_buffer[num_decode_tokens:num_tokens]
             _fill_causal_indices(_buf, _pos)
+        # Under ShardQ the chunks index the shardq_gather_indices tokens; the
+        # Indexer may have projected q and weights for those rows only.
+        prefill_q, prefill_weights = q_quant, weights
+        indices = prefill_metadata.shardq_gather_indices
+        if indices is not None and q_quant.shape[0] != indices.shape[0]:
+            prefill_q, prefill_weights = q_quant[indices], weights[indices]
+        select_k = topk_tokens // index_kpool if index_kpool > 1 else topk_tokens
+        # Exchange pool ids, not tokens: a quarter of the top-k rows.
+        pool_buf = None
+        if prefill_metadata.shardq_split is not None and not short_prefill:
+            assert positions is not None
+            pool_buf = torch.empty(
+                (num_tokens, select_k),
+                dtype=torch.int32,
+                device=topk_indices_buffer.device,
+            )
 
         # Get the full shared workspace buffers once (will allocate on first use).
         # Layout switches between FP8 (head_dim bytes + 4-byte fp32 scale) and
@@ -368,7 +397,7 @@ def sparse_attn_indexer_kpool(
                     token_to_seq=chunk.token_to_seq,
                 )
 
-            q_slice = q_quant[chunk.token_start : chunk.token_end]
+            q_slice = prefill_q[chunk.token_start : chunk.token_end]
             q_scale_slice = (
                 q_scale[chunk.token_start : chunk.token_end]
                 if q_scale is not None
@@ -392,7 +421,7 @@ def sparse_attn_indexer_kpool(
             logits = rocm_fp8_mqa_logits(
                 q_slice_cast,
                 (k_quant_cast, k_scale_cast),
-                weights[chunk.token_start : chunk.token_end],
+                prefill_weights[chunk.token_start : chunk.token_end],
                 chunk.cu_seqlen_ks,
                 chunk.cu_seqlen_ke,
             )
@@ -400,9 +429,11 @@ def sparse_attn_indexer_kpool(
 
             # kpool: logits are pool-granular (compress_ratio == index_kpool),
             # so topk selects pools. We pick topk_tokens // kpool pools then
-            # expand each pool back to its kpool constituent tokens.
-            select_k = topk_tokens // index_kpool if index_kpool > 1 else topk_tokens
-            if index_kpool > 1:
+            # expand each pool back to its kpool constituent tokens, under
+            # ShardQ only after the gather below.
+            if pool_buf is not None:
+                topk_dst = pool_buf[chunk.token_start : chunk.token_end]
+            elif index_kpool > 1:
                 pool_topk = torch.empty(
                     (num_rows, select_k), dtype=torch.int32, device=logits.device
                 )
@@ -440,7 +471,7 @@ def sparse_attn_indexer_kpool(
                     select_k,
                 )
 
-            if index_kpool > 1:
+            if index_kpool > 1 and pool_buf is None:
                 if positions is not None:
                     # Fused expand-pools + append-tail into one Triton kernel
                     # (replaces ~25 elementwise ops); seq_len = pos + 1.
@@ -460,6 +491,24 @@ def sparse_attn_indexer_kpool(
                     topk_indices_buffer[
                         chunk.token_start : chunk.token_end, : expanded.shape[-1]
                     ] = expanded
+
+        if pool_buf is not None:
+            assert positions is not None
+            exchange_shardq_topk(
+                k_cache_prefix,
+                prefill_metadata,
+                pool_buf,
+                select_k,
+                cdiv(prefill_metadata.max_prefill_seq_len, index_kpool),
+            )
+            # Rows ShardQ counts as decodes every rank scored in place.
+            kpool_ops.expand_pools_and_append_tail(
+                pool_buf[num_decode_tokens:num_tokens],
+                positions[num_decode_tokens:num_tokens],
+                index_kpool,
+                seq_len_offset=1,
+                out=topk_indices_buffer[num_decode_tokens:num_tokens],
+            )
 
     if has_decode:
         decode_metadata = attn_metadata_narrowed.decode
@@ -786,6 +835,7 @@ class SparseAttnIndexerKpool(CustomOp):
         model_config = cfg.model_config if cfg is not None else None
         hf_config = model_config.hf_text_config if model_config is not None else None
         index_kpool = getattr(hf_config, "index_kpool", None) or 1
+        self.index_kpool = index_kpool
         if index_kpool > 1:
             kpool_ops.kpool_compress_dispatch.register_warmup(
                 k_cache=k_cache,
@@ -799,6 +849,30 @@ class SparseAttnIndexerKpool(CustomOp):
                     kpool=index_kpool,
                     head_dim=head_dim,
                 )
+
+    def enable_shardq(self, scores_split: bool = True) -> bool:
+        """Gather this rank's ShardQ top-k rows back into token order, leaving
+        attention head-sharded; with `scores_split`, also split this layer's
+        prefill. A layer that only reads a split, like MTP, still gathers."""
+        cfg = get_current_vllm_config_or_none()
+        if (
+            cfg is None
+            or self.index_kpool <= 1
+            or cfg.attention_config.hisparse_config is not None
+            or not indexer_shardq_enabled(cfg)
+        ):
+            return False
+        self.k_cache.gather_shardq_topk = True
+        if not scores_split:
+            return True
+        self.k_cache.use_shardq = True
+        self.k_cache.shardq_min_seq_len = _SHARDQ_MIN_SEQ_LEN
+        logger.info_once(
+            "Sharding kpool indexer prefill across TP ranks by token for "
+            "contexts of >= %d tokens (sparse_mla_shard_q).",
+            _SHARDQ_MIN_SEQ_LEN,
+        )
+        return True
 
     def forward_hip(
         self,
