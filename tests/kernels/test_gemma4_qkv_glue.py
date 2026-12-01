@@ -51,7 +51,11 @@ def test_qkv_glue(head_dim: int, rot_pairs: int, write_kv: bool, num_tokens: int
     cos_sin = torch.randn(4096, head_dim, device=dev).to(torch.bfloat16)
     q_w = (torch.randn(head_dim, device=dev) * 0.5 + 1).to(torch.bfloat16)
     k_w = (torch.randn(head_dim, device=dev) * 0.5 + 1).to(torch.bfloat16)
-    scales = [torch.tensor(s, device=dev) for s in (0.5, 1.0, 2.0)]
+    scales = (
+        torch.tensor(0.5, device=dev),
+        torch.tensor(1.0, device=dev),
+        torch.tensor(2.0, device=dev),
+    )
     nblocks = num_tokens // bs + 3
     kv = torch.zeros(nblocks, NKV, bs, 2 * head_dim, dtype=torch.uint8, device=dev)
     kc, vc = (t.view(fp8) for t in kv.transpose(1, 2).split(head_dim, dim=-1))
@@ -67,7 +71,12 @@ def test_qkv_glue(head_dim: int, rot_pairs: int, write_kv: bool, num_tokens: int
     def check(out, ref):
         torch.testing.assert_close(out.float(), ref.float(), rtol=0.14, atol=1e-2)
 
-    q_ref = _rope(_rms(qkv[:, : NQ * head_dim].view(-1, NQ, head_dim), q_w), cos_sin, pos, rot_pairs)
+    q_ref = _rope(
+        _rms(qkv[:, : NQ * head_dim].view(-1, NQ, head_dim), q_w),
+        cos_sin,
+        pos,
+        rot_pairs,
+    )
     check(q, _fp8(q_ref, scales[0]).view(num_tokens, -1))
     if not write_kv:
         return

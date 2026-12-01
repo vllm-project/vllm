@@ -2468,9 +2468,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ROCM_GEMMA4_FUSED_QKV_GLUE": lambda: bool(
         int(os.getenv("VLLM_ROCM_GEMMA4_FUSED_QKV_GLUE", "1"))
     ),
-    # Gemma4, ROCm unified attention with an fp8 KV cache: comma-separated indices of the
-    # large-head (global) KV-owning layers whose KV cache is stored as 4-bit e2m1 with the static
-    # per-tensor scales below (layers sharing their cache follow). Empty: all layers fp8.
+    # Gemma4, ROCm unified attention with an fp8 KV cache: comma-separated
+    # indices of the large-head (global) KV-owning layers whose KV cache is
+    # stored as 4-bit e2m1 with the static per-tensor scales below (layers
+    # sharing their cache follow). Empty: all layers fp8.
     "VLLM_ROCM_GEMMA4_KV4_LAYERS": lambda: os.getenv("VLLM_ROCM_GEMMA4_KV4_LAYERS", ""),
     "VLLM_ROCM_GEMMA4_KV4_K_SCALE": lambda: float(
         os.getenv("VLLM_ROCM_GEMMA4_KV4_K_SCALE", "0.035")

@@ -21,12 +21,13 @@
 from collections.abc import Iterable
 from dataclasses import replace
 from itertools import islice
-from typing import ClassVar
+from typing import TYPE_CHECKING, ClassVar, cast
 
 import torch
 from torch import nn
 
 from vllm import _custom_ops as ops
+from vllm import envs
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, VllmConfig
 from vllm.config.utils import getattr_iter
@@ -35,12 +36,10 @@ from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
 )
-from vllm import envs
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import get_act_and_mul_fn
 from vllm.model_executor.layers.attention import Attention
-from vllm.model_executor.layers.fusion.gemma4_qkv_glue import gemma4_qkv_glue
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEFactory,
     GateLinear,
@@ -49,6 +48,7 @@ from vllm.model_executor.layers.fused_moe import (
 from vllm.model_executor.layers.fused_moe.router.base_router import (
     get_moe_padding_mask,
 )
+from vllm.model_executor.layers.fusion.gemma4_qkv_glue import gemma4_qkv_glue
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -90,6 +90,11 @@ from .utils import (
     make_layers,
     maybe_prefix,
 )
+
+if TYPE_CHECKING:
+    from vllm.v1.attention.backends.rocm_aiter_unified_attn import (
+        RocmAiterUnifiedAttentionImpl,
+    )
 
 logger = init_logger(__name__)
 
@@ -587,23 +592,27 @@ class Gemma4Attention(nn.Module):
         )
         self._fused_glue = self._can_fuse_qkv_glue()
         self.kv4 = False
-        kv4_layers = {int(i) for i in envs.VLLM_ROCM_GEMMA4_KV4_LAYERS.split(",") if i.strip()}
+        kv4_layers = {
+            int(i) for i in envs.VLLM_ROCM_GEMMA4_KV4_LAYERS.split(",") if i.strip()
+        }
         if kv4_layers and not self.is_sliding and kv_owner_layer_idx in kv4_layers:
             if not self._fused_glue or self.head_dim != 512 or self.num_kv_heads != 2:
                 raise ValueError(
-                    "VLLM_ROCM_GEMMA4_KV4_LAYERS needs the fused qkv glue (fp8 KV cache, "
-                    "ROCM_AITER_UNIFIED_ATTN) and head_dim 512 with 2 KV heads"
+                    "VLLM_ROCM_GEMMA4_KV4_LAYERS needs the fused qkv glue "
+                    "(fp8 KV cache, ROCM_AITER_UNIFIED_ATTN) and head_dim 512 "
+                    "with 2 KV heads"
                 )
             self.kv4 = True
             self.attn.kv4 = True
-            self.attn.impl.kv4 = True
-            self.attn.impl.kv4_k_scale = envs.VLLM_ROCM_GEMMA4_KV4_K_SCALE
-            self.attn.impl.kv4_v_scale = envs.VLLM_ROCM_GEMMA4_KV4_V_SCALE
+            impl = cast("RocmAiterUnifiedAttentionImpl", self.attn.impl)
+            impl.kv4 = True
+            impl.kv4_k_scale = envs.VLLM_ROCM_GEMMA4_KV4_K_SCALE
+            impl.kv4_v_scale = envs.VLLM_ROCM_GEMMA4_KV4_V_SCALE
             if torch.get_default_device().type == "cuda":
                 from vllm.v1.attention.ops.rocm_kv4_attention import scale_tensor
 
-                scale_tensor(self.attn.impl.kv4_k_scale, torch.get_default_device())
-                scale_tensor(self.attn.impl.kv4_v_scale, torch.get_default_device())
+                scale_tensor(impl.kv4_k_scale, torch.get_default_device())
+                scale_tensor(impl.kv4_v_scale, torch.get_default_device())
             logger.info_once(
                 "Gemma4 attention: 4-bit KV cache on global layers %s",
                 envs.VLLM_ROCM_GEMMA4_KV4_LAYERS,

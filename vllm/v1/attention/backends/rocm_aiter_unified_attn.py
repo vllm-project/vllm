@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Attention layer with PagedAttention and Triton prefix prefill."""
 
-from typing import ClassVar
+from typing import Any, ClassVar, cast
 
 import torch
 
@@ -164,7 +164,8 @@ class RocmAiterUnifiedAttentionBackend(RocmAttentionBackend):
 
 
 class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
-    # 4-bit e2m1 KV cache (Gemma4 global layers, see ops/rocm_kv4_attention.py); set by the model
+    # 4-bit e2m1 KV cache (Gemma4 global layers, see
+    # ops/rocm_kv4_attention.py); set by the model
     kv4: bool = False
     kv4_k_scale: float = 1.0
     kv4_v_scale: float = 1.0
@@ -256,18 +257,37 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
         ks, vs = self.kv4_k_scale, self.kv4_v_scale
         if max_q == 1:
             kv4_decode_attention(
-                query[:n], key_cache, value_cache, output[:n], cu, seqused_k, block_table,
-                self.scale, layer._q_scale, ks, vs,
+                query[:n],
+                key_cache,
+                value_cache,
+                output[:n],
+                cu,
+                seqused_k,
+                block_table,
+                self.scale,
+                layer._q_scale,
+                ks,
+                vs,
             )
             return output
         nd = getattr(attn_metadata, "num_decodes", 0)
-        ndt = attn_metadata.num_decode_tokens if nd else 0
+        dynamic_metadata = cast(Any, attn_metadata)
+        ndt = dynamic_metadata.num_decode_tokens if nd else 0
         if nd:
             kv4_decode_attention(
-                query[:ndt], key_cache, value_cache, output[:ndt], cu[: nd + 1], seqused_k[:nd],
-                block_table[:nd], self.scale, layer._q_scale, ks, vs,
+                query[:ndt],
+                key_cache,
+                value_cache,
+                output[:ndt],
+                cu[: nd + 1],
+                seqused_k[:nd],
+                block_table[:nd],
+                self.scale,
+                layer._q_scale,
+                ks,
+                vs,
             )
-            cu_prefill = attn_metadata.prefill_query_start_loc
+            cu_prefill = dynamic_metadata.prefill_query_start_loc
         else:
             cu_prefill = cu
         k, v, bt = kv4_dequant_to_fp8(
