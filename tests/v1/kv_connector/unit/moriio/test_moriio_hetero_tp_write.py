@@ -112,6 +112,14 @@ MODELS = {
             Layer("model.layers.2.self_attn.attn", "full", "full", heads=4, draft=True),
         ],
     ),
+    # Kimi-K3.1-like: an MLA target with a GQA DSpark drafter.
+    "mla_gqa_draft": (
+        1,
+        [
+            Layer("model.layers.0.self_attn.attn", "mla", "full"),
+            Layer("model.layers.1.self_attn.attn", "full", "full", heads=4, draft=True),
+        ],
+    ),
     "draft_from_zero": (
         8,
         [
@@ -484,10 +492,18 @@ SCENARIOS = [
     for hma in (True, False)
     # Recurrent state needs the hybrid KV cache manager.
     if hma or "hybrid" not in model
+    # Refused, see test_mla_model_with_gqa_layers_refuses_fan_in.
+    if model != "mla_gqa_draft" or producer_tp <= consumer_tp
 ] + [
     # More ranks than some layers have heads: those layers replicate.
     (model, producer_tp, consumer_tp, hma)
-    for model in ("mixed_heads", "mixed_heads_draft", "draft_from_zero", "gqa_indexer")
+    for model in (
+        "mixed_heads",
+        "mixed_heads_draft",
+        "draft_from_zero",
+        "gqa_indexer",
+        "mla_gqa_draft",
+    )
     for producer_tp, consumer_tp in [(4, 8), (8, 4)]
     for hma in (True, False)
 ]
@@ -551,6 +567,21 @@ def test_replicated_indexer_cache_is_copied_whole(producer_tp, consumer_tp):
         assert {t.tp_rank for t in writing} == set(
             worker._write_tp_mapping(consumer_tp).target_tp_ranks
         )
+
+
+@pytest.mark.parametrize(("producer_tp", "consumer_tp"), [(2, 1), (4, 2)])
+def test_mla_model_with_gqa_layers_refuses_fan_in(producer_tp, consumer_tp):
+    """Under the MLA mapping one producer per decode rank writes, so the
+    others' heads of a GQA drafter layer would never arrive. With no more
+    heads than decode ranks the producers hold the same heads: see the (8, 4)
+    scenario."""
+    heads, layers = MODELS["mla_gqa_draft"]
+    state = _global_state(layers, heads)
+    worker = _build_rank(
+        "mla_gqa_draft", 1, producer_tp, KVCacheLayout.LBHNC, True, state, True
+    ).worker
+    with pytest.raises(ValueError, match="cannot fan in"):
+        worker._write_tp_mapping(consumer_tp)
 
 
 def _check_write(monkeypatch, model, producer_tp, consumer_tp, hma, layouts):
