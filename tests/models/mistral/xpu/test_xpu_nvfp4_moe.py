@@ -34,6 +34,7 @@ from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import (  # noqa: E402
 )
 from vllm.model_executor.layers.quantization.modelopt import (  # noqa: E402
     ModelOptMixedPrecisionConfig,
+    ModelOptNvFp4FusedMoE,
 )
 from vllm.models.mistral.xpu import nvfp4  # noqa: E402
 from vllm.models.mistral.xpu.ops import nvfp4_moe  # noqa: E402
@@ -247,6 +248,13 @@ def test_mixed_precision_nvfp4_experts_get_the_xpu_method():
         assert method.experts_cls is nvfp4.MistralXpuNvfp4Experts
         assert method.moe.moe_backend == "auto"
         assert wrapped.get_quant_method(layer, "model.layers.2.mlp.experts") is None
+        # Outside the ML4 package, the shared config has no automatic NVFP4
+        # MoE backend on XPU: it raises, naming the opt-in.
+        with pytest.raises(NotImplementedError, match="--moe-backend emulation"):
+            quant.get_quant_method(layer, "model.layers.1.mlp.experts")
+        layer.moe_config = _moe_config(EXPERTS, EXPERT_HIDDEN, "emulation")
+        method = quant.get_quant_method(layer, "model.layers.1.mlp.experts")
+        assert type(method) is ModelOptNvFp4FusedMoE
 
 
 @pytest.mark.parametrize("tokens", [1, 3, 200])
