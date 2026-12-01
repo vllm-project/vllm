@@ -22,9 +22,9 @@ class MooncakeStoreConfig:
     """Configuration for MooncakeDistributedStore.
 
     `mode` selects the topology: `embedded` (each rank contributes
-    `global_segment_size` in-process) or `standalone-store` (rank
-    contributes 0; an external `mooncake_client` process owns the pool
-    and the SSD tier).
+    `global_segment_size` in-process and optionally owns SSD offload) or
+    `standalone-store` (rank contributes 0; an external `mooncake_client`
+    process owns the pool and the SSD tier).
     """
 
     metadata_server: str
@@ -165,6 +165,7 @@ def setup_mooncake_store(
     `engine` is an existing Mooncake `TransferEngine` (the object returned
     by `TransferEngine.get_engine()`). When it is set, the store client uses
     that engine instead of creating its own.
+    Embedded SSD storage uses Mooncake's `MOONCAKE_OFFLOAD_*` environment settings.
 
     Args:
         store: Native `MooncakeDistributedStore`.
@@ -178,6 +179,8 @@ def setup_mooncake_store(
 
     """
     setup_kwargs: dict[str, Any] = {}
+    if config.mode == "embedded" and config.enable_offload:
+        setup_kwargs["enable_ssd_offload"] = True
     if config.tenant_id != DEFAULT_TENANT_ID:
         setup_kwargs["tenant_id"] = config.tenant_id
     if engine is not None:

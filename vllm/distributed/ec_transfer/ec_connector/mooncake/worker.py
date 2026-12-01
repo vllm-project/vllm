@@ -51,11 +51,15 @@ from vllm.distributed.ec_transfer.ec_connector.mooncake.transfer import (
 )
 from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.data import (
     build_embedding_namespace,
+    make_embedding_key,
 )
 from vllm.logger import init_logger
 from vllm.utils.network_utils import get_ip
 
-from ..mooncake_store_embedding.prefetch import StoreLookupPrefetcher
+from ..mooncake_store_embedding.loading import (
+    StoreLookupServer,
+    lookup_address,
+)
 
 logger = init_logger(__name__)
 
@@ -67,6 +71,7 @@ if TYPE_CHECKING:
     from ..mooncake_store_embedding.backend import (
         MooncakeEmbeddingStoreBackend,
     )
+    from ..mooncake_store_embedding.loading import StoreLoadWorker
 
 _RESERVATION_REFRESH_SECONDS = _RESERVATION_TTL_SECONDS / 2
 _MAX_CANCELLED_TRANSFER_IDS = 1 << 16
@@ -112,9 +117,14 @@ class ECMooncakeWorker:
             else None
         )
         self._output_store: MooncakeEmbeddingStoreBackend | None = None
-        self._lookup_prefetch_enabled = config.store_lookup_prefetch
-        self._lookup_prefetch_ttl_s = config.store_lookup_prefetch_ttl_s
-        self._lookup_prefetcher: StoreLookupPrefetcher | None = None
+        self._store_loader: StoreLoadWorker | None = None
+        self._store_read_results: dict[str, bool] = {}
+        self._store_copy_done: set[str] = set()
+        self._lookup_prefetch_enabled = (
+            config.store_lookup_prefetch and config.is_producer
+        )
+        self._lookup_server: StoreLookupServer | None = None
+        self._engine_id = ec_config.engine_id
         self.is_producer = config.is_producer
         self.is_consumer = config.is_consumer
         self._buffer_device = config.buffer_device
@@ -230,10 +240,24 @@ class ECMooncakeWorker:
                 max_pending_bytes=max_bytes,
             )
             if self._lookup_prefetch_enabled:
-                self._lookup_prefetcher = StoreLookupPrefetcher(
-                    self._output_store.lookup_inputs,
-                    max_items=max_items,
-                    ttl_s=self._lookup_prefetch_ttl_s,
+                assert self._engine_id is not None
+                backend = self._output_store
+
+                def lookup(keys: list[str]) -> dict[str, bool]:
+                    hits = backend.store_client.batch_exists(
+                        [make_embedding_key(namespace, key) for key in keys]
+                    )
+                    return dict(zip(keys, hits, strict=True))
+
+                self._lookup_server = StoreLookupServer(
+                    lookup_address(self._engine_id),
+                    lookup,
+                )
+            if self.is_producer:
+                from ..mooncake_store_embedding.loading import StoreLoadWorker
+
+                self._store_loader = StoreLoadWorker(
+                    self._output_store.store_client, namespace
                 )
         if not self.is_consumer or self._control_server is not None:
             return
@@ -514,11 +538,6 @@ class ECMooncakeWorker:
         **kwargs: Any,
     ) -> None:
         self._collecting_sources = True
-        if self._lookup_prefetcher is not None:
-            for tag in metadata.store_lookup_cancels:
-                self._lookup_prefetcher.cancel(tag)
-            for tag, expected in metadata.store_lookups.items():
-                self._lookup_prefetcher.submit(tag, expected)
         new: dict[str, list[ProducerPushRecord]] = {}
         for spec in metadata.pushes:
             try:
@@ -538,20 +557,35 @@ class ECMooncakeWorker:
             if tensor is not None:
                 self._bind_push_source(tensor, mm_hash)
         if self._output_store is not None:
-            hints: dict[str, bool] = {}
-            if self._lookup_prefetcher is not None:
-                for tag, identifiers in metadata.store_lookup_consumers.items():
-                    expected = {
-                        key: metadata.store_candidates[key]
-                        for key in identifiers
-                        if key in metadata.store_candidates and key not in encoder_cache
-                    }
-                    if not expected:
-                        self._lookup_prefetcher.cancel(tag)
-                        continue
-                    result = self._lookup_prefetcher.take(tag, expected)
-                    if result is not None:
-                        hints.update(result)
+            outputs = (
+                metadata.store_candidates
+                if self._store_loader is None
+                else {
+                    spec.identifier: spec.output
+                    for spec in metadata.store_loads.values()
+                }
+            )
+            hints = {
+                key: hit
+                for key, hit in metadata.store_lookup_hints.items()
+                if key in outputs and key not in encoder_cache
+            }
+            if self._store_loader is not None:
+                self._store_loader.release(metadata.store_load_releases)
+                for token, read_spec in metadata.store_loads.items():
+                    self._store_loader.submit(
+                        token,
+                        read_spec,
+                        self._buffer_device,
+                        lookup_hint=hints.get(read_spec.identifier),
+                    )
+                self._store_read_results, self._store_copy_done = (
+                    self._store_loader.progress(
+                        encoder_cache, self._buffer_device, self._bind_push_source
+                    )
+                )
+                self._output_store.prepare_saves(metadata.store_candidates)
+                return
             loaded = self._output_store.resolve_inputs(
                 metadata.store_candidates,
                 encoder_cache,
@@ -986,6 +1020,8 @@ class ECMooncakeWorker:
             reclaimed=reclaimed,
             pending_saves=self._producer_pushes.pending,
             failed_saves=self._failed_saves,
+            store_read_results=self._store_read_results,
+            store_copy_done=self._store_copy_done,
         )
         self._failed_saves = set()
         self._completed_loads = set()
@@ -1004,8 +1040,10 @@ class ECMooncakeWorker:
         before the receive slab is prepared.
         """
         self._consumer_memory.invalidate_published()
-        if self._lookup_prefetcher is not None:
-            self._lookup_prefetcher.reset()
+        if self._store_loader is not None:
+            self._store_loader.reset()
+            self._store_read_results = {}
+            self._store_copy_done = set()
 
     def close(self) -> None:
         if self._shutdown:
@@ -1050,7 +1088,9 @@ class ECMooncakeWorker:
         self._producer_memory.close()
         self._transfer.close()
         if self._output_store is not None:
-            if self._lookup_prefetcher is not None:
-                self._lookup_prefetcher.shutdown()
+            if self._lookup_server is not None:
+                self._lookup_server.close()
+            if self._store_loader is not None:
+                self._store_loader.shutdown()
             self._output_store.shutdown()
             self._output_store = None

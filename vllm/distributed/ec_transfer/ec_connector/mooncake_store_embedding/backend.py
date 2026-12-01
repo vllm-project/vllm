@@ -67,6 +67,11 @@ class MooncakeEmbeddingStoreBackend:
             self.reap()
             self._enqueue_save(identifier, tensor)
 
+    def prepare_saves(self, expected_tensors: Mapping[str, TensorSpec]) -> None:
+        """Mark encoding fallbacks for publication without a synchronous GET."""
+        self.reap()
+        self._step_candidates = set(expected_tensors)
+
     def resolve_inputs(
         self,
         expected_tensors: Mapping[str, TensorSpec],
