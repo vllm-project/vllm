@@ -28,6 +28,15 @@ from .types import (
     ScoringData,
 )
 
+# Text part types that chat parsing renders as prompt text, and their text field.
+_SCORE_TEXT_PART_FIELDS = {
+    "text": "text",
+    "input_text": "text",
+    "output_text": "text",
+    "refusal": "refusal",
+    "thinking": "thinking",
+}
+
 
 def get_num_special_tokens_for_pair(tokenizer) -> int:
     """Get number of special tokens added for a text pair encoding."""
@@ -271,31 +280,53 @@ def parse_score_messages(
     return conversation, mm_items, mm_uuids
 
 
+def _score_text_field(part: object) -> str | None:
+    """Key holding the text of a raw text part; None for strings and media."""
+    if isinstance(part, dict):
+        return _SCORE_TEXT_PART_FIELDS.get(str(part.get("type")))
+    return None
+
+
 def truncate_score_content(
-    content: str | list[dict[str, str]],
+    content: ScoreData,
     tokenizer,
     max_tokens: int,
-) -> str | list[dict[str, str]]:
-    """Limit text tokens across content blocks without dropping media blocks."""
+) -> ScoreData:
+    """Limit text tokens across content blocks without dropping media blocks.
+
+    Accepts the raw parts that chat parsing accepts, so it can run before
+    multimodal placeholders are inserted. Non-text parts are kept as is.
+    """
     if isinstance(content, str):
         return truncate_text_to_tokens(content, tokenizer, max_tokens)
 
-    result = []
-    for is_text, group in groupby(content, key=lambda part: part["type"] == "text"):
-        parts = list(group)
+    result: list[Any] = []
+    for is_text, group in groupby(
+        content,
+        key=lambda part: isinstance(part, str) or _score_text_field(part) is not None,
+    ):
+        parts: list[Any] = list(group)
         if not is_text:
             result.extend(parts)
             continue
 
+        fields = [None if isinstance(p, str) else _score_text_field(p) for p in parts]
+        # Text parts without a string, which chat parsing skips, contribute "".
+        texts = [p if f is None else p.get(f) for p, f in zip(parts, fields)]
+        texts = [t if isinstance(t, str) else "" for t in texts]
         # Tokenize adjacent text together: token counts are not additive.
         text, num_tokens = _truncate_text_to_tokens(
-            "".join(part["text"] for part in parts), tokenizer, max_tokens
+            "".join(texts), tokenizer, max_tokens
         )
         max_tokens -= num_tokens
-        for part in parts:
-            length = len(part["text"])
-            result.append({**part, "text": text[:length]})
-            text = text[length:]
+        for part, field, part_text in zip(parts, fields, texts):
+            kept, text = text[: len(part_text)], text[len(part_text) :]
+            if field is None:
+                result.append(kept)
+            elif isinstance(part.get(field), str):
+                result.append({**part, field: kept})
+            else:
+                result.append(part)
     return result
 
 
