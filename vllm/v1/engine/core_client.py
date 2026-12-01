@@ -28,6 +28,7 @@ from vllm.config.kv_events import KVEventsConfig
 from vllm.distributed.elastic_ep.external_elastic_ep import (
     ExternalElasticEPScaleCoordinator,
 )
+from vllm.distributed.weight_transfer.state import WeightUpdateState
 from vllm.envs import VLLM_ENGINE_READY_TIMEOUT_S
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
@@ -242,6 +243,9 @@ class EngineCoreClient(ABC):
     def get_weight_version(self) -> str:
         raise NotImplementedError
 
+    def get_weight_info(self) -> tuple[str, WeightUpdateState]:
+        raise NotImplementedError
+
     async def execute_dummy_batch_async(self) -> None:
         raise NotImplementedError
 
@@ -255,6 +259,9 @@ class EngineCoreClient(ABC):
         raise NotImplementedError
 
     async def get_weight_version_async(self) -> str:
+        raise NotImplementedError
+
+    async def get_weight_info_async(self) -> tuple[str, WeightUpdateState]:
         raise NotImplementedError
 
     def abort_requests(self, request_ids: list[str]) -> None:
@@ -504,6 +511,10 @@ class InprocClient(EngineCoreClient):
 
     def get_weight_version(self) -> str:
         return self.engine_core.get_weight_version()
+
+    def get_weight_info(self) -> tuple[str, WeightUpdateState]:
+        weight_version, state = self.engine_core.get_weight_info()
+        return weight_version, WeightUpdateState(state)
 
     def add_lora(self, lora_request: LoRARequest) -> bool:
         return self.engine_core.add_lora(lora_request)
@@ -1173,6 +1184,10 @@ class SyncMPClient(MPClient):
     def get_weight_version(self) -> str:
         return self.call_utility("get_weight_version")
 
+    def get_weight_info(self) -> tuple[str, WeightUpdateState]:
+        weight_version, state = self.call_utility("get_weight_info")
+        return weight_version, WeightUpdateState(state)
+
     def collective_rpc(
         self,
         method: str | Callable[..., _R],
@@ -1476,6 +1491,14 @@ class AsyncMPClient(MPClient):
 
     async def get_weight_version_async(self) -> str:
         return await self.call_utility_consensus_async("get_weight_version")
+
+    async def get_weight_info_async(self) -> tuple[str, WeightUpdateState]:
+        infos = await self.call_utility_all_async("get_weight_info")
+        if any(version != infos[0][0] for version, _ in infos):
+            raise RuntimeError(
+                f"Engines returned different get_weight_info results: {infos}"
+            )
+        return infos[0][0], WeightUpdateState.worst(state for _, state in infos)
 
     async def add_lora_async(self, lora_request: LoRARequest) -> bool:
         return await self.call_utility_async("add_lora", lora_request)

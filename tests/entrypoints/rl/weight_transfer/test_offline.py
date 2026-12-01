@@ -27,6 +27,8 @@ from vllm.distributed.weight_transfer.base import (
 
 # Use a tiny model for fast testing
 MODEL_NAME = "vllm/tiny-random-LlamaForCausalLM"
+# An update of only this parameter fails in the mock engine.
+FAILING_NAME = "fail.weight"
 
 
 # --- Mock Weight Transfer Engine ---
@@ -87,6 +89,8 @@ class MockWeightTransferEngine(WeightTransferEngine[MockInitInfo, MockUpdateInfo
     def receive_weights(self, update_info: MockUpdateInfo) -> None:
         MockWeightTransferEngine.receive_weights_called = True
         MockWeightTransferEngine.last_update_info = update_info
+        if update_info.names == [FAILING_NAME]:
+            raise RuntimeError("transfer failed")
 
     def shutdown(self) -> None:
         MockWeightTransferEngine.shutdown_called = True
@@ -270,6 +274,7 @@ def test_full_weight_transfer_flow(vllm_runner):
         llm = weakref.proxy(runner.llm)
 
         assert llm.get_weight_version() == "default"
+        assert llm.get_weight_update_state() == "committed"
 
         # Step 1: Initialize weight transfer engine
         llm.init_weight_transfer_engine(
@@ -291,11 +296,13 @@ def test_full_weight_transfer_flow(vllm_runner):
         )
 
         assert llm.get_weight_version() == "default"
+        assert llm.get_weight_update_state() == "incomplete"
 
         # Step 4: Finish weight update
         llm.finish_weight_update("step-42")
 
         assert llm.get_weight_version() == "step-42"
+        assert llm.get_weight_update_state() == "committed"
 
         llm.update_weight_version("manual-version")
         assert llm.get_weight_version() == "manual-version"
@@ -320,6 +327,57 @@ def test_full_weight_transfer_flow(vllm_runner):
             assert result["update_called"], "receive_weights should be called"
             assert result["init_param"] == "flow_test"
             assert result["update_names"] == ["test.weight"]
+
+
+@create_new_process_for_each_test()
+def test_failed_update_poisons_the_engine(vllm_runner):
+    """A failed update reports `poisoned` and keeps the committed version,
+    until a full update finishes."""
+    if torch.accelerator.device_count() < 1:
+        pytest.skip("Need at least 1 GPU for this test")
+
+    os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
+
+    with (
+        patch(
+            "vllm.v1.worker.gpu_worker.WeightTransferEngineFactory.create_engine",
+            mock_create_engine,
+        ),
+        vllm_runner(
+            MODEL_NAME,
+            enforce_eager=True,
+            load_format="dummy",
+            tensor_parallel_size=1,
+            weight_transfer_config=WeightTransferConfig(backend="nccl"),
+        ) as runner,
+    ):
+        llm = weakref.proxy(runner.llm)
+        llm.init_weight_transfer_engine(
+            WeightTransferInitRequest(init_info={"test_param": "fail_test"})
+        )
+
+        def update(name: str) -> None:
+            llm.update_weights(
+                WeightTransferUpdateRequest(
+                    update_info={
+                        "names": [name],
+                        "dtype_names": ["bfloat16"],
+                        "shapes": [[100, 100]],
+                    }
+                )
+            )
+
+        llm.start_weight_update()
+        with pytest.raises(Exception, match="transfer failed"):
+            update(FAILING_NAME)
+        assert llm.get_weight_update_state() == "poisoned"
+        assert llm.get_weight_version() == "default"
+
+        llm.start_weight_update()
+        update("test.weight")
+        llm.finish_weight_update("step-1")
+        assert llm.get_weight_update_state() == "committed"
+        assert llm.get_weight_version() == "step-1"
 
 
 @create_new_process_for_each_test()

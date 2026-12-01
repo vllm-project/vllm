@@ -233,8 +233,8 @@ async def update_weight_version(
 
 @router.get("/weight_info")
 async def weight_info(raw_request: Request):
-    weight_version = await engine_client(raw_request).get_weight_version()
-    return JSONResponse(content={"weight_version": weight_version})
+    weight_version, state = await engine_client(raw_request).get_weight_info()
+    return JSONResponse(content={"weight_version": weight_version, "state": state})
 
 
 @router.post("/weight_checker")

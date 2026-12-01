@@ -5,6 +5,7 @@ from vllm.distributed.weight_transfer.base import (
     WeightTransferInitRequest,
     WeightTransferUpdateRequest,
 )
+from vllm.distributed.weight_transfer.state import WeightUpdateState
 from vllm.entrypoints.common.offline import OfflineInferenceMixin
 
 
@@ -66,3 +67,7 @@ class RLOfflineMixin(OfflineInferenceMixin):
     def get_weight_version(self) -> str:
         """Return the latest committed weight version."""
         return self.llm_engine.get_weight_version()
+
+    def get_weight_update_state(self) -> WeightUpdateState:
+        """Return the state weight updates left the model in."""
+        return self.llm_engine.get_weight_update_state()

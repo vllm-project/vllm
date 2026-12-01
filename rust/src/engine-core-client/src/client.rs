@@ -25,7 +25,7 @@ use crate::protocol::dtype::ModelDtype;
 use crate::protocol::handshake::EngineCoreReadyResponse;
 use crate::protocol::lora::LoraRequest;
 use crate::protocol::request::EngineCoreRequest;
-use crate::protocol::utility::{CheckpointState, PauseMode, SleepLevel};
+use crate::protocol::utility::{CheckpointState, PauseMode, SleepLevel, WeightUpdateState};
 use crate::runtime::{BackgroundShutdownRuntime, build_zmq_runtime};
 use crate::transport::{self, ConnectedEngine};
 
@@ -1049,6 +1049,24 @@ impl EngineCoreClient {
     /// Return the committed weight version agreed on by every connected engine.
     pub async fn get_weight_version(&self) -> Result<String> {
         self.call_utility_consensus("get_weight_version", ()).await
+    }
+
+    /// Return the committed weight version and the worst state weight updates
+    /// left any connected engine in. Each engine reads both in one call.
+    pub async fn get_weight_info(&self) -> Result<(String, WeightUpdateState)> {
+        let infos: Vec<(String, WeightUpdateState)> =
+            self.call_utility("get_weight_info", ()).await?;
+        if !infos.iter().map(|(version, _)| version).all_equal() {
+            return Err(Error::InconsistentUtilityResults {
+                method: "get_weight_info".to_string(),
+                values: format!("{infos:?}"),
+            });
+        }
+        let state = infos.iter().map(|(_, state)| *state).max();
+        // `engine_count >= 1` is enforced during startup handshake so `infos`
+        // must be non-empty.
+        let (version, _) = infos.into_iter().next().unwrap();
+        Ok((version, state.unwrap()))
     }
 
     /// Check that every engine can run the model now, as Python's
