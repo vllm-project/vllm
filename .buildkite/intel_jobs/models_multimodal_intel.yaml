@@ -115,10 +115,6 @@ steps:
   - tests/models/multimodal
   commands:
     - cd tests
-    # Deselected on XPU: kimi_k3 (ROCm-only), minimax_m3 (CUTLASS DSL),
-    # minicpmv_25 (encoder graph memory estimate leaves no KV cache),
-    # minicpmv_26 (gated HF repo), qwen3_5 E-only (BF16 numerics vary with
-    # padded batch shape and GDN lacks batch-invariant mode).
     - >-
       pytest -v -s models/multimodal/generation/test_vit_cudagraph.py -m core_model
       --deselect="tests/models/multimodal/generation/test_vit_cudagraph.py::test_vit_cudagraph_image[kimi_k3]"
