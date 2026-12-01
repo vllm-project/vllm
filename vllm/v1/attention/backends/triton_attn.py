@@ -326,9 +326,7 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
         # holds >= 2 members. Capacity matches the split-KV scratch.
         self.hd512_cascade_bufs: HD512CascadeBufs | None = None
         self._cascade_pin: dict | None = None
-        self._cascade_step: tuple[
-            int, Any, Any, Any, Any, Any, Any, Any
-        ] | None = None
+        self._cascade_step: tuple[int, Any, Any, Any, Any, Any, Any, Any] | None = None
         if (
             envs.VLLM_GEMMA4_HD512_CASCADE
             and current_platform.is_rocm()
