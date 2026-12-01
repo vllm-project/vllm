@@ -57,12 +57,13 @@ steps:
   - tests/model_executor/model_loader/test_sharded_state_loader.py
   - tests/models/
   commands:
+  - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - TARGET_TEST_SUITE=L4 pytest basic_correctness/ -v -s -m 'distributed(num_gpus=2)'
   - CUDA_VISIBLE_DEVICES=0,1 pytest -v -s model_executor/model_loader/test_sharded_state_loader.py -m '(not slow_test)'
   - pytest models/transformers/test_backend.py -v -s -m 'distributed(num_gpus=2)'
   - pytest models/language -v -s -m 'distributed(num_gpus=2)'
   - pytest models/multimodal -v -s -m 'distributed(num_gpus=2)' --ignore models/multimodal/generation/test_whisper.py
-  - VLLM_WORKER_MULTIPROC_METHOD=spawn pytest models/multimodal/generation/test_whisper.py -v -s -m 'distributed(num_gpus=2)'
+  - pytest models/multimodal/generation/test_whisper.py -v -s -m 'distributed(num_gpus=2)'
   - VLLM_TRITON_FORCE_FIRST_CONFIG=1 pytest -v -s models/test_pp_equivalence.py -m 'distributed(num_gpus=2)'
   mirror:
     amd:
@@ -92,13 +93,14 @@ steps:
       - tests/model_executor/model_loader/test_sharded_state_loader.py
       - tests/models/
       commands:
+      - export VLLM_WORKER_MULTIPROC_METHOD=spawn
       - TARGET_TEST_SUITE=MI300 pytest basic_correctness/ -v -s -m 'distributed(num_gpus=2)'
       - HIP_VISIBLE_DEVICES=0,1 pytest -v -s model_executor/model_loader/test_sharded_state_loader.py -m '(not slow_test)'
       - pytest models/transformers/test_backend.py -v -s -m 'distributed(num_gpus=2)'
       - pytest models/language -v -s -m 'distributed(num_gpus=2)'
       - VLLM_ROCM_USE_AITER=1 pytest -v -s models/test_hyv4_rocm.py -m 'distributed(num_gpus=2)'
       - pytest models/multimodal -v -s -m 'distributed(num_gpus=2)' --ignore models/multimodal/generation/test_whisper.py
-      - VLLM_WORKER_MULTIPROC_METHOD=spawn pytest models/multimodal/generation/test_whisper.py -v -s -m 'distributed(num_gpus=2)'
+      - pytest models/multimodal/generation/test_whisper.py -v -s -m 'distributed(num_gpus=2)'
 
 - label: ":nvidia: (L4) [Nightly] PP Equivalence"
   key: pp-equivalence-4-gpus
