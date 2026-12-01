@@ -71,7 +71,6 @@ from vllm.v1.kv_offload.base import (
     OffloadingMetricMetadata,
     OffloadKey,
     ReqContext,
-    RequestOffloadingContext,
     get_offload_block_hash,
 )
 from vllm.v1.kv_offload.config import OffloadAccessMode
@@ -80,6 +79,7 @@ from vllm.v1.kv_offload.tiering.base import (
     JobResult,
     ParentManager,
     SecondaryTierManager,
+    SecondaryTierRequestContext,
     TransferJob,
 )
 
@@ -220,6 +220,8 @@ class _FrameworkPinAdapter:
                 descriptors[BlockKey(key)] = [make_descriptor(chunk_id)]
             pin_handle = f"kvcr-job-{job.job_id}"
             self._pin_jobs[pin_handle] = job.job_id
+            # A pin request is the demand; the read itself happens remotely.
+            parent.on_demand(job_keys, time.monotonic())
             return pin_handle, descriptors
         except Exception:
             logger.warning("KVCR source acquisition failed", exc_info=True)
@@ -636,13 +638,13 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
         return events
 
     @override
-    def on_new_request(self, req_context: ReqContext) -> RequestOffloadingContext:
+    def on_new_request(self, req_context: ReqContext) -> SecondaryTierRequestContext:
         if (hint := req_context.kv_hints) is not None:
             self._kvcr.submit_hint(
                 request_id=req_context.req_id,
                 hints=hint,
             )
-        return RequestOffloadingContext()
+        return SecondaryTierRequestContext()
 
     def _align_sequence(
         self,
