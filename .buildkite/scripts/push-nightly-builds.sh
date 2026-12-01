@@ -7,15 +7,6 @@ set -ex
 # otherwise they will be cleaned up together with the main "nightly" tags.
 
 TAG_VARIANT="$1"
-aws ecr-public get-login-password --region us-east-1 | docker login --username AWS --password-stdin public.ecr.aws/q9t5s3a7
-if [[ $TAG_VARIANT == rust-frontend ]]; then
-    hub=vllm/vllm-rust-frontend
-    staging_repo=${VLLM_STAGING_IMAGE_REPO:-public.ecr.aws/q9t5s3a7/vllm-release-repo}
-    docker buildx imagetools create -t "$hub:nightly-$BUILDKITE_COMMIT" \
-        -t "$hub:nightly" -t vllm/vllm:nightly-rust-frontend "$staging_repo:$BUILDKITE_BUILD_ID-rust-frontend"
-    exit 0
-fi
-
 if [ -n "$TAG_VARIANT" ]; then
     ORIG_TAG_SUFFIX="-$TAG_VARIANT"
     TAG_NAME="$TAG_VARIANT-nightly"
@@ -29,6 +20,7 @@ ORIG_TAG_NAME="$BUILDKITE_COMMIT"
 echo "Pushing original tag $ORIG_TAG_NAME$ORIG_TAG_SUFFIX to new nightly tag name: $TAG_NAME"
 
 # pull original arch-dependent images from AWS ECR Public
+aws ecr-public get-login-password --region us-east-1 | docker login --username AWS --password-stdin public.ecr.aws/q9t5s3a7
 docker pull public.ecr.aws/q9t5s3a7/vllm-release-repo:"$ORIG_TAG_NAME"-x86_64"$ORIG_TAG_SUFFIX"
 docker pull public.ecr.aws/q9t5s3a7/vllm-release-repo:"$ORIG_TAG_NAME"-aarch64"$ORIG_TAG_SUFFIX"
 # tag arch-dependent images

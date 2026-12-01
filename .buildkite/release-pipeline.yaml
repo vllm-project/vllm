@@ -558,7 +558,13 @@ steps:
         concurrency: 1
         concurrency_group: rust-frontend-nightly-publish
         commands:
-          - bash .buildkite/scripts/push-nightly-builds.sh rust-frontend
+          - |
+            set -euo pipefail
+            staging_repo=$${VLLM_STAGING_IMAGE_REPO:-public.ecr.aws/q9t5s3a7/vllm-release-repo}
+            aws ecr-public get-login-password --region us-east-1 | docker login --username AWS --password-stdin "$${staging_repo%%/*}"
+            hub=vllm/vllm-rust-frontend
+            docker buildx imagetools create -t "$$hub:nightly-$$BUILDKITE_COMMIT" \
+              -t "$$hub:nightly" -t vllm/vllm:nightly-rust-frontend "$$staging_repo:$$BUILDKITE_BUILD_ID-rust-frontend"
           - bash .buildkite/scripts/cleanup-nightly-builds.sh nightly- vllm/vllm-rust-frontend
         secrets: &rust_frontend_publish_secrets {RELEASE_DOCKERHUB_TOKEN: VLLM_DOCKERHUB_TOKEN}
         plugins: &rust_frontend_publish_plugins
