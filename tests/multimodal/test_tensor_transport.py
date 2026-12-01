@@ -434,13 +434,27 @@ class FakeAzureBlobServiceClient:
         )
         self.error = error
         self.calls: list[dict[str, str]] = []
+        self.download_kwargs: list[dict[str, int | None]] = []
 
     def get_blob_client(self, *, container: str, blob: str):
         self.calls.append({"container": container, "blob": blob})
         parent = self
 
         class _BlobClient:
-            def download_blob(self, *, max_concurrency: int = 1):
+            def download_blob(
+                self,
+                *,
+                offset: int | None = None,
+                length: int | None = None,
+                max_concurrency: int = 1,
+            ):
+                parent.download_kwargs.append(
+                    {
+                        "offset": offset,
+                        "length": length,
+                        "max_concurrency": max_concurrency,
+                    }
+                )
                 if parent.error is not None:
                     raise parent.error
                 return parent.stream
@@ -476,6 +490,9 @@ def test_azure_reader_reads_and_decodes():
 
     assert client.calls == [
         {"container": "tensor-container", "blob": "tenant/mm/request/image-0"}
+    ]
+    assert client.download_kwargs == [
+        {"offset": 0, "length": len(payload) + 1, "max_concurrency": 1}
     ]
     assert client.stream is not None
     assert client.stream.closed

@@ -173,7 +173,14 @@ class AzureBlobMMReader:
             blob_client = self._blob_service_client.get_blob_client(
                 container=container, blob=blob_name
             )
-            stream = blob_client.download_blob(max_concurrency=1)
+            # Bound the HTTP Range request to nbytes + 1 bytes so the Azure SDK
+            # never prefetches its 32 MiB default single-GET window for smaller
+            # declared objects, while still detecting larger-than-declared blobs.
+            stream = blob_client.download_blob(
+                offset=0,
+                length=reference.nbytes + 1,
+                max_concurrency=1,
+            )
         except azure_exceptions.HttpResponseError as e:
             status = getattr(e, "status_code", None)
             if status is not None and status < 500 and status not in (408, 429):
@@ -205,6 +212,7 @@ class AzureBlobMMReader:
                         f"reference declares {reference.nbytes}"
                     )
             payload = bytes(buf)
+            del buf
         except (azure_exceptions.AzureError, OSError) as e:
             raise RetryableRequestError(
                 f"Could not read multimodal tensor object {reference.uri!r}"
@@ -213,6 +221,7 @@ class AzureBlobMMReader:
             close_fn = getattr(stream, "close", None)
             if callable(close_fn):
                 close_fn()
+            del stream
 
         if len(payload) != reference.nbytes:
             raise unavailable(
