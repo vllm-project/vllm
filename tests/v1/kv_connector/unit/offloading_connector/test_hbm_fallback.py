@@ -4,7 +4,7 @@
 
 Covers the graceful-degrade contract: when the connector reports a store or
 load submission failure (or a transfer completes with failure) under the
-``hbm_only`` store failure policy, the engine must not raise into
+`hbm_only` store failure policy, the engine must not raise into
 EngineCore. Instead the connector latches a degraded state, new requests skip
 the offloaded store entirely (KV stays in HBM), and everything stays
 observable through metrics and warnings.

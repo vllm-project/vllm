@@ -238,7 +238,7 @@ class OffloadingConnectorWorker:
     def _submit_store(
         self, job_id: int, device_ptrs: DevicePointers, dst_spec: LoadStoreSpec
     ) -> None:
-        """Submit a store job; ``False`` means no I/O was started.
+        """Submit a store job; `False` means no I/O was started.
 
         With HBM fallback the job gets a negative completion instead of
         raising, so the scheduler can trip its degradation latch.

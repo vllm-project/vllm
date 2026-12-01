@@ -157,7 +157,7 @@ def test_failed_wait_drains_remaining_io_before_releasing_source(monkeypatch, sh
             waiting.set()
             return super().result(timeout)
 
-    failed = Future()
+    failed: Future[None] = Future()
     failed.set_exception(OSError("offload store ran out of space"))
     pending = PendingIO()
     worker = _submit_store_with_completions(monkeypatch, [failed, pending])

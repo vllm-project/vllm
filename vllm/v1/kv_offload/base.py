@@ -749,10 +749,10 @@ class OffloadingWorker(ABC):
     offloaded medium (e.g. CPU). Direction is explicit via submit_store /
     submit_load, so there is no (src_medium, dst_medium) routing.
 
-    ``False`` from either submit method means the submission was rejected:
+    `False` from either submit method means the submission was rejected:
     no I/O was started and no completion will ever be reported for that job,
-    so ``wait()`` must ignore such ids. Partially enqueued transfers return
-    ``True`` and report exactly one result after the device has quiesced.
+    so `wait()` must ignore such ids. Partially enqueued transfers return
+    `True` and report exactly one result after the device has quiesced.
     """
 
     @abstractmethod
@@ -801,12 +801,12 @@ class OffloadingWorker(ABC):
         return
 
 
-def _resolve_store_failure_policy(extra_config: dict[str, Any]) -> bool:
+def _resolve_store_failure_policy(extra_config: Mapping[str, Any]) -> bool:
     """Whether a failed transfer degrades to HBM-only (True) or is fatal.
 
-    Precedence: explicit ``store_failure_policy`` in ``extra_config``, then
-    the process environment (``os.environ``), then ``vllm.envs``, then the
-    ``hbm_only`` default. Blank environment values count as unset so a
+    Precedence: explicit `store_failure_policy` in `extra_config`, then
+    the process environment (`os.environ`), then `vllm.envs`, then the
+    `hbm_only` default. Blank environment values count as unset so a
     placeholder exported by a co-deployed project cannot block startup.
     """
     explicit = extra_config.get("store_failure_policy")
