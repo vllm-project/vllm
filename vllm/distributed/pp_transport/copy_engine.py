@@ -467,7 +467,7 @@ class CopyEngineTransport(PPTransport):
             return prev_ptr, send_ptr, copier
 
         prev_ptr, send_ptr, self.copier = setup.step(connect)[rank]
-        # TODO: broadcasts on SDMA engines; until then ROCm keeps them on NCCL.
+        # With SDMA engines (ROCm) the broadcasts stay on NCCL.
         self.broadcasts: dict[str, PPBroadcast] = {}
         if engines is _CudaCopyEngines:
             self.broadcasts = {
