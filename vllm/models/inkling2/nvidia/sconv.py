@@ -149,14 +149,14 @@ class Inkling2ShortConv(nn.Module):
             out,
         )
         if not m.inline_write:
-            assert m.query_start_loc is not None and m.idx_mapping is not None
+            assert m.query_start_loc is not None
             sconv_commit_tail(
                 x,
                 positions,
                 m.query_start_loc,
-                m.idx_mapping,
+                m.block_table,
                 owner.kv_cache,
-                m.num_reqs,
+                m.max_reqs_bound,
                 offset,
                 width,
             )
@@ -217,14 +217,14 @@ class Inkling2ShortConv(nn.Module):
             prefix_align=prefix_align,
         )
         if not m.inline_write:
-            assert m.query_start_loc is not None and m.idx_mapping is not None
+            assert m.query_start_loc is not None
             sconv_commit_tail(
                 x,
                 positions,
                 m.query_start_loc,
-                m.idx_mapping,
+                m.block_table,
                 cache,
-                m.num_reqs,
+                m.max_reqs_bound,
                 offset,
                 width,
             )

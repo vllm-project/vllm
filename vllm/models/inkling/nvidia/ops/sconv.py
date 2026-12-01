@@ -292,38 +292,55 @@ def sconv_seq_metadata(
 
 @triton.jit
 def _dedicated_sconv_meta_kernel(
-    qsl_ptr,  # [num_reqs + 1] int32
-    idx_map_ptr,  # [num_reqs] int32 or int64
-    pos_ptr,  # [T_padded] int64
-    block_table_out_ptr,  # [num_reqs] int32 (flattened [num_reqs, 1])
-    slot_mapping_out_ptr,  # [T_padded] int64
-    seq_idx_out_ptr,  # [T_padded] int32
-    query_start_out_ptr,  # [T_padded] int32
-    num_reqs,
+    qsl_ptr,  # [num_actual_reqs + 1] int32
+    idx_map_ptr,  # [num_actual_reqs] int32 or int64
+    pos_ptr,  # [num_padded_tokens] int64
+    block_table_out_ptr,  # [num_reqs_padded] int32 (flattened [num_reqs_padded, 1])
+    qsl_out_ptr,  # [num_reqs_padded + 1] int32 (populated when WRITE_QSL)
+    slot_mapping_out_ptr,  # [num_padded_tokens] int64
+    seq_idx_out_ptr,  # [num_padded_tokens] int32
+    query_start_out_ptr,  # [num_padded_tokens] int32
+    num_actual_reqs,
+    num_reqs_padded,
     num_actual_tokens,
     num_padded_tokens,
     n_iters,
-    IS_DECODE: tl.constexpr,
+    INLINE_WRITE: tl.constexpr,
+    IS_UNIFORM_DECODE: tl.constexpr,
+    WRITE_QSL: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     tok = offs.to(tl.int32)
 
-    req_mask = offs < num_reqs
-    rslot_req = (
-        tl.load(idx_map_ptr + offs, mask=req_mask, other=0).to(tl.int32) + 1
+    req_padded_mask = offs < num_reqs_padded
+    req_actual_mask = offs < num_actual_reqs
+    rslot_req = tl.where(
+        req_actual_mask,
+        tl.load(idx_map_ptr + offs, mask=req_actual_mask, other=0).to(tl.int32) + 1,
+        0,
     )
-    tl.store(block_table_out_ptr + offs, rslot_req, mask=req_mask)
+    tl.store(block_table_out_ptr + offs, rslot_req, mask=req_padded_mask)
+
+    if WRITE_QSL:
+        qsl_padded_mask = offs <= num_reqs_padded
+        qsl_actual_mask = offs <= num_actual_reqs
+        qsl_val = tl.where(
+            qsl_actual_mask,
+            tl.load(qsl_ptr + offs, mask=qsl_actual_mask, other=0).to(tl.int32),
+            num_actual_tokens,
+        )
+        tl.store(qsl_out_ptr + offs, qsl_val, mask=qsl_padded_mask)
 
     padded = offs < num_padded_tokens
     actual = offs < num_actual_tokens
-    if IS_DECODE:
+    if IS_UNIFORM_DECODE:
         lo = tok
         query_start = tok
     else:
         lo = tl.zeros([BLOCK], tl.int32)
-        hi = tl.full([BLOCK], num_reqs - 1, tl.int32)
+        hi = tl.full([BLOCK], num_actual_reqs - 1, tl.int32)
         for _ in range(n_iters):
             mid = (lo + hi + 1) // 2
             below = tl.load(qsl_ptr + mid) <= tok
@@ -331,20 +348,21 @@ def _dedicated_sconv_meta_kernel(
             hi = tl.where(below, hi, mid - 1)
         query_start = tl.load(qsl_ptr + lo)
 
-    safe_lo = tl.minimum(lo, num_reqs - 1)
-    rslot_tok = (
-        tl.load(idx_map_ptr + safe_lo, mask=actual, other=0).to(tl.int64) + 1
-    )
     pos = tl.load(pos_ptr + offs, mask=actual, other=0).to(tl.int64)
     ring_off = pos & (BLOCK_SIZE - 1)
-    if IS_DECODE:
+    if INLINE_WRITE:
         # Pure decode (1 token/req): write directly into the request's ring slot.
-        # Since W <= BLOCK_SIZE, (pos - lag) & (BLOCK_SIZE - 1) != pos & (BLOCK_SIZE - 1).
+        # Since W <= BLOCK_SIZE, (pos - lag) & (BLOCK_SIZE - 1) != ring_off.
+        safe_lo = tl.minimum(lo, num_actual_reqs - 1)
+        rslot_tok = (
+            tl.load(idx_map_ptr + safe_lo, mask=actual, other=0).to(tl.int64) + 1
+        )
         slot = rslot_tok * BLOCK_SIZE + ring_off
     else:
-        # Prefill / mixed batch: redirect inline writes to scratch block 0 while
-        # keeping slot >= 0 (valid) so pre-forward taps still read block_table[req, 0].
-        # Callers commit each request's last min(W - 1, qlen) tokens via sconv_commit_tail.
+        # Prefill / mixed / piecewise batch: redirect inline writes to scratch
+        # block 0 while keeping slot >= 0 (valid) so pre-forward taps still read
+        # block_table[req, 0]. Callers commit each request's last min(W - 1, qlen)
+        # tokens via sconv_commit_tail using persistent (qsl_out, block_table_out).
         slot = ring_off
 
     tl.store(
@@ -368,42 +386,67 @@ def sconv_dedicated_metadata(
     slot_mapping_out: torch.Tensor,
     seq_idx_out: torch.Tensor,
     query_start_out: torch.Tensor,
-    num_reqs: int,
+    num_actual_reqs: int,
     num_actual_tokens: int,
     num_padded_tokens: int,
     *,
     block_size: int,
     inline_write: bool,
+    qsl_out: torch.Tensor | None = None,
+    num_reqs_padded: int | None = None,
 ) -> None:
     """Populate persistent dedicated-pool ShortConv metadata in a single launch."""
+    if num_reqs_padded is None:
+        num_reqs_padded = num_actual_reqs
     if num_padded_tokens < num_actual_tokens:
         raise ValueError("num_padded_tokens must cover all actual tokens")
+    if num_reqs_padded < num_actual_reqs:
+        raise ValueError("num_reqs_padded must cover all actual requests")
+    if num_reqs_padded > block_table_out.numel():
+        raise ValueError("block_table_out is too small for num_reqs_padded")
+    if not inline_write and (
+        qsl_out is None or num_reqs_padded + 1 > qsl_out.numel()
+    ):
+        raise ValueError("qsl_out must cover num_reqs_padded + 1 when not inline_write")
+    if num_padded_tokens > slot_mapping_out.shape[0]:
+        raise ValueError("slot_mapping_out is too small for num_padded_tokens")
     if block_size <= 0 or (block_size & (block_size - 1)) != 0:
         raise ValueError(f"block_size must be a power of two, got {block_size}")
-    if num_reqs <= 0:
+    if num_actual_reqs <= 0:
+        if num_reqs_padded > 0:
+            block_table_out[:num_reqs_padded].fill_(0)
+        if not inline_write and qsl_out is not None:
+            qsl_out[: num_reqs_padded + 1].fill_(0)
         if num_padded_tokens > 0:
             slot_mapping_out[:num_padded_tokens].fill_(-1)
             seq_idx_out[:num_padded_tokens].fill_(0)
             query_start_out[:num_padded_tokens].fill_(0)
         return
 
-    n = max(num_padded_tokens, num_reqs)
+    write_qsl = not inline_write
+    n = max(num_padded_tokens, num_reqs_padded + (1 if write_qsl else 0))
+    if n <= 0:
+        return
     BLOCK = 256
-    n_iters = (num_reqs - 1).bit_length()
+    n_iters = (num_actual_reqs - 1).bit_length()
     grid = (triton.cdiv(n, BLOCK),)
     _dedicated_sconv_meta_kernel[grid](
         query_start_loc,
         idx_mapping,
         positions,
         block_table_out,
+        qsl_out if write_qsl else query_start_loc,
         slot_mapping_out,
         seq_idx_out,
         query_start_out,
-        num_reqs,
+        num_actual_reqs,
+        num_reqs_padded,
         num_actual_tokens,
         num_padded_tokens,
         n_iters,
-        IS_DECODE=inline_write and (num_actual_tokens == num_reqs),
+        INLINE_WRITE=inline_write,
+        IS_UNIFORM_DECODE=inline_write and (num_actual_tokens == num_actual_reqs),
+        WRITE_QSL=write_qsl,
         BLOCK_SIZE=block_size,
         BLOCK=BLOCK,
     )
@@ -413,15 +456,16 @@ def sconv_dedicated_metadata(
 def _commit_sconv_tail_kernel(
     x_ptr,  # [T, H * WS]
     pos_ptr,  # [T] int64
-    qsl_ptr,  # [num_reqs + 1] int32
-    idx_map_ptr,  # [num_reqs] int32 or int64
+    qsl_ptr,  # [max_reqs_bound + 1] int32
+    block_table_ptr,  # [max_reqs_bound, 1] int32 (rslot = idx + 1; 0 => inactive)
     cache_ptr,  # [S, H, N, D]
     stride_x_t,
+    stride_bt_r,
     stride_c_blk,
     stride_c_h,
     stride_c_n,
     stride_c_d,
-    num_reqs,
+    max_reqs_bound,
     stream_offset,
     stream_width,
     num_heads,
@@ -431,7 +475,7 @@ def _commit_sconv_tail_kernel(
 ):
     r = tl.program_id(0)
     pid_c = tl.program_id(1)
-    if r >= num_reqs:
+    if r >= max_reqs_bound:
         return
     qstart = tl.load(qsl_ptr + r)
     qend = tl.load(qsl_ptr + r + 1)
@@ -439,7 +483,9 @@ def _commit_sconv_tail_kernel(
     if qlen <= 0:
         return
 
-    rslot = tl.load(idx_map_ptr + r).to(tl.int64) + 1
+    rslot = tl.load(block_table_ptr + r * stride_bt_r).to(tl.int64)
+    if rslot <= 0:
+        return
     count = tl.minimum(qlen, TAIL_LEN)
 
     total_c = num_heads * stream_width
@@ -472,34 +518,41 @@ def sconv_commit_tail(
     x: torch.Tensor,
     positions: torch.Tensor,
     query_start_loc: torch.Tensor,
-    idx_mapping: torch.Tensor,
+    block_table: torch.Tensor,
     cache: torch.Tensor,
-    num_reqs: int,
+    max_reqs_bound: int,
     stream_offset: int,
     stream_width: int,
 ) -> None:
-    """Commit each request's last min(W - 1, qlen) conv inputs to the ring pool."""
-    if num_reqs <= 0:
+    """Commit each request's last min(W - 1, qlen) conv inputs to the ring pool.
+
+    Uses persistent fixed-address `(query_start_loc, block_table)` buffers and
+    a capture-invariant `max_reqs_bound` grid so piecewise CUDA graphs replay
+    safely across arbitrary request splits and padded token counts.
+    """
+    if max_reqs_bound <= 0 or x.shape[0] == 0:
         return
     x_2d = x.reshape(x.shape[0], -1)
+    bt_2d = block_table.reshape(-1, 1) if block_table.dim() == 1 else block_table
     num_heads = int(cache.shape[1])
     ring_n = int(cache.shape[2])
     tail_len = ring_n - 1
     total_c = num_heads * stream_width
     BLOCK_C = 256
-    grid = (num_reqs, triton.cdiv(total_c, BLOCK_C))
+    grid = (max_reqs_bound, triton.cdiv(total_c, BLOCK_C))
     _commit_sconv_tail_kernel[grid](
         x_2d,
         positions,
         query_start_loc,
-        idx_mapping,
+        bt_2d,
         cache,
         x_2d.stride(0),
+        bt_2d.stride(0),
         cache.stride(0),
         cache.stride(1),
         cache.stride(2),
         cache.stride(3),
-        num_reqs,
+        max_reqs_bound,
         stream_offset,
         stream_width,
         num_heads,

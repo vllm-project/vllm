@@ -487,19 +487,16 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
                 norm_eps=self.eps,
             )
             if not conv_md.inline_write:
-                assert (
-                    conv_md.query_start_loc is not None
-                    and conv_md.idx_mapping is not None
-                )
+                assert conv_md.query_start_loc is not None
                 k_off, k_w = conv_state.stream_ranges[K_STREAM]
                 v_off, v_w = conv_state.stream_ranges[V_STREAM]
                 sconv_commit_tail(
                     k,
                     positions,
                     conv_md.query_start_loc,
-                    conv_md.idx_mapping,
+                    conv_md.block_table,
                     conv_state.kv_cache,
-                    conv_md.num_reqs,
+                    conv_md.max_reqs_bound,
                     k_off,
                     k_w,
                 )
@@ -507,9 +504,9 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
                     v,
                     positions,
                     conv_md.query_start_loc,
-                    conv_md.idx_mapping,
+                    conv_md.block_table,
                     conv_state.kv_cache,
-                    conv_md.num_reqs,
+                    conv_md.max_reqs_bound,
                     v_off,
                     v_w,
                 )
