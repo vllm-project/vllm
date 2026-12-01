@@ -91,6 +91,92 @@ LOG2E = 1.4426950408889634
 NEG_INF_VAL = float("-inf")
 
 
+def _f32x8_to_fp8_i64(f):
+    # 8 f32 -> 8 E4M3 bytes packed as i64 (MFMA fp8 operand).
+    w0 = rocdl.cvt_pk_fp8_f32(T.i32, f[0], f[1], 0, 0)
+    w0 = rocdl.cvt_pk_fp8_f32(T.i32, f[2], f[3], w0, 1)
+    w1 = rocdl.cvt_pk_fp8_f32(T.i32, f[4], f[5], 0, 0)
+    w1 = rocdl.cvt_pk_fp8_f32(T.i32, f[6], f[7], w1, 1)
+    packed = fx.Vector.from_elements([w0, w1], dtype=fx.Int32)
+    return packed.bitcast(fx.Int64)[0]
+
+
+def _bf16x8_to_fp8_i64(v_bf16):
+    return _f32x8_to_fp8_i64([v_bf16[i].to(fx.Float32) for i in range(8)])
+
+
+def _emit_kv_tile_loads(
+    n_tile,
+    partition_start,
+    bt_seq_base,
+    *,
+    seq,
+    seq_len,
+    tok_in_tile,
+    chunk_in_tok,
+    c_scale_word_off,
+    kv_h,
+    bt_buf,
+    kv_cache_ptr,
+    tiles_per_block,
+    stride_bt_seq,
+    stride_cache_pos,
+    stride_cache_head,
+    stride_cache_block,
+    kv_aux,
+):
+    """Emit ONLY the HBM buffer_loads for one KV tile and return the registers.
+
+    Returns (K code words, V code words, K scale word, V scale word). Emitting
+    tile N+1's loads BEFORE tile N's dequant+MFMA lets the vmem fetches overlap
+    compute: the compiler's s_waitcnt for these values lands at their first use
+    one iteration later, hiding HBM latency (the decode kernel is ~85%
+    HBM-stalled at low batch). This is bit-identical to the pre-prefetch path --
+    only the *emission order* of independent loads changes, never any
+    arithmetic. Both the single-wave width-1 kernel and the four-wave verify
+    kernel use this body; they differ only in the values passed in.
+    """
+    block_in_part = n_tile // tiles_per_block
+    tile_in_block = n_tile % tiles_per_block
+    tile_start_tok = partition_start + n_tile * TILE_SIZE
+    slot = tok_in_tile + tile_in_block * TILE_SIZE
+    tile_in_seq = tile_start_tok < seq_len
+    bt_off = bt_seq_base + block_in_part
+    bt_off_safe = tile_in_seq.select(bt_off, seq * stride_bt_seq)
+    phys_block = fx.Int32(bt_buf[bt_off_safe])
+    # A buffer descriptor addresses with a 32-bit voffset, so
+    # ``phys_block * c_block`` wraps once the cache view exceeds
+    # 4 GiB. Fold the block base into the descriptor's 64-bit
+    # base pointer and keep only in-block offsets below.
+    blk_off_i64 = fx.Int64(fx.Uint32(phys_block)) * stride_cache_block
+    blk_buf4 = buffer_view(kv_cache_ptr, fx.Int32, 4, blk_off_i64)
+    blk_buf = buffer_view(kv_cache_ptr, fx.Int32, 1, blk_off_i64)
+
+    slot_base_byte = slot * stride_cache_pos + kv_h * stride_cache_head
+    # K codes: LANE_CODE_BYTES (=32) at slot_base + chunk*32, in
+    # HALVES x 16-byte buffer_loads.
+    k_byte0 = slot_base_byte + chunk_in_tok * LANE_CODE_BYTES
+    _kpl = []
+    for hf in range_constexpr(HALVES):
+        _kpl.append(load_vec(blk_buf4, (k_byte0 + hf * 16) // 4, 4, kv_aux))
+
+    # ---- V codes + K/V scale HBM loads ------------------------
+    v_byte0 = slot_base_byte + V_CODES_OFFSET + chunk_in_tok * LANE_CODE_BYTES
+    _vpl = []
+    for hf in range_constexpr(HALVES):
+        _vpl.append(load_vec(blk_buf4, (v_byte0 + hf * 16) // 4, 4, kv_aux))
+    # UE8M0 group scale words (one 4-byte word covers this lane's
+    # two groups). scale = 2^(byte-127) = bitcast_f32(byte<<23);
+    # byte==0 -> +0.0 (zero sentinel).
+    _ksw = fx.Uint32(
+        blk_buf[(slot_base_byte + K_SCALES_OFFSET + c_scale_word_off) // 4]
+    )
+    _vsw = fx.Uint32(
+        blk_buf[(slot_base_byte + V_SCALES_OFFSET + c_scale_word_off) // 4]
+    )
+    return (_kpl, _vpl, _ksw, _vsw)
+
+
 def build_ultraquant_decode_hd256_module(
     num_seqs: int,
     num_kv_heads: int,
@@ -268,18 +354,6 @@ def build_ultraquant_decode_hd256_module(
             fx.rocdl.cdna4.MFMA_Scale(16, 16, 128, fx.Float4E2M1FN, fx.Float8E4M3FN)
         )
         pv_atom = fx.make_mma_atom(fx.rocdl.MFMA(16, 16, 16, fx.BFloat16))
-
-        def _f32x8_to_fp8_i64(f):
-            # 8 f32 -> 8 E4M3 bytes packed as i64 (MFMA fp8 operand).
-            w0 = rocdl.cvt_pk_fp8_f32(T.i32, f[0], f[1], 0, 0)
-            w0 = rocdl.cvt_pk_fp8_f32(T.i32, f[2], f[3], w0, 1)
-            w1 = rocdl.cvt_pk_fp8_f32(T.i32, f[4], f[5], 0, 0)
-            w1 = rocdl.cvt_pk_fp8_f32(T.i32, f[6], f[7], w1, 1)
-            packed = fx.Vector.from_elements([w0, w1], dtype=fx.Int32)
-            return packed.bitcast(fx.Int64)[0]
-
-        def _bf16x8_to_fp8_i64(v_bf16):
-            return _f32x8_to_fp8_i64([v_bf16[i].to(fx.Float32) for i in range(8)])
 
         # ===== STEP A: Load centroids → LDS (cooperative, race-safe) =====
         c_idx_safe = lane & (N_CENTROIDS - 1)
@@ -460,63 +534,28 @@ def build_ultraquant_decode_hd256_module(
             acc_pv = [fx.Vector(v) for v in state[2:]]
 
             # ==== SOFTWARE PREFETCH =====================================
-            # Emit ONLY the HBM buffer_loads for one tile (K codes, V codes,
-            # K/V UE8M0 scale words) and return the loaded register values.
-            # Emitting tile N+1's loads BEFORE tile N's dequant+MFMA lets the
-            # vmem fetches overlap compute: the compiler's s_waitcnt for these
-            # values lands at their first use one iteration later, hiding HBM
-            # latency (the decode kernel is ~85% HBM-stalled at low batch).
-            # This is bit-identical to the pre-prefetch path -- only the
-            # *emission order* of independent loads changes, never any
-            # arithmetic. All addressing locals (slot_base_byte, blk_buf,
-            # ...) are consumed only inside this closure; the dequant below
-            # needs just the four returned register values.
+            # See _emit_kv_tile_loads: tile N+1's loads are emitted before
+            # tile N's dequant and MFMA.
             def _emit_tile_loads(n_tile, partition_start, bt_seq_base):
-                block_in_part = n_tile // _TILES_PER_BLOCK
-                tile_in_block = n_tile % _TILES_PER_BLOCK
-                tile_start_tok = partition_start + n_tile * TILE_SIZE
-                slot = tok_in_tile + tile_in_block * TILE_SIZE
-                tile_in_seq = tile_start_tok < seq_len
-                bt_off = bt_seq_base + block_in_part
-                bt_off_safe = tile_in_seq.select(bt_off, seq * _stride_bt_seq)
-                phys_block = fx.Int32(bt_buf[bt_off_safe])
-                # A buffer descriptor addresses with a 32-bit voffset, so
-                # ``phys_block * c_block`` wraps once the cache view exceeds
-                # 4 GiB. Fold the block base into the descriptor's 64-bit
-                # base pointer and keep only in-block offsets below.
-                blk_off_i64 = fx.Int64(fx.Uint32(phys_block)) * _stride_cache_block
-                blk_buf4 = buffer_view(kv_cache_ptr, fx.Int32, 4, blk_off_i64)
-                blk_buf = buffer_view(kv_cache_ptr, fx.Int32, 1, blk_off_i64)
-
-                slot_base_byte = slot * _stride_cache_pos + kv_h * _stride_cache_head
-                # K codes: LANE_CODE_BYTES (=32) at slot_base + chunk*32, in
-                # HALVES x 16-byte buffer_loads.
-                k_byte0 = slot_base_byte + chunk_in_tok * LANE_CODE_BYTES
-                _kpl = []
-                for hf in range_constexpr(HALVES):
-                    _kpl.append(
-                        load_vec(blk_buf4, (k_byte0 + hf * 16) // 4, 4, _KV_AUX)
-                    )
-
-                # ---- V codes + K/V scale HBM loads ------------------------
-                v_byte0 = (
-                    slot_base_byte + V_CODES_OFFSET + chunk_in_tok * LANE_CODE_BYTES
+                return _emit_kv_tile_loads(
+                    n_tile,
+                    partition_start,
+                    bt_seq_base,
+                    seq=seq,
+                    seq_len=seq_len,
+                    tok_in_tile=tok_in_tile,
+                    chunk_in_tok=chunk_in_tok,
+                    c_scale_word_off=c_scale_word_off,
+                    kv_h=kv_h,
+                    bt_buf=bt_buf,
+                    kv_cache_ptr=kv_cache_ptr,
+                    tiles_per_block=_TILES_PER_BLOCK,
+                    stride_bt_seq=_stride_bt_seq,
+                    stride_cache_pos=_stride_cache_pos,
+                    stride_cache_head=_stride_cache_head,
+                    stride_cache_block=_stride_cache_block,
+                    kv_aux=_KV_AUX,
                 )
-                _vpl = []
-                for hf in range_constexpr(HALVES):
-                    _vpl.append(
-                        load_vec(blk_buf4, (v_byte0 + hf * 16) // 4, 4, _KV_AUX)
-                    )
-                # UE8M0 group scale words (one 4-byte word covers this lane's
-                # two groups). scale = 2^(byte-127) = bitcast_f32(byte<<23);
-                # byte==0 -> +0.0 (zero sentinel).
-                _ksw = fx.Uint32(
-                    blk_buf[(slot_base_byte + K_SCALES_OFFSET + c_scale_word_off) // 4]
-                )
-                _vsw = fx.Uint32(
-                    blk_buf[(slot_base_byte + V_SCALES_OFFSET + c_scale_word_off) // 4]
-                )
-                return (_kpl, _vpl, _ksw, _vsw)
 
             _PF_DEPTH = 1
             # Prime the pipeline with the first _PF_DEPTH tiles' loads.
@@ -886,18 +925,6 @@ def _build_verify_decode(
         )
         pv_atom = fx.make_mma_atom(fx.rocdl.MFMA(16, 16, 16, fx.BFloat16))
 
-        def _f32x8_to_fp8_i64(f):
-            # 8 f32 -> 8 E4M3 bytes packed as i64 (MFMA fp8 operand).
-            w0 = rocdl.cvt_pk_fp8_f32(T.i32, f[0], f[1], 0, 0)
-            w0 = rocdl.cvt_pk_fp8_f32(T.i32, f[2], f[3], w0, 1)
-            w1 = rocdl.cvt_pk_fp8_f32(T.i32, f[4], f[5], 0, 0)
-            w1 = rocdl.cvt_pk_fp8_f32(T.i32, f[6], f[7], w1, 1)
-            packed = fx.Vector.from_elements([w0, w1], dtype=fx.Int32)
-            return packed.bitcast(fx.Int64)[0]
-
-        def _bf16x8_to_fp8_i64(v_bf16):
-            return _f32x8_to_fp8_i64([v_bf16[i].to(fx.Float32) for i in range(8)])
-
         # ===== STEP A: Load centroids → LDS (cooperative, race-safe) =====
         c_idx_safe = lane & (N_CENTROIDS - 1)
         cent_lds[c_idx_safe] = fx.Float32(cent_buf[c_idx_safe])
@@ -1139,63 +1166,28 @@ def _build_verify_decode(
                 )
 
             # ==== SOFTWARE PREFETCH =====================================
-            # Emit ONLY the HBM buffer_loads for one tile (K codes, V codes,
-            # K/V UE8M0 scale words) and return the loaded register values.
-            # Emitting tile N+1's loads BEFORE tile N's dequant+MFMA lets the
-            # vmem fetches overlap compute: the compiler's s_waitcnt for these
-            # values lands at their first use one iteration later, hiding HBM
-            # latency (the decode kernel is ~85% HBM-stalled at low batch).
-            # This is bit-identical to the pre-prefetch path -- only the
-            # *emission order* of independent loads changes, never any
-            # arithmetic. All addressing locals (slot_base_byte, blk_buf,
-            # ...) are consumed only inside this closure; the dequant below
-            # needs just the four returned register values.
+            # See _emit_kv_tile_loads: tile N+1's loads are emitted before
+            # tile N's dequant and MFMA.
             def _emit_tile_loads(n_tile, partition_start, bt_seq_base):
-                block_in_part = n_tile // _TILES_PER_BLOCK
-                tile_in_block = n_tile % _TILES_PER_BLOCK
-                tile_start_tok = partition_start + n_tile * TILE_SIZE
-                slot = tok_in_tile + tile_in_block * TILE_SIZE
-                tile_in_seq = tile_start_tok < seq_len
-                bt_off = bt_seq_base + block_in_part
-                bt_off_safe = tile_in_seq.select(bt_off, seq * _stride_bt_seq)
-                phys_block = fx.Int32(bt_buf[bt_off_safe])
-                # A buffer descriptor addresses with a 32-bit voffset, so
-                # ``phys_block * c_block`` wraps once the cache view exceeds
-                # 4 GiB. Fold the block base into the descriptor's 64-bit
-                # base pointer and keep only in-block offsets below.
-                blk_off_i64 = fx.Int64(fx.Uint32(phys_block)) * _stride_cache_block
-                blk_buf4 = buffer_view(kv_cache_ptr, fx.Int32, 4, blk_off_i64)
-                blk_buf = buffer_view(kv_cache_ptr, fx.Int32, 1, blk_off_i64)
-
-                slot_base_byte = slot * _stride_cache_pos + kv_h * _stride_cache_head
-                # K codes: LANE_CODE_BYTES (=32) at slot_base + chunk*32, in
-                # HALVES x 16-byte buffer_loads.
-                k_byte0 = slot_base_byte + chunk_in_tok * LANE_CODE_BYTES
-                _kpl = []
-                for hf in range_constexpr(HALVES):
-                    _kpl.append(
-                        load_vec(blk_buf4, (k_byte0 + hf * 16) // 4, 4, _KV_AUX)
-                    )
-
-                # ---- V codes + K/V scale HBM loads ------------------------
-                v_byte0 = (
-                    slot_base_byte + V_CODES_OFFSET + chunk_in_tok * LANE_CODE_BYTES
+                return _emit_kv_tile_loads(
+                    n_tile,
+                    partition_start,
+                    bt_seq_base,
+                    seq=seq,
+                    seq_len=seq_len,
+                    tok_in_tile=tok_in_tile,
+                    chunk_in_tok=chunk_in_tok,
+                    c_scale_word_off=c_scale_word_off,
+                    kv_h=kv_h,
+                    bt_buf=bt_buf,
+                    kv_cache_ptr=kv_cache_ptr,
+                    tiles_per_block=_TILES_PER_BLOCK,
+                    stride_bt_seq=_stride_bt_seq,
+                    stride_cache_pos=_stride_cache_pos,
+                    stride_cache_head=_stride_cache_head,
+                    stride_cache_block=_stride_cache_block,
+                    kv_aux=_KV_AUX,
                 )
-                _vpl = []
-                for hf in range_constexpr(HALVES):
-                    _vpl.append(
-                        load_vec(blk_buf4, (v_byte0 + hf * 16) // 4, 4, _KV_AUX)
-                    )
-                # UE8M0 group scale words (one 4-byte word covers this lane's
-                # two groups). scale = 2^(byte-127) = bitcast_f32(byte<<23);
-                # byte==0 -> +0.0 (zero sentinel).
-                _ksw = fx.Uint32(
-                    blk_buf[(slot_base_byte + K_SCALES_OFFSET + c_scale_word_off) // 4]
-                )
-                _vsw = fx.Uint32(
-                    blk_buf[(slot_base_byte + V_SCALES_OFFSET + c_scale_word_off) // 4]
-                )
-                return (_kpl, _vpl, _ksw, _vsw)
 
             # 16 tiles per tile-group run as 4 groups of 4. Wave w
             # loads tile 4g+w; loads for the next group are issued before
