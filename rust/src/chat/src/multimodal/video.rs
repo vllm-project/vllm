@@ -20,10 +20,10 @@ use vllm_engine_core_client::protocol::multimodal::{
 
 use super::timing::MM_STAGE_TARGET;
 use super::{
-    MmProcessorCache, MultimodalModelInfo, PreparedItem, PreparedMedia, VisionModalitySupport,
-    tensor,
+    MmProcessorCache, MultimodalModelInfo, PreparedItem, PreparedMedia, VideoInput,
+    VisionModalitySupport, tensor,
 };
-use crate::error::{Result, bail_multimodal, multimodal};
+use crate::error::{Result, bail_mm_uuid_reference, bail_multimodal, multimodal};
 
 /// Forward-kwargs name of the primary video encoder input.
 ///
@@ -32,8 +32,8 @@ use crate::error::{Result, bail_multimodal, multimodal};
 pub(super) const VIDEO_PRIMARY_KEY: &str = "pixel_values_videos";
 
 impl MultimodalModelInfo {
-    /// Preprocess fetched video clips one at a time and build per-item
-    /// features.
+    /// Decode and preprocess fetched video inputs, skipping decode and
+    /// preprocessing on SHM cache hits.
     ///
     /// Unlike images, each clip runs through the preprocessor independently
     /// (a batch of one), so its tensors are complete per item and need no
@@ -44,10 +44,9 @@ impl MultimodalModelInfo {
         skip_all,
         fields(stage = "preprocess_video")
     )]
-    pub(super) async fn prepare_videos(
+    pub(super) async fn prepare_videos_raw(
         &self,
-        clips: Vec<Arc<VideoClip>>,
-        uuids: Vec<Option<String>>,
+        sources: Vec<(VideoInput, String)>,
         model_dtype: ModelDtype,
         mm_cache: Option<&MmProcessorCache>,
     ) -> Result<PreparedMedia> {
@@ -56,10 +55,17 @@ impl MultimodalModelInfo {
             .as_ref()
             .ok_or_else(|| self.unsupported_modality(MmModality::Video))?;
 
-        let sources = super::keyed_sources(clips, uuids, |clip| &clip.hash);
-        let compute = async |misses: Vec<(Arc<VideoClip>, String)>| {
-            let mut computed = Vec::with_capacity(misses.len());
-            for (clip, mm_hash) in misses {
+        let compute = async |misses: Vec<(VideoInput, String)>| {
+            let (inputs, hashes): (Vec<_>, Vec<_>) = misses.into_iter().unzip();
+            let clips = futures::future::try_join_all(
+                inputs
+                    .into_iter()
+                    .zip(&hashes)
+                    .map(|(input, key)| self.decode_video_input(input, key)),
+            )
+            .await?;
+            let mut computed = Vec::with_capacity(clips.len());
+            for (clip, mm_hash) in clips.into_iter().zip(hashes) {
                 computed
                     .push(self.preprocess_video_item(support, clip, mm_hash, model_dtype).await?);
             }
@@ -73,6 +79,48 @@ impl MultimodalModelInfo {
             compute,
         )
         .await
+    }
+
+    #[cfg(test)]
+    pub(super) async fn prepare_videos(
+        &self,
+        clips: Vec<Arc<VideoClip>>,
+        uuids: Vec<Option<String>>,
+        model_dtype: ModelDtype,
+        mm_cache: Option<&MmProcessorCache>,
+    ) -> Result<PreparedMedia> {
+        let sources = super::keyed_sources(clips, uuids, |clip| &clip.hash)
+            .into_iter()
+            .map(|(clip, key)| (VideoInput::Decoded(clip), key))
+            .collect();
+        self.prepare_videos_raw(sources, model_dtype, mm_cache).await
+    }
+
+    async fn decode_video_input(&self, input: VideoInput, key: &str) -> Result<Arc<VideoClip>> {
+        let (raw, cfg) = match input {
+            VideoInput::Fetched { raw, cfg } => (raw, cfg),
+            VideoInput::Deferred {
+                source: Some(source),
+                cfg,
+                ..
+            } => (self.media_connector.fetch_video_bytes(source).await?, cfg),
+            VideoInput::Deferred {
+                source: None,
+                modality_index,
+                ..
+            } => {
+                bail_mm_uuid_reference!(
+                    "Cache miss for video at index {modality_index} but data is not provided."
+                );
+            }
+            #[cfg(test)]
+            VideoInput::Decoded(clip) => return Ok(clip),
+        };
+        let clip = self.media_connector.decode_video(raw.bytes, cfg, raw.source).await?;
+        if let Some(expected_hash) = key.strip_prefix("content:") {
+            debug_assert_eq!(clip.hash, expected_hash);
+        }
+        Ok(clip)
     }
 
     /// Preprocess one video clip and build its replacement and engine kwargs.

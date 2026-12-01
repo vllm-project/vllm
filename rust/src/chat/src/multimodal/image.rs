@@ -6,21 +6,24 @@
 
 use std::sync::Arc;
 
-use llm_multimodal::{ImageFrame, Modality, PreprocessedEncoderInputs, VisionPreprocessingContext};
+use llm_multimodal::{
+    ImageFrame, MediaConnector, Modality, PreprocessedEncoderInputs, VisionPreprocessingContext,
+};
 use vllm_engine_core_client::protocol::dtype::ModelDtype;
 
 use super::timing::MM_STAGE_TARGET;
 use super::{
-    MmModality, MmProcessorCache, MultimodalModelInfo, PreparedMedia, VisionModalitySupport,
+    ImageInput, MmModality, MmProcessorCache, MultimodalModelInfo, PreparedMedia,
+    VisionModalitySupport,
 };
-use crate::error::{Result, multimodal};
+use crate::error::{Result, bail_mm_uuid_reference, multimodal};
 
 /// Forward-kwargs name of the primary image encoder input.
 pub(super) const IMAGE_PRIMARY_KEY: &str = "pixel_values";
 
 impl MultimodalModelInfo {
-    /// Preprocess all fetched image frames as one batch and build per-item
-    /// features.
+    /// Decode and preprocess fetched image inputs as one batch, skipping
+    /// decode and preprocessing on SHM cache hits.
     #[tracing::instrument(
         name = "mm_stage",
         target = MM_STAGE_TARGET,
@@ -29,8 +32,7 @@ impl MultimodalModelInfo {
     )]
     pub(super) async fn prepare_images(
         &self,
-        frames: Vec<Arc<ImageFrame>>,
-        uuids: Vec<Option<String>>,
+        sources: Vec<(ImageInput, String)>,
         model_dtype: ModelDtype,
         preprocessing_context: VisionPreprocessingContext,
         mm_cache: Option<&MmProcessorCache>,
@@ -40,20 +42,71 @@ impl MultimodalModelInfo {
             .as_ref()
             .ok_or_else(|| self.unsupported_modality(MmModality::Image))?;
 
-        let sources = super::keyed_sources(frames, uuids, |media| &media.hash);
         self.prepare_media(
             Modality::Image,
             &support.placeholder,
             sources,
             mm_cache,
             async |misses| {
-                let (frames, hashes): (Vec<_>, Vec<_>) = misses.into_iter().unzip();
+                let (inputs, hashes): (Vec<_>, Vec<_>) = misses.into_iter().unzip();
+                let frames = futures::future::try_join_all(
+                    inputs
+                        .into_iter()
+                        .zip(&hashes)
+                        .map(|(input, key)| self.decode_image_input(input, key)),
+                )
+                .await?;
                 let preprocessed =
                     self.preprocess_images(support, &frames, preprocessing_context).await?;
                 support.spec.build_batch(&self.context, preprocessed, hashes, model_dtype)
             },
         )
         .await
+    }
+
+    pub(super) async fn decode_image_input(
+        &self,
+        input: ImageInput,
+        key: &str,
+    ) -> Result<Arc<ImageFrame>> {
+        let transparency = self.image_transparency();
+        let (raw, detail, max_long_side_pixel) = match input {
+            ImageInput::Fetched {
+                raw,
+                detail,
+                max_long_side_pixel,
+            } => (raw, detail, max_long_side_pixel),
+            ImageInput::Deferred {
+                source: Some(source),
+                detail,
+                max_long_side_pixel,
+                ..
+            } => (
+                self.media_connector.fetch_image_bytes(source).await?,
+                detail,
+                max_long_side_pixel,
+            ),
+            ImageInput::Deferred {
+                source: None,
+                modality_index,
+                ..
+            } => {
+                bail_mm_uuid_reference!(
+                    "Cache miss for image at index {modality_index} but data is not provided."
+                );
+            }
+        };
+        let frame = MediaConnector::decode_image(
+            raw.bytes,
+            detail,
+            max_long_side_pixel,
+            transparency,
+            raw.source,
+        )?;
+        if let Some(expected_hash) = key.strip_prefix("content:") {
+            debug_assert_eq!(frame.hash, expected_hash);
+        }
+        Ok(frame)
     }
 
     /// Preprocess fetched image frames with the model's resolved vision
