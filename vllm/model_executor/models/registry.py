@@ -903,11 +903,6 @@ _TRANSFORMERS_BACKEND_MODELS = {
         "transformers",
         "TransformersMultiModalEmbeddingModel",
     ),
-    # Token classification models
-    "TransformersForTokenClassification": (
-        "transformers",
-        "TransformersForTokenClassification",
-    ),
     # Sequence classification models
     "TransformersForSequenceClassification": (
         "transformers",

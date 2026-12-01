@@ -52,6 +52,73 @@ def test_models(
 
 
 @pytest.mark.core_model
+def test_gliner2_decide_classifies_requested_labels(vllm_runner):
+    from vllm import PoolingParams
+
+    with vllm_runner(
+        "fastino/GLiNER2.5-Decide", max_model_len=128, dtype="float32"
+    ) as runner:
+        tokenizer = runner.llm.get_tokenizer()
+        schema = ["(", "[P]", "route: Which action?", "("]
+        schema += ["[L]", "cancel", "[L]", "refund", ")", ")", "[SEP_TEXT]"]
+        pieces = schema + ["please", "cancel", "the", "order", "."]
+        encoded = tokenizer(pieces, add_special_tokens=False)["input_ids"]
+        ids = [token for piece in encoded for token in piece]
+        label_id = tokenizer.convert_tokens_to_ids("[L]")
+        labels = [i for i, token in enumerate(ids) if token == label_id]
+        assert len(labels) == 2
+        outputs = runner.llm.classify(
+            [{"prompt_token_ids": ids}] * 2,
+            pooling_params=[
+                PoolingParams(
+                    task="classify",
+                    use_activation=False,
+                    extra_kwargs={"label_positions": rows},
+                )
+                for rows in (labels, labels[1:])
+            ],
+            use_tqdm=False,
+        )
+    cancel, refund = outputs[0].outputs.probs
+    assert cancel > refund
+    assert outputs[1].outputs.probs == pytest.approx([refund], abs=1e-5)
+
+
+@pytest.mark.core_model
+def test_selected_token_scores_respect_request_boundaries():
+    from dataclasses import replace
+
+    from vllm.model_executor.models.transformers.pooling import SelectedTokenScores
+    from vllm.pooling_params import PoolingParams
+    from vllm.v1.pool.metadata import PoolingMetadata, PoolingStates
+
+    classifier = torch.nn.Linear(2, 1)
+    pooler = SelectedTokenScores(classifier, "label_positions")
+    hidden = torch.arange(10, dtype=torch.float32).reshape(5, 2)
+    warmup = PoolingParams(task="classify")
+    scored = PoolingParams(task="classify", extra_kwargs={"label_positions": [1, 0]})
+    metadata = PoolingMetadata(
+        prompt_lens=torch.tensor([3, 2]),
+        prompt_token_ids=None,
+        prompt_token_ids_cpu=None,
+        pooling_params=[warmup, scored],
+        pooling_states=[PoolingStates(), PoolingStates()],
+    )
+    metadata.build_pooling_cursor(
+        metadata.prompt_lens.numpy(), metadata.prompt_lens, device=hidden.device
+    )
+    empty, scores = pooler(hidden, metadata)
+    assert empty.tolist() == [0.0]
+    torch.testing.assert_close(scores, classifier(hidden[[4, 3]]).flatten())
+    placeholders = pooler(hidden, replace(metadata, pooling_params=[warmup, warmup]))
+    assert [s.tolist() for s in placeholders] == [[0.0], [0.0]]
+    # Packed position 3 exists but belongs to the next request.
+    invalid = PoolingParams(task="classify", extra_kwargs={"label_positions": [3]})
+    with pytest.raises(ValueError, match="label_positions"):
+        pooler(hidden, replace(metadata, pooling_params=[invalid, scored]))
+
+
+@pytest.mark.core_model
 def test_bert_model_runner_v2(hf_runner, vllm_runner) -> None:
     model = "cross-encoder/ms-marco-TinyBERT-L-2-v2"
     score_inputs = (

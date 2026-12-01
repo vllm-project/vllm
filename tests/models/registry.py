@@ -1945,7 +1945,6 @@ _TRANSFORMERS_BACKEND_MODELS = {
         "microsoft/deberta-v3-xsmall",
         extras={"deberta-v1": "microsoft/deberta-base"},
     ),
-    "TransformersForTokenClassification": _HfExamplesInfo("vllm-project/NeuroBERT-NER"),
     "TransformersForSequenceClassification": _HfExamplesInfo(
         "vllm/xlm-roberta-base-language-detection",
     ),

@@ -794,7 +794,7 @@ class ModelConfig:
             model_info.is_pooling_model
             and not model_info.supports_multimodal
             and self._transformers_backend
-            and model_info.attn_type != "encoder_only"
+            and model_info.architecture != "TransformersPaddedEmbeddingModel"
         ):
             from vllm.model_executor.models.transformers.utils import (
                 get_default_seq_pooling_type,
@@ -1231,14 +1231,13 @@ class ModelConfig:
         # an architecture that defaults to pooling. Otherwise, we return the LM class
         # and use adapters.
         if runner == "pooling" and task in {"embed", "classify"}:
-            arch = self.architectures[0]
             if task == "embed":
-                if self.registry.is_padded_transformers_encoder(arch, self):
+                if self.registry.is_padded_transformers_encoder(
+                    self.architectures[0], self
+                ):
                     return "TransformersPaddedEmbeddingModel"
                 cls += "EmbeddingModel"
-            elif cls == "Transformers" and arch.endswith("ForTokenClassification"):
-                cls += "ForTokenClassification"
-            else:
+            elif task == "classify":
                 cls += "ForSequenceClassification"
         elif cls == "TransformersMultiModal" and processor_has_attr(
             self.model,
