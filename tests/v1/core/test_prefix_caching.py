@@ -81,6 +81,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheSpecKind,
     MambaSpec,
     MLAAttentionSpec,
+    resolve_decode_resume_alignment_tokens,
 )
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import RequestStatus
@@ -6847,6 +6848,77 @@ def test_mamba_decode_retains_only_latest_common_boundary(
         num_hash_lookahead_tokens=lookahead,
     )
     assert manager.get_computed_blocks(divergent)[1] == 48
+
+
+@pytest.mark.parametrize(
+    "fa_block_size,dcp,retention_interval,expected_blocks",
+    [
+        (16, 1, 0, 2),
+        (16, 8, 0, 3),
+        (128, 1, 0, 3),
+        (16, 8, None, 2),
+        (128, 1, None, 2),
+    ],
+)
+def test_mamba_decode_common_boundary_capacity_reservation(
+    fa_block_size, dcp, retention_interval, expected_blocks
+):
+    """Only mismatched-grid sparse retention reserves the third Mamba state."""
+    config = _make_hybrid_kv_cache_config(16, 200, ["full", "mamba"])
+    _replace_group(config, 0, block_size=fa_block_size)
+    vllm_config = SimpleNamespace(
+        cache_config=SimpleNamespace(
+            prefix_cache_retention_interval=retention_interval
+        ),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=dcp),
+    )
+    alignment = resolve_decode_resume_alignment_tokens(config.kv_cache_groups, dcp)
+    mamba_group = config.kv_cache_groups[1]
+    assert (
+        mamba_group.max_allocated_blocks_per_request(
+            vllm_config,  # type: ignore[arg-type]
+            decode_resume_alignment_tokens=alignment,
+        )
+        == expected_blocks
+    )
+    # Single-layer fallback (alignment unknown) gates on DCP > 1.
+    expected_single_layer = 3 if (retention_interval is not None and dcp > 1) else 2
+    assert (
+        mamba_group.max_allocated_blocks_per_request(
+            vllm_config  # type: ignore[arg-type]
+        )
+        == expected_single_layer
+    )
+
+
+def test_mamba_decode_free_skips_null_common_boundary_without_empty_event():
+    """A resumed prefill that skips past a common boundary leaves a null slot
+    there; freeing the request must not emit an empty BlockStored event."""
+    config = _make_hybrid_kv_cache_config(16, 200, ["full", "mamba"])
+    _replace_group(config, 0, block_size=64)
+    manager = make_kv_cache_manager(
+        config,
+        max_model_len=1024,
+        enable_caching=True,
+        enable_kv_cache_events=True,
+        hash_block_size=16,
+        scheduler_block_size=64,
+        retention_interval=0,
+    )
+    # Preempted request replaying 50 prompt + 50 output tokens in one pass.
+    req = make_request("0", list(range(50)), 16, sha256)
+    for token in range(1000, 1050):
+        req.append_output_token_ids(token)
+    assert manager.allocate_slots(req, 99) is not None
+    req.num_computed_tokens = 99
+    # Block index 3 (ending at common boundary 64) was skipped during prefill.
+    assert manager.get_blocks(req.request_id).blocks[1][3].is_null
+    manager.take_events()
+
+    manager.free(req)
+    stored = [e for e in manager.take_events() if isinstance(e, BlockStored)]
+    assert stored == []
+    assert all(block.ref_cnt == 0 for block in manager.block_pool.blocks)
 
 
 @pytest.mark.parametrize("async_scheduling", [False, True])

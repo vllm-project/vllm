@@ -28,6 +28,7 @@ from vllm.utils.hashing import xxhash, xxhash_cbor
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroup,
+    resolve_decode_resume_alignment_tokens,
 )
 from vllm.v1.request import Request
 from vllm.v1.token_buffer import token_slice
@@ -1156,8 +1157,15 @@ def get_max_concurrency_for_kv_cache_config(
     """
     num_blocks_per_request = 0
     host_blocks_per_request = 0
+    decode_resume_alignment = resolve_decode_resume_alignment_tokens(
+        kv_cache_config.kv_cache_groups,
+        vllm_config.parallel_config.decode_context_parallel_size,
+    )
     for group in kv_cache_config.kv_cache_groups:
-        required = group.max_allocated_blocks_per_request(vllm_config)
+        required = group.max_allocated_blocks_per_request(
+            vllm_config,
+            decode_resume_alignment_tokens=decode_resume_alignment,
+        )
         if group.host_resident:
             host_blocks_per_request += required
         else:

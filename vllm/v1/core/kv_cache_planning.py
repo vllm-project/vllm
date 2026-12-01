@@ -47,6 +47,7 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     MLAAttentionSpec,
     compute_layout_strides,
+    resolve_decode_resume_alignment_tokens,
 )
 
 if TYPE_CHECKING:
@@ -1087,8 +1088,16 @@ def _max_memory_usage_bytes_from_groups(
     bytes_per_block = _pool_bytes_per_block_from_builder(
         builder, vllm_config, kv_cache_groups
     )
+    decode_resume_alignment = resolve_decode_resume_alignment_tokens(
+        kv_cache_groups,
+        vllm_config.parallel_config.decode_context_parallel_size,
+    )
     total_blocks = sum(
-        group.max_allocated_blocks_per_request(vllm_config) for group in kv_cache_groups
+        group.max_allocated_blocks_per_request(
+            vllm_config,
+            decode_resume_alignment_tokens=decode_resume_alignment,
+        )
+        for group in kv_cache_groups
     )
 
     return bytes_per_block * total_blocks

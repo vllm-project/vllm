@@ -33,33 +33,9 @@ Choose a value that divides the block size of every prefix-cacheable KV cache gr
 
 ### Decode checkpoint alignment
 
-Under sparse retention (`--prefix-cache-retention-interval 0` or a positive
-interval), a finished request retains its latest decode checkpoint on the common
-block grid of all prefix-cacheable groups. DCP scales sharded attention blocks,
-while Mamba state remains replicated. For example, with 640-token Mamba blocks and
-DCP8-sharded attention blocks spanning 5,120 tokens, decode retains the latest
-5,120-token boundary. This keeps the checkpoint reachable through completed
-attention blocks without adding partial attention keys during decode.
+Under sparse retention (`--prefix-cache-retention-interval 0` or a positive interval), a finished request retains its latest decode checkpoint on the common block grid of all prefix-cacheable groups. Because DCP scales sharded attention blocks while Mamba state stays replicated (for example, 640-token Mamba blocks alongside 5,120-token DCP8 attention blocks), decode retains the latest common boundary so follow-up turns can resume through completed attention blocks without partial decode keys.
 
-A token-identical continuation reprocesses the suffix after that checkpoint,
-normally less than one common block, assuming the cache remains available and
-the boundary's lookahead hash is ready. Changing tokens before the checkpoint can
-force an earlier hit. Reusing finer Mamba decode boundaries through partial
-attention keys is a separate optimization.
-
-This bound applies after a valid common decode checkpoint was materialized.
-A resumed prefill can skip that boundary or leave a later state in its slot;
-until decode crosses a new common boundary, reuse can fall back to the prompt
-and reprocess more than one common block even without eviction or token changes.
-
-Sliding-window retention is unchanged. A hybrid with SWA groups still needs the
-window required at the chosen resume boundary to be retained and available.
-
-Keeping the common-boundary state while the running state crosses an intermediate
-Mamba block can require three state blocks instead of two, in addition to
-speculative and prefill checkpoint blocks. Sparse Mamba capacity estimates reserve
-the third block conservatively even when equal block sizes do not need it. Dense
-retention is unchanged.
+A matching continuation reprocesses at most the suffix after that common boundary (assuming the checkpoint was materialized, its lookahead hash is ready, and it was not evicted). Sliding-window and dense retention behavior are unchanged.
 
 ### Superseded Mamba state eviction
 

@@ -766,10 +766,19 @@ class KVCacheGroup:
             spec.uses_slot_mapping for spec in self.distinct_specs
         )
 
-    def max_allocated_blocks_per_request(self, vllm_config: VllmConfig) -> int:
+    def max_allocated_blocks_per_request(
+        self,
+        vllm_config: VllmConfig,
+        *,
+        decode_resume_alignment_tokens: int | None = None,
+    ) -> int:
         """Blocks one request at `max_model_len` holds in this group."""
         return self.manager_cls.max_allocated_blocks_per_request(
-            self.manager_config, self.block_size, self.dcp_sharded, vllm_config
+            self.manager_config,
+            self.block_size,
+            self.dcp_sharded,
+            vllm_config,
+            decode_resume_alignment_tokens=decode_resume_alignment_tokens,
         )
 
     def max_num_blocks_per_req(
@@ -821,6 +830,19 @@ def prefix_lookup_groups(
         )
         lookup.group_ids.append(i)
     return list(lookups.values())
+
+
+def resolve_decode_resume_alignment_tokens(
+    kv_cache_groups: Sequence[KVCacheGroup],
+    dcp_world_size: int,
+) -> int | None:
+    """Common effective block grid of all prefix-cacheable groups."""
+    cacheable_sizes = [
+        group.block_size * (dcp_world_size if group.dcp_sharded else 1)
+        for group in kv_cache_groups
+        if group.prefix_cacheable
+    ]
+    return math.lcm(*cacheable_sizes) if cacheable_sizes else None
 
 
 @dataclass(frozen=True, slots=True)
