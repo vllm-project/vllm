@@ -475,11 +475,12 @@ def test_online_hadamard_target_wraps_resolved_method(default_vllm_config) -> No
 @pytest.mark.skip_global_cleanup
 @override_parallel_groups(SingleRankGroup())
 def test_online_moe_stages_quantized_weights_for_humming(
-    scheme, use_targets, requantize, tmp_path, workspace_init
+    scheme, use_targets, requantize, tmp_path, workspace_init, monkeypatch
 ) -> None:
     """Real online conversion and reload must match a fresh Humming layer."""
     from vllm.config import set_current_vllm_config
 
+    monkeypatch.delenv("VLLM_HUMMING_INPUT_QUANT_CONFIG", raising=False)
     _write_minimal_llama_config(tmp_path)
     config = VllmConfig(
         model_config=ModelConfig(
@@ -489,7 +490,10 @@ def test_online_moe_stages_quantized_weights_for_humming(
     )
     args = (
         QuantizationConfigArgs(
-            targets={"humming.*": QuantSpec(weight=scheme, activation=scheme)}
+            targets={
+                "humming.*": QuantSpec(weight=scheme, activation=scheme),
+                "humming_default.*": QuantSpec(weight=scheme),
+            }
         )
         if use_targets
         else QuantizationConfigArgs(moe=scheme)
@@ -511,7 +515,7 @@ def test_online_moe_stages_quantized_weights_for_humming(
             prefix=prefix,
         )
 
-    def load(runner, factor):
+    def load(runner, factor, expected_activation="float4e2m1"):
         layer = runner.routed_experts
         for name, parameter in list(layer.named_parameters()):
             if "scale" in name:
@@ -545,10 +549,16 @@ def test_online_moe_stages_quantized_weights_for_humming(
         runner._quant_method.process_weights_after_loading(layer)
         finalize_layerwise_reload(runner, config.model_config)
         if use_targets:
-            assert runner._quant_method.moe_quant_config.quant_dtype == "float4e2m1"
+            assert runner._quant_method.moe_quant_config.quant_dtype == (
+                expected_activation
+            )
 
     with set_current_vllm_config(config), torch.device(DEVICE):
         runner = create("humming.loaded")
+        if use_targets:
+            control = create("humming_default.control")
+            record_metadata_for_reloading(control)
+            load(control, 1.0, expected_activation=None)
         record_metadata_for_reloading(runner)
         load(runner, 1.0)
         parameters = dict(runner.named_parameters())
@@ -571,6 +581,134 @@ def test_online_moe_stages_quantized_weights_for_humming(
         assert any(
             not torch.equal(tensor.view(torch.uint8), first[name].view(torch.uint8))
             for name, tensor in runner.named_parameters()
+        )
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda()
+    or not current_platform.is_device_capability_family(100),
+    reason="Requires SM100 Humming MXFP4",
+)
+@pytest.mark.skip_global_cleanup
+@override_parallel_groups(SingleRankGroup())
+def test_quark_mxfp4_humming_activation_override_is_layer_local(
+    tmp_path, workspace_init, monkeypatch
+):
+    """A checkpoint activation override survives construction on one MoE layer."""
+    from vllm.config import set_current_vllm_config
+    from vllm.model_executor.layers.quantization.quark.quark import QuarkConfig
+    from vllm.model_executor.layers.quantization.quark.quark_moe import (
+        QuarkOCP_MX_MoEMethod,
+    )
+
+    monkeypatch.delenv("VLLM_HUMMING_INPUT_QUANT_CONFIG", raising=False)
+    _write_minimal_llama_config(tmp_path)
+    config = VllmConfig(
+        model_config=ModelConfig(
+            model=str(tmp_path), dtype="bfloat16", skip_tokenizer_init=True
+        ),
+        kernel_config=KernelConfig(moe_backend="humming"),
+    )
+    quant_config = QuarkConfig(
+        {
+            "global_quant_config": {
+                "weight": {
+                    "dtype": "fp4",
+                    "qscheme": "per_group",
+                    "group_size": 32,
+                    "scale_format": "e8m0",
+                    "is_dynamic": False,
+                },
+                "input_tensors": None,
+            },
+            "layer_type_quant_config": {},
+            "layer_quant_config": {},
+            "exclude": [],
+        }
+    )
+    quant_config.online_quantization_config = OnlineQuantizationConfig(
+        QuantizationConfigArgs(
+            targets={"humming.explicit": QuantSpec(activation="mxfp4")}
+        )
+    )
+    expected = {"humming.explicit": "float4e2m1", "humming.default": None}
+    with set_current_vllm_config(config), torch.device(DEVICE):
+        layers = {
+            prefix: FusedMoEFactory(
+                num_experts=2,
+                top_k=1,
+                hidden_size=256,
+                intermediate_size=256,
+                params_dtype=torch.bfloat16,
+                quant_config=quant_config,
+                prefix=prefix,
+            ).routed_experts
+            for prefix in expected
+        }
+        for prefix, layer in layers.items():
+            method = layer.quant_method
+            assert isinstance(method, QuarkOCP_MX_MoEMethod)
+            assert method.mxfp4_backend is Mxfp4MoeBackend.HUMMING
+            for name, parameter in layer.named_parameters():
+                parameter.data.fill_(124 if name.endswith("_scale") else 0x22)
+            method.process_weights_after_loading(layer)
+            assert method.moe_quant_config is not None
+            assert method.moe_quant_config.quant_dtype == expected[prefix]
+
+
+@pytest.mark.parametrize("strict", [False, True], ids=["default", "strict"])
+@pytest.mark.skip_global_cleanup
+@override_parallel_groups(SingleRankGroup())
+def test_online_mxfp4_b12x_distinguishes_omitted_and_bf16(
+    tmp_path, monkeypatch, strict
+):
+    """Online targets preserve whether the activation was explicitly supplied."""
+    from vllm.config import set_current_vllm_config
+    from vllm.model_executor.layers.fused_moe.b12x import B12xExperts
+
+    if not B12xExperts._supports_current_device():
+        pytest.skip("Requires b12x MoE on SM12x")
+    monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", str(int(strict)))
+    monkeypatch.setenv("VLLM_B12X_MOE_FP4_FORCE_A16", "0")
+    _write_minimal_llama_config(tmp_path)
+    config = VllmConfig(
+        model_config=ModelConfig(
+            model=str(tmp_path), dtype="bfloat16", skip_tokenizer_init=True
+        ),
+        kernel_config=KernelConfig(moe_backend="b12x"),
+    )
+    quant_config = OnlineQuantizationConfig(
+        QuantizationConfigArgs(
+            targets={
+                "b12x.default": QuantSpec(weight="mxfp4"),
+                "b12x.bf16": QuantSpec(weight="mxfp4", activation=None),
+            }
+        )
+    )
+
+    def make_layer(prefix):
+        return FusedMoEFactory(
+            num_experts=2,
+            top_k=1,
+            hidden_size=256,
+            intermediate_size=256,
+            params_dtype=torch.bfloat16,
+            quant_config=quant_config,
+            prefix=prefix,
+        )
+
+    with set_current_vllm_config(config), torch.device(DEVICE):
+        if strict:
+            with pytest.raises(ValueError, match="moe_backend='b12x'.*activation="):
+                make_layer("b12x.default")
+        else:
+            assert (
+                make_layer("b12x.default").routed_experts.quant_method.mxfp4_backend
+                is Mxfp4MoeBackend.B12X_MXFP4_MXFP8
+            )
+        assert (
+            make_layer("b12x.bf16").routed_experts.quant_method.mxfp4_backend
+            is Mxfp4MoeBackend.B12X_MXFP4_BF16
         )
 
 

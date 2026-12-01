@@ -2,28 +2,31 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
-from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
+from vllm import envs
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
-    FLASHINFER_MOE_EP_MXFP4_BACKENDS,
     Mxfp4MoeBackend,
+    _user_moe_activation_override_is_set,
     select_mxfp4_moe_backend,
 )
 from vllm.model_executor.layers.quantization.mxfp4 import PackedMxfp4MoEMethod
-from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    kFp8Dynamic128Sym,
+    kMxfp4Dynamic,
+)
 
 
 class CompressedTensorsW4A4Mxfp4MoEMethod(PackedMxfp4MoEMethod):
     """Packed MXFP4 checkpoints with optional MXFP4 activations."""
 
-    def __init__(self, moe: FusedMoEConfig, activation_key: QuantKey | None = None):
-        super().__init__(moe, activation_key=activation_key)
-        self.group_size = 32
-
     def _select_backend(
         self,
     ) -> tuple[Mxfp4MoeBackend, type[mk.FusedMoEExperts] | None]:
-        return select_mxfp4_moe_backend(self.moe, activation_key=self.activation_key)
-
-    @property
-    def supports_eplb(self) -> bool:
-        return self.mxfp4_backend in FLASHINFER_MOE_EP_MXFP4_BACKENDS
+        if (
+            self.moe.moe_backend == "deep_gemm"
+            and self.activation_key == kMxfp4Dynamic
+            and not envs.VLLM_STRICT_QUANT_SCHEME
+            and not _user_moe_activation_override_is_set()
+        ):
+            # An explicit DeepGEMM choice used its native block FP8 on main.
+            return select_mxfp4_moe_backend(self.moe, activation_key=kFp8Dynamic128Sym)
+        return super()._select_backend()

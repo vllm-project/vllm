@@ -8,6 +8,7 @@ Validating the configuration and printing results for manual checking.
 Run `pytest tests/quantization/test_auto_round.py`.
 """
 
+from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
@@ -153,8 +154,37 @@ MODEL_RUNNER_KWARGS: dict[str, dict[str, Any]] = {
     reason="Only supports CPU/XPU/CUDA/ROCm backend.",
 )
 @pytest.mark.parametrize("model", MODELS + QWEN3_AUTOROUND_MODELS)
-def test_auto_round_model(vllm_runner, model):
+def test_auto_round_model(vllm_runner, model, monkeypatch):
+    check_xpu_mxfp4_moe = (
+        current_platform.is_xpu() and model == "INCModel/Qwen3-30B-A3B-12L-MXFP4-test"
+    )
+    if check_xpu_mxfp4_moe:
+        monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+
+    def check_xpu_activations(model):
+        from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
+        from vllm.model_executor.layers.quantization.inc.schemes.inc_mxfp4_moe import (
+            INCMxfp4MoEMethod,
+        )
+
+        unquantized = torch.ops._xpu_C.is_xe2_arch() or torch.ops._xpu_C.is_xe3_arch()
+        expected_dtype = None if unquantized else "mxfp4"
+        methods = [
+            layer.quant_method
+            for layer in model.modules()
+            if isinstance(layer, RoutedExperts)
+            and isinstance(layer.quant_method, INCMxfp4MoEMethod)
+        ]
+        assert methods
+        for method in methods:
+            assert method.mxfp4_backend == Mxfp4MoeBackend.XPU
+            config = method.moe_quant_config
+            assert config is not None and config.weight_quant_dtype == "mxfp4"
+            assert config.quant_dtype == expected_dtype
+
     with vllm_runner(model, **MODEL_RUNNER_KWARGS.get(model, {})) as llm:
+        if check_xpu_mxfp4_moe:
+            llm.apply_model(check_xpu_activations)
         output = llm.generate_greedy(["The capital of France is"], max_tokens=8)
 
     assert output
@@ -1204,25 +1234,41 @@ def test_mxfp4_moe_rejects_incompatible_activation_in_llm(
     not current_platform.is_cuda() or not has_humming(),
     reason="Requires CUDA Humming kernels",
 )
-@pytest.mark.parametrize("scope", ["global", "layer"])
+@pytest.mark.parametrize("scope", ["global", "layer", "humming_env"])
 def test_mxfp4_moe_retains_bf16_override_after_model_loading(
-    vllm_runner, monkeypatch, scope
+    vllm_runner, monkeypatch, caplog_vllm, disable_log_dedup, scope
 ):
-    """BF16 overrides must reach the loaded kernels, including a single layer."""
+    """Humming must use the resolved activation and report real fallbacks."""
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", "0")
     target = "model.layers.0.mlp.experts"
-    args = (
-        {"moe": {"activation": None}}
-        if scope == "global"
-        else {"targets": {target: {"activation": None}}}
-    )
+    if scope == "humming_env":
+        monkeypatch.setenv(
+            "VLLM_HUMMING_INPUT_QUANT_CONFIG", '{"input_quant_mode": "none"}'
+        )
+        args = None
+    else:
+        monkeypatch.delenv("VLLM_HUMMING_INPUT_QUANT_CONFIG", raising=False)
+        args = (
+            {"moe": {"activation": None}}
+            if scope == "global"
+            else {"targets": {target: {"activation": None}}}
+        )
 
     def activations(model):
+        from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
+        from vllm.model_executor.layers.quantization.inc.schemes.inc_mxfp4_moe import (
+            INCMxfp4MoEMethod,
+        )
+
         actual = {}
         for layer in model.modules():
             if isinstance(layer, RoutedExperts):
-                config = layer.quant_method.moe_quant_config
+                method = layer.quant_method
+                assert isinstance(method, INCMxfp4MoEMethod)
+                assert method.mxfp4_backend is Mxfp4MoeBackend.HUMMING
+                config = method.moe_quant_config
                 assert config is not None
                 actual[layer.layer_name] = config.quant_dtype
         return actual
@@ -1239,9 +1285,13 @@ def test_mxfp4_moe_retains_bf16_override_after_model_loading(
         for actual in llm.apply_model(activations):
             assert len(actual) > 1 and target in actual
             assert actual == {
-                name: None if scope == "global" or name == target else "float4e2m1"
+                name: "float4e2m1" if scope == "layer" and name != target else None
                 for name in actual
             }
+        assert "Falling back to 'HUMMING' with BF16 activations" not in caplog_vllm.text
+        assert (
+            "Humming is using unquantized activations for MXFP4 MoE" in caplog_vllm.text
+        ) == (scope == "humming_env")
         output = llm.generate_greedy("The capital of France is", max_tokens=4)
         assert output[0][0]
 

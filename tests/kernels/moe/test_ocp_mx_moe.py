@@ -3009,6 +3009,21 @@ def test_emulation_a_mxfp6_moe_forward_quantizes_activations():
     )
 
 
+def test_interleave_mxfp4_gate_up_bias():
+    """Triton conversion must interleave expert bias along the gate/up rows."""
+    from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
+        _interleave_gate_up_rows,
+    )
+
+    bias = torch.tensor([[1, 2, 3, 4], [5, 6, 7, 8]], dtype=torch.float32)
+    expected = torch.tensor([[1, 3, 2, 4], [5, 7, 6, 8]], dtype=torch.float32)
+    torch.testing.assert_close(_interleave_gate_up_rows(bias), expected)
+    torch.testing.assert_close(
+        _interleave_gate_up_rows(bias.unsqueeze(-1)),
+        expected.unsqueeze(-1),
+    )
+
+
 def test_convert_weight_to_mxfp4_cutlass_swizzles_scales_per_expert():
     """CUTLASS W4A4 consumes the E8M0 block scales in a tiled layout.
 
@@ -3209,7 +3224,9 @@ def test_mxfp4_cutlass_rejects_expert_bias(default_vllm_config):
         GptOssMxfp4MoEMethod(config)
 
 
-def _make_packed_mxfp4_layer(quant_config, backend, activation_override=None):
+def _make_packed_mxfp4_layer(
+    quant_config, backend, activation_override=None, *, has_bias=False
+):
     from vllm.config.quantization import QuantizationConfigArgs
     from vllm.model_executor.layers.fused_moe.activation import MoEActivation
     from vllm.model_executor.layers.fused_moe.expert_map_manager import (
@@ -3229,6 +3246,7 @@ def _make_packed_mxfp4_layer(quant_config, backend, activation_override=None):
     config = replace(
         make_dummy_moe_config(num_experts=2, hidden_dim=256, intermediate_size=128),
         moe_backend=backend,
+        has_bias=has_bias,
         activation=MoEActivation.SWIGLUOAI
         if backend == "triton"
         else MoEActivation.SILU,
@@ -3269,7 +3287,9 @@ def test_packed_mxfp4_weight_only_backends_execute(
 
     torch.manual_seed(0)
     with torch.device("cuda"):
-        layer = _make_packed_mxfp4_layer(packed_mxfp4_quant_config, backend)
+        layer = _make_packed_mxfp4_layer(
+            packed_mxfp4_quant_config, backend, has_bias=backend == "triton"
+        )
     method = layer.quant_method
     assert isinstance(method, PackedMxfp4MoEMethod)
     assert (
@@ -3288,18 +3308,29 @@ def test_packed_mxfp4_weight_only_backends_execute(
         layer.w13_weight_packed, layer.w13_weight_scale, torch.bfloat16
     )
     w2 = dq_mxfp4_torch(layer.w2_weight_packed, layer.w2_weight_scale, torch.bfloat16)
+    expected_bias = None
     if backend == "triton":
         # SWIGLUOAI consumes adjacent gate/up rows; checkpoints store halves.
         gate, up = w13.chunk(2, dim=1)
         w13 = torch.stack((gate, up), dim=2).flatten(1, 2)
+        gate_bias, up_bias = layer.w13_bias.data.chunk(2, dim=1)
+        gate_bias.fill_(0.03125)
+        up_bias.fill_(-0.0625)
+        expected_bias = torch.stack((gate_bias, up_bias), dim=2).flatten(1, 2)
     method.process_weights_after_loading(layer)
     assert layer.w13_weight_packed is layer.w13_weight
     assert layer.w2_weight_packed is layer.w2_weight
+    if expected_bias is not None:
+        torch.testing.assert_close(
+            layer.w13_bias, expected_bias.float(), rtol=0, atol=0
+        )
 
     x = torch.randn(4, 256, dtype=torch.bfloat16, device="cuda") / 10
     ids = torch.tensor([[0], [1], [0], [1]], dtype=torch.int32, device="cuda")
     weights = torch.ones(4, 1, dtype=torch.float32, device="cuda")
-    expected = torch_experts(x, w13, w2, weights, ids, activation=layer.activation)
+    expected = torch_experts(
+        x, w13, w2, weights, ids, b_bias1=expected_bias, activation=layer.activation
+    )
     if method.is_monolithic:
         logits = torch.full((4, 2), -100.0, device="cuda")
         logits.scatter_(1, ids.long(), 0.0)
@@ -3422,6 +3453,152 @@ def test_mxfp4_emulation_retains_layer_activation(
     )
     config = layer.quant_method.get_fused_moe_quant_config(layer)
     assert config.quant_dtype == activation
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike() or not has_quark(),
+    reason="Requires a GPU and Quark emulation support",
+)
+@pytest.mark.parametrize(
+    "packed_mxfp4_quant_config", ["compressed_tensors_w4a8"], indirect=True
+)
+@pytest.mark.parametrize(
+    "strict,override",
+    [(False, None), (True, None), (False, "fp8_per_block_dynamic")],
+)
+def test_ct_w4a8_mxfp4_emulation_falls_back_only_for_checkpoint_default(
+    packed_mxfp4_quant_config, default_vllm_config, monkeypatch, strict, override
+):
+    """Unsupported FP8 falls back to BF16 or fails before weight loading."""
+    from vllm.config.quantization import QuantSpec
+
+    monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", str(int(strict)))
+    if strict or override is not None:
+        spec = QuantSpec(activation=override) if override is not None else None
+        with pytest.raises(ValueError, match="emulation.*does not support activation="):
+            _make_packed_mxfp4_layer(packed_mxfp4_quant_config, "emulation", spec)
+    else:
+        layer = _make_packed_mxfp4_layer(packed_mxfp4_quant_config, "emulation")
+        config = layer.quant_method.get_fused_moe_quant_config(layer)
+        assert config is not None
+        assert config.weight_quant_dtype == "mxfp4"
+        assert config.quant_dtype is None
+
+
+@pytest.mark.skipif(
+    not ROCM_GFX942 or not has_quark(), reason="Requires MI300 with amd-quark"
+)
+@pytest.mark.parametrize(
+    "packed_mxfp4_quant_config", ["compressed_tensors_w4a8"], indirect=True
+)
+@pytest.mark.parametrize("strict", [False, True], ids=["fallback", "strict"])
+def test_ct_w4a8_mxfp4_auto_emulation_on_gfx942(
+    packed_mxfp4_quant_config,
+    default_vllm_config,
+    dist_init,
+    workspace_init,
+    monkeypatch,
+    strict,
+):
+    """Auto must preserve the supported BF16 emulation path on MI300."""
+    from tests.kernels.utils import torch_experts
+    from tests.quantization.reference_mxfp4 import dq_mxfp4_torch
+    from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
+
+    monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", str(int(strict)))
+    if strict:
+        with pytest.raises(ValueError, match="emulation.*does not support activation="):
+            _make_packed_mxfp4_layer(packed_mxfp4_quant_config, "auto")
+        return
+
+    torch.manual_seed(0)
+    with torch.device("cuda"):
+        layer = _make_packed_mxfp4_layer(packed_mxfp4_quant_config, "auto")
+        inputs = torch.randn(4, 256, dtype=torch.bfloat16) / 10
+        ids = torch.tensor([[0], [1], [0], [1]], dtype=torch.int32)
+        routing_weights = torch.ones(4, 1, dtype=torch.float32)
+
+    method = layer.quant_method
+    assert method.mxfp4_backend is Mxfp4MoeBackend.EMULATION
+    for param in (layer.w13_weight_packed, layer.w2_weight_packed):
+        param.data.random_(0, 256)
+    for scale in (layer.w13_weight_scale, layer.w2_weight_scale):
+        scale.data.fill_(124)
+    w13 = dq_mxfp4_torch(layer.w13_weight_packed, layer.w13_weight_scale, inputs.dtype)
+    w2 = dq_mxfp4_torch(layer.w2_weight_packed, layer.w2_weight_scale, inputs.dtype)
+
+    method.process_weights_after_loading(layer)
+    config = method.moe_quant_config
+    assert config is not None and config.quant_dtype is None
+    expected = torch_experts(inputs, w13, w2, routing_weights, ids)
+    actual = layer.forward_modular(inputs, routing_weights, ids)
+    torch.testing.assert_close(actual, expected, atol=0.02, rtol=0.02)
+
+
+@pytest.mark.skipif(not current_platform.is_xpu(), reason="Requires XPU MXFP4 MoE")
+@pytest.mark.parametrize("packed_mxfp4_quant_config", ["inc"], indirect=True)
+def test_packed_mxfp4_xpu_strict_activation(
+    packed_mxfp4_quant_config,
+    default_vllm_config,
+    dist_init,
+    workspace_init,
+    monkeypatch,
+):
+    """Strict XPU dispatch and input preparation agree on activation precision."""
+    from vllm.config.quantization import QuantSpec
+    from vllm.model_executor.layers.fused_moe.modular_kernel import (
+        FusedMoEPrepareAndFinalizeModular,
+    )
+    from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
+
+    monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", "1")
+    uses_bf16 = torch.ops._xpu_C.is_xe2_arch() or torch.ops._xpu_C.is_xe3_arch()
+    override = None
+    if uses_bf16:
+        with pytest.raises(NotImplementedError, match="No MXFP4 MoE backend supports"):
+            _make_packed_mxfp4_layer(packed_mxfp4_quant_config, "auto")
+        override = QuantSpec(activation=None)
+
+    with torch.device("xpu"):
+        layer = _make_packed_mxfp4_layer(packed_mxfp4_quant_config, "auto", override)
+        inputs = torch.full((4, 256), 0.125, dtype=torch.bfloat16)
+        ids = torch.tensor([[0], [1], [0], [1]], dtype=torch.int32)
+        routing_weights = torch.ones(4, 1, dtype=torch.float32)
+    for param in (layer.w13_weight_packed, layer.w2_weight_packed):
+        param.data.fill_(0x22)
+    for scale in (layer.w13_weight_scale, layer.w2_weight_scale):
+        scale.data.fill_(124)
+
+    method = layer.quant_method
+    assert method.mxfp4_backend is Mxfp4MoeBackend.XPU
+    method.process_weights_after_loading(layer)
+    config = method.moe_quant_config
+    kernel = method.moe_kernel
+    assert config is not None and kernel is not None
+    assert config.quant_dtype == (None if uses_bf16 else "mxfp4")
+    prepare_finalize = kernel.prepare_finalize
+    assert isinstance(prepare_finalize, FusedMoEPrepareAndFinalizeModular)
+    prepared, scales, *_ = prepare_finalize.prepare(
+        inputs,
+        routing_weights,
+        ids,
+        num_experts=layer.global_num_experts,
+        expert_map=layer.expert_map,
+        apply_router_weight_on_input=layer.apply_router_weight_on_input,
+        quant_config=config,
+        defer_input_quant=kernel.fused_experts.expects_unquantized_inputs,
+    )
+    if uses_bf16:
+        torch.testing.assert_close(prepared, inputs, atol=0, rtol=0)
+        assert scales is None
+    else:
+        assert prepared.shape == (4, inputs.size(-1) // 2)
+        assert scales is not None and scales.numel() > 0
+
+    output = layer.forward_modular(inputs, routing_weights, ids)
+    assert output.shape == inputs.shape
+    assert torch.isfinite(output).all()
+    assert (output > 0).all()
 
 
 # The emulation dequantizes only the batch's distinct experts, one per slot:

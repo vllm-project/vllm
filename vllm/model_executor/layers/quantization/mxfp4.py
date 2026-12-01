@@ -5,6 +5,7 @@ import os
 
 import torch
 
+from vllm import envs
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fused_moe import (
@@ -21,8 +22,10 @@ from vllm.model_executor.layers.fused_moe.config import (
 )
 from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
+    FLASHINFER_MOE_EP_MXFP4_BACKENDS,
     TRITON_BACKENDS,
     Mxfp4MoeBackend,
+    _log_bf16_fallback,
     _resolve_activation_key,
     _resolve_humming_activation_key,
     _user_moe_activation_override_is_set,
@@ -668,6 +671,19 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 self.activation_key,
                 activation_override_is_set=_user_moe_activation_override_is_set(),
             )
+        elif (
+            self.mxfp4_backend == Mxfp4MoeBackend.EMULATION
+            and self.activation_key is not None
+            and self.activation_key != kMxfp4Dynamic
+        ):
+            if envs.VLLM_STRICT_QUANT_SCHEME or _user_moe_activation_override_is_set():
+                raise ValueError(
+                    "moe_backend='emulation' does not support "
+                    f"activation={self.activation_key}. Use a backend that "
+                    "supports it, or request unquantized activations."
+                )
+            _log_bf16_fallback(self.mxfp4_backend, self.activation_key)
+            self.activation_key = None
 
         self.max_capture_size = moe.max_capture_size
 
@@ -1090,20 +1106,17 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             w1_scale = layer.w13_weight_scale
             w2_scale = layer.w2_weight_scale
 
-        if self.mxfp4_backend == Mxfp4MoeBackend.EMULATION:
-            if self.activation_key is None:
-                return mxfp4_w4a16_moe_quant_config(
-                    w1_scale=w1_scale,
-                    w2_scale=w2_scale,
-                    w1_bias=w1_bias,
-                    w2_bias=w2_bias,
-                    gemm1_clamp_limit=swiglu_limit,
-                )
-            if self.activation_key != kMxfp4Dynamic:
-                raise NotImplementedError(
-                    "MXFP4 MoE emulation does not support "
-                    f"activation={self.activation_key}."
-                )
+        if (
+            self.mxfp4_backend == Mxfp4MoeBackend.EMULATION
+            and self.activation_key is None
+        ):
+            return mxfp4_w4a16_moe_quant_config(
+                w1_scale=w1_scale,
+                w2_scale=w2_scale,
+                w1_bias=w1_bias,
+                w2_bias=w2_bias,
+                gemm1_clamp_limit=swiglu_limit,
+            )
 
         return make_mxfp4_moe_quant_config(
             mxfp4_backend=self.mxfp4_backend,
@@ -1173,6 +1186,15 @@ class PackedMxfp4MoEMethod(Mxfp4MoEMethod):
 
     # Processed weights no longer match the registered checkpoint names.
     supports_pre_processed_weights = False
+
+    def _select_backend(
+        self,
+    ) -> tuple[Mxfp4MoeBackend, type[mk.FusedMoEExperts] | None]:
+        return select_mxfp4_moe_backend(self.moe, activation_key=self.activation_key)
+
+    @property
+    def supports_eplb(self) -> bool:
+        return self.mxfp4_backend in FLASHINFER_MOE_EP_MXFP4_BACKENDS
 
     def create_weights(self, layer: RoutedExperts, *args, **kwargs):
         super().create_weights(layer, *args, **kwargs)

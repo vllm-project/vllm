@@ -47,8 +47,10 @@ steps:
       - tests/single_rank_group.py
       - vllm/_aiter_ops.py
       - vllm/platforms/rocm.py
+      - vllm/model_executor/layers/fused_moe/oracle/mxfp4.py
       - vllm/model_executor/layers/fused_moe/oracle/unquantized.py
       - vllm/model_executor/layers/fused_moe/unquantized_fused_moe_method.py
+      - tests/kernels/moe/test_ocp_mx_moe.py
       - tests/rocm/test_moe_weight_replay.py
       - tests/rocm/test_moe_padding.py
       - requirements/test/quantization_deps_rocm.txt
@@ -56,6 +58,7 @@ steps:
       # torchao is installed off the default path (see docker/Dockerfile.rocm).
       - export PYTHONPATH=/opt/quantization-deps$${PYTHONPATH:+:$$PYTHONPATH}
       - VLLM_TEST_FORCE_LOAD_FORMAT=auto pytest -v -s quantization/ --ignore quantization/test_blackwell_moe.py --ignore quantization/test_rocm_moe.py
+      - pytest -v -s kernels/moe/test_ocp_mx_moe.py::test_ct_w4a8_mxfp4_auto_emulation_on_gfx942
       - pytest -v -s rocm/test_moe_weight_replay.py
       - VLLM_ROCM_USE_AITER=1 VLLM_ROCM_USE_AITER_MOE=1 pytest -v -s rocm/test_moe_padding.py
 
@@ -100,9 +103,11 @@ steps:
   - tests/quantization/test_blackwell_moe.py
   - tests/quantization/test_auto_round.py
   - tests/quantization/test_keep_param_objects.py
+  - tests/quantization/test_online.py
   - tests/model_executor/model_loader/test_reload_moe_kernels.py
   - tests/benchmarks/test_forward_cli.py
   - vllm/benchmarks/forward/
+  - vllm/config/quantization.py
   - vllm/models/muse_spark/
   - vllm/model_executor/models/deepseek_v2.py
   - vllm/model_executor/models/gpt_oss.py
@@ -114,6 +119,7 @@ steps:
   - vllm/model_executor/layers/quantization/fp8.py
   - vllm/model_executor/layers/quantization/humming.py
   - vllm/model_executor/layers/quantization/online/
+  - vllm/model_executor/layers/quantization/quark/
   - vllm/model_executor/layers/quantization/utils/flashinfer_fp4_moe.py
   - vllm/model_executor/utils.py
   - vllm/model_executor/model_loader/reload/
@@ -126,6 +132,9 @@ steps:
       tests/quantization/test_auto_round.py::test_mxfp4_moe_rejects_incompatible_activation_in_llm
       tests/quantization/test_auto_round.py::test_mxfp4_moe_retains_bf16_override_after_model_loading
       tests/quantization/test_keep_param_objects.py
+      'tests/quantization/test_online.py::test_online_moe_stages_quantized_weights_for_humming[False-mxfp4-True]'
+      'tests/quantization/test_online.py::test_online_moe_stages_quantized_weights_for_humming[True-mxfp4-True]'
+      tests/quantization/test_online.py::test_quark_mxfp4_humming_activation_override_is_layer_local
       tests/model_executor/model_loader/test_reload_moe_kernels.py
       tests/benchmarks/test_forward_cli.py::test_bench_forward_muse_synthetic_routing
   mirror:

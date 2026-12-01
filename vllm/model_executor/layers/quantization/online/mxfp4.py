@@ -10,7 +10,6 @@ from torch.nn import Module
 
 if TYPE_CHECKING:
     import vllm.model_executor.layers.fused_moe.modular_kernel as mk
-    from vllm.config.quantization import QuantSpec
     from vllm.model_executor.layers.fused_moe import (
         FusedMoEParallelConfig,
         FusedMoEQuantConfig,
@@ -24,6 +23,7 @@ from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
     TRITON_BACKENDS,
     Mxfp4MoeBackend,
     _backend_activation_key,
+    _user_moe_activation_override,
     convert_weight_to_mxfp4_moe_kernel_format,
     make_mxfp4_moe_kernel,
     make_mxfp4_moe_quant_config,
@@ -166,15 +166,12 @@ class Mxfp4OnlineMoEMethod(OnlineMoEMethodBase):
         *,
         moe: FusedMoEConfig,
         activation_quant_key: "QuantKey | None" = kMxfp4Dynamic,
-        activation_override: "QuantSpec | None" = None,
     ):
         super().__init__(moe)
         self.activation_quant_key = self.resolve_activation_quant_key(
             activation_quant_key, explicit=True
         )
-        self.moe_activation_override: QuantKey | None = (
-            activation_override.activation if activation_override is not None else None
-        )
+        self.moe_activation_override = _user_moe_activation_override()
         self.weight_block_size: list[int] = [1, MXFP4_BLOCK_SIZE]
         self.weight_scale_name = "weight_scale"
         # Set in `_setup_kernel` for Triton backends.
@@ -269,6 +266,7 @@ class Mxfp4OnlineMoEMethod(OnlineMoEMethodBase):
                 w2_bias=w2_bias,
                 use_separated_a4w4=self.moe.use_mxfp4_w4a4_dsv4,
                 activation_quant_key=self.moe_activation_override,
+                requested_activation_key=self.activation_quant_key,
             )
         )
 

@@ -48,6 +48,7 @@ from vllm.model_executor.layers.fused_moe.oracle.int_wna16 import (
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
     TRITON_BACKENDS,
     Mxfp4MoeBackend,
+    _user_moe_activation_override,
     backend_to_kernel_cls,
     convert_gpt_oss_weight_to_mxfp4_moe_kernel_format,
     convert_weight_to_mxfp4_moe_kernel_format,
@@ -134,7 +135,6 @@ from vllm.model_executor.utils import (
 from vllm.platforms import current_platform
 
 if TYPE_CHECKING:
-    from vllm.config.quantization import QuantSpec
     from vllm.model_executor.layers.quantization.quark.quark import QuarkConfig
 
 logger = init_logger(__name__)
@@ -280,19 +280,10 @@ class QuarkMoEMethod(FusedMoEMethodBase):
                 module.moe_config, weight_quant_key, activation_quant_key
             )
         elif method_cls is QuarkOCP_MX_MoEMethod:
-            online_config = quant_config.online_quantization_config
-            activation_override = (
-                online_config.get_activation_override(type(module), layer_name)
-                if online_config is not None and layer_name is not None
-                else None
-            )
-            # All OCP MX schemes (W4A16, W4A8, etc.) handled by QuarkOCP_MX_MoEMethod
-            # Backend selection happens inside via oracle
             return QuarkOCP_MX_MoEMethod(
                 module.moe_config,
                 weight_quant_key,
                 activation_quant_key,
-                activation_override=activation_override,
             )
         elif method_cls is QuarkW8A8Mxfp8MoEMethod:
             return QuarkW8A8Mxfp8MoEMethod(
@@ -1585,12 +1576,9 @@ class QuarkOCP_MX_MoEMethod(QuarkMoEMethod):
         moe: FusedMoEConfig,
         weight_quant_key: QuantKey,
         activation_quant_key: QuantKey | None,
-        activation_override: "QuantSpec | None" = None,
     ):
         super().__init__(moe, weight_quant_key, activation_quant_key)
-        self.moe_activation_override: QuantKey | None = (
-            activation_override.activation if activation_override is not None else None
-        )
+        self.moe_activation_override = _user_moe_activation_override()
         self.weight_dtype = next(
             dtype
             for dtype, quant_key in _WEIGHT_QUANT_KEY_MAP.items()
