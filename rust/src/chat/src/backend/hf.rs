@@ -111,9 +111,10 @@ impl HfChatBackend {
             RendererSelection::DeepSeekV32 => Arc::new(DeepSeekV32ChatRenderer::new(
                 options.default_chat_template_kwargs,
             )),
-            RendererSelection::DeepSeekV4 => Arc::new(DeepSeekV4ChatRenderer::new(
-                options.default_chat_template_kwargs,
-            )),
+            RendererSelection::DeepSeekV4 => Arc::new(
+                DeepSeekV4ChatRenderer::new(options.default_chat_template_kwargs)
+                    .with_tokenizer(tokenizer.clone())?,
+            ),
             RendererSelection::DeepSeekV41 => Arc::new(
                 DeepSeekV41ChatRenderer::new(options.default_chat_template_kwargs)
                     .with_tokenizer(tokenizer.clone())?,
@@ -328,8 +329,32 @@ mod tests {
         .unwrap()
     }
 
+    /// A test tokenizer with the special tokens of the native `deepseek_v4`
+    /// renderer, which these tests load and which fails to load without them.
     fn test_tokenizer() -> DynTokenizer {
-        Arc::new(TestTokenizer::new())
+        let tokens = [
+            "<｜begin▁of▁sentence｜>",
+            "<｜end▁of▁sentence｜>",
+            "<｜User｜>",
+            "<｜Assistant｜>",
+            "<think>",
+            "</think>",
+            "｜DSML｜",
+            "<｜ref｜>",
+            "<｜/ref｜>",
+            "<｜box｜>",
+            "<｜/box｜>",
+            "<｜point｜>",
+            "<｜/point｜>",
+            "<｜polygon｜>",
+            "<｜/polygon｜>",
+        ];
+        Arc::new(
+            (tokens.into_iter().zip(1000..))
+                .fold(TestTokenizer::new(), |tokenizer, (token, id)| {
+                    tokenizer.with_special_token(token, id)
+                }),
+        )
     }
 
     fn backend_for_selection(
@@ -501,6 +526,8 @@ mod tests {
 
     #[test]
     fn native_renderer_inherits_deployment_reasoning_below_request_controls() {
+        let tokenizer = test_tokenizer();
+        let text = |prompt: Prompt| tokenizer.decode(&prompt.into_token_ids().unwrap(), false);
         let backend = HfChatBackend::from_resolved_model_files(
             resolved_files(r#"{"model_type":"deepseek_v4"}"#, "{}"),
             "test-model".to_string(),
@@ -512,17 +539,17 @@ mod tests {
                 .into(),
                 ..Default::default()
             },
-            test_tokenizer(),
+            tokenizer.clone(),
         )
         .unwrap();
         let mut request = request_with_user_text("hello");
         let rendered = backend.chat_renderer().render(&request).unwrap();
-        assert!(rendered.prompt.into_text().unwrap().ends_with("</think>"));
+        assert!(text(rendered.prompt).unwrap().ends_with("</think>"));
         assert_eq!(rendered.effective_template_kwargs["enable_thinking"], false);
 
         request.chat_options.reasoning_effort = Some(crate::EffortValue::from("max"));
         let rendered = backend.chat_renderer().render(&request).unwrap();
-        let prompt = rendered.prompt.into_text().unwrap();
+        let prompt = text(rendered.prompt).unwrap();
         assert!(prompt.contains("Reasoning Effort: Beyond maximum"));
         assert!(prompt.ends_with("<think>"));
         assert_eq!(
