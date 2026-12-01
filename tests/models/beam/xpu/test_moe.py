@@ -83,8 +83,10 @@ def _gemm_problem(n, k, tokens, a_div, experts=32):
 def _run_gemm(nvfp4_moe, a, weights, ids, a_div, tokens, use_td=None):
     values = weights[0]
     n, experts = values.shape[1], values.shape[0]
+    # The model's hidden size picks the path for both GEMMs, as in
+    # `BeamXpuNvfp4Experts.apply`.
     config, split = nvfp4_moe.nvfp4_moe_config(
-        tokens, TOPK, experts, experts, a.shape[1], nvfp4_moe.use_nvfp4_moe_td(values)
+        tokens, TOPK, experts, experts, HIDDEN, nvfp4_moe.use_nvfp4_moe_td(values)
     )
     alignment = moe_align_block_size(ids, config["BLOCK_SIZE_M"], experts)[:3]
     out = torch.full(

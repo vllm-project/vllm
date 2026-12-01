@@ -5,11 +5,11 @@
 XPU-only module (no counterpart in `nvidia/` or `amd/`): a copy of
 `fused_moe_nvfp4_emulation_kernel` and its launcher from
 `vllm/model_executor/layers/fused_moe/experts/nvfp4_emulation_moe.py` at
-8d6dfa4a69, adapted
-for Intel GPU: W4A16 only (bf16 activations, no activation QDQ), a split-dots
-path for small batches, a tensor-descriptor load of the packed weight tile
-(`USE_TD`, RFC vllm-project/vllm#42545) and tiles autotuned per path with the
-fixed config first (`triton.autotune`). The shared kernel is unchanged.
+8d6dfa4a69, adapted for Intel GPU: W4A16 only (bf16 activations, no activation
+QDQ), a split-dots path for small batches, an opt-in tensor-descriptor load of
+the packed weight tile (`USE_TD`, RFC vllm-project/vllm#42545; off by default,
+see `use_nvfp4_moe_td`) and tiles autotuned per path with the fixed config
+first (`triton.autotune`). The shared kernel is unchanged.
 
 The weights are the ModelOpt NVFP4 checkpoint layout: e2m1 pairs packed along K
 `[E, N, K // 2]`, e4m3 block scales `[E, N, K // 16]` and the fp32 per-expert
@@ -165,8 +165,18 @@ def default_config(num_tokens: int, num_local_experts: int) -> dict:
 
 def use_nvfp4_moe_td(weight: torch.Tensor, use_td: bool | None = None) -> bool:
     """Whether `nvfp4_moe_w4a16` loads the packed tiles of `weight` through
-    a tensor descriptor: `use_kernel_td(use_td)` (the autotuned launches)
-    and a per-expert `[N, K // 2]` descriptor of 16-byte aligned rows."""
+    a tensor descriptor: only when asked for (`use_td=True`, or
+    `VLLM_TRITON_USE_TD=1` when `use_td` is None), on the autotuned launches
+    (`use_kernel_td`), for a per-expert `[N, K // 2]` descriptor of 16-byte
+    aligned rows. Unlike the other Triton kernels on XPU, unset means off."""
+    # FIXME(triton-xpu): the tensor-descriptor path is off by default here.
+    # The descriptor load of the uint8 weight tile lowers to one-row 2D block
+    # reads (1 byte per lane), 2.0-3.2x slower than the pointer loads at
+    # 1024-4096 tokens on an Arc Pro B60. Default it back to
+    # `use_kernel_td(use_td)` once this is fixed:
+    # https://github.com/intel/intel-xpu-backend-for-triton/issues/9082
+    if use_td is None:
+        use_td = envs.VLLM_TRITON_USE_TD is True
     return use_kernel_td(use_td) and tensor_descriptor_compatible(weight)
 
 
