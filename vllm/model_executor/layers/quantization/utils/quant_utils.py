@@ -90,13 +90,31 @@ def amax_for_moe_activation_quant(
     """
     a_max = a_scale.max().to(torch.float32)
     if enable_eplb:
-        from vllm.distributed.parallel_state import get_ep_group
-
-        torch.distributed.all_reduce(
-            a_max,
-            op=torch.distributed.ReduceOp.MAX,
-            group=get_ep_group().device_group,
+        from vllm.distributed.parallel_state import (
+            get_dp_group,
+            get_ep_group,
+            get_tp_group,
         )
+
+        dp_group = get_dp_group()
+        if getattr(dp_group, "dead_dp_ranks", None):
+            # Scale-down leaves dead ranks in ep_group.device_group; reduce over
+            # the rebuilt surviving CPU groups instead.
+            a_max_cpu = a_max.detach().cpu()
+            opts = torch.distributed.AllreduceOptions()
+            opts.reduceOp = torch.distributed.ReduceOp.MAX
+            if dp_group.world_size > 1:
+                dp_group.cpu_group.allreduce([a_max_cpu], opts).wait()
+            tp_group = get_tp_group()
+            if tp_group.world_size > 1:
+                tp_group.cpu_group.allreduce([a_max_cpu], opts).wait()
+            a_max.copy_(a_max_cpu)
+        else:
+            torch.distributed.all_reduce(
+                a_max,
+                op=torch.distributed.ReduceOp.MAX,
+                group=get_ep_group().device_group,
+            )
     return a_max
 
 
