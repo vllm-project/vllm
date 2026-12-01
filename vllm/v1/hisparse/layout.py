@@ -34,7 +34,6 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
     SparseCacheRole,
     compute_layout_strides,
-    resolve_decode_resume_alignment_tokens,
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
@@ -136,18 +135,12 @@ def _lay_out_hisparse_groups(
             spread_indexer_pages=True,
         ),
     ]
-    dcp_world_size = vllm_config.parallel_config.decode_context_parallel_size
     return min(
         candidates,
         key=lambda groups: (
             _pool_bytes_per_block(vllm_config, groups)
             * sum(
-                group.max_allocated_blocks_per_request(
-                    vllm_config,
-                    decode_resume_alignment_tokens=resolve_decode_resume_alignment_tokens(
-                        groups, dcp_world_size
-                    ),
-                )
+                group.max_allocated_blocks_per_request(vllm_config)
                 for group in groups
                 if not group.host_resident
             )
@@ -514,15 +507,8 @@ def get_hisparse_steady_state_concurrency(
     admission_blocks = 0
     steady_blocks = 0
     host_blocks = 0
-    decode_resume_alignment = resolve_decode_resume_alignment_tokens(
-        kv_cache_config.kv_cache_groups,
-        vllm_config.parallel_config.decode_context_parallel_size,
-    )
     for group in kv_cache_config.kv_cache_groups:
-        required = group.max_allocated_blocks_per_request(
-            vllm_config,
-            decode_resume_alignment_tokens=decode_resume_alignment,
-        )
+        required = group.max_allocated_blocks_per_request(vllm_config)
         if group.host_resident:
             host_blocks += required
             continue

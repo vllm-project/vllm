@@ -81,7 +81,6 @@ from vllm.v1.kv_cache_interface import (
     KVCacheSpecKind,
     MambaSpec,
     MLAAttentionSpec,
-    resolve_decode_resume_alignment_tokens,
 )
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import RequestStatus
@@ -6851,7 +6850,7 @@ def test_mamba_decode_retains_only_latest_common_boundary(
 
 
 @pytest.mark.parametrize(
-    "fa_block_size,dcp,retention_interval,expected_blocks",
+    "attn_block_size,dcp,retention_interval,expected_blocks",
     [
         (16, 1, 0, 2),
         (16, 8, 0, 3),
@@ -6861,33 +6860,23 @@ def test_mamba_decode_retains_only_latest_common_boundary(
     ],
 )
 def test_mamba_decode_common_boundary_capacity_reservation(
-    fa_block_size, dcp, retention_interval, expected_blocks
+    attn_block_size, dcp, retention_interval, expected_blocks
 ):
     """Only mismatched-grid sparse retention reserves the third Mamba state."""
     config = _make_hybrid_kv_cache_config(16, 200, ["full", "mamba"])
-    _replace_group(config, 0, block_size=fa_block_size)
     vllm_config = SimpleNamespace(
         cache_config=SimpleNamespace(
-            prefix_cache_retention_interval=retention_interval
+            block_size=attn_block_size,
+            prefix_cache_retention_interval=retention_interval,
         ),
         parallel_config=SimpleNamespace(decode_context_parallel_size=dcp),
     )
-    alignment = resolve_decode_resume_alignment_tokens(config.kv_cache_groups, dcp)
     mamba_group = config.kv_cache_groups[1]
-    assert (
-        mamba_group.max_allocated_blocks_per_request(
-            vllm_config,  # type: ignore[arg-type]
-            decode_resume_alignment_tokens=alignment,
-        )
-        == expected_blocks
-    )
-    # Single-layer fallback (alignment unknown) gates on DCP > 1.
-    expected_single_layer = 3 if (retention_interval is not None and dcp > 1) else 2
     assert (
         mamba_group.max_allocated_blocks_per_request(
             vllm_config  # type: ignore[arg-type]
         )
-        == expected_single_layer
+        == expected_blocks
     )
 
 

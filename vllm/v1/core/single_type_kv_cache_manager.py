@@ -125,8 +125,6 @@ class SingleTypeKVCacheManager(ABC):
         block_size: int,
         dcp_sharded: bool,
         vllm_config: "VllmConfig",
-        *,
-        decode_resume_alignment_tokens: int | None = None,
     ) -> int:
         """The most blocks one request can hold at once in a group."""
         max_model_len = vllm_config.model_config.max_model_len
@@ -1142,19 +1140,13 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         block_size: int,
         dcp_sharded: bool,
         vllm_config: "VllmConfig",
-        *,
-        decode_resume_alignment_tokens: int | None = None,
     ) -> int:
         assert (
             not dcp_sharded
             or vllm_config.parallel_config.decode_context_parallel_size == 1
         ), "DCP not support sliding window."
         return super().max_allocated_blocks_per_request(
-            config,
-            block_size,
-            dcp_sharded,
-            vllm_config,
-            decode_resume_alignment_tokens=decode_resume_alignment_tokens,
+            config, block_size, dcp_sharded, vllm_config
         )
 
     def __init__(self, kv_cache_group: KVCacheGroup, **kwargs) -> None:
@@ -1588,8 +1580,6 @@ class CircularBufferManager(SingleTypeKVCacheManager):
         block_size: int,
         dcp_sharded: bool,
         vllm_config: "VllmConfig",
-        *,
-        decode_resume_alignment_tokens: int | None = None,
     ) -> int:
         # The ring occupies one block per request for its whole lifetime.
         return 1
@@ -1896,24 +1886,17 @@ class MambaManager(SingleTypeKVCacheManager):
         block_size: int,
         dcp_sharded: bool,
         vllm_config: "VllmConfig",
-        *,
-        decode_resume_alignment_tokens: int | None = None,
     ) -> int:
         params = config.params
         assert isinstance(params, MambaManager.Params)
         if params.enable_prefix_caching:
             # Common decode boundaries keep an older state through a crossing's
-            # source/destination pair when another group's block size is coarser
-            # than this Mamba group's.
-            if decode_resume_alignment_tokens is not None:
-                needs_decode_hold = decode_resume_alignment_tokens > block_size
-            else:
-                needs_decode_hold = (
-                    vllm_config.parallel_config.decode_context_parallel_size > 1
-                )
+            # source/destination pair when the attention block grid is coarser.
+            dcp_size = vllm_config.parallel_config.decode_context_parallel_size
+            attn_block_size = vllm_config.cache_config.block_size or block_size
             decode_hold = int(
                 vllm_config.cache_config.prefix_cache_retention_interval is not None
-                and needs_decode_hold
+                and attn_block_size * dcp_size > block_size
             )
             return (
                 2
@@ -2899,8 +2882,6 @@ class CrossAttentionManager(SingleTypeKVCacheManager):
         block_size: int,
         dcp_sharded: bool,
         vllm_config: "VllmConfig",
-        *,
-        decode_resume_alignment_tokens: int | None = None,
     ) -> int:
         # Cross-attention caches encoder states (e.g., 1500 for Whisper).
         max_encoder_len = vllm_config.scheduler_config.max_num_encoder_input_tokens
@@ -3187,8 +3168,6 @@ class HiSparseHotManager(_HiSparseAuxiliaryManager):
         block_size: int,
         dcp_sharded: bool,
         vllm_config: "VllmConfig",
-        *,
-        decode_resume_alignment_tokens: int | None = None,
     ) -> int:
         assert isinstance(config.params, HiSparseHotManager.Params)
         return config.params.blocks_per_request
