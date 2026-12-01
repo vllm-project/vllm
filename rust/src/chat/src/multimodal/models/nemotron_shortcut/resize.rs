@@ -69,6 +69,12 @@ pub(super) fn area_rgb(
         && source_width >= width
         && (source_height != height || source_width != width)
     {
+        // At most two edge weights per output column need their own byte table.
+        // Keep streaming when table setup could exceed the source-channel work.
+        let table_values = width.saturating_mul(2).saturating_add(2).saturating_mul(256);
+        if source_height * source_width * 3 >= table_values {
+            return downsample_rgb(input, source_height, source_width, height, width, divisor);
+        }
         return downsample(
             |y, row| {
                 let start = y * source_width * 3;
@@ -85,6 +91,7 @@ pub(super) fn area_rgb(
             width,
         );
     }
+
     let pixels: Vec<f32> = match divisor {
         Some(divisor) => input.iter().map(|&v| v as f32 / divisor).collect(),
         None => input.iter().map(|&v| v as f32).collect(),
@@ -94,6 +101,63 @@ pub(super) fn area_rgb(
     } else {
         area(&pixels, source_height, source_width, height, width)
     }
+}
+
+fn downsample_rgb(
+    input: &[u8],
+    source_height: usize,
+    source_width: usize,
+    height: usize,
+    width: usize,
+    divisor: Option<f32>,
+) -> Vec<f32> {
+    use std::{collections::HashMap, sync::Arc};
+    // Cache the exact FP32 rescale-then-weight product for every possible byte.
+    // The sums below retain the reference accumulation order.
+    let scaled: [f32; 256] = std::array::from_fn(|value| match divisor {
+        Some(divisor) => value as f32 / divisor,
+        None => value as f32,
+    });
+    let mut tables = HashMap::<u32, Arc<[f32; 256]>>::new();
+    let horizontal = weights(source_width, width)
+        .into_iter()
+        .map(|columns| {
+            columns
+                .into_iter()
+                .map(|(column, alpha)| {
+                    let table = tables
+                        .entry(alpha.to_bits())
+                        .or_insert_with(|| Arc::new(scaled.map(|value| value * alpha)));
+                    (column * 3, Arc::clone(table))
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let vertical = weights(source_height, height);
+    let mut output = vec![0.0_f32; height * width * 3];
+    let mut row = vec![0.0_f32; width * 3];
+    let mut cached_source_y = None;
+    for (y, source_rows) in vertical.iter().enumerate() {
+        for &(source_y, beta) in source_rows {
+            if cached_source_y != Some(source_y) {
+                let source = &input[source_y * source_width * 3..(source_y + 1) * source_width * 3];
+                for (pixel, columns) in row.chunks_exact_mut(3).zip(&horizontal) {
+                    let (mut r, mut g, mut b) = (0.0_f32, 0.0_f32, 0.0_f32);
+                    for (offset, table) in columns {
+                        r += table[source[*offset] as usize];
+                        g += table[source[*offset + 1] as usize];
+                        b += table[source[*offset + 2] as usize];
+                    }
+                    pixel.copy_from_slice(&[r, g, b]);
+                }
+                cached_source_y = Some(source_y);
+            }
+            for (x, value) in row.iter().enumerate() {
+                output[y * width * 3 + x] += value * beta;
+            }
+        }
+    }
+    output
 }
 
 fn downsample(
@@ -193,6 +257,27 @@ mod tests {
         for channel in &output[..3] {
             assert!((channel - 0.999_001).abs() < 1e-7);
         }
+        for (source_height, height) in [(1, 1), (512, 448)] {
+            let reference = area(
+                &vec![1.0; source_height * 1001 * 3],
+                source_height,
+                1001,
+                height,
+                1000,
+            );
+            let bytes = area_rgb(
+                &vec![255; source_height * 1001 * 3],
+                source_height,
+                1001,
+                height,
+                1000,
+                Some(255.0),
+            );
+            assert_eq!(
+                bytes.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                reference.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            );
+        }
     }
 
     #[test]
@@ -264,6 +349,26 @@ mod tests {
             .collect::<Vec<_>>();
         let actual = area(&input, 14, 1, 58, 1);
         assert_eq!(&actual[29 * 3..30 * 3], &[0.6784314, 0.8235294, 0.96862745]);
+    }
+
+    #[test]
+    fn byte_weighted_downsampling_preserves_rescale_bits() {
+        // Amortize table setup so every divisor also exercises the byte-product path.
+        let bytes = (0..256 * 256 * 3)
+            .map(|index| ((index * 37 + index / (256 * 3) * 19 + 19) % 256) as u8)
+            .collect::<Vec<_>>();
+        for divisor in [Some(255.0), Some(127.5), None] {
+            let rescaled = bytes
+                .iter()
+                .map(|&value| divisor.map_or(value as f32, |d| value as f32 / d))
+                .collect::<Vec<_>>();
+            let actual = area_rgb(&bytes, 256, 256, 56, 56, divisor);
+            let expected = area(&rescaled, 256, 256, 56, 56);
+            assert_eq!(
+                actual.iter().map(|value| value.to_bits()).collect::<Vec<_>>(),
+                expected.iter().map(|value| value.to_bits()).collect::<Vec<_>>()
+            );
+        }
     }
 
     #[test]

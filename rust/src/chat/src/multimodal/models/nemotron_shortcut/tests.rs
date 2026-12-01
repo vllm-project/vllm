@@ -393,6 +393,68 @@ fn legacy_video_marker_is_stable_at_chat_boundaries() {
     );
 }
 
+/// Decode a generated lossless clip without adding a binary fixture to the repository.
+#[tokio::test]
+#[ignore = "requires FFmpeg and FFprobe"]
+async fn encoded_video_builds_engine_features() {
+    let temporary = tempfile::tempdir().unwrap();
+    let clip_path = temporary.path().join("clip.mkv");
+    let encoded = std::process::Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=red:s=84x56:r=2:d=1",
+            "-threads",
+            "2",
+            "-c:v",
+            "ffv1",
+            "-f",
+            "matroska",
+        ])
+        .arg(&clip_path)
+        .output()
+        .expect("FFmpeg should generate a synthetic clip");
+    assert!(
+        encoded.status.success(),
+        "{}",
+        String::from_utf8_lossy(&encoded.stderr)
+    );
+    let bytes = std::fs::read(clip_path).unwrap();
+    for temporal in [1, 2] {
+        let info = info(temporal, 56);
+        let video = llm_multimodal::MediaContentPart::VideoData {
+            data: bytes.clone(),
+            mime_type: Some("video/matroska".into()),
+            uuid: None,
+        };
+        let mut prompt = vec![42, 1003];
+        let features = info
+            .prepare_multimodal(vec![video], &mut prompt, ModelDtype::Float32, None, None)
+            .await
+            .unwrap();
+        assert_eq!(features.len(), 1);
+        let feature = &features[0];
+        assert_eq!(feature.mm_position.offset, 1);
+        let mask = feature.mm_position.is_embed.as_ref().unwrap().data.as_raw_view().unwrap();
+        assert_eq!(
+            mask.iter().filter(|&&value| value == 1).count(),
+            512 / temporal
+        );
+        let Some(MmKwargValue::Tensor(times)) =
+            feature.data.as_ref().unwrap()["video_timestamps"].data.as_ref()
+        else {
+            panic!("missing times")
+        };
+        assert_eq!(
+            times.data.as_raw_view().unwrap().as_ref(),
+            [0.0_f64, 0.5].into_iter().flat_map(f64::to_ne_bytes).collect::<Vec<_>>()
+        );
+    }
+}
+
 /// Borrowed decoder buffers preserve frame selection, padding, and final engine tensors.
 #[tokio::test]
 async fn borrowed_rgb_video_matches_materialized_frames() {

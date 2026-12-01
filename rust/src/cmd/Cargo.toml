@@ -11,6 +11,7 @@ path = "src/main.rs"
 [features]
 default = []
 native-tls-vendored = ["dep:native-tls-vendored"]
+opencv-video = ["vllm-chat/opencv-video"]
 
 [dependencies]
 anyhow.workspace = true
