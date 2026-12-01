@@ -155,6 +155,16 @@ def test_truncate_text_to_tokens_with_siglip_slow_tokenizer():
 
     assert _truncate_text_to_tokens('"breakfast🍕', tokenizer, 1) == ('"breakfast', 1)
 
+    # Prefer a verified match to `token_ids[:max_tokens]` over a longer
+    # character slice that retokenizes into fewer, different tokens (e.g.
+    # `"<unk> offic"` -> `[2, 1687, 935]` over `"<unk> office."` -> `[2, 17597]`).
+    for sample in ("<unk> office.\u0301.", "<unk> office.\u0301. trailing words"):
+        expected_ids = tokenizer.encode(sample, add_special_tokens=False)[:3]
+        assert expected_ids == [2, 1687, 935]
+        truncated, num_tokens = _truncate_text_to_tokens(sample, tokenizer, 3)
+        assert (truncated, num_tokens) == ("<unk> offic", 3)
+        assert tokenizer.encode(truncated, add_special_tokens=False) == expected_ids
+
 
 def test_truncate_text_to_tokens_slow_tokenizer_handles_expanded_decode():
     """When a slow tokenizer's `decode` expands length (e.g. inserting spaces
@@ -484,3 +494,116 @@ def test_truncate_text_to_tokens_slow_tokenizer_bounded_fallback_contract():
         probed_sample[:40],
         1,
     )
+
+
+def test_truncate_text_to_tokens_prefers_exact_target_prefix_over_divergent_fit():
+    """Verified matches to `token_ids[:max_tokens]` must beat longer prefixes
+    that fit the token budget only by retokenizing differently across alignment,
+    word-boundary search, and unspaced character refinement."""
+
+    class _DivergentPrefixSlowTokenizer(PythonBackend):
+        def __init__(self, *, decoded_guess: str = "<unaligned>") -> None:
+            self._vocab = {
+                "a": 1,
+                "b": 2,
+                "c": 3,
+                "d": 4,
+                "div": 99,
+            }
+            self._ids = {v: k for k, v in self._vocab.items()}
+            self._decoded_guess = decoded_guess
+            super().__init__()
+
+        @property
+        def vocab_size(self) -> int:
+            return len(self._vocab)
+
+        def get_vocab(self) -> dict[str, int]:
+            return dict(self._vocab)
+
+        def _tokenize(self, text: str, **kwargs) -> list[str]:
+            # Unspaced case: `"offic"` -> `[a, b, c]` (exact target),
+            # `"office"` / `"office."` -> `[a, div]` (longer divergent fit),
+            # `"office.!"` -> `[a, b, c, d]` (full text).
+            if text.startswith("offic"):
+                if text == "offic":
+                    return ["a", "b", "c"]
+                if text in ("office", "office."):
+                    return ["a", "div"]
+                if text.startswith("office.!"):
+                    return ["a", "b", "c", "d"]
+                return ["a", "div"]
+
+            # Word-boundary case: `"foo"` -> `[a, b]` (exact target),
+            # `"foo bar"` -> `[div]` (longer divergent fit at a word end),
+            # `"foo bar baz..."` -> `[a, b, c, ...]`.
+            words = text.split()
+            if not words:
+                return []
+            if words == ["foo"]:
+                return ["a", "b"]
+            if words == ["foo", "bar"]:
+                return ["div"]
+            if words == ["foo", "bar2"]:
+                return ["a", "div"]
+            if len(words) >= 3 and words[0] == "foo":
+                return ["a", "b"] + ["c"] * (len(words) - 2)
+
+            # No-exact-match fallback case: every strict prefix retokenizes as
+            # `["div"]`, while full `"nox!"` encodes to `["a", "b"]`.
+            if text == "nox!":
+                return ["a", "b"]
+            return ["div"]
+
+        def _convert_token_to_id(self, token: str) -> int:
+            return self._vocab[token]
+
+        def _convert_id_to_token(self, index: int) -> str:
+            return self._ids[index]
+
+        def convert_tokens_to_string(self, tokens: list[str]) -> str:
+            return self._decoded_guess
+
+    tokenizer = _DivergentPrefixSlowTokenizer()
+    assert not tokenizer.is_fast
+
+    # Unspaced character-refinement path: prefer `"offic"` (`[1, 2, 3]`) over
+    # longer divergent `"office."` (`[1, 99]`).
+    unspaced = "office.!"
+    assert tokenizer.encode(unspaced, add_special_tokens=False) == [1, 2, 3, 4]
+    assert tokenizer.encode("office.", add_special_tokens=False) == [1, 99]
+    truncated, num_tokens = _truncate_text_to_tokens(unspaced, tokenizer, max_tokens=3)
+    assert (truncated, num_tokens) == ("offic", 3)
+    assert tokenizer.encode(truncated, add_special_tokens=False) == [1, 2, 3]
+
+    # Word-boundary path: prefer `"foo"` (`[1, 2]`) even when word-boundary
+    # search probes `"foo bar"` (`[99]`, fits `<= 2`) first.
+    spaced = "foo bar baz qux quux"
+    assert tokenizer.encode(spaced, add_special_tokens=False)[:2] == [1, 2]
+    assert tokenizer.encode("foo bar", add_special_tokens=False) == [99]
+    truncated, num_tokens = _truncate_text_to_tokens(spaced, tokenizer, max_tokens=2)
+    assert (truncated, num_tokens) == ("foo", 2)
+    assert tokenizer.encode(truncated, add_special_tokens=False) == [1, 2]
+
+    # Alignment fast path: a divergent aligned guess — whether fewer tokens
+    # (`[99]`) or equal token count (`[1, 99]`) — must not early-return or
+    # advance `low` past the earlier exact `"foo"` match.
+    for sample_text, guess_str in (
+        (spaced, "foo bar"),
+        ("foo bar2 baz qux quux", "foo bar2"),
+    ):
+        aligned_div_tokenizer = _DivergentPrefixSlowTokenizer(decoded_guess=guess_str)
+        truncated, num_tokens = _truncate_text_to_tokens(
+            sample_text, aligned_div_tokenizer, max_tokens=2
+        )
+        assert (truncated, num_tokens) == ("foo", 2)
+        assert aligned_div_tokenizer.encode(truncated, add_special_tokens=False) == [
+            1,
+            2,
+        ]
+
+    # When no prefix matches `target_ids`, still fall back to the longest
+    # fitting prefix rather than returning empty.
+    truncated, num_tokens = _truncate_text_to_tokens("nox!", tokenizer, max_tokens=1)
+    assert (truncated, num_tokens) == ("nox", 1)
+    assert tokenizer.encode(truncated, add_special_tokens=False) == [99]

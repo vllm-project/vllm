@@ -130,7 +130,8 @@ def _truncate_text_without_offsets(
     Always returns an exact prefix of `text` whose `encode` length is
     `<= max_tokens`, preserving token IDs when trimming trailing whitespace, in
     `O(log len(text))` `encode` calls (avoiding linear `O(N)` rescans on long
-    unspaced strings).
+    unspaced strings). Verified matches to `token_ids[:max_tokens]` are
+    preferred over longer character slices that retokenize differently.
 
     The bounded fallback (`_FALLBACK_SCAN_LIMIT`) is best-effort for arbitrary
     non-monotonic slow tokenizers: if decoded-prefix alignment misses and a
@@ -144,31 +145,42 @@ def _truncate_text_without_offsets(
     if num_tokens <= max_tokens:
         return text, num_tokens
 
+    target_ids = token_ids[:max_tokens]
     low = 0
-    low_ids: list[int] = []
     high = len(text)
+    exact_match: tuple[int, list[int]] | None = None
+    best_fit: tuple[int, list[int]] = (0, [])
 
     # First align the decoded prefix back to `text` (handling exact matches as
     # well as whitespace/case/NFKD folding from slow tokenizers like SigLIP and
-    # ESM) so most inputs land on the exact cut in O(1) encodes. On a miss
-    # (`len(guess_ids) > max_tokens`), do not narrow `high`: token counts can be
-    # non-monotonic when a partial word splits into more tokens than the full
-    # word.
-    prefix = tokenizer.decode(token_ids[:max_tokens], skip_special_tokens=True)
+    # ESM) so most inputs land on the exact cut in O(1) encodes. Only early-
+    # return on a verified `target_ids` match and only advance `low` on a true
+    # prefix of `target_ids`, so a divergent slice never hides an earlier exact
+    # match. On a miss (`len(guess_ids) > max_tokens`), do not narrow `high`:
+    # token counts can be non-monotonic when a partial word splits into more
+    # tokens than the full word.
+    prefix = tokenizer.decode(target_ids, skip_special_tokens=True)
     guess = _align_decoded_prefix(text, prefix)
     if guess is not None and 0 < guess < high:
         guess_ids = tokenizer.encode(text[:guess], add_special_tokens=False)
-        if len(guess_ids) == max_tokens:
+        if guess_ids == target_ids:
             return _trim_zero_token_trailing_whitespace(
                 text[:guess], guess_ids, tokenizer
             )
-        if len(guess_ids) < max_tokens:
-            low = guess
-            low_ids = guess_ids
+        if len(guess_ids) <= max_tokens:
+            best_fit = (guess, guess_ids)
+            if (
+                len(guess_ids) < max_tokens
+                and guess_ids == target_ids[: len(guess_ids)]
+            ):
+                low = guess
 
     # Binary search over word-end boundaries before character-level refinement
     # so mid-word token spikes (e.g. `"   breakf"` taking 2 tokens while
     # `"   breakfast"` takes 1) do not shrink `high` past a valid whole-word cut.
+    # Only advance `low` on true prefixes of `target_ids` and only narrow `high`
+    # once `target_ids` has already been passed; divergent word boundaries are
+    # recorded in `best_fit` (if they fit) without discarding earlier exact cuts.
     word_ends = [
         m.end()
         for m in _NON_WHITESPACE_RE.finditer(text, low, high)
@@ -181,62 +193,85 @@ def _truncate_text_without_offsets(
             w_mid = (w_low + w_high) // 2
             pos = word_ends[w_mid]
             pos_ids = tokenizer.encode(text[:pos], add_special_tokens=False)
-            if len(pos_ids) <= max_tokens:
+            if pos_ids == target_ids:
+                return _trim_zero_token_trailing_whitespace(
+                    text[:pos], pos_ids, tokenizer
+                )
+            if len(pos_ids) < max_tokens and pos_ids == target_ids[: len(pos_ids)]:
+                if pos > best_fit[0]:
+                    best_fit = (pos, pos_ids)
                 w_low = w_mid
                 low = pos
-                low_ids = pos_ids
-            else:
+            elif len(pos_ids) > max_tokens and pos_ids[:max_tokens] == target_ids:
                 w_high = w_mid
                 high = pos
+            else:
+                if len(pos_ids) <= max_tokens and pos > best_fit[0]:
+                    best_fit = (pos, pos_ids)
+                w_high = w_mid
 
-    # Refine within the remaining unspaced span `[low, high)`. Token counts can
-    # decrease inside a span when a partial word splits into more tokens than
-    # the completed word, so only narrow `search_high` when `text[:mid]` has
-    # already reproduced `token_ids[:max_tokens]`.
+    # Refine within the remaining span `[low, high)`. Only advance `low` on
+    # true prefixes of `target_ids` and only narrow `search_high` when
+    # `text[:mid]` has already reproduced `target_ids`; divergent probes record
+    # into `best_fit` (when `<= max_tokens`) without discarding earlier cuts.
     span_high = high
-    target_ids = token_ids[:max_tokens]
     search_low = low
     search_high = span_high
     while search_low + 1 < search_high:
         mid = (search_low + search_high) // 2
         mid_ids = tokenizer.encode(text[:mid], add_special_tokens=False)
-        if len(mid_ids) <= max_tokens:
+        if mid_ids == target_ids:
+            exact_match = (mid, mid_ids)
+            break
+        if len(mid_ids) < max_tokens and mid_ids == target_ids[: len(mid_ids)]:
+            if mid > best_fit[0]:
+                best_fit = (mid, mid_ids)
             low = mid
-            low_ids = mid_ids
             search_low = mid
-        elif mid_ids[:max_tokens] == target_ids:
+        elif len(mid_ids) > max_tokens and mid_ids[:max_tokens] == target_ids:
             search_high = mid
         else:
+            if len(mid_ids) <= max_tokens and mid > best_fit[0]:
+                best_fit = (mid, mid_ids)
             search_low = mid
 
-    scan_high = 0
-    if low < search_low:
-        # Target-prefix search stepped past `(low, search_low)` (e.g. boundary
-        # re-segmentation); narrow that bracket and scan right-to-left.
-        scan_high = search_low
-        while scan_high - low > _FALLBACK_SCAN_LIMIT:
-            mid = (low + scan_high) // 2
-            mid_ids = tokenizer.encode(text[:mid], add_special_tokens=False)
-            if len(mid_ids) <= max_tokens:
-                low = mid
-                low_ids = mid_ids
-            else:
-                scan_high = mid
-    elif len(low_ids) < max_tokens and low + 1 < span_high:
-        # Still under budget: probe a bounded window right-to-left in case a
-        # partial prefix matched `target_ids` before merging into fewer tokens.
-        # Longer merges beyond `_FALLBACK_SCAN_LIMIT` intentionally underfill
-        # rather than falling back to an O(N) linear scan.
-        scan_high = min(span_high, low + _FALLBACK_SCAN_LIMIT + 1)
+    if exact_match is None and low + 1 < span_high:
+        # Target-prefix search did not land directly on `target_ids` (e.g.
+        # boundary re-segmentation or a divergent slice that retokenized into
+        # fewer tokens). Narrow if needed and scan a bounded window right-to-
+        # left so an earlier exact `target_ids` match is preferred over a
+        # longer divergent slice, while staying O(log N). Longer merges beyond
+        # `_FALLBACK_SCAN_LIMIT` intentionally underfill rather than scanning
+        # linearly.
+        scan_low = low
+        if search_low - low > _FALLBACK_SCAN_LIMIT:
+            scan_high = search_low
+            while scan_high - scan_low > _FALLBACK_SCAN_LIMIT:
+                mid = (scan_low + scan_high) // 2
+                mid_ids = tokenizer.encode(text[:mid], add_special_tokens=False)
+                if mid_ids == target_ids:
+                    exact_match = (mid, mid_ids)
+                    break
+                if len(mid_ids) <= max_tokens:
+                    if mid > best_fit[0]:
+                        best_fit = (mid, mid_ids)
+                    scan_low = mid
+                else:
+                    scan_high = mid
+        else:
+            scan_high = min(span_high, low + _FALLBACK_SCAN_LIMIT + 1)
 
-    for pos in range(scan_high - 1, low, -1):
-        pos_ids = tokenizer.encode(text[:pos], add_special_tokens=False)
-        if len(pos_ids) <= max_tokens:
-            low = pos
-            low_ids = pos_ids
-            break
+        if exact_match is None:
+            for pos in range(scan_high - 1, scan_low, -1):
+                pos_ids = tokenizer.encode(text[:pos], add_special_tokens=False)
+                if pos_ids == target_ids:
+                    exact_match = (pos, pos_ids)
+                    break
+                if len(pos_ids) <= max_tokens and pos > best_fit[0]:
+                    best_fit = (pos, pos_ids)
 
-    return _trim_zero_token_trailing_whitespace(text[:low], low_ids, tokenizer)
+    cut, cut_ids = exact_match if exact_match is not None else best_fit
+    return _trim_zero_token_trailing_whitespace(text[:cut], cut_ids, tokenizer)
 
 
 def _truncate_text_to_tokens(
