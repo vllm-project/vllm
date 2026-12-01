@@ -16,6 +16,9 @@ from vllm.utils import flashinfer as fi_utils
 from vllm.v1.attention.backends.mla.flashinfer_mla_sparse import (
     FlashInferMLASparseSM120Backend,
 )
+from vllm.v1.attention.backends.mla.flashinfer_mla_sparse_sm120 import (
+    FlashInferMLASparseSM120Impl,
+)
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 if TYPE_CHECKING:
@@ -46,6 +49,7 @@ def test_sm120_dense_prefill_requires_rope_tail(monkeypatch) -> None:
     def build_impl(qk_rope_head_dim: int):
         def fake_common_init(self, *args, **kwargs) -> None:
             self.qk_rope_head_dim = qk_rope_head_dim
+            self.topk_indices_buffer = kwargs["topk_indices_buffer"]
 
         monkeypatch.setattr(
             "vllm.model_executor.layers.attention.sparse_mla_attention."
@@ -53,7 +57,7 @@ def test_sm120_dense_prefill_requires_rope_tail(monkeypatch) -> None:
             fake_common_init,
         )
         with set_current_vllm_config(vllm_config):
-            return FlashInferMLASparseSM120Backend.get_impl_cls()(
+            return FlashInferMLASparseSM120Impl(
                 num_heads=64,
                 head_size=512 + qk_rope_head_dim,
                 scale=1.0,
@@ -71,6 +75,7 @@ def test_sm120_dense_prefill_requires_rope_tail(monkeypatch) -> None:
                 qk_head_dim=128 + qk_rope_head_dim,
                 v_head_dim=512,
                 kv_b_proj=cast("ColumnParallelLinear", None),
+                topk_indices_buffer=torch.empty(1, dtype=torch.int32),
             )
 
     assert build_impl(qk_rope_head_dim=64).supports_dense_mha_prefill
