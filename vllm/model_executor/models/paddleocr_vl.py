@@ -354,14 +354,14 @@ class Projector(nn.Module):
             self.hidden_size,
             bias=True,
             quant_config=None,
-            prefix=f"{prefix}.linear_1",
+            prefix=maybe_prefix(prefix, "linear_1"),
         )
         self.linear_2 = RowParallelLinear(
             self.hidden_size,
             self.text_config.hidden_size,
             bias=True,
             quant_config=None,
-            prefix=f"{prefix}.linear_2",
+            prefix=maybe_prefix(prefix, "linear_2"),
         )
 
     def forward(
