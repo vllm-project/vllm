@@ -1318,7 +1318,7 @@ impl MultimodalModelInfo {
     )]
     async fn fetch_raw_media(
         &self,
-        media_parts: Vec<MediaContentPart>,
+        mut media_parts: Vec<MediaContentPart>,
         mm_cache: Option<&MmProcessorCache>,
     ) -> Result<TrackedRawMedia> {
         // Python's image loader composites transparent pixels over white
@@ -1330,18 +1330,15 @@ impl MultimodalModelInfo {
         };
         let video_sampling_policy = self.video_sampling_policy();
         let mut tracker = AsyncMultiModalTracker::new(Arc::clone(&self.media_connector))
-            .with_image_transparency(transparency)
-            .with_is_cached(|modality, key| {
-                self.mm_cache_for(modality, mm_cache).is_some_and(|cache| cache.is_cached(key))
-            });
+            .with_image_transparency(transparency);
         if let Some((sampling, default_fps)) = video_sampling_policy {
             tracker = tracker
                 .with_video_frame_sampling(sampling)
                 .with_default_video_sample_fps(default_fps);
         }
         let video_sampling = video_sampling_policy.map(|(sampling, _)| sampling);
-        for mut part in media_parts {
-            if let Some(modality) = media_part_limit_modality(&part) {
+        for part in &mut media_parts {
+            if let Some(modality) = media_part_limit_modality(part) {
                 let supported = match modality {
                     MmModality::Image => self.image.is_some(),
                     MmModality::Video => self.video.is_some(),
@@ -1351,10 +1348,13 @@ impl MultimodalModelInfo {
                     return Err(self.unsupported_modality(modality));
                 }
             }
-            apply_video_fps(&mut part, video_sampling)?;
-            tracker.push_part(part)?;
+            apply_video_fps(part, video_sampling)?;
         }
-        tracker.finalize().await
+        tracker
+            .fetch_all(media_parts, |modality, key| {
+                self.mm_cache_for(modality, mm_cache).is_some_and(|cache| cache.is_cached(key))
+            })
+            .await
     }
 }
 
