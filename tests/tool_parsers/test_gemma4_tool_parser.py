@@ -390,12 +390,14 @@ class TestExtractToolCalls:
         args = json.loads(result.tool_calls[0].function.arguments)
         assert args == {"nested": {"inner": "value"}, "list": ["a", "b"]}
 
-    def test_string_value_missing_opening_delimiter(self, parser, mock_request):
+    @pytest.mark.parametrize("space", ["", " "])
+    def test_string_value_missing_opening_delimiter(self, parser, mock_request, space):
         """Regression test for #39468: an unpaired closing `<|"|>` leaked into
         the value and merged the next array item into a `},{content` key."""
         model_output = (
             "<|tool_call>call:write_todos{todos:["
-            '{content:<|"|>Day 1<|"|>,status:pending<|"|>},'
+            '{content:<|"|>Day 1<|"|>,status:pending'
+            f'{space}<|"|>}},'
             '{content:<|"|>Day 2<|"|>,status:pending<|"|>},'
             '{content:<|"|>Compare<|"|>,status:<|"|>pending<|"|>}'
             "]}<tool_call|>"
@@ -608,8 +610,9 @@ class TestStreamingExtraction:
         parsed_args = json.loads(args_text)
         assert parsed_args == {"location": "Tokyo", "unit": "celsius"}
 
+    @pytest.mark.parametrize("space", ["", " "])
     def test_streaming_string_value_missing_opening_delimiter(
-        self, parser, mock_request
+        self, parser, mock_request, space
     ):
         """Streaming counterpart of the #39468 regression test."""
         chunks = [
@@ -618,7 +621,7 @@ class TestStreamingExtraction:
             '<|"|>',
             "Day 1",
             '<|"|>',
-            ",status:pending",
+            f",status:pending{space}",
             '<|"|>',
             "},{content:",
             '<|"|>',
