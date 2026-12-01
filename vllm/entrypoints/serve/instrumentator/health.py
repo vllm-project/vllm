@@ -32,10 +32,9 @@ async def health(raw_request: Request) -> Response:
     try:
         await client.check_health()
         return Response(status_code=200)
-    except EngineDeadError:
-        # Latch the fatal cause before a supervisor can follow the 503 with
-        # SIGTERM and accidentally turn the process exit into a graceful one.
-        terminate_if_errored(raw_request.app.state.server, client)
+    except EngineDeadError as error:
+        # Health can observe engine death before the output handler stops.
+        terminate_if_errored(raw_request.app.state.server, client, error=error)
         return Response(status_code=503)
 
 

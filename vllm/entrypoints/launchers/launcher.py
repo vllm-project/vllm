@@ -359,23 +359,28 @@ async def watchdog_loop(server: NoSignalServer, engine: EngineClient):
         terminate_if_errored(server, engine)
 
 
-def terminate_if_errored(server: NoSignalServer, engine: EngineClient):
+def terminate_if_errored(
+    server: NoSignalServer, engine: EngineClient, *, error: BaseException | None = None
+):
     """See discussions here on shutting down a uvicorn server
     https://github.com/encode/uvicorn/discussions/1103
     In this case we cannot await the server shutdown here
     because handler must first return to close the connection
     for this request.
     """
-    engine_errored = engine.errored and not engine.is_running
     keep_alive = (
         envs.VLLM_KEEP_ALIVE_ON_ENGINE_DEATH or engine.should_keep_api_server_alive
     )
-    if keep_alive or server.shutdown_requested or not engine_errored:
+    if keep_alive or server.shutdown_requested:
+        return
+    if error is None and not (engine.errored and not engine.is_running):
         return
 
     if server.fatal_engine_error is None:
-        server.fatal_engine_error = engine.dead_error or RuntimeError(
-            "EngineCore died unexpectedly without a recorded error"
+        server.fatal_engine_error = (
+            error
+            or engine.dead_error
+            or RuntimeError("EngineCore died unexpectedly without a recorded error")
         )
     server.should_exit = True
 

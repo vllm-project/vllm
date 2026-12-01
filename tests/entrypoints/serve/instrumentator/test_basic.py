@@ -215,7 +215,8 @@ async def test_health_check_engine_dead_error():
     mock_request = Mock(spec=Request)
     mock_app_state = Mock()
     mock_engine_client = AsyncMock()
-    mock_engine_client.check_health.side_effect = EngineDeadError()
+    error = EngineDeadError()
+    mock_engine_client.check_health.side_effect = error
     mock_app_state.engine_client = mock_engine_client
     mock_app_state.server = Mock()
     mock_request.app.state = mock_app_state
@@ -229,7 +230,9 @@ async def test_health_check_engine_dead_error():
 
     # Assert that it returns 503 Service Unavailable
     assert response.status_code == 503
-    terminate.assert_called_once_with(mock_app_state.server, mock_engine_client)
+    terminate.assert_called_once_with(
+        mock_app_state.server, mock_engine_client, error=error
+    )
 
 
 @pytest.mark.asyncio
