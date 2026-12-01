@@ -12,8 +12,8 @@ use serde_json::{Map, Value};
 use tracing::info;
 use vllm_engine_core_client::protocol::dtype::ModelDtype;
 use vllm_tokenizer::{
-    DynTokenizer, HuggingFaceTokenizer, TekkenTokenizer, TiktokenTokenizer, Tokenizer,
-    UnavailableTokenizer,
+    DynTokenizer, HuggingFaceTokenizer, LlamaPipeline, TekkenTokenizer, TiktokenTokenizer,
+    Tokenizer, UnavailableTokenizer,
 };
 
 use self::config::{GenerationConfig, load_generation_config, parse_sampling_defaults};
@@ -28,11 +28,47 @@ pub use self::overrides::HfOverrides;
 use crate::backend::{DefaultMaxTokens, GenerationConfigMode, SamplingHints, TextBackend};
 use crate::error::Result;
 
-fn load_tokenizer(tokenizer: &TokenizerSource) -> Result<DynTokenizer> {
+fn load_tokenizer(
+    tokenizer: &TokenizerSource,
+    tokenizer_config: &HfTokenizerConfig,
+    model_config: &ModelConfig,
+) -> Result<DynTokenizer> {
     match tokenizer {
-        TokenizerSource::HuggingFace(path) => Ok(Arc::new(HuggingFaceTokenizer::new(path)?)),
+        TokenizerSource::HuggingFace(path) => {
+            let tokenizer = match llama_pipeline(tokenizer_config, model_config) {
+                Some(pipeline) => HuggingFaceTokenizer::new_with_llama_pipeline(path, pipeline)?,
+                None => HuggingFaceTokenizer::new(path)?,
+            };
+            Ok(Arc::new(tokenizer))
+        }
         TokenizerSource::Tiktoken(path) => Ok(Arc::new(TiktokenTokenizer::new(path)?)),
         TokenizerSource::Tekken(path) => Ok(Arc::new(TekkenTokenizer::new(path)?)),
+    }
+}
+
+/// The pipeline Transformers builds for a Llama checkpoint instead of loading the one in
+/// its `tokenizer.json`, if it builds one.
+///
+/// `AutoTokenizer` instantiates the class `tokenizer_config.json` names, unless the model
+/// type has a tokenizer class of its own: `mistral`, `mixtral`, `phi3` and `llava` name
+/// `LlamaTokenizer` too, but load `tokenizer.json` as is. So this covers `llama` only, and
+/// leaves a checkpoint that names no class to the file, as Transformers does.
+fn llama_pipeline(
+    tokenizer_config: &HfTokenizerConfig,
+    model_config: &ModelConfig,
+) -> Option<LlamaPipeline> {
+    if model_config.model_type() != Some("llama") {
+        return None;
+    }
+    let class = tokenizer_config.tokenizer_class.as_deref()?;
+    let add_prefix_space = tokenizer_config.add_prefix_space.unwrap_or(true);
+    match class.strip_suffix("Fast").unwrap_or(class) {
+        "LlamaTokenizer" => Some(LlamaPipeline::llama(
+            tokenizer_config.legacy.unwrap_or(false),
+            add_prefix_space,
+        )),
+        "CodeLlamaTokenizer" => Some(LlamaPipeline::code_llama(add_prefix_space)),
+        _ => None,
     }
 }
 
@@ -63,7 +99,7 @@ impl HfTextBackend {
         let model_config = load_model_config(files.config_path.as_deref())?;
         let model_vocab_size = model_config.vocab_size()? as usize;
         let tokenizer = match &files.tokenizer {
-            Some(tokenizer) => load_tokenizer(tokenizer)?,
+            Some(tokenizer) => load_tokenizer(tokenizer, &tokenizer_config, &model_config)?,
             None => Arc::new(UnavailableTokenizer::new(model_vocab_size)),
         };
         let generation_config = load_generation_config(files.generation_config_path.as_deref())?;
@@ -213,13 +249,13 @@ fn build_sampling_hints(
 mod tests {
     use std::collections::BTreeSet;
 
-    use serde_json::{Map, Value};
+    use serde_json::{Map, Value, json};
     use vllm_tokenizer::{AddedTokens, Tokenizer};
 
     use super::{
-        GenerationConfig, GenerationConfigMode, HfTextBackend, HfTokenizerConfig, ModelConfig,
-        ModelFileSources, ModelSource, ResolvedModelFiles, build_sampling_hints,
-        resolve_eos_token_ids,
+        GenerationConfig, GenerationConfigMode, HfTextBackend, HfTokenizerConfig, LlamaPipeline,
+        ModelConfig, ModelFileSources, ModelSource, ResolvedModelFiles, build_sampling_hints,
+        llama_pipeline, resolve_eos_token_ids,
     };
     use crate::backend::TextBackend as _;
 
@@ -250,6 +286,50 @@ mod tests {
         fn id_to_token(&self, id: u32) -> Option<String> {
             (id == 2).then(|| "</s>".to_string())
         }
+    }
+
+    /// The checkpoints named in the comments are the ones `AutoTokenizer` was observed to
+    /// build (or not build) the Llama pipeline for, with Transformers 5.24.1.
+    #[test]
+    fn llama_pipeline_follows_the_class_transformers_instantiates() {
+        let pipeline = |model_type: &str, tokenizer_config: Value| {
+            let tokenizer_config: HfTokenizerConfig =
+                serde_json::from_value(tokenizer_config).unwrap();
+            let model_config: ModelConfig =
+                serde_json::from_value(json!({"model_type": model_type})).unwrap();
+            llama_pipeline(&tokenizer_config, &model_config)
+        };
+        let llama = LlamaPipeline::llama;
+
+        // Llama-2 and TinyLlama; `LlamaTokenizerFast` is the same class.
+        let config = json!({"tokenizer_class": "LlamaTokenizer", "legacy": false});
+        assert_eq!(pipeline("llama", config), Some(llama(false, true)));
+        let config = json!({"tokenizer_class": "LlamaTokenizerFast"});
+        assert_eq!(pipeline("llama", config), Some(llama(false, true)));
+        // Yi and SOLAR.
+        let config = json!({"tokenizer_class": "LlamaTokenizer", "legacy": true});
+        assert_eq!(pipeline("llama", config), Some(llama(true, true)));
+        let config = json!({"tokenizer_class": "LlamaTokenizer", "add_prefix_space": false});
+        assert_eq!(pipeline("llama", config), Some(llama(false, false)));
+        // CodeLlama.
+        let config = json!({"tokenizer_class": "CodeLlamaTokenizer"});
+        assert_eq!(
+            pipeline("llama", config),
+            Some(LlamaPipeline::code_llama(true))
+        );
+
+        // Zephyr and Mistral-7B (`mistral`), Mixtral, Phi-3 and LLaVA name `LlamaTokenizer`
+        // too, but load `tokenizer.json` as is.
+        for model_type in ["mistral", "mixtral", "phi3", "llava"] {
+            let config = json!({"tokenizer_class": "LlamaTokenizer"});
+            assert_eq!(pipeline(model_type, config), None);
+        }
+        let config = json!({"tokenizer_class": "PreTrainedTokenizerFast"});
+        assert_eq!(pipeline("llama", config), None);
+        assert_eq!(pipeline("llama", json!({})), None);
+        // A `legacy` that is not a bool reads as absent instead of failing the load.
+        let config = json!({"tokenizer_class": "LlamaTokenizer", "legacy": "yes"});
+        assert_eq!(pipeline("llama", config), Some(llama(false, true)));
     }
 
     #[tokio::test]
