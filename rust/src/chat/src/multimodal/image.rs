@@ -7,16 +7,17 @@
 use std::sync::Arc;
 
 use llm_multimodal::{
-    ImageFrame, MediaConnector, Modality, PreprocessedEncoderInputs, VisionPreprocessingContext,
+    ImageFetchConfig, ImageFrame, ImageSource, MediaConnector, Modality, PreprocessedEncoderInputs,
+    VisionPreprocessingContext,
 };
 use vllm_engine_core_client::protocol::dtype::ModelDtype;
 
 use super::timing::MM_STAGE_TARGET;
 use super::{
-    ImageInput, MmModality, MmProcessorCache, MultimodalModelInfo, PreparedMedia,
+    MmModality, MmProcessorCache, MultimodalModelInfo, PreparedMedia, RawMediaInput,
     VisionModalitySupport,
 };
-use crate::error::{Result, bail_mm_uuid_reference, multimodal};
+use crate::error::{Result, multimodal};
 
 /// Forward-kwargs name of the primary image encoder input.
 pub(super) const IMAGE_PRIMARY_KEY: &str = "pixel_values";
@@ -32,7 +33,7 @@ impl MultimodalModelInfo {
     )]
     pub(super) async fn prepare_images(
         &self,
-        sources: Vec<(ImageInput, String)>,
+        sources: Vec<(RawMediaInput<ImageSource, ImageFetchConfig>, String)>,
         model_dtype: ModelDtype,
         preprocessing_context: VisionPreprocessingContext,
         mm_cache: Option<&MmProcessorCache>,
@@ -66,46 +67,22 @@ impl MultimodalModelInfo {
 
     pub(super) async fn decode_image_input(
         &self,
-        input: ImageInput,
+        input: RawMediaInput<ImageSource, ImageFetchConfig>,
         key: &str,
     ) -> Result<Arc<ImageFrame>> {
-        let transparency = self.image_transparency();
-        let (raw, detail, max_long_side_pixel) = match input {
-            ImageInput::Fetched {
-                raw,
-                detail,
-                max_long_side_pixel,
-            } => (raw, detail, max_long_side_pixel),
-            ImageInput::Deferred {
-                source: Some(source),
-                detail,
-                max_long_side_pixel,
-                ..
-            } => (
-                self.media_connector.fetch_image_bytes(source).await?,
-                detail,
-                max_long_side_pixel,
-            ),
-            ImageInput::Deferred {
-                source: None,
-                modality_index,
-                ..
-            } => {
-                bail_mm_uuid_reference!(
-                    "Cache miss for image at index {modality_index} but data is not provided."
-                );
-            }
-        };
+        let (raw, cfg) = input
+            .resolve_bytes(Modality::Image, |s| {
+                self.media_connector.fetch_image_bytes(s)
+            })
+            .await?;
         let frame = MediaConnector::decode_image(
             raw.bytes,
-            detail,
-            max_long_side_pixel,
-            transparency,
+            cfg.detail,
+            cfg.max_long_side_pixel,
+            cfg.transparency,
             raw.source,
         )?;
-        if let Some(expected_hash) = key.strip_prefix("content:") {
-            debug_assert_eq!(frame.hash, expected_hash);
-        }
+        debug_assert!(key.strip_prefix("content:").is_none_or(|h| frame.hash == h));
         Ok(frame)
     }
 

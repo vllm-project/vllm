@@ -5,15 +5,15 @@
 
 use std::sync::Arc;
 
-use llm_multimodal::{AudioClip, Modality, PreprocessedEncoderInputs};
+use llm_multimodal::{AudioClip, AudioSource, Modality, PreprocessedEncoderInputs};
 use vllm_engine_core_client::protocol::dtype::ModelDtype;
 
 use super::timing::MM_STAGE_TARGET;
 use super::{
-    AudioInput, AudioModalitySupport, MmModality, MmProcessorCache, MultimodalModelInfo,
-    PreparedMedia,
+    AudioModalitySupport, MmModality, MmProcessorCache, MultimodalModelInfo, PreparedMedia,
+    RawMediaInput,
 };
-use crate::error::{Result, bail_mm_uuid_reference, multimodal};
+use crate::error::{Result, multimodal};
 
 /// Forward-kwargs name of the primary audio encoder input.
 pub(super) const AUDIO_PRIMARY_KEY: &str = "input_audio_features";
@@ -29,7 +29,7 @@ impl MultimodalModelInfo {
     )]
     pub(super) async fn prepare_audios_raw(
         &self,
-        sources: Vec<(AudioInput, String)>,
+        sources: Vec<(RawMediaInput<AudioSource>, String)>,
         mm_cache: Option<&MmProcessorCache>,
     ) -> Result<PreparedMedia> {
         let support = self
@@ -44,12 +44,18 @@ impl MultimodalModelInfo {
             mm_cache,
             async |misses| {
                 let (inputs, hashes): (Vec<_>, Vec<_>) = misses.into_iter().unzip();
-                let clips = futures::future::try_join_all(
-                    inputs
-                        .into_iter()
-                        .zip(&hashes)
-                        .map(|(input, key)| self.decode_audio_input(input, key)),
-                )
+                let clips = futures::future::try_join_all(inputs.into_iter().zip(&hashes).map(
+                    |(input, key)| async move {
+                        let (raw, ()) = input
+                            .resolve_bytes(Modality::Audio, |s| {
+                                self.media_connector.fetch_audio_bytes(s)
+                            })
+                            .await?;
+                        let clip = self.media_connector.decode_audio(raw.bytes, raw.source).await?;
+                        debug_assert!(key.strip_prefix("content:").is_none_or(|h| clip.hash == h));
+                        Ok::<_, crate::error::Error>(clip)
+                    },
+                ))
                 .await?;
                 let preprocessed = self.preprocess_audios(support, &clips).await?;
                 support
@@ -60,6 +66,7 @@ impl MultimodalModelInfo {
         .await
     }
 
+    /// Preprocess fetched audio clips as one batch and build per-item features.
     #[cfg(test)]
     pub(super) async fn prepare_audios(
         &self,
@@ -67,36 +74,26 @@ impl MultimodalModelInfo {
         uuids: Vec<Option<String>>,
         mm_cache: Option<&MmProcessorCache>,
     ) -> Result<PreparedMedia> {
-        let sources = super::keyed_sources(clips, uuids, |media| &media.hash)
-            .into_iter()
-            .map(|(clip, key)| (AudioInput::Decoded(clip), key))
-            .collect();
-        self.prepare_audios_raw(sources, mm_cache).await
-    }
+        let support = self
+            .audio
+            .as_ref()
+            .ok_or_else(|| self.unsupported_modality(MmModality::Audio))?;
 
-    async fn decode_audio_input(&self, input: AudioInput, key: &str) -> Result<Arc<AudioClip>> {
-        let raw = match input {
-            AudioInput::Fetched(raw) => raw,
-            AudioInput::Deferred {
-                source: Some(source),
-                ..
-            } => self.media_connector.fetch_audio_bytes(source).await?,
-            AudioInput::Deferred {
-                source: None,
-                modality_index,
-            } => {
-                bail_mm_uuid_reference!(
-                    "Cache miss for audio at index {modality_index} but data is not provided."
-                );
-            }
-            #[cfg(test)]
-            AudioInput::Decoded(clip) => return Ok(clip),
-        };
-        let clip = self.media_connector.decode_audio(raw.bytes, raw.source).await?;
-        if let Some(expected_hash) = key.strip_prefix("content:") {
-            debug_assert_eq!(clip.hash, expected_hash);
-        }
-        Ok(clip)
+        let sources = super::keyed_sources(clips, uuids, |media| &media.hash);
+        self.prepare_media(
+            Modality::Audio,
+            &support.placeholder,
+            sources,
+            mm_cache,
+            async |misses| {
+                let (clips, hashes): (Vec<_>, Vec<_>) = misses.into_iter().unzip();
+                let preprocessed = self.preprocess_audios(support, &clips).await?;
+                support
+                    .spec
+                    .build_batch(&self.context, preprocessed, hashes, ModelDtype::Float32)
+            },
+        )
+        .await
     }
 
     /// Run CPU-heavy audio preprocessing in a blocking task.

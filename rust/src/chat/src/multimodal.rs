@@ -22,11 +22,11 @@ use llm_multimodal::registry::ModelRegistryError;
 use llm_multimodal::{AudioClip, VideoClip};
 use llm_multimodal::{
     AudioPreProcessor, AudioSource, EncoderFieldLayouts, FetchSourceKind, FieldLayout,
-    FrameSampling, ImageDetail, ImageSource, MediaConnector, MediaConnectorConfig,
-    MediaConnectorError, MediaContentPart, MediaItemInfo, MediaSource, Modality, ModelMetadata,
-    ModelProcessorSpec, PreProcessorConfig, PreprocessedEncoderInputs, PromptReplacement, RawMedia,
-    Tokenizer as TokenResolver, TransparencyPolicy, VideoFetchConfig, VideoSource,
-    VisionPreProcessor, VisionPreprocessingContext,
+    FrameSampling, ImageDetail, ImageFetchConfig, ImageSource, MediaConnector,
+    MediaConnectorConfig, MediaConnectorError, MediaContentPart, MediaItemInfo, MediaSource,
+    Modality, ModelMetadata, ModelProcessorSpec, PreProcessorConfig, PreprocessedEncoderInputs,
+    PromptReplacement, RawMedia, Tokenizer as TokenResolver, TransparencyPolicy, VideoFetchConfig,
+    VideoSource, VisionPreProcessor, VisionPreprocessingContext,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -446,57 +446,51 @@ fn limited_to_zero(limit_mm_per_prompt: &MmLimitPerPrompt, modality: MmModality)
     limit_mm_per_prompt.get(&modality).and_then(MmLimitSpec::count) == Some(0)
 }
 
-/// Encoded image payload ready for decoding on cache miss, or a warm-UUID
+/// Encoded media payload ready for decoding on cache miss, or a warm-UUID
 /// reference whose fetch is deferred until a miss actually occurs.
-pub(super) enum ImageInput {
-    Fetched {
-        raw: RawMedia<ImageSource>,
-        detail: ImageDetail,
-        max_long_side_pixel: Option<u32>,
-    },
+pub(super) enum RawMediaInput<S, Cfg = ()> {
+    Fetched(RawMedia<S>, Cfg),
     Deferred {
         source: Option<MediaSource>,
-        detail: ImageDetail,
-        max_long_side_pixel: Option<u32>,
+        cfg: Cfg,
         modality_index: usize,
     },
 }
 
-/// Encoded audio payload ready for decoding on cache miss, or a warm-UUID
-/// reference whose fetch is deferred until a miss actually occurs.
-pub(super) enum AudioInput {
-    Fetched(RawMedia<AudioSource>),
-    Deferred {
-        source: Option<MediaSource>,
-        modality_index: usize,
-    },
-    #[cfg(test)]
-    Decoded(Arc<AudioClip>),
-}
-
-/// Encoded video payload ready for decoding on cache miss, or a warm-UUID
-/// reference whose fetch is deferred until a miss actually occurs.
-pub(super) enum VideoInput {
-    Fetched {
-        raw: RawMedia<VideoSource>,
-        cfg: VideoFetchConfig,
-    },
-    Deferred {
-        source: Option<MediaSource>,
-        cfg: VideoFetchConfig,
-        modality_index: usize,
-    },
-    #[cfg(test)]
-    Decoded(Arc<VideoClip>),
+impl<S, Cfg> RawMediaInput<S, Cfg> {
+    pub(super) async fn resolve_bytes<Fut>(
+        self,
+        modality: Modality,
+        fetch: impl FnOnce(MediaSource) -> Fut,
+    ) -> Result<(RawMedia<S>, Cfg)>
+    where
+        Fut: std::future::Future<Output = std::result::Result<RawMedia<S>, MediaConnectorError>>,
+    {
+        match self {
+            Self::Fetched(raw, cfg) => Ok((raw, cfg)),
+            Self::Deferred {
+                source: Some(source),
+                cfg,
+                ..
+            } => Ok((fetch(source).await?, cfg)),
+            Self::Deferred {
+                source: None,
+                modality_index,
+                ..
+            } => bail_mm_uuid_reference!(
+                "Cache miss for {modality} at index {modality_index} but data is not provided."
+            ),
+        }
+    }
 }
 
 /// Request-scoped fetched raw media, split per modality with tagged cache keys
 /// preserved in request order.
 #[derive(Default)]
 struct FetchedRawMedia {
-    images: Vec<(ImageInput, String)>,
-    videos: Vec<(VideoInput, String)>,
-    audios: Vec<(AudioInput, String)>,
+    images: Vec<(RawMediaInput<ImageSource, ImageFetchConfig>, String)>,
+    videos: Vec<(RawMediaInput<VideoSource, VideoFetchConfig>, String)>,
+    audios: Vec<(RawMediaInput<AudioSource>, String)>,
 }
 
 /// One modality's preprocessed output, ready for the shared expansion and
@@ -1398,48 +1392,31 @@ impl MultimodalModelInfo {
         media_parts: Vec<MediaContentPart>,
         mm_cache: Option<&MmProcessorCache>,
     ) -> Result<FetchedRawMedia> {
-        enum RawSourceSpec {
-            Image {
-                detail: ImageDetail,
-                max_long_side_pixel: Option<u32>,
-            },
+        enum PartCfg {
+            Image(ImageFetchConfig),
             Video(VideoFetchConfig),
             Audio,
-        }
-
-        enum FetchPlan {
-            Fetch {
-                source: MediaSource,
-                spec: RawSourceSpec,
-                uuid_key: Option<String>,
-            },
-            Deferred(FetchedItem),
-        }
-
-        enum FetchedItem {
-            Image(ImageInput, String),
-            Video(VideoInput, String),
-            Audio(AudioInput, String),
         }
 
         let transparency = self.image_transparency();
         let video_sampling_policy = self.video_sampling_policy();
         let video_sampling = video_sampling_policy.map(|(sampling, _)| sampling);
-        let mut plans = Vec::with_capacity(media_parts.len());
-        let mut missing_without_data: Vec<(Modality, Vec<usize>)> = Vec::new();
+        let url_source = |url: Arc<String>| match FetchSourceKind::of_url(&url) {
+            FetchSourceKind::DataUrl => MediaSource::DataUrl(url),
+            _ => MediaSource::Url(url),
+        };
+        let image_cfg = |detail: Option<ImageDetail>, max_long_side_pixel| ImageFetchConfig {
+            detail: detail.unwrap_or_default(),
+            max_long_side_pixel,
+            transparency,
+        };
+
+        let (mut image_plans, mut video_plans, mut audio_plans) =
+            (Vec::new(), Vec::new(), Vec::new());
         let (mut image_count, mut video_count, mut audio_count) = (0usize, 0usize, 0usize);
+        let mut missing_without_data: Vec<(Modality, Vec<usize>)> = Vec::new();
 
         for mut part in media_parts {
-            match part {
-                MediaContentPart::Text { .. } => continue,
-                MediaContentPart::ImageEmbeds { .. } => {
-                    return Err(llm_multimodal::MultiModalError::UnsupportedContent(
-                        "image_embeds",
-                    )
-                    .into());
-                }
-                _ => {}
-            }
             if let Some(modality) = media_part_limit_modality(&part) {
                 let supported = match modality {
                     MmModality::Image => self.image.is_some(),
@@ -1452,206 +1429,112 @@ impl MultimodalModelInfo {
             }
             apply_video_fps(&mut part, video_sampling)?;
 
-            let (modality, source, has_content, uuid, spec) = match part {
+            let (source, uuid, cfg) = match part {
+                MediaContentPart::Text { .. } => continue,
+                MediaContentPart::ImageEmbeds { .. } => {
+                    return Err(llm_multimodal::MultiModalError::UnsupportedContent(
+                        "image_embeds",
+                    )
+                    .into());
+                }
                 MediaContentPart::ImageUrl {
                     url,
                     detail,
                     uuid,
                     max_long_side_pixel,
-                } => {
-                    validate_image_max_long_side_pixel(max_long_side_pixel)?;
-                    let has_content = !url.is_empty();
-                    (
-                        Modality::Image,
-                        media_url_source(url),
-                        has_content,
-                        uuid,
-                        RawSourceSpec::Image {
-                            detail: detail.unwrap_or_default(),
-                            max_long_side_pixel,
-                        },
-                    )
-                }
+                } => (
+                    url_source(url),
+                    uuid,
+                    PartCfg::Image(image_cfg(detail, max_long_side_pixel)),
+                ),
                 MediaContentPart::ImageBase64 {
                     media_type,
                     data,
                     detail,
                     uuid,
                     max_long_side_pixel,
-                } => {
-                    validate_image_max_long_side_pixel(max_long_side_pixel)?;
-                    let has_content = !data.is_empty();
-                    (
-                        Modality::Image,
-                        MediaSource::Base64 { media_type, data },
-                        has_content,
-                        uuid,
-                        RawSourceSpec::Image {
-                            detail: detail.unwrap_or_default(),
-                            max_long_side_pixel,
-                        },
-                    )
-                }
-                MediaContentPart::ImageData {
-                    data,
-                    mime_type: _,
+                } => (
+                    MediaSource::Base64 { media_type, data },
                     uuid,
-                    detail,
-                } => {
-                    let has_content = !data.is_empty();
-                    (
-                        Modality::Image,
-                        MediaSource::InlineBytes(data),
-                        has_content,
-                        uuid,
-                        RawSourceSpec::Image {
-                            detail: detail.unwrap_or_default(),
-                            max_long_side_pixel: None,
-                        },
-                    )
-                }
+                    PartCfg::Image(image_cfg(detail, max_long_side_pixel)),
+                ),
+                MediaContentPart::ImageData {
+                    data, detail, uuid, ..
+                } => (
+                    MediaSource::InlineBytes(data),
+                    uuid,
+                    PartCfg::Image(image_cfg(detail, None)),
+                ),
                 MediaContentPart::VideoUrl {
                     url,
                     uuid,
                     fps,
                     max_long_side_pixel,
-                } => {
-                    let cfg =
-                        build_video_fetch_config(fps, max_long_side_pixel, video_sampling_policy)?;
-                    let has_content = !url.is_empty();
-                    (
-                        Modality::Video,
-                        media_url_source(url),
-                        has_content,
-                        uuid,
-                        RawSourceSpec::Video(cfg),
-                    )
-                }
-                MediaContentPart::VideoData {
-                    data,
-                    mime_type: _,
+                } => (
+                    url_source(url),
                     uuid,
-                } => {
-                    let cfg = build_video_fetch_config(None, None, video_sampling_policy)?;
-                    let has_content = !data.is_empty();
-                    (
-                        Modality::Video,
-                        MediaSource::InlineBytes(data),
-                        has_content,
-                        uuid,
-                        RawSourceSpec::Video(cfg),
-                    )
-                }
-                MediaContentPart::AudioUrl { url, uuid } => {
-                    let has_content = !url.is_empty();
-                    (
-                        Modality::Audio,
-                        media_url_source(url),
-                        has_content,
-                        uuid,
-                        RawSourceSpec::Audio,
-                    )
-                }
+                    PartCfg::Video(video_fetch_config(
+                        fps,
+                        max_long_side_pixel,
+                        video_sampling_policy,
+                    )?),
+                ),
+                MediaContentPart::VideoData { data, uuid, .. } => (
+                    MediaSource::InlineBytes(data),
+                    uuid,
+                    PartCfg::Video(video_fetch_config(None, None, video_sampling_policy)?),
+                ),
+                MediaContentPart::AudioUrl { url, uuid } => (url_source(url), uuid, PartCfg::Audio),
                 MediaContentPart::AudioBase64 {
                     media_type,
                     data,
                     uuid,
-                } => {
-                    let has_content = !data.is_empty();
-                    (
-                        Modality::Audio,
-                        MediaSource::Base64 { media_type, data },
-                        has_content,
-                        uuid,
-                        RawSourceSpec::Audio,
-                    )
-                }
-                MediaContentPart::AudioData {
-                    data,
-                    mime_type: _,
+                } => (
+                    MediaSource::Base64 { media_type, data },
                     uuid,
-                } => {
-                    let has_content = !data.is_empty();
-                    (
-                        Modality::Audio,
-                        MediaSource::InlineBytes(data),
-                        has_content,
-                        uuid,
-                        RawSourceSpec::Audio,
-                    )
-                }
-                MediaContentPart::Text { .. } | MediaContentPart::ImageEmbeds { .. } => {
-                    unreachable!("handled above")
+                    PartCfg::Audio,
+                ),
+                MediaContentPart::AudioData { data, uuid, .. } => {
+                    (MediaSource::InlineBytes(data), uuid, PartCfg::Audio)
                 }
             };
 
-            let counter = match modality {
-                Modality::Image => &mut image_count,
-                Modality::Video => &mut video_count,
-                Modality::Audio => &mut audio_count,
-                Modality::ImageEmbeds => unreachable!("handled above"),
+            let has_content = match &source {
+                MediaSource::Url(s) | MediaSource::DataUrl(s) => !s.is_empty(),
+                MediaSource::Base64 { data, .. } => !data.is_empty(),
+                MediaSource::InlineBytes(bytes) => !bytes.is_empty(),
+                _ => true,
+            };
+            let (modality, counter) = match &cfg {
+                PartCfg::Image(_) => (Modality::Image, &mut image_count),
+                PartCfg::Video(_) => (Modality::Video, &mut video_count),
+                PartCfg::Audio => (Modality::Audio, &mut audio_count),
             };
             let modality_index = *counter;
             *counter += 1;
 
-            if let Some(uuid) = uuid {
-                let key = format!("uuid:{uuid}");
-                if self.mm_cache_for(modality, mm_cache).is_some_and(|cache| cache.is_cached(&key))
-                {
-                    let source = has_content.then_some(source);
-                    let item = match spec {
-                        RawSourceSpec::Image {
-                            detail,
-                            max_long_side_pixel,
-                        } => FetchedItem::Image(
-                            ImageInput::Deferred {
-                                source,
-                                detail,
-                                max_long_side_pixel,
-                                modality_index,
-                            },
-                            key,
-                        ),
-                        RawSourceSpec::Video(cfg) => FetchedItem::Video(
-                            VideoInput::Deferred {
-                                source,
-                                cfg,
-                                modality_index,
-                            },
-                            key,
-                        ),
-                        RawSourceSpec::Audio => FetchedItem::Audio(
-                            AudioInput::Deferred {
-                                source,
-                                modality_index,
-                            },
-                            key,
-                        ),
-                    };
-                    plans.push(FetchPlan::Deferred(item));
-                    continue;
-                }
-                if !has_content {
-                    if let Some((_, indices)) =
-                        missing_without_data.iter_mut().find(|(m, _)| *m == modality)
-                    {
-                        indices.push(modality_index);
+            let plan = match uuid {
+                Some(uuid) => {
+                    let key = format!("uuid:{uuid}");
+                    if self.mm_cache_for(modality, mm_cache).is_some_and(|c| c.is_cached(&key)) {
+                        FetchPlan::Deferred(has_content.then_some(source), modality_index, key)
+                    } else if !has_content {
+                        match missing_without_data.iter_mut().find(|(m, _)| *m == modality) {
+                            Some((_, indices)) => indices.push(modality_index),
+                            None => missing_without_data.push((modality, vec![modality_index])),
+                        }
+                        continue;
                     } else {
-                        missing_without_data.push((modality, vec![modality_index]));
+                        FetchPlan::Fetch(source, Some(key))
                     }
-                    continue;
                 }
-                plans.push(FetchPlan::Fetch {
-                    source,
-                    spec,
-                    uuid_key: Some(key),
-                });
-            } else {
-                plans.push(FetchPlan::Fetch {
-                    source,
-                    spec,
-                    uuid_key: None,
-                });
+                None => FetchPlan::Fetch(source, None),
+            };
+
+            match cfg {
+                PartCfg::Image(cfg) => image_plans.push((plan, cfg)),
+                PartCfg::Video(cfg) => video_plans.push((plan, cfg)),
+                PartCfg::Audio => audio_plans.push((plan, ())),
             }
         }
 
@@ -1659,11 +1542,8 @@ impl MultimodalModelInfo {
             let missing_items = missing_without_data
                 .into_iter()
                 .map(|(modality, indices)| {
-                    let indices = indices
-                        .into_iter()
-                        .map(|index| index.to_string())
-                        .collect::<Vec<_>>()
-                        .join(", ");
+                    let indices =
+                        indices.into_iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
                     format!("{modality} at index {indices}")
                 })
                 .collect::<Vec<_>>()
@@ -1671,123 +1551,96 @@ impl MultimodalModelInfo {
             bail_mm_uuid_reference!("Cache miss for {missing_items} but data is not provided.");
         }
 
-        let items = futures::future::try_join_all(plans.into_iter().map(|plan| async move {
-            match plan {
-                FetchPlan::Deferred(item) => Ok::<_, Error>(item),
-                FetchPlan::Fetch {
-                    source,
-                    spec:
-                        RawSourceSpec::Image {
-                            detail,
-                            max_long_side_pixel,
-                        },
-                    uuid_key,
-                } => {
-                    let raw = self.media_connector.fetch_image_bytes(source).await?;
-                    let key = uuid_key.unwrap_or_else(|| {
-                        let hash = llm_multimodal::hasher::hash_image_with_transparency(
-                            &raw.bytes,
-                            max_long_side_pixel,
-                            transparency,
-                        );
-                        format!("content:{hash}")
-                    });
-                    Ok(FetchedItem::Image(
-                        ImageInput::Fetched {
-                            raw,
-                            detail,
-                            max_long_side_pixel,
-                        },
-                        key,
-                    ))
-                }
-                FetchPlan::Fetch {
-                    source,
-                    spec: RawSourceSpec::Video(cfg),
-                    uuid_key,
-                } => {
-                    let raw = self.media_connector.fetch_video_bytes(source).await?;
-                    let key = uuid_key.unwrap_or_else(|| {
-                        let hash = llm_multimodal::hasher::hash_video_with_sampling(
-                            &raw.bytes,
-                            cfg.sample_fps,
-                            cfg.max_long_side_pixel,
-                            cfg.sampling,
-                        );
-                        format!("content:{hash}")
-                    });
-                    Ok(FetchedItem::Video(VideoInput::Fetched { raw, cfg }, key))
-                }
-                FetchPlan::Fetch {
-                    source,
-                    spec: RawSourceSpec::Audio,
-                    uuid_key,
-                } => {
-                    let raw = self.media_connector.fetch_audio_bytes(source).await?;
-                    let key = uuid_key.unwrap_or_else(|| {
-                        let hash = llm_multimodal::hasher::hash_audio(&raw.bytes);
-                        format!("content:{hash}")
-                    });
-                    Ok(FetchedItem::Audio(AudioInput::Fetched(raw), key))
-                }
-            }
-        }))
-        .await?;
+        let (images, videos, audios) = tokio::try_join!(
+            fetch_plans(
+                image_plans,
+                |s| self.media_connector.fetch_image_bytes(s),
+                |b, c| {
+                    llm_multimodal::hasher::hash_image_with_transparency(
+                        b,
+                        c.max_long_side_pixel,
+                        c.transparency,
+                    )
+                },
+            ),
+            fetch_plans(
+                video_plans,
+                |s| self.media_connector.fetch_video_bytes(s),
+                |b, c| {
+                    llm_multimodal::hasher::hash_video_with_sampling(
+                        b,
+                        c.sample_fps,
+                        c.max_long_side_pixel,
+                        c.sampling,
+                    )
+                },
+            ),
+            fetch_plans(
+                audio_plans,
+                |s| self.media_connector.fetch_audio_bytes(s),
+                |b, _| llm_multimodal::hasher::hash_audio(b),
+            ),
+        )?;
+        Ok(FetchedRawMedia {
+            images,
+            videos,
+            audios,
+        })
+    }
+}
 
-        let mut fetched = FetchedRawMedia::default();
-        for item in items {
-            match item {
-                FetchedItem::Image(input, key) => fetched.images.push((input, key)),
-                FetchedItem::Video(input, key) => fetched.videos.push((input, key)),
-                FetchedItem::Audio(input, key) => fetched.audios.push((input, key)),
+enum FetchPlan {
+    Fetch(MediaSource, Option<String>),
+    Deferred(Option<MediaSource>, usize, String),
+}
+
+async fn fetch_plans<S, Cfg, Fut>(
+    plans: Vec<(FetchPlan, Cfg)>,
+    fetch: impl Fn(MediaSource) -> Fut,
+    hash: impl Fn(&[u8], &Cfg) -> String,
+) -> Result<Vec<(RawMediaInput<S, Cfg>, String)>>
+where
+    Fut: std::future::Future<Output = std::result::Result<RawMedia<S>, MediaConnectorError>>,
+{
+    futures::future::try_join_all(plans.into_iter().map(|(plan, cfg)| {
+        let (fetch, hash) = (&fetch, &hash);
+        async move {
+            match plan {
+                FetchPlan::Deferred(source, modality_index, key) => Ok((
+                    RawMediaInput::Deferred {
+                        source,
+                        cfg,
+                        modality_index,
+                    },
+                    key,
+                )),
+                FetchPlan::Fetch(source, uuid_key) => {
+                    let raw = fetch(source).await?;
+                    let key =
+                        uuid_key.unwrap_or_else(|| format!("content:{}", hash(&raw.bytes, &cfg)));
+                    Ok((RawMediaInput::Fetched(raw, cfg), key))
+                }
             }
         }
-        Ok(fetched)
-    }
-}
-
-/// Classify a URL string into `MediaSource::DataUrl` vs `MediaSource::Url`
-/// using the same rule as `AsyncMultiModalTracker`.
-fn media_url_source(url: Arc<String>) -> MediaSource {
-    match FetchSourceKind::of_url(&url) {
-        FetchSourceKind::DataUrl => MediaSource::DataUrl(url),
-        _ => MediaSource::Url(url),
-    }
-}
-
-/// Reject an image `max_long_side_pixel` that is zero or not aligned to
-/// `llm_multimodal::media::MAX_LONG_SIDE_PIXEL_FACTOR`.
-fn validate_image_max_long_side_pixel(value: Option<u32>) -> Result<()> {
-    let Some(value) = value else {
-        return Ok(());
-    };
-    let factor = llm_multimodal::media::MAX_LONG_SIDE_PIXEL_FACTOR;
-    if value == 0 || !value.is_multiple_of(factor) {
-        return Err(MediaConnectorError::InvalidMaxLongSidePixel { value, factor }.into());
-    }
-    Ok(())
+    }))
+    .await
 }
 
 /// Build and validate a [`VideoFetchConfig`] matching `llm_multimodal::tracker`.
-fn build_video_fetch_config(
+fn video_fetch_config(
     fps: Option<f64>,
     max_long_side_pixel: Option<u32>,
     policy: Option<(FrameSampling, Option<f64>)>,
 ) -> Result<VideoFetchConfig> {
-    use llm_multimodal::tracker::{
-        MAX_SAMPLE_FPS, MAX_VIDEO_LONG_SIDE, MIN_SAMPLE_FPS, MIN_VIDEO_LONG_SIDE,
-        VIDEO_LONG_SIDE_FACTOR,
-    };
+    use llm_multimodal::tracker::{MAX_SAMPLE_FPS, MIN_SAMPLE_FPS};
 
-    let (sampling, default_sample_fps) = match policy {
-        Some((sampling, default_fps)) => (sampling, default_fps),
-        None => (FrameSampling::default(), None),
-    };
+    let (sampling, default_fps) = policy.unwrap_or_default();
     let mut cfg = VideoFetchConfig {
         sampling,
+        max_long_side_pixel,
         ..VideoFetchConfig::default()
     };
-    let validate_fps = |value: f64| -> Result<f64> {
+    if let Some(value) = fps.or(default_fps) {
         if !value.is_finite() || !(MIN_SAMPLE_FPS..=MAX_SAMPLE_FPS).contains(&value) {
             return Err(MediaConnectorError::InvalidSampleFps {
                 value,
@@ -1796,26 +1649,7 @@ fn build_video_fetch_config(
             }
             .into());
         }
-        Ok(value)
-    };
-    if let Some(fps) = fps {
-        cfg.sample_fps = validate_fps(fps)?;
-    } else if let Some(default) = default_sample_fps {
-        cfg.sample_fps = validate_fps(default)?;
-    }
-    if let Some(cap) = max_long_side_pixel {
-        if !(MIN_VIDEO_LONG_SIDE..=MAX_VIDEO_LONG_SIDE).contains(&cap)
-            || !cap.is_multiple_of(VIDEO_LONG_SIDE_FACTOR)
-        {
-            return Err(MediaConnectorError::InvalidVideoLongSideCap {
-                value: cap,
-                factor: VIDEO_LONG_SIDE_FACTOR,
-                min: MIN_VIDEO_LONG_SIDE,
-                max: MAX_VIDEO_LONG_SIDE,
-            }
-            .into());
-        }
-        cfg.max_long_side_pixel = Some(cap);
+        cfg.sample_fps = value;
     }
     Ok(cfg)
 }
