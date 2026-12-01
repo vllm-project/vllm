@@ -383,7 +383,7 @@ vllm serve vllm-sr/d3
 - `/v1/decisions` reads the same prompts, text only. A choice option is
   written as its value's JSON text, followed by `: description` when one is
   given. A score level is written as its label only; its description is not
-  shown to the model. `joint` returns 400.
+  shown to the model, and duplicate labels return 400. `joint` returns 400.
 
 ### Liquid d1
 

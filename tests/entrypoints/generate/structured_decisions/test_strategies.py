@@ -1017,6 +1017,25 @@ async def test_d3_answers_openai_decisions(d3):
 
 
 @pytest.mark.asyncio
+async def test_d3_rejects_duplicate_score_levels(d3):
+    """D3 writes score levels by name only, so equal names are ambiguous."""
+    serving, engine, _ = d3
+    create = OpenAIServingDecisions(serving.models, serving.strategy).create_decisions
+    levels = [{"label": "Priority", "description": d} for d in ("low", "high")]
+    response = await create(
+        DecisionRequest(
+            model=D3_REQUEST["model"],
+            input="x",
+            questions=[{"type": "score", "instructions": "x", "levels": levels}],
+        )
+    )
+    assert isinstance(response, ErrorResponse)
+    assert response.error.code == 400
+    assert "distinct names" in response.error.message
+    engine.encode.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_d3_rejects_instructions(d3):
     serving, engine, _ = d3
     response = await serving.create_decision(
