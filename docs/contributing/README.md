@@ -166,7 +166,8 @@ pytest -s -v tests/test_logger.py
 
 !!! tip "Install python3-dev if Python.h is missing"
     If any of the above commands fails with `Python.h: No such file or directory`, install
-    `python3-dev` with `sudo apt install python3-dev`.
+    `python3-dev` with `sudo apt install python3-dev`, or on openSUSE `python3-devel`
+    with `sudo zypper install python3-devel`.
 
 !!! warning "Warnings"
     Currently, only `vllm/` and `tests/` are checked by `mypy`.
