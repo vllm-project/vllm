@@ -796,6 +796,50 @@ def _serving() -> OpenAIServingCompletion:
     return serving
 
 
+def test_echo_falls_back_without_backend_decoder():
+    tokenizer = Mock(spec=["backend_tokenizer", "decode", "all_special_ids", "is_fast"])
+    tokenizer.backend_tokenizer = object()
+    tokenizer.all_special_ids = []
+    tokenizer.is_fast = False
+    tokenizer.decode.side_effect = lambda ids: {3: "é", 4: "x"}[ids[0]]
+    # The tokenizer normalizes the input; the logprob already carries its text.
+    ids = [3, 4]
+    rows = [{i: Logprob(-1, decoded_token=t)} for i, t in zip(ids, ["é", "x"])]
+    offsets = _get_prompt_text_offsets(tokenizer, ids, "Éx", prompt_logprobs=rows)
+    assert offsets is None
+    result = _serving()._create_completion_logprobs(
+        ids,
+        rows,
+        0,
+        tokenizer,
+        prompt_text_offsets=offsets,
+        prompt_text_boundary=(2, 2),
+    )
+    assert result.tokens == ["é", "x"]
+    assert result.text_offset == [0, 1]
+
+
+@pytest.mark.parametrize("missing", ["decoder", "decode_batch", "id_to_token"])
+def test_hf_echo_reuses_source_spans_with_partial_backend(missing):
+    tokenizer = get_cached_tokenizer(_normalized_tokenizer())
+    backend = tokenizer.backend_tokenizer
+    if missing == "id_to_token":
+        backend.decoder = decoders.ByteLevel()
+    text = " é x"
+    encoding = tokenizer(text, add_special_tokens=False, return_offsets_mapping=True)
+    ids = encoding["input_ids"]
+    prompt = tokens_input(ids, prompt=text)
+    prompt["prompt_token_offsets"] = encoding["offset_mapping"]
+    partial = Mock(
+        wraps=backend, decoder=backend.decoder, post_processor=backend.post_processor
+    )
+    delattr(partial, missing)
+    tokenizer._tokenizer = partial
+    assert _get_prompt_text_offsets(
+        tokenizer, ids, text, prompt_input=prompt, source_text=text
+    ) == [1, 3, 4]
+
+
 @pytest.mark.parametrize("metadata", ["registered", "mask", "spans", "none"])
 def test_custom_decode_fallback_reuses_reported_tokens(metadata):
     backend = Tokenizer(models.BPE({"x": 0, "</s>": 1}, []))
