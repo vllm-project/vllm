@@ -8,8 +8,10 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from vllm import envs
 from vllm.models.kimi_k3.amd import linear
 from vllm.models.kimi_k3.amd.linear import KimiLinearModel
+from vllm.models.kimi_k3.amd.ops import attn_res as attn_res_ops
 from vllm.models.kimi_k3.amd.ops.attn_res import attn_res
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
@@ -279,6 +281,78 @@ def test_amd_attn_res_fp8_preserves_prefix_and_quantized_output(
         code_delta = (ordinal(output) - ordinal(ref_output)).abs()
         assert code_delta.max().item() <= 1
         assert (code_delta != 0).float().mean().item() < 1e-4
+    torch.testing.assert_close(prefix, ref_prefix, atol=0, rtol=0)
+    torch.testing.assert_close(blocks, ref_blocks, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(
+    not attn_res_ops._USE_GLUON or envs.VLLM_BATCH_INVARIANT,
+    reason="Gluon decode kernels are not enabled",
+)
+@pytest.mark.parametrize(
+    "num_tokens,num_blocks,has_delta,write_block,apply_output_norm",
+    [
+        (5, 1, True, True, True),
+        (64, 1, False, True, True),
+        (9, 4, True, True, True),
+        (17, 5, True, True, True),
+        (9, 6, True, True, True),
+        (9, 7, False, False, True),
+        (255, 8, True, False, False),
+    ],
+)
+def test_amd_attn_res_gluon_decode_matches_triton(
+    monkeypatch,
+    num_tokens,
+    num_blocks,
+    has_delta,
+    write_block,
+    apply_output_norm,
+):
+    torch.manual_seed(7)
+    hidden_size = 7168
+    prefix = _randn_with_row_padding(num_tokens, hidden_size, padding=7)
+    delta = (
+        _randn_with_row_padding(num_tokens, hidden_size, padding=11)
+        if has_delta
+        else None
+    )
+    blocks = _randn_with_row_padding(num_tokens, 9, hidden_size, padding=13)
+    norm = 1 + torch.randn(hidden_size, device="cuda", dtype=torch.bfloat16) * 0.1
+    score = torch.randn_like(norm) / hidden_size**0.5
+    out_norm = 1 + torch.randn_like(norm) * 0.1 if apply_output_norm else None
+    ref_prefix, ref_blocks = prefix.clone(), blocks.clone()
+    args = (norm, score, out_norm, num_blocks, num_blocks if write_block else -1)
+    eps = (1e-5, 1e-5 if apply_output_norm else 0.0)
+
+    launched = []
+    for name in (
+        "_attn_res_kernel",
+        "_attn_res_decode_gluon_kernel",
+        "_attn_res_nb1_gluon_kernel",
+    ):
+        kernel = getattr(attn_res_ops, name)
+
+        def run(*a, _run=kernel.run, _name=name, **kw):
+            launched.append(_name)
+            return _run(*a, **kw)
+
+        monkeypatch.setattr(kernel, "run", run)
+
+    output = attn_res(prefix, delta, blocks, *args, *eps)
+    expected_kernel = (
+        "_attn_res_nb1_gluon_kernel"
+        if num_blocks == 1
+        else "_attn_res_decode_gluon_kernel"
+    )
+    assert launched == [expected_kernel]
+
+    launched.clear()
+    monkeypatch.setattr(attn_res_ops, "_USE_GLUON", False)
+    reference = attn_res(ref_prefix, delta, ref_blocks, *args, *eps)
+    assert launched == ["_attn_res_kernel"]
+
+    torch.testing.assert_close(output, reference, atol=8e-2, rtol=3e-2)
     torch.testing.assert_close(prefix, ref_prefix, atol=0, rtol=0)
     torch.testing.assert_close(blocks, ref_blocks, atol=0, rtol=0)
 
