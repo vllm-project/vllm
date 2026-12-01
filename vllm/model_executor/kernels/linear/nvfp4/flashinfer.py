@@ -132,12 +132,39 @@ class FlashInferCuteDslNvFp4LinearKernel(NvFp4LinearKernel):
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         # cutedsl uses the same swizzled + padded layout as cutlass.
+        weight_data = layer.weight.data
+        scale_data = layer.weight_scale.data
+        if (
+            getattr(layer, "_interleave_gate_up_16", False)
+            and weight_data.shape[0] % 128 == 0
+            and (weight_data.shape[1] * 2) % 128 == 0
+        ):
+            assert (
+                scale_data.ndim == 2 and scale_data.shape[0] == weight_data.shape[0]
+            ), (
+                f"Expected unswizzled 2D weight_scale matching weight rows, "
+                f"got weight={tuple(weight_data.shape)} scale={tuple(scale_data.shape)}"
+            )
+            from vllm.logger import init_logger
+            from vllm.model_executor.layers.fusion.gelu_nvfp4_gemm_cute_dsl import (
+                interleave_gate_up_nvfp4_weights,
+                warmup_gelu_nvfp4_gemm,
+            )
+
+            weight_data, scale_data = interleave_gate_up_nvfp4_weights(
+                weight_data, scale_data
+            )
+            layer._gate_up_interleaved_16 = True
+            warmup_gelu_nvfp4_gemm(weight_data.device.index or 0)
+            init_logger(__name__).info_once(
+                "Enabled SM100 CuTe DSL fused gate_up + GeGLU + NVFP4 epilogue."
+            )
         replace_parameter(
             layer,
             "weight_scale",
-            swizzle_blockscale(layer.weight_scale.data),
+            swizzle_blockscale(scale_data),
         )
-        padded_weight, _ = pad_nvfp4_weight_for_cutlass(layer.weight.data)
+        padded_weight, _ = pad_nvfp4_weight_for_cutlass(weight_data)
         replace_parameter(layer, "weight", padded_weight)
 
     def apply_weights(

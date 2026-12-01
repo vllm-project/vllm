@@ -1135,15 +1135,15 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         )
 
     def _resolve_cache_dtype(self) -> str:
-        cache_dtype = self.cache_config.cache_dtype
-        if cache_dtype != "auto":
-            return cache_dtype
-
         layer_cache_dtype = get_kv_cache_dtype_from_layers(
             self.vllm_config, self.layer_names
         )
         if layer_cache_dtype is not None and layer_cache_dtype != "auto":
             return layer_cache_dtype
+
+        cache_dtype = self.cache_config.cache_dtype
+        if cache_dtype != "auto":
+            return cache_dtype
 
         raise ValueError(
             "FlashInfer requires a resolved KV cache dtype for quantized "

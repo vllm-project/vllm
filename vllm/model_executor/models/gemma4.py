@@ -26,6 +26,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from vllm._custom_ops import scaled_fp4_quant
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, VllmConfig
 from vllm.config.utils import getattr_iter
@@ -38,6 +39,7 @@ from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import get_act_and_mul_fn
 from vllm.model_executor.layers.attention import Attention
+from vllm.model_executor.layers.attention.attention import _encode_layer_name
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEFactory,
     GateLinear,
@@ -47,6 +49,17 @@ from vllm.model_executor.layers.fused_moe.router.base_router import (
     get_moe_padding_mask,
 )
 from vllm.model_executor.layers.fusion.fused_act_quant import maybe_fused_act_quant
+from vllm.model_executor.layers.fusion.gelu_nvfp4_gemm_cute_dsl import (
+    is_fused_gate_up_gelu_nvfp4_supported,
+)
+from vllm.model_executor.layers.fusion.gemma4_qkv_fusion import (
+    is_gemma4_qkv_fusion_supported,
+)
+from vllm.model_executor.layers.fusion.quant_activation import (
+    QuantizedActivation,
+    as_quantized_activation,
+    get_input_quant_key,
+)
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -57,6 +70,7 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
+from vllm.model_executor.layers.quantization.utils.quant_utils import kNvfp4Dynamic
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
@@ -65,6 +79,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.triton_utils import tl, triton
+from vllm.utils.math_utils import round_up
 from vllm.v1.attention.backends.utils import KVSharingFastPrefillMetadata
 
 from .interfaces import (
@@ -99,6 +114,7 @@ def _gemma4_layer_weights_mapper(config) -> WeightsMapper:
     """
     num_layers = config.num_hidden_layers
     first_kv_shared = num_layers - getattr(config, "num_kv_shared_layers", 0)
+    tp_size = get_tensor_model_parallel_world_size()
     k_eq_v_layers = (
         {
             i
@@ -109,19 +125,25 @@ def _gemma4_layer_weights_mapper(config) -> WeightsMapper:
         else set()
     )
     qkv_shards: tuple[tuple[str, ShardIds], ...] = (("q", "q"), ("k", "k"), ("v", "v"))
-    k_eq_v_shards: tuple[tuple[str, ShardIds], ...] = (("q", "q"), ("k", ["k", "v"]))
     stacked: dict[str, tuple[str, ShardIds]] = {
         ".mlp.gate_proj.": (".mlp.gate_up_proj.", 0),
         ".mlp.up_proj.": (".mlp.gate_up_proj.", 1),
     }
-    stacked |= {
-        f"layers.{i}.self_attn.{shard}_proj.": (
-            f"layers.{i}.self_attn.qkv_proj.",
-            shard_id,
-        )
-        for i in range(first_kv_shared)
-        for shard, shard_id in (k_eq_v_shards if i in k_eq_v_layers else qkv_shards)
-    }
+    for i in range(first_kv_shared):
+        if i in k_eq_v_layers:
+            num_kv_heads = config.per_layer_config[i].num_key_value_heads
+            shards: tuple[tuple[str, ShardIds], ...] = (
+                (("q", 0), ("k", 1))
+                if num_kv_heads >= tp_size
+                else (("q", "q"), ("k", ["k", "v"]))
+            )
+        else:
+            shards = qkv_shards
+        for shard, shard_id in shards:
+            stacked[f"layers.{i}.self_attn.{shard}_proj."] = (
+                f"layers.{i}.self_attn.qkv_proj.",
+                shard_id,
+            )
     return WeightsMapper(
         orig_to_new_substr={
             f"layers.{i}.self_attn.{name}.": None
@@ -297,7 +319,71 @@ class Gemma4MLP(nn.Module):
         )
         self.act_fn = get_act_and_mul_fn(hidden_activation)
 
+        from vllm.model_executor.kernels.linear.nvfp4.flashinfer import (
+            FlashInferCuteDslNvFp4LinearKernel,
+        )
+
+        gate_up_kernel = getattr(
+            getattr(self.gate_up_proj, "quant_method", None), "kernel", None
+        )
+        if (
+            hidden_activation == "gelu_pytorch_tanh"
+            and is_fused_gate_up_gelu_nvfp4_supported()
+            and isinstance(gate_up_kernel, FlashInferCuteDslNvFp4LinearKernel)
+            and get_input_quant_key(self.down_proj) == kNvfp4Dynamic
+            and self.gate_up_proj.output_size_per_partition % 128 == 0
+            and self.gate_up_proj.input_size_per_partition % 128 == 0
+        ):
+            self.gate_up_proj._interleave_gate_up_16 = True
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if getattr(self.gate_up_proj, "_gate_up_interleaved_16", False):
+            qa_in = as_quantized_activation(x, kNvfp4Dynamic)
+            if qa_in is not None:
+                x_fp4 = qa_in.data.reshape(-1, qa_in.data.shape[-1])
+                x_sf = qa_in.scale
+                orig_dtype = qa_in.orig_dtype
+                orig_shape = qa_in.orig_shape
+            else:
+                orig_dtype = x.dtype
+                orig_shape = x.shape
+                x_fp4, x_sf = scaled_fp4_quant(
+                    x,
+                    self.gate_up_proj.input_global_scale_inv,
+                    is_sf_swizzled_layout=True,
+                    backend="flashinfer-cutedsl",
+                )
+                x_fp4 = x_fp4.reshape(-1, x_fp4.shape[-1])
+            d = self.gate_up_proj.output_size_per_partition // 2
+            num_tokens = x_fp4.shape[0]
+            packed = torch.empty(
+                (num_tokens, d // 2), dtype=torch.uint8, device=x_fp4.device
+            )
+            sf = torch.empty(
+                (round_up(num_tokens, 128), d // 16),
+                dtype=current_platform.fp8_dtype(),
+                device=x_fp4.device,
+            )
+            torch.ops.vllm.gemma4_gate_up_gelu_nvfp4(
+                packed,
+                sf,
+                x_fp4,
+                x_sf,
+                self.gate_up_proj.weight,
+                self.gate_up_proj.weight_scale,
+                self.gate_up_proj.alpha,
+                self.down_proj.input_global_scale_inv,
+            )
+            out_shape = (*orig_shape[:-1], d)
+            qa_out = QuantizedActivation(
+                data=packed.view(*orig_shape[:-1], d // 2),
+                scale=sf,
+                orig_dtype=orig_dtype,
+                orig_shape=out_shape,
+                quant_key=kNvfp4Dynamic,
+            )
+            out, _ = self.down_proj(qa_out)
+            return out
         gate_up, _ = self.gate_up_proj(x)
         x = maybe_fused_act_quant(self.act_fn, gate_up, self.down_proj)
         x, _ = self.down_proj(x)
@@ -429,6 +515,11 @@ class Gemma4Attention(nn.Module):
             num_kv_shared_layers > 0 and layer_idx >= first_kv_shared_layer_idx
         )
         self.is_sliding = layer_type == "sliding_attention"
+        self.is_k_eq_v = (
+            attention_k_eq_v
+            and not self.is_sliding
+            and self.total_num_kv_heads >= tp_size
+        )
 
         if self.is_kv_shared_layer:
             # K/V come from the target layer's cache, so like HF this layer
@@ -441,21 +532,33 @@ class Gemma4Attention(nn.Module):
                 prefix=f"{prefix}.q_proj",
             )
         else:
-            # QKVParallelLinear handles GQA correctly for all layer types.
-            # k_eq_v layers load K weights into both K and V slots via
-            # hf_to_vllm_mapper — no structural difference needed.
-            self.qkv_proj = QKVParallelLinear(
-                hidden_size,
-                self.head_dim,
-                self.total_num_heads,
-                self.total_num_kv_heads,
-                bias=config.attention_bias,
-                quant_config=quant_config,
-                prefix=f"{prefix}.qkv_proj",
-            )
-            if attention_k_eq_v and not self.is_sliding:
-                # k_proj LoRA must be applied to the V slice
-                self.qkv_proj.lora_packed_modules = ["q_proj", "k_proj", "k_proj"]
+            if self.is_k_eq_v:
+                # k_eq_v full-attention layers share k_proj for K and V; avoid
+                # duplicating k_proj weights and GEMM compute.
+                self.qkv_proj = MergedColumnParallelLinear(
+                    hidden_size,
+                    [
+                        self.total_num_heads * self.head_dim,
+                        self.total_num_kv_heads * self.head_dim,
+                    ],
+                    bias=config.attention_bias,
+                    quant_config=quant_config,
+                    prefix=f"{prefix}.qkv_proj",
+                )
+                self.qkv_proj.lora_packed_modules = ["q_proj", "k_proj"]
+            else:
+                self.qkv_proj = QKVParallelLinear(
+                    hidden_size,
+                    self.head_dim,
+                    self.total_num_heads,
+                    self.total_num_kv_heads,
+                    bias=config.attention_bias,
+                    quant_config=quant_config,
+                    prefix=f"{prefix}.qkv_proj",
+                )
+                if attention_k_eq_v and not self.is_sliding:
+                    # k_proj LoRA must be applied to the V slice when TP > num_kv_heads
+                    self.qkv_proj.lora_packed_modules = ["q_proj", "k_proj", "k_proj"]
             self.k_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
             # V norm: no learnable scale (pure normalization only)
             self.v_norm = RMSNorm(
@@ -541,6 +644,21 @@ class Gemma4Attention(nn.Module):
             mm_prefix_clamp_sliding_window=self.is_sliding,
             prefix=f"{prefix}.attn",
         )
+        self._rope_angles = getattr(self.rotary_emb, "rope_angles", self.head_dim // 2)
+        self._use_fused_qkv = not self.is_kv_shared_layer and (
+            is_gemma4_qkv_fusion_supported(
+                self.head_dim,
+                self.attn.kv_cache_dtype,
+                self.rotary_emb.is_neox_style,
+            )
+        )
+        self._q_out_fp8 = (
+            self._use_fused_qkv
+            and current_platform.is_device_capability_family(100)
+            and self.attn.kv_cache_dtype in ("fp8", "fp8_e4m3")
+            and getattr(self.attn.impl, "supports_quant_query_input", False)
+        )
+        self._encoded_attn_layer_name = _encode_layer_name(self.attn.layer_name)
 
     def forward(
         self,
@@ -557,24 +675,63 @@ class Gemma4Attention(nn.Module):
             q, _ = self.rotary_emb(positions, q, None)
             attn_output = self.attn(q, None, None)
         else:
-            # For k_eq_v, K weights are loaded into both K and V slots of
-            # qkv_proj, so V == K automatically.
             qkv, _ = self.qkv_proj(hidden_states)
-            q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+            if (
+                self._use_fused_qkv
+                and qkv.dtype == torch.bfloat16
+                and qkv.is_contiguous()
+            ):
+                q_dtype = current_platform.fp8_dtype() if self._q_out_fp8 else qkv.dtype
+                q_out = torch.empty(
+                    (qkv.shape[0], self.num_heads, self.head_dim),
+                    dtype=q_dtype,
+                    device=qkv.device,
+                )
+                kv_dep = torch.ops.vllm.gemma4_qkv_norm_rope_kv_scatter(
+                    q_out,
+                    qkv,
+                    positions,
+                    self.rotary_emb.cos_sin_cache,
+                    self.q_norm.weight,
+                    self.k_norm.weight,
+                    self._encoded_attn_layer_name,
+                    self.num_heads,
+                    self.num_kv_heads,
+                    self.head_dim,
+                    self._rope_angles,
+                    self.is_k_eq_v,
+                    self._q_out_fp8,
+                    self.q_norm.variance_epsilon,
+                )
+                attn_output = self.attn(
+                    q_out,
+                    None,
+                    None,
+                    output_dtype=hidden_states.dtype,
+                    kv_cache_dummy_dep=kv_dep,
+                )
+            else:
+                if self.is_k_eq_v:
+                    q, k = qkv.split([self.q_size, self.kv_size], dim=-1)
+                    v = k
+                else:
+                    q, k, v = qkv.split(
+                        [self.q_size, self.kv_size, self.kv_size], dim=-1
+                    )
 
-            q = q.unflatten(-1, (self.num_heads, self.head_dim))
-            q = self.q_norm(q)
-            q = q.flatten(-2, -1)
+                q = q.unflatten(-1, (self.num_heads, self.head_dim))
+                q = self.q_norm(q)
+                q = q.flatten(-2, -1)
 
-            k = k.unflatten(-1, (self.num_kv_heads, self.head_dim))
-            k = self.k_norm(k)
-            k = k.flatten(-2, -1)
-            q, k = self.rotary_emb(positions, q, k)
+                k = k.unflatten(-1, (self.num_kv_heads, self.head_dim))
+                k = self.k_norm(k)
+                k = k.flatten(-2, -1)
+                q, k = self.rotary_emb(positions, q, k)
 
-            v = v.unflatten(-1, (self.num_kv_heads, self.head_dim))
-            v = self.v_norm(v)
-            v = v.flatten(-2, -1)
-            attn_output = self.attn(q, k, v)
+                v = v.unflatten(-1, (self.num_kv_heads, self.head_dim))
+                v = self.v_norm(v)
+                v = v.flatten(-2, -1)
+                attn_output = self.attn(q, k, v)
 
         output, _ = self.o_proj(attn_output)
 

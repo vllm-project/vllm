@@ -1,0 +1,612 @@
+// SPDX-License-Identifier: Apache-2.0
+// Vectorized Blackwell (SM100+) CUDA kernel fusing Gemma 4 QKV post-projection:
+//   - Q: RMSNorm (with q_norm_w) + NeoX proportional partial RoPE + FP8 E4M3 (or BF16) store
+//   - K: RMSNorm (with k_norm_w) + NeoX proportional partial RoPE + FP8 E4M3 paged KV scatter
+//   - V: RMSNorm (weightless) + FP8 E4M3 paged KV scatter
+//
+// On full-attention k_eq_v layers (attention_k_eq_v=True), qkv_proj omits the duplicate
+// k_proj slice ([T, (H_q + H_kv) * D] instead of [T, (H_q + 2*H_kv) * D]); one warp per
+// KV head loads the raw vector once, computes rsqrt once, writes FP8 V, then applies
+// k_norm_w + partial RoPE and writes FP8 K.
+//
+// Also supports optional scratch K/V output (FP8 E4M3) for tree-tail tokens
+// in [tree_token_start, tree_token_end), matching the paged FP8 KV cache bit-for-bit.
+
+#include <cuda_bf16.h>
+#include <cuda_fp8.h>
+#include <cuda_runtime.h>
+#include <stdint.h>
+
+namespace {
+
+__device__ __forceinline__ float warp_reduce_sum(float val) {
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        val += __shfl_xor_sync(0xffffffffu, val, offset);
+    }
+    return val;
+}
+
+__device__ __forceinline__ uint32_t pack_fp8x4(float a, float b, float c, float d) {
+    uint32_t r0 = static_cast<uint32_t>(__nv_cvt_float_to_fp8(a, __NV_SATFINITE, __NV_E4M3));
+    uint32_t r1 = static_cast<uint32_t>(__nv_cvt_float_to_fp8(b, __NV_SATFINITE, __NV_E4M3));
+    uint32_t r2 = static_cast<uint32_t>(__nv_cvt_float_to_fp8(c, __NV_SATFINITE, __NV_E4M3));
+    uint32_t r3 = static_cast<uint32_t>(__nv_cvt_float_to_fp8(d, __NV_SATFINITE, __NV_E4M3));
+    return r0 | (r1 << 8) | (r2 << 16) | (r3 << 24);
+}
+
+template <int HEAD_DIM, bool K_EQ_V, bool Q_OUT_FP8, bool COS_SIN_FP32>
+__global__ void gemma4_qkv_norm_rope_kv_scatter_kernel(
+    const __nv_bfloat16* __restrict__ qkv_ptr,
+    const int64_t* __restrict__ positions_ptr,
+    const void* __restrict__ cos_sin_ptr,
+    const __nv_bfloat16* __restrict__ q_norm_w_ptr,
+    const __nv_bfloat16* __restrict__ k_norm_w_ptr,
+    const int64_t* __restrict__ slot_mapping_ptr,
+    const float* __restrict__ q_scale_ptr,
+    const float* __restrict__ k_scale_ptr,
+    const float* __restrict__ v_scale_ptr,
+    void* __restrict__ q_out_ptr,
+    uint8_t* __restrict__ kv_cache_ptr,
+    uint8_t* __restrict__ k_scratch_ptr,
+    uint8_t* __restrict__ v_scratch_ptr,
+    int64_t num_tokens,
+    int64_t num_slot_tokens,
+    int64_t tree_token_start,
+    int64_t tree_token_end,
+    int num_q_heads,
+    int num_kv_heads,
+    int rope_angles,
+    int block_size,
+    int64_t kv_stride_block,
+    int64_t kv_stride_head,
+    int64_t kv_stride_tok,
+    float eps) {
+    // 1 warp (32 lanes) per head; 4 warps per CTA.
+    // HEAD_DIM is 256 (P=4 pairs/lane) or 512 (P=8 pairs/lane).
+    constexpr int HALF = HEAD_DIM / 2;
+    constexpr int P = HALF / 32;  // 4 for D=256, 8 for D=512
+
+    const int lane = static_cast<int>(threadIdx.x);
+    const int head_global = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.y)
+                          + static_cast<int>(threadIdx.y);
+    const int64_t tok = static_cast<int64_t>(blockIdx.y);
+
+    const int total_work_heads = K_EQ_V ? (num_q_heads + num_kv_heads)
+                                        : (num_q_heads + 2 * num_kv_heads);
+    if (tok >= num_tokens || head_global >= total_work_heads) {
+        return;
+    }
+
+    const int64_t qkv_stride = static_cast<int64_t>(total_work_heads) * HEAD_DIM;
+    const __nv_bfloat16* head_src = qkv_ptr + tok * qkv_stride
+                                  + static_cast<int64_t>(head_global) * HEAD_DIM;
+
+    const int col_base = lane * P;
+    float x0[P];
+    float x1[P];
+    float sum_sq = 0.0f;
+
+    // Vectorized load of [col_base .. col_base + P) and [HALF + col_base .. HALF + col_base + P).
+    if constexpr (P == 4) {
+        const uint2 v0 = *reinterpret_cast<const uint2*>(head_src + col_base);
+        const uint2 v1 = *reinterpret_cast<const uint2*>(head_src + HALF + col_base);
+        const uint32_t r0[2] = {v0.x, v0.y};
+        const uint32_t r1[2] = {v1.x, v1.y};
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&r0[i]));
+            float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&r1[i]));
+            x0[2 * i] = f0.x;
+            x0[2 * i + 1] = f0.y;
+            x1[2 * i] = f1.x;
+            x1[2 * i + 1] = f1.y;
+            sum_sq += f0.x * f0.x + f0.y * f0.y + f1.x * f1.x + f1.y * f1.y;
+        }
+    } else {
+        const uint4 v0 = *reinterpret_cast<const uint4*>(head_src + col_base);
+        const uint4 v1 = *reinterpret_cast<const uint4*>(head_src + HALF + col_base);
+        const uint32_t r0[4] = {v0.x, v0.y, v0.z, v0.w};
+        const uint32_t r1[4] = {v1.x, v1.y, v1.z, v1.w};
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&r0[i]));
+            float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&r1[i]));
+            x0[2 * i] = f0.x;
+            x0[2 * i + 1] = f0.y;
+            x1[2 * i] = f1.x;
+            x1[2 * i + 1] = f1.y;
+            sum_sq += f0.x * f0.x + f0.y * f0.y + f1.x * f1.x + f1.y * f1.y;
+        }
+    }
+
+    sum_sq = warp_reduce_sum(sum_sq);
+    const float inv_rms = rsqrtf(sum_sq * (1.0f / static_cast<float>(HEAD_DIM)) + eps);
+
+    // Helper lambda to load cos/sin for this lane if col_base < rope_angles.
+    auto load_cos_sin = [&](int64_t pos, float cos_v[P], float sin_v[P]) {
+        if constexpr (COS_SIN_FP32) {
+            const float* cs = reinterpret_cast<const float*>(cos_sin_ptr) + pos * HEAD_DIM;
+#pragma unroll
+            for (int p = 0; p < P; ++p) {
+                cos_v[p] = __ldg(cs + col_base + p);
+                sin_v[p] = __ldg(cs + HALF + col_base + p);
+            }
+        } else {
+            const __nv_bfloat16* cs =
+                reinterpret_cast<const __nv_bfloat16*>(cos_sin_ptr) + pos * HEAD_DIM;
+#pragma unroll
+            for (int p = 0; p < P; ++p) {
+                cos_v[p] = __bfloat162float(__ldg(cs + col_base + p));
+                sin_v[p] = __bfloat162float(__ldg(cs + HALF + col_base + p));
+            }
+        }
+    };
+
+    auto load_weight = [&](const __nv_bfloat16* w_ptr, float w0[P], float w1[P]) {
+        if constexpr (P == 4) {
+            const uint2 u0 = *reinterpret_cast<const uint2*>(w_ptr + col_base);
+            const uint2 u1 = *reinterpret_cast<const uint2*>(w_ptr + HALF + col_base);
+            const uint32_t r0[2] = {u0.x, u0.y};
+            const uint32_t r1[2] = {u1.x, u1.y};
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&r0[i]));
+                float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&r1[i]));
+                w0[2 * i] = f0.x; w0[2 * i + 1] = f0.y;
+                w1[2 * i] = f1.x; w1[2 * i + 1] = f1.y;
+            }
+        } else {
+            const uint4 u0 = *reinterpret_cast<const uint4*>(w_ptr + col_base);
+            const uint4 u1 = *reinterpret_cast<const uint4*>(w_ptr + HALF + col_base);
+            const uint32_t r0[4] = {u0.x, u0.y, u0.z, u0.w};
+            const uint32_t r1[4] = {u1.x, u1.y, u1.z, u1.w};
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&r0[i]));
+                float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&r1[i]));
+                w0[2 * i] = f0.x; w0[2 * i + 1] = f0.y;
+                w1[2 * i] = f1.x; w1[2 * i + 1] = f1.y;
+            }
+        }
+    };
+
+    auto store_fp8_halves = [&](uint8_t* dst, const float y0[P], const float y1[P], float inv_sc) {
+        if constexpr (P == 4) {
+            *reinterpret_cast<uint32_t*>(dst + col_base) =
+                pack_fp8x4(y0[0] * inv_sc, y0[1] * inv_sc, y0[2] * inv_sc, y0[3] * inv_sc);
+            *reinterpret_cast<uint32_t*>(dst + HALF + col_base) =
+                pack_fp8x4(y1[0] * inv_sc, y1[1] * inv_sc, y1[2] * inv_sc, y1[3] * inv_sc);
+        } else {
+            uint32_t a0 = pack_fp8x4(y0[0] * inv_sc, y0[1] * inv_sc, y0[2] * inv_sc, y0[3] * inv_sc);
+            uint32_t a1 = pack_fp8x4(y0[4] * inv_sc, y0[5] * inv_sc, y0[6] * inv_sc, y0[7] * inv_sc);
+            uint32_t b0 = pack_fp8x4(y1[0] * inv_sc, y1[1] * inv_sc, y1[2] * inv_sc, y1[3] * inv_sc);
+            uint32_t b1 = pack_fp8x4(y1[4] * inv_sc, y1[5] * inv_sc, y1[6] * inv_sc, y1[7] * inv_sc);
+            *reinterpret_cast<uint2*>(dst + col_base) = make_uint2(a0, a1);
+            *reinterpret_cast<uint2*>(dst + HALF + col_base) = make_uint2(b0, b1);
+        }
+    };
+
+    auto store_bf16_halves = [&](__nv_bfloat16* dst, const float y0[P], const float y1[P]) {
+        if constexpr (P == 4) {
+            uint2 o0, o1;
+            __nv_bfloat162 p00 = __floats2bfloat162_rn(y0[0], y0[1]);
+            __nv_bfloat162 p01 = __floats2bfloat162_rn(y0[2], y0[3]);
+            __nv_bfloat162 p10 = __floats2bfloat162_rn(y1[0], y1[1]);
+            __nv_bfloat162 p11 = __floats2bfloat162_rn(y1[2], y1[3]);
+            o0.x = *reinterpret_cast<const uint32_t*>(&p00);
+            o0.y = *reinterpret_cast<const uint32_t*>(&p01);
+            o1.x = *reinterpret_cast<const uint32_t*>(&p10);
+            o1.y = *reinterpret_cast<const uint32_t*>(&p11);
+            *reinterpret_cast<uint2*>(dst + col_base) = o0;
+            *reinterpret_cast<uint2*>(dst + HALF + col_base) = o1;
+        } else {
+            uint4 o0, o1;
+            __nv_bfloat162 a0 = __floats2bfloat162_rn(y0[0], y0[1]);
+            __nv_bfloat162 a1 = __floats2bfloat162_rn(y0[2], y0[3]);
+            __nv_bfloat162 a2 = __floats2bfloat162_rn(y0[4], y0[5]);
+            __nv_bfloat162 a3 = __floats2bfloat162_rn(y0[6], y0[7]);
+            __nv_bfloat162 b0 = __floats2bfloat162_rn(y1[0], y1[1]);
+            __nv_bfloat162 b1 = __floats2bfloat162_rn(y1[2], y1[3]);
+            __nv_bfloat162 b2 = __floats2bfloat162_rn(y1[4], y1[5]);
+            __nv_bfloat162 b3 = __floats2bfloat162_rn(y1[6], y1[7]);
+            o0 = make_uint4(
+                *reinterpret_cast<const uint32_t*>(&a0), *reinterpret_cast<const uint32_t*>(&a1),
+                *reinterpret_cast<const uint32_t*>(&a2), *reinterpret_cast<const uint32_t*>(&a3));
+            o1 = make_uint4(
+                *reinterpret_cast<const uint32_t*>(&b0), *reinterpret_cast<const uint32_t*>(&b1),
+                *reinterpret_cast<const uint32_t*>(&b2), *reinterpret_cast<const uint32_t*>(&b3));
+            *reinterpret_cast<uint4*>(dst + col_base) = o0;
+            *reinterpret_cast<uint4*>(dst + HALF + col_base) = o1;
+        }
+    };
+
+    // Case 1: Q head
+    if (head_global < num_q_heads) {
+        float w0[P], w1[P];
+        load_weight(q_norm_w_ptr, w0, w1);
+        float y0[P], y1[P];
+#pragma unroll
+        for (int p = 0; p < P; ++p) {
+            y0[p] = __bfloat162float(__float2bfloat16(x0[p] * inv_rms * w0[p]));
+            y1[p] = __bfloat162float(__float2bfloat16(x1[p] * inv_rms * w1[p]));
+        }
+        if (col_base < rope_angles) {
+            int64_t pos = __ldg(positions_ptr + tok);
+            if (pos < 0) pos = 0;
+            float cos_v[P], sin_v[P];
+            load_cos_sin(pos, cos_v, sin_v);
+#pragma unroll
+            for (int p = 0; p < P; ++p) {
+                if (col_base + p < rope_angles) {
+                    float a = y0[p];
+                    float b = y1[p];
+                    y0[p] = __bfloat162float(__float2bfloat16(a * cos_v[p] - b * sin_v[p]));
+                    y1[p] = __bfloat162float(__float2bfloat16(b * cos_v[p] + a * sin_v[p]));
+                }
+            }
+        }
+        const int64_t q_off = (tok * num_q_heads + head_global) * HEAD_DIM;
+        if constexpr (Q_OUT_FP8) {
+            const float inv_q_scale = 1.0f / __ldg(q_scale_ptr);
+            store_fp8_halves(reinterpret_cast<uint8_t*>(q_out_ptr) + q_off, y0, y1, inv_q_scale);
+        } else {
+            store_bf16_halves(reinterpret_cast<__nv_bfloat16*>(q_out_ptr) + q_off, y0, y1);
+        }
+        return;
+    }
+
+    // KV heads: resolve paged slot if within num_slot_tokens.
+    int64_t slot = -1;
+    if (slot_mapping_ptr != nullptr && tok < num_slot_tokens) {
+        slot = __ldg(slot_mapping_ptr + tok);
+    }
+    const bool write_cache = (slot >= 0 && kv_cache_ptr != nullptr);
+    const bool write_scratch = (
+        k_scratch_ptr != nullptr
+        && v_scratch_ptr != nullptr
+        && tok >= tree_token_start
+        && tok < tree_token_end);
+    if (!write_cache && !write_scratch) {
+        return;
+    }
+
+    // Case 2: k_eq_v KV head (writes BOTH V and K from one load + one rsqrt)
+    if constexpr (K_EQ_V) {
+        const int kv_head = head_global - num_q_heads;
+        float v0[P], v1[P];
+        float v0_bf[P], v1_bf[P];
+#pragma unroll
+        for (int p = 0; p < P; ++p) {
+            v0[p] = x0[p] * inv_rms;
+            v1[p] = x1[p] * inv_rms;
+            v0_bf[p] = __bfloat162float(__float2bfloat16(v0[p]));
+            v1_bf[p] = __bfloat162float(__float2bfloat16(v1[p]));
+        }
+
+        // Compute K: multiply by k_norm_w + partial RoPE
+        float kw0[P], kw1[P];
+        load_weight(k_norm_w_ptr, kw0, kw1);
+        float k0[P], k1[P];
+#pragma unroll
+        for (int p = 0; p < P; ++p) {
+            k0[p] = __bfloat162float(__float2bfloat16(v0[p] * kw0[p]));
+            k1[p] = __bfloat162float(__float2bfloat16(v1[p] * kw1[p]));
+        }
+        if (col_base < rope_angles) {
+            int64_t pos = __ldg(positions_ptr + tok);
+            if (pos < 0) pos = 0;
+            float cos_v[P], sin_v[P];
+            load_cos_sin(pos, cos_v, sin_v);
+#pragma unroll
+            for (int p = 0; p < P; ++p) {
+                if (col_base + p < rope_angles) {
+                    float a = k0[p];
+                    float b = k1[p];
+                    k0[p] = __bfloat162float(__float2bfloat16(a * cos_v[p] - b * sin_v[p]));
+                    k1[p] = __bfloat162float(__float2bfloat16(b * cos_v[p] + a * sin_v[p]));
+                }
+            }
+        }
+
+        const float inv_v_scale = 1.0f / __ldg(v_scale_ptr);
+        const float inv_k_scale = 1.0f / __ldg(k_scale_ptr);
+        if (write_cache) {
+            const int64_t block_idx = slot / block_size;
+            const int64_t block_off = slot - block_idx * block_size;
+            uint8_t* kv_dst = kv_cache_ptr + block_idx * kv_stride_block
+                            + static_cast<int64_t>(kv_head) * kv_stride_head
+                            + block_off * kv_stride_tok;
+            store_fp8_halves(kv_dst + HEAD_DIM, v0_bf, v1_bf, inv_v_scale);
+            store_fp8_halves(kv_dst, k0, k1, inv_k_scale);
+        }
+        if (write_scratch) {
+            const int64_t sc_off = ((tok - tree_token_start) * num_kv_heads + kv_head) * HEAD_DIM;
+            store_fp8_halves(v_scratch_ptr + sc_off, v0_bf, v1_bf, inv_v_scale);
+            store_fp8_halves(k_scratch_ptr + sc_off, k0, k1, inv_k_scale);
+        }
+        return;
+    }
+
+    // Case 3: Separate K or V head (sliding layers)
+    const bool is_k = (head_global < num_q_heads + num_kv_heads);
+    const int kv_head = is_k ? (head_global - num_q_heads)
+                             : (head_global - num_q_heads - num_kv_heads);
+
+    float y0[P], y1[P];
+    if (is_k) {
+        float kw0[P], kw1[P];
+        load_weight(k_norm_w_ptr, kw0, kw1);
+#pragma unroll
+        for (int p = 0; p < P; ++p) {
+            y0[p] = __bfloat162float(__float2bfloat16(x0[p] * inv_rms * kw0[p]));
+            y1[p] = __bfloat162float(__float2bfloat16(x1[p] * inv_rms * kw1[p]));
+        }
+        if (col_base < rope_angles) {
+            int64_t pos = __ldg(positions_ptr + tok);
+            if (pos < 0) pos = 0;
+            float cos_v[P], sin_v[P];
+            load_cos_sin(pos, cos_v, sin_v);
+#pragma unroll
+            for (int p = 0; p < P; ++p) {
+                if (col_base + p < rope_angles) {
+                    float a = y0[p];
+                    float b = y1[p];
+                    y0[p] = __bfloat162float(__float2bfloat16(a * cos_v[p] - b * sin_v[p]));
+                    y1[p] = __bfloat162float(__float2bfloat16(b * cos_v[p] + a * sin_v[p]));
+                }
+            }
+        }
+    } else {
+#pragma unroll
+        for (int p = 0; p < P; ++p) {
+            y0[p] = __bfloat162float(__float2bfloat16(x0[p] * inv_rms));
+            y1[p] = __bfloat162float(__float2bfloat16(x1[p] * inv_rms));
+        }
+    }
+
+    const float inv_scale = 1.0f / __ldg(is_k ? k_scale_ptr : v_scale_ptr);
+    if (write_cache) {
+        const int64_t block_idx = slot / block_size;
+        const int64_t block_off = slot - block_idx * block_size;
+        uint8_t* kv_dst = kv_cache_ptr + block_idx * kv_stride_block
+                        + static_cast<int64_t>(kv_head) * kv_stride_head
+                        + block_off * kv_stride_tok
+                        + (is_k ? 0 : HEAD_DIM);
+        store_fp8_halves(kv_dst, y0, y1, inv_scale);
+    }
+    if (write_scratch) {
+        const int64_t sc_off = ((tok - tree_token_start) * num_kv_heads + kv_head) * HEAD_DIM;
+        store_fp8_halves((is_k ? k_scratch_ptr : v_scratch_ptr) + sc_off, y0, y1, inv_scale);
+    }
+}
+
+template <int HEAD_DIM, bool K_EQ_V, bool Q_OUT_FP8>
+void dispatch_cs(
+    const void* qkv_ptr,
+    const int64_t* positions_ptr,
+    const void* cos_sin_ptr,
+    int cos_sin_is_fp32,
+    const void* q_norm_w_ptr,
+    const void* k_norm_w_ptr,
+    const int64_t* slot_mapping_ptr,
+    const float* q_scale_ptr,
+    const float* k_scale_ptr,
+    const float* v_scale_ptr,
+    void* q_out_ptr,
+    void* kv_cache_ptr,
+    void* k_scratch_ptr,
+    void* v_scratch_ptr,
+    int64_t num_tokens,
+    int64_t num_slot_tokens,
+    int64_t tree_token_start,
+    int64_t tree_token_end,
+    int num_q_heads,
+    int num_kv_heads,
+    int rope_angles,
+    int block_size,
+    int64_t kv_stride_block,
+    int64_t kv_stride_head,
+    int64_t kv_stride_tok,
+    float eps,
+    cudaStream_t stream) {
+    const int total_work_heads = K_EQ_V ? (num_q_heads + num_kv_heads)
+                                        : (num_q_heads + 2 * num_kv_heads);
+    const dim3 block(32, 4, 1);
+    const dim3 grid(static_cast<unsigned int>((total_work_heads + 3) / 4),
+                    static_cast<unsigned int>(num_tokens),
+                    1);
+    if (cos_sin_is_fp32) {
+        gemma4_qkv_norm_rope_kv_scatter_kernel<HEAD_DIM, K_EQ_V, Q_OUT_FP8, true>
+            <<<grid, block, 0, stream>>>(
+                reinterpret_cast<const __nv_bfloat16*>(qkv_ptr),
+                positions_ptr,
+                cos_sin_ptr,
+                reinterpret_cast<const __nv_bfloat16*>(q_norm_w_ptr),
+                reinterpret_cast<const __nv_bfloat16*>(k_norm_w_ptr),
+                slot_mapping_ptr,
+                q_scale_ptr,
+                k_scale_ptr,
+                v_scale_ptr,
+                q_out_ptr,
+                reinterpret_cast<uint8_t*>(kv_cache_ptr),
+                reinterpret_cast<uint8_t*>(k_scratch_ptr),
+                reinterpret_cast<uint8_t*>(v_scratch_ptr),
+                num_tokens,
+                num_slot_tokens,
+                tree_token_start,
+                tree_token_end,
+                num_q_heads,
+                num_kv_heads,
+                rope_angles,
+                block_size,
+                kv_stride_block,
+                kv_stride_head,
+                kv_stride_tok,
+                eps);
+    } else {
+        gemma4_qkv_norm_rope_kv_scatter_kernel<HEAD_DIM, K_EQ_V, Q_OUT_FP8, false>
+            <<<grid, block, 0, stream>>>(
+                reinterpret_cast<const __nv_bfloat16*>(qkv_ptr),
+                positions_ptr,
+                cos_sin_ptr,
+                reinterpret_cast<const __nv_bfloat16*>(q_norm_w_ptr),
+                reinterpret_cast<const __nv_bfloat16*>(k_norm_w_ptr),
+                slot_mapping_ptr,
+                q_scale_ptr,
+                k_scale_ptr,
+                v_scale_ptr,
+                q_out_ptr,
+                reinterpret_cast<uint8_t*>(kv_cache_ptr),
+                reinterpret_cast<uint8_t*>(k_scratch_ptr),
+                reinterpret_cast<uint8_t*>(v_scratch_ptr),
+                num_tokens,
+                num_slot_tokens,
+                tree_token_start,
+                tree_token_end,
+                num_q_heads,
+                num_kv_heads,
+                rope_angles,
+                block_size,
+                kv_stride_block,
+                kv_stride_head,
+                kv_stride_tok,
+                eps);
+    }
+}
+
+}  // namespace
+
+extern "C" int launch_gemma4_qkv_norm_rope_kv_scatter(
+    const void* qkv_ptr,
+    const int64_t* positions_ptr,
+    const void* cos_sin_ptr,
+    int cos_sin_is_fp32,
+    const void* q_norm_w_ptr,
+    const void* k_norm_w_ptr,
+    const int64_t* slot_mapping_ptr,
+    const float* q_scale_ptr,
+    const float* k_scale_ptr,
+    const float* v_scale_ptr,
+    void* q_out_ptr,
+    void* kv_cache_ptr,
+    void* k_scratch_ptr,
+    void* v_scratch_ptr,
+    int64_t num_tokens,
+    int64_t num_slot_tokens,
+    int64_t tree_token_start,
+    int64_t tree_token_end,
+    int num_q_heads,
+    int num_kv_heads,
+    int head_dim,
+    int rope_angles,
+    int k_eq_v,
+    int q_out_fp8,
+    int block_size,
+    int64_t kv_stride_block,
+    int64_t kv_stride_head,
+    int64_t kv_stride_tok,
+    float eps,
+    void* stream_ptr) {
+    if (num_tokens <= 0) {
+        return 0;
+    }
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    if (head_dim == 256) {
+        if (k_eq_v) {
+            if (q_out_fp8) {
+                dispatch_cs<256, true, true>(
+                    qkv_ptr, positions_ptr, cos_sin_ptr, cos_sin_is_fp32,
+                    q_norm_w_ptr, k_norm_w_ptr, slot_mapping_ptr,
+                    q_scale_ptr, k_scale_ptr, v_scale_ptr,
+                    q_out_ptr, kv_cache_ptr, k_scratch_ptr, v_scratch_ptr,
+                    num_tokens, num_slot_tokens, tree_token_start, tree_token_end,
+                    num_q_heads, num_kv_heads,
+                    rope_angles, block_size, kv_stride_block, kv_stride_head,
+                    kv_stride_tok, eps, stream);
+            } else {
+                dispatch_cs<256, true, false>(
+                    qkv_ptr, positions_ptr, cos_sin_ptr, cos_sin_is_fp32,
+                    q_norm_w_ptr, k_norm_w_ptr, slot_mapping_ptr,
+                    q_scale_ptr, k_scale_ptr, v_scale_ptr,
+                    q_out_ptr, kv_cache_ptr, k_scratch_ptr, v_scratch_ptr,
+                    num_tokens, num_slot_tokens, tree_token_start, tree_token_end,
+                    num_q_heads, num_kv_heads,
+                    rope_angles, block_size, kv_stride_block, kv_stride_head,
+                    kv_stride_tok, eps, stream);
+            }
+        } else {
+            if (q_out_fp8) {
+                dispatch_cs<256, false, true>(
+                    qkv_ptr, positions_ptr, cos_sin_ptr, cos_sin_is_fp32,
+                    q_norm_w_ptr, k_norm_w_ptr, slot_mapping_ptr,
+                    q_scale_ptr, k_scale_ptr, v_scale_ptr,
+                    q_out_ptr, kv_cache_ptr, k_scratch_ptr, v_scratch_ptr,
+                    num_tokens, num_slot_tokens, tree_token_start, tree_token_end,
+                    num_q_heads, num_kv_heads,
+                    rope_angles, block_size, kv_stride_block, kv_stride_head,
+                    kv_stride_tok, eps, stream);
+            } else {
+                dispatch_cs<256, false, false>(
+                    qkv_ptr, positions_ptr, cos_sin_ptr, cos_sin_is_fp32,
+                    q_norm_w_ptr, k_norm_w_ptr, slot_mapping_ptr,
+                    q_scale_ptr, k_scale_ptr, v_scale_ptr,
+                    q_out_ptr, kv_cache_ptr, k_scratch_ptr, v_scratch_ptr,
+                    num_tokens, num_slot_tokens, tree_token_start, tree_token_end,
+                    num_q_heads, num_kv_heads,
+                    rope_angles, block_size, kv_stride_block, kv_stride_head,
+                    kv_stride_tok, eps, stream);
+            }
+        }
+        return 0;
+    }
+    if (head_dim == 512) {
+        if (k_eq_v) {
+            if (q_out_fp8) {
+                dispatch_cs<512, true, true>(
+                    qkv_ptr, positions_ptr, cos_sin_ptr, cos_sin_is_fp32,
+                    q_norm_w_ptr, k_norm_w_ptr, slot_mapping_ptr,
+                    q_scale_ptr, k_scale_ptr, v_scale_ptr,
+                    q_out_ptr, kv_cache_ptr, k_scratch_ptr, v_scratch_ptr,
+                    num_tokens, num_slot_tokens, tree_token_start, tree_token_end,
+                    num_q_heads, num_kv_heads,
+                    rope_angles, block_size, kv_stride_block, kv_stride_head,
+                    kv_stride_tok, eps, stream);
+            } else {
+                dispatch_cs<512, true, false>(
+                    qkv_ptr, positions_ptr, cos_sin_ptr, cos_sin_is_fp32,
+                    q_norm_w_ptr, k_norm_w_ptr, slot_mapping_ptr,
+                    q_scale_ptr, k_scale_ptr, v_scale_ptr,
+                    q_out_ptr, kv_cache_ptr, k_scratch_ptr, v_scratch_ptr,
+                    num_tokens, num_slot_tokens, tree_token_start, tree_token_end,
+                    num_q_heads, num_kv_heads,
+                    rope_angles, block_size, kv_stride_block, kv_stride_head,
+                    kv_stride_tok, eps, stream);
+            }
+        } else {
+            if (q_out_fp8) {
+                dispatch_cs<512, false, true>(
+                    qkv_ptr, positions_ptr, cos_sin_ptr, cos_sin_is_fp32,
+                    q_norm_w_ptr, k_norm_w_ptr, slot_mapping_ptr,
+                    q_scale_ptr, k_scale_ptr, v_scale_ptr,
+                    q_out_ptr, kv_cache_ptr, k_scratch_ptr, v_scratch_ptr,
+                    num_tokens, num_slot_tokens, tree_token_start, tree_token_end,
+                    num_q_heads, num_kv_heads,
+                    rope_angles, block_size, kv_stride_block, kv_stride_head,
+                    kv_stride_tok, eps, stream);
+            } else {
+                dispatch_cs<512, false, false>(
+                    qkv_ptr, positions_ptr, cos_sin_ptr, cos_sin_is_fp32,
+                    q_norm_w_ptr, k_norm_w_ptr, slot_mapping_ptr,
+                    q_scale_ptr, k_scale_ptr, v_scale_ptr,
+                    q_out_ptr, kv_cache_ptr, k_scratch_ptr, v_scratch_ptr,
+                    num_tokens, num_slot_tokens, tree_token_start, tree_token_end,
+                    num_q_heads, num_kv_heads,
+                    rope_angles, block_size, kv_stride_block, kv_stride_head,
+                    kv_stride_tok, eps, stream);
+            }
+        }
+        return 0;
+    }
+    return -1;
+}

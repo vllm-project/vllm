@@ -27,11 +27,17 @@ KERNEL_PATH = ROOT / "vllm/model_executor/layers/fusion/gelu_tanh_nvfp4_quant.py
 
 TOUCHED_FILES = [
     "vllm/envs.py",
+    "vllm/config/compilation.py",
     "vllm/v1/worker/gpu/warmup.py",
+    "vllm/v1/attention/backends/flashinfer.py",
+    "vllm/model_executor/kernels/linear/nvfp4/flashinfer.py",
+    "vllm/model_executor/layers/attention/attention.py",
     "vllm/model_executor/models/gemma4.py",
     "vllm/model_executor/models/gemma4_mtp.py",
     "vllm/model_executor/layers/fusion/fused_act_quant.py",
     "vllm/model_executor/layers/fusion/gelu_tanh_nvfp4_quant.py",
+    "vllm/model_executor/layers/fusion/gemma4_qkv_fusion.py",
+    "vllm/model_executor/layers/fusion/gelu_nvfp4_gemm_cute_dsl.py",
     "vllm/v1/worker/gpu/spec_decode/autoregressive/speculator.py",
     "vllm/v1/worker/gpu/spec_decode/gemma4/speculator.py",
 ]
@@ -620,3 +626,164 @@ def test_prompt_lookup_propose_uses_nonblocking_index_fill():
                         f"Blocking subscript assign to lookup_extended "
                         f"at line {node.lineno}"
                     )
+
+
+def _exec_functions(path: Path, names: list[str], namespace: dict):
+    tree = ast.parse(path.read_text())
+    wanted = set(names)
+    body = [
+        ast.ImportFrom(
+            module="__future__", names=[ast.alias(name="annotations")], level=0
+        )
+    ]
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in wanted:
+            body.append(node)
+    mod = ast.fix_missing_locations(ast.Module(body=body, type_ignores=[]))
+    exec(compile(mod, str(path), "exec"), namespace)
+    return {k: namespace[k] for k in names}
+
+
+def test_phase2_cuda_sources_packaged():
+    cu_path = KERNEL_PATH.with_name("gemma4_qkv_norm_rope_kv_scatter.cu")
+    assert cu_path.is_file(), f"Missing {cu_path}"
+    assert "launch_gemma4_qkv_norm_rope_kv_scatter" in cu_path.read_text()
+
+
+def test_gemma4_k_eq_v_weights_mapper_drops_duplicate_k_proj():
+    gemma4_path = ROOT / "vllm/model_executor/models/gemma4.py"
+    recorded = {}
+
+    class _FakeWeightsMapper:
+        def __init__(self, orig_to_new_substr, orig_to_new_stacked):
+            recorded["substr"] = orig_to_new_substr
+            recorded["stacked"] = orig_to_new_stacked
+
+    for tp_size, expected_k_shard in [(1, 1), (4, 1), (8, ["k", "v"])]:
+        recorded.clear()
+        ns = {
+            "get_tensor_model_parallel_world_size": lambda tp=tp_size: tp,
+            "WeightsMapper": _FakeWeightsMapper,
+            "ShardIds": object,
+        }
+        fns = _exec_functions(gemma4_path, ["_gemma4_layer_weights_mapper"], ns)
+        cfg = SimpleNamespace(
+            num_hidden_layers=6,
+            num_kv_shared_layers=0,
+            attention_k_eq_v=True,
+            layer_types=[
+                "sliding_attention",
+                "sliding_attention",
+                "sliding_attention",
+                "sliding_attention",
+                "sliding_attention",
+                "full_attention",
+            ],
+            per_layer_config=[SimpleNamespace(num_key_value_heads=8) for _ in range(5)]
+            + [SimpleNamespace(num_key_value_heads=4)],
+        )
+        fns["_gemma4_layer_weights_mapper"](cfg)
+        assert recorded["stacked"]["layers.5.self_attn.k_proj."] == (
+            "layers.5.self_attn.qkv_proj.",
+            expected_k_shard,
+        )
+        assert recorded["stacked"]["layers.0.self_attn.v_proj."] == (
+            "layers.0.self_attn.qkv_proj.",
+            "v",
+        )
+
+
+def test_interleave_gate_up_nvfp4_weights():
+    c2_path = ROOT / "vllm/model_executor/layers/fusion/gelu_nvfp4_gemm_cute_dsl.py"
+    loaded = _exec_functions(
+        c2_path, ["interleave_gate_up_nvfp4_weights"], {"torch": torch}
+    )
+    fn = loaded["interleave_gate_up_nvfp4_weights"]
+    d = 64
+    w_gate = torch.arange(d * 8, dtype=torch.uint8).reshape(d, 8)
+    w_up = (torch.arange(d * 8, dtype=torch.uint8) + 100).reshape(d, 8)
+    s_gate = torch.arange(d * 2, dtype=torch.uint8).reshape(d, 2)
+    s_up = (torch.arange(d * 2, dtype=torch.uint8) + 50).reshape(d, 2)
+    wi, si = fn(torch.cat([w_gate, w_up], dim=0), torch.cat([s_gate, s_up], dim=0))
+    for blk in range(d // 16):
+        assert torch.equal(
+            wi[blk * 32 : blk * 32 + 16], w_gate[blk * 16 : (blk + 1) * 16]
+        )
+        assert torch.equal(
+            wi[blk * 32 + 16 : blk * 32 + 32], w_up[blk * 16 : (blk + 1) * 16]
+        )
+        assert torch.equal(
+            si[blk * 32 : blk * 32 + 16], s_gate[blk * 16 : (blk + 1) * 16]
+        )
+        assert torch.equal(
+            si[blk * 32 + 16 : blk * 32 + 32], s_up[blk * 16 : (blk + 1) * 16]
+        )
+
+
+def test_hybrid_nvfp4_kv_cache_resolution():
+    """H=512 NVFP4 layers fall back to FP8 and FlashInfer honors per-layer dtype."""
+    attn_path = ROOT / "vllm/model_executor/layers/attention/attention.py"
+    init_fn = next(
+        n
+        for n in _class_node(attn_path, "Attention").body
+        if isinstance(n, ast.FunctionDef) and n.name == "__init__"
+    )
+    override_idx = None
+    dtype_assign_idx = None
+    for idx, stmt in enumerate(init_fn.body):
+        seg = ast.unparse(stmt)
+        if "kv_cache_dtype == 'nvfp4'" in seg and "head_size == 512" in seg:
+            override_idx = idx
+        if seg.startswith("self.kv_cache_torch_dtype ="):
+            dtype_assign_idx = idx
+    assert override_idx is not None and dtype_assign_idx is not None
+    assert override_idx < dtype_assign_idx
+
+    # Execute the actual override branch from Attention.__init__
+    override_mod = ast.fix_missing_locations(
+        ast.Module(body=[init_fn.body[override_idx]], type_ignores=[])
+    )
+    for kv_in, head_size, expected in [
+        ("nvfp4", 512, "fp8"),
+        ("nvfp4", 256, "nvfp4"),
+        ("fp8", 512, "fp8"),
+        ("auto", 512, "auto"),
+    ]:
+        env = {"kv_cache_dtype": kv_in, "head_size": head_size}
+        exec(compile(override_mod, str(attn_path), "exec"), env)
+        assert env["kv_cache_dtype"] == expected
+
+    # Verify FlashInferMetadataBuilder._resolve_cache_dtype prefers per-layer dtype
+    fi_path = ROOT / "vllm/v1/attention/backends/flashinfer.py"
+    for layer_dtype, global_dtype, expected in [
+        ("fp8", "nvfp4", "fp8"),
+        ("nvfp4", "nvfp4", "nvfp4"),
+        ("auto", "fp8", "fp8"),
+        (None, "nvfp4", "nvfp4"),
+    ]:
+        ns = {
+            "get_kv_cache_dtype_from_layers": lambda cfg, names, d=layer_dtype: d,
+        }
+        fn = _methods(
+            fi_path, "FlashInferMetadataBuilder", ["_resolve_cache_dtype"], ns
+        )["_resolve_cache_dtype"]
+        builder = SimpleNamespace(
+            vllm_config=None,
+            layer_names=["model.layers.5.self_attn.attn"],
+            cache_config=SimpleNamespace(cache_dtype=global_dtype),
+        )
+        assert fn(builder) == expected
+
+    ns_none = {"get_kv_cache_dtype_from_layers": lambda cfg, names: "auto"}
+    fn_none = _methods(
+        fi_path, "FlashInferMetadataBuilder", ["_resolve_cache_dtype"], ns_none
+    )["_resolve_cache_dtype"]
+    builder_auto = SimpleNamespace(
+        vllm_config=None,
+        layer_names=["model.layers.5.self_attn.attn"],
+        cache_config=SimpleNamespace(cache_dtype="auto"),
+    )
+    with pytest.raises(
+        ValueError, match="FlashInfer requires a resolved KV cache dtype"
+    ):
+        fn_none(builder_auto)
