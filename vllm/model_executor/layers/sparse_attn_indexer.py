@@ -855,11 +855,13 @@ def sparse_attn_indexer(
             # across ranks. Its decode tokens keep the DCP decode path.
             mla_layer_name, gathered_context = dcp_shardq
             assert num_decode_tokens == gathered_context.num_decode_tokens
+            mla_layer = forward_context.no_compile_layers[mla_layer_name]
             prefill_kv_cache = gathered_context.gather(
-                forward_context.no_compile_layers[mla_layer_name].kv_cache,
+                mla_layer.kv_cache,
                 attn_metadata[mla_layer_name].block_table,  # type: ignore[attr-defined]
                 kv_cache,
                 attn_metadata_narrowed.block_table,
+                mla_new_tokens=mla_layer.kv_sharing_target_layer_name is not None,
             )
             prefill_chunks = gathered_context.indexer_chunks
             prefill_dcp_world_size = 1
