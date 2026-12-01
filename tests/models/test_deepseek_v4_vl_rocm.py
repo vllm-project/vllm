@@ -521,6 +521,7 @@ def test_rocm_fused_shared_expert_linears_keep_weight_layout(
         assert moe.experts.fuse_shared_expert
     # The shared expert's linears get a copy of the config, so selection
     # gives them the plain kernel; the routed experts keep the original.
+    assert moe.shared_experts is not None
     shared_config = moe.shared_experts.quant_config
     assert shared_config.keep_weight_layout == (fusion != "none")
     assert (shared_config is quant_config) == (fusion == "none")
