@@ -459,8 +459,8 @@ def quantized_lm_head_copy(
 
     `quantization` is a `LMHeadCopySpec`, or a `draft_lm_head_quantization`
     value: "fp8" uses per-row weight and per-token activation scales on the
-    platform's FP8 linear kernel; "nvfp4" is weight-only on the platform's W4A16
-    kernel. `lm_head` is left
+    platform's FP8 linear kernel, or is weight-only (W8A16) on GPUs without FP8
+    GEMMs; "nvfp4" is weight-only on the platform's W4A16 kernel. `lm_head` is left
     unchanged and no bf16 copy of its weight is made. The copy is derived state:
     `refresh_quantized_lm_heads` re-derives it after `lm_head` changes.
     """
