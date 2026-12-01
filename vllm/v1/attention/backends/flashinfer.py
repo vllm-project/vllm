@@ -1400,8 +1400,9 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
             # above with model-dtype Q, while SM100 uses trtllm-gen.
             # Architectures with only fa2 (e.g. SM89, SM120) cannot
             # consume FP8 queries, so keep the model dtype for Q there.
-            if current_platform.is_device_capability(
-                90
+            # Queries are only ever quantized to e4m3.
+            if (
+                current_platform.is_device_capability(90) and cache_dtype != "fp8_e5m2"
             ) or current_platform.is_device_capability_family(100):
                 return FlashInferBackend.get_dtype_for_flashinfer(cache_dtype)
             return self.model_config.dtype

@@ -1060,7 +1060,7 @@ def test_flashinfer_fp8_e5m2_decodes_natively(default_vllm_config):
         kv_quant_mode=KVQuantMode.FP8_PER_TENSOR,
     )
     _test_backend_correctness(
-        BATCH_SPECS["small_decode"],
+        BATCH_SPECS["mixed_small"],
         "Qwen/Qwen3-0.6B",
         [AttentionBackendEnum.FLASHINFER],
         causal_mask_mod,
