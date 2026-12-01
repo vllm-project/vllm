@@ -1781,6 +1781,7 @@ def _verify_prefix_lm_serving(
         if per_kind.get("full_attention") in (None, AttentionBackendEnum.TRITON_ATTN):
             attention_config.backend = AttentionBackendEnum.TRITON_ATTN
     backend = per_kind.get("full_attention", attention_config.backend)
+    assert backend is not None
     supported = [b for b in (AttentionBackendEnum.TRITON_ATTN, segments_backend) if b]
     if backend not in supported:
         raise ValueError(

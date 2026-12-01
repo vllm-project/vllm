@@ -4,6 +4,7 @@
 random four-layer checkpoints that test_block_bidirectional.py builds."""
 
 import json
+from collections.abc import Callable
 from functools import partial
 
 import pytest
@@ -41,7 +42,7 @@ QUESTIONS = {
 }
 
 
-CHECKPOINTS = {
+CHECKPOINTS: dict[str, Callable[[str], None]] = {
     "qwen3_5": build_tiny_checkpoint,
     "gemma4-moe": partial(build_tiny_gemma4_checkpoint, moe=True),
 }

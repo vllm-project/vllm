@@ -57,6 +57,7 @@ def test_split(ranges, q_lens, seq_lens, expected):
     if expected is None:
         assert seg is None
         return
+    assert seg is not None
     q_starts, reqs, k_lens, causal, max_seq_len = expected
     assert seg.query_start_loc.tolist() == q_starts
     assert seg.block_table[:, 0].tolist() == reqs
@@ -186,6 +187,7 @@ def test_segments_match_reference(ranged_only):
     qsl = metadata.query_start_loc_cpu
     q = torch.randn(int(qsl[-1]), num_heads, head_dim, device=dev).bfloat16()
     seg = build_doc_range_segments(metadata)
+    assert seg is not None
     if ranged_only:
         assert seg.causal is False
     else:
