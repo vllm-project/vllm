@@ -4,6 +4,7 @@
 import asyncio
 import json
 import os
+import socket
 import subprocess
 import tempfile
 import threading
@@ -1440,6 +1441,101 @@ async def test_upload_data_omits_azure_headers_for_non_azure_urls(output_url):
 
     assert session.put.call_count == 1
     assert session.put.call_args.kwargs["headers"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_tmp_dir", [False, True])
+async def test_batch_output_writer_azure_blob_put_end_to_end(
+    tmp_path, monkeypatch, use_tmp_dir
+):
+    """End-to-end regression: real dispatch_batch -> batch_output_writer -> HTTP PUT.
+
+    The local HTTP server enforces Azure Blob Storage's mandatory
+    ``x-ms-blob-type: BlockBlob`` header on PUT requests, rejecting requests
+    without it with HTTP 400.
+    """
+    received: dict[str, object] = {}
+
+    class _AzureBlobHandler(BaseHTTPRequestHandler):
+        def do_PUT(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(length)
+            blob_type = self.headers.get("x-ms-blob-type")
+            if blob_type != "BlockBlob":
+                err = (
+                    b"<Error><Code>MissingRequiredHeader</Code>"
+                    b"<HeaderName>x-ms-blob-type</HeaderName></Error>"
+                )
+                self.send_response(400)
+                self.send_header("Content-Length", str(len(err)))
+                self.end_headers()
+                self.wfile.write(err)
+                return
+            received["path"] = self.path
+            received["blob_type"] = blob_type
+            received["body"] = body.decode("utf-8")
+            self.send_response(201)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, format, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _AzureBlobHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    # Route the test hostnames to the local HTTP server without mocking aiohttp.
+    real_getaddrinfo = socket.getaddrinfo
+
+    def _fake_getaddrinfo(host, port_arg, *args, **kwargs):
+        if host in ("testacct.blob.core.windows.net", "other.example.com"):
+            return real_getaddrinfo("127.0.0.1", port_arg, *args, **kwargs)
+        return real_getaddrinfo(host, port_arg, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", _fake_getaddrinfo)
+    monkeypatch.setattr(
+        run_batch_module,
+        "run_one_request",
+        AsyncMock(side_effect=lambda req_json, _: _response(req_json)),
+    )
+    monkeypatch.setattr(
+        "vllm.entrypoints.launchers.run_batch.asyncio.sleep",
+        AsyncMock(),
+    )
+
+    input_path = _write_batch(tmp_path, [json.dumps(r) for r in _chat_requests(2)])
+    tmp_dir = str(tmp_path) if use_tmp_dir else None
+    azure_url = (
+        f"http://testacct.blob.core.windows.net:{port}"
+        "/vllm-test/output.jsonl?sp=cw&sig=test"
+    )
+    non_azure_url = f"http://other.example.com:{port}/vllm-test/output.jsonl"
+
+    try:
+        with open(input_path, encoding="utf-8") as input_file:
+            async with batch_output_writer(azure_url, tmp_dir) as output_file:
+                await dispatch_batch(
+                    input_file, output_file, {}, BatchProgressTracker(), max_inflight=2
+                )
+
+        assert received["blob_type"] == "BlockBlob"
+        assert received["path"] == "/vllm-test/output.jsonl?sp=cw&sig=test"
+        lines = [
+            BatchRequestOutput.model_validate_json(line).custom_id
+            for line in str(received["body"]).strip().splitlines()
+        ]
+        assert lines == ["request-0", "request-1"]
+
+        # Confirm the server actually rejects PUTs lacking x-ms-blob-type.
+        with pytest.raises(Exception, match="MissingRequiredHeader"):
+            async with batch_output_writer(non_azure_url, tmp_dir) as output_file:
+                print('{"custom_id": "request-0"}', file=output_file)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
 
 
 # ---------------------------------------------------------------------------
