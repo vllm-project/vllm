@@ -66,9 +66,6 @@ def _apply_k3_thinking_kwargs(
     elif reasoning_effort is not None:
         kwargs.setdefault("thinking_effort", reasoning_effort)
 
-    if not kwargs.get("thinking", True):
-        kwargs.pop("thinking_effort", None)
-
     thinking_effort = kwargs.get("thinking_effort")
     if thinking_effort is not None and thinking_effort not in thinking_efforts:
         supported = ", ".join(thinking_efforts)
@@ -205,8 +202,6 @@ class KimiK3Renderer(BaseHfRenderer[HfTokenizer]):
     `encoding_k3` instead. We tokenize eagerly so the structural markers keep
     their special-token ids while user- and tool-supplied text stays ordinary.
     """
-
-    supports_reasoning_history = True
 
     _server_owned_chat_template_kwargs = HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS
 

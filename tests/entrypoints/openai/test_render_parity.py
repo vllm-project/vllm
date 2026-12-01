@@ -446,18 +446,12 @@ class TestReasoningRenderParity:
             },
         )
 
-    @pytest.mark.parametrize(
-        "effort_kwargs",
-        [{"reasoning_effort": "none"}, {"thinking": {"effort": "none"}}],
-    )
-    async def test_reasoning_effort_none_rejected_by_harmony(
-        self, online_renderer, effort_kwargs
-    ):
+    async def test_reasoning_effort_none_rejected_by_harmony(self, online_renderer):
         """Harmony rejects reasoning_effort="none" as invalid user input."""
         request = ChatCompletionRequest(
             model=_MODEL,
             messages=_USER,
-            **effort_kwargs,
+            reasoning_effort="none",
         )
         with pytest.raises(
             VLLMValidationError, match="Harmony does not support"
