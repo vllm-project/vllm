@@ -519,11 +519,10 @@ class LoRAModelManager:
             # `activate_adapter` reset it and wipe the canonical weights.
             # `lm_head` is exempt so its branch still rewires
             # `logits_processor`.
-            leaf_name = module_name.split(".")[-1]
             existing_wrapper = wrapped_by_id.get(id(module))
-            if existing_wrapper is not None and leaf_name != "lm_head":
+            if existing_wrapper is not None and "lm_head" not in module_name:
                 parent = self.model.get_submodule(_parent_module(module_name))
-                setattr(parent, leaf_name, existing_wrapper)
+                setattr(parent, module_name.rpartition(".")[-1], existing_wrapper)
                 continue
 
             if self.lora_config.target_modules is None:
@@ -565,7 +564,8 @@ class LoRAModelManager:
                 )
                 continue
 
-            packed_moduled_lst = self.packed_modules_mapping.get(leaf_name, [])
+            parts = module_name.split(".")[-1]
+            packed_moduled_lst = self.packed_modules_mapping.get(parts, [])
             if isinstance(module, MoERunner):
                 # packed_moduled_lst is used here to just determine whether to
                 # instantiate FusedMoE3DWithLoRA or FusedMoEWithLoRA, and the
@@ -600,7 +600,7 @@ class LoRAModelManager:
                 wrapped_by_id[id(new_module)] = new_module
 
             # (yard1): TODO make this more robust
-            if leaf_name == "lm_head":
+            if "lm_head" in module_name:
                 logits_processor_module_name = "logits_processor"
                 parent_module = _parent_module(module_name)
                 if parent_module:
