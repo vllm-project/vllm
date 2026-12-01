@@ -3140,7 +3140,7 @@ def select_linear_kernel(
                 raise NotImplementedError(
                     "ModelOpt NVFP4 linear layers have no kernel on XPU; only "
                     "checkpoints whose NVFP4 layers are all routed experts of a "
-                    "model with its own XPU experts (Beam) load."
+                    "model with its own XPU NVFP4 experts load."
                 )
         # W4A16 (activation is None) → use_a16=True, auto prefers FlashInfer
         # CuTe-DSL backend on SM100/103 when available and Marlin otherwise,

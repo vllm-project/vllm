@@ -3,20 +3,22 @@
 """ModelOpt NVFP4 routed experts of Beam on XPU.
 
 XPU-only module (no counterpart in `nvidia/` or `amd/`). vLLM has no native
-NVFP4 MoE kernel for XPU, and `ModelOptNvFp4Config` does not pick the
-unvalidated emulation backend there automatically. Beam's MoE block runs its
-experts on the NVFP4 W4A16 Triton kernel of `nvfp4_moe.py` instead:
+NVFP4 MoE kernel for XPU, and on XPU `ModelOptNvFp4Config.get_quant_method`
+refuses the automatic NVFP4 MoE choice (the emulation backend, not validated
+there). Beam's MoE block runs its experts on the NVFP4 W4A16 Triton kernel of
+`nvfp4_moe.py` instead:
 
 - `beam_nvfp4_quant_config` gives the block a `ModelOptNvFp4Config` whose
-  MoE method is `BeamXpuNvfp4FusedMoE`;
-- that method takes the shared ModelOpt weight handling of the `emulation`
-  backend (checkpoint layout: packed e2m1 weights, e4m3 block scales and the
-  fp32 per-expert `weight_scale_2`, unchanged) and swaps its experts for
-  `BeamXpuNvfp4Experts`.
+  MoE method is `BeamXpuModelOptNvFp4FusedMoE`;
+- that method takes the shared ModelOpt weight loading and the weight handling
+  of the `emulation` backend (checkpoint layout: packed e2m1 weights, e4m3
+  block scales and the fp32 per-expert `weight_scale_2`, unchanged) and swaps
+  its experts for `BeamXpuNvfp4Experts`.
 
-The checkpoint quantizes the expert activations to NVFP4 (static
+An NVFP4 (W4A4) checkpoint quantizes the expert activations to NVFP4 (static
 `input_scale`); here they stay bf16 (W4A16), a higher precision than the
-checkpoint's recipe, and the input scales are unused.
+checkpoint's recipe, and the input scales are unused. A W4A16_NVFP4
+checkpoint (no input scales) runs the same kernel.
 """
 
 import copy
@@ -148,9 +150,12 @@ class BeamXpuNvfp4Experts(Nvfp4QuantizationEmulationTritonExperts):
         self.moe_sum(down.view(num_tokens, top_k, k), output)
 
 
-class BeamXpuNvfp4FusedMoE(ModelOptNvFp4FusedMoE):
+class BeamXpuModelOptNvFp4FusedMoE(ModelOptNvFp4FusedMoE):
     """`ModelOptNvFp4FusedMoE` with the `emulation` backend's weight handling
-    and `BeamXpuNvfp4Experts` as its experts."""
+    and `BeamXpuNvfp4Experts` as its experts.
+
+    `RoutedExperts.weight_loader` picks the ModelOpt scale loading by the
+    quant method's class name, so the name must contain "ModelOpt"."""
 
     def __init__(
         self,
@@ -158,11 +163,6 @@ class BeamXpuNvfp4FusedMoE(ModelOptNvFp4FusedMoE):
         moe_config: FusedMoEConfig,
         scale_encoding: str | None = None,
     ) -> None:
-        if quant_config.quant_method == "W4A16_NVFP4":
-            raise NotImplementedError(
-                "Beam on XPU supports NVFP4 (W4A4) ModelOpt checkpoints; "
-                "W4A16_NVFP4 checkpoints are not supported."
-            )
         if quant_config.moe_activation_override is not None:
             raise NotImplementedError(
                 "Beam on XPU runs its NVFP4 experts with bf16 activations; "
@@ -174,8 +174,15 @@ class BeamXpuNvfp4FusedMoE(ModelOptNvFp4FusedMoE):
                 f"kernel; --moe-backend={moe_config.moe_backend} is not "
                 "supported (leave it unset)."
             )
-        # Take the emulation backend's weight handling (the shared oracle has
-        # no automatic NVFP4 MoE choice on XPU), keeping the layer's config.
+        # The emulation backend's weight handling takes W4A4 checkpoints only;
+        # a W4A16_NVFP4 checkpoint has the same weight layout and no input
+        # scales, which the kernel does not read.
+        self.checkpoint_a16 = quant_config.quant_method == "W4A16_NVFP4"
+        if self.checkpoint_a16:
+            quant_config = copy.copy(quant_config)
+            quant_config.quant_method = "NVFP4"
+        # `get_quant_method` refuses the automatic NVFP4 MoE choice on XPU, so
+        # the emulation backend is asked for, keeping the layer's config.
         super().__init__(
             quant_config,
             dataclasses.replace(moe_config, moe_backend="emulation"),
@@ -186,14 +193,22 @@ class BeamXpuNvfp4FusedMoE(ModelOptNvFp4FusedMoE):
         self.experts_cls = BeamXpuNvfp4Experts
         logger.info_once(
             "Beam NVFP4 experts on XPU: W4A16 Triton kernel (bf16 activations; "
-            "the checkpoint's NVFP4 activation scales are unused)."
+            "NVFP4 activation scales of the checkpoint, if any, are unused)."
         )
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        if self.checkpoint_a16:
+            # Never loaded: unit scales for the emulation weight handling.
+            layer.w13_input_scale.data.fill_(1.0)
+            layer.w2_input_scale.data.fill_(1.0)
+        super().process_weights_after_loading(layer)
 
 
 class BeamXpuModelOptNvFp4Config(ModelOptNvFp4Config):
-    """`ModelOptNvFp4Config` whose routed experts use `BeamXpuNvfp4FusedMoE`."""
+    """`ModelOptNvFp4Config` whose routed experts use
+    `BeamXpuModelOptNvFp4FusedMoE`."""
 
-    FusedMoEMethodCls = BeamXpuNvfp4FusedMoE
+    FusedMoEMethodCls = BeamXpuModelOptNvFp4FusedMoE
 
 
 def beam_nvfp4_quant_config(

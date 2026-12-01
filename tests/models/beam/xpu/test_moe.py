@@ -136,9 +136,11 @@ def test_descriptor_loads_match_pointer_loads_bitwise(n, k, a_div, tokens):
     assert torch.equal(td.nan_to_num(), ptr.nan_to_num())
 
 
-def _modelopt_nvfp4_config() -> ModelOptNvFp4Config:
+def _modelopt_nvfp4_config(quant_method: str = "NVFP4") -> ModelOptNvFp4Config:
     return ModelOptNvFp4Config(
-        is_checkpoint_nvfp4_serialized=True, kv_cache_quant_algo=None
+        quant_method=quant_method,
+        is_checkpoint_nvfp4_serialized=True,
+        kv_cache_quant_algo=None,
     )
 
 
@@ -159,40 +161,68 @@ def _moe_layer(quant_config, experts: int, inter: int, vllm_config=None):
         ).to(DEVICE)
 
 
+def _expert_checkpoint(w13, w13_scale, w13_gs, w2, w2_scale, w2_gs, a16: bool):
+    """The ModelOpt NVFP4 checkpoint tensors of the experts, named as in
+    Beam's checkpoint (`<expert>.{gate,up,down}_proj.*`, per-tensor scales as
+    0-d tensors) relative to the experts layer. W4A4 checkpoints carry static
+    activation scales (not 1, to show they are unused); W4A16 ones none."""
+    inter = w13.shape[1] // 2
+    ckpt = {}
+    for e in range(w13.shape[0]):
+        for proj, rows in (
+            ("gate_proj", slice(0, inter)),
+            ("up_proj", slice(inter, None)),
+        ):
+            ckpt[f"{e}.{proj}.weight"] = w13[e, rows]
+            ckpt[f"{e}.{proj}.weight_scale"] = w13_scale[e, rows]
+            # One global scale for gate and up: the shared ModelOpt loader keeps
+            # only the first (with a warning), on every platform.
+            ckpt[f"{e}.{proj}.weight_scale_2"] = w13_gs[e]
+        ckpt[f"{e}.down_proj.weight"] = w2[e]
+        ckpt[f"{e}.down_proj.weight_scale"] = w2_scale[e]
+        ckpt[f"{e}.down_proj.weight_scale_2"] = w2_gs[e]
+        if not a16:
+            for proj in ("gate_proj", "up_proj", "down_proj"):
+                ckpt[f"{e}.{proj}.input_scale"] = torch.tensor(0.37, device=DEVICE)
+    return ckpt
+
+
+@pytest.mark.parametrize("checkpoint", ["NVFP4", "W4A16_NVFP4"])
 @pytest.mark.parametrize("tokens", [1, 3, 200])
 @pytest.mark.parametrize("inter", [2560, 1280])
 @pytest.mark.usefixtures("dist_init", "workspace_init")
 @torch.inference_mode()
-def test_beam_nvfp4_experts_match_reference(inter, tokens):
+def test_beam_nvfp4_experts_match_reference(inter, tokens, checkpoint):
     """A ModelOpt NVFP4 experts layer through Beam's XPU quantization config:
-    `BeamXpuNvfp4FusedMoE` loads the checkpoint tensors, builds
-    `BeamXpuNvfp4Experts`, and every token gets the routing-weighted sum of
-    SiLU(gate) * up through its top-8 of 256 experts."""
+    `BeamXpuModelOptNvFp4FusedMoE` loads the checkpoint tensors through the
+    layer's weight loader, builds `BeamXpuNvfp4Experts`, and every token gets
+    the routing-weighted sum of SiLU(gate) * up through its top-8 of 256
+    experts."""
     from vllm.models.beam.xpu.nvfp4 import (
+        BeamXpuModelOptNvFp4FusedMoE,
         BeamXpuNvfp4Experts,
-        BeamXpuNvfp4FusedMoE,
         beam_nvfp4_quant_config,
     )
 
     torch.manual_seed(0)
     experts = 256
     layer = _moe_layer(
-        beam_nvfp4_quant_config(_modelopt_nvfp4_config()), experts, inter
+        beam_nvfp4_quant_config(_modelopt_nvfp4_config(checkpoint)), experts, inter
     )
     method, routed = layer._quant_method, layer.routed_experts
-    assert isinstance(method, BeamXpuNvfp4FusedMoE)
+    assert isinstance(method, BeamXpuModelOptNvFp4FusedMoE)
     w13, w13_scale, w13_gs = random_nvfp4(experts, 2 * inter, HIDDEN)
     w2, w2_scale, w2_gs = random_nvfp4(experts, HIDDEN, inter)
-    routed.w13_weight.copy_(w13)
-    routed.w13_weight_scale.copy_(w13_scale)
-    # One global scale for gate and up: the shared ModelOpt loader keeps only
-    # the first (with a warning), on every platform.
-    routed.w13_weight_scale_2.copy_(w13_gs[:, None].expand(-1, 2))
-    routed.w2_weight.copy_(w2)
-    routed.w2_weight_scale.copy_(w2_scale)
-    routed.w2_weight_scale_2.copy_(w2_gs)
-    routed.w13_input_scale.fill_(1.0)
-    routed.w2_input_scale.fill_(1.0)
+    ckpt = _expert_checkpoint(
+        w13, w13_scale, w13_gs, w2, w2_scale, w2_gs, checkpoint == "W4A16_NVFP4"
+    )
+    # One parameter name per checkpoint tensor the loader took.
+    loaded = list(routed.load_weights(ckpt.items()))
+    assert len(loaded) == len(ckpt)
+    if checkpoint == "NVFP4":
+        # The w1 / w3 halves of the w13 input scale (ModelOpt shard handling).
+        assert (routed.w13_input_scale == 0.37).all()
+        assert (routed.w2_input_scale == 0.37).all()
     method.process_weights_after_loading(routed)
     assert method.moe_kernel is not None
     assert isinstance(method.moe_kernel.fused_experts, BeamXpuNvfp4Experts)

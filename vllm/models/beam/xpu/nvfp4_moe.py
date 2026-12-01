@@ -8,8 +8,9 @@ XPU-only module (no counterpart in `nvidia/` or `amd/`): a copy of
 8d6dfa4a69, adapted for Intel GPU: W4A16 only (bf16 activations, no activation
 QDQ), a split-dots path for small batches, an opt-in tensor-descriptor load of
 the packed weight tile (`USE_TD`, RFC vllm-project/vllm#42545; off by default,
-see `use_nvfp4_moe_td`) and tiles autotuned per path with the fixed config
-first (`triton.autotune`). The shared kernel is unchanged.
+unlike the other Triton kernels on XPU: `VLLM_TRITON_USE_TD` unset means off
+here, `=1` turns it on, see `use_nvfp4_moe_td`) and tiles autotuned per path
+with the fixed config first (`triton.autotune`). The shared kernel is unchanged.
 
 The weights are the ModelOpt NVFP4 checkpoint layout: e2m1 pairs packed along K
 `[E, N, K // 2]`, e4m3 block scales `[E, N, K // 16]` and the fp32 per-expert
@@ -48,9 +49,9 @@ def use_kernel_autotune() -> bool:
 
 
 def use_kernel_td(use_td: bool | None = None) -> bool:
-    """Whether the autotuned launches take the tensor-descriptor path:
-    `use_tensor_descriptor(use_td)` (`VLLM_TRITON_USE_TD`; unset = on for
-    XPU), never under `VLLM_BATCH_INVARIANT`."""
+    """Whether the autotuned launches may take the tensor-descriptor path:
+    `use_tensor_descriptor(use_td)`, never under `VLLM_BATCH_INVARIANT`.
+    `use_nvfp4_moe_td` passes an explicit `use_td` (off unless asked for)."""
     return use_kernel_autotune() and use_tensor_descriptor(use_td)
 
 
