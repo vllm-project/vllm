@@ -171,9 +171,9 @@ inline __m512bh CVT_FP8_TO_BF16(__m256i a) {
 // we mapped cuda implementation from below link and vectorized with avx512:
 // https://github.com/thu-pacman/chitu/blob/1ed2078ec26581ebdca05b7306d4385f86edaa7c/csrc/cuda/marlin/marlin_gemm/dequant.h#L387
 //
-// The shift-and-bias mapping is exact for normals, but it also maps
+// The previous shift-and-bias mapping was exact for normals, but it mapped
 // exponent-field-0 lanes to (1 + m/8) * 2^-7 (after the kFP8_BIAS multiply),
-// so +/-0 decodes as +/-2^-7 and subnormals decode as (1 + m/8) * 2^-7
+// so +/-0 decoded as +/-2^-7 and subnormals decoded as (1 + m/8) * 2^-7
 // instead of m * 2^-9. Decode through fp16 instead: the E4M3 bias (7) and
 // the fp16 bias (15) differ by 8, so the fp16 value is the exact E4M3 value
 // scaled by 2^-8, and the 3 E4M3 mantissa bits become the top 3 of fp16's
