@@ -759,6 +759,40 @@ def test_scoped_small_image_upsize_matches_the_transformers_processor(
     ) == int((reference["input_ids"] == image_token_id).sum())
 
 
+@pytest.mark.parametrize("kwargs_on_init", [True, False])
+@pytest.mark.parametrize(
+    "mm_processor_kwargs",
+    [
+        {"scale_resolution": 896, "small_image_upsize": "adaptive"},
+        {"images_kwargs": {"scale_resolution": 896, "small_image_upsize": "adaptive"}},
+    ],
+)
+def test_scale_resolution_with_adaptive_upsize_matches_the_transformers_processor(
+    mm_processor_kwargs: dict[str, object],
+    kwargs_on_init: bool,
+):
+    """The placeholder must be measured on the grid of the requested
+    `scale_resolution`, not estimated as if the image were upscaled."""
+    _, processor = _ocr_processor(
+        mm_processor_kwargs if kwargs_on_init else None, {"image": 1, "video": 0}
+    )
+    image = PIL.Image.new("RGB", (640, 480))
+    hf_processor = processor.info.get_hf_processor()
+    reference = hf_processor(
+        text=[hf_processor.image_token],
+        images=[image],
+        images_kwargs={"scale_resolution": 896, "small_image_upsize": "adaptive"},
+        return_tensors="pt",
+    )
+    image_token_id = hf_processor.tokenizer.convert_tokens_to_ids(
+        hf_processor.image_token
+    )
+
+    assert _num_embeds(
+        processor, "image", image, {} if kwargs_on_init else mm_processor_kwargs
+    ) == int((reference["input_ids"] == image_token_id).sum())
+
+
 @pytest.mark.parametrize(
     "mm_processor_kwargs",
     [

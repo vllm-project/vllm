@@ -338,6 +338,7 @@ class MiniCPMOcrMultiModalProcessor(MiniCPMV4_6MultiModalProcessor):
         image_idx: int,
         downsample_mode: str | None,
         max_slice_nums: int | None,
+        image_processor: Any = None,
     ) -> str | None:
         """Placeholder text for one image, measured from its `target_sizes`.
 
@@ -362,13 +363,14 @@ class MiniCPMOcrMultiModalProcessor(MiniCPMV4_6MultiModalProcessor):
         if tgt_sizes.ndim != 2 or tgt_sizes.shape[-1] != 2 or tgt_sizes.shape[0] < 1:
             return None
 
-        image_processor = info._pinned_image_processor(downsample_mode)
+        image_processor = info._pinned_image_processor(downsample_mode, image_processor)
         token_divisor = 4 if image_processor.downsample_mode == "4x" else 16
 
         grids, _, _ = info._compute_visual_tokens(
             image_size,
             max_slice_nums,
             downsample_mode=downsample_mode,
+            image_processor=image_processor,
         )
         num_rows, num_cols = grids[0], grids[1]
         if num_rows * num_cols + 1 != tgt_sizes.shape[0]:
@@ -436,6 +438,11 @@ class MiniCPMOcrMultiModalProcessor(MiniCPMV4_6MultiModalProcessor):
             hf_processor_mm_kwargs, modality="image"
         )
         image_max_slice = self._resolve_max_slice_nums(hf_processor_mm_kwargs)
+        info = self.info
+        assert isinstance(info, MiniCPMOcrProcessingInfo)
+        image_processor = info._get_sliced_image_processor(
+            hf_processor_mm_kwargs, "image"
+        )
 
         tokenizer = self.info.get_tokenizer()
         image_embed_text = getattr(tokenizer, "image_token", "<|image_pad|>")
@@ -464,6 +471,7 @@ class MiniCPMOcrMultiModalProcessor(MiniCPMV4_6MultiModalProcessor):
                 item_idx,
                 downsample_mode=image_ds_mode,
                 max_slice_nums=image_max_slice,
+                image_processor=image_processor,
             )
             if text is None:
                 return fallback(item_idx)
