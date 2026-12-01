@@ -350,11 +350,13 @@ output_sas = generate_blob_sas(
 
 input_url = f"{account_url}/{container_name}/{input_blob}?{input_sas}"
 output_url = f"{account_url}/{container_name}/{output_blob}?{output_sas}"
-print(f"{input_url=}")
-print(f"{output_url=}")
+print(f"export input_url='{input_url}'")
+print(f"export output_url='{output_url}'")
 ```
 
 ### Step 3: Run the batch runner using your SAS URLs
+
+Copy the two `export` lines printed in Step 2 into your shell so `input_url` and `output_url` are set, then run:
 
 ```bash
 vllm run-batch \
