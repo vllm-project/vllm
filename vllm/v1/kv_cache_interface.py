@@ -959,15 +959,11 @@ class KVCacheConfig:
         assert self.hisparse_host_num_blocks is not None
         return self.hisparse_host_num_blocks
 
-    def num_blocks_per_group(
-        self, pool0_num_blocks: int | None = None
-    ) -> tuple[int, ...]:
+    def num_blocks_per_group(self, pool0_num_blocks: int) -> tuple[int, ...]:
         """Blocks addressable by each cache group: its pool's size, with pool 0
-        limited to `pool0_num_blocks` when given."""
+        limited to `pool0_num_blocks`."""
         return tuple(
-            pool0_num_blocks
-            if pool_id == 0 and pool0_num_blocks is not None
-            else self.pool_num_blocks(pool_id)
+            pool0_num_blocks if pool_id == 0 else self.pool_num_blocks(pool_id)
             for pool_id in self.block_pool_ids
         )
 

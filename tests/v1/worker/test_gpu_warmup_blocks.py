@@ -725,11 +725,11 @@ def test_sizing_warmup_fills_token_budget_beyond_max_model_len(
     assert step.total_num_scheduled_tokens == sum(step.num_scheduled_tokens.values())
 
 
-def _host_group() -> KVCacheGroup:
+def _host_group(block_size: int = BLOCK_SIZE) -> KVCacheGroup:
     return new_kv_cache_group(
         ["host_layer"],
         AttentionSpec(
-            block_size=BLOCK_SIZE, num_kv_heads=1, head_size=1, dtype=torch.float32
+            block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
         ),
         host_resident=True,
     )
@@ -787,3 +787,31 @@ def test_warmup_block_ids_stay_in_their_pool(
     assert len(set(pool1_ids)) == len(pool1_ids)
     assert min(pool1_ids) > 0 and max(pool1_ids) < num_pool1_blocks
     assert len(set(pool0_ids)) == len(pool0_ids)
+    assert min(pool0_ids) > 0 and max(pool0_ids) < 1024
+
+
+def test_kernel_warmup_wraps_block_ids_in_pools_too_small_for_a_request(
+    monkeypatch,
+):
+    """Kernel warmup runs one request even when no pool can hold it; its IDs
+    must wrap within each pool, and it must commit only the committable blocks."""
+    device_group = new_kv_cache_group(
+        ["layer"],
+        AttentionSpec(block_size=1, num_kv_heads=1, head_size=1, dtype=torch.float32),
+    )
+    runner = _make_runner(
+        [device_group, _host_group(block_size=1)], num_lookahead_tokens=0
+    )
+    runner.kv_cache_config.hisparse_host_num_blocks = 3
+    cache = _StubExtensibleCache(4)
+    runner.extensible_kv_cache = cache
+    outputs: list[SchedulerOutput] = []
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+
+    warmup._warmup_kernels(runner, outputs.append, lambda grammar_output: None)
+
+    assert {len(o.scheduled_new_reqs) for o in outputs if o.scheduled_new_reqs} == {1}
+    device_ids, host_ids = _block_ids_per_group(outputs, num_groups=2)
+    assert len(device_ids) > 3 and set(device_ids) == {1, 2, 3}
+    assert len(host_ids) > 2 and set(host_ids) == {1, 2}
+    assert cache.commits == [4]
