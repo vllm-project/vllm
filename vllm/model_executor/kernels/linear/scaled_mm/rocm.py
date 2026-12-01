@@ -15,6 +15,21 @@ from .ScaledMMLinearKernel import (
     FP8ScaledMMLinearLayerConfig,
 )
 
+_RDNA4_AITER_FP8_FULL_SHAPES = frozenset({(24576, 4096)})
+_RDNA4_AITER_FP8_MID_M_SHAPES = frozenset({(12288, 4096), (10240, 4096), (4096, 12288)})
+
+
+def _use_rdna4_aiter_triton_fp8(M: int, N: int, K: int, out_dtype: torch.dtype) -> bool:
+    if out_dtype is not torch.bfloat16:
+        return False
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    if not rocm_aiter_ops.is_rdna_linear_enabled():
+        return False
+    if (N, K) in _RDNA4_AITER_FP8_FULL_SHAPES and M <= 1024:
+        return True
+    return (N, K) in _RDNA4_AITER_FP8_MID_M_SHAPES and 128 <= M <= 512
+
 
 def rocm_per_tensor_float_w8a8_scaled_mm_impl(
     A: torch.Tensor,
@@ -24,10 +39,25 @@ def rocm_per_tensor_float_w8a8_scaled_mm_impl(
     Bs: torch.Tensor,
     bias: torch.Tensor,
 ) -> torch.Tensor:
+    M = A.shape[0]
+    K, N = B.shape[0], B.shape[1]
+    if _use_rdna4_aiter_triton_fp8(M, N, K, out_dtype):
+        from aiter.ops.triton.gemm.basic.gemm_a8w8 import gemm_a8w8
+
+        x_scale = As.reshape(1).float().expand(M).contiguous()
+        w_scale = Bs.reshape(1).float().expand(N).contiguous()
+        return gemm_a8w8(
+            A,
+            B.t(),
+            x_scale,
+            w_scale,
+            bias=bias,
+            dtype=out_dtype,
+        )
     if (
-        A.shape[0] <= 4
-        and B.shape[0] % 16 == 0  # M TODO: needed?
-        and B.shape[1] % 16 == 0  # K
+        M <= 4
+        and K % 16 == 0
+        and N % 16 == 0
         and ((bias is None) or (bias.dtype == out_dtype))
     ):
         output = ops.wvSplitKQ(
