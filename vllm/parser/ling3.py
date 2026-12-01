@@ -45,9 +45,14 @@ class Ling3Parser(Glm47MoeParser):
             if thinking is None and enable_thinking is None
             else bool(thinking) or bool(enable_thinking)
         )
+        # Ling3 doesn't enable `tool_start_lookahead` — empty real calls
+        # (`<tool_call>name</tool_call>`) are part of Ling3's contract
+        # (see test_ling3_tool_call_without_args), and the lookahead
+        # would cancel them as lookalike quotes.
         parser_config = replace(
             glm47_moe_config(thinking=self.thinking_enabled),
             name="ling3",
+            tool_start_lookahead=False,
         )
         kwargs.setdefault(
             "parser_engine_config",

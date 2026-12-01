@@ -146,6 +146,12 @@ class ParserEngineConfig:
     # False are unchanged.
     tool_start_requires_prose: bool = False
 
+    # Defer a tool-opening terminal in plain prose until the next
+    # grammar token decides: structural markers commit, the close-only
+    # empty pattern cancels (real or quoted). Cost: a real zero-argument
+    # call cancels as if quoted.
+    tool_start_lookahead: bool = False
+
     # Whether a THINK_START token counts as a reasoning-start boundary in
     # `is_reasoning_end` (it re-opens reasoning after an end). Templates that
     # repeat thinking blocks — and prompts whose tool-call examples precede

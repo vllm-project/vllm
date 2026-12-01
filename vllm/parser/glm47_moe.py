@@ -298,6 +298,12 @@ def glm47_moe_config(thinking: bool = True) -> ParserEngineConfig:
         # quoting the wire format inside code fences and spans; only prose
         # positions are calls.
         tool_start_requires_prose=True,
+        # Same hazard in plain prose: the marker is byte-identical between an
+        # invocation and a mid-sentence quotation. The lookahead defers
+        # the open until the next grammar token disambiguates. Cost: a
+        # real zero-argument call cancels as if quoted — accepted because
+        # GLM invocations carry arguments in practice.
+        tool_start_lookahead=True,
     )
 
 
