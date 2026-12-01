@@ -146,6 +146,14 @@ class ParserEngineConfig:
     # False are unchanged.
     tool_start_requires_prose: bool = False
 
+    # Whether a THINK_START token counts as a reasoning-start boundary in
+    # `is_reasoning_end` (it re-opens reasoning after an end). Templates that
+    # repeat thinking blocks — and prompts whose tool-call examples precede
+    # the generation's opener — rely on it. GLM has no content -> reasoning
+    # transition, so a start token in content quotes the delimiter and must
+    # not undo the end; its config opts out.
+    reasoning_start_reopens: bool = True
+
     def __post_init__(self) -> None:
         if self.arg_value_extender is not None and (
             self.arg_converter is None or not self.stream_arg_deltas

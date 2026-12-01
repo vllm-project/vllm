@@ -448,3 +448,16 @@ class TestQuotedThinkMarkerIsContent:
 
         assert THINK_START in content
         assert content.endswith("again")
+
+    def test_quoted_start_does_not_reopen_the_reasoning_gate(self, parser):
+        # The structured-output gate must agree with extraction: once the
+        # envelope's THINK_END has landed, a quoted THINK_START in content is
+        # not a new reasoning block.
+        ids = [ASSISTANT, TEXT, THINK_E, TEXT, THINK_S, TEXT]
+        assert parser.is_reasoning_end(ids) is True
+
+    def test_open_envelope_in_prompt_keeps_the_gate_open(self, parser):
+        # A prompt that starts this turn's reasoning (prefilled opener after
+        # the assistant boundary) is not "reasoning ended" from an earlier
+        # turn's THINK_END.
+        assert parser.is_reasoning_end([ASSISTANT, THINK_S, TEXT]) is False

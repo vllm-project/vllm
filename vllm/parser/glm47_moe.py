@@ -292,6 +292,8 @@ def glm47_moe_config(thinking: bool = True) -> ParserEngineConfig:
         stream_arg_deltas=True,
         tool_args_json=False,
         validate_tool_names=True,
+        # THINK_START quoted in content does not reopen the reasoning gate.
+        reasoning_start_reopens=False,
         # GLM-5.3 emits the call marker as one ordinary-vocab token even when
         # quoting the wire format inside code fences and spans; only prose
         # positions are calls.

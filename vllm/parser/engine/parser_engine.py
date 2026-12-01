@@ -225,13 +225,27 @@ class ParserEngine(Parser):
         self._reasoning_end_token_ids: frozenset[int] = (
             self._derive_reasoning_end_token_ids(parser_engine_config, vocab)
         )
-        # The tokens is_reasoning_end looks for, newest first.
+        # A start token re-opens reasoning only for configs that declare it
+        # (see `reasoning_start_reopens`). GLM has no content -> reasoning
+        # transition, so a later quoted opener must not undo the end.
+        start_transition = parser_engine_config.transitions.get(
+            (parser_engine_config.initial_state, "THINK_START")
+        )
+        self._reasoning_start_opens: bool = (
+            parser_engine_config.reasoning_start_reopens
+            and start_transition is not None
+            and start_transition.next_state is ParserState.REASONING
+        )
+        # The tokens is_reasoning_end looks for, newest first. A start token
+        # that cannot open reasoning is not one of them.
+        boundary_token_ids: set[int | None] = {
+            *self._reasoning_end_token_ids,
+            *self._turn_boundary_token_ids,
+        }
+        if self._reasoning_start_opens:
+            boundary_token_ids.add(self._reasoning_start_token_id)
         self._reasoning_boundary_token_ids: frozenset[int | None] = frozenset(
-            {
-                *self._reasoning_end_token_ids,
-                self._reasoning_start_token_id,
-                *self._turn_boundary_token_ids,
-            }
+            boundary_token_ids
         )
 
     @property
@@ -767,11 +781,6 @@ class ParserEngine(Parser):
         wait_for_reasoning = config.wait_for_reasoning
         if wait_for_reasoning is None:
             wait_for_reasoning = config.initial_state is ParserState.REASONING
-        start_transition = config.transitions.get((config.initial_state, "THINK_START"))
-        start_opens_reasoning = (
-            start_transition is not None
-            and start_transition.next_state is ParserState.REASONING
-        )
         # The newest end, start or turn-boundary token decides; a start that
         # doesn't open reasoning, or a boundary, leaves the default.
         i = rfind_tokens(input_ids, self._reasoning_boundary_token_ids)
@@ -779,7 +788,10 @@ class ParserEngine(Parser):
             token_id = input_ids[i]
             if token_id in self._reasoning_end_token_ids:
                 return True
-            if token_id == self._reasoning_start_token_id and start_opens_reasoning:
+            if (
+                token_id == self._reasoning_start_token_id
+                and self._reasoning_start_opens
+            ):
                 return False
         return not wait_for_reasoning
 
