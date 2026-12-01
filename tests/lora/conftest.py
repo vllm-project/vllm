@@ -236,54 +236,6 @@ def gemma4_vision_lora_files():
 
 
 @pytest.fixture(scope="session")
-def paddleocr_vl_tower_connector_lora_files(tmp_path_factory):
-    """Write a tiny projector-only PEFT adapter (no Hub download).
-
-    Shapes match PaddleOCR-VL-1.6 @ c5630aba… (vision 1152, merge 2×2,
-    text 1024). Non-zero B weights so greedy decode can differ from base.
-    """
-    rank = 8
-    vision_hidden = 1152
-    merge = 2
-    text_hidden = 1024
-    projector_hidden = vision_hidden * merge * merge
-
-    root = tmp_path_factory.mktemp("paddleocr_vl_tower_connector_lora")
-    adapter_config = {
-        "peft_type": "LORA",
-        "r": rank,
-        "lora_alpha": 16,
-        "lora_dropout": 0.0,
-        "bias": "none",
-        "task_type": "CAUSAL_LM",
-        "target_modules": ["linear_1", "linear_2"],
-        "base_model_name_or_path": "PaddlePaddle/PaddleOCR-VL-1.6",
-    }
-    (root / "adapter_config.json").write_text(
-        json.dumps(adapter_config, indent=2),
-        encoding="utf-8",
-    )
-
-    torch.manual_seed(0)
-    tensors: dict[str, torch.Tensor] = {}
-    # PEFT keys as trained against the native transformers class:
-    # model.projector.* → vLLM mlp_AR.* via hf_to_vllm_mapper.
-    for name, in_f, out_f in (
-        ("linear_1", projector_hidden, projector_hidden),
-        ("linear_2", projector_hidden, text_hidden),
-    ):
-        prefix = f"base_model.model.model.projector.{name}"
-        tensors[f"{prefix}.lora_A.weight"] = torch.randn(
-            rank, in_f, dtype=torch.float16
-        )
-        tensors[f"{prefix}.lora_B.weight"] = (
-            torch.randn(out_f, rank, dtype=torch.float16) * 0.1
-        )
-    save_file(tensors, str(root / "adapter_model.safetensors"))
-    return str(root)
-
-
-@pytest.fixture(scope="session")
 def qwen3_meowing_lora_files():
     """Download Qwen3 Meow LoRA files once per test session."""
     return hf_api().snapshot_download(repo_id="vllm/Qwen3-0.6B-Meow-LoRA")
