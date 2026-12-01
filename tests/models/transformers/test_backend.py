@@ -1034,7 +1034,7 @@ def build_causal_lm(model_type: str, arch: str, device: str, **overrides):
     config = AutoConfig.for_model(
         model_type,
         num_hidden_layers=1,
-        hidden_size=64,
+        hidden_size=128,
         intermediate_size=128,
         num_attention_heads=4,
         vocab_size=VOCAB_SIZE,
