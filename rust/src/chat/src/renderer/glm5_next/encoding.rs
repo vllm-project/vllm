@@ -10,14 +10,42 @@ use serde_json::ser::{Formatter, Serializer};
 use serde_json::{Value, json};
 use thiserror_ext::AsReport as _;
 
-use super::writer::Glm5PromptWriter;
 use crate::error::{
     Error, Result, bail_chat_template_render, bail_invalid_continue_final_message,
     chat_template_render,
 };
+use crate::renderer::prompt_writer::{PromptWriter, control};
 use crate::renderer::{MediaPartSource, tool_call_arguments_or_empty};
 use crate::request::{ChatContent, ChatContentPart, ChatMessage, ChatTool, GenerationPromptMode};
 use crate::{AssistantContentBlock, AssistantMessageExt};
+
+/// Control tokens emitted by the GLM5Next template.
+pub(super) const CONTROL_TOKENS: [&str; 24] = [
+    "[gMASK]",
+    "<sop>",
+    "<|system|>",
+    "<|user|>",
+    "<|assistant|>",
+    "<|observation|>",
+    "<think>",
+    "</think>",
+    "<tool_call>",
+    "</tool_call>",
+    "<arg_key>",
+    "</arg_key>",
+    "<arg_value>",
+    "</arg_value>",
+    "<tool_response>",
+    "</tool_response>",
+    "<|begin_of_image|>",
+    "<|image|>",
+    "<|end_of_image|>",
+    "<|begin_of_video|>",
+    "<|video|>",
+    "<|end_of_video|>",
+    "<|begin_of_audio|>",
+    "<|end_of_audio|>",
+];
 
 const TOOLS_PREFIX: &str = "<|system|>\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n";
 const TOOLS_SUFFIX: &str = "</tools>\n\nFor each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value><arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call>";
@@ -49,11 +77,7 @@ struct MediaContext {
     order: Vec<MediaPartSource>,
 }
 
-fn visible_text(
-    out: &mut Glm5PromptWriter<'_>,
-    value: &Value,
-    media: &mut MediaContext,
-) -> Result<()> {
+fn visible_text(out: &mut PromptWriter<'_>, value: &Value, media: &mut MediaContext) -> Result<()> {
     match value {
         Value::Null => {}
         Value::String(value) => out.ordinary(value),
@@ -69,11 +93,11 @@ fn visible_text(
                     | "audio_url" | "input_audio") => {
                         let kind = kind.replace("_url", "").replace("input_", "");
                         if media.enabled {
-                            out.control(&format!("<|begin_of_{kind}|>"))?;
+                            control!(out, "<|begin_of_{kind}|>");
                             if kind != "audio" {
-                                out.control(&format!("<|{kind}|>"))?;
+                                control!(out, "<|{kind}|>");
                             }
-                            out.control(&format!("<|end_of_{kind}|>"))?;
+                            control!(out, "<|end_of_{kind}|>");
                             if let (Some(message_index), Some(content_part_index)) = (
                                 part["message_index"].as_u64(),
                                 part["content_part_index"].as_u64(),
@@ -84,7 +108,10 @@ fn visible_text(
                                 });
                             }
                         } else {
-                            out.control(&format!("<reminder>You are unable to process this {kind} because you don't have multi-modal input ability. Try different methods.</reminder>"))?;
+                            control!(
+                                out,
+                                "<reminder>You are unable to process this {kind} because you don't have multi-modal input ability. Try different methods.</reminder>"
+                            );
                         }
                     }
                     _ => {}
@@ -125,24 +152,25 @@ fn tool_references(value: &Value) -> bool {
         .is_some_and(|part| part["type"] == "tool_reference")
 }
 
-fn reference_response(out: &mut Glm5PromptWriter<'_>, refs: &Value, tools: &[Value]) -> Result<()> {
+fn reference_response(out: &mut PromptWriter<'_>, refs: &Value, tools: &[Value]) -> Result<()> {
     if tools.is_empty() {
         bail_chat_template_render!("Rendering a tool_reference requires tools");
     }
-    out.control("<tool_response><tools>\n")?;
+    out.control("<tool_response><tools>\n");
     for reference in refs.as_array().into_iter().flatten() {
         for tool in tools.iter().map(unwrap_tool) {
             if tool.get("name") == reference.get("name") {
                 out.ordinary(&tool_definition(tool)?);
-                out.control("\n")?;
+                out.control("\n");
             }
         }
     }
-    out.control("</tools></tool_response>")
+    out.control("</tools></tool_response>");
+    Ok(())
 }
 
 fn response(
-    out: &mut Glm5PromptWriter<'_>,
+    out: &mut PromptWriter<'_>,
     value: &Value,
     tools: &[Value],
     media: &mut MediaContext,
@@ -150,9 +178,10 @@ fn response(
     if tool_references(value) {
         reference_response(out, value, tools)
     } else {
-        out.control("<tool_response>")?;
+        out.control("<tool_response>");
         visible_text(out, value, media)?;
-        out.control("</tool_response>")
+        out.control("</tool_response>");
+        Ok(())
     }
 }
 
@@ -167,7 +196,7 @@ fn bundled_outputs(value: &Value) -> Result<bool> {
 }
 
 fn tool_response(
-    out: &mut Glm5PromptWriter<'_>,
+    out: &mut PromptWriter<'_>,
     message: &Value,
     tools: &[Value],
     media: &mut MediaContext,
@@ -196,7 +225,7 @@ fn id(value: &Value) -> String {
 }
 
 fn ordered_tool_block(
-    out: &mut Glm5PromptWriter<'_>,
+    out: &mut PromptWriter<'_>,
     block: &[Value],
     assistant: Option<&Value>,
     tools: &[Value],
@@ -244,7 +273,7 @@ fn ordered_tool_block(
     Ok(())
 }
 
-fn tool_call(out: &mut Glm5PromptWriter<'_>, call: &Value) -> Result<()> {
+fn tool_call(out: &mut PromptWriter<'_>, call: &Value) -> Result<()> {
     let call = call.get("function").filter(|value| truthy(value)).unwrap_or(call);
     let Some(name) = call["name"].as_str() else {
         bail_chat_template_render!("Each tool_call needs a string name");
@@ -261,20 +290,21 @@ fn tool_call(out: &mut Glm5PromptWriter<'_>, call: &Value) -> Result<()> {
     let Some(arguments) = arguments.as_object() else {
         bail_chat_template_render!("tool_call arguments must be a JSON object");
     };
-    out.control("<tool_call>")?;
+    out.control("<tool_call>");
     out.ordinary(name);
     for (key, value) in arguments {
-        out.control("<arg_key>")?;
+        out.control("<arg_key>");
         out.ordinary(key);
-        out.control("</arg_key><arg_value>")?;
+        out.control("</arg_key><arg_value>");
         if let Some(value) = value.as_str() {
             out.ordinary(value);
         } else {
             out.ordinary(&json(value)?);
         }
-        out.control("</arg_value>")?;
+        out.control("</arg_value>");
     }
-    out.control("</tool_call>")
+    out.control("</tool_call>");
+    Ok(())
 }
 
 #[cfg(test)]
@@ -284,14 +314,14 @@ pub(super) fn render(
     mode: GenerationPromptMode,
     kwargs: &HashMap<String, Value>,
 ) -> Result<String> {
-    let mut out = Glm5PromptWriter::new(None);
+    let mut out = PromptWriter::new(None);
     render_into(&mut out, messages, tools, mode, kwargs, false)?;
     Ok(out.text().to_owned())
 }
 
 /// Render into `out`, returning media parts in placeholder order.
 pub(super) fn render_into(
-    out: &mut Glm5PromptWriter<'_>,
+    out: &mut PromptWriter<'_>,
     messages: &[Value],
     tools: &[Value],
     mode: GenerationPromptMode,
@@ -307,7 +337,7 @@ pub(super) fn render_into(
 }
 
 fn render_inner(
-    out: &mut Glm5PromptWriter<'_>,
+    out: &mut PromptWriter<'_>,
     messages: &[Value],
     tools: &[Value],
     mode: GenerationPromptMode,
@@ -320,16 +350,16 @@ fn render_inner(
         _ => "Max",
     };
     let clear_thinking = kwargs.get("clear_thinking").is_some_and(truthy);
-    out.control(&format!("[gMASK]<sop><|system|>Reasoning Effort: {effort}"))?;
+    control!(out, "[gMASK]<sop><|system|>Reasoning Effort: {effort}");
     if !tools.is_empty() {
-        out.control(TOOLS_PREFIX)?;
+        out.control(TOOLS_PREFIX);
         for tool in tools.iter().map(unwrap_tool) {
             if !truthy(&tool["defer_loading"]) {
                 out.ordinary(&tool_definition(tool)?);
-                out.control("\n")?;
+                out.control("\n");
             }
         }
-        out.control(TOOLS_SUFFIX)?;
+        out.control(TOOLS_SUFFIX);
     }
     let last_user = messages.iter().rposition(|message| message["role"] == "user");
     let mut index = 0;
@@ -337,13 +367,13 @@ fn render_inner(
         let message = &messages[index];
         match message["role"].as_str().unwrap_or_default() {
             "user" | "system" => {
-                out.control(&format!("<|{}|>", message["role"].as_str().unwrap()))?;
+                control!(out, "<|{}|>", message["role"].as_str().unwrap());
                 visible_text(out, &message["content"], media)?;
             }
             "assistant" => {
-                out.control("<|assistant|><think>")?;
+                out.control("<|assistant|><think>");
                 let mut content = {
-                    let mut text = Glm5PromptWriter::new(None);
+                    let mut text = PromptWriter::new(None);
                     visible_text(&mut text, &message["content"], media)?;
                     text.text().to_owned()
                 };
@@ -367,7 +397,7 @@ fn render_inner(
                 {
                     out.ordinary(&reasoning);
                 }
-                out.control("</think>")?;
+                out.control("</think>");
                 let trim = |ch: char| ch.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&ch);
                 if mode == GenerationPromptMode::ContinueFinalAssistant
                     && index + 1 == messages.len()
@@ -398,7 +428,7 @@ fn render_inner(
                 while index + 1 < messages.len() && messages[index + 1]["role"] == "tool" {
                     index += 1;
                 }
-                out.control("<|observation|>")?;
+                out.control("<|observation|>");
                 ordered_tool_block(
                     out,
                     &messages[start..=index],
@@ -412,7 +442,7 @@ fn render_inner(
         index += 1;
     }
     if mode == GenerationPromptMode::StartNewAssistant {
-        out.control("<|assistant|><think>")?;
+        out.control("<|assistant|><think>");
     }
     Ok(())
 }
