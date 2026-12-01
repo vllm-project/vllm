@@ -32,9 +32,9 @@ from vllm.model_executor.models.transformers.multimodal import (
     MultiModalProcessingInfo,
     MultiModalProcessor,
 )
-from vllm.model_executor.models.transformers.padded_encoder import PaddedEncoder
 from vllm.model_executor.models.transformers.pooling import (
     EmbeddingMixin,
+    PaddedEncoder,
     SequenceClassificationMixin,
 )
 from vllm.model_executor.models.transformers.transcription import (

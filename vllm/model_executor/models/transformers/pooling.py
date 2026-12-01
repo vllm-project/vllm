@@ -16,21 +16,22 @@
 # limitations under the License.
 """Transformers modeling backend mixins for pooling models."""
 
-from collections import OrderedDict
 from typing import TYPE_CHECKING
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
+from torch import Tensor
 from transformers import AutoModelForSequenceClassification
 
+from vllm import envs
 from vllm.config.utils import getattr_iter
 from vllm.model_executor.layers.pooler import DispatchPooler
-from vllm.model_executor.layers.pooler.abstract import Pooler
 from vllm.model_executor.models.interfaces import SupportsCrossEncoding
-from vllm.model_executor.models.interfaces_base import VllmModelForPooling
-from vllm.tasks import PoolingTask
+from vllm.model_executor.models.interfaces_base import VllmModelForPooling, attn_type
+from vllm.model_executor.offloader.base import NoopOffloader
+from vllm.platforms import current_platform
 from vllm.utils.torch_utils import async_tensor_h2d
-from vllm.v1.pool.metadata import PoolingMetadata
 
 from .base import Base
 
@@ -50,6 +51,129 @@ class ClassifierWithReshape(nn.Module):
             args = (args[0].unsqueeze(1), *args[1:])
         output = super().forward(*args, **kwargs)
         return output.squeeze(1) if output.dim() == 3 else output
+
+
+@attn_type("encoder_only")
+class PaddedEncoder(Base):
+    """Run HF DeBERTa encoders on bounded, right-padded batches of full prompts."""
+
+    def __init__(self, *, vllm_config: "VllmConfig", prefix: str = ""):
+        parallel = vllm_config.parallel_config
+        if parallel.tensor_parallel_size != 1 or parallel.pipeline_parallel_size != 1:
+            raise ValueError(
+                "Padded encoders require tensor and pipeline parallel size 1"
+            )
+        super().__init__(vllm_config=vllm_config, prefix=prefix)
+        encoder = self.model.encoder
+        buckets = None
+        if getattr(encoder, "position_buckets", -1) > 0:
+            from transformers.models.deberta_v2.modeling_deberta_v2 import (
+                make_log_bucket_position,
+            )
+
+            # HF's log bucketing copies CPU scalars to the GPU. Precompute one
+            # bucket per signed offset, not a max_model_len square matrix.
+            limit = self.model_config.max_model_len
+            with torch.device("cpu"):
+                buckets = make_log_bucket_position(
+                    torch.arange(1 - limit, limit),
+                    encoder.position_buckets,
+                    encoder.max_relative_positions,
+                ).long()
+            buckets = buckets.to(self.device_config.device)
+        self.register_buffer("relative_buckets", buckets, persistent=False)
+        self.max_batch_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+        if not current_platform.uses_standalone_cpu_model_runner():
+            self.get_model_state_cls = self._model_state_cls
+
+    @staticmethod
+    def _model_state_cls():
+        from vllm.v1.worker.gpu.model_states.default import DefaultModelState
+
+        class PaddedEncoderModelState(DefaultModelState):
+            def prepare_inputs(self, input_batch, req_states) -> dict[str, Tensor]:
+                lengths = torch.from_numpy(input_batch.num_scheduled_tokens)
+                return {"sequence_lengths_cpu": lengths}
+
+        return PaddedEncoderModelState
+
+    def _patch_config(self) -> None:
+        # Unlike Base.forward, the HF model owns its padded, bidirectional mask.
+        self._from_config_kwargs["config"]._attn_implementation = "eager"
+        self.config.dtype = torch.get_default_dtype()
+
+    def _decorate_for_torch_compile(self) -> None:
+        return  # Execution groups depend on scheduled prompt lengths.
+
+    def _create_attention_instances(self, prefix: str = "") -> None:
+        return  # No paged attention or KV cache in a dense HF forward.
+
+    def recursive_replace(self) -> None:
+        if (
+            not current_platform.is_cuda()
+            or self.quant_config
+            or self.vllm_config.lora_config
+            or envs.VLLM_BATCH_INVARIANT
+            or not isinstance(self._offloader(), NoopOffloader)
+        ):
+            super().recursive_replace()
+
+    def forward(
+        self,
+        input_ids: Tensor | None,
+        positions: Tensor,
+        intermediate_tensors=None,
+        inputs_embeds: Tensor | None = None,
+        *,
+        sequence_lengths_cpu: Tensor | None = None,
+        **kwargs,
+    ) -> Tensor:
+        tokens = inputs_embeds if inputs_embeds is not None else input_ids
+        assert tokens is not None
+        if sequence_lengths_cpu is None:  # Standalone CPU runner.
+            assert positions.is_cpu
+            starts = (positions.flatten() == 0).nonzero().flatten()
+            sequence_lengths_cpu = starts.diff(append=starts.new_tensor([len(tokens)]))
+        lengths = sequence_lengths_cpu.tolist()
+        total = sum(lengths)
+        groups = self._encode(tokens[:total], lengths)
+        hidden = groups[0] if len(groups) == 1 else torch.cat(groups)
+        padding = tokens.shape[0] - total
+        return F.pad(hidden, (0, 0, 0, padding)) if padding else hidden
+
+    def _encode(self, tokens: Tensor, lengths: list[int]) -> list[Tensor]:
+        batch, width = len(lengths), max(lengths)
+        if batch > 1 and batch * width > self.max_batch_tokens:
+            mid = batch // 2
+            cut = sum(lengths[:mid])
+            # Keep each sub-batch compact and concatenate only once in forward.
+            return self._encode(tokens[:cut], lengths[:mid]) + self._encode(
+                tokens[cut:], lengths[mid:]
+            )
+        uniform = tokens.shape[0] == batch * width
+        if uniform:
+            padded = tokens.unflatten(0, (batch, width))
+            mask = tokens.new_ones((batch, width), dtype=torch.uint8)
+        else:
+            padded = nn.utils.rnn.pad_sequence(tokens.split(lengths), batch_first=True)
+            sizes = async_tensor_h2d(lengths, tokens.device, torch.long)
+            mask = (torch.arange(width, device=tokens.device) < sizes[:, None]).byte()
+        inputs = {"input_ids" if tokens.ndim == 1 else "inputs_embeds": padded}
+        relative_pos = None
+        if self.relative_buckets is not None:
+            center = self.relative_buckets.numel() // 2
+            offsets = self.relative_buckets[center + 1 - width : center + width]
+            relative_pos = offsets.unfold(0, width, 1).flip([-1]).unsqueeze(0)
+        # Only the HF encoder, not its model wrapper, accepts precomputed buckets.
+        hidden = self.model.encoder(
+            self.model.embeddings(**inputs, mask=mask),
+            mask,
+            relative_pos=relative_pos,
+            output_hidden_states=False,
+        ).last_hidden_state
+        if uniform:
+            return [hidden.flatten(0, 1)]
+        return [torch.cat([row[:n] for row, n in zip(hidden, lengths, strict=True)])]
 
 
 class EmbeddingMixin(VllmModelForPooling, Base):
@@ -119,49 +243,3 @@ class SequenceClassificationMixin(SupportsCrossEncoding, VllmModelForPooling, Ba
             pooler_config,
             classifier=self.classifier,
         )
-
-
-class SelectedTokenScores(Pooler):
-    """One scalar logit per requested token position, grouped by request."""
-
-    def __init__(self, classifier: nn.Module, positions_key: str):
-        super().__init__()
-        self.head = nn.Sequential(
-            OrderedDict(classifier=classifier, flatten=nn.Flatten(start_dim=0))
-        )
-        self.positions_key = positions_key
-
-    def get_supported_tasks(self) -> set[PoolingTask]:
-        return {"classify"}
-
-    def forward(
-        self, hidden_states: torch.Tensor, metadata: PoolingMetadata
-    ) -> list[torch.Tensor]:
-        cursor = metadata.get_pooling_cursor()
-        if cursor.is_partial_prefill():
-            raise ValueError("Selected-token scoring requires complete prompts")
-        indices: list[int] = []
-        counts: list[int] = []
-        offset = 0
-        lengths = cursor.num_scheduled_tokens_cpu.tolist()
-        for length, params in zip(lengths, metadata.pooling_params, strict=True):
-            start = len(indices)
-            if params.extra_kwargs is not None:
-                positions = params.extra_kwargs.get(self.positions_key)
-                if (
-                    not isinstance(positions, list)
-                    or not positions
-                    or any(type(i) is not int or not 0 <= i < length for i in positions)
-                ):
-                    raise ValueError(
-                        f"Expected valid {self.positions_key} within the prompt"
-                    )
-                indices.extend(offset + i for i in positions)
-            counts.append(len(indices) - start)
-            offset += length
-        # Runner warmup needs one placeholder per request, not a classifier call.
-        if not indices:
-            return list(hidden_states.new_zeros((len(counts), 1)).unbind())
-        rows = async_tensor_h2d(indices, hidden_states.device, torch.long)
-        scores = self.head(hidden_states.index_select(0, rows))
-        return [s if s.numel() else scores.new_zeros(1) for s in scores.split(counts)]
