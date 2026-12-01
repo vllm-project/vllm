@@ -426,6 +426,11 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
   endif()
 endif() # _C HIP endif
 
+# TORCH_TARGET_VERSION of _C_stable_libtorch, _moe_C_stable_libtorch and the
+# object libraries linked into them (currently 2.11). Objects linked into one
+# library must be built against the same version.
+set(VLLM_TORCH_TARGET_VERSION "0x020B000000000000ULL")
+
 if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
   #
   # _C_stable_libtorch extension (ops registered via STABLE_TORCH_LIBRARY)
@@ -1367,7 +1372,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
   # _C_stable_libtorch is abi compatible with PyTorch >= TORCH_TARGET_VERSION
   # which is currently set to 2.11.
   target_compile_definitions(_C_stable_libtorch PRIVATE
-    TORCH_TARGET_VERSION=0x020B000000000000ULL)
+    TORCH_TARGET_VERSION=${VLLM_TORCH_TARGET_VERSION})
 
   # Needed to use cuda/hip APIs from C-shim
   if(VLLM_GPU_LANG STREQUAL "CUDA")
@@ -1627,7 +1632,7 @@ define_extension_target(
 # _moe_C_stable_libtorch is abi compatible with PyTorch >= TORCH_TARGET_VERSION
 # which is currently set to 2.11.
 target_compile_definitions(_moe_C_stable_libtorch PRIVATE
-  TORCH_TARGET_VERSION=0x020B000000000000ULL)
+  TORCH_TARGET_VERSION=${VLLM_TORCH_TARGET_VERSION})
 
 # Needed to use cuda/hip APIs from C-shim
 if(VLLM_GPU_LANG STREQUAL "CUDA")
@@ -1849,7 +1854,7 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
     # The skinny GEMMs only use the stable ABI and are linked into
     # _C_stable_libtorch, so they build against its TORCH_TARGET_VERSION.
     target_compile_definitions(_rocm_C_skinny PRIVATE
-      TORCH_TARGET_VERSION=0x020B000000000000ULL USE_ROCM)
+      TORCH_TARGET_VERSION=${VLLM_TORCH_TARGET_VERSION} USE_ROCM)
     target_link_libraries(_rocm_C_skinny PRIVATE torch)
     target_link_libraries(_C_stable_libtorch PRIVATE _rocm_C_skinny)
   else()
