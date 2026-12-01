@@ -66,12 +66,15 @@ def test_tiering_metrics_tracker_records_lookup_sync_time():
     tracker.on_lookup(_CTX, key1, label, LookupResult.MISS, 0.25)
     tracker.on_lookup(_CTX, key2, label, LookupResult.RETRY, 0.125)
     tracker.on_lookup(_CTX, key2, label, LookupResult.MISS, 0.5)
+    # A repeat lookup of an already resolved key.
+    tracker.on_lookup(_CTX, key1, label, LookupResult.MISS, 0.125)
 
     stats = tracker.take_stats()
     assert stats is not None
     values = stats.data["data"]
-    # Unresolved lookups add to the sync time but not to the queries.
-    assert values[TieringOffloadingMetrics.LOOKUP_SYNC_TIME][label] == 0.875
+    # Every call counts, whatever its result.
+    assert values[TieringOffloadingMetrics.LOOKUP_SYNC_TIME][label] == 1.0
+    assert values[TieringOffloadingMetrics.LOOKUP_KEYS_QUERIED][label] == 4
     assert values[TieringOffloadingMetrics.CHUNK_QUERIES][label] == 2
     # The deprecated histogram keeps one sample per chunk.
     assert values[TieringOffloadingMetrics.LOOKUP_SYNC_DELAY][label] == [0.25, 0.5]

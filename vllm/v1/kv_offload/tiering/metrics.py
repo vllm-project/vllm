@@ -87,6 +87,17 @@ class TieringMetricsTracker:
         result: LookupResult,
         lookup_duration: float,
     ) -> None:
+        # Every sync lookup call counts, whatever its result.
+        self._stats.increase_counter(
+            TieringOffloadingMetrics.LOOKUP_SYNC_TIME,
+            lookup_duration,
+            labelvalues=tier_label,
+        )
+        self._stats.increase_counter(
+            TieringOffloadingMetrics.LOOKUP_KEYS_QUERIED,
+            labelvalues=tier_label,
+        )
+
         state = self._request_states.get(req_context.req_id)
         if state is None:
             state = _RequestMetricsState()
@@ -106,16 +117,9 @@ class TieringMetricsTracker:
                     lookup_duration,
                     start_time,
                 )
-        elif state.observed_lookups is not None:
-            # Unresolved lookup (RETRY or HIT_PENDING).
-            self._stats.increase_counter(
-                TieringOffloadingMetrics.LOOKUP_SYNC_TIME,
-                lookup_duration,
-                labelvalues=tier_label,
-            )
-            if result is LookupResult.RETRY:
-                observed = state.observed_lookups.setdefault(tier_label, {})
-                observed.setdefault(key, time.monotonic() - lookup_duration)
+        elif result is LookupResult.RETRY and state.observed_lookups is not None:
+            observed = state.observed_lookups.setdefault(tier_label, {})
+            observed.setdefault(key, time.monotonic() - lookup_duration)
 
     def on_job_registered(self, job_metadata: _JobMetadataLike) -> None:
         transfer_job = job_metadata.transfer_job
@@ -342,11 +346,6 @@ class TieringMetricsTracker:
             TieringOffloadingMetrics.LOOKUP_SYNC_DELAY,
             lookup_duration,
             tier_label,
-        )
-        self._stats.increase_counter(
-            TieringOffloadingMetrics.LOOKUP_SYNC_TIME,
-            lookup_duration,
-            labelvalues=tier_label,
         )
         if async_start_time is not None:
             self._stats.observe_histogram(
