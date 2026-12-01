@@ -4,6 +4,7 @@
 import pytest
 from transformers import AutoModel
 
+from vllm import PoolingParams
 from vllm.assets.base import VLLM_S3_BUCKET_URL
 from vllm.entrypoints.pooling.scoring.types import ScoreMultiModalParam
 from vllm.renderers.chat_utils import (
@@ -330,3 +331,53 @@ def test_model_text_mixed_documents(
         TEXT_MIXED_DOCS_TEST_DATA["query"],
         TEXT_MIXED_DOCS_TEST_DATA["documents"],
     )
+
+
+@pytest.mark.parametrize("model", MODELS)
+@pytest.mark.parametrize("dtype", ["half"])
+def test_max_tokens_per_doc_truncates_text_not_image(
+    vllm_runner,
+    model: str,
+    dtype: str,
+) -> None:
+    """`max_tokens_per_doc` limits only the text of an image + text document.
+
+    Scoring with the limit must equal scoring the same image with its text cut
+    to that many tokens beforehand.
+    """
+    image = ChatCompletionContentPartImageParam(
+        type="image_url", image_url={"url": PAPER_IMAGE_URL}
+    )
+
+    with vllm_runner(
+        model,
+        runner="pooling",
+        dtype=dtype,
+        max_model_len=2048,
+        mm_processor_kwargs=MM_PROCESSOR_KWARGS,
+        limit_mm_per_prompt=LIMIT_MM_PER_PROMPT,
+        # Identical prompts must score identically.
+        enable_prefix_caching=False,
+    ) as vllm_model:
+        llm = vllm_model.llm
+        tokenizer = llm.get_tokenizer()
+        doc_token_ids = tokenizer.encode(LONG_TEXT_DOC, add_special_tokens=False)
+
+        def score(text: str, max_tokens_per_doc: int = 0) -> float:
+            document = ScoreMultiModalParam(
+                content=[
+                    image,
+                    ChatCompletionContentPartTextParam(type="text", text=text),
+                ]
+            )
+            pooling_params = PoolingParams(
+                extra_kwargs={"max_tokens_per_doc": max_tokens_per_doc}
+            )
+            [output] = llm.score(
+                "slm markdown", document, pooling_params=pooling_params
+            )
+            return output.outputs.score
+
+        for limit in (1, 2):
+            expected = score(tokenizer.decode(doc_token_ids[:limit]))
+            assert score(LONG_TEXT_DOC, max_tokens_per_doc=limit) == expected
