@@ -468,6 +468,12 @@ class XPUPlatform(Platform):
             "fuse_rope_kvcache_cat_mla": "RoPE + KV cache + MLA fusion",
         }
         if compilation_config.mode != CompilationMode.NONE:
+            if envs.VLLM_BATCH_INVARIANT and pass_config.fuse_norm_quant:
+                logger.warning_once(
+                    "Disabling RMSNorm + quant fusion on XPU because its "
+                    "token-count-dependent reductions are not batch invariant."
+                )
+                pass_config.fuse_norm_quant = False
             for flag, feature_name in fusion_passes_to_disable.items():
                 if getattr(pass_config, flag):
                     logger.warning_once(
