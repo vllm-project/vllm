@@ -55,12 +55,15 @@ frame and timestamp. The default loader decodes up to 32 frames and the model
 keeps up to 16, matching Python's default loader and processor limits. The prompt
 labels every selected frame with its source timestamp, for both temporal sizes.
 
+Video preprocessing shares at most eight resize workers across requests, bounded
+by the process's available CPU parallelism. Frame order, timestamps, temporal
+padding, and per-frame resize/normalization remain the same.
+
 The Rust frontend does not accept `--media-io-kwargs`, including the optional
 `nemotron_shortcut_t2` training sampler. Use the Python frontend when that sampler
 or custom video frame limits are needed. Encoded videos use the Rust frontend's
-shared video decoder. The default build uses FFmpeg/FFprobe subprocesses;
-the optional [OpenCV build](#rust-video-decoding) decodes video in-process.
-Decoder pixels can differ slightly between backends. Audio inputs are not supported.
+existing FFmpeg/FFprobe decoder. No additional native SDK is required. Audio
+inputs are not supported.
 
 ## Offline Inference
 
@@ -912,10 +915,8 @@ Full example: [examples/generate/multimodal/openai_chat_completion_client_for_mu
 
 #### Video Decoding Backend
 
-The Python frontend decodes video bytes into frames using a selectable decoding
-backend. Four backends are supported. The Rust frontend uses the separate
-[build configuration below](#rust-video-decoding) and does not accept
-`--media-io-kwargs`.
+vLLM decodes video bytes into frames using a selectable decoding backend. Four
+backends are supported:
 
 | Backend | Device | Description |
 | --- | --- | --- |
@@ -979,49 +980,6 @@ vllm serve Qwen/Qwen3-VL-8B-Instruct \
   --media-io-kwargs '{"video": {"backend": "pynvvideocodec", "keyframe_sampling": "nearest"}}' \
   --mm-ipc-gpu-memory-gb 1
 ```
-
-#### Rust Video Decoding
-
-The default Rust frontend build decodes videos using FFmpeg/FFprobe subprocesses.
-To decode videos in-process with OpenCV, install the OpenCV development libraries
-(including video I/O), Clang, and pkg-config, then build from the repository root:
-
-```bash
-cargo build --manifest-path rust/Cargo.toml --release --bin vllm-rs --features opencv-video
-```
-
-Set `VLLM_USE_RUST_FRONTEND=1` and point `VLLM_RUST_FRONTEND_PATH` at the resulting
-`rust/target/release/vllm-rs` binary when serving. The OpenCV shared libraries must
-also be available to the binary at runtime.
-
-For threaded native color conversion, the repository includes a pinned OpenCV
-build recipe with upstream FFmpeg/swscale threading support. On Linux, install
-Git, CMake, Ninja, a C++ compiler, and the FFmpeg development packages
-(`libavcodec-dev`, `libavformat-dev`, `libavutil-dev`, `libswscale-dev`), then run:
-
-```bash
-bash tools/install_rust_opencv.sh "$HOME/.local/opt/vllm-opencv"
-export PKG_CONFIG_PATH="$HOME/.local/opt/vllm-opencv/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
-export LD_LIBRARY_PATH="$HOME/.local/opt/vllm-opencv/lib:${LD_LIBRARY_PATH:-}"
-cargo build --manifest-path rust/Cargo.toml --release --bin vllm-rs --features opencv-video
-```
-
-Choose an installation directory writable by your user. Keep `LD_LIBRARY_PATH`
-set when serving, since the binary links to that OpenCV build. The recipe pins
-OpenCV commit `99c35458fe27a0d74f0ea36a0435c18f02dcfc0e`; libswscale 6.4.100
-or newer is required for the threaded frame-conversion path. This installation
-does not replace the system OpenCV libraries or change the portable build's
-default decoder.
-
-This build prefers OpenCV and retains the FFmpeg fallback; keep FFmpeg/FFprobe
-installed for videos OpenCV cannot decode. OpenCV 4.11 or newer can read encoded
-bytes directly; older versions use a temporary file. Decoder pixels can differ
-slightly between backends. This option applies to models with Rust video support;
-it does not change their sampling policies or enable unsupported modalities.
-
-Nemotron Shortcut video preprocessing shares at most eight resize workers across
-requests, bounded by the process's available CPU parallelism. Frame ordering,
-timestamps, temporal padding, and per-frame resize/normalization remain the same.
 
 #### Video Frame Recovery
 
