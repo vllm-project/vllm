@@ -2103,19 +2103,14 @@ class ModelConfig:
             A dictionary containing the non-default generation config.
 
         """
-        config, _ = self._load_generation_config()
+        config, _ = self.load_generation_config()
         if config is None:
             return {}
 
         return config.to_diff_dict()
 
-    def get_generation_config_source(self) -> str:
-        """Where the default sampling parameters come from."""
-        if self.generation_config == "vllm":
-            return "vLLM defaults"
-        return self._load_generation_config()[1]
-
-    def _load_generation_config(self) -> tuple["GenerationConfig | None", str]:
+    def load_generation_config(self) -> tuple["GenerationConfig | None", str]:
+        """The generation config and where it came from."""
         if self.generation_config in {"auto", "vllm"}:
             return try_get_generation_config(
                 self.hf_config_path or self.model,
