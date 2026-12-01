@@ -43,8 +43,16 @@ def _mamba2_output_only(dstate, L, is_blackwell):
 GDN_MAX_BUFFER_LEN = 32
 
 
-def _gdn_decode(is_blackwell):
+def _gdn_decode(is_blackwell, low_rank_read, num_state_heads):
     # (block_v, num_warps, num_stages, nk); serving-batch optimum per device.
+    if low_rank_read:
+        # fp32 rings, keyed on decode rows x value heads: small batches need
+        # more programs, large ones narrow K tiles; tuned on B200 and GB300.
+        if num_state_heads <= 192:
+            return 32, 2, 1, 2
+        if num_state_heads <= 3072:
+            return 64, 2, 1, 4
+        return 64, 1, 1, 8
     if is_blackwell:
         return 128, 1, 3, 4
     return 64, 1, 3, 2
@@ -54,8 +62,9 @@ def get_replayssm_config(kernel: str, **shape) -> tuple:
     """Return the launch config for `kernel` (override > tuned default).
 
     kernel: "mamba2_output_only" or "gdn_decode". `shape` carries the keying
-    dims (dstate; `L` for the buffer length, default 16); hardware is
-    auto-detected.
+    dims (dstate; `L` for the buffer length, default 16; for "gdn_decode",
+    `low_rank_read` for fp32 rings and `num_state_heads` = decode rows x value
+    heads); hardware is auto-detected.
     """
     if kernel in _overrides:
         return _overrides[kernel]
@@ -63,5 +72,7 @@ def get_replayssm_config(kernel: str, **shape) -> tuple:
     if kernel == "mamba2_output_only":
         return _mamba2_output_only(shape["dstate"], shape.get("L", 16), bw)
     if kernel == "gdn_decode":
-        return _gdn_decode(bw)
+        return _gdn_decode(
+            bw, shape.get("low_rank_read", False), shape.get("num_state_heads", 0)
+        )
     raise ValueError(f"unknown ReplaySSM kernel config key: {kernel}")

@@ -359,6 +359,25 @@ def test_replayssm_standard_decode_gdn_forced_flush(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Need CUDA device")
+@pytest.mark.parametrize("batch", [4, 64, 256])
+def test_replayssm_standard_decode_gdn_fp32_batch_tiers(batch: int):
+    """fp32 rings pick the launch config by decode rows x value heads; these
+    batches reach every tier at the Qwen3.5-4B shape."""
+    _run_gdn_standard_decode(
+        state_dtype=torch.float32,
+        act_dtype=torch.bfloat16,
+        batch=batch,
+        num_q_heads=16,
+        num_v_heads=32,
+        head_k_dim=128,
+        head_v_dim=128,
+        max_cache_len=16,
+        num_steps=17,
+        n_pad=2,
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Need CUDA device")
 @pytest.mark.parametrize("precision", _PRECISIONS)
 def test_replayssm_standard_decode_gdn_per_row_write_pos(
     precision: tuple[torch.dtype, torch.dtype],
