@@ -376,10 +376,10 @@ class SimpleCPUOffloadWorker:
         Loads are submitted in start_load_kv() and stores in wait_for_save().
 
         Returns:
-            tuple of (finished_sending, finished_recving).
-            - finished_sending: always None (stores are reported by
-              build_connector_worker_meta()).
-            - finished_recving: req_ids whose loads have completed.
+            `(finished_sending, finished_recving)`, where `finished_sending` is
+                always `None` (stores are reported by
+                `build_connector_worker_meta()`) and `finished_recving` holds the
+                req_ids whose loads have completed.
 
         """
         finished_recving: set[str] = set()
