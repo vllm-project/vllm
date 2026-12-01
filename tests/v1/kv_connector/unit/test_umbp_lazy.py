@@ -43,6 +43,7 @@ from vllm.v1.core.kv_cache_utils import (
 from vllm.v1.core.sched.output import CachedRequestData, NewRequestData
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
+from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
 
 _BLOCK_SIZE = 16
@@ -151,6 +152,11 @@ def _key(scheduler, request: Request, index: int = 0) -> str:
 
 def _free_queue(pool: BlockPool) -> list[int]:
     return [block.block_id for block in pool.free_block_queue.iter_blocks_after(None)]
+
+
+def _after_free(scheduler) -> None:
+    """End a step without store completions, as core does after freeing."""
+    scheduler.update_connector_output(KVConnectorOutput())
 
 
 def _take_empty_blocks(pool: BlockPool) -> None:
@@ -666,3 +672,113 @@ def test_lazy_prefix_chain_skips_blocks_without_lookahead_hash(lazy_scheduler):
     assert len(request.block_hashes) == 1
     scheduler.request_finished(request, ([3, 4],))
     assert set(scheduler._lazy_prefix_chains_by_block) == {3}
+
+
+def test_lazy_offload_pins_freed_blocks_before_the_next_allocation(lazy_scheduler):
+    """Core allocates before build_connector_meta, which would see them evicted."""
+    scheduler, pool = lazy_scheduler(num_gpu_blocks=4)
+    blocks = _finish(scheduler, pool, _request("r", 2))
+    _after_free(scheduler)
+
+    pool.get_new_blocks(pool.get_num_free_blocks())
+    assert all(block.block_hash is not None for block in blocks)
+
+    metadata = _build(scheduler)
+    assert sorted(block_id for block_id, _ in _planned(metadata)) == sorted(
+        block.block_id for block in blocks
+    )
+    complete_store(scheduler, metadata.store_event)
+    assert all(block.ref_cnt == 0 for block in blocks)
+
+
+def test_lazy_offload_does_not_replan_a_deferred_key(lazy_scheduler):
+    """The chain of a resident tail reaches a prefix block pinned after free."""
+    request = _request("r", 2)
+    handle = _SchedulerHandle({})
+    scheduler, pool = lazy_scheduler(handle)
+    handle.hits[_key(scheduler, request, 1)] = True
+    head, tail = _finish(scheduler, pool, request)
+    _after_free(scheduler)
+
+    assert _planned(_build(scheduler)) == [(head.block_id, _key(scheduler, request))]
+    assert head.ref_cnt == 1 and tail.ref_cnt == 0
+
+
+def test_lazy_offload_holds_reset_until_deferred_plans_go_out(lazy_scheduler):
+    scheduler, pool = lazy_scheduler()
+    _finish(scheduler, pool, _request("r", 1))
+    _after_free(scheduler)
+
+    assert scheduler.has_pending_push_work()
+    assert not scheduler.reset_store()
+    complete_store(scheduler, _build(scheduler).store_event)
+    assert scheduler.reset_store()
+
+
+def test_lazy_offload_keeps_stepping_for_deferred_plans_while_backing_off(
+    lazy_scheduler,
+):
+    """Plans pinned after free still go out when a later lookup fails."""
+    handle = _UnreachableHandle(raises=True)
+    handle.down = False
+    scheduler, pool = lazy_scheduler(handle)
+    [block] = _finish(scheduler, pool, _request("r", 1))
+    _after_free(scheduler)
+    handle.down = True
+    _finish(scheduler, pool, _request("other", 1, first_token=100))
+    _after_free(scheduler)
+
+    assert scheduler.has_pending_push_work()
+    assert [plan.block_id for plan in _build(scheduler).store_plans] == [block.block_id]
+
+
+def test_lazy_offload_releases_deferred_blocks_after_every_worker(lazy_scheduler):
+    scheduler, pool = lazy_scheduler(
+        vllm_config=_vllm_config({"lazy_offload": True}, world_size=2)
+    )
+    [block] = _finish(scheduler, pool, _request("r", 1))
+    _after_free(scheduler)
+    metadata = _build(scheduler)
+
+    complete_store(scheduler, metadata.store_event)
+    assert block.ref_cnt == 1
+    complete_store(scheduler, metadata.store_event)
+    assert block.ref_cnt == 0
+
+
+def test_lazy_offload_releases_deferred_blocks_when_their_store_fails(
+    lazy_scheduler, clock
+):
+    handle = _SchedulerHandle({})
+    scheduler, pool = lazy_scheduler(handle)
+    request = _request("r", 1)
+    [block] = _finish(scheduler, pool, request)
+    _after_free(scheduler)
+    metadata = _build(scheduler)
+
+    complete_store(
+        scheduler, metadata.store_event, failed=[(0, request.block_hashes[0])]
+    )
+
+    assert block.ref_cnt == 0
+    queries = len(handle.queries)
+    _after_free(scheduler)
+    assert len(handle.queries) == queries
+    clock.now += umbp_scheduler._LAZY_RETRY_MAX_S
+    _after_free(scheduler)
+    assert len(handle.queries) == queries + 1
+
+
+def test_lazy_offload_backs_off_the_scan_after_free_too(lazy_scheduler, clock):
+    handle = _UnreachableHandle(raises=True)
+    scheduler, pool = lazy_scheduler(handle)
+    [block] = _finish(scheduler, pool, _request("r", 1))
+
+    _after_free(scheduler)
+    _after_free(scheduler)
+    assert len(handle.queries) == 1
+
+    handle.down = False
+    clock.now += umbp_scheduler._LAZY_RETRY_INITIAL_S
+    _after_free(scheduler)
+    assert [plan.block_id for plan in _build(scheduler).store_plans] == [block.block_id]

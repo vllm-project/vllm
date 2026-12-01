@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence, Set
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
@@ -395,6 +395,11 @@ class UMBPStoreConnectorScheduler:
             int,
             tuple[tuple[tuple[int, str, int, bytes], ...], int],
         ] = {}
+        # Lazy plans made by the scan after core frees finished requests. Their
+        # blocks are pinned then, and the plans go out with the next metadata.
+        self._lazy_deferred_plans: list[BlockTransferPlan] = []
+        self._lazy_deferred_window: list[int] = []
+        self._lazy_deferred_block_ids: set[int] = set()
         configured_lazy_target = extra.get("lazy_offload_max_blocks")
         if configured_lazy_target is not None and (
             type(configured_lazy_target) is not int or configured_lazy_target < 0
@@ -760,9 +765,7 @@ class UMBPStoreConnectorScheduler:
         self, scheduler_output: SchedulerOutput
     ) -> UMBPConnectorMetadata:
         meta = UMBPConnectorMetadata(async_load=self.load_async)
-        reserved_store_keys = {
-            key for event in self._store_events.values() for key in event.iter_keys()
-        }
+        reserved_store_keys = self._reserved_store_keys()
         for request_id in scheduler_output.finished_req_ids:
             self._pending_loads.pop(request_id, None)
             self._load_specs.pop(request_id, None)
@@ -947,13 +950,33 @@ class UMBPStoreConnectorScheduler:
             now = time.monotonic()
             if now >= self._lazy_retry_at and now >= self._lazy_store_retry_at:
                 lazy_plans, lazy_window, lookup_succeeded = (
-                    self._prepare_lazy_store_plans()
+                    self._prepare_lazy_store_plans(
+                        {
+                            key
+                            for plans in meta.store_plan_groups()
+                            for key in (
+                                plans.keys
+                                if isinstance(plans, BlockStoreBatch)
+                                else (plan.key for plan in plans)
+                            )
+                        }
+                    )
                 )
                 meta.store_plans.extend(lazy_plans)
                 self._record_lazy_lookup(lookup_succeeded)
                 if lazy_plans:
                     # Pinning shifts later blocks into the window.
                     self._lazy_scan_pending = True
+        # Plans from the scan after the last free, already pinned. They were
+        # next to be evicted first, so they lead the window.
+        deferred_block_ids = self._lazy_deferred_block_ids
+        if self._lazy_deferred_plans:
+            meta.store_plans.extend(self._lazy_deferred_plans)
+            lazy_plans = self._lazy_deferred_plans + lazy_plans
+            lazy_window = (*self._lazy_deferred_window, *lazy_window)
+            self._lazy_deferred_plans = []
+            self._lazy_deferred_window = []
+            self._lazy_deferred_block_ids = set()
         event_plan_groups = tuple(meta.store_plan_groups())
         if event_plan_groups:
             event = self._store_event_counter
@@ -979,6 +1002,7 @@ class UMBPStoreConnectorScheduler:
                                 else (plan.block_id for plan in plans)
                             )
                         )
+                        if block_id not in deferred_block_ids
                     ]
                 )
                 # Transfer ownership from request-finish pins to the event.
@@ -989,10 +1013,54 @@ class UMBPStoreConnectorScheduler:
                     )
         return meta
 
+    def _scan_lazy_after_free(self) -> None:
+        """Pin lazy misses before the next allocation can evict them.
+
+        Core frees finished requests, then calls update_connector_output, and
+        only then does the next schedule() allocate from the head of the free
+        queue. build_connector_meta scans after that allocation, so without
+        this scan freed blocks could be evicted before any scan saw them.
+        """
+        pool = self._gpu_block_pool
+        now = time.monotonic()
+        if pool is None or now < self._lazy_retry_at or now < self._lazy_store_retry_at:
+            return
+        plans, window, lookup_succeeded = self._prepare_lazy_store_plans()
+        self._record_lazy_lookup(lookup_succeeded)
+        if not plans:
+            return
+        new_block_ids = [
+            block_id
+            for block_id in dict.fromkeys(plan.block_id for plan in plans)
+            if block_id not in self._lazy_deferred_block_ids
+        ]
+        pool.touch([pool.blocks[block_id] for block_id in new_block_ids])
+        self._lazy_deferred_block_ids.update(new_block_ids)
+        self._lazy_deferred_plans.extend(plans)
+        self._lazy_deferred_window.extend(window)
+        # Pinning shifts later blocks into the window.
+        self._lazy_scan_pending = True
+
+    def _reserved_store_keys(self) -> set[str]:
+        """Keys whose store is in flight or goes out with the next metadata."""
+        keys = {
+            key for event in self._store_events.values() for key in event.iter_keys()
+        }
+        keys.update(plan.key for plan in self._lazy_deferred_plans)
+        keys.update(
+            plan.key
+            for plans in self._pending_finished_stores.values()
+            for plan in plans
+        )
+        return keys
+
     def _prepare_lazy_store_plans(
-        self,
+        self, reserved_keys: Set[str] = frozenset()
     ) -> tuple[list[BlockTransferPlan], tuple[int, ...], bool]:
-        """Return plans, their blocks found in the window, and lookup success."""
+        """Return plans, their blocks found in the window, and lookup success.
+
+        `reserved_keys` are keys already planned in the metadata being built.
+        """
         pool = self._gpu_block_pool
         if (
             pool is None
@@ -1017,9 +1085,7 @@ class UMBPStoreConnectorScheduler:
         unhashed = 0
         walked: list[KVCacheBlock] = []
         window_position: dict[int, int] = {}
-        in_flight_keys = {
-            key for event in self._store_events.values() for key in event.iter_keys()
-        }
+        in_flight_keys = self._reserved_store_keys() | reserved_keys
         aliases = getattr(pool, "cached_block_hashes_by_block", {})
         prefix_groups = self.kv_cache_config.prefix_cacheable_group_ids
         settled = self._lazy_settled
@@ -1669,9 +1735,7 @@ class UMBPStoreConnectorScheduler:
         save_limit = (
             request.num_tokens if self.save_decode_cache else request.num_prompt_tokens
         )
-        reserved_keys = {
-            key for event in self._store_events.values() for key in event.iter_keys()
-        }
+        reserved_keys = self._reserved_store_keys()
         plans = self._store_plans(
             request,
             tracker,
@@ -1819,8 +1883,12 @@ class UMBPStoreConnectorScheduler:
 
     def update_connector_output(self, output: KVConnectorOutput) -> None:
         metadata = output.kv_connector_worker_meta
-        if not isinstance(metadata, UMBPConnectorWorkerMetadata):
-            return
+        if isinstance(metadata, UMBPConnectorWorkerMetadata):
+            self._complete_store_events(metadata)
+        if self.lazy_offload:
+            self._scan_lazy_after_free()
+
+    def _complete_store_events(self, metadata: UMBPConnectorWorkerMetadata) -> None:
         pool = self._gpu_block_pool
         for event_id, result in metadata.store_events.items():
             event = self._store_events.get(event_id)
@@ -2046,13 +2114,18 @@ class UMBPStoreConnectorScheduler:
                 and time.monotonic() >= self._lazy_store_retry_at
             )
             or bool(self._pending_finished_stores)
+            or bool(self._lazy_deferred_plans)
             or bool(self._store_events)
             or self._event_lookup is not None
             or bool(self._pending_event_objects)
         )
 
     def reset_store(self) -> bool:
-        if self._store_events or self._pending_finished_stores:
+        if (
+            self._store_events
+            or self._pending_finished_stores
+            or self._lazy_deferred_plans
+        ):
             return False
         for pending in self._pending_lookups.values():
             pending.future.cancel()
