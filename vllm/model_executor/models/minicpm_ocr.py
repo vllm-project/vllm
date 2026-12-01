@@ -161,7 +161,9 @@ class MiniCPMOcrProcessingInfo(MiniCPMV4_6ProcessingInfo):
         )
 
         max_slice_nums, downsample_mode = self._get_slicing_kwargs(modality)
-        image_processor = self._pinned_image_processor(downsample_mode)
+        image_processor = self._pinned_image_processor(
+            downsample_mode, self._get_sliced_image_processor({}, modality)
+        )
         hf_image_size = (size.height, size.width)
         if (
             modality != "image"
@@ -190,7 +192,8 @@ class MiniCPMOcrProcessingInfo(MiniCPMV4_6ProcessingInfo):
             TINY_RESOLUTION,
         )
 
-        if self.get_image_processor().scale_resolution >= TINY_RESOLUTION:
+        image_processor = self._get_sliced_image_processor({}, "image")
+        if image_processor.scale_resolution >= TINY_RESOLUTION:
             return []
         max_ratio = _MAX_ASPECT_RATIO["image"]
         sizes = [
