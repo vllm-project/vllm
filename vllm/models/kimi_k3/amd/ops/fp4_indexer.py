@@ -112,7 +112,20 @@ def _quantize_key(K, Cache, Slots, KS: tl.constexpr, CS: tl.constexpr):
         tl.store(Cache + page * CS + 4096 + tl.arange(0, 4) * 64 + shuffled, scales)
 
 
-@triton.jit(do_not_specialize=["num_queries", "num_keys", "QS", "QH", "WS", "KS", "CS"])
+_UNSPECIALIZED = [
+    "num_queries",
+    "num_extra",
+    "extra_start",
+    "num_keys",
+    "QS",
+    "QH",
+    "WS",
+    "KS",
+    "CS",
+]
+
+
+@triton.jit(do_not_specialize=_UNSPECIALIZED)
 def _quantize_index_qk(
     Q,
     Weights,
@@ -125,6 +138,8 @@ def _quantize_index_qk(
     Cache,
     Slots,
     num_queries,
+    num_extra,
+    extra_start,
     num_keys,
     weight_scale,
     QS,
@@ -136,21 +151,27 @@ def _quantize_index_qk(
     EPS: tl.constexpr,
 ):
     pid = tl.program_id(0)
-    if pid < num_queries * 64:
+    if pid < (num_queries + num_extra) * 64:
         row, head = pid // 64, pid % 64
+        # Output rows past the decode queries are the prefill rows from
+        # `extra_start`; their weights stay with the prefill scorer.
+        source = row
+        if row >= num_queries:
+            source = extra_start + row - num_queries
         group = tl.arange(0, 4)
         scale_offsets = row * 256 + group * 64 + (head % 16) * 4 + head // 16
         if head < H:
-            values = tl.load(Q + row * QS + head * QH + tl.arange(0, 128))
+            values = tl.load(Q + source * QS + head * QH + tl.arange(0, 128))
             packed, scales = _quantize(values.to(tl.float32))
             tl.store(Payload + (row * H + head) * 64 + tl.arange(0, 64), packed)
             tl.store(Scales + scale_offsets, scales)
-            weight = tl.load(Weights + row * WS + head).to(tl.float32)
-            tl.store(WeightsOut + row * H + head, weight * weight_scale)
+            if row < num_queries:
+                weight = tl.load(Weights + row * WS + head).to(tl.float32)
+                tl.store(WeightsOut + row * H + head, weight * weight_scale)
         else:
             tl.store(Scales + scale_offsets, tl.full((4,), 0, tl.uint8))
     else:
-        row = pid - num_queries * 64
+        row = pid - (num_queries + num_extra) * 64
         slot = tl.load(Slots + row).to(tl.int64)
         if slot >= 0:
             cols = tl.arange(0, 128)
@@ -224,12 +245,15 @@ def quantize_index_qk(
     cache: torch.Tensor,
     slots: torch.Tensor,
     norm: tuple[torch.Tensor, torch.Tensor, float],
+    extra_rows: tuple[int, int] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """LayerNorm and store raw keys, and quantize the leading query rows.
 
     One launch replaces the key LayerNorm, `store_keys`, `quantize_queries` and
     the FP32 weight scaling: it returns the query payload, its scales and the
-    weights times `weight_scale`.
+    weights times `weight_scale`. `extra_rows` is a [start, end) range of
+    further query rows (a prefill row shard) whose payload and scales follow
+    the leading rows'.
     """
     cache_views(cache)
     if q.ndim != 3 or q.shape[2] != 128 or q.stride(2) != 1:
@@ -244,12 +268,16 @@ def quantize_index_qk(
     num_keys = slots.numel()
     if slots.ndim != 1 or keys.shape[0] < num_keys or slots.stride(0) != 1:
         raise ValueError("Each key requires one contiguous slot entry")
-    payload = torch.empty((num_queries, heads, 64), device=q.device, dtype=torch.uint8)
-    scales = torch.empty((num_queries, 1, 4, 16, 4), device=q.device, dtype=torch.uint8)
+    extra_start, extra_end = extra_rows or (0, 0)
+    num_extra = extra_end - extra_start
+    assert num_extra >= 0 and extra_end <= q.shape[0]
+    rows = num_queries + num_extra
+    payload = torch.empty((rows, heads, 64), device=q.device, dtype=torch.uint8)
+    scales = torch.empty((rows, 1, 4, 16, 4), device=q.device, dtype=torch.uint8)
     weights_out = torch.empty(
         (num_queries, heads), device=q.device, dtype=torch.float32
     )
-    programs = num_queries * 64 + num_keys
+    programs = rows * 64 + num_keys
     if programs:
         norm_weight, norm_bias, eps = norm
         _quantize_index_qk[(programs,)](
@@ -264,6 +292,8 @@ def quantize_index_qk(
             cache,
             slots,
             num_queries,
+            num_extra,
+            extra_start,
             num_keys,
             weight_scale,
             q.stride(0),

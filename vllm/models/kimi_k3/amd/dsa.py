@@ -63,7 +63,11 @@ from .ops.fp4_indexer import (
     score_paged,
     store_keys,
 )
-from .ops.fp4_indexer_prefill import prefill_chunks, prefill_workspace_bytes
+from .ops.fp4_indexer_prefill import (
+    prefill_chunks,
+    prefill_rows,
+    prefill_workspace_bytes,
+)
 
 logger = init_logger(__name__)
 
@@ -311,18 +315,29 @@ def _fp4_indexer(
     # them, and quantizes the decode queries with their scaled weights.
     fused = k_norm_weight is not None
     quantized = None
+    prefill_quantized = None
     if fused:
         assert k_norm_bias is not None
+        num_queries = m.num_decode_tokens if m.num_decodes else 0
+        # The same launch quantizes this rank's prefill row shard.
+        rows = prefill_rows(m.prefill) if m.num_prefills else None
         quantized = quantize_index_qk(
             q,
             weights,
-            m.num_decode_tokens if m.num_decodes else 0,
+            num_queries,
             weight_scale,
             k,
             cache,
             m.slot_mapping,
             (k_norm_weight, k_norm_bias, k_norm_eps),
+            rows,
         )
+        if rows is not None:
+            prefill_quantized = (
+                rows[0],
+                quantized[0][num_queries:],
+                quantized[1][num_queries:],
+            )
     else:
         store_keys(k[: m.slot_mapping.numel()], cache, m.slot_mapping)
     # Decode rows are fully written by the top-k, which pads short rows with -1.
@@ -341,6 +356,7 @@ def _fp4_indexer(
             dcp_world_size,
             interleave,
             weight_scale,
+            prefill_quantized,
         )
     if m.num_decodes:
         decode = m.decode
@@ -647,13 +663,20 @@ class KimiK3DSAIndexer(nn.Module):
         return indexer_op.forward_hip(hidden_states, q_fp8, index_k, weights)
 
     def forward_raw_keys(
-        self, index_q_input: torch.Tensor, raw_k: torch.Tensor, raw_v: torch.Tensor
+        self,
+        index_q_input: torch.Tensor,
+        raw_k: torch.Tensor,
+        raw_v: torch.Tensor,
+        index_q: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """MXFP4 `forward` from precomputed wk/wv outputs, LayerNorm fused."""
+        """MXFP4 `forward` from precomputed wk/wv outputs, LayerNorm fused.
+
+        `index_q` is the wq_index output when the caller already has it.
+        """
         assert self.use_fp4 and isinstance(self.k_index_norm, KimiK3DSAIndexerKNorm)
-        index_q = self.wq_index(index_q_input)[0].view(
-            -1, self.index_num_heads, self.index_head_dim
-        )
+        if index_q is None:
+            index_q = self.wq_index(index_q_input)[0]
+        index_q = index_q.view(-1, self.index_num_heads, self.index_head_dim)
         norm = self.k_index_norm
         norm_weight, norm_bias = norm.affine(raw_k.dtype)
         dcp = get_dcp_group()
@@ -688,15 +711,16 @@ def _is_bf16_linear(layer: nn.Module | None) -> bool:
 class KimiK3DSAMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
     """DSA MLA wrapper whose AITER path fuses the decode prologue.
 
-    One GEMM produces q_a, kv_a, the indexer key and weights and the output gate;
-    the q/kv RMSNorms, the indexer key LayerNorm and quantization, and the gate
-    sigmoid-multiply are each one launch.
+    One GEMM produces q_a, kv_a, the indexer key and weights and the output gate,
+    and one more q_b with the indexer query; the q/kv RMSNorms, the indexer key
+    LayerNorm and quantization, and the gate sigmoid-multiply are each one launch.
     """
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self._hidden_proj_weight: torch.Tensor | None = None
         self._hidden_split: list[int] = []
+        self._q_proj_weight: torch.Tensor | None = None
 
     def _fusion_supported(self) -> bool:
         indexer = self.indexer
@@ -753,6 +777,20 @@ class KimiK3DSAMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             indexer.index_num_heads,
             self.g_proj.weight.shape[0],
         ]
+        # q_b and the indexer query projection share q_c. wq_index may be
+        # quantized (fp8 checkpoints): the two then stay separate.
+        q_b = cast(LinearBase, self.q_b_proj)
+        wq = indexer.wq_index
+        if all(_is_bf16_linear(layer) and layer.bias is None for layer in (q_b, wq)):
+            q_weight = cast(
+                torch.Tensor,
+                refill_derived(
+                    self, "_q_proj_weight", torch.cat([q_b.weight, wq.weight])
+                ),
+            )
+            rows = q_b.weight.shape[0]
+            q_b.weight.data = q_weight[:rows]
+            wq.weight.data = q_weight[rows:]
 
     def forward(
         self,
@@ -780,9 +818,19 @@ class KimiK3DSAMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
         )
         k_pe = k_pe.unsqueeze(1)
         assert self.q_b_proj is not None
-        q = self.q_b_proj(q_c)[0].view(-1, self.num_heads, self.qk_head_dim)
+        index_q = None
+        if self._q_proj_weight is None:
+            q = self.q_b_proj(q_c)[0]
+        else:
+            width = self.num_heads * self.qk_head_dim
+            q, index_q = torch.ops.vllm.rocm_unquantized_gemm(
+                q_c, self._q_proj_weight, None
+            ).split([width, self._q_proj_weight.shape[0] - width], -1)
+        q = q.view(-1, self.num_heads, self.qk_head_dim)
         if self.indexer is not None and self.is_sparse and not self.skip_topk:
-            cast(KimiK3DSAIndexer, self.indexer).forward_raw_keys(q_c, raw_k, raw_v)
+            cast(KimiK3DSAIndexer, self.indexer).forward_raw_keys(
+                q_c, raw_k, raw_v, index_q
+            )
         if self.is_sparse:
             self.mla_attn.impl.record_logical_topk_ready()  # type: ignore[attr-defined]
         attn_out = self.mla_attn(

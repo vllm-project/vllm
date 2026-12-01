@@ -447,6 +447,50 @@ def test_quantize_index_qk_matches_unfused(heads, num_queries, num_keys):
     torch.testing.assert_close(q_scales, ref_scales, rtol=0, atol=0)
     ref_weights = raw_w[:num_queries].float() * scale
     torch.testing.assert_close(weights, ref_weights, rtol=0, atol=0)
+    # A further row range (a prefill row shard) follows the leading rows.
+    if rows >= 4:
+        extra = (rows // 2, rows - 1)
+        payload, q_scales, _ = quantize_index_qk(
+            q,
+            raw_w,
+            num_queries,
+            scale,
+            raw_k,
+            caches[1],
+            slots,
+            (weight, bias, 1e-5),
+            extra,
+        )
+        ref = [quantize_queries(q[:num_queries]), quantize_queries(q[slice(*extra)])]
+        torch.testing.assert_close(payload, torch.cat([r[0] for r in ref]))
+        torch.testing.assert_close(q_scales, torch.cat([r[1] for r in ref]))
+        torch.testing.assert_close(backing[1], backing[0], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("rows,world,k,valid", [(1, 8, 2048, 16384), (7, 8, 2048, 900)])
+def test_select_dcp_candidates_matches_topk(rows, world, k, valid):
+    """The one-launch select keeps the set `torch.topk` keeps, -1 padded."""
+    from vllm.model_executor.kernels.attention.dsa.dcp_indexer_rocm import (
+        select_dcp_candidates,
+    )
+
+    torch.manual_seed(rows + valid)
+    invalid = torch.iinfo(torch.int64).min
+    scores = torch.randint(-(2**31), 2**31, (rows, world * k), dtype=torch.int64)
+    # Few distinct scores: ties resolve by the id word.
+    scores[:, ::2] = scores[:, :1]
+    ids = torch.stack([torch.randperm(world * k) for _ in range(rows)])
+    keys = (scores << 32) | (0xFFFFFFFF - ids)
+    drop = torch.stack([torch.randperm(world * k) for _ in range(rows)]) >= valid
+    keys[drop] = invalid
+    keys = keys.cuda()
+    out = torch.full((rows, k), 123, dtype=torch.int32, device="cuda")
+    select_dcp_candidates(keys, out)
+    top = keys.topk(min(k, world * k), dim=-1).values
+    want = torch.where(top != invalid, 0xFFFFFFFF - (top & 0xFFFFFFFF), -1).int()
+    torch.testing.assert_close(out.sort(1).values, want.sort(1).values)
+    kept = (out >= 0).sum(1)
+    assert all(bool((out[r, : kept[r]] >= 0).all()) for r in range(rows))
 
 
 @pytest.mark.parametrize("return_scores", [False, True])

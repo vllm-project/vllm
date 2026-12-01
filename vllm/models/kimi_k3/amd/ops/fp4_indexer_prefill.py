@@ -168,7 +168,7 @@ def _stage_keys(
         + slot[:, None] * 16
         + byte[None, :] % 16
     )
-    tl.store(Payload + target, value, token[:, None] < Total)
+    tl.store(Payload + target, value)
     group = tl.arange(0, 4)
     scale = tl.load(
         Packed + source[:, None] * 68 + 64 + group[None, :], token[:, None] < Total, 0
@@ -179,7 +179,20 @@ def _stage_keys(
         + slot[:, None] % 16 * 4
         + slot[:, None] // 16
     )
-    tl.store(Scales + target_scale, scale, token[:, None] < Total)
+    tl.store(Scales + target_scale, scale)
+
+
+@triton.jit
+def _rebase_selected(
+    Selected, Starts, K: tl.constexpr, SS: tl.constexpr, B: tl.constexpr
+):
+    row = tl.program_id(0)
+    col = tl.program_id(1) * B + tl.arange(0, B)
+    value = tl.load(Selected + row * SS + col, col < K, other=-1)
+    start = tl.load(Starts + row)
+    tl.store(
+        Selected + row * SS + col, tl.where(value >= 0, value - start, -1), col < K
+    )
 
 
 def prefill_workspace_bytes(max_keys, max_reqs, world, interleave):
@@ -221,9 +234,10 @@ def stage_keys(cache, chunk, world, interleave, all_cu=None):
     )
     gathered = get_dcp_group().all_gather(packed, dim=0) if world > 1 else packed
     pages = triton.cdiv(chunk.total_seq_lens, 64)
-    payload = torch.zeros((pages, 1, 4, 64, 16), device=device, dtype=torch.uint8)
-    scales = torch.zeros((pages, 1, 4, 64), device=device, dtype=torch.uint8)
-    _stage_keys[(triton.cdiv(chunk.total_seq_lens, 32),)](
+    # _stage_keys writes every slot of every page (zeros past the last key).
+    payload = torch.empty((pages, 1, 4, 64, 16), device=device, dtype=torch.uint8)
+    scales = torch.empty((pages, 1, 4, 64), device=device, dtype=torch.uint8)
+    _stage_keys[(pages * 2,)](
         gathered,
         chunk.token_to_seq,
         cu,
@@ -251,6 +265,7 @@ def prefill_indexer(
     staged_keys=None,
     pending=None,
     plan=None,
+    quantized=None,
 ):
     from aiter.ops.flydsl.kernels.mqa_logits.pa_mqa_logits_fp4_prefill import (
         flydsl_pa_mqa_logits_fp4_prefill,
@@ -274,7 +289,15 @@ def prefill_indexer(
     for query in plan.queries:
         start, end = query.start, query.end
         starts, ends = query.row_starts, query.row_ends
-        qp, qs = quantize_queries(q[start:end])
+        if quantized is None:
+            qp, qs = quantize_queries(q[start:end])
+        else:
+            # `quantize_index_qk` already quantized this rank's rows.
+            base, payload_q, scales_q = quantized
+            qp, qs = (
+                payload_q[start - base : end - base],
+                scales_q[start - base : end - base],
+            )
         logits = torch.empty((end - start, width), device=q.device, dtype=torch.float32)
         flydsl_pa_mqa_logits_fp4_prefill(
             qp,
@@ -308,7 +331,9 @@ def prefill_indexer(
             k=out.shape[1],
         )
         # The public Kimi indexer output uses sequence-relative global IDs.
-        selected.copy_(torch.where(selected >= 0, selected - starts[:, None], -1))
+        _rebase_selected[(end - start, triton.cdiv(out.shape[1], 256))](
+            selected, starts, out.shape[1], selected.stride(0), 256
+        )
     if pending is not None:
         pending.append((chunk.token_start, chunk.token_end, local_out))
         return
@@ -316,8 +341,22 @@ def prefill_indexer(
     out[chunk.token_start : chunk.token_end].copy_(selected[:count])
 
 
-def prefill_chunks(q, weights, cache, out, metadata, world, interleave, weight_scale):
-    """Reuse each request set's keys and exchange all query chunks together."""
+def prefill_rows(metadata) -> tuple[int, int] | None:
+    """This rank's query rows when one chunk holds them all (else None)."""
+    plans = getattr(metadata, "plans", None)
+    if not plans or len(plans) != 1 or not plans[0].queries:
+        return None
+    return plans[0].queries[0].start, plans[0].queries[-1].end
+
+
+def prefill_chunks(
+    q, weights, cache, out, metadata, world, interleave, weight_scale, quantized=None
+):
+    """Reuse each request set's keys and exchange all query chunks together.
+
+    `quantized` is (first row, payload, scales) from `quantize_index_qk` for
+    `prefill_rows(metadata)`.
+    """
     gathered_keys = None
     pending: list[tuple[int, int, torch.Tensor]] = []
     for chunk, plan in zip(metadata.chunks, metadata.plans, strict=True):
@@ -341,6 +380,7 @@ def prefill_chunks(q, weights, cache, out, metadata, world, interleave, weight_s
             staged_keys=gathered_keys[1],
             pending=pending,
             plan=plan,
+            quantized=quantized,
         )
     if not pending:
         return
