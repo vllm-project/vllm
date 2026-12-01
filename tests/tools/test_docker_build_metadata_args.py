@@ -96,7 +96,6 @@ def test_nightly_metadata_args_fall_back_to_pipeline_slug() -> None:
 @pytest.mark.parametrize(
     ("variant", "expected_image_tag"),
     [
-        ("rust-frontend", "vllm/vllm-rust-frontend:nightly-def456"),
         ("efa", "vllm/vllm-openai:efa-nightly-def456"),
         ("cu135-efa", "vllm/vllm-openai:cu135-nightly-def456-efa"),
     ],
@@ -104,7 +103,7 @@ def test_nightly_metadata_args_fall_back_to_pipeline_slug() -> None:
 def test_nightly_variant_tags_match_published_nightly_tags(
     variant: str, expected_image_tag: str
 ) -> None:
-    """The embedded tag matches the public commit-pinned nightly tag."""
+    """push-nightly-builds.sh <variant> publishes as <variant>-nightly-<commit>."""
     args = run_helper(
         variant,
         env={"BUILDKITE": "1", "BUILDKITE_COMMIT": "def456", "NIGHTLY": "1"},
@@ -113,16 +112,23 @@ def test_nightly_variant_tags_match_published_nightly_tags(
     assert build_args(args)["VLLM_IMAGE_TAG"] == expected_image_tag
 
 
-def test_rust_frontend_respects_image_name_override() -> None:
+def test_empty_public_variant_keeps_staging_suffix() -> None:
     args = run_helper(
         "rust-frontend",
+        "",
         env={
-            "BUILDKITE_COMMIT": "abc123",
-            "RELEASE_VERSION": "v1.2.3",
-            "VLLM_DOCKER_IMAGE_NAME": "example/frontend",
+            "BUILDKITE_COMMIT": "def456",
+            "NIGHTLY": "1",
+            "VLLM_DOCKER_IMAGE_NAME": "vllm/vllm-rust-frontend",
         },
     )
-    assert build_args(args)["VLLM_IMAGE_TAG"] == "example/frontend:v1.2.3"
+    assert (
+        build_args(args)["VLLM_IMAGE_TAG"] == "vllm/vllm-rust-frontend:nightly-def456"
+    )
+    assert option_values(args, "--tag") == [
+        "public.ecr.aws/q9t5s3a7/vllm-release-repo:"
+        f"def456-{os.uname().machine}-rust-frontend"
+    ]
 
 
 def test_local_metadata_args_use_local_overrides() -> None:
