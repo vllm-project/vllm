@@ -10,11 +10,14 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm.models.kimi_k3.nvidia import model as kimi
-from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.moe.ep.layer import (
+# The specialized decode is built on the CuTe DSL, which only NVIDIA builds ship.
+pytest.importorskip("cutlass")
+
+from vllm.models.kimi_k3.nvidia import model as kimi  # noqa: E402
+from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.moe.ep.layer import (  # noqa: E402, E501
     FRONT_MAX,
 )
-from vllm.models.kimi_k3.nvidia.specialized_decode.runtime import dep
+from vllm.models.kimi_k3.nvidia.specialized_decode.runtime import dep  # noqa: E402
 
 ENV = "VLLM_KIMI_K3_HYBRID_EP_MOE"
 
