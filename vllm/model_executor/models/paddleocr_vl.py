@@ -328,7 +328,6 @@ class Projector(nn.Module):
         self,
         text_config: PreTrainedConfig,
         vision_config: PreTrainedConfig,
-        quant_config: QuantizationConfig | None = None,
         prefix: str = "",
     ):
         super().__init__()
@@ -347,18 +346,21 @@ class Projector(nn.Module):
         self.pre_norm = torch.nn.LayerNorm(self.vision_config.hidden_size, eps=1e-05)
         self.act = GELUActivation()
         # Parallel linears (not nn.Linear) so tower/connector LoRA can attach.
+        # Leave unquantized (quant_config=None) to match the previous nn.Linear
+        # projector; quantized checkpoints that never listed mlp_AR in ignore
+        # lists would otherwise fail or change numerics.
         self.linear_1 = ColumnParallelLinear(
             self.hidden_size,
             self.hidden_size,
             bias=True,
-            quant_config=quant_config,
+            quant_config=None,
             prefix=f"{prefix}.linear_1",
         )
         self.linear_2 = RowParallelLinear(
             self.hidden_size,
             self.text_config.hidden_size,
             bias=True,
-            quant_config=quant_config,
+            quant_config=None,
             prefix=f"{prefix}.linear_2",
         )
 
@@ -1021,7 +1023,6 @@ class PaddleOCRVLForConditionalGeneration(
             self.mlp_AR = Projector(
                 config.text_config,
                 config.vision_config,
-                quant_config=quant_config,
                 prefix=maybe_prefix(prefix, "mlp_AR"),
             )
 
