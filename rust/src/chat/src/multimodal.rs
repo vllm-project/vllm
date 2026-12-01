@@ -2248,7 +2248,14 @@ mod tests {
                 modality: Modality::Video,
                 placeholder: info.video.as_ref().unwrap().placeholder.clone(),
                 replacements: (0..count)
-                    .map(|_| PromptReplacement::repeated(Modality::Video, "<SPECIAL_30>", 1018, 2))
+                    .map(|_| {
+                        Arc::new(PromptReplacement::repeated(
+                            Modality::Video,
+                            "<SPECIAL_30>",
+                            1018,
+                            2,
+                        ))
+                    })
                     .collect(),
                 items: Vec::new(),
             };
