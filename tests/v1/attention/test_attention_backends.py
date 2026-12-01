@@ -1035,6 +1035,36 @@ def test_flashinfer_bf16_query_ignores_q_scale(
 
 
 @pytest.mark.skipif(
+    AttentionBackendEnum.TRITON_ATTN not in BACKENDS_TO_TEST,
+    reason="Triton attention is not available.",
+)
+@pytest.mark.parametrize("kv_cache_dtype", ["fp8", "auto"])
+@pytest.mark.parametrize("batch_spec_name", ["small_decode", "small_prefill"])
+def test_triton_bf16_query_ignores_q_scale(
+    default_vllm_config, batch_spec_name, kv_cache_dtype
+):
+    """A BF16 query was never quantized with the layer's q_scale, so Triton
+    prefill and decode must not descale it."""
+
+    def causal_mask_mod(b, h, q_idx, kv_idx, *, context_len):
+        return (q_idx + context_len) >= kv_idx
+
+    attention_config = AttentionConfig(
+        disable_triton_q_quantization=True,
+    )
+    default_vllm_config.attention_config = attention_config
+    _test_backend_correctness(
+        BATCH_SPECS[batch_spec_name],
+        "Qwen/Qwen3-0.6B",
+        [AttentionBackendEnum.TRITON_ATTN],
+        causal_mask_mod,
+        kv_cache_dtype=kv_cache_dtype,
+        layer_q_scale=0.25,
+        attention_config=attention_config,
+    )
+
+
+@pytest.mark.skipif(
     AttentionBackendEnum.FLASHINFER not in BACKENDS_TO_TEST,
     reason="FlashInfer is not available.",
 )
