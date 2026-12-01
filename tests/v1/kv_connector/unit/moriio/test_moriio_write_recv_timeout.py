@@ -125,8 +125,8 @@ def _make_consumer_worker(inbox: _Inbox) -> MoRIIOConnectorWorker:
     )
     worker._unmatched_write_failures = OrderedDict()
     # Absent on main, where the reproducer runs too.
-    tracker = getattr(moriio_connector, "_WriteRecvTimeoutTracker", None)
-    worker._write_recv_tracker = tracker() if tracker else None
+    timer = getattr(moriio_connector, "_WriteRecvTimerWorker", None)
+    worker._write_recv_timer = timer() if timer else None
 
     def get_finished():
         done, inbox.write_done = inbox.write_done, set()

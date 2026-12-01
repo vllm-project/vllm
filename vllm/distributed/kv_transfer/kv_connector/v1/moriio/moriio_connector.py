@@ -179,7 +179,7 @@ def is_moriio_available() -> bool:
 
 
 class _WriteRecvPhase(Enum):
-    """See `_WriteRecvTimer`."""
+    """See `_WriteRecvTimerScheduler`."""
 
     WAITING = "waiting"
     TIMED_OUT = "timed_out"
@@ -199,12 +199,12 @@ class _WriteRecv:
 
 
 @dataclass(slots=True)
-class _WriteRecvTimer:
+class _WriteRecvTimerScheduler:
     """The scheduler's `write_recv_timeout`, over its WRITE receive records.
 
     A receive's record moves through these phases:
-    - WAITING: armed when its blocks are allocated; an abort before the
-      deadline disarms it.
+    - WAITING: its timer is set when its blocks are allocated; an abort before
+      the deadline unsets it.
     - TIMED_OUT: past its deadline. The workers are told, and report it as
       failed and finished.
     - HELD: that report arrived. The request fails, but its finished_recving is
@@ -217,11 +217,11 @@ class _WriteRecvTimer:
 
     timeout: float
 
-    def arm(self, recv: _WriteRecv) -> None:
+    def set_timer(self, recv: _WriteRecv) -> None:
         if math.isinf(recv.deadline):
             recv.deadline = time.monotonic() + self.timeout
 
-    def disarm(self, recv: _WriteRecv | None) -> None:
+    def unset_timer(self, recv: _WriteRecv | None) -> None:
         if recv is not None and recv.phase is _WriteRecvPhase.WAITING:
             recv.deadline = math.inf
 
@@ -271,7 +271,7 @@ class _WriteRecvTimer:
 
 
 @dataclass(slots=True)
-class _WriteRecvTimeoutTracker:
+class _WriteRecvTimerWorker:
     """Tracker of potentially timed out writes to the WRITE consumer.
 
     A timed out request is handled based on whether this worker has reported
@@ -943,7 +943,7 @@ class MoRIIOConnectorScheduler:
         self._reqs_need_pending_save: dict[ReqId, tuple[Request, BlockIds]] = {}
         timeout = get_write_recv_timeout(self.kv_transfer_config)
         self._write_recv_timer = (
-            _WriteRecvTimer(timeout) if timeout is not None else None
+            _WriteRecvTimerScheduler(timeout) if timeout is not None else None
         )
 
         if self.is_producer:
@@ -1565,7 +1565,7 @@ class MoRIIOConnectorScheduler:
                     and recv is not None
                     and self._write_recv_timer is not None
                 ):
-                    self._write_recv_timer.arm(recv)
+                    self._write_recv_timer.set_timer(recv)
 
             # Only trigger 1 KV transfer per request.
 
@@ -1918,7 +1918,7 @@ class MoRIIOConnectorScheduler:
         # for it.
         if not self.is_producer:
             if self._write_recv_timer is not None:
-                self._write_recv_timer.disarm(
+                self._write_recv_timer.unset_timer(
                     self._write_recvs_in_flight.get(request_id)
                 )
             transfer_id = params.get("transfer_id") if params else None
@@ -2139,7 +2139,7 @@ class MoRIIOConnectorScheduler:
         unmapped here once its finished_recving arrives. For them this also
         queues the destinations of failed READs that skipped zeroing, so that
         the next step zeroes them. With `write_recv_timeout`, the timer first
-        rewrites the output for timed-out receives (see `_WriteRecvTimer`).
+        rewrites the output for timed-out receives (see `_WriteRecvTimerScheduler`).
         """
         if not self.is_producer:
             if self._write_recv_timer is not None:
@@ -2312,8 +2312,8 @@ class MoRIIOConnectorWorker:
         # Retried each step until the mapping is established.
         self._unmatched_write_completions: set[str] = set()
         self._unmatched_write_failures: OrderedDict[TransferId, None] = OrderedDict()
-        self._write_recv_tracker = (
-            _WriteRecvTimeoutTracker()
+        self._write_recv_timer = (
+            _WriteRecvTimerWorker()
             if self.moriio_config.write_recv_timeout is not None
             else None
         )
@@ -3483,8 +3483,8 @@ class MoRIIOConnectorWorker:
             finished_recving=done_recving,
             failed_recving=failed_recving,
         )
-        if self._write_recv_tracker is not None:
-            results = self._write_recv_tracker.report(results)
+        if self._write_recv_timer is not None:
+            results = self._write_recv_timer.report(results)
         return results
 
     def _pop_done_transfers(self) -> set[str]:
@@ -3920,11 +3920,11 @@ class MoRIIOConnectorWorker:
             self.moriio_wrapper.async_wait_reqid()
             return
         if self.mode == MoRIIOMode.WRITE:
-            if self._write_recv_tracker is not None:
-                self._write_recv_tracker.prune(
+            if self._write_recv_timer is not None:
+                self._write_recv_timer.prune(
                     set(self.transfer_id_to_request_id.values())
                 )
-                self._write_recv_tracker.note_timed_out(
+                self._write_recv_timer.note_timed_out(
                     metadata.write_recv_timed_out_req_ids
                 )
             return
