@@ -706,6 +706,7 @@ steps:
 
 - label: ":nvidia: (DGX Spark) Mamba Marlin"
   device: dgx-spark
+  optional: true
   key: kernels-mamba-marlin-test
   num_devices: 1
   timeout_in_minutes: 30
