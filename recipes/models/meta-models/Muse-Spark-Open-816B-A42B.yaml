@@ -18,6 +18,7 @@ meta:
     h200: verified
     gb200: verified
     gb300: verified
+    mi325x: verified
     mi350x: verified
     mi355x: verified
 
@@ -146,8 +147,8 @@ variants:
     precision: mxfp4
     # Checkpoint total_size 508,864,619,120 bytes, plus 20% serving headroom.
     vram_minimum_gb: 611
-    supported_hardware: [mi350x, mi355x]
-    description: "AMD Quark OCP MXFP4 W4A4 weights for gfx950 on the AITER MXFP4 MoE kernels."
+    supported_hardware: [mi300x, mi325x, mi350x, mi355x]
+    description: "AMD Quark OCP MXFP4 weights: W4A4 on gfx950 (AITER MXFP4) and W4A16 on gfx942 (AITER Triton W4A16, TP only)."
     hardware_overrides:
       amd:
         extra_args:
@@ -183,8 +184,15 @@ compatible_strategies:
 # TEP is also the MXFP4 throughput path on AMD (see the guide).
 default_strategy: single_node_tep
 
-# The ROCm MoE path requires DP1 (muse_moe_runner._validate_tp_post_norm_deployment).
+# The ROCm MoE path requires DP1 (muse_moe_runner._validate_tp_post_norm_deployment);
+# gfx942 W4A16 MXFP4 experts additionally reject expert parallelism.
 strategy_hardware:
+  single_node_tep:
+    mi300x: unsupported
+    mi325x: unsupported
+  multi_node_tep:
+    mi300x: unsupported
+    mi325x: unsupported
   single_node_dep:
     amd: unsupported
   multi_node_dep:
