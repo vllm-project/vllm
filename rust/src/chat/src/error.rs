@@ -223,7 +223,9 @@ impl Error {
                 ErrorKind::invalid_param("continue_final_message")
             }
             Self::InvalidReasoningEffort(_) => ErrorKind::invalid_param("reasoning_effort"),
-            Self::OutputGrammarWithBeamSearch { param } => ErrorKind::InvalidRequest { param: *param },
+            Self::OutputGrammarWithBeamSearch { param } => {
+                ErrorKind::InvalidRequest { param: *param }
+            }
             Self::DuplicateToolName { .. } | Self::AllToolsDeferred => {
                 ErrorKind::invalid_param("tools")
             }

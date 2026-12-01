@@ -1,21 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-//! Beam search, ported from Python's `BeamSearchOnlineMixin.beam_search`:
-//! <https://github.com/vllm-project/vllm/blob/c9af9acc6a/vllm/entrypoints/generate/beam_search/online.py>
+//! Beam search over per-step generate requests, with the same request surface
+//! and results as Python's `BeamSearchOnlineMixin.beam_search`:
+//! <https://github.com/vllm-project/vllm/blob/main/vllm/entrypoints/generate/beam_search/online.py>
+//!
+//! Each step sends one request per live beam for a single token with the top
+//! `2 * beam_width` logprobs; prefix caching makes the repeated prompt cheap.
+//! The hypotheses share one append-only tree of generated tokens, so extending
+//! a beam costs one node rather than a copy of its history.
 
-use std::collections::BTreeSet;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use futures::future::try_join_all;
 use futures::stream;
-use itertools::Itertools as _;
 use uuid::Uuid;
 use vllm_engine_core_client::protocol::output::StopReason;
 use vllm_llm::{
     CollectedGenerateOutput, FinishReason, GenerateOutput, GenerateOutputStreamExt as _,
-    GeneratePromptInfo, GenerateRequest, Logprobs, PositionLogprobs, TokenLogprob,
+    GeneratePromptInfo, GenerateRequest, Logprobs, PositionLogprobs,
 };
 
 use crate::error::{Error, Result};
@@ -30,64 +34,25 @@ pub struct BeamSearchParams {
     /// Number of beams kept at each step, and of sequences returned.
     pub beam_width: NonZeroU32,
     /// Exponent on the number of generated tokens (including a final EOS) that
-    /// normalizes a beam's cumulative log-probability when ranking beams, as in
-    /// Transformers. Values above 0 favor longer beams, below 0 shorter ones.
+    /// normalizes a beam's cumulative log-probability when ranking finished
+    /// beams, as in Transformers. Values above 0 favor longer beams, below 0
+    /// shorter ones.
     pub length_penalty: f64,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-struct BeamSequence {
-    /// Generated token IDs, without the prompt. A terminating EOS token is kept
-    /// only with `include_stop_str_in_output`.
-    tokens: Vec<u32>,
-    /// Per generated position, including a terminating EOS: the chosen token,
-    /// then the engine's top-k.
-    logprobs: Vec<PositionLogprobs>,
-    cum_logprob: f64,
-    /// `None` while the beam is live; reported as `length` once returned.
-    finish_reason: Option<FinishReason>,
-}
-
-impl BeamSequence {
-    fn root() -> Self {
-        Self {
-            tokens: Vec::new(),
-            logprobs: Vec::new(),
-            cum_logprob: 0.0,
-            finish_reason: None,
-        }
+/// Python's `get_beam_search_score`: the cumulative logprob normalized by the
+/// generated length, which counts a terminating EOS. An aborted beam may have
+/// no tokens. A power that underflows to 0 ranks a negative sum last.
+fn beam_score(num_generated_tokens: u32, cum_logprob: f64, length_penalty: f64) -> f64 {
+    let denominator = f64::from(num_generated_tokens.max(1)).powf(length_penalty);
+    if denominator == 0.0 {
+        return if cum_logprob < 0.0 {
+            f64::NEG_INFINITY
+        } else {
+            0.0
+        };
     }
-
-    fn extend(
-        &self,
-        chosen: &TokenLogprob,
-        position: &PositionLogprobs,
-        cum_logprob: f64,
-        keep_token: bool,
-        finish_reason: Option<FinishReason>,
-    ) -> Self {
-        let mut tokens = self.tokens.clone();
-        if keep_token {
-            tokens.push(chosen.token_id);
-        }
-        let mut logprobs = self.logprobs.clone();
-        // Replace the child's sampled token with the chosen one.
-        let entries = std::iter::once(chosen).chain(position.entries.iter().skip(1));
-        logprobs.push(PositionLogprobs {
-            entries: entries.cloned().collect(),
-        });
-        Self {
-            tokens,
-            logprobs,
-            cum_logprob,
-            finish_reason,
-        }
-    }
-}
-
-/// Python's `get_beam_search_score`. An aborted beam may have no tokens.
-fn beam_score(num_generated_tokens: usize, cum_logprob: f64, length_penalty: f64) -> f64 {
-    cum_logprob / (num_generated_tokens.max(1) as f64).powf(length_penalty)
+    cum_logprob / denominator
 }
 
 /// Sort key that ranks NaN last, as NumPy's `argsort` does.
@@ -99,83 +64,245 @@ fn rank_key(value: f64) -> f64 {
     }
 }
 
+/// Index of a [`Node`] in [`BeamSearch::nodes`].
+type NodeId = u32;
+
+/// One generated token. A hypothesis is the path from its leaf to the root.
 #[derive(Debug)]
-struct BeamSelector {
-    beam_width: usize,
-    length_penalty: f64,
-    eos_token_ids: BTreeSet<u32>,
-    ignore_eos: bool,
-    include_stop_str_in_output: bool,
+struct Node {
+    parent: Option<NodeId>,
+    token_id: u32,
+    /// The step's top-k with this token first, kept only when the request
+    /// asked for logprobs: ranking needs no more than the cumulative logprob.
+    logprobs: Option<PositionLogprobs>,
 }
 
-impl BeamSelector {
-    /// Run one step: EOS candidates finish into `completed`, and the best
-    /// `beam_width` of the rest become the new live beams.
-    fn expand(
-        &self,
-        beams: &[BeamSequence],
-        step_logprobs: &[Option<PositionLogprobs>],
-        completed: &mut Vec<BeamSequence>,
-    ) -> Vec<BeamSequence> {
-        let mut candidates = Vec::new();
-        for (beam_index, (beam, position)) in beams.iter().zip(step_logprobs).enumerate() {
+/// A search hypothesis: a path in the token tree and its running score inputs.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Hypothesis {
+    /// Last generated token, `None` before the first step.
+    leaf: Option<NodeId>,
+    /// Generated tokens, including a terminating EOS.
+    len: u32,
+    cum_logprob: f64,
+    /// The EOS token that finished the hypothesis.
+    eos: Option<u32>,
+}
+
+impl Hypothesis {
+    const ROOT: Self = Self {
+        leaf: None,
+        len: 0,
+        cum_logprob: 0.0,
+        eos: None,
+    };
+}
+
+/// A returned beam, best first.
+#[derive(Debug, PartialEq)]
+struct FinishedBeam {
+    token_ids: Vec<u32>,
+    /// One position per generated token, including a terminating EOS, when
+    /// the request asked for logprobs.
+    logprobs: Option<Vec<PositionLogprobs>>,
+    finish_reason: FinishReason,
+}
+
+/// The state of one search: live beams, the best finished hypotheses, and the
+/// token tree they share.
+#[derive(Debug)]
+struct BeamSearch {
+    beam_width: usize,
+    length_penalty: f64,
+    eos_token_ids: Vec<u32>,
+    ignore_eos: bool,
+    include_stop_str_in_output: bool,
+    keep_logprobs: bool,
+    nodes: Vec<Node>,
+    live: Vec<Hypothesis>,
+    /// At most `beam_width`, best first, ties in finishing order. A finished
+    /// hypothesis never changes score, so one ranked below `beam_width` others
+    /// can never be returned and is dropped at once.
+    finished: Vec<Hypothesis>,
+    aborted: bool,
+}
+
+/// A live beam extended by one top-k entry of its step.
+struct Candidate {
+    cum_logprob: f64,
+    beam: usize,
+    entry: usize,
+}
+
+impl BeamSearch {
+    fn new(
+        beam_width: usize,
+        length_penalty: f64,
+        eos_token_ids: Vec<u32>,
+        ignore_eos: bool,
+        include_stop_str_in_output: bool,
+        keep_logprobs: bool,
+    ) -> Self {
+        Self {
+            beam_width,
+            length_penalty,
+            eos_token_ids,
+            ignore_eos,
+            include_stop_str_in_output,
+            keep_logprobs,
+            nodes: Vec::new(),
+            live: vec![Hypothesis::ROOT],
+            finished: Vec::with_capacity(beam_width),
+            aborted: false,
+        }
+    }
+
+    /// The generated tokens of `leaf`'s path, root first, appended to `out`.
+    fn extend_with_path(&self, leaf: Option<NodeId>, out: &mut Vec<u32>) {
+        let start = out.len();
+        let mut next = leaf;
+        while let Some(id) = next {
+            let node = &self.nodes[id as usize];
+            out.push(node.token_id);
+            next = node.parent;
+        }
+        out[start..].reverse();
+    }
+
+    fn push_node(
+        &mut self,
+        parent: Option<NodeId>,
+        position: &PositionLogprobs,
+        entry: usize,
+    ) -> NodeId {
+        let chosen = &position.entries[entry];
+        let logprobs = self.keep_logprobs.then(|| PositionLogprobs {
+            // The chosen token replaces the step's sampled token.
+            entries: std::iter::once(chosen).chain(&position.entries[1..]).cloned().collect(),
+        });
+        let id = NodeId::try_from(self.nodes.len()).expect("beam search tree overflow");
+        self.nodes.push(Node {
+            parent,
+            token_id: chosen.token_id,
+            logprobs,
+        });
+        id
+    }
+
+    fn score(&self, hypothesis: &Hypothesis) -> f64 {
+        rank_key(beam_score(
+            hypothesis.len,
+            hypothesis.cum_logprob,
+            self.length_penalty,
+        ))
+    }
+
+    /// Record a hypothesis that ended with an EOS token, if it ranks among the
+    /// best `beam_width` finished ones.
+    fn finish(&mut self, beam: Hypothesis, position: &PositionLogprobs, entry: usize) {
+        let token_id = position.entries[entry].token_id;
+        let mut hypothesis = Hypothesis {
+            leaf: None,
+            len: beam.len + 1,
+            cum_logprob: beam.cum_logprob + f64::from(position.entries[entry].logprob),
+            eos: Some(token_id),
+        };
+        let score = self.score(&hypothesis);
+        // After every equal or better one, so ties keep finishing order.
+        let index = self.finished.partition_point(|other| self.score(other) >= score);
+        if index >= self.beam_width {
+            return;
+        }
+        hypothesis.leaf = Some(self.push_node(beam.leaf, position, entry));
+        self.finished.insert(index, hypothesis);
+        self.finished.truncate(self.beam_width);
+    }
+
+    /// Advance every live beam by the step's logprobs, given in beam order.
+    /// EOS candidates finish their hypothesis; the best `beam_width` of the
+    /// rest by cumulative logprob become the live beams.
+    fn step(&mut self, positions: &[Option<PositionLogprobs>]) {
+        let live = std::mem::take(&mut self.live);
+        let mut candidates = Vec::with_capacity(live.len() * 2 * self.beam_width);
+        for (beam_index, (beam, position)) in live.iter().zip(positions).enumerate() {
             let Some(position) = position else {
                 continue;
             };
-            // Like Python, only the sampled token and the top `2 * beam_width`
-            // are candidates; further entries are for the requested logprobs.
-            // The sampled token may repeat among the top-k.
-            let entries = position.entries.iter().take(2 * self.beam_width + 1);
-            for entry in entries.unique_by(|entry| entry.token_id) {
-                let cum_logprob = beam.cum_logprob + f64::from(entry.logprob);
-                if !self.ignore_eos && self.eos_token_ids.contains(&entry.token_id) {
-                    completed.push(beam.extend(
-                        entry,
-                        position,
-                        cum_logprob,
-                        self.include_stop_str_in_output,
-                        Some(FinishReason::Stop(Some(StopReason::TokenId(
-                            entry.token_id,
-                        )))),
-                    ));
+            // The top `2 * beam_width`, not the step's sampled token; further
+            // entries are only for the requested logprobs.
+            for entry in (1..position.entries.len()).take(2 * self.beam_width) {
+                let token_logprob = &position.entries[entry];
+                if !self.ignore_eos && self.eos_token_ids.contains(&token_logprob.token_id) {
+                    self.finish(*beam, position, entry);
                 } else {
-                    candidates.push((cum_logprob, beam_index, entry, position));
+                    candidates.push(Candidate {
+                        cum_logprob: beam.cum_logprob + f64::from(token_logprob.logprob),
+                        beam: beam_index,
+                        entry,
+                    });
                 }
             }
         }
 
-        // Stable, so ties are deterministic, unlike Python's `np.argpartition`.
-        candidates.sort_by(|a, b| rank_key(b.0).total_cmp(&rank_key(a.0)));
-        candidates
+        // Stable, so ties keep beam then rank order.
+        candidates.sort_by(|a, b| rank_key(b.cum_logprob).total_cmp(&rank_key(a.cum_logprob)));
+        candidates.truncate(self.beam_width);
+        self.live = candidates
             .into_iter()
-            .take(self.beam_width)
-            .map(|(cum_logprob, beam_index, entry, position)| {
-                beams[beam_index].extend(entry, position, cum_logprob, true, None)
+            .map(|candidate| {
+                let parent = &live[candidate.beam];
+                let position = positions[candidate.beam].as_ref().expect("candidate position");
+                Hypothesis {
+                    leaf: Some(self.push_node(parent.leaf, position, candidate.entry)),
+                    len: parent.len + 1,
+                    cum_logprob: candidate.cum_logprob,
+                    eos: None,
+                }
             })
-            .collect()
+            .collect();
     }
 
-    fn finalize(
-        &self,
-        mut completed: Vec<BeamSequence>,
-        live: Vec<BeamSequence>,
-    ) -> Vec<BeamSequence> {
-        completed.extend(live);
-        let score = |beam: &BeamSequence| {
-            // `logprobs`, unlike `tokens`, always counts a terminating EOS.
-            rank_key(beam_score(
-                beam.logprobs.len(),
-                beam.cum_logprob,
-                self.length_penalty,
-            ))
+    /// The best `beam_width` of the finished and live hypotheses, finished
+    /// first on ties, as Python sorts them.
+    fn into_beams(self) -> Vec<FinishedBeam> {
+        let mut ranked = self.finished.iter().chain(&self.live).collect::<Vec<_>>();
+        ranked.sort_by(|a, b| self.score(b).total_cmp(&self.score(a)));
+        ranked.truncate(self.beam_width);
+        ranked.into_iter().map(|hypothesis| self.beam(hypothesis)).collect()
+    }
+
+    fn beam(&self, hypothesis: &Hypothesis) -> FinishedBeam {
+        let mut token_ids = Vec::with_capacity(hypothesis.len as usize);
+        self.extend_with_path(hypothesis.leaf, &mut token_ids);
+        let logprobs = self.keep_logprobs.then(|| {
+            let mut positions = Vec::with_capacity(token_ids.len());
+            let mut next = hypothesis.leaf;
+            while let Some(id) = next {
+                let node = &self.nodes[id as usize];
+                positions.push(node.logprobs.clone().expect("kept logprobs"));
+                next = node.parent;
+            }
+            positions.reverse();
+            positions
+        });
+        let finish_reason = match hypothesis.eos {
+            Some(token_id) => {
+                if !self.include_stop_str_in_output {
+                    token_ids.pop();
+                }
+                FinishReason::Stop(Some(StopReason::TokenId(token_id)))
+            }
+            None if self.aborted => FinishReason::Abort,
+            None => FinishReason::Length,
         };
-        completed.sort_by(|a, b| score(b).total_cmp(&score(a)));
-        completed.truncate(self.beam_width);
-        completed
+        FinishedBeam {
+            token_ids,
+            logprobs,
+            finish_reason,
+        }
     }
 }
 
-/// Reject non-default request fields that Python's beam search silently ignores.
 fn reject_unsupported_params(request: &TextRequest) -> Result<()> {
     let SamplingParams {
         // Read by beam search.
@@ -291,6 +418,10 @@ fn reject_unsupported_params(request: &TextRequest) -> Result<()> {
 /// Each step asks for the `2 * beam_width` logprobs that rank candidates, or
 /// the requested number if larger. Python asks for the former only, so it
 /// returns fewer logprobs than requested when `logprobs > 2 * beam_width`.
+///
+/// Candidates come from the top-k alone, never from the token the step
+/// samples, so the search is deterministic. The temperature is still passed
+/// on: it changes the ranking only when the engine returns processed logprobs.
 fn step_sampling_params(request: &SamplingParams, beam_width: NonZeroU32) -> SamplingParams {
     let candidates = beam_width.get().saturating_mul(2).try_into().unwrap_or(i32::MAX);
     let logprobs = match request.logprobs {
@@ -331,9 +462,11 @@ impl TextLlm {
         reject_unsupported_params(&request)?;
 
         let sampling_hints = self.processor.backend.sampling_hints()?;
-        let eos_token_ids = (sampling_hints.primary_eos_token_id.into_iter())
+        let mut eos_token_ids = (sampling_hints.primary_eos_token_id.into_iter())
             .chain(sampling_hints.extra_eos_token_ids.iter().copied())
-            .collect();
+            .collect::<Vec<_>>();
+        eos_token_ids.sort_unstable();
+        eos_token_ids.dedup();
         let user_max_tokens = request.sampling_params.max_tokens;
         let requested_logprobs = request.sampling_params.logprobs;
         let ignore_eos = request.sampling_params.ignore_eos;
@@ -356,26 +489,26 @@ impl TextLlm {
             max_tokens,
             ..step_sampling
         };
-        let selector = BeamSelector {
-            beam_width: beam_width.get() as usize,
+        let mut search = BeamSearch::new(
+            beam_width.get() as usize,
             length_penalty,
             eos_token_ids,
             ignore_eos,
-            include_stop_str_in_output: text_request.decode_options.include_stop_str_in_output,
-        };
+            text_request.decode_options.include_stop_str_in_output,
+            requested_logprobs.is_some(),
+        );
 
-        let mut beams = vec![BeamSequence::root()];
-        let mut completed = Vec::new();
         for _ in 0..max_tokens {
-            let step_outputs = self.run_step(&step_template, &beams).await?;
+            let step_outputs = self.run_step(&step_template, &search).await?;
 
             if let Some(error) = (step_outputs.iter())
                 .find(|output| output.finish_reason.is_error())
                 .map(|output| output.finish_reason.clone())
             {
-                let error_beam = BeamSequence {
-                    finish_reason: Some(error),
-                    ..BeamSequence::root()
+                let error_beam = FinishedBeam {
+                    token_ids: Vec::new(),
+                    logprobs: None,
+                    finish_reason: error,
                 };
                 return Ok((
                     sampling,
@@ -388,25 +521,23 @@ impl TextLlm {
                 ));
             }
             if step_outputs.iter().any(|output| output.finish_reason.is_abort()) {
-                for beam in &mut beams {
-                    beam.finish_reason = Some(FinishReason::Abort);
-                }
+                search.aborted = true;
                 break;
             }
 
-            let step_logprobs = step_outputs
+            let positions = step_outputs
                 .into_iter()
                 .map(|output| {
                     output.logprobs.and_then(|logprobs| logprobs.positions.into_iter().next())
                 })
-                .collect_vec();
-            beams = selector.expand(&beams, &step_logprobs, &mut completed);
-            if beams.is_empty() {
+                .collect::<Vec<_>>();
+            search.step(&positions);
+            if search.live.is_empty() {
                 break;
             }
         }
 
-        let beams = (selector.finalize(completed, beams).into_iter())
+        let beams = (search.into_beams().into_iter())
             .map(|beam| {
                 self.beam_output_stream(&text_request, beam, &prompt_token_ids, requested_logprobs)
             })
@@ -417,19 +548,21 @@ impl TextLlm {
     async fn run_step(
         &self,
         template: &GenerateRequest,
-        beams: &[BeamSequence],
+        search: &BeamSearch,
     ) -> Result<Vec<CollectedGenerateOutput>> {
         let step_id = format!("{}-{}", template.request_id, Uuid::new_v4().simple());
-        try_join_all(beams.iter().enumerate().map(|(index, beam)| {
-            let mut prompt_token_ids = template.prompt_token_ids.clone();
-            prompt_token_ids.extend_from_slice(&beam.tokens);
+        try_join_all(search.live.iter().enumerate().map(|(index, beam)| {
+            let mut prompt_token_ids =
+                Vec::with_capacity(template.prompt_token_ids.len() + beam.len as usize);
+            prompt_token_ids.extend_from_slice(&template.prompt_token_ids);
+            search.extend_with_path(beam.leaf, &mut prompt_token_ids);
             let request = GenerateRequest {
                 request_id: format!("{step_id}-beam-{index}"),
                 prompt_token_ids,
                 // Stamped at submission, like Python.
                 arrival_time: None,
-                // Unlike Python, steps keep the request's `data_parallel_rank`,
-                // so a routed request stays on its rank and reuses its prefix cache.
+                // Like Python, steps keep the request's `data_parallel_rank`, so
+                // a routed request stays on its rank and reuses its prefix cache.
                 ..template.clone()
             };
             async move { Ok(self.llm.generate(request).await?.collect_output().await?) }
@@ -440,28 +573,24 @@ impl TextLlm {
     fn beam_output_stream(
         &self,
         text_request: &TextRequest,
-        beam: BeamSequence,
+        beam: FinishedBeam,
         prompt_token_ids: &Arc<[u32]>,
         requested_logprobs: Option<i32>,
     ) -> impl TextOutputStream + use<> {
-        let BeamSequence {
-            tokens,
-            mut logprobs,
-            cum_logprob: _,
+        let FinishedBeam {
+            token_ids,
+            logprobs,
             finish_reason,
         } = beam;
         // Like Python: one position per returned token, `requested` top-k each.
-        logprobs.truncate(tokens.len());
-        let logprobs = requested_logprobs.map(|requested| Logprobs {
-            positions: logprobs
-                .into_iter()
-                .map(|mut position| {
-                    if let Ok(requested) = usize::try_from(requested) {
-                        position.entries.truncate(requested + 1);
-                    }
-                    position
-                })
-                .collect(),
+        let logprobs = logprobs.map(|mut positions| {
+            positions.truncate(token_ids.len());
+            if let Some(requested) = requested_logprobs.and_then(|n| usize::try_from(n).ok()) {
+                for position in &mut positions {
+                    position.entries.truncate(requested + 1);
+                }
+            }
+            Logprobs { positions }
         });
         let output = GenerateOutput {
             request_id: text_request.request_id.clone(),
@@ -470,9 +599,9 @@ impl TextLlm {
                 prompt_logprobs: None,
                 prompt_token_id_logprobs: None,
             })),
-            token_ids: tokens,
+            token_ids,
             logprobs,
-            finish_reason: Some(finish_reason.unwrap_or(FinishReason::Length)),
+            finish_reason: Some(finish_reason),
             prompt_cache_usage: Default::default(),
             kv_transfer_params: None,
             ec_transfer_params: None,
@@ -501,9 +630,11 @@ impl TextLlm {
 #[cfg(test)]
 mod tests {
     use expect_test::expect;
+    use vllm_llm::TokenLogprob;
 
     use super::*;
 
+    /// A step's logprobs: the sampled token first, then the top-k by rank.
     fn position(entries: &[(u32, f32)]) -> PositionLogprobs {
         PositionLogprobs {
             entries: entries
@@ -518,25 +649,25 @@ mod tests {
         }
     }
 
-    fn selector(beam_width: usize) -> BeamSelector {
-        BeamSelector {
-            beam_width,
-            length_penalty: 1.0,
-            eos_token_ids: BTreeSet::from([0]),
-            ignore_eos: false,
-            include_stop_str_in_output: false,
-        }
+    /// A search with EOS token 0 that keeps logprobs.
+    fn search(beam_width: usize) -> BeamSearch {
+        BeamSearch::new(beam_width, 1.0, vec![0], false, false, true)
     }
 
-    /// Token IDs, rounded cumulative logprob, and finish reason of each beam.
-    fn summary(beams: &[BeamSequence]) -> Vec<(Vec<u32>, String, Option<FinishReason>)> {
-        beams
+    fn tokens(search: &BeamSearch, hypothesis: &Hypothesis) -> Vec<u32> {
+        let mut out = Vec::new();
+        search.extend_with_path(hypothesis.leaf, &mut out);
+        out
+    }
+
+    /// Path tokens and rounded cumulative logprob of each hypothesis.
+    fn summary(search: &BeamSearch, hypotheses: &[Hypothesis]) -> Vec<(Vec<u32>, String)> {
+        hypotheses
             .iter()
-            .map(|beam| {
+            .map(|hypothesis| {
                 (
-                    beam.tokens.clone(),
-                    format!("{:.2}", beam.cum_logprob),
-                    beam.finish_reason.clone(),
+                    tokens(search, hypothesis),
+                    format!("{:.2}", hypothesis.cum_logprob),
                 )
             })
             .collect()
@@ -549,6 +680,9 @@ mod tests {
             beam_score(4, -2.0, 1.0),
             beam_score(4, -2.0, 2.0),
             beam_score(0, -2.0, 2.0),
+            // The power underflows to 0.
+            beam_score(4, -2.0, -2000.0),
+            beam_score(4, 0.0, -2000.0),
         ];
         expect![[r#"
             [
@@ -556,6 +690,8 @@ mod tests {
                 -0.5,
                 -0.125,
                 -2.0,
+                -inf,
+                0.0,
             ]
         "#]]
         .assert_debug_eq(&scores);
@@ -565,244 +701,246 @@ mod tests {
     /// greedy decoding would miss.
     #[test]
     fn search_keeps_a_worse_first_step_that_wins_later() {
-        let selector = selector(2);
-        let mut completed = Vec::new();
-
+        let mut search = search(2);
         // Step 1: token 1 (-0.4) beats token 2 (-0.6).
-        let beams = selector.expand(
-            &[BeamSequence::root()],
-            &[Some(position(&[
-                (1, -0.4),
-                (1, -0.4),
-                (2, -0.6),
-                (3, -3.0),
-            ]))],
-            &mut completed,
-        );
+        search.step(&[Some(position(&[
+            (1, -0.4),
+            (1, -0.4),
+            (2, -0.6),
+            (3, -3.0),
+        ]))]);
         // Step 2: after token 1 every continuation is unlikely, after token 2
         // one is almost certain.
-        let beams = selector.expand(
-            &beams,
-            &[
-                Some(position(&[(4, -1.5), (4, -1.5), (5, -1.6)])),
-                Some(position(&[(6, -0.1), (6, -0.1), (7, -2.5)])),
-            ],
-            &mut completed,
-        );
-
-        expect![[r#"
+        search.step(&[
+            Some(position(&[(4, -1.5), (4, -1.5), (5, -1.6)])),
+            Some(position(&[(6, -0.1), (6, -0.1), (7, -2.5)])),
+        ]);
+        assert_eq!(
+            summary(&search, &search.live),
             [
-                (
-                    [
-                        2,
-                        6,
-                    ],
-                    "-0.70",
-                    None,
-                ),
-                (
-                    [
-                        1,
-                        4,
-                    ],
-                    "-1.90",
-                    None,
-                ),
+                (vec![2, 6], "-0.70".to_string()),
+                (vec![1, 4], "-1.90".to_string())
             ]
-        "#]]
-        .assert_debug_eq(&summary(&beams));
-        assert!(completed.is_empty());
+        );
+        assert!(search.finished.is_empty());
     }
 
     #[test]
     fn eos_candidates_finish_their_beam_instead_of_expanding() {
-        let selector = selector(2);
-        let mut completed = Vec::new();
-        let beams = selector.expand(
-            &[BeamSequence::root()],
-            &[Some(position(&[
-                (0, -0.1),
-                (0, -0.1),
-                (1, -1.0),
-                (2, -2.0),
-            ]))],
-            &mut completed,
+        let mut search = search(2);
+        search.step(&[Some(position(&[
+            (0, -0.1),
+            (0, -0.1),
+            (1, -1.0),
+            (2, -2.0),
+        ]))]);
+        assert_eq!(
+            summary(&search, &search.live),
+            [
+                (vec![1], "-1.00".to_string()),
+                (vec![2], "-2.00".to_string())
+            ]
         );
 
-        // The EOS token is not in `tokens`, but its logprob counts toward the
+        // The EOS token is left out of the text, but it counts toward the
         // length that normalizes the score.
+        let beams = search.into_beams();
         expect![[r#"
             (
-                [
-                    (
-                        [
-                            1,
-                        ],
-                        "-1.00",
-                        None,
-                    ),
-                    (
-                        [
-                            2,
-                        ],
-                        "-2.00",
-                        None,
-                    ),
-                ],
-                [
-                    (
-                        [],
-                        "-0.10",
-                        Some(
-                            Stop(
-                                Some(
-                                    TokenId(
-                                        0,
-                                    ),
-                                ),
-                            ),
+                [],
+                1,
+                Stop(
+                    Some(
+                        TokenId(
+                            0,
                         ),
                     ),
-                ],
-                1,
+                ),
             )
         "#]]
         .assert_debug_eq(&(
-            summary(&beams),
-            summary(&completed),
-            completed[0].logprobs.len(),
+            &beams[0].token_ids,
+            beams[0].logprobs.as_ref().unwrap().len(),
+            &beams[0].finish_reason,
         ));
     }
 
     #[test]
     fn include_stop_str_in_output_keeps_the_eos_token() {
-        let selector = BeamSelector {
+        let mut search = BeamSearch {
             include_stop_str_in_output: true,
-            ..selector(1)
+            ..search(1)
         };
-        let mut completed = Vec::new();
-        selector.expand(
-            &[BeamSequence::root()],
-            &[Some(position(&[(0, -0.1), (0, -0.1), (1, -1.0)]))],
-            &mut completed,
-        );
-        assert_eq!(completed[0].tokens, [0]);
+        search.step(&[Some(position(&[(0, -0.1), (0, -0.1), (1, -1.0)]))]);
+        assert_eq!(search.into_beams()[0].token_ids, [0]);
     }
 
     #[test]
     fn ignore_eos_expands_eos_like_any_token() {
-        let selector = BeamSelector {
+        let mut search = BeamSearch {
             ignore_eos: true,
-            ..selector(1)
+            ..search(1)
         };
-        let mut completed = Vec::new();
-        let beams = selector.expand(
-            &[BeamSequence::root()],
-            &[Some(position(&[(0, -0.1), (0, -0.1), (1, -1.0)]))],
-            &mut completed,
+        search.step(&[Some(position(&[(0, -0.1), (0, -0.1), (1, -1.0)]))]);
+        assert_eq!(
+            summary(&search, &search.live),
+            [(vec![0], "-0.10".to_string())]
         );
-        assert_eq!(summary(&beams), [(vec![0], "-0.10".to_string(), None)]);
-        assert!(completed.is_empty());
+        assert!(search.finished.is_empty());
     }
 
     /// Logprobs requested beyond the top `2 * beam_width` do not become
     /// candidates, even when EOS candidates leave fewer than `beam_width`.
     #[test]
     fn only_the_top_2n_entries_are_candidates() {
-        let selector = BeamSelector {
-            eos_token_ids: BTreeSet::from([0, 5, 6]),
-            ..selector(2)
+        let mut search = BeamSearch {
+            eos_token_ids: vec![0, 5, 6],
+            ..search(2)
         };
-        let mut completed = Vec::new();
-        let beams = selector.expand(
-            &[BeamSequence::root()],
-            &[Some(position(&[
-                (0, -0.1),
-                (0, -0.1),
-                (5, -0.2),
-                (6, -0.3),
-                (1, -1.0),
-                // Requested by the user only.
-                (2, -2.0),
-            ]))],
-            &mut completed,
+        search.step(&[Some(position(&[
+            (0, -0.1),
+            (0, -0.1),
+            (5, -0.2),
+            (6, -0.3),
+            (1, -1.0),
+            // Requested by the user only.
+            (2, -2.0),
+        ]))]);
+        assert_eq!(
+            summary(&search, &search.live),
+            [(vec![1], "-1.00".to_string())]
         );
-        assert_eq!(summary(&beams), [(vec![1], "-1.00".to_string(), None)]);
-        assert_eq!(completed.len(), 3);
         // The beam still reports every returned entry.
-        assert_eq!(beams[0].logprobs[0].entries.len(), 6);
+        let leaf = search.live[0].leaf.unwrap() as usize;
+        assert_eq!(
+            search.nodes[leaf].logprobs.as_ref().unwrap().entries.len(),
+            6
+        );
+    }
+
+    /// The step's sampled token is not a candidate, so a temperature above 0
+    /// cannot add a random continuation.
+    #[test]
+    fn the_sampled_token_is_not_a_candidate() {
+        let mut search = search(1);
+        // Token 3 was sampled, though it is outside the top-k.
+        search.step(&[Some(position(&[(3, -0.05), (1, -0.5), (2, -1.0)]))]);
+        assert_eq!(
+            summary(&search, &search.live),
+            [(vec![1], "-0.50".to_string())]
+        );
     }
 
     #[test]
     fn chosen_token_leads_its_logprobs_position() {
-        let selector = selector(2);
-        let mut completed = Vec::new();
-        // The child sampled token 3, which beam search ignores.
-        let beams = selector.expand(
-            &[BeamSequence::root()],
-            &[Some(position(&[(3, -2.0), (1, -0.5), (2, -1.0)]))],
-            &mut completed,
-        );
-        let ids = |beam: &BeamSequence| {
-            beam.logprobs[0].entries.iter().map(|entry| entry.token_id).collect_vec()
+        let mut search = search(2);
+        search.step(&[Some(position(&[(3, -2.0), (1, -0.5), (2, -1.0)]))]);
+        let ids = search
+            .into_beams()
+            .into_iter()
+            .map(|beam| {
+                (beam.logprobs.unwrap()[0].entries.iter())
+                    .map(|entry| entry.token_id)
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(ids, [vec![1, 1, 2], vec![2, 1, 2]]);
+    }
+
+    #[test]
+    fn logprobs_are_kept_only_when_requested() {
+        let mut search = BeamSearch {
+            keep_logprobs: false,
+            ..search(2)
         };
-        assert_eq!(ids(&beams[0]), [1, 1, 2]);
-        assert_eq!(ids(&beams[1]), [2, 1, 2]);
+        search.step(&[Some(position(&[(1, -0.5), (1, -0.5), (2, -1.0)]))]);
+        search.step(&[
+            Some(position(&[(3, -0.5), (3, -0.5), (0, -1.0)])),
+            Some(position(&[(4, -0.5), (4, -0.5), (0, -1.0)])),
+        ]);
+        assert!(search.nodes.iter().all(|node| node.logprobs.is_none()));
+        assert!(search.into_beams().iter().all(|beam| beam.logprobs.is_none()));
     }
 
     #[test]
     fn ties_keep_beam_then_candidate_order() {
-        let selector = selector(3);
-        let mut completed = Vec::new();
-        let beams = selector.expand(
-            &[
-                BeamSequence {
-                    tokens: vec![10],
-                    ..BeamSequence::root()
-                },
-                BeamSequence {
-                    tokens: vec![20],
-                    ..BeamSequence::root()
-                },
-            ],
-            &[
-                Some(position(&[(1, -1.0), (1, -1.0), (2, -1.0)])),
-                Some(position(&[(3, -1.0), (3, -1.0), (4, f32::NAN)])),
-            ],
-            &mut completed,
+        let mut search = search(3);
+        search.step(&[Some(position(&[(10, 0.0), (10, 0.0), (20, 0.0)]))]);
+        search.step(&[
+            Some(position(&[(1, -1.0), (1, -1.0), (2, -1.0)])),
+            Some(position(&[(3, -1.0), (3, -1.0), (4, f32::NAN)])),
+        ]);
+        let live = search.live.iter().map(|beam| tokens(&search, beam)).collect::<Vec<_>>();
+        assert_eq!(live, [vec![10, 1], vec![10, 2], vec![20, 3]]);
+    }
+
+    /// A finished hypothesis that `beam_width` better ones outrank is dropped
+    /// when it finishes, and an equal one keeps finishing order.
+    #[test]
+    fn finished_keeps_only_the_best_beam_width() {
+        let mut search = BeamSearch {
+            eos_token_ids: vec![0, 5, 6],
+            ..search(2)
+        };
+        search.step(&[Some(position(&[
+            (6, -0.1),
+            (6, -0.1),
+            (0, -0.3),
+            (5, -0.3),
+            (1, -1.0),
+        ]))]);
+        let finished = (search.finished.iter())
+            .map(|hypothesis| (hypothesis.eos, format!("{:.2}", hypothesis.cum_logprob)))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            finished,
+            [
+                (Some(6), "-0.10".to_string()),
+                (Some(0), "-0.30".to_string())
+            ]
         );
-        let tokens = beams.iter().map(|beam| beam.tokens.clone()).collect_vec();
-        assert_eq!(tokens, [vec![10, 1], vec![10, 2], vec![20, 3]]);
+        // EOS 5 ties with EOS 0, which finished first, and took no tree node.
+        assert_eq!(search.nodes.len(), 3);
     }
 
     #[test]
-    fn finalize_ranks_by_length_penalized_score() {
-        let beam = |len: usize, cum_logprob: f64| BeamSequence {
-            tokens: vec![1; len],
-            logprobs: vec![position(&[(1, 0.0)]); len],
+    fn into_beams_ranks_by_length_penalized_score() {
+        let hypothesis = |len: u32, cum_logprob: f64, eos: Option<u32>| Hypothesis {
+            leaf: None,
+            len,
             cum_logprob,
-            finish_reason: None,
+            eos,
         };
-        let completed = vec![beam(1, -1.0), beam(4, -2.0)];
-        let live = vec![beam(2, -1.6)];
+        let finished = vec![hypothesis(1, -1.0, Some(0)), hypothesis(4, -2.0, Some(0))];
+        let live = vec![hypothesis(2, -1.6, None)];
+        let ranked = |length_penalty: f64| {
+            let search = BeamSearch {
+                length_penalty,
+                finished: finished.clone(),
+                live: live.clone(),
+                ..search(2)
+            };
+            let mut scored = (search.finished.iter().chain(&search.live))
+                .map(|hypothesis| (search.score(hypothesis), hypothesis.cum_logprob))
+                .collect::<Vec<_>>();
+            scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let beams = search.into_beams();
+            assert_eq!(beams.len(), 2);
+            scored.into_iter().take(2).map(|(_, cum)| cum).collect::<Vec<_>>()
+        };
 
         // Scores with length_penalty = 1: -1.0, -0.5, -0.8.
-        let ranked = selector(2).finalize(completed.clone(), live.clone());
-        assert_eq!(
-            summary(&ranked).iter().map(|(_, cum, _)| cum.as_str()).collect_vec(),
-            ["-2.00", "-1.60"]
-        );
-
+        assert_eq!(ranked(1.0), [-2.0, -1.6]);
         // With length_penalty = 0 the raw cumulative logprob decides.
-        let ranked = BeamSelector {
-            length_penalty: 0.0,
-            ..selector(2)
-        }
-        .finalize(completed, live);
-        assert_eq!(
-            summary(&ranked).iter().map(|(_, cum, _)| cum.as_str()).collect_vec(),
-            ["-1.00", "-1.60"]
-        );
+        assert_eq!(ranked(0.0), [-1.0, -1.6]);
+    }
+
+    #[test]
+    fn aborted_live_beams_report_abort() {
+        let mut search = search(1);
+        search.step(&[Some(position(&[(1, -0.5), (1, -0.5), (2, -1.0)]))]);
+        search.aborted = true;
+        assert_eq!(search.into_beams()[0].finish_reason, FinishReason::Abort);
     }
 
     #[test]
