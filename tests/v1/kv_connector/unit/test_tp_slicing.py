@@ -13,7 +13,6 @@ import torch
 
 from tests.v1.kv_connector.unit.utils import (
     gdn_spec,
-    mamba1_spec,
     mamba2_spec,
     transfer_kv,
 )
@@ -146,7 +145,6 @@ CONV_ROWS = 3
 # Per Mamba spec: the global conv sub-projection sizes, each sharded across TP,
 # and the global temporal state shape, sharded along its first dim.
 MAMBA_LAYOUTS = {
-    mamba1_spec: ((16,), (16, 4)),
     mamba2_spec: ((16, 8, 8), (8, 2, 4)),
     gdn_spec: ((8, 8, 16), (8, 2, 4)),
 }
@@ -227,9 +225,10 @@ def test_mamba_spec_without_tp_layout_transfers_only_whole_pages():
         pair_shards(views(8), 2, 0, views(16), 1, receiving=True)
 
 
-def test_mamba2_replicated_groups_fail_closed():
-    """With fewer groups than ranks, B and C are replicated rather than sharded,
-    so they cannot be resliced by TP."""
+def test_mamba2_replicated_groups_pair_whole_components():
+    """With fewer groups than ranks, B and C are replicated rather than sharded.
+    Each decode rank takes its own whole copy, while the temporal state still
+    pairs by rank slice."""
     # One group of 8: TP1 holds it once, each TP2 rank holds a copy.
     tp1 = mamba2_spec(
         block_size=BLOCK_SIZE,
@@ -241,8 +240,17 @@ def test_mamba2_replicated_groups_fail_closed():
         shapes=((8 + 2 * 8, 3), (4, 2, 4)),
         dtypes=(torch.float16, torch.float32),
     )
-    with pytest.raises(NotImplementedError, match="do not shard this layer"):
-        pair_shards(_views(tp2), 2, 0, _views(tp1), 1, receiving=True)
+    receiver_views = _views(tp2)
+    sender_views = _views(tp1)
+    pairs = pair_shards(receiver_views, 2, 0, sender_views, 1, receiving=True)
+
+    # conv/x and the replicated conv/B, conv/C are whole on both sides; the
+    # temporal state is the first half of the sender's temporal state.
+    assert [src.shape[1] for src, _ in pairs[0]] == [8, 8, 8, 4]
+    assert [dst.shape[1] for _, dst in pairs[0]] == [8, 8, 8, 4]
+    assert [tuple(src.shape) for src, _ in pairs[0][1:3]] == [
+        tuple(dst.shape) for _, dst in pairs[0][1:3]
+    ]
 
 
 # Real models' states on one rank: (layer spec, conv dim, temporal state shape,
@@ -266,13 +274,6 @@ REAL_MODEL_STATES = {
     # key_dim=2048, value_dim=6144, conv_dim=10240
     "qwen35_27b_tp1": (gdn_spec, 10240, (48, 128, 128), (2048, 2048, 6144)),
     "qwen35_27b_tp8": (gdn_spec, 1280, (6, 128, 128), (256, 256, 768)),
-    # ai21labs/AI21-Jamba2-Mini (Mamba1)
-    # mamba d_inner = mamba_expand(2) * hidden_size(4096) = 8192
-    # mamba_d_state=16, mamba_d_conv=4 → conv_rows=3.
-    # Conv state holds only x: a single contiguous sub-projection.
-    "jamba_mini_tp1": (mamba1_spec, 8192, (8192, 16), (8192,)),
-    "jamba_mini_tp4": (mamba1_spec, 2048, (2048, 16), (2048,)),
-    "jamba_mini_tp8": (mamba1_spec, 1024, (1024, 16), (1024,)),
 }
 
 

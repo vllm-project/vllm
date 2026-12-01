@@ -18,6 +18,8 @@ import pytest
 import torch
 
 from tests.v1.kv_connector.unit.utils import (
+    pair_groups,
+    pair_locals,
     region_pairs_by_index,
     remote_layer_spec,
     remote_stage,
@@ -178,7 +180,7 @@ def _map(
     stage.pairs = pairs = region_pairs_by_index(num_layers, range(num_layers))
     stage.byte_ranges = ranges = worker._tp_byte_ranges(
         _remote_meta(worker, remote_tp_size, 4 // block_size_ratio),
-        list(zip(pairs.local, pairs.group)),
+        list(zip(pair_locals(pairs), pair_groups(pairs))),
         remote_tp_size,
         remote_dcp_size,
         receiving=worker._TRANSFER_MODE == "pull",
