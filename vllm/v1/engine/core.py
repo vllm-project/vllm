@@ -1654,34 +1654,15 @@ class EngineCoreProc(EngineCore):
                 f"process within {HANDSHAKE_TIMEOUT_MINS} "
                 f"minutes"
             )
-        init_bytes = handshake_socket.recv()
-        num_redundant_experts: int | None = None
-        if (
-            envs.VLLM_ELASTIC_EP_SCALE_UP_LAUNCH
-            and parallel_config is not None
-            and parallel_config.data_parallel_external_lb
-        ):
-            from vllm.distributed.elastic_ep.external_elastic_ep import (
-                ExternalElasticEPScaleUpHandshakeMetadata,
-            )
-
-            scale_up_message = msgspec.msgpack.decode(
-                init_bytes, type=ExternalElasticEPScaleUpHandshakeMetadata
-            )
-            init_message = scale_up_message.engine_metadata
-            num_redundant_experts = scale_up_message.num_redundant_experts
-            parallel_config.elastic_ep_max_dp_size = (
-                scale_up_message.elastic_ep_max_dp_size
-            )
-        else:
-            init_message = msgspec.msgpack.decode(
-                init_bytes, type=EngineHandshakeMetadata
-            )
+        init_message = msgspec.msgpack.decode(
+            handshake_socket.recv(), type=EngineHandshakeMetadata
+        )
         logger.debug("Received init message: %s", init_message)
 
         if parallel_config is not None:
             for key, value in init_message.parallel_config.items():
                 setattr(parallel_config, key, value)
+            num_redundant_experts = init_message.num_redundant_experts
             if num_redundant_experts is not None:
                 parallel_config.eplb_config.num_redundant_experts = (
                     num_redundant_experts
