@@ -123,6 +123,9 @@ def deepseek_v32_config() -> ParserEngineConfig:
 
 
 class DeepSeekV32Parser(ParserEngine):
+    # The DSML converter keeps undeclared values as typed.
+    _stream_undeclared_string_args = True
+
     def __init__(
         self,
         tokenizer: TokenizerLike,

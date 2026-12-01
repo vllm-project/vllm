@@ -263,10 +263,10 @@ def test_partial_tag_after_gt_is_held_back(partial_tag):
     assert config.arg_value_extender(raw) is None
 
 
-def _stream_text_argument(body, schema, chunk_size):
+def _stream_text_argument(body, schema, chunk_size, name="text"):
     text = (
         '<｜DSML｜ calls>\n<｜DSML｜ invoke name="emit">\n'
-        f'<｜DSML｜ parameter name="text" string="true">{body}'
+        f'<｜DSML｜ parameter name="{name}" string="true">{body}'
         "</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>"
     )
     tools = [
@@ -302,17 +302,21 @@ _NULLABLE_STRING_SCHEMAS = [
 
 
 @pytest.mark.parametrize(
-    "schema",
-    [{"type": "string"}, *_NULLABLE_STRING_SCHEMAS],
-    ids=["string", "string_or_null", "any_of_string_null"],
+    ("schema", "name"),
+    [
+        ({"type": "string"}, "text"),
+        *((schema, "text") for schema in _NULLABLE_STRING_SCHEMAS),
+        ({"type": "string"}, "undeclared"),
+    ],
+    ids=["string", "string_or_null", "any_of_string_null", "undeclared_key"],
 )
-def test_long_string_argument_streams_before_close(schema):
+def test_long_string_argument_streams_before_close(schema, name):
     # Regression for #52846 and #70614: a string body has no ">" so it used
     # to be buffered until the closing parameter tag arrived.
     body = "A" * 4096
-    arg_chunks = _stream_text_argument(body, schema, chunk_size=32)
+    arg_chunks = _stream_text_argument(body, schema, chunk_size=32, name=name)
     assert len(arg_chunks) > len(body) // 64
-    assert json.loads("".join(arg_chunks)) == {"text": body}
+    assert json.loads("".join(arg_chunks)) == {name: body}
 
 
 @pytest.mark.parametrize(
