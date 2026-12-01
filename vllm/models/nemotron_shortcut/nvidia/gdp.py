@@ -13,6 +13,7 @@ With `--use-replayssm`, decode and speculative verify run on
 import bisect
 import functools
 import importlib
+from collections.abc import Callable
 
 import torch
 from torch import nn
@@ -459,8 +460,11 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         # The model shares one tracker set across its GDP layers; a standalone
         # layer keeps its own.
         self.gdp_replay_trackers: GdpReplayTrackers | None = None
+        # This layer's index into the step's stochastic-rounding seeds.
+        self.gdp_replay_layer = 0
         if self.use_gdp_replayssm:
             self.gdp_replay_trackers = gdp_replay_trackers or GdpReplayTrackers()
+            self.gdp_replay_layer = self.gdp_replay_trackers.register(prefix)
         # The state views from the first bind, at the KV cache's full capacity.
         self.gdp_replay_capacity_views: tuple[torch.Tensor, ...] | None = None
         set_weight_attrs(self.A_log, {"weight_loader": sharded_weight_loader(0)})
@@ -642,13 +646,17 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         prefill path: GDP replay requires spec decode, so every decoding row is
         a spec row, and the metadata builder sends every prefilling row to
         prefill. Plain decode rows appear only in warmup batches.
+
+        The forward's first GDP layer plans the step for every KV-cache group
+        (`_replay_step`); the first layer of each group resets that group's
+        prefilled blocks.
         """
         md = self._gdn_metadata()
         if md is None:
             core_out.zero_()
             return
         assert self.gate_params is not None and self.gdp_replay_trackers is not None
-        commits = self.gdp_replay_trackers.claim(md)
+        resets = self.gdp_replay_trackers.claim(md)
         if (
             self.A_log.data_ptr() != self.gate_params[0].data_ptr()
             or self.dt_bias.data_ptr() != self.gate_params[1].data_ptr()
@@ -660,7 +668,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         # them.
         core_out[md.num_actual_tokens :].zero_()
         if md.spec_sequence_masks is not None:
-            self._forward_replay_spec(md, projected, core_out, commits)
+            self._forward_replay_spec(md, projected, core_out, resets)
             return
         projected = projected[: md.num_actual_tokens]
         core_out = core_out[: md.num_actual_tokens]
@@ -680,8 +688,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             )
             step = self._replay_step(
                 md,
-                commits,
-                md.non_spec_state_indices_tensor[:batch],
+                lambda m: m.non_spec_state_indices_tensor[:batch],
                 torch.arange(batch + 1, dtype=torch.int32, device=device),
                 num_accepted,
                 tokens=1,
@@ -713,7 +720,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
                 state_indices,
                 has_initial_state,
                 conv_metadata,
-                commits,
+                resets,
                 out=core_out[num_decode_tokens:],
             )
 
@@ -722,7 +729,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         md: GDNAttentionMetadata,
         projected: torch.Tensor,
         core_out: torch.Tensor,
-        commits: bool,
+        resets: bool,
     ) -> None:
         """A spec-decode step: the replay op on the spec rows, the regular
         prefill on the others (with spec decode on, every non-spec row is a
@@ -738,25 +745,25 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         if only_spec or _spec_rows_lead(md):
             # The prefill runs after the replay, so it overwrites the +0 the op
             # stores for padding requests on rows that are the prefill's.
-            self._replay_spec(md, projected, num_spec_tokens, core_out, commits)
+            self._replay_spec(md, projected, num_spec_tokens, core_out)
             if not only_spec:
                 rows = slice(num_spec_tokens, md.num_actual_tokens)
-                self._spec_step_prefill(md, projected[rows], commits, core_out[rows])
+                self._spec_step_prefill(md, projected[rows], resets, core_out[rows])
             return
         spec_idx, prefill_idx = md.spec_token_indx, md.non_spec_token_indx
         assert spec_idx is not None and prefill_idx is not None
         spec_rows = projected.index_select(0, spec_idx)
-        spec_out = self._replay_spec(md, spec_rows, num_spec_tokens, None, commits)
+        spec_out = self._replay_spec(md, spec_rows, num_spec_tokens, None)
         core_out.index_copy_(0, spec_idx, spec_out)
         prefill_rows = projected.index_select(0, prefill_idx)
-        prefill_out = self._spec_step_prefill(md, prefill_rows, commits)
+        prefill_out = self._spec_step_prefill(md, prefill_rows, resets)
         core_out.index_copy_(0, prefill_idx, prefill_out)
 
     def _spec_step_prefill(
         self,
         md: GDNAttentionMetadata,
         rows: torch.Tensor,
-        commits: bool,
+        resets: bool,
         out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """The prefill rows of a spec-decode step."""
@@ -768,7 +775,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             md.non_spec_state_indices_tensor,
             md.has_initial_state,
             conv_metadata=md,
-            commits=commits,
+            resets=resets,
             out=out,
         )
 
@@ -778,7 +785,6 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         rows: torch.Tensor,
         num_rows: int,
         out: torch.Tensor | None,
-        commits: bool,
     ) -> torch.Tensor:
         """Verify windows of up to 1 + num_spec tokens per request: the first
         `num_rows` of `rows`. The op wants them rectangular, so ragged windows
@@ -792,8 +798,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         batch = md.num_spec_decodes
         step = self._replay_step(
             md,
-            commits,
-            md.spec_state_indices_tensor[:batch, 0],
+            lambda m: m.spec_state_indices_tensor[:batch, 0],
             md.spec_query_start_loc,
             md.num_accepted_tokens[:batch],
             tokens=self.num_spec + 1,
@@ -810,26 +815,38 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
     def _replay_step(
         self,
         md: GDNAttentionMetadata,
-        commits: bool,
-        slots: torch.Tensor,
+        slots_of: Callable[[GDNAttentionMetadata], torch.Tensor],
         query_start_loc: torch.Tensor,
         num_accepted: torch.Tensor,
         tokens: int,
         num_rows: int,
     ) -> GdpReplayStep:
-        """This step's op inputs: the group's first GDP layer commits the
-        previous step and plans them; the other layers reuse the plan."""
+        """This step's op inputs for this layer's KV-cache group. The forward's
+        first GDP layer commits the previous step and plans every group in one
+        launch; `slots_of` gives a group's slot column from its metadata."""
         trackers = self.gdp_replay_trackers
         assert trackers is not None
-        if not commits:
-            return trackers.step_of(md)
-        batch = slots.size(0)
+        step = trackers.step_of(md)
+        if step is not None:
+            return step
+        context = get_forward_context().attn_metadata
+        groups = trackers.group_metadata(
+            context if isinstance(context, dict) else None, md
+        )
+        batch = slots_of(md).size(0)
         batches = self._replay_batches(tokens)
         i = bisect.bisect_left(batches, batch)
         padded = batches[i] if i < len(batches) else batch
-        return trackers.commit_step(
-            md, slots, query_start_loc, num_accepted, tokens, padded, num_rows
+        steps = trackers.commit_step(
+            groups,
+            [slots_of(group) for group in groups],
+            query_start_loc,
+            num_accepted,
+            tokens,
+            padded,
+            num_rows,
         )
+        return next(step for group, step in zip(groups, steps) if group is md)
 
     def _replay_batches(self, tokens: int) -> list[int]:
         """The batch sizes warmup compiled the op for at `tokens` tokens per
@@ -894,7 +911,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             step.base,
             step.hist_len,
             step.valid_len,
-            trackers.seed,
+            trackers.seed(self.gdp_replay_layer),
             scale=self.key_head_dim**-0.5,
             # The commit rule in GdpReplayTrackers assumes this threshold.
             flush_min=FLUSH_MIN,
@@ -918,13 +935,14 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         state_indices: torch.Tensor,
         has_initial_state: torch.Tensor | None,
         conv_metadata: GDNAttentionMetadata | None,
-        commits: bool,
+        resets: bool,
         out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """The regular prefill on whole in_proj rows, into `out` if given;
-        then, with `commits`, zero the trackers of the prefilled blocks, whose
-        checkpoint is now the post-prompt state and whose conv rows 0..2 hold
-        the last three prompt inputs."""
+        then, with `resets` (the group's first GDP layer this step), zero the
+        trackers of the prefilled blocks, whose checkpoint is now the
+        post-prompt state and whose conv rows 0..2 hold the last three prompt
+        inputs."""
         _, mixed_vkq, b, a = rows.split(
             [
                 self.value_dim,
@@ -949,7 +967,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             conv_metadata,
             out,
         )
-        if commits:
+        if resets:
             assert self.gdp_replay_trackers is not None
             self.gdp_replay_trackers.reset(state_indices)
         return out

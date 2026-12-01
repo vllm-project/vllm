@@ -359,7 +359,7 @@ def test_replay_continues_a_real_prefill(forward_context):
         1 + torch.arange(batch, dtype=torch.int32, device="cuda"),
         torch.zeros(batch, dtype=torch.bool, device="cuda"),
         None,
-        commits=True,
+        resets=True,
     )
     trackers = replay.gdp_replay_trackers
     assert trackers is not None
@@ -393,7 +393,7 @@ def test_replay_decodes_a_prefill_from_a_different_tp(forward_context, naive_cut
         blocks,
         torch.zeros(batch, dtype=torch.bool, device="cuda"),
         None,
-        commits=True,
+        resets=True,
     )
     taps = prefill.kv_cache[0][blocks.long(), :3]  # [batch, 3, 704 * heads]
     checkpoint = prefill.kv_cache[1][blocks.long()]  # [batch, heads, 64, 128]
@@ -426,21 +426,40 @@ def test_replay_decodes_a_prefill_from_a_different_tp(forward_context, naive_cut
             _assert_windows_match(outs, windows, slice(lo, hi))
 
 
+def _ragged_dst(loc: torch.Tensor, tokens: int) -> list[int]:
+    """Each scheduled token's row in the op's batch x tokens rectangle."""
+    return [
+        r * tokens + t
+        for r in range(loc.numel() - 1)
+        for t in range(int(loc[r + 1] - loc[r]))
+    ]
+
+
+@pytest.mark.parametrize("num_groups", [1, 4, 11])
 @pytest.mark.parametrize("tokens,padded", [(4, 5), (8, 3), (1, 7)])
-def test_commit_step_kernel_matches_the_reference(tokens, padded):
-    """The fused commit-and-plan kernel against `GdpReplayTrackers.commit`
-    over many steps with flushes, ragged windows and padding rows, reading the
-    slots as a block-table column, and drawing a fresh seed every step."""
+def test_commit_step_kernel_matches_the_reference(num_groups, tokens, padded):
+    """The commit-and-plan kernel against `GdpReplayTrackers.commit` over many
+    steps with flushes, ragged windows and padding rows: the cursors at the
+    first group's blocks, every group's slots read as a block-table column,
+    the ragged-window map, and a fresh seed per GDP layer every step (11
+    groups take a second launch)."""
     generator = torch.Generator().manual_seed(tokens)
-    num_blocks, conv_rows, batch = 40, 12, min(padded, 3)
+    num_layers, conv_rows, batch = 6, 12, min(padded, 3)
+    num_blocks = 1 + num_groups * batch
     kernel, reference = GdpReplayTrackers(), GdpReplayTrackers()
+    for layer in range(num_layers):
+        kernel.register(f"layer{layer}")
     kernel.bind(torch.zeros(num_blocks, conv_rows, 1, device="cuda"))
     reference.bind(torch.zeros(num_blocks, conv_rows, 1))
-    slots = torch.tensor([3, 17, 39][:batch], dtype=torch.int32)
-    # The spec block table's first column, as the layer passes it: strided.
-    column = slots.unsqueeze(1).repeat(1, tokens + 1).cuda()[:, 0]
+    # Group g holds blocks 1 + g * batch + r; the cursors live at group 0's.
+    slots = [
+        torch.arange(1 + g * batch, 1 + (g + 1) * batch, dtype=torch.int32)
+        for g in range(num_groups)
+    ]
+    # The spec block tables' first columns, as the layers pass them: strided.
+    columns = [s.unsqueeze(1).repeat(1, tokens + 1).cuda()[:, 0] for s in slots]
     prev = torch.zeros(batch, dtype=torch.int64)
-    seeds = []
+    seen_seeds: set[int] = set()
     for _ in range(64):
         valid = torch.randint(1, tokens + 1, (batch,), generator=generator)
         accepted = torch.minimum(
@@ -450,31 +469,44 @@ def test_commit_step_kernel_matches_the_reference(tokens, padded):
         loc = torch.zeros(batch + 1, dtype=torch.int32)
         loc[1:] = valid.cumsum(0)
         num_rows = int(loc[-1])
-        step = kernel.commit_step(
-            SimpleNamespace(),
-            column,
+        steps = kernel.commit_step(
+            [SimpleNamespace() for _ in range(num_groups)],
+            columns,
             loc.cuda(),
             accepted.cuda(),
             tokens,
             padded,
             num_rows,
         )
-        base, hist_len, bank = reference.commit(slots, accepted, valid.to(torch.int32))
+        base, hist_len, bank = reference.commit(
+            slots[0], accepted, valid.to(torch.int32)
+        )
         live = slice(0, batch)
-        assert step.slots[live].cpu().tolist() == slots.tolist()
-        assert step.valid_len[live].cpu().tolist() == valid.tolist()
-        for got, want in ((step.base, base), (step.hist_len, hist_len)):
-            assert got[live].cpu().tolist() == want.tolist()
-        assert step.ring_bank[live].cpu().tolist() == bank.tolist()
-        # Padding rows: the null block, nothing to run.
-        assert not step.slots[batch:].any() and not step.valid_len[batch:].any()
+        for group_slots, step in zip(slots, steps):
+            assert step.slots[live].cpu().tolist() == group_slots.tolist()
+            assert step.valid_len[live].cpu().tolist() == valid.tolist()
+            assert step.base[live].cpu().tolist() == base.tolist()
+            assert step.hist_len[live].cpu().tolist() == hist_len.tolist()
+            assert step.ring_bank[live].cpu().tolist() == bank.tolist()
+            # Padding rows: the null block, nothing to run.
+            assert not step.slots[batch:].any() and not step.valid_len[batch:].any()
+        if num_rows == batch * tokens:
+            assert steps[0].dst is None
+        else:
+            assert steps[0].dst is not None
+            assert steps[0].dst.cpu().tolist() == _ragged_dst(loc, tokens)
         for name in ("base", "hist_len", "ring_bank", "prev_query_len"):
             torch.testing.assert_close(
                 getattr(kernel, name).cpu(), getattr(reference, name)
             )
         prev = valid.to(torch.int64)
-        seeds.append(int(kernel.seed))
-    assert len(set(seeds)) == len(seeds) and all(0 <= s < 2**32 for s in seeds)
+        drawn = kernel.seeds[:, 0].cpu().tolist()
+        assert all(0 <= s < 2**32 for s in drawn)
+        assert len(set(drawn)) == num_layers and not set(drawn) & seen_seeds
+        seen_seeds |= set(drawn)
+        # Each seed has its own 16-B slot; the second half stays untouched.
+        assert not kernel.seeds[:, 1].any()
+        assert all(kernel.seed(i).data_ptr() % 16 == 0 for i in range(num_layers))
 
 
 def _mixed_metadata(batch: int, prompt: int, accepted: torch.Tensor):
@@ -580,25 +612,49 @@ def _compiled_variants(kernel) -> int | None:
 
 
 def test_commit_step_kernel_compiles_once_for_every_batch():
-    """The row counts are not specialized: an eager step whose batch warmup's
-    captured sizes did not cover must not compile mid-serving."""
+    """Row counts, strides and the window layout are not specialized: an eager
+    step whose batch or ragged windows warmup's captured steps did not cover
+    must not compile mid-serving."""
     from vllm.models.nemotron_shortcut.nvidia.gdp_replay import _commit_step_kernel
 
     trackers = GdpReplayTrackers()
-    trackers.bind(torch.zeros(40, 12, 1, device="cuda"))
+    trackers.register("layer0")
+    trackers.bind(torch.zeros(80, 12, 1, device="cuda"))
 
-    def step(batch: int, padded: int) -> None:
-        slots = torch.arange(1, batch + 1, dtype=torch.int32, device="cuda")
-        loc = torch.arange(batch + 1, dtype=torch.int32, device="cuda") * TOKENS
+    def step(batch: int, padded: int, ragged: bool) -> None:
+        lens = torch.full((batch,), TOKENS, dtype=torch.int32)
+        if ragged:
+            lens[-1] = 1
+        loc = torch.zeros(batch + 1, dtype=torch.int32)
+        loc[1:] = lens.cumsum(0)
+        slots = [
+            torch.arange(1 + g * batch, 1 + (g + 1) * batch, dtype=torch.int32)
+            .unsqueeze(1)
+            .repeat(1, TOKENS)
+            .cuda()[:, 0]
+            for g in range(2)
+        ]
         accepted = torch.ones(batch, dtype=torch.int32, device="cuda")
         trackers.commit_step(
-            SimpleNamespace(), slots, loc, accepted, TOKENS, padded, batch * TOKENS
+            [SimpleNamespace(), SimpleNamespace()],
+            slots,
+            loc.cuda(),
+            accepted,
+            TOKENS,
+            padded,
+            int(loc[-1]),
         )
 
-    step(16, 16)
+    step(16, 16, ragged=False)
     before = _compiled_variants(_commit_step_kernel)
     if before is None:
         pytest.skip("this Triton does not expose its compile cache")
-    for batch, padded in ((1, 1), (3, 5), (17, 32), (2, 2)):
-        step(batch, padded)
+    for batch, padded, ragged in (
+        (1, 1, False),
+        (3, 5, True),
+        (17, 32, False),
+        (2, 2, True),
+        (16, 16, True),
+    ):
+        step(batch, padded, ragged)
     assert _compiled_variants(_commit_step_kernel) == before

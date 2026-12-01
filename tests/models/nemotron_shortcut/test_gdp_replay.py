@@ -6,6 +6,7 @@ commit claim, the gate parameters the op reads,
 and what `NemotronShortcutGDPMixer` hands the op for spec, decode and prefill rows.
 The op's arithmetic is FlashInfer's and is covered by its own tests."""
 
+import random
 import sys
 import types
 from types import SimpleNamespace
@@ -134,7 +135,7 @@ def test_a_prefix_view_shares_start_block_shape_and_strides():
     assert not is_prefix_view(pools, (pools[0].view(NUM_BLOCKS, 12)[:4], pools[1][:4]))
 
 
-def test_the_first_layer_to_see_a_steps_metadata_commits():
+def test_the_first_layer_to_see_a_steps_metadata_claims_it():
     step, other_group, next_step = (
         SimpleNamespace(),
         SimpleNamespace(),
@@ -191,8 +192,14 @@ def fake_op(monkeypatch):
 
 
 def _mixer(
-    num_spec: int, prefix: str, trackers: GdpReplayTrackers | None = None
+    num_spec: int,
+    prefix: str,
+    trackers: GdpReplayTrackers | None = None,
+    bind: bool = True,
 ) -> NemotronShortcutGDPMixer:
+    """A GDP layer with its state pages. Layers sharing `trackers` bind after
+    the last one is built (`bind=False`, then `_bind`), as the model binds its
+    cache after building every layer."""
     config = make_config(
         hidden_size=32,
         layer_types=["linear_attention"],
@@ -219,7 +226,8 @@ def _mixer(
         for shape, dtype in zip(shapes, dtypes)
     )
     assert mixer.gdp_replay_trackers is not None
-    mixer.gdp_replay_trackers.bind(mixer.kv_cache[0])
+    if bind:
+        mixer.gdp_replay_trackers.bind(mixer.kv_cache[0])
     return mixer
 
 
@@ -280,54 +288,185 @@ def test_without_replay_a_rebind_takes_the_new_views(forward_context):
     assert mixer.kv_cache[0].shape[0] == NUM_BLOCKS - 2
 
 
+def _bind(mixers: list[NemotronShortcutGDPMixer]) -> None:
+    for mixer in mixers:
+        assert mixer.gdp_replay_trackers is not None
+        mixer.gdp_replay_trackers.bind(mixer.kv_cache[0])
+
+
 def _replay_group(num_spec: int):
     """Two GDP layers sharing the model's trackers."""
     trackers = GdpReplayTrackers()
     first, second = (
-        _mixer(num_spec, f"model.layers.{i}.gdp_replay_{num_spec}", trackers)
+        _mixer(num_spec, f"model.layers.{i}.gdp_replay_{num_spec}", trackers, False)
         for i in (0, 1)
     )
+    _bind([first, second])
     return first, second
 
 
-def test_a_groups_first_layer_plans_the_step_for_the_rest():
+def test_the_forwards_first_layer_plans_every_group():
     trackers = _bound_trackers(NUM_BLOCKS, 8)
-    metadata = SimpleNamespace()
+    groups = [SimpleNamespace(), SimpleNamespace()]
     loc = torch.tensor([0, 4, 5], dtype=torch.int32)
-    step = trackers.commit_step(
-        metadata,
-        torch.tensor([5, 7], dtype=torch.int32),
+    steps = trackers.commit_step(
+        groups,
+        [
+            torch.tensor([5, 7], dtype=torch.int32),
+            torch.tensor([2, 9], dtype=torch.int32),
+        ],
         loc,
         torch.ones(2, dtype=torch.int32),
         tokens=4,
         padded=3,
         num_rows=5,
     )
-    assert GdpReplayTrackers.step_of(metadata) is step
-    assert step.slots.tolist() == [5, 7, 0] and step.valid_len.tolist() == [4, 1, 0]
+    for group, step in zip(groups, steps):
+        assert GdpReplayTrackers.step_of(group) is step
+    assert steps[0].slots.tolist() == [5, 7, 0] and steps[1].slots.tolist() == [2, 9, 0]
+    # One cursor set per request, shared by the groups.
+    assert steps[0].valid_len is steps[1].valid_len
+    assert steps[0].base is steps[1].base and steps[0].hist_len is steps[1].hist_len
+    assert steps[0].valid_len.tolist() == [4, 1, 0]
     # Request 1's single token lands at row 4 of the 2 x 4 rectangle.
-    assert step.dst is not None and step.dst.tolist() == [0, 1, 2, 3, 4]
-    with pytest.raises(AssertionError, match="plans each step"):
-        GdpReplayTrackers.step_of(SimpleNamespace())
+    assert steps[0].dst is not None and steps[0].dst.tolist() == [0, 1, 2, 3, 4]
+    assert GdpReplayTrackers.step_of(SimpleNamespace()) is None
+
+
+def test_the_cursors_live_at_the_first_groups_blocks():
+    trackers = _bound_trackers(NUM_BLOCKS, 8)
+    first, second = (
+        torch.tensor([5], dtype=torch.int32),
+        torch.tensor([9], dtype=torch.int32),
+    )
+    for _ in range(3):
+        trackers.commit_step(
+            [SimpleNamespace(), SimpleNamespace()],
+            [first, second],
+            torch.tensor([0, 4], dtype=torch.int32),
+            torch.tensor([2], dtype=torch.int32),
+            tokens=4,
+            padded=1,
+            num_rows=4,
+        )
+    assert trackers.hist_len[5] == 4 and trackers.prev_query_len[5] == 4
+    assert not trackers.trackers[:, 9].any()
 
 
 @pytest.mark.parametrize("padded", [1, 2, 3, 5])
 def test_every_planned_input_starts_16_byte_aligned(padded):
-    """gdp_conv_replay rejects index and cursor tensors that don't start on a
-    16-B boundary, at every padded batch size."""
-    trackers = _bound_trackers(NUM_BLOCKS, 8)
-    step = trackers.commit_step(
-        SimpleNamespace(),
-        torch.tensor([5], dtype=torch.int32),
+    """gdp_conv_replay rejects index, cursor and seed tensors that don't start
+    on a 16-B boundary, at every padded batch size and in every group."""
+    trackers = GdpReplayTrackers()
+    for layer in range(3):
+        trackers.register(f"layer{layer}")
+    trackers.bind(torch.zeros(NUM_BLOCKS, 8, 4))
+    steps = trackers.commit_step(
+        [SimpleNamespace() for _ in range(3)],
+        [torch.tensor([5 + g], dtype=torch.int32) for g in range(3)],
         torch.tensor([0, 4], dtype=torch.int32),
         torch.ones(1, dtype=torch.int32),
         tokens=4,
         padded=padded,
         num_rows=4,
     )
-    planned = (step.slots, step.valid_len, step.base, step.hist_len, step.ring_bank)
-    for tensor in planned:
-        assert tensor.numel() == padded and tensor.data_ptr() % 16 == 0
+    for step in steps:
+        planned = (step.slots, step.valid_len, step.base, step.hist_len, step.ring_bank)
+        for tensor in planned:
+            assert tensor.numel() == padded and tensor.data_ptr() % 16 == 0
+    for layer in range(3):
+        seed = trackers.seed(layer)
+        assert seed.shape == (1,) and seed.data_ptr() % 16 == 0
+
+
+class _Pool:
+    """Block ids unique across the shared pool, handed to any group."""
+
+    def __init__(self, num_blocks: int, rng: random.Random):
+        self.free = list(range(1, num_blocks))  # block 0 is NULL_BLOCK_ID
+        rng.shuffle(self.free)
+
+    def take(self) -> int:
+        return self.free.pop()
+
+    def give(self, block: int) -> None:
+        self.free.insert(0, block)
+
+
+@pytest.mark.parametrize("seed", [0, 1, 2])
+@pytest.mark.parametrize("num_groups,tokens", [(4, 4), (4, 8), (3, 2), (1, 4)])
+def test_every_group_gets_its_requests_cursors_over_many_steps(
+    seed, num_groups, tokens
+):
+    """Requests arrive (every group resets its new blocks, as the prefill
+    does), finish and free blocks that later go to any group, sit out steps and
+    change batch order; ragged windows and padding rows. Every group's plan
+    carries its own blocks and the request's cursors by the op's rule."""
+    rng = random.Random(seed)
+    modulus = 4 + 4 * ((tokens + 3) // 4)
+    num_blocks = 1 + num_groups * 24
+    trackers = _bound_trackers(num_blocks, modulus)
+    pool = _Pool(num_blocks, rng)
+    live: dict[int, dict] = {}
+    next_request = 0
+    for _ in range(120):
+        for request in list(live):
+            if rng.random() < 0.08:
+                for block in live.pop(request)["blocks"]:
+                    pool.give(block)
+        while len(live) < 20 and rng.random() < 0.6:
+            blocks = [pool.take() for _ in range(num_groups)]
+            live[next_request] = {"blocks": blocks, "prev": 0, "expected": (0, 0, 0)}
+            trackers.reset(torch.tensor(blocks, dtype=torch.int32))
+            next_request += 1
+        requests = [r for r in live if rng.random() < 0.9]
+        rng.shuffle(requests)
+        if not requests:
+            continue
+        batch = len(requests)
+        valid = [
+            rng.randint(1, tokens) if rng.random() < 0.3 else tokens for _ in requests
+        ]
+        accepted = [rng.randint(1, max(live[r]["prev"], 1)) for r in requests]
+        loc = torch.zeros(batch + 1, dtype=torch.int32)
+        loc[1:] = torch.tensor(valid).cumsum(0)
+        padded = batch + rng.choice([0, 0, 1, 3])
+        steps = trackers.commit_step(
+            [SimpleNamespace() for _ in range(num_groups)],
+            [
+                torch.tensor(
+                    [live[r]["blocks"][g] for r in requests], dtype=torch.int32
+                )
+                for g in range(num_groups)
+            ],
+            loc,
+            torch.tensor(accepted, dtype=torch.int32),
+            tokens,
+            padded,
+            int(loc[-1]),
+        )
+        for row, request in enumerate(requests):
+            state = live[request]
+            state["expected"] = _reference_commit(
+                *state["expected"], state["prev"], accepted[row], modulus
+            )
+            state["prev"] = valid[row]
+            for g, step in enumerate(steps):
+                assert int(step.slots[row]) == state["blocks"][g]
+                assert (
+                    int(step.base[row]),
+                    int(step.hist_len[row]),
+                    int(step.ring_bank[row]),
+                ) == state["expected"]
+                assert int(step.valid_len[row]) == valid[row]
+        for step in steps:
+            assert not step.slots[batch:].any() and not step.valid_len[batch:].any()
+        expected_dst = [r * tokens + t for r in range(batch) for t in range(valid[r])]
+        if sum(valid) == batch * tokens:
+            assert steps[0].dst is None
+        else:
+            assert steps[0].dst is not None
+            assert steps[0].dst.tolist() == expected_dst
 
 
 def test_a_standalone_layer_keeps_its_own_trackers(forward_context):
@@ -636,3 +775,80 @@ def test_eager_steps_pad_only_to_decode_graph_batches(forward_context):
     other.replay_capture_sizes = [4, 8, 16, 24, 32]
     other.replay_decode_requests = None
     assert other._replay_batches(4) == [1, 2, 4, 6, 8]
+
+
+class _SeedRecordingOp(_FakeOp):
+    """Also records, at call time, each layer's op inputs and seed."""
+
+    def __init__(self):
+        super().__init__()
+        self.inputs = []
+
+    def __call__(self, *args, **kwargs):
+        seed = args[14]
+        assert seed.dtype == torch.int64 and tuple(seed.shape) == (1,)
+        assert seed.data_ptr() % 16 == 0
+        self.inputs.append(
+            (args[4].tolist(), args[11].tolist(), args[12].tolist(), int(seed.item()))
+        )
+        return super().__call__(*args, **kwargs)
+
+
+def test_one_plan_per_step_serves_every_group_and_layer(forward_context, monkeypatch):
+    """GDP layers in KV-cache groups as vLLM lays them out (layer i in group
+    i % G): the forward's first GDP layer plans the step once for every group,
+    each layer gets its group's blocks and the request's cursors, and every
+    layer rounds with its own seed, fresh each step."""
+    op = _SeedRecordingOp()
+    module = types.ModuleType("flashinfer.gdp_conv_replay_decode")
+    module.gdp_conv_replay = op
+    if "flashinfer" not in sys.modules:
+        monkeypatch.setitem(sys.modules, "flashinfer", types.ModuleType("flashinfer"))
+    monkeypatch.setitem(sys.modules, "flashinfer.gdp_conv_replay_decode", module)
+    num_groups, num_layers, num_spec = 4, 10, 3
+    tokens = num_spec + 1
+    trackers = GdpReplayTrackers()
+    mixers = [
+        _mixer(num_spec, f"model.layers.{i}.gdp_replay_stack", trackers, False)
+        for i in range(num_layers)
+    ]
+    _bind(mixers)
+    plans = []
+    real_commit_step = trackers.commit_step
+
+    def counted(*args, **kwargs):
+        plans.append(1)
+        return real_commit_step(*args, **kwargs)
+
+    monkeypatch.setattr(trackers, "commit_step", counted)
+    previous_seeds: set[int] = set()
+    for step in range(6):
+        metadatas = [
+            _spec_metadata(
+                [1 + 2 * g, 2 + 2 * g],
+                [tokens, tokens],
+                [1, min(step + 1, 2)],
+                num_spec,
+            )
+            for g in range(num_groups)
+        ]
+        context = {m.prefix: metadatas[i % num_groups] for i, m in enumerate(mixers)}
+        with set_forward_context(context, get_current_vllm_config()):
+            for i, m in enumerate(mixers):
+                m._gdn_metadata = lambda md=metadatas[i % num_groups]: md
+                projected = _projected(2 * tokens)
+                out = torch.zeros(2 * tokens, HEADS, 64, dtype=projected.dtype)
+                m._forward_replay(projected, out)
+        assert len(plans) == step + 1
+        slots = [inputs[0] for inputs in op.inputs]
+        cursors = {(tuple(inputs[1]), tuple(inputs[2])) for inputs in op.inputs}
+        seeds = [inputs[3] for inputs in op.inputs]
+        for i in range(num_layers):
+            g = i % num_groups
+            assert slots[i] == [1 + 2 * g, 2 + 2 * g]
+        assert len(cursors) == 1  # the request's cursors, the same in every group
+        assert len(set(seeds)) == num_layers
+        assert not set(seeds) & previous_seeds
+        previous_seeds = set(seeds)
+        op.inputs.clear()
+        op.calls.clear()
