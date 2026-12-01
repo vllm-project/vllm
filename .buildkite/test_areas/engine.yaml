@@ -468,9 +468,12 @@ steps:
   - image-build-amd
   source_file_dependencies:
   - csrc/hisparse_kernels.cu
+  - csrc/core/cuda_compat.h
   - vllm/v1/hisparse/
   - vllm/distributed/kv_transfer/kv_connector/v1/hisparse/
   - vllm/v1/attention/backends/mla/rocm_aiter_mla_sparse.py
+  - vllm/v1/attention/backends/mla/index_group.py
+  - vllm/model_executor/layers/attention/sparse_mla_attention.py
   - vllm/models/deepseek_v32/
   - vllm/platforms/rocm.py
   - tests/v1/e2e/general/test_hisparse.py
