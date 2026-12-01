@@ -444,10 +444,10 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
             )
 
             # Only MLAAttention layers set use_shardq.
-            mla_layer = layers[layer_names[0]]
-            assert isinstance(mla_layer, MLAAttention)
+            mla_layers = [layers[name] for name in layer_names]
+            assert all(isinstance(layer, MLAAttention) for layer in mla_layers)
             self.dcp_shardq = make_dcp_shardq_planner(
-                kv_cache_spec, mla_layer, self.device
+                kv_cache_spec, mla_layers, self.device
             )
             self.use_shardq = self.dcp_shardq is not None
         self.use_sp_shardq = (
