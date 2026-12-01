@@ -14374,8 +14374,8 @@ async fn weight_transfer_routes_support_the_http_training_lifecycle() {
                 let args: serde_json::Value =
                     rmpv::ext::from_value(array[3].clone()).expect("decode args");
                 calls.push(format!("{} {args}", array[2].as_str().expect("method")));
-                let result = if array[2] == Value::from("get_weight_version") {
-                    utility_result_value("step-2")
+                let result = if array[2] == Value::from("get_weight_info") {
+                    utility_result_value(("step-2", "committed"))
                 } else if array[2] == Value::from("collective_rpc") {
                     utility_result_value(vec![(), ()])
                 } else {
@@ -14394,7 +14394,7 @@ async fn weight_transfer_routes_support_the_http_training_lifecycle() {
                     "collective_rpc [\"start_draft_weight_update\",null,[],{\"weight_version\":\"step-2\"}]",
                     "finish_weight_update [null]",
                     "set_weight_version [\"step-2\"]",
-                    "get_weight_version []",
+                    "get_weight_info []",
                     "collective_rpc [\"shutdown_weight_transfer_engine\",null,[],{}]",
                 ]
             "#]].assert_debug_eq(&calls);
@@ -14499,7 +14499,7 @@ async fn weight_transfer_routes_support_the_http_training_lifecycle() {
             "{\"message\":\"Draft weight update started\"}",
             "{\"message\":\"Weight update finished\"}",
             "{\"success\":true,\"new_version\":\"step-2\"}",
-            "{\"weight_version\":\"step-2\"}",
+            "{\"weight_version\":\"step-2\",\"state\":\"committed\"}",
             "{\"message\":\"Weight transfer shut down\"}",
         ]
     "#]]
@@ -14589,12 +14589,12 @@ async fn weight_transfer_routes_do_not_commit_version_when_finish_fails() {
             let utility = recv_engine_message(dealer).await;
             let payload = decode_value(&utility[1]).expect("decode utility");
             let array = payload.as_array().expect("utility array");
-            assert_eq!(array[2], Value::from("get_weight_version"));
+            assert_eq!(array[2], Value::from("get_weight_info"));
             send_outputs(
                 push,
                 utility_outputs(
                     array[1].as_u64().expect("call id"),
-                    utility_result_value("step-0"),
+                    utility_result_value(("step-0", "poisoned")),
                 ),
             )
             .await;
@@ -14636,7 +14636,7 @@ async fn weight_transfer_routes_do_not_commit_version_when_finish_fails() {
     let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&body).expect("decode json"),
-        json!({"weight_version": "step-0"})
+        json!({"weight_version": "step-0", "state": "poisoned"})
     );
     engine_task.await.expect("mock engine task");
 }

@@ -9,6 +9,7 @@ use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
+use vllm_engine_core_client::protocol::utility::WeightUpdateState;
 use vllm_metrics::METRICS;
 
 use crate::error::{ApiError, invalid_request};
@@ -65,6 +66,7 @@ pub(crate) struct UpdateWeightVersionResponse {
 #[derive(Serialize)]
 pub(crate) struct WeightInfoResponse {
     weight_version: String,
+    state: WeightUpdateState,
 }
 
 /// Initialize weight transfer for RL training.
@@ -224,11 +226,14 @@ pub async fn update_weight_version(
 pub async fn weight_info(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<WeightInfoResponse>, ApiError> {
-    let weight_version = state
+    let (weight_version, state) = state
         .engine_core_client()
-        .get_weight_version()
+        .get_weight_info()
         .await
-        .map_err(|error| utility_call_error("get_weight_version", error))?;
+        .map_err(|error| utility_call_error("get_weight_info", error))?;
 
-    Ok(Json(WeightInfoResponse { weight_version }))
+    Ok(Json(WeightInfoResponse {
+        weight_version,
+        state,
+    }))
 }

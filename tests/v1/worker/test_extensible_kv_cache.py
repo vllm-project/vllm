@@ -25,6 +25,7 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker import extensible_kv_cache
 from vllm.v1.worker.extensible_kv_cache import (
     ExtensibleKVCache,
+    kv_cache_lent_for_weight_update,
     measure_kv_cache_bytes,
     pad_kv_cache_segments,
 )
@@ -1126,3 +1127,81 @@ def test_drafter_capture_writes_kv_only_to_the_null_block(
         speculative_config={"method": "mtp", "num_speculative_tokens": 3},
     ) as runner:
         runner.generate_greedy(["The capital of France is"], max_tokens=16)
+
+
+class _LendableKVCache:
+    """Records what lending it to a weight update does; `fail_on` names the
+    step that raises."""
+
+    def __init__(self, fail_on: str | None) -> None:
+        self.fail_on = fail_on
+        self.buffer = SimpleNamespace(physical_bytes=1 << 30)
+        self.torch_memory_limit: int | None = None
+        self.weight_update_restore_failed = False
+        self.steps: list[str] = []
+
+    def _step(self, name: str) -> None:
+        self.steps.append(name)
+        if name == self.fail_on:
+            raise RuntimeError(f"{name} failed")
+
+    def release_physical(self) -> None:
+        self._step("release")
+
+    def recommit(self) -> None:
+        self._step("recommit")
+
+
+@pytest.mark.parametrize(
+    "fail_on,restore_failed",
+    [
+        (None, False),
+        ("check", False),
+        ("update", False),
+        ("unregister", True),
+        ("release", True),
+        ("recommit", True),
+        ("register", True),
+    ],
+)
+def test_weight_update_loan_marks_a_cache_it_did_not_restore(
+    monkeypatch, fail_on, restore_failed
+):
+    """A failure while checking room changes nothing; one after the cache
+    starts changing leaves it marked, and a later loan does not clear that."""
+    kv_cache = _LendableKVCache(fail_on)
+    connector = SimpleNamespace(
+        unregister_kv_caches=lambda: kv_cache._step("unregister"),
+        restore_kv_caches=lambda: kv_cache._step("register"),
+    )
+
+    def free_device_memory() -> int:
+        kv_cache._step("check")
+        return 0
+
+    monkeypatch.setattr(
+        extensible_kv_cache.current_platform, "free_device_memory", free_device_memory
+    )
+    monkeypatch.setattr(extensible_kv_cache, "max_layer_reload_bytes", lambda m: 1)
+    monkeypatch.setattr(torch.accelerator, "memory_reserved", lambda: 0)
+    monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda: 0)
+    monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
+    monkeypatch.setattr(extensible_kv_cache, "has_kv_transfer_group", lambda: True)
+    monkeypatch.setattr(extensible_kv_cache, "get_kv_transfer_group", lambda: connector)
+
+    def lend() -> None:
+        with kv_cache_lent_for_weight_update(
+            kv_cache, torch.nn.Module(), reclaimable=True, fail_if_short=False
+        ):
+            kv_cache._step("update")
+
+    if fail_on is None:
+        lend()
+    else:
+        with pytest.raises(RuntimeError, match=f"{fail_on} failed"):
+            lend()
+    assert kv_cache.weight_update_restore_failed is restore_failed
+
+    kv_cache.fail_on = None
+    lend()
+    assert kv_cache.weight_update_restore_failed is restore_failed

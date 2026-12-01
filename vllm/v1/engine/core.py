@@ -36,6 +36,7 @@ from vllm.distributed.aux_output_connector.params import prepare_object_request
 from vllm.distributed.ec_transfer.ec_connector.encoder_output_width import (
     measure_encoder_output_widths,
 )
+from vllm.distributed.weight_transfer.state import WeightUpdateState
 from vllm.envs import enable_envs_cache
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import configure_logging, init_logger
@@ -1330,6 +1331,17 @@ class EngineCore:
     def get_weight_version(self) -> str:
         """Return the latest committed weight version."""
         return self._weight_version
+
+    def get_weight_update_state(self) -> str:
+        """Return the worst state weight updates left any worker in."""
+        return WeightUpdateState.worst(
+            self.collective_rpc("get_weight_update_state")
+        ).value
+
+    def get_weight_info(self) -> tuple[str, str]:
+        """Return the committed weight version and the weight update state,
+        read in one call so that no update can land between them."""
+        return self._weight_version, self.get_weight_update_state()
 
     def preprocess_add_request(self, request: EngineCoreRequest) -> tuple[Request, int]:
         """Preprocess the request.

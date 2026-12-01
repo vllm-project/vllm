@@ -28,6 +28,7 @@ from vllm.config.kv_events import KVEventsConfig
 from vllm.distributed.elastic_ep.external_elastic_ep import (
     ExternalElasticEPScaleCoordinator,
 )
+from vllm.distributed.weight_transfer.state import WeightUpdateState
 from vllm.envs import VLLM_ENGINE_READY_TIMEOUT_S
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
@@ -246,6 +247,9 @@ class EngineCoreClient(ABC):
     def get_weight_version(self) -> str:
         raise NotImplementedError
 
+    def get_weight_info(self) -> tuple[str, WeightUpdateState]:
+        raise NotImplementedError
+
     def finish_weight_update(self, weight_version: str | None = None) -> None:
         """Finish the weight update on every engine, then commit its version, if
         given, once all have finished."""
@@ -264,6 +268,9 @@ class EngineCoreClient(ABC):
         raise NotImplementedError
 
     async def get_weight_version_async(self) -> str:
+        raise NotImplementedError
+
+    async def get_weight_info_async(self) -> tuple[str, WeightUpdateState]:
         raise NotImplementedError
 
     async def finish_weight_update_async(
@@ -518,6 +525,10 @@ class InprocClient(EngineCoreClient):
 
     def get_weight_version(self) -> str:
         return self.engine_core.get_weight_version()
+
+    def get_weight_info(self) -> tuple[str, WeightUpdateState]:
+        weight_version, state = self.engine_core.get_weight_info()
+        return weight_version, WeightUpdateState(state)
 
     def finish_weight_update(self, weight_version: str | None = None) -> None:
         self.engine_core.finish_weight_update(weight_version)
@@ -1203,6 +1214,10 @@ class SyncMPClient(MPClient):
     def get_weight_version(self) -> str:
         return self.call_utility("get_weight_version")
 
+    def get_weight_info(self) -> tuple[str, WeightUpdateState]:
+        weight_version, state = self.call_utility("get_weight_info")
+        return weight_version, WeightUpdateState(state)
+
     def finish_weight_update(self, weight_version: str | None = None) -> None:
         self.call_utility("finish_weight_update", weight_version)
         if weight_version is not None:
@@ -1511,6 +1526,14 @@ class AsyncMPClient(MPClient):
 
     async def get_weight_version_async(self) -> str:
         return await self.call_utility_consensus_async("get_weight_version")
+
+    async def get_weight_info_async(self) -> tuple[str, WeightUpdateState]:
+        infos = await self.call_utility_all_async("get_weight_info")
+        if any(version != infos[0][0] for version, _ in infos):
+            raise RuntimeError(
+                f"Engines returned different get_weight_info results: {infos}"
+            )
+        return infos[0][0], WeightUpdateState.worst(state for _, state in infos)
 
     async def finish_weight_update_async(
         self, weight_version: str | None = None

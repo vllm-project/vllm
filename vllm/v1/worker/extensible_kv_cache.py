@@ -134,6 +134,10 @@ class ExtensibleKVCache:
         # sized; None leaves it unlimited.
         self.torch_memory_limit: int | None = None
         self._released_torch_memory_limit: int | None = None
+        # Set once lending the cache to a weight update changed the cache or
+        # torch's memory cap and failed to put them back. Nothing clears it:
+        # the process must restart.
+        self.weight_update_restore_failed = False
         self.buffer = ExtensibleTensor(
             self.size,
             device=device,
@@ -773,39 +777,58 @@ def kv_cache_lent_for_weight_update(
     context if it holds nothing to keep (reclaimable); else fail before any
     weight changes, when not even the largest layer fits and fail_if_short,
     or warn. Torch's memory cap is lifted for the context.
+
+    A failure once the cache or cap starts changing, or while restoring them,
+    sets kv_cache.weight_update_restore_failed; a failure in the checks before
+    any change does not.
     """
     if kv_cache is None:
         yield
         return
-    lent = _release_for_weight_update(
+    release = _release_needed_for_weight_update(
         kv_cache, model, reclaimable=reclaimable, fail_if_short=fail_if_short
     )
     # Weight processing allocates through torch, beyond the cap sized for
     # serving.
     torch_memory_limit = kv_cache.torch_memory_limit
-    if torch_memory_limit is not None:
-        kv_cache.set_torch_memory_limit(None)
+    if not release and torch_memory_limit is None:
+        yield
+        return
+    try:
+        if release:
+            if has_kv_transfer_group():
+                get_kv_transfer_group().unregister_kv_caches()
+            kv_cache.release_physical()
+        if torch_memory_limit is not None:
+            kv_cache.set_torch_memory_limit(None)
+    except BaseException:
+        kv_cache.weight_update_restore_failed = True
+        raise
     try:
         yield
     finally:
-        if lent or torch_memory_limit is not None:
+        try:
             torch.accelerator.empty_cache()
-        if lent:
-            kv_cache.recommit()
-            if has_kv_transfer_group():
-                get_kv_transfer_group().restore_kv_caches()
-        if torch_memory_limit is not None:
-            kv_cache.set_torch_memory_limit(torch_memory_limit)
+            if release:
+                kv_cache.recommit()
+                if has_kv_transfer_group():
+                    get_kv_transfer_group().restore_kv_caches()
+            if torch_memory_limit is not None:
+                kv_cache.set_torch_memory_limit(torch_memory_limit)
+        except BaseException:
+            kv_cache.weight_update_restore_failed = True
+            raise
 
 
-def _release_for_weight_update(
+def _release_needed_for_weight_update(
     kv_cache: ExtensibleKVCache,
     model: torch.nn.Module,
     *,
     reclaimable: bool,
     fail_if_short: bool,
 ) -> bool:
-    """Whether kv_cache was released to fit the update; see the caller."""
+    """Whether kv_cache must be released to fit the update; see the caller.
+    Changes nothing."""
     if not kv_cache.buffer.physical_bytes:
         # Released by sleep or release_kv_cache_memory(), which also restores it.
         return False
@@ -825,9 +848,6 @@ def _release_for_weight_update(
             format_gib(free),
             format_gib(needed),
         )
-        if has_kv_transfer_group():
-            get_kv_transfer_group().unregister_kv_caches()
-        kv_cache.release_physical()
         return True
     message = (
         f"Updating weights layer by layer needs about {format_gib(needed)} GiB "
