@@ -994,11 +994,6 @@ class PaddleOCRVLForConditionalGeneration(
         "gate_up_proj": ["gate_proj", "up_proj"],
     }
 
-    embedding_modules = {
-        "embed_tokens": "input_embeddings",
-        "lm_head": "output_embeddings",
-    }
-
     supports_tower_connector_lora = True
 
     @classmethod
