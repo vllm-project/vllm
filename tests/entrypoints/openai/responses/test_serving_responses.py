@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import asyncio
+import json
 from collections import deque
 from contextlib import AsyncExitStack, asynccontextmanager
 from types import SimpleNamespace
@@ -414,6 +415,91 @@ async def test_online_renderer_renders_non_harmony_responses_with_explicit_histo
     assert preprocess_kwargs["default_template_content_format"] == "string"
     assert preprocess_kwargs["default_template_kwargs"]["server_default"] == "kept"
     assert preprocess_kwargs["default_template_kwargs"]["request_default"] == "kept"
+
+
+_REFERENCE_TEMPLATE = "{{ m.content.0.type == 'tool_reference' }}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("chat_template", "content_format", "exclude_tools", "expected"),
+    [
+        (
+            _REFERENCE_TEMPLATE,
+            "openai",
+            False,
+            [{"type": "tool_reference", "name": "jira_search"}],
+        ),
+        ("{{ messages }}", "openai", False, None),
+        # Parts would be flattened to their names.
+        (_REFERENCE_TEMPLATE, "string", False, None),
+        # tool_choice="none" with the tools left out of the template.
+        (_REFERENCE_TEMPLATE, "openai", True, None),
+    ],
+    ids=[
+        "template_renders_tool_reference",
+        "template_does_not",
+        "string_content_format",
+        "tools_excluded",
+    ],
+)
+async def test_online_renderer_tool_search_output_follows_template(
+    monkeypatch: pytest.MonkeyPatch,
+    chat_template,
+    content_format,
+    exclude_tools,
+    expected,
+):
+    import vllm.renderers.online_renderer as online_renderer_module
+    from vllm.renderers.hf import HfRenderer
+
+    renderer = _new_online_renderer()
+    renderer.use_harmony = False
+    renderer.chat_template = None
+    renderer.chat_template_content_format = "string"
+    renderer.default_chat_template_kwargs = {}
+    renderer.model_config = MockModelConfig()
+    renderer.renderer = MagicMock(spec=HfRenderer)
+    renderer.renderer.tokenizer = MagicMock()
+    renderer.exclude_tools_when_tool_choice_none = exclude_tools
+    monkeypatch.setattr(
+        online_renderer_module,
+        "resolve_chat_template",
+        MagicMock(return_value=chat_template),
+    )
+    monkeypatch.setattr(
+        online_renderer_module,
+        "resolve_chat_template_content_format",
+        MagicMock(return_value=content_format),
+    )
+    monkeypatch.setattr(
+        renderer,
+        "preprocess_chat",
+        AsyncMock(return_value=([], [tokens_input([1, 2])])),
+    )
+    jira = {
+        "type": "function",
+        "name": "jira_search",
+        "defer_loading": True,
+        "parameters": {"type": "object", "properties": {}},
+    }
+    request = ResponsesRequest(
+        input=[
+            {"type": "tool_search_call", "call_id": "c1", "arguments": {}},
+            {"type": "tool_search_output", "call_id": "c1", "tools": [jira]},
+        ],
+        tools=[{"type": "tool_search", "execution": "client"}, jira],
+        tool_choice="none" if exclude_tools else "auto",
+    )
+
+    result = await renderer.render_responses(request)
+
+    assert not isinstance(result, ErrorResponse)
+    content = result.messages[-1]["content"]
+    if expected is None:
+        assert json.loads(content)["name"] == "jira_search"
+    else:
+        assert content == expected
 
 
 _REUSED_IDS = [10, 20, 30]
@@ -1785,6 +1871,7 @@ async def test_responses_per_request_metrics_follow_server_flag():
     enabled_response = await _make_full_metrics_response(True)
     assert enabled_response.metrics is not None
     assert enabled_response.metrics.time_to_first_token_ms == pytest.approx(500.0)
+    assert enabled_response.metrics.time_to_first_content_token_ms is None
 
 
 @pytest.mark.asyncio
@@ -1795,12 +1882,15 @@ async def test_responses_streaming_metrics_only_on_completed_event():
         "hello", [10, 20], metrics=_PER_REQUEST_STATS
     )
 
+    async def result_generator():
+        yield context
+
     events = [
         event
         async for event in serving.responses_stream_generator(
             request=request,
             sampling_params=SamplingParams(max_tokens=16),
-            result_generator=_empty_context_generator(),
+            result_generator=result_generator(),
             context=context,
             model_name="test-model",
             tokenizer=MagicMock(),
@@ -1808,11 +1898,16 @@ async def test_responses_streaming_metrics_only_on_completed_event():
         )
     ]
 
+    assert any(event.type == "response.output_text.delta" for event in events)
     for event in events[:-1]:
-        assert "metrics" not in event.response.model_dump(mode="json")
+        payload = event.model_dump(mode="json")
+        assert "metrics" not in payload.get("response", payload)
     assert isinstance(events[-1], ResponseCompletedEvent)
     assert events[-1].response.metrics is not None
     assert events[-1].response.metrics.time_to_first_token_ms == pytest.approx(500.0)
+    assert events[-1].response.metrics.time_to_first_content_token_ms == pytest.approx(
+        1500.0
+    )
 
 
 async def _stream_truncated_by_length(serving: OpenAIServingResponses):
@@ -2462,25 +2557,43 @@ def _harmony_segments(msg, *, streamed: bool = True) -> list[Segment]:
     return (delta if streamed else []) + [completed]
 
 
-async def _harmony_stream_events(segment_chunks: list[list[Segment]]):
-    serving = _make_serving_instance()
+async def _harmony_stream_events(
+    segment_chunks: list[list[Segment]], *, enable_per_request_metrics: bool = False
+):
+    serving = _make_serving_instance(
+        enable_per_request_metrics=enable_per_request_metrics
+    )
     serving.use_harmony = True
     parser = MagicMock(spec=HarmonyParser)
     parser.process_chunk.side_effect = [
         ChunkResult(segments=segments, reasoning_token_count=0)
         for segments in segment_chunks
     ]
-    context = HarmonyContext([], [], frozenset({"get_weather"}), parser)
+    request = ResponsesRequest(input="hi", stream=True, store=False)
+    context = HarmonyContext(
+        [], [], frozenset({"get_weather"}), parser, request=request
+    )
 
     async def result_generator():
         for token_id in range(len(segment_chunks)):
-            context.append_output(_make_request_output("", [token_id]))
+            metrics = (
+                RequestStateStats(
+                    queued_ts=1.0,
+                    scheduled_ts=1.5,
+                    first_token_ts=2.0,
+                    last_token_ts=2.0 + token_id * 0.5,
+                )
+                if enable_per_request_metrics
+                else None
+            )
+            context.append_output(_make_request_output("", [token_id], metrics))
+            context.request_metrics = metrics
             yield context
 
     return [
         event
         async for event in serving.responses_stream_generator(
-            request=ResponsesRequest(input="hi", stream=True, store=False),
+            request=request,
             sampling_params=SamplingParams(max_tokens=16),
             result_generator=result_generator(),
             context=context,
@@ -2501,7 +2614,10 @@ async def test_harmony_stream_completed_response_reuses_streamed_ids():
         _harmony_msg("final", "Sunny"),
     ]
 
-    events = await _harmony_stream_events([_harmony_segments(msg) for msg in messages])
+    events = await _harmony_stream_events(
+        [_harmony_segments(msg) for msg in messages],
+        enable_per_request_metrics=True,
+    )
 
     streamed = [e.item for e in events if e.type == "response.output_item.done"]
     output = events[-1].response.output
@@ -2509,6 +2625,10 @@ async def test_harmony_stream_completed_response_reuses_streamed_ids():
     assert [item.id for item in output] == [item.id for item in streamed]
     assert output[1].call_id == streamed[1].call_id
     assert output[2].content[0].text == "Sunny"
+    assert events[-1].response.metrics is not None
+    assert events[-1].response.metrics.time_to_first_content_token_ms == pytest.approx(
+        1500.0
+    )
 
 
 @pytest.mark.asyncio

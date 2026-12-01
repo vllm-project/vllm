@@ -35,7 +35,10 @@ request racing the pause call itself may instead be treated as in-flight, and
 input to an already-open streaming-input session is still accepted. Other pauses,
 such as `sleep`, keep queueing new requests.
 
-The `clear_cache` parameter controls whether to clear the KV cache and prefix cache after pausing.
+The `clear_cache` parameter controls whether to clear the KV cache, prefix cache and encoder cache
+after pausing. With `mode="keep"`, it preempts running requests, which are recomputed with the new
+weights on resume, and keeps the multimodal processor cache, which holds preprocessed inputs rather
+than model outputs and which requests kept across the pause may still read.
 
 `clear_cache=True` also resets a configured KV connector's cache. To clear only the local caches,
 pause with `clear_cache=False`, then call
@@ -72,7 +75,7 @@ A typical async RL loop with weight syncing looks like this:
 
 1. Start generating rollouts from the current policy
 2. Once trainer has new weights to update to, pause generation with `mode="keep"`
-3. Sync the updated weights from the trainer to the inference engine (see [Weight Transfer](weight_transfer/README.md)) and set their weight version
+3. Sync the updated weights from the trainer to the inference engine (see [Weight Transfer](weight_updates/README.md)) and set their weight version
 4. Resume generation -- in-flight requests continue with the new weights
 5. Repeat
 
