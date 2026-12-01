@@ -37,7 +37,7 @@ from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
 
 from .data import PeerHandshake, PeerMetadata
-from .registry import Domain
+from .registry import Domain, rebuild_sliding_window_enabled
 from .scheduler import PeerScheduler
 from .stats import PeerL1PromMetrics, PeerL1Stats
 from .worker import PeerWorker
@@ -72,6 +72,14 @@ class PeerL1Connector(KVConnectorBase_V1, SupportsHMA):
     """
 
     _cache_hit_source = CacheHitSource.P2P
+
+    @classmethod
+    def requests_sliding_window_replay(
+        cls, kv_transfer_config: KVTransferConfig
+    ) -> bool:
+        return rebuild_sliding_window_enabled(
+            kv_transfer_config.kv_connector_extra_config
+        )
 
     @classmethod
     def build_kv_connector_stats(

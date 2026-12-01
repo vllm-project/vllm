@@ -48,6 +48,7 @@ from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import RequestStatus
 
 pytestmark = pytest.mark.cpu_test
+INVALID_REPLAY_VALUES: tuple[object, ...] = ("false", "true", 0, 1, None, [], {})
 
 
 def new_manager(lookahead=0, *, planned=True, extra_retained_tokens=0, replay=False):
@@ -429,6 +430,44 @@ def test_replay_pd_zero_external_notifies_producer_without_claiming_live_rows(pd
         scheduler.shutdown()
         p.shutdown()
         d.shutdown()
+
+
+@pytest.mark.parametrize("role", ["kv_producer", "kv_consumer"])
+@pytest.mark.parametrize("enabled", [None, False, True])
+def test_moriio_sliding_window_replay_requires_explicit_boolean_opt_in(role, enabled):
+    options = {"read_mode": True, "pd_replay_retention": True}
+    if enabled is not None:
+        options["rebuild_sliding_window"] = enabled
+    config = KVTransferConfig(
+        kv_connector="MoRIIOConnector", kv_role=role, kv_connector_extra_config=options
+    )
+    assert MoRIIOConnector.requests_sliding_window_replay(config) is (enabled is True)
+
+
+@pytest.mark.parametrize(
+    "options,role,error",
+    [
+        ({"rebuild_sliding_window": v}, "kv_producer", "JSON boolean")
+        for v in INVALID_REPLAY_VALUES
+    ]
+    + [
+        ({"read_mode": False, "pd_replay_retention": True}, "kv_producer", "READ mode"),
+        ({"read_mode": True}, "kv_consumer", "pd_replay_retention"),
+        (
+            {"read_mode": True, "pd_replay_retention": True},
+            "kv_both",
+            "producer or consumer",
+        ),
+    ],
+)
+def test_moriio_sliding_window_replay_rejects_invalid_options(options, role, error):
+    config = KVTransferConfig(
+        kv_connector="MoRIIOConnector",
+        kv_role=role,
+        kv_connector_extra_config={"rebuild_sliding_window": True, **options},
+    )
+    with pytest.raises(ValueError, match=error):
+        MoRIIOConnector.requests_sliding_window_replay(config)
 
 
 @pytest.mark.parametrize("pop", [False, True])

@@ -338,3 +338,19 @@ without stopping the engine. A missing remote engine falls back to recompute.
 A local prefix hit backs only its ordinary attention tail; exported storage
 starts no earlier than that backed tail, even with re-prefill storage enabled.
 Failed admissions discard their provisional retention allocation before retry.
+
+### DeepSeek-V4 SWA replay on ROCm
+
+`"rebuild_sliding_window": true` lets DeepSeek-V4 keep its sliding-window cache
+and compressor states out of prefix caching and rebuild them by recomputing the
+last window of each prefix hit, as described for the
+[UMBP connector](umbp_store_connector_usage.md#deepseek-v4-on-rocm). The value
+must be a JSON boolean (default `false`). It requires READ mode,
+`"pd_replay_retention": true` and a `kv_producer` or `kv_consumer` role. Set it
+on both PD instances; with MultiConnector, every child must set it in its own
+extra config.
+
+A positive retained READ transfers the request's live window, including rows
+below a decode-local prefix hit, so the decode instance does not replay. A
+local-only hit, or a READ with no external tokens, rebuilds the window by
+replay, and the rebuilt window is an approximation.

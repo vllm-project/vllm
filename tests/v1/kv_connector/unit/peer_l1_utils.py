@@ -62,6 +62,9 @@ def scheduler_resources(tmp_path, request):
         SpeculativeConfig,
         VllmConfig,
     )
+    from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.connector import (
+        supported_groups,
+    )
     from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.data import (
         PeerHandshake,
         PeerMemory,
@@ -76,7 +79,8 @@ def scheduler_resources(tmp_path, request):
     settings = getattr(request, "param", {})
     flash = settings.get("flash", False)
     mtp = settings.get("mtp", False)
-    large = flash or mtp
+    replay = settings.get("replay", False)
+    large = flash or mtp or replay
     max_length = settings.get("max_model_len", 33024 if large else 256)
     OPTConfig(
         hidden_size=64,
@@ -167,7 +171,8 @@ def scheduler_resources(tmp_path, request):
                 else SlidingWindowManager.layer_config(
                     spec,
                     sliding_window=8 if group == 4 else 128,
-                    bounded_replay=flash,
+                    bounded_replay=flash or (replay and group < 2),
+                    rebuilt_by_replay=replay and group > 2,
                     extra_retained_tokens=config.num_reprefillable_tokens,
                 )
             )
@@ -177,7 +182,7 @@ def scheduler_resources(tmp_path, request):
             20000 if mtp or flash else 4096,
             [],
             groups,
-            hash_block_size=128 if flash else 4,
+            hash_block_size=128 if flash else 256 if replay else 4,
             cache_hit_alignment_tokens=128 if flash else 256,
             prefix_cache_retention_interval=0,
         )
@@ -186,13 +191,13 @@ def scheduler_resources(tmp_path, request):
         max_model_len=max_length,
         enable_caching=True,
         scheduler_block_size=128 if flash else 256 if large else 16,
-        hash_block_size=128 if flash else 4,
+        hash_block_size=128 if flash else 256 if replay else 4,
         num_hash_lookahead_tokens=config.num_hash_lookahead_tokens,
     )
     scheduler = PeerScheduler(
         config,
         cache,
-        (4,) if flash else tuple(range(5)) if large else (0, 1),
+        supported_groups(cache),
         window=settings.get("pin_window", 512 if large else 2),
         pin_cap=settings.get("pin_cap", 4096),
     )

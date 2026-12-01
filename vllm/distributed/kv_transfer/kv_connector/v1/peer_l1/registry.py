@@ -28,6 +28,13 @@ IPC_LEASE_MS = 1000
 MIN_GAIN_PAGES = 4
 
 
+def rebuild_sliding_window_enabled(options: dict[str, Any]) -> bool:
+    enabled = options.get("rebuild_sliding_window", False)
+    if not isinstance(enabled, bool):
+        raise ValueError("rebuild_sliding_window must be a JSON boolean")
+    return enabled
+
+
 @dataclass(frozen=True)
 class Domain:
     """Hold immutable sharing settings in each scheduler and worker process.
@@ -63,10 +70,12 @@ class Domain:
             "rdma_transport",
             "protected_cap_blocks",
             "read_timeout_s",
+            "rebuild_sliding_window",
         }
         unknown = options.keys() - allowed
         if unknown:
             raise ValueError(f"Unknown peer L1 options: {', '.join(sorted(unknown))}")
+        rebuild_sliding_window_enabled(options)
         secret = ""
         secret_env = str(options.get("shared_secret_env", ""))
         if secret_env:

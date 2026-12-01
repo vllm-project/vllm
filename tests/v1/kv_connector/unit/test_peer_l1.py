@@ -55,6 +55,80 @@ from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.session import (
 pytestmark = pytest.mark.cpu_test
 
 
+@pytest.mark.parametrize("role", ["full", "decode"])
+@pytest.mark.parametrize("enabled", [None, False, True])
+def test_peer_replay_opt_in_is_accepted_for_readers_and_decode_owners(role, enabled):
+    from vllm.config import KVTransferConfig
+    from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.connector import (
+        PeerL1Connector,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.registry import Domain
+
+    options = {"role": role}
+    if enabled is not None:
+        options["rebuild_sliding_window"] = enabled
+    config = KVTransferConfig(
+        kv_connector="PeerL1Connector",
+        kv_role="kv_both",
+        kv_connector_extra_config=options,
+    )
+    assert Domain.from_options(options).role == role
+    assert PeerL1Connector.requests_sliding_window_replay(config) is (enabled is True)
+
+
+@pytest.mark.parametrize("invalid", ["false", "true", 0, 1, None, [], {}])
+def test_peer_replay_opt_in_rejects_non_boolean_values(invalid):
+    from vllm.config import KVTransferConfig
+    from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.connector import (
+        PeerL1Connector,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.registry import Domain
+
+    options = {"rebuild_sliding_window": invalid}
+    config = KVTransferConfig(
+        kv_connector="PeerL1Connector",
+        kv_role="kv_both",
+        kv_connector_extra_config=options,
+    )
+    with pytest.raises(ValueError, match="JSON boolean"):
+        PeerL1Connector.requests_sliding_window_replay(config)
+    with pytest.raises(ValueError, match="JSON boolean"):
+        Domain.from_options(options)
+
+
+@pytest.mark.parametrize("scheduler_resources", [{"replay": True}], indirect=True)
+def test_dsv4_replay_peer_grant_needs_only_compressed_history(scheduler_resources):
+    from tests.v1.kv_connector.unit.moriio.test_moriio_pd_replay import request_of
+    from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.connector import (
+        supported_groups,
+    )
+    from vllm.v1.core.kv_cache_utils import make_block_hash_with_group_id
+
+    scheduler, manager, owners = scheduler_resources
+    request = request_of("history-only", 1027, replay=True)
+    assert supported_groups(scheduler.cache) == scheduler.supported == (2,)
+    keys = [peer_key(make_block_hash_with_group_id(h, 2)) for h in request.block_hashes]
+    owners[0].publish(keys, [1, 2, 3, 4])
+    wait_until(lambda: scheduler._replica.query(keys)[:, 0].all())
+    assert scheduler.match(request, 0) == (1024, False)
+    assert owners[0].refs == 4
+    blocks = manager.allocate_slots(request, 3, num_external_computed_tokens=1024)
+    assert blocks is not None
+    scheduler.allocated(request, manager.get_blocks(request.request_id), 1024)
+    (job,) = scheduler.build().jobs
+    assert job.grant.rows == (1, 2, 3, 4)
+    assert job.blocks == tuple(
+        (2, row, destination)
+        for row, destination in zip(
+            (1, 2, 3, 4), manager.get_block_ids(request.request_id)[2]
+        )
+    )
+    release_grant(scheduler._cleanup, job.grant)
+    wait_until(lambda: owners[0].refs == 0)
+    scheduler.finished(request.request_id)
+    assert owners[0].refs == 0
+
+
 def test_native_build_loads_changed_sources_with_older_mtimes(tmp_path, monkeypatch):
     """A fresh process must load current source bytes, even with older mtimes."""
     module = tmp_path / "native.py"

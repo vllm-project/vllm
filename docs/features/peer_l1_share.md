@@ -95,6 +95,15 @@ Options belong in `kv_connector_extra_config`:
 | `rdma_transport` | Automatic | Registered name, currently `mori`; exactly one available implementation is required when omitted. |
 | `protected_cap_blocks` | Derived for decode | Limit on unique externally protected decode rows plus admission reserve. Defaults to twice the longest model-context prefix row bound, capped at 65536. Zero disables new decode grants; ignored in `full` role. |
 | `read_timeout_s` | `1.0` | Finite positive transfer budget from first possible post, within half the grant lease. |
+| `rebuild_sliding_window` | `false` | JSON boolean requesting DeepSeek-V4 SWA replay on ROCm (below). Accepted in `full` and `decode` roles. |
+
+With replay, the sliding-window and compressor-state groups stay out of prefix
+caching, so grants carry only the compressed history and the reader rebuilds
+the last window, which is an approximation. Set the option on every
+MultiConnector child on both PD instances (MoRIIO also needs READ mode and
+`pd_replay_retention`, see
+[MoRIIO](moriio_connector_usage.md#deepseek-v4-swa-replay-on-rocm)), and give
+the instances that enable it their own `kv_compatibility_id`.
 
 Unknown keys are rejected, including plain-text `shared_secret`. Supply secrets
 through `shared_secret_env`. Transport selection

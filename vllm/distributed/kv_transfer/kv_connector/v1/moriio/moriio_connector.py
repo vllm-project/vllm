@@ -296,6 +296,22 @@ class MoRIIOConnector(KVConnectorBase_V1, SupportsHMA):
     _cache_hit_source = CacheHitSource.P2P
 
     @classmethod
+    def requests_sliding_window_replay(
+        cls, kv_transfer_config: KVTransferConfig
+    ) -> bool:
+        enabled = kv_transfer_config.kv_connector_extra_config.get(
+            "rebuild_sliding_window", False
+        )
+        if not isinstance(enabled, bool):
+            raise ValueError("rebuild_sliding_window must be a JSON boolean")
+        if enabled and not pd_replay_retention_enabled(kv_transfer_config):
+            raise ValueError(
+                "rebuild_sliding_window requires pd_replay_retention: true "
+                "with MoRIIOConnector READ mode and a producer or consumer role"
+            )
+        return enabled
+
+    @classmethod
     def get_kv_cache_storage_allowance(
         cls, vllm_config: VllmConfig, layers: dict[str, "KVCacheLayerConfig"]
     ) -> dict[str, int] | None:
@@ -329,6 +345,7 @@ class MoRIIOConnector(KVConnectorBase_V1, SupportsHMA):
         )
 
         self.kv_transfer_config = vllm_config.kv_transfer_config
+        self.requests_sliding_window_replay(self.kv_transfer_config)
         self._set_port_defaults(vllm_config)
 
         self.engine_id = (
