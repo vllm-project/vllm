@@ -1725,8 +1725,9 @@ class DeepseekV41LLMForCausalLM(
         self.num_moe_layers = self.config.num_hidden_layers
         self.moe_layers: list[nn.Module] = []
         self.moe_mlp_layers: list[DeepseekV4MoE] = []
+        self.moe_layer_ids: list[int] = []
         example_moe: DeepseekV4MoE | None = None
-        for layer in self.model.layers:
+        for layer_id, layer in enumerate(self.model.layers):
             if isinstance(layer, PPMissingLayer):
                 continue
             if not isinstance(layer, DeepseekV4DecoderLayer):
@@ -1735,9 +1736,21 @@ class DeepseekV41LLMForCausalLM(
                 example_moe = layer.ffn
                 self.moe_mlp_layers.append(layer.ffn)
                 self.moe_layers.append(layer.ffn.experts)
+                self.moe_layer_ids.append(layer_id)
 
         self.num_moe_layers = len(self.moe_layers)
         self.extract_moe_parameters(example_moe)
+
+    @property
+    def eplb_layer_end(self) -> int | None:
+        """The first MoE layer `eplb_config.prefill_only` leaves in place. With
+        decoder SWA bounded replay, the last KV-source layer and those after it
+        run a prefill's last `window` rows only, so their prefill load is not
+        the layer's load. None without replay."""
+        if self.model.decoder_replay_layers is None:
+            return None
+        start = self.model.decoder_replay_start
+        return sum(layer_id < start for layer_id in self.moe_layer_ids)
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
