@@ -144,8 +144,10 @@ def _sm90_config(row: tuple[int, ...]):
 # against cuBLAS + SiLU-and-mul (8 weight copies, CUDA graph, candidates
 # interleaved in each timing round): rows of
 # (max_M, tile_m, tile_n, cluster_m, cluster_n, dynamic_persistent); the last
-# row covers all larger M. TP shards have their own entries. Other shapes, and
-# SM103, use the generic buckets below.
+# row covers all larger M. Rows above M = 1024 (prefill) use the dynamic
+# scheduler: in serving, the static one was 2-3 % slower on Qwen3-8B prefill
+# although the microbenchmark showed it on par. TP shards have their own
+# entries. Other shapes, and SM103, use the generic buckets below.
 _SM100_TABLES: dict[tuple[int, int], tuple[tuple[int, ...], ...]] = {
     # Llama-3.1-8B (I = 14336, K = 4096)
     (28672, 4096): (
@@ -163,7 +165,7 @@ _SM100_TABLES: dict[tuple[int, int], tuple[tuple[int, ...], ...]] = {
         (512, 128, 224, 2, 2, False),
         (1024, 128, 224, 2, 1, True),
         (2048, 256, 224, 2, 1, True),
-        (1 << 31, 256, 256, 2, 1, False),
+        (1 << 31, 256, 256, 2, 1, True),
     ),
     # Llama-3.x-70B (I = 28672, K = 8192)
     (57344, 8192): (
@@ -189,7 +191,7 @@ _SM100_TABLES: dict[tuple[int, int], tuple[tuple[int, ...], ...]] = {
         (384, 128, 224, 2, 2, False),
         (512, 256, 224, 2, 2, False),
         (1024, 128, 224, 2, 1, True),
-        (2048, 256, 224, 2, 1, False),
+        (2048, 256, 224, 2, 1, True),
         (1 << 31, 256, 256, 2, 1, True),
     ),
     # Llama-3.x-70B at TP8
@@ -200,7 +202,7 @@ _SM100_TABLES: dict[tuple[int, int], tuple[tuple[int, ...], ...]] = {
         (512, 256, 224, 2, 2, True),
         (1024, 256, 224, 2, 1, True),
         (2048, 128, 224, 2, 1, True),
-        (1 << 31, 256, 224, 2, 1, False),
+        (1 << 31, 256, 224, 2, 1, True),
     ),
     # Mistral-Small-24B (I = 32768, K = 5120)
     (65536, 5120): (
@@ -225,8 +227,7 @@ _SM100_TABLES: dict[tuple[int, int], tuple[tuple[int, ...], ...]] = {
         (256, 256, 192, 2, 1, False),
         (512, 128, 192, 2, 1, True),
         (1024, 128, 256, 2, 1, True),
-        (2048, 256, 256, 2, 1, True),
-        (1 << 31, 256, 256, 2, 1, False),
+        (1 << 31, 256, 256, 2, 1, True),
     ),
     # Qwen3-8B at TP2
     (12288, 4096): (
@@ -235,7 +236,7 @@ _SM100_TABLES: dict[tuple[int, int], tuple[tuple[int, ...], ...]] = {
         (384, 128, 256, 2, 1, True),
         (512, 128, 256, 2, 2, False),
         (2048, 128, 192, 2, 1, True),
-        (1 << 31, 256, 256, 2, 1, False),
+        (1 << 31, 256, 256, 2, 1, True),
     ),
     # Qwen3-8B at TP4
     (6144, 4096): (
@@ -245,7 +246,7 @@ _SM100_TABLES: dict[tuple[int, int], tuple[tuple[int, ...], ...]] = {
         (512, 128, 192, 2, 2, True),
         (1024, 128, 256, 2, 1, False),
         (2048, 128, 192, 2, 1, True),
-        (1 << 31, 256, 192, 2, 1, False),
+        (1 << 31, 256, 192, 2, 1, True),
     ),
     # Qwen3-32B (I = 25600, K = 5120)
     (51200, 5120): (
@@ -268,7 +269,7 @@ _SM100_TABLES: dict[tuple[int, int], tuple[tuple[int, ...], ...]] = {
         (512, 128, 256, 2, 1, True),
         (1024, 128, 192, 2, 1, True),
         (2048, 256, 256, 2, 1, True),
-        (1 << 31, 256, 192, 2, 1, False),
+        (1 << 31, 256, 192, 2, 1, True),
     ),
     # Qwen3-32B at TP8
     (6400, 5120): (
