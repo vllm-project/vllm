@@ -16,9 +16,9 @@ use base64::engine::GeneralPurpose;
 use base64::engine::general_purpose::STANDARD;
 use base64::write::EncoderWriter;
 use bytes::Bytes;
-use vllm_engine_core_client::protocol::logprobs::Logprobs;
+use vllm_text::DecodedLogprobs;
 
-use super::types::{GenerateLogProbs, GenerateResponse, PackedTopK};
+use super::types::{GenerateChoiceLogProbs, GenerateLogProbs, GenerateResponse, PackedTopK};
 use crate::error::ApiError;
 
 /// Upper bound on one encoded segment handed to the HTTP body.
@@ -96,7 +96,7 @@ impl TopKLogprobsAccumulator {
     /// Consume one engine output: `new_tokens` generated tokens and their
     /// logprobs, which must hold exactly one position per token. The first
     /// malformed output fails the whole block.
-    pub(super) fn push(&mut self, new_tokens: usize, logprobs: Option<Logprobs>) {
+    pub(super) fn push(&mut self, new_tokens: usize, logprobs: Option<DecodedLogprobs>) {
         if self.error.is_none()
             && let Err(error) = self.try_push(new_tokens, logprobs)
         {
@@ -104,8 +104,12 @@ impl TopKLogprobsAccumulator {
         }
     }
 
-    fn try_push(&mut self, new_tokens: usize, logprobs: Option<Logprobs>) -> Result<(), String> {
-        let positions = logprobs.as_ref().map_or(0, Logprobs::len);
+    fn try_push(
+        &mut self,
+        new_tokens: usize,
+        logprobs: Option<DecodedLogprobs>,
+    ) -> Result<(), String> {
+        let positions = logprobs.as_ref().map_or(0, |logprobs| logprobs.positions.len());
         if positions != new_tokens {
             return Err(format!(
                 "raw generate output carried {positions} logprob positions for {new_tokens} new tokens"
@@ -161,48 +165,50 @@ pub(super) struct TopKLogprobs {
     pub logprobs: Vec<Bytes>,
 }
 
-/// Build the HTTP response for a non-streaming generate request whose single
-/// choice carries `logprobs` as the `top_k` block.
+/// Build the HTTP response for a non-streaming generate request whose choices
+/// carry `logprobs` as `top_k` blocks, one per choice in order.
 ///
 /// The response is serialized by serde with a random placeholder for each
 /// encoded array; the body then sends the encoded segments in place of the
 /// placeholders, with an exact `Content-Length`.
-pub(super) fn top_k_response(mut response: GenerateResponse, logprobs: TopKLogprobs) -> Response {
+pub(super) fn top_k_response(mut response: GenerateResponse, top_k: Vec<TopKLogprobs>) -> Response {
     let tag = uuid::Uuid::new_v4().simple();
-    let ids_placeholder = format!("vllm-top-k-token-ids-{tag}");
-    let logprobs_placeholder = format!("vllm-top-k-logprobs-{tag}");
-    response.choices[0].logprobs = Some(GenerateLogProbs {
-        top_k: Some(PackedTopK {
-            num_positions: logprobs.num_positions,
-            k: logprobs.k,
-            token_ids: ids_placeholder.clone(),
-            logprobs: logprobs_placeholder.clone(),
-        }),
-        ..Default::default()
-    });
+    let mut arrays = Vec::with_capacity(2 * top_k.len());
+    for (index, (choice, logprobs)) in response.choices.iter_mut().zip(top_k).enumerate() {
+        let ids_placeholder = format!("vllm-top-k-{index}-token-ids-{tag}");
+        let logprobs_placeholder = format!("vllm-top-k-{index}-logprobs-{tag}");
+        choice.logprobs = Some(GenerateChoiceLogProbs::Tokens(GenerateLogProbs {
+            top_k: Some(PackedTopK {
+                num_positions: logprobs.num_positions,
+                k: logprobs.k,
+                token_ids: ids_placeholder.clone(),
+                logprobs: logprobs_placeholder.clone(),
+            }),
+            ..Default::default()
+        }));
+        arrays.push((ids_placeholder, logprobs.token_ids));
+        arrays.push((logprobs_placeholder, logprobs.logprobs));
+    }
     let Ok(body) = serde_json::to_vec(&response) else {
         return serialize_error();
     };
     let body = Bytes::from(body);
-    // The placeholders are unguessable, so each occurs only in its field;
-    // `token_ids` serializes first.
-    let find = |needle: &str, from: usize| {
-        (body[from..]
-            .windows(needle.len())
-            .position(|window| window == needle.as_bytes()))
-        .map(|offset| from + offset)
-    };
-    let Some(ids_at) = find(&ids_placeholder, 0) else {
-        return serialize_error();
-    };
-    let Some(logprobs_at) = find(&logprobs_placeholder, ids_at) else {
-        return serialize_error();
-    };
-    let mut parts = vec![body.slice(..ids_at)];
-    parts.extend(logprobs.token_ids);
-    parts.push(body.slice(ids_at + ids_placeholder.len()..logprobs_at));
-    parts.extend(logprobs.logprobs);
-    parts.push(body.slice(logprobs_at + logprobs_placeholder.len()..));
+    // The placeholders are unguessable, so each occurs only in its field, in
+    // the order they were pushed.
+    let mut parts = Vec::new();
+    let mut from = 0;
+    for (placeholder, segments) in arrays {
+        let Some(at) = (body[from..].windows(placeholder.len()))
+            .position(|window| window == placeholder.as_bytes())
+            .map(|offset| from + offset)
+        else {
+            return serialize_error();
+        };
+        parts.push(body.slice(from..at));
+        parts.extend(segments);
+        from = at + placeholder.len();
+    }
+    parts.push(body.slice(from..));
 
     let content_length: usize = parts.iter().map(Bytes::len).sum();
     let parts = parts.into_iter().map(Ok::<_, Infallible>);
@@ -223,7 +229,7 @@ fn serialize_error() -> Response {
 #[cfg(test)]
 pub(super) mod tests {
     use base64::Engine as _;
-    use vllm_engine_core_client::protocol::logprobs::PositionLogprobs;
+    use vllm_text::DecodedPositionLogprobs;
 
     use super::super::tests::position;
     use super::*;
@@ -245,7 +251,7 @@ pub(super) mod tests {
     }
 
     /// Engine slots `1..=k` of each row: (ids, logprob bits).
-    pub(crate) fn engine_top_k(rows: &[PositionLogprobs], k: usize) -> (Vec<i32>, Vec<u32>) {
+    pub(crate) fn engine_top_k(rows: &[DecodedPositionLogprobs], k: usize) -> (Vec<i32>, Vec<u32>) {
         let slots = || rows.iter().flat_map(|p| &p.entries[1..=k]);
         (
             slots().map(|e| e.token_id as i32).collect(),
@@ -253,8 +259,8 @@ pub(super) mod tests {
         )
     }
 
-    fn push_rows(accumulator: &mut TopKLogprobsAccumulator, rows: Vec<PositionLogprobs>) {
-        accumulator.push(rows.len(), Some(Logprobs { positions: rows }));
+    fn push_rows(accumulator: &mut TopKLogprobsAccumulator, rows: Vec<DecodedPositionLogprobs>) {
+        accumulator.push(rows.len(), Some(DecodedLogprobs { positions: rows }));
     }
 
     #[test]

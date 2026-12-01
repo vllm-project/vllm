@@ -2,201 +2,310 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 mod convert;
+mod features;
 mod top_k;
 mod types;
 mod validate;
 
 use std::collections::HashMap;
-use std::convert::Infallible;
 use std::result::Result;
 use std::sync::Arc;
 
 use asynk_strim_attr::{TryYielder, try_stream};
 use axum::Json;
 use axum::extract::State;
+use axum::extract::rejection::JsonRejection;
 use axum::http::HeaderMap;
-use axum::response::sse::Event;
 use axum::response::{IntoResponse, Response};
-use base64::Engine as _;
-use futures::{Stream, StreamExt as _, TryStreamExt as _, pin_mut};
+use futures::{StreamExt as _, TryStreamExt as _, future, pin_mut};
 use thiserror_ext::AsReport as _;
-use tracing::{error, info, trace};
+use tracing::{error, info};
 use tracing_futures::Instrument as _;
-use vllm_engine_core_client::protocol::dtype::Endianness;
-use vllm_engine_core_client::protocol::logprobs::{Logprobs, PositionLogprobs};
+use vllm_chat::multimodal::MultimodalInput;
 use vllm_engine_core_client::protocol::multimodal::MmFeatureSpec;
-use vllm_engine_core_client::protocol::tensor::WireNdArray;
-use vllm_llm::{
-    CollectedGenerateOutput, FinishReason, GenerateOutput, GenerateOutputStreamExt as _, TokenUsage,
+use vllm_llm::FinishReason;
+use vllm_text::{
+    CollectedTextOutput, DecodedLogprobs, DecodedPositionLogprobs, DecodedTextEvent, Finished,
+    SampledDelta, TextOutputStream, TextOutputStreamExt as _,
 };
 
 use self::convert::{ResponseOptions, prepare_generate_request};
+pub(crate) use self::features::{MmPayload, MultiModalFeatures};
 use self::top_k::{TopKLogprobsAccumulator, top_k_response};
 use self::types::{
-    GenerateLogProb, GenerateLogProbs, GenerateLogProbsContent, GenerateLogprob, GenerateResponse,
-    GenerateResponseChoice, GenerateResponseStreamChoice, GenerateStreamResponse,
-    MultiModalPlaceholders, PerRequestMetrics, PlaceholderRangeInfo, SpeculativeDecodingMetrics,
-    StreamingSpeculativeDecodingMetrics,
+    GenerateChoiceLogProbs, GenerateLogProb, GenerateLogProbs, GenerateLogProbsContent,
+    GenerateLogprob, GenerateOutputMode, GenerateResponse, GenerateResponseChoice,
+    GenerateResponseStreamChoice, GenerateStreamResponse, MmResponseInfo, PerRequestMetrics,
+    PlaceholderRangeInfo,
 };
 pub(crate) use self::types::{GenerateRequest, GenerateSamplingParams};
-pub(crate) use self::validate::validate_request_compat;
+pub(crate) use self::validate::validate_request;
 use crate::config::ApiServerOptions;
-use crate::error::{ApiError, bail_server_error, engine_error, server_error, text_submit_error};
-use crate::routes::openai::utils::logprobs::clamp_logprob;
-use crate::routes::openai::utils::types::Usage;
-use crate::routes::openai::utils::validated_json::ValidatedJson;
+use crate::error::{
+    ApiError, bail_invalid_request, engine_error, server_error, text_request_error,
+};
+use crate::routes::openai::utils::choices::{
+    ChoiceChunk, ChoiceResponse, merge_choice_chunk_streams, merge_choice_responses,
+};
+use crate::routes::openai::utils::logprobs::{clamp_logprob, decoded_logprobs_to_openai_chat};
+use crate::routes::openai::utils::metrics::{
+    SpeculativeDecodingMetrics, StreamingSpeculativeDecodingMetrics,
+};
+use crate::routes::openai::utils::types::{ChatLogProbs, Usage};
+use crate::routes::openai::utils::usage::ContinuousUsage;
+use crate::routes::openai::utils::validate_n_limit;
+use crate::routes::output_log::LoggedOutput;
 use crate::state::AppState;
-use crate::utils::{resolve_request_context, sse_response};
+use crate::utils::npy_base64;
+use crate::utils::{openai_sse_stream, resolve_request_context, sse_response, unix_timestamp};
 
 /// Validate one token-in/token-out request and proxy it into the shared
 /// `vllm-text` stack.
 pub async fn generate(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    ValidatedJson(mut body): ValidatedJson<GenerateRequest>,
-) -> Response {
-    let request_context = resolve_request_context(&headers, body.request_id.as_deref());
+    body: Result<Json<GenerateRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let Json(mut body) = body?;
+    let request_context =
+        resolve_request_context(&headers, "generate-tokens-", body.request_id.as_deref())?;
     let lora_resolution = state.resolve_model_with_loras(body.model.as_deref()).await;
 
-    let mm_features = if let Some(parts) = body.content_parts.take() {
-        match state
-            .chat
-            .prepare_media(parts, &mut body.token_ids)
-            .instrument(vllm_chat::mm_request_span(&request_context.request_id))
-            .await
+    let mut media = MultimodalInput::default();
+    if let Some(features) = body.features.take() {
+        if features.has_metadata_only_items()
+            && body.ec_transfer_params.as_ref().is_none_or(HashMap::is_empty)
         {
-            Ok(features) => features,
-            Err(e) => {
-                return ApiError::invalid_request(
-                    format!("failed to resolve content_parts: {}", e.as_report()),
-                    Some("content_parts"),
-                )
-                .into_response();
-            }
+            bail_invalid_request!(
+                param = "ec_transfer_params",
+                "metadata-only multimodal items require ec_transfer_params"
+            );
         }
-    } else {
-        None
-    };
-    let mm_placeholders = body
+        media.preprocessed = features.into_prepared()?;
+    }
+    media.raw = body.content_parts.take().unwrap_or_default();
+    let has_content_parts = !media.raw.is_empty();
+    let mm_features = state
+        .chat
+        .prepare_media(media, &mut body.token_ids)
+        .instrument(vllm_chat::mm_request_span(&request_context.request_id))
+        .await
+        .map_err(|e| {
+            let (context, param) = if has_content_parts {
+                ("failed to resolve content_parts", "content_parts")
+            } else {
+                ("invalid features", "features")
+            };
+            ApiError::invalid_request(format!("{context}: {}", e.as_report()), Some(param))
+        })?;
+    let mm_info = body
         .return_token_ids
         .unwrap_or(false)
-        .then(|| extract_mm_placeholders(mm_features.as_deref()))
+        .then(|| extract_mm_response_info(mm_features.as_deref()))
         .flatten();
 
-    let prepared =
-        match prepare_generate_request(body, &lora_resolution, request_context, mm_features) {
-            Ok(prepared) => prepared,
-            Err(error) => return error.into_response(),
-        };
+    let prepared = prepare_generate_request(body, &lora_resolution, request_context, mm_features)?;
     let request_span = tracing::info_span!(
         "generate",
         request_id = %prepared.request_id,
         engine_request_id = tracing::field::Empty,
     );
 
-    let api_server_options = state.api_server_options;
-    let stream = prepared.stream;
-    let raw_stream = match state
-        .chat
-        .text()
-        .generate_raw(prepared.text_request)
-        .instrument(request_span.clone())
-        .await
+    if prepared.options.output_mode == GenerateOutputMode::Text
+        && !state.chat.text().has_tokenizer()
     {
-        Ok(stream) => stream,
-        Err(error) => {
-            return text_submit_error("failed to submit raw generate request", error)
-                .into_response();
-        }
-    };
+        return Err(ApiError::invalid_request(
+            "output_mode='text' requires a tokenizer, but this server does not load one \
+             (--skip-tokenizer-init). Send the request to a server that loads a tokenizer, \
+             or use output_mode='tokens'.",
+            Some("output_mode"),
+        ));
+    }
+
+    let api_server_options = state.api_server_options;
+    validate_n_limit(prepared.n.get(), api_server_options.max_n_sequences)?;
+
+    let stream = prepared.stream;
+    let created = unix_timestamp();
+    // Like Python's token-in-token-out route, record no render duration: lower
+    // and submit directly rather than through `TextLlm::generate`.
+    let text = state.chat.text();
+    let text_streams = async {
+        let text_request = text.request_processor().prepare(prepared.text_request)?;
+        text.generate_prepared_n(text_request, prepared.n).await
+    }
+    .instrument(request_span.clone())
+    .await
+    .map_err(|error| text_request_error("failed to submit raw generate request", error))?;
 
     if stream {
-        let chunk_stream = generate_chunk_stream(
-            raw_stream,
-            prepared.request_id,
-            api_server_options,
-            prepared.options,
-            mm_placeholders,
-        );
-        let sse_stream = generate_sse_stream(chunk_stream).instrument(request_span);
+        let chunk_streams = text_streams
+            .into_iter()
+            .map(|text_stream| {
+                generate_chunk_stream(
+                    text_stream,
+                    prepared.request_id.clone(),
+                    api_server_options,
+                    prepared.options,
+                    mm_info.clone(),
+                )
+            })
+            .collect();
+        // Like Python, the prompt metadata goes out once, on the first chunk.
+        let mut prompt_sent = false;
+        let chunk_stream = merge_choice_chunk_streams(chunk_streams).map_ok(move |mut chunk| {
+            if prompt_sent {
+                chunk.prompt_token_ids = None;
+                chunk.mm_placeholders = None;
+                chunk.mm_hashes = None;
+            }
+            prompt_sent |= chunk.prompt_token_ids.is_some();
+            chunk
+        });
+        let sse_stream = openai_sse_stream(chunk_stream).instrument(request_span);
 
-        return sse_response(sse_stream, api_server_options.sse_keep_alive_interval);
+        return Ok(sse_response(
+            sse_stream,
+            api_server_options.sse_keep_alive_interval,
+        ));
     }
 
     collect_response(
-        raw_stream,
+        text_streams,
         prepared.request_id,
+        prepared.response_model,
+        created,
         api_server_options,
         prepared.options,
-        mm_placeholders,
+        mm_info,
     )
     .instrument(request_span)
     .await
 }
 
-/// Collect a non-streaming raw generate request into its HTTP response.
+/// Collect the choices of a non-streaming raw generate request into its HTTP
+/// response.
 async fn collect_response(
-    raw_stream: impl Stream<Item = vllm_llm::Result<GenerateOutput>> + Send,
+    text_streams: Vec<impl TextOutputStream>,
     request_id: String,
+    response_model: String,
+    created: u64,
     api_server_options: ApiServerOptions,
     options: ResponseOptions,
-    mm_placeholders: Option<MultiModalPlaceholders>,
-) -> Response {
-    let mut top_k = options.packed_top_k_logprobs.map(TopKLogprobsAccumulator::new);
-    let collected = raw_stream
-        .map_ok(|mut output| {
-            // Top-k block: encode each step's logprobs as it arrives.
-            if let Some(top_k) = top_k.as_mut() {
-                top_k.push(output.token_ids.len(), output.logprobs.take());
-            }
-            output
-        })
-        .collect_output()
-        .await;
-    let collected = match collected {
-        Ok(collected) => collected,
-        Err(error) => {
-            return server_error!(
-                "failed to collect raw generate response: {}",
-                error.to_report_string()
-            )
-            .into_response();
-        }
-    };
-    let top_k = match top_k.map(TopKLogprobsAccumulator::finish).transpose() {
-        Ok(top_k) => top_k,
-        Err(error) => return ApiError::server_error(error).into_response(),
-    };
+    mm_info: Option<MmResponseInfo>,
+) -> Result<Response, ApiError> {
+    let collected = future::try_join_all(
+        text_streams.into_iter().map(|text_stream| collect_choice(text_stream, options)),
+    )
+    .await
+    .map_err(|error| text_request_error("failed to collect raw generate response", error))?;
+    let (collected, top_k): (Vec<_>, Vec<_>) = collected.into_iter().unzip();
+    let top_k = top_k
+        .into_iter()
+        .flatten()
+        .map(TopKLogprobsAccumulator::finish)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(ApiError::server_error)?;
 
     // The top-k block replaces the rendered `content`.
     let render_options = ResponseOptions {
-        include_logprobs: options.include_logprobs && top_k.is_none(),
+        include_logprobs: options.include_logprobs && options.packed_top_k_logprobs.is_none(),
         ..options
     };
-    let response = match collect_generate(
-        collected,
-        request_id,
-        api_server_options,
-        render_options,
-        mm_placeholders,
-    ) {
-        Ok(response) => response,
-        Err(error) => return error.into_response(),
-    };
-
-    match top_k {
+    let responses = collected
+        .into_iter()
+        .map(|collected| {
+            collect_generate(
+                collected,
+                request_id.clone(),
+                response_model.clone(),
+                created,
+                api_server_options,
+                render_options,
+                mm_info.clone(),
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let response = merge_choice_responses(responses);
+    Ok(match options.packed_top_k_logprobs {
         None => Json(response).into_response(),
-        Some(top_k) => top_k_response(response, top_k),
+        Some(_) => top_k_response(response, top_k),
+    })
+}
+
+/// Collect one choice, encoding its packed top-k logprobs as they arrive when
+/// requested.
+async fn collect_choice(
+    text_stream: impl TextOutputStream,
+    options: ResponseOptions,
+) -> vllm_text::Result<(CollectedTextOutput, Option<TopKLogprobsAccumulator>)> {
+    // Shared because `collect_output` takes a `'static` stream.
+    let top_k = (options.packed_top_k_logprobs)
+        .map(|k| Arc::new(std::sync::Mutex::new(TopKLogprobsAccumulator::new(k))));
+    let sink = top_k.clone();
+    let collected = text_stream
+        .map_ok(move |mut event| {
+            if let (Some(sink), DecodedTextEvent::TextDelta { sampled, .. }) = (&sink, &mut event) {
+                (sink.lock().expect("top-k accumulator lock"))
+                    .push(sampled.token_ids.len(), sampled.logprobs.take());
+            }
+            event
+        })
+        .collect_output()
+        .await?;
+    let top_k = top_k.map(|top_k| {
+        (Arc::into_inner(top_k).expect("the collected stream is dropped"))
+            .into_inner()
+            .expect("top-k accumulator lock")
+    });
+    Ok((collected, top_k))
+}
+
+impl ChoiceResponse for GenerateResponse {
+    fn set_choice_index(&mut self, index: u32) {
+        for choice in &mut self.choices {
+            choice.index = index;
+        }
+    }
+
+    fn usage_mut(&mut self) -> Option<&mut Usage> {
+        Some(&mut self.usage)
+    }
+
+    fn clear_metrics(&mut self) {
+        self.metrics = None;
+    }
+
+    fn append_choices(&mut self, other: Self) {
+        self.choices.extend(other.choices);
+    }
+}
+
+impl ChoiceChunk for GenerateStreamResponse {
+    fn set_choice_index(&mut self, index: u32) {
+        for choice in &mut self.choices {
+            choice.index = index;
+        }
+    }
+
+    fn final_usage_mut(&mut self) -> Option<&mut Usage> {
+        self.choices.is_empty().then_some(self.usage.as_mut()).flatten()
+    }
+
+    fn clear_metrics(&mut self) {
+        self.metrics = None;
     }
 }
 
 #[try_stream]
 async fn generate_chunk_stream(
-    stream: impl Stream<Item = vllm_llm::Result<GenerateOutput>>,
+    stream: impl TextOutputStream,
     request_id: String,
     ApiServerOptions {
         enable_log_requests,
         enable_prompt_tokens_details,
+        default_return_tokens_as_token_ids,
+        force_include_usage,
         ..
     }: ApiServerOptions,
     ResponseOptions {
@@ -205,115 +314,155 @@ async fn generate_chunk_stream(
         include_logprobs,
         // Ignored: raw generate streaming has no prompt-logprobs wire shape.
         include_prompt_logprobs: _,
+        prompt_logprob_start: _,
         return_token_ids,
+        output_mode,
         // Rejected for streaming at validation.
         packed_top_k_logprobs: _,
     }: ResponseOptions,
-    mut mm_placeholders: Option<MultiModalPlaceholders>,
+    mut mm_info: Option<MmResponseInfo>,
     mut y: TryYielder<GenerateStreamResponse, ApiError>,
 ) -> Result<(), ApiError> {
+    let include_usage = include_usage || force_include_usage;
+    let include_continuous_usage = include_continuous_usage || force_include_usage;
     pin_mut!(stream);
-    let mut prompt_tokens = None;
     let mut prompt_token_ids = None;
-    let mut usage = TokenUsage::default();
+    // Like Python, continuous usage counts tokens only; the final usage chunk
+    // reports the terminal usage, cached prompt tokens included.
+    let mut continuous_usage = ContinuousUsage::default();
+    let mut usage = None;
     let mut spec_decode_metrics = None;
 
     while let Some(next) = stream.next().await {
-        match next {
-            Ok(output) => {
-                if let Some(metrics) = output.spec_decode_metrics {
-                    spec_decode_metrics = Some(SpeculativeDecodingMetrics::from(*metrics));
+        let (text, sampled, finished) = match next {
+            Ok(DecodedTextEvent::Start {
+                prompt_token_ids: start_prompt_token_ids,
+                ..
+            }) => {
+                continuous_usage.set_prompt_tokens(start_prompt_token_ids.len());
+                if return_token_ids {
+                    prompt_token_ids = Some(start_prompt_token_ids.to_vec());
                 }
-                if prompt_tokens.is_none()
-                    && let Some(info) = output.prompt_info.as_ref()
-                {
-                    prompt_tokens = Some(info.prompt_token_ids.len());
-                    if return_token_ids {
-                        prompt_token_ids = Some(info.prompt_token_ids.to_vec());
-                    }
-                }
-                usage.prompt_token_count = prompt_tokens.unwrap_or_default();
-                usage.cached_token_count = usage.cached_token_count.max(output.cached_token_count);
-
-                let token_ids = output.token_ids;
-                usage.output_token_count = usage.output_token_count.saturating_add(token_ids.len());
-                let finish_reason = output.finish_reason;
-
-                if let Some(FinishReason::Error(error)) = finish_reason.as_ref() {
-                    return Err(engine_error(error.as_deref()));
-                }
-
-                if let Some(finish_reason) = finish_reason.as_ref()
-                    && enable_log_requests
-                {
-                    info!(
-                        stream = true,
-                        prompt_tokens = usage.prompt_token_count,
-                        output_tokens = usage.output_token_count,
-                        finish_reason = finish_reason.as_str(),
-                        "generate finished"
-                    );
-                }
-
-                if token_ids.is_empty() && finish_reason.is_none() {
-                    continue;
-                }
-
-                let logprobs = if include_logprobs && !token_ids.is_empty() {
-                    let logprobs = output.logprobs.as_ref().ok_or_else(|| {
-                        server_error!(
-                            "raw generate stream requested logprobs but generation returned none"
-                        )
-                    })?;
-                    Some(raw_logprobs_to_generate(logprobs)?)
-                } else {
-                    None
-                };
-
-                let stop_reason =
-                    finish_reason.as_ref().and_then(|reason| reason.as_stop_reason().cloned());
-                let prompt_token_ids = prompt_token_ids.take();
-                y.yield_ok(GenerateStreamResponse {
-                    request_id: request_id.clone(),
-                    choices: vec![GenerateResponseStreamChoice {
-                        index: 0,
-                        logprobs,
-                        finish_reason: finish_reason.map(|reason| reason.as_str().to_string()),
-                        stop_reason,
-                        token_ids,
-                        routed_experts: output
-                            .routed_experts
-                            .as_deref()
-                            .map(npy_base64)
-                            .transpose()?,
-                        sampling_mask: output.sampling_mask.map(|mask| mask.rows),
-                        weight_versions: output.weight_versions,
-                    }],
-                    usage: include_continuous_usage
-                        .then(|| Usage::from_token_usage(usage, enable_prompt_tokens_details)),
-                    mm_placeholders: prompt_token_ids.as_ref().and_then(|_| mm_placeholders.take()),
-                    prompt_token_ids,
-                    metrics: None,
-                })
-                .await;
+                continue;
+            }
+            Ok(DecodedTextEvent::TextDelta {
+                decoded,
+                sampled,
+                finished,
+            }) => {
+                // At the `tokens` level, the decoded text is only matched
+                // against stop strings.
+                let text = (output_mode == GenerateOutputMode::Text).then_some(decoded.text);
+                (text, sampled, finished)
             }
             Err(error) => {
                 error!(
                     error = %error.as_report(),
                     "raw generate stream failed"
                 );
-                bail_server_error!("{}", error.to_report_string());
+                return Err(text_request_error("raw generate stream failed", error));
+            }
+        };
+        let SampledDelta {
+            token_ids,
+            logprobs,
+            sampling_mask,
+            ..
+        } = sampled;
+        continuous_usage.add_output_tokens(token_ids.len());
+
+        if let Some(finished) = finished.as_deref() {
+            if let FinishReason::Error(error) = &finished.finish_reason {
+                return Err(engine_error(error.as_deref()));
+            }
+            if enable_log_requests {
+                info!(
+                    stream = true,
+                    prompt_tokens = finished.usage.prompt_token_count,
+                    output_tokens = finished.usage.output_token_count,
+                    finish_reason = finished.finish_reason.as_str(),
+                    "generate finished"
+                );
             }
         }
+
+        // Text held back for stop-string matching can arrive without token
+        // IDs.
+        if token_ids.is_empty() && finished.is_none() && text.as_ref().is_none_or(String::is_empty)
+        {
+            continue;
+        }
+
+        let logprobs = if include_logprobs && !token_ids.is_empty() {
+            Some(choice_logprobs(
+                logprobs.as_ref(),
+                output_mode,
+                default_return_tokens_as_token_ids,
+            )?)
+        } else {
+            None
+        };
+
+        // Like Python, the spans and the routed-expert rows cover the whole
+        // request on the final chunk only.
+        let (finish_reason, weight_versions, routed_experts) = match finished {
+            Some(finished) => {
+                let Finished {
+                    usage: final_usage,
+                    finish_reason,
+                    spec_decode_metrics: metrics,
+                    weight_versions,
+                    routed_experts,
+                    ..
+                } = *finished;
+                usage = Some(final_usage);
+                spec_decode_metrics = metrics.map(SpeculativeDecodingMetrics::from);
+                (Some(finish_reason), weight_versions, routed_experts)
+            }
+            None => (None, None, None),
+        };
+        let stop_reason =
+            finish_reason.as_ref().and_then(|reason| reason.as_stop_reason().cloned());
+        let prompt_token_ids = prompt_token_ids.take();
+        let mm_info = prompt_token_ids.as_ref().and_then(|_| mm_info.take());
+        let (mm_placeholders, mm_hashes) =
+            mm_info.map(|info| (info.mm_placeholders, info.mm_hashes)).unzip();
+        y.yield_ok(GenerateStreamResponse {
+            request_id: request_id.clone(),
+            output_mode,
+            choices: vec![GenerateResponseStreamChoice {
+                index: 0,
+                text,
+                logprobs,
+                finish_reason: finish_reason.map(|reason| reason.as_str().to_string()),
+                stop_reason,
+                token_ids,
+                routed_experts: routed_experts.as_deref().map(npy_base64).transpose()?,
+                sampling_mask: sampling_mask.map(|mask| mask.rows),
+                weight_versions,
+            }],
+            usage: include_continuous_usage.then(|| continuous_usage.to_usage()),
+            mm_placeholders,
+            mm_hashes,
+            prompt_token_ids,
+            metrics: None,
+        })
+        .await;
     }
 
-    if include_usage {
+    if include_usage && let Some(usage) = usage {
         y.yield_ok(GenerateStreamResponse {
             request_id,
+            output_mode,
             choices: Vec::new(),
-            usage: Some(Usage::from_token_usage(usage, enable_prompt_tokens_details)),
+            usage: Some(Usage::from_token_usage(
+                usage,
+                enable_prompt_tokens_details,
+                None,
+            )),
             prompt_token_ids: None,
             mm_placeholders: None,
+            mm_hashes: None,
             metrics: spec_decode_metrics.map(|speculative_decoding| PerRequestMetrics {
                 speculative_decoding: StreamingSpeculativeDecodingMetrics::from(
                     speculative_decoding,
@@ -327,56 +476,68 @@ async fn generate_chunk_stream(
 }
 
 fn collect_generate(
-    collected: CollectedGenerateOutput,
+    collected: CollectedTextOutput,
     request_id: String,
+    response_model: String,
+    created: u64,
     ApiServerOptions {
         enable_log_requests,
+        enable_prompt_tokens_details,
+        log_outputs,
+        default_return_tokens_as_token_ids,
         ..
     }: ApiServerOptions,
     ResponseOptions {
-        // Ignored: non-streaming raw generate responses do not include usage.
+        // Ignored: like Python, non-streaming responses always include usage.
         include_usage: _,
         // Ignored: continuous usage is a streaming-only option.
         include_continuous_usage: _,
         include_logprobs,
         include_prompt_logprobs,
+        prompt_logprob_start,
         return_token_ids,
+        output_mode,
         // The caller renders output logprobs as the top-k block instead.
         packed_top_k_logprobs: _,
     }: ResponseOptions,
-    mm_placeholders: Option<MultiModalPlaceholders>,
+    mm_info: Option<MmResponseInfo>,
 ) -> Result<GenerateResponse, ApiError> {
-    if let FinishReason::Error(Some(error)) = &collected.finish_reason
-        && error.retryable
-    {
-        return Err(engine_error(Some(error)));
+    let (mm_placeholders, mm_hashes) = return_token_ids
+        .then_some(mm_info)
+        .flatten()
+        .map(|info| (info.mm_placeholders, info.mm_hashes))
+        .unzip();
+    // Like Python, an engine error fails the request instead of returning a
+    // choice with finish reason `error`; an untyped one is a 500.
+    if let FinishReason::Error(error) = &collected.finish_reason {
+        return Err(engine_error(error.as_deref()));
     }
     let logprobs = if include_logprobs {
-        let logprobs = collected.logprobs.as_ref().ok_or_else(|| {
-            ApiError::server_error(
-                "raw generate response requested logprobs but generation returned none".to_string(),
-            )
-        })?;
-        Some(raw_logprobs_to_generate(logprobs)?)
+        // A request that generated nothing, such as one aborted during
+        // prefill, has no positions to report.
+        let no_positions = DecodedLogprobs {
+            positions: Vec::new(),
+        };
+        Some(choice_logprobs(
+            collected
+                .logprobs
+                .as_ref()
+                .or(collected.token_ids.is_empty().then_some(&no_positions)),
+            output_mode,
+            default_return_tokens_as_token_ids,
+        )?)
     } else {
         None
     };
-    let prompt_logprobs = if include_prompt_logprobs {
-        match collected.prompt_logprobs.as_ref() {
-            Some(prompt_logprobs) => Some(raw_prompt_logprobs_to_maps(prompt_logprobs)),
-            // A single-token prompt has no scored positions; same mapping
-            // as /v1/completions.
-            None if collected.prompt_token_ids.len() == 1 => Some(vec![None]),
-            None => {
-                return Err(ApiError::server_error(
-                    "raw generate response requested prompt_logprobs but generation returned none"
-                        .to_string(),
-                ));
-            }
-        }
-    } else {
-        None
-    };
+    let prompt_logprobs = include_prompt_logprobs.then(|| {
+        raw_prompt_logprobs_to_maps(
+            collected
+                .prompt_logprobs
+                .as_ref()
+                .map_or(&[][..], |prompt_logprobs| &prompt_logprobs.scored_positions),
+            prompt_logprob_start,
+        )
+    });
     let finish_reason = collected.finish_reason.as_str().to_string();
     let stop_reason = collected.finish_reason.as_stop_reason().cloned();
 
@@ -388,11 +549,25 @@ fn collect_generate(
             "generate finished"
         );
     }
+    // Like Python, raw generate logs only the output token IDs.
+    if log_outputs.logs_complete() && !collected.token_ids.is_empty() {
+        log_outputs.log(
+            LoggedOutput::Response,
+            "",
+            Some(&collected.token_ids),
+            Some(&finish_reason),
+        );
+    }
 
     Ok(GenerateResponse {
         request_id,
+        model: response_model,
+        created,
+        usage: Usage::from_token_usage(collected.usage, enable_prompt_tokens_details, None),
+        output_mode,
         choices: vec![GenerateResponseChoice {
             index: 0,
+            text: (output_mode == GenerateOutputMode::Text).then_some(collected.text),
             logprobs,
             finish_reason: Some(finish_reason),
             stop_reason,
@@ -407,8 +582,9 @@ fn collect_generate(
             .as_ref()
             .map(npy_base64)
             .transpose()?,
-        prompt_token_ids: return_token_ids.then_some(collected.prompt_token_ids),
-        mm_placeholders: return_token_ids.then_some(mm_placeholders).flatten(),
+        prompt_token_ids: return_token_ids.then(|| collected.prompt_token_ids.to_vec()),
+        mm_placeholders,
+        mm_hashes,
         kv_transfer_params: collected.kv_transfer_params,
         ec_transfer_params: collected.ec_transfer_params,
         metrics: collected.spec_decode_metrics.map(|metrics| PerRequestMetrics {
@@ -417,28 +593,80 @@ fn collect_generate(
     })
 }
 
-fn extract_mm_placeholders(features: Option<&[MmFeatureSpec]>) -> Option<MultiModalPlaceholders> {
+/// Placeholder ranges and cache keys per modality, in prompt order. A hash and
+/// its range are sorted together so the two lists stay parallel.
+fn extract_mm_response_info(features: Option<&[MmFeatureSpec]>) -> Option<MmResponseInfo> {
     let features = features?;
     if features.is_empty() {
         return None;
     }
 
-    let mut placeholders = MultiModalPlaceholders::new();
+    let mut by_modality = HashMap::<&str, Vec<(PlaceholderRangeInfo, &str)>>::new();
     for feature in features {
-        placeholders.entry(feature.modality.as_str().to_string()).or_default().push(
+        by_modality.entry(feature.modality.as_str()).or_default().push((
             PlaceholderRangeInfo {
                 offset: feature.mm_position.offset,
                 length: feature.mm_position.length,
+                is_embed: (feature.mm_position.is_embed.as_ref())
+                    .and_then(|mask| mask.data.as_raw_view())
+                    .map(|bytes| bytes.iter().map(|&b| b != 0).collect()),
             },
+            feature.identifier.as_str(),
+        ));
+    }
+
+    let mut info = MmResponseInfo::default();
+    for (modality, mut items) in by_modality {
+        items.sort_by_key(|(range, _)| range.offset);
+        let (ranges, hashes): (Vec<_>, Vec<_>) = items.into_iter().unzip();
+        info.mm_placeholders.insert(modality.to_owned(), ranges);
+        info.mm_hashes.insert(
+            modality.to_owned(),
+            hashes.into_iter().map(str::to_owned).collect(),
         );
     }
-    for ranges in placeholders.values_mut() {
-        ranges.sort_by_key(|range| range.offset);
-    }
-    Some(placeholders)
+    Some(info)
 }
 
-fn raw_logprobs_to_generate(logprobs: &Logprobs) -> Result<GenerateLogProbs, ApiError> {
+/// The choice's output logprobs at its response level: decoded token strings at
+/// the `text` level, token IDs at the `tokens` level.
+fn choice_logprobs(
+    logprobs: Option<&DecodedLogprobs>,
+    output_mode: GenerateOutputMode,
+    return_tokens_as_token_ids: bool,
+) -> Result<GenerateChoiceLogProbs, ApiError> {
+    let logprobs = logprobs.ok_or_else(|| {
+        server_error!("raw generate response requested logprobs but generation returned none")
+    })?;
+    Ok(match output_mode {
+        GenerateOutputMode::Tokens => {
+            GenerateChoiceLogProbs::Tokens(raw_logprobs_to_generate(logprobs)?)
+        }
+        GenerateOutputMode::Text => {
+            GenerateChoiceLogProbs::Text(text_logprobs(logprobs, return_tokens_as_token_ids)?)
+        }
+    })
+}
+
+/// Like Python's generate `text` level: every candidate the engine returned,
+/// with no cut, and no `bytes` for `token_id:N` placeholders.
+fn text_logprobs(
+    logprobs: &DecodedLogprobs,
+    return_tokens_as_token_ids: bool,
+) -> Result<ChatLogProbs, ApiError> {
+    let mut logprobs = decoded_logprobs_to_openai_chat(logprobs, -1, return_tokens_as_token_ids)?;
+    if return_tokens_as_token_ids {
+        for content in logprobs.content.iter_mut().flatten() {
+            content.bytes = None;
+            for top in &mut content.top_logprobs {
+                top.bytes = None;
+            }
+        }
+    }
+    Ok(logprobs)
+}
+
+fn raw_logprobs_to_generate(logprobs: &DecodedLogprobs) -> Result<GenerateLogProbs, ApiError> {
     let content = logprobs
         .positions
         .iter()
@@ -451,16 +679,16 @@ fn raw_logprobs_to_generate(logprobs: &Logprobs) -> Result<GenerateLogProbs, Api
     })
 }
 
+/// Like Python's list, which starts with `None` for the first token and for
+/// each row before `prompt_logprob_start` and gets the scored rows once prefill
+/// completes. A one-token prompt has no row to score, and a request that ended
+/// during prefill got none, so either keeps only the unscored positions.
 fn raw_prompt_logprobs_to_maps(
-    prompt_logprobs: &Logprobs,
+    scored_positions: &[DecodedPositionLogprobs],
+    prompt_logprob_start: u32,
 ) -> Vec<Option<HashMap<u32, GenerateLogprob>>> {
-    std::iter::once(None)
-        .chain(
-            prompt_logprobs
-                .positions
-                .iter()
-                .map(|position| Some(position_to_logprob_map(position))),
-        )
+    std::iter::repeat_n(None, 1 + prompt_logprob_start as usize)
+        .chain(scored_positions.iter().map(|position| Some(position_to_logprob_map(position))))
         .collect()
 }
 
@@ -469,7 +697,7 @@ fn raw_prompt_logprobs_to_maps(
 /// sampled entry dropped, and no cut. Derender applies each OpenAI endpoint's
 /// cut.
 fn position_to_generate_logprobs_content(
-    position: &PositionLogprobs,
+    position: &DecodedPositionLogprobs,
 ) -> Result<GenerateLogProbsContent, ApiError> {
     let chosen = position.entries.first().ok_or_else(|| {
         ApiError::server_error(
@@ -505,7 +733,7 @@ fn wire_rank(rank: u32) -> Option<u32> {
     (rank > 0).then_some(rank)
 }
 
-fn position_to_logprob_map(position: &PositionLogprobs) -> HashMap<u32, GenerateLogprob> {
+fn position_to_logprob_map(position: &DecodedPositionLogprobs) -> HashMap<u32, GenerateLogprob> {
     position
         .entries
         .iter()
@@ -522,116 +750,47 @@ fn position_to_logprob_map(position: &PositionLogprobs) -> HashMap<u32, Generate
         .collect()
 }
 
-/// Encode an ndarray as Python `numpy2base64` (`np.save`, then base64) does.
-fn npy_base64(array: &WireNdArray) -> Result<String, ApiError> {
-    let Some(data) = array.data.as_raw_view() else {
-        bail_server_error!("ndarray data was not resolved");
-    };
-    // NumPy writes `|` for single-byte types; vLLM hosts are little-endian.
-    let byte_order = match array.dtype.endianness {
-        _ if array.dtype.scalar.element_size() == 1 => '|',
-        Endianness::Big => '>',
-        Endianness::Little | Endianness::Native => '<',
-    };
-    let code = &array.dtype.to_string()[1..];
-    let dims: Vec<_> = array.shape.iter().map(ToString::to_string).collect();
-    let shape = match dims.as_slice() {
-        [dim] => format!("({dim},)"),
-        dims => format!("({})", dims.join(", ")),
-    };
-    let mut header =
-        format!("{{'descr': '{byte_order}{code}', 'fortran_order': False, 'shape': {shape}, }}");
-    // NumPy reserves room to grow the first axis in place.
-    if let Some(first) = dims.first() {
-        header.push_str(&" ".repeat(21 - first.len()));
-    }
-    header.push_str(&" ".repeat(64 - (11 + header.len()) % 64));
-    header.push('\n');
-
-    let mut npy = Vec::with_capacity(10 + header.len() + data.len());
-    npy.extend_from_slice(b"\x93NUMPY\x01\x00");
-    npy.extend_from_slice(&(header.len() as u16).to_le_bytes());
-    npy.extend_from_slice(header.as_bytes());
-    npy.extend_from_slice(data);
-    Ok(base64::engine::general_purpose::STANDARD.encode(npy))
-}
-
 fn format_token_id(token_id: u32) -> String {
     format!("token_id:{token_id}")
-}
-
-/// Convert one raw-generate chunk stream into SSE events.
-#[try_stream]
-async fn generate_sse_stream(
-    stream: impl Stream<Item = Result<GenerateStreamResponse, ApiError>>,
-    mut y: TryYielder<Event, Infallible>,
-) -> Result<(), Infallible> {
-    pin_mut!(stream);
-
-    while let Some(next) = stream.next().await {
-        match next {
-            Ok(chunk) => y.yield_ok(to_sse_event(&chunk)).await,
-            Err(error) => {
-                y.yield_ok(to_error_sse_event(&error)).await;
-                break;
-            }
-        }
-    }
-
-    y.yield_ok(done_sse_event()).await;
-    Ok(())
-}
-
-fn to_sse_event(chunk: &GenerateStreamResponse) -> Event {
-    trace!(?chunk, "generate emitting chunk");
-    Event::default()
-        .json_data(chunk)
-        .expect("generate chunk must serialize to JSON")
-}
-
-fn to_error_sse_event(error: &ApiError) -> Event {
-    let response = error.to_error_response();
-    trace!(?response, "generate emitting error");
-    Event::default()
-        .json_data(response)
-        .expect("ErrorResponse must serialize to JSON")
-}
-
-fn done_sse_event() -> Event {
-    trace!("generate emitting done");
-    Event::default().data("[DONE]")
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
+    use super::types::{MultiModalHashes, MultiModalPlaceholders};
     use futures::{TryStreamExt as _, stream};
     use vllm_engine_core_client::protocol::dtype::TensorDtype;
     use vllm_engine_core_client::protocol::multimodal::{MmModality, PlaceholderRange};
     use vllm_engine_core_client::protocol::output::{RequestSpecDecodeMetrics, StopReason};
     use vllm_engine_core_client::protocol::sampling_mask::SamplingMask;
-    use vllm_llm::GeneratePromptInfo;
+    use vllm_engine_core_client::protocol::tensor::{WireNdArray, WireTensor};
+    use vllm_llm::{
+        AuxOutputRows, GenerateOutput, GeneratePromptInfo, PromptCacheUsage, TokenUsage,
+        WeightVersionSpan, WeightVersions,
+    };
+    use vllm_text::output::decoded_text_event_stream;
+    use vllm_text::tokenizer::UnavailableTokenizer;
+    use vllm_text::{DecodedTokenLogprob, TextDecodeOptions};
 
     use super::top_k::tests::{decode_top_k, engine_top_k};
     use super::*;
 
-    pub(super) fn position(entries: &[(u32, f32, u32)]) -> PositionLogprobs {
-        PositionLogprobs {
+    pub(super) fn position(entries: &[(u32, f32, u32)]) -> DecodedPositionLogprobs {
+        DecodedPositionLogprobs {
             entries: entries
                 .iter()
-                .map(|&(token_id, logprob, rank)| {
-                    vllm_engine_core_client::protocol::logprobs::TokenLogprob {
-                        token_id,
-                        logprob,
-                        rank,
-                    }
+                .map(|&(token_id, logprob, rank)| DecodedTokenLogprob {
+                    token_id,
+                    token: String::new(),
+                    logprob,
+                    rank,
                 })
                 .collect(),
         }
     }
 
-    fn top(position: &PositionLogprobs) -> Vec<(u32, Option<u32>)> {
+    fn top(position: &DecodedPositionLogprobs) -> Vec<(u32, Option<u32>)> {
         position_to_generate_logprobs_content(position)
             .unwrap()
             .top_logprobs
@@ -697,54 +856,67 @@ mod tests {
         assert_eq!(top(&pos), vec![(7, None), (8, Some(1))]);
     }
 
-    #[tokio::test]
-    async fn generate_chunk_stream_captures_late_prompt_info() {
-        let stream = stream::iter(vec![
-            Ok(GenerateOutput {
-                request_id: String::new(),
-                prompt_info: None,
-                token_ids: Vec::new(),
-                logprobs: None,
-                finish_reason: None,
-                cached_token_count: 0,
-                kv_transfer_params: None,
-                ec_transfer_params: None,
-                sampling_mask: None,
-                spec_decode_metrics: None,
-                weight_versions: None,
-                routed_experts: None,
-                timestamps: Default::default(),
-            }),
-            Ok(GenerateOutput {
-                request_id: String::new(),
-                prompt_info: Some(Box::new(GeneratePromptInfo {
-                    prompt_token_ids: Arc::from([11_u32, 22_u32]),
-                    prompt_logprobs: None,
-                    prompt_token_id_logprobs: None,
-                })),
-                token_ids: vec![33],
-                logprobs: None,
-                finish_reason: Some(FinishReason::stop_eos()),
-                cached_token_count: 2,
-                kv_transfer_params: None,
-                ec_transfer_params: None,
-                sampling_mask: None,
-                spec_decode_metrics: None,
-                weight_versions: None,
-                routed_experts: None,
-                timestamps: Default::default(),
-            }),
-        ]);
-
-        let mm_placeholders = MultiModalPlaceholders::from([(
-            "image".to_string(),
-            vec![PlaceholderRangeInfo {
-                offset: 1,
-                length: 4,
+    /// Like Python's text level: every engine candidate with `bytes`, and
+    /// under `--return-tokens-as-token-ids` `token_id:N` placeholders without
+    /// `bytes`.
+    #[test]
+    fn text_logprobs_keep_candidates_and_drop_bytes_for_placeholders() {
+        let entry = |token_id: u32, token: &str, logprob: f32| DecodedTokenLogprob {
+            token_id,
+            token: token.to_string(),
+            logprob,
+            rank: 1,
+        };
+        let logprobs = DecodedLogprobs {
+            positions: vec![DecodedPositionLogprobs {
+                entries: vec![
+                    entry(7, "a", -0.5),
+                    entry(8, "b", -1.0),
+                    entry(9, "c", -2.0),
+                ],
             }],
-        )]);
+        };
+        let json = |as_token_ids| {
+            serde_json::to_value(text_logprobs(&logprobs, as_token_ids).unwrap()).unwrap()
+        };
+
+        assert_eq!(
+            json(false),
+            serde_json::json!({"content": [{
+                "token": "a", "logprob": -0.5, "bytes": [b'a'],
+                "top_logprobs": [
+                    {"token": "a", "logprob": -0.5, "bytes": [b'a']},
+                    {"token": "b", "logprob": -1.0, "bytes": [b'b']},
+                    {"token": "c", "logprob": -2.0, "bytes": [b'c']},
+                ],
+            }]})
+        );
+        assert_eq!(
+            json(true),
+            serde_json::json!({"content": [{
+                "token": "token_id:7", "logprob": -0.5, "bytes": null,
+                "top_logprobs": [
+                    {"token": "token_id:7", "logprob": -0.5, "bytes": null},
+                    {"token": "token_id:8", "logprob": -1.0, "bytes": null},
+                    {"token": "token_id:9", "logprob": -2.0, "bytes": null},
+                ],
+            }]})
+        );
+    }
+
+    /// Like Python, continuous usage counts tokens only, and the final usage
+    /// chunk reports the cached prompt tokens.
+    #[tokio::test]
+    async fn generate_chunk_stream_reports_cached_prompt_tokens_in_final_usage_only() {
+        let mut terminal = stream_output(None, vec![44], Some(FinishReason::stop_eos()));
+        terminal.prompt_cache_usage = PromptCacheUsage {
+            cached_token_count: 2,
+            cache_creation_token_count: 0,
+        };
+        let outputs = vec![stream_output(Some(&[11, 22]), vec![33], None), terminal];
+
         let chunks: Vec<_> = generate_chunk_stream(
-            stream,
+            text_events(outputs),
             "raw-stream".to_string(),
             ApiServerOptions {
                 enable_prompt_tokens_details: true,
@@ -753,47 +925,32 @@ mod tests {
             ResponseOptions {
                 include_usage: true,
                 include_continuous_usage: true,
-                return_token_ids: true,
                 ..Default::default()
             },
-            Some(mm_placeholders.clone()),
+            None,
         )
         .try_collect()
         .await
         .expect("collect chunks");
 
-        assert_eq!(chunks.len(), 2);
-        assert_eq!(chunks[0].prompt_token_ids, Some(vec![11, 22]));
-        assert_eq!(chunks[0].mm_placeholders, Some(mm_placeholders));
-        assert!(chunks[1].prompt_token_ids.is_none());
-        assert!(chunks[1].mm_placeholders.is_none());
+        let usage: Vec<_> = chunks
+            .iter()
+            .map(|chunk| {
+                let usage = chunk.usage.as_ref().expect("usage");
+                (
+                    usage.prompt_tokens,
+                    usage.completion_tokens,
+                    usage.prompt_tokens_details.as_ref().map(|details| details.cached_tokens),
+                )
+            })
+            .collect();
         assert_eq!(
-            chunks[0].usage.as_ref().expect("chunk usage").prompt_tokens,
-            2
-        );
-        assert_eq!(
-            chunks[0]
-                .usage
-                .as_ref()
-                .expect("chunk usage")
-                .prompt_tokens_details
-                .as_ref()
-                .map(|details| details.cached_tokens),
-            Some(2)
-        );
-        assert_eq!(
-            chunks[1].usage.as_ref().expect("final usage").prompt_tokens,
-            2
-        );
-        assert_eq!(
-            chunks[1]
-                .usage
-                .as_ref()
-                .expect("final usage")
-                .prompt_tokens_details
-                .as_ref()
-                .map(|details| details.cached_tokens),
-            Some(2)
+            usage,
+            [
+                (2, Some(1), None),
+                (2, Some(2), None),
+                (2, Some(2), Some(2))
+            ]
         );
     }
 
@@ -802,6 +959,7 @@ mod tests {
         token_ids: Vec<u32>,
         finish_reason: Option<FinishReason>,
     ) -> GenerateOutput {
+        let weight_versions = WeightVersions::new(None, token_ids.len());
         GenerateOutput {
             request_id: String::new(),
             prompt_info: prompt_token_ids.map(|ids| {
@@ -814,31 +972,74 @@ mod tests {
             token_ids,
             logprobs: None,
             finish_reason,
-            cached_token_count: 0,
+            prompt_cache_usage: Default::default(),
+            kv_transfer_params: None,
+            ec_transfer_params: None,
+            sampling_mask: None,
+            spec_decode_metrics: None,
+            weight_versions,
+            routed_experts: Default::default(),
+            timestamps: Default::default(),
+        }
+    }
+
+    /// Run engine outputs through the text layer as the streaming route does,
+    /// without stop strings, so nothing is decoded.
+    fn text_events(outputs: Vec<GenerateOutput>) -> impl TextOutputStream {
+        decoded_text_event_stream(
+            "raw-stream".to_string(),
+            Arc::new(UnavailableTokenizer::new(0)),
+            stream::iter(outputs.into_iter().map(Ok)),
+            TextDecodeOptions {
+                detokenize: false,
+                ..Default::default()
+            },
+            true,
+        )
+    }
+
+    fn collected(
+        prompt_token_ids: &[u32],
+        token_ids: Vec<u32>,
+        finish_reason: FinishReason,
+    ) -> CollectedTextOutput {
+        CollectedTextOutput {
+            text: String::new(),
+            prompt_token_ids: Arc::from(prompt_token_ids),
+            prompt_logprobs: None,
+            prompt_token_id_logprobs: None,
+            logprobs: None,
+            usage: TokenUsage {
+                prompt_token_count: prompt_token_ids.len(),
+                output_token_count: token_ids.len(),
+                prompt_cache_usage: Default::default(),
+            },
+            token_ids,
+            finish_reason,
+            timestamps: Default::default(),
             kv_transfer_params: None,
             ec_transfer_params: None,
             sampling_mask: None,
             spec_decode_metrics: None,
             weight_versions: None,
             routed_experts: None,
-            timestamps: Default::default(),
         }
     }
 
     async fn collect_chunks(
         outputs: Vec<GenerateOutput>,
         return_token_ids: bool,
-        mm_placeholders: Option<MultiModalPlaceholders>,
+        mm_info: Option<MmResponseInfo>,
     ) -> Vec<GenerateStreamResponse> {
         generate_chunk_stream(
-            stream::iter(outputs.into_iter().map(Ok)),
+            text_events(outputs),
             "raw-stream".to_string(),
             ApiServerOptions::default(),
             ResponseOptions {
                 return_token_ids,
                 ..Default::default()
             },
-            mm_placeholders,
+            mm_info,
         )
         .try_collect()
         .await
@@ -847,14 +1048,46 @@ mod tests {
 
     #[tokio::test]
     async fn generate_chunk_stream_returns_sampling_mask() {
-        let mut output = stream_output(Some(&[11]), vec![33], Some(FinishReason::Length));
-        output.sampling_mask = Some(SamplingMask {
+        // Like Python, each chunk carries the rows of its own tokens.
+        let mut first = stream_output(Some(&[11]), vec![33], None);
+        first.sampling_mask = Some(SamplingMask {
             rows: vec![vec![33, 44]],
         });
+        let mut last = stream_output(None, vec![55], Some(FinishReason::Length));
+        last.sampling_mask = Some(SamplingMask {
+            rows: vec![vec![55]],
+        });
 
-        let chunks = collect_chunks(vec![output], false, None).await;
+        let chunks = collect_chunks(vec![first, last], false, None).await;
 
-        assert_eq!(chunks[0].choices[0].sampling_mask, Some(vec![vec![33, 44]]));
+        let sampling_masks: Vec<_> =
+            chunks.iter().map(|chunk| chunk.choices[0].sampling_mask.clone()).collect();
+        assert_eq!(
+            sampling_masks,
+            [Some(vec![vec![33, 44]]), Some(vec![vec![55]])]
+        );
+    }
+
+    #[tokio::test]
+    async fn generate_chunk_stream_returns_weight_versions_on_final_chunk_only() {
+        let span = |version: &str, start, end| WeightVersionSpan {
+            version: version.into(),
+            start,
+            end,
+        };
+        let mut first = stream_output(Some(&[11]), vec![33], None);
+        first.weight_versions = WeightVersions::new(Some("v1".into()), 1);
+        let mut last = stream_output(None, vec![44], Some(FinishReason::Length));
+        last.weight_versions = WeightVersions::new(Some("v2".into()), 1);
+
+        let chunks = collect_chunks(vec![first, last], false, None).await;
+
+        let weight_versions: Vec<_> =
+            chunks.iter().map(|chunk| chunk.choices[0].weight_versions.clone()).collect();
+        assert_eq!(
+            weight_versions,
+            [None, Some(vec![span("v1", 0, 1), span("v2", 1, 2)])]
+        );
     }
 
     #[tokio::test]
@@ -865,19 +1098,57 @@ mod tests {
                 stream_output(Some(&[11, 22]), vec![44], Some(FinishReason::stop_eos())),
             ],
             false,
-            Some(MultiModalPlaceholders::from([(
-                "image".to_string(),
-                vec![PlaceholderRangeInfo {
-                    offset: 1,
-                    length: 4,
-                }],
-            )])),
+            Some(MmResponseInfo {
+                mm_placeholders: MultiModalPlaceholders::from([(
+                    "image".to_string(),
+                    vec![PlaceholderRangeInfo {
+                        offset: 1,
+                        length: 4,
+                        is_embed: None,
+                    }],
+                )]),
+                mm_hashes: MultiModalHashes::from([("image".to_string(), vec!["h".to_string()])]),
+            }),
         )
         .await;
 
         assert_eq!(chunks.len(), 2);
         assert!(chunks.iter().all(|c| c.prompt_token_ids.is_none()));
-        assert!(chunks.iter().all(|c| c.mm_placeholders.is_none()));
+        assert!(chunks.iter().all(|c| c.mm_placeholders.is_none() && c.mm_hashes.is_none()));
+    }
+
+    #[tokio::test]
+    async fn generate_chunk_stream_sends_mm_hashes_with_placeholders_on_first_chunk() {
+        let info = MmResponseInfo {
+            mm_placeholders: MultiModalPlaceholders::from([(
+                "image".to_string(),
+                vec![PlaceholderRangeInfo {
+                    offset: 1,
+                    length: 4,
+                    is_embed: None,
+                }],
+            )]),
+            mm_hashes: MultiModalHashes::from([(
+                "image".to_string(),
+                vec!["content:h".to_string()],
+            )]),
+        };
+        let chunks = collect_chunks(
+            vec![
+                stream_output(Some(&[11, 22]), vec![33], None),
+                stream_output(Some(&[11, 22]), vec![44], Some(FinishReason::stop_eos())),
+            ],
+            true,
+            Some(info.clone()),
+        )
+        .await;
+
+        assert_eq!(
+            chunks[0].mm_placeholders.as_ref(),
+            Some(&info.mm_placeholders)
+        );
+        assert_eq!(chunks[0].mm_hashes.as_ref(), Some(&info.mm_hashes));
+        assert!(chunks[1..].iter().all(|c| c.mm_hashes.is_none()));
     }
 
     #[tokio::test]
@@ -896,9 +1167,9 @@ mod tests {
 
         assert_eq!(chunks.len(), 2);
         assert_eq!(chunks[0].prompt_token_ids, Some(vec![11, 22]));
-        assert!(chunks[0].mm_placeholders.is_none());
+        assert!(chunks[0].mm_placeholders.is_none() && chunks[0].mm_hashes.is_none());
         assert!(chunks[1].prompt_token_ids.is_none());
-        assert!(chunks[1].mm_placeholders.is_none());
+        assert!(chunks[1].mm_placeholders.is_none() && chunks[1].mm_hashes.is_none());
     }
 
     #[tokio::test]
@@ -907,14 +1178,15 @@ mod tests {
             num_spec_tokens: 3,
             histogram: vec![0, 1, 1, 0],
             num_draft_tokens: 6,
+            num_verified_tokens: 5,
             ..Default::default()
         };
-        let mut output = stream_output(None, Vec::new(), Some(FinishReason::stop_eos()));
+        let mut output = stream_output(Some(&[11]), Vec::new(), Some(FinishReason::stop_eos()));
         output.spec_decode_metrics = Some(Box::new(metrics.clone()));
 
         for include_usage in [false, true] {
             let chunks: Vec<_> = generate_chunk_stream(
-                stream::iter(vec![Ok(output.clone())]),
+                text_events(vec![output.clone()]),
                 "raw-stream".to_string(),
                 ApiServerOptions::default(),
                 ResponseOptions {
@@ -940,8 +1212,9 @@ mod tests {
                 );
                 let json = serde_json::to_value(&chunks[1]).expect("serialize chunk");
                 let stats = &json["metrics"]["speculative_decoding"];
-                assert_eq!(stats.as_object().expect("metrics object").len(), 7);
+                assert_eq!(stats.as_object().expect("metrics object").len(), 8);
                 assert_eq!(stats["num_draft_tokens"], 6);
+                assert_eq!(stats["num_verified_draft_tokens"], 5);
                 assert_eq!(stats["num_accepted_draft_tokens"], 3);
                 assert_eq!(stats["mean_acceptance_length"], 2.5);
                 assert_eq!(
@@ -970,114 +1243,70 @@ mod tests {
             num_draft_tokens: 4,
             per_step_accepted: vec![1, 2],
             per_step_drafted: vec![2, 2],
+            num_verified_tokens: 3,
+            per_step_verified: vec![2, 1],
         });
         assert_eq!(detailed.per_step_accepted, Some(vec![1, 2]));
         assert_eq!(detailed.per_step_drafted, Some(vec![2, 2]));
+        assert_eq!(detailed.num_verified_draft_tokens, 3);
+        assert_eq!(detailed.per_step_verified, Some(vec![2, 1]));
     }
 
     #[test]
     fn collect_generate_omits_prompt_metadata_by_default() {
-        let output = CollectedGenerateOutput {
-            request_id: "raw-1".to_string(),
-            prompt_logprobs: None,
-            prompt_token_id_logprobs: None,
-            token_ids: vec![30],
-            logprobs: None,
-            finish_reason: FinishReason::stop_eos(),
-            usage: TokenUsage {
-                prompt_token_count: 2,
-                output_token_count: 1,
-                cached_token_count: 0,
-            },
-            kv_transfer_params: None,
-            ec_transfer_params: None,
-            prompt_token_ids: vec![10, 20],
-            sampling_mask: Some(SamplingMask {
-                rows: vec![vec![30, 40]],
-            }),
-            spec_decode_metrics: None,
-            weight_versions: None,
-            routed_experts: None,
-        };
+        let mut output = collected(&[10, 20], vec![30], FinishReason::stop_eos());
+        output.sampling_mask = Some(SamplingMask {
+            rows: vec![vec![30, 40]],
+        });
 
         let response = collect_generate(
             output,
             "raw-1".to_string(),
+            "model".to_string(),
+            0,
             ApiServerOptions::default(),
             ResponseOptions::default(),
-            Some(MultiModalPlaceholders::from([(
-                "image".to_string(),
-                vec![PlaceholderRangeInfo {
-                    offset: 0,
-                    length: 1,
-                }],
-            )])),
+            Some(MmResponseInfo {
+                mm_placeholders: MultiModalPlaceholders::from([(
+                    "image".to_string(),
+                    vec![PlaceholderRangeInfo {
+                        offset: 0,
+                        length: 1,
+                        is_embed: None,
+                    }],
+                )]),
+                mm_hashes: MultiModalHashes::from([("image".to_string(), vec!["h".to_string()])]),
+            }),
         )
         .expect("response");
 
         assert!(response.prompt_token_ids.is_none());
-        assert!(response.mm_placeholders.is_none());
+        assert!(response.mm_placeholders.is_none() && response.mm_hashes.is_none());
         assert_eq!(response.choices[0].sampling_mask, Some(vec![vec![30, 40]]));
-    }
-
-    #[test]
-    fn routed_experts_match_numpy2base64() {
-        // Expected values are numpy2base64 of the same arrays.
-        let cases = [
-            (
-                // np.arange(12, dtype=np.uint8).reshape(2, 3, 2)
-                WireNdArray::from_raw(TensorDtype::U8, vec![2, 3, 2], (0..12).collect()),
-                "k05VTVBZAQB2AHsnZGVzY3InOiAnfHUxJywgJ2ZvcnRyYW5fb3JkZXInOiBGYWxzZSwgJ3NoYXBlJzogKDIsIDMsIDIpLCB9ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIAoAAQIDBAUGBwgJCgs=",
-            ),
-            (
-                // np.arange(6, dtype="<i4").reshape(3, 1, 2)
-                WireNdArray::from_i32(vec![3, 1, 2], (0..6).collect()).unwrap(),
-                "k05VTVBZAQB2AHsnZGVzY3InOiAnPGk0JywgJ2ZvcnRyYW5fb3JkZXInOiBGYWxzZSwgJ3NoYXBlJzogKDMsIDEsIDIpLCB9ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIAoAAAAAAQAAAAIAAAADAAAABAAAAAUAAAA=",
-            ),
-            (
-                // np.arange(3, dtype="<u2")
-                WireNdArray::from_raw(TensorDtype::U16, vec![3], vec![0, 0, 1, 0, 2, 0]),
-                "k05VTVBZAQB2AHsnZGVzY3InOiAnPHUyJywgJ2ZvcnRyYW5fb3JkZXInOiBGYWxzZSwgJ3NoYXBlJzogKDMsKSwgfSAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIAoAAAEAAgA=",
-            ),
-            (
-                // np.zeros((0, 2, 2), dtype=np.uint8)
-                WireNdArray::from_raw(TensorDtype::U8, vec![0, 2, 2], Vec::new()),
-                "k05VTVBZAQB2AHsnZGVzY3InOiAnfHUxJywgJ2ZvcnRyYW5fb3JkZXInOiBGYWxzZSwgJ3NoYXBlJzogKDAsIDIsIDIpLCB9ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIAo=",
-            ),
-        ];
-        for (array, expected) in cases {
-            assert_eq!(npy_base64(&array).unwrap(), expected, "{array:?}");
-        }
     }
 
     #[tokio::test]
     async fn generate_chunk_stream_returns_routed_experts_on_final_chunk() {
-        let rows = WireNdArray::from_raw(TensorDtype::U8, vec![2, 3, 2], (0..12).collect());
+        // Each output carries its own rows; the final chunk joins them.
+        let rows = |start: u8| {
+            AuxOutputRows::from(WireNdArray::from_raw(
+                TensorDtype::U8,
+                vec![1, 3, 2],
+                (start..start + 6).collect(),
+            ))
+        };
+        let mut first = stream_output(Some(&[11]), vec![33], None);
+        first.routed_experts = rows(0);
         let mut terminal = stream_output(None, vec![44], Some(FinishReason::Length));
-        terminal.routed_experts = Some(Box::new(rows.clone()));
+        terminal.routed_experts = rows(6);
 
-        let chunks = collect_chunks(
-            vec![stream_output(Some(&[11]), vec![33], None), terminal],
-            false,
-            None,
-        )
-        .await;
+        let chunks = collect_chunks(vec![first, terminal], false, None).await;
 
         assert_eq!(chunks[0].choices[0].routed_experts, None);
+        let all_rows = WireNdArray::from_raw(TensorDtype::U8, vec![2, 3, 2], (0..12).collect());
         assert_eq!(
             chunks[1].choices[0].routed_experts,
-            Some(npy_base64(&rows).unwrap())
-        );
-    }
-
-    #[test]
-    fn prompt_token_id_logprobs_match_numpy2base64() {
-        let scores =
-            WireNdArray::from_f32(vec![2, 3], vec![-0.5, -1.5, -2.5, -3.5, -4.5, -5.5]).unwrap();
-        // numpy2base64(np.array([[-0.5, -1.5, -2.5], [-3.5, -4.5, -5.5]], np.float32))
-        assert_eq!(
-            npy_base64(&scores).unwrap(),
-            "k05VTVBZAQB2AHsnZGVzY3InOiAnPGY0JywgJ2ZvcnRyYW5fb3JkZXInOiBGYWxzZSwgJ3NoYXBlJzogKDIsIDMpLCB9ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIAoAAAC/AADAvwAAIMAAAGDAAACQwAAAsMA="
+            Some(npy_base64(&all_rows).unwrap())
         );
     }
 
@@ -1089,26 +1318,14 @@ mod tests {
             num_draft_tokens: 6,
             ..Default::default()
         };
-        let output = CollectedGenerateOutput {
-            request_id: "raw-metrics".to_string(),
-            prompt_logprobs: None,
-            prompt_token_id_logprobs: None,
-            token_ids: vec![30],
-            logprobs: None,
-            finish_reason: FinishReason::stop_eos(),
-            usage: TokenUsage::default(),
-            kv_transfer_params: None,
-            ec_transfer_params: None,
-            prompt_token_ids: vec![10],
-            sampling_mask: None,
-            spec_decode_metrics: Some(metrics.clone()),
-            weight_versions: None,
-            routed_experts: None,
-        };
+        let mut output = collected(&[10], vec![30], FinishReason::stop_eos());
+        output.spec_decode_metrics = Some(metrics.clone());
 
         let response = collect_generate(
             output,
             "raw-metrics".to_string(),
+            "model".to_string(),
+            0,
             ApiServerOptions::default(),
             ResponseOptions::default(),
             None,
@@ -1123,19 +1340,20 @@ mod tests {
         );
         let json = serde_json::to_value(&response).expect("serialize response");
         let stats = &json["metrics"]["speculative_decoding"];
-        assert_eq!(stats.as_object().expect("metrics object").len(), 9);
+        assert_eq!(stats.as_object().expect("metrics object").len(), 11);
         assert!(stats["per_step_accepted"].is_null());
         assert!(stats["per_step_drafted"].is_null());
+        assert!(stats["per_step_verified"].is_null());
     }
 
     #[test]
-    fn extract_mm_placeholders_returns_none_without_features() {
-        assert!(extract_mm_placeholders(None).is_none());
-        assert!(extract_mm_placeholders(Some(&[])).is_none());
+    fn extract_mm_response_info_returns_none_without_features() {
+        assert!(extract_mm_response_info(None).is_none());
+        assert!(extract_mm_response_info(Some(&[])).is_none());
     }
 
     #[test]
-    fn extract_mm_placeholders_groups_ranges_in_prompt_order() {
+    fn extract_mm_response_info_groups_ranges_and_hashes_in_prompt_order() {
         let feature = |modality: MmModality, offset: usize, length: usize| MmFeatureSpec {
             data: None,
             modality,
@@ -1153,7 +1371,10 @@ mod tests {
             feature(MmModality::Image, 1, 5),
         ];
 
-        let placeholders = extract_mm_placeholders(Some(&features)).expect("metadata");
+        let info = extract_mm_response_info(Some(&features)).expect("metadata");
+        let placeholders = &info.mm_placeholders;
+        assert_eq!(info.mm_hashes["image"], ["image-1", "image-8"]);
+        assert_eq!(info.mm_hashes["audio"], ["audio-4"]);
 
         assert_eq!(
             placeholders["image"],
@@ -1161,10 +1382,12 @@ mod tests {
                 PlaceholderRangeInfo {
                     offset: 1,
                     length: 5,
+                    is_embed: None,
                 },
                 PlaceholderRangeInfo {
                     offset: 8,
                     length: 2,
+                    is_embed: None,
                 },
             ]
         );
@@ -1173,36 +1396,75 @@ mod tests {
             vec![PlaceholderRangeInfo {
                 offset: 4,
                 length: 3,
+                is_embed: None,
             }]
         );
     }
 
     #[test]
-    fn collect_generate_returns_prompt_token_ids_when_requested() {
-        let output = CollectedGenerateOutput {
-            request_id: "raw-1".to_string(),
-            prompt_logprobs: None,
-            prompt_token_id_logprobs: None,
-            token_ids: vec![30],
-            logprobs: None,
-            finish_reason: FinishReason::stop_eos(),
-            usage: TokenUsage {
-                prompt_token_count: 2,
-                output_token_count: 1,
-                cached_token_count: 0,
+    fn extract_mm_response_info_keeps_is_embed() {
+        let mask = vec![false, true, true, false];
+        let features = vec![MmFeatureSpec {
+            data: None,
+            modality: MmModality::Image,
+            identifier: "image-0".to_string(),
+            mm_position: PlaceholderRange {
+                offset: 1,
+                length: 4,
+                is_embed: Some(WireTensor::from_bool(vec![4], mask.clone()).unwrap()),
             },
-            kv_transfer_params: None,
-            ec_transfer_params: None,
-            prompt_token_ids: vec![10, 20],
-            sampling_mask: None,
-            spec_decode_metrics: None,
-            weight_versions: None,
-            routed_experts: None,
+            mm_hash: None,
+        }];
+
+        let info = extract_mm_response_info(Some(&features)).expect("metadata");
+
+        assert_eq!(info.mm_placeholders["image"][0].is_embed, Some(mask));
+    }
+
+    #[test]
+    fn collect_generate_returns_mm_hashes_when_requested() {
+        let info = MmResponseInfo {
+            mm_placeholders: MultiModalPlaceholders::from([(
+                "image".to_string(),
+                vec![PlaceholderRangeInfo {
+                    offset: 0,
+                    length: 1,
+                    is_embed: None,
+                }],
+            )]),
+            mm_hashes: MultiModalHashes::from([(
+                "image".to_string(),
+                vec!["content:h".to_string()],
+            )]),
         };
+
+        let response = collect_generate(
+            collected(&[10, 20], vec![30], FinishReason::stop_eos()),
+            "raw-1".to_string(),
+            "model".to_string(),
+            0,
+            ApiServerOptions::default(),
+            ResponseOptions {
+                return_token_ids: true,
+                ..Default::default()
+            },
+            Some(info.clone()),
+        )
+        .expect("response");
+
+        assert_eq!(response.mm_placeholders, Some(info.mm_placeholders));
+        assert_eq!(response.mm_hashes, Some(info.mm_hashes));
+    }
+
+    #[test]
+    fn collect_generate_returns_prompt_token_ids_when_requested() {
+        let output = collected(&[10, 20], vec![30], FinishReason::stop_eos());
 
         let response = collect_generate(
             output,
             "raw-1".to_string(),
+            "model".to_string(),
+            0,
             ApiServerOptions::default(),
             ResponseOptions {
                 return_token_ids: true,
@@ -1216,54 +1478,53 @@ mod tests {
     }
 
     #[test]
-    fn collect_generate_maps_prompt_logprobs_for_single_token_prompt() {
-        let output_without_payload = |prompt_token_ids: Vec<u32>| CollectedGenerateOutput {
-            request_id: "raw-1".to_string(),
-            prompt_logprobs: None,
-            prompt_token_id_logprobs: None,
-            token_ids: vec![3],
-            logprobs: None,
-            finish_reason: FinishReason::stop_eos(),
-            usage: vllm_llm::TokenUsage {
-                prompt_token_count: prompt_token_ids.len(),
-                output_token_count: 1,
-                cached_token_count: 0,
-            },
-            kv_transfer_params: None,
-            ec_transfer_params: None,
-            sampling_mask: None,
-            spec_decode_metrics: None,
-            weight_versions: None,
-            routed_experts: None,
-            prompt_token_ids,
-        };
+    fn collect_generate_maps_prompt_logprobs_without_payload_to_unscored_positions() {
+        // A one-token prompt has no row to score, and a request that ended
+        // during prefill got none.
+        for (output, prompt_logprob_start, expected_len) in [
+            (collected(&[9707], vec![3], FinishReason::stop_eos()), 0, 1),
+            (
+                collected(&[9707, 11, 1879], vec![], FinishReason::Abort),
+                0,
+                1,
+            ),
+            (
+                collected(&[9707, 11, 1879], vec![], FinishReason::Abort),
+                1,
+                2,
+            ),
+        ] {
+            let prompt_token_ids = output.prompt_token_ids.clone();
+            let response = collect_generate(
+                output,
+                "raw-1".to_string(),
+                "model".to_string(),
+                0,
+                ApiServerOptions::default(),
+                ResponseOptions {
+                    include_prompt_logprobs: true,
+                    prompt_logprob_start,
+                    ..Default::default()
+                },
+                None,
+            )
+            .expect("response");
+            let prompt_logprobs = response.prompt_logprobs.expect("prompt logprobs present");
+            assert_eq!(prompt_logprobs.len(), expected_len, "{prompt_token_ids:?}");
+            assert!(prompt_logprobs.iter().all(Option::is_none));
+        }
+    }
 
-        let response = collect_generate(
-            output_without_payload(vec![9707]),
-            "raw-1".to_string(),
-            ApiServerOptions::default(),
-            ResponseOptions {
-                include_prompt_logprobs: true,
-                ..Default::default()
-            },
-            None,
-        )
-        .expect("single-token prompt without payload maps to [None]");
-        let prompt_logprobs = response.prompt_logprobs.expect("prompt logprobs present");
-        assert_eq!(prompt_logprobs.len(), 1);
-        assert!(prompt_logprobs[0].is_none());
-
-        collect_generate(
-            output_without_payload(vec![9707, 11]),
-            "raw-2".to_string(),
-            ApiServerOptions::default(),
-            ResponseOptions {
-                include_prompt_logprobs: true,
-                ..Default::default()
-            },
-            None,
-        )
-        .expect_err("multi-token prompt without payload is an engine failure");
+    #[test]
+    fn raw_prompt_logprobs_pad_positions_before_prompt_logprob_start() {
+        // A 5-token prompt with prompt_logprob_start=1 scores tokens 2..=4.
+        let scored_positions = [33, 44, 55].map(|id| position(&[(id, -1.0, 1)]));
+        let maps = raw_prompt_logprobs_to_maps(&scored_positions, 1);
+        assert_eq!(maps.len(), 5);
+        assert!(maps[..2].iter().all(Option::is_none));
+        for (map, id) in maps[2..].iter().zip([33, 44, 55]) {
+            assert!(map.as_ref().unwrap().contains_key(&id));
+        }
     }
 
     #[tokio::test]
@@ -1295,30 +1556,17 @@ mod tests {
 
     #[test]
     fn collect_generate_reports_stop_token_id() {
-        let output = CollectedGenerateOutput {
-            request_id: "raw-stop".to_string(),
-            prompt_logprobs: None,
-            prompt_token_id_logprobs: None,
-            token_ids: vec![30, 7],
-            logprobs: None,
-            finish_reason: FinishReason::Stop(Some(StopReason::TokenId(7))),
-            usage: TokenUsage {
-                prompt_token_count: 2,
-                output_token_count: 2,
-                cached_token_count: 0,
-            },
-            kv_transfer_params: None,
-            ec_transfer_params: None,
-            prompt_token_ids: vec![10, 20],
-            sampling_mask: None,
-            spec_decode_metrics: None,
-            weight_versions: None,
-            routed_experts: None,
-        };
+        let output = collected(
+            &[10, 20],
+            vec![30, 7],
+            FinishReason::Stop(Some(StopReason::TokenId(7))),
+        );
 
         let response = collect_generate(
             output,
             "raw-stop".to_string(),
+            "model".to_string(),
+            0,
             ApiServerOptions::default(),
             ResponseOptions::default(),
             None,
@@ -1332,35 +1580,82 @@ mod tests {
         );
     }
 
-    const EMPTY_TAIL: &str = concat!(
-        r#""prompt_logprobs":null,"prompt_token_id_logprobs":null,"#,
-        r#""prompt_token_ids":null,"mm_placeholders":null,"#,
-        r#""kv_transfer_params":null,"ec_transfer_params":null,"metrics":null}"#
-    );
+    /// Like Python, the non-streaming envelope reports cached prompt tokens
+    /// under `--enable-prompt-tokens-details`, which is what disaggregated
+    /// serving reads from it.
+    #[test]
+    fn collect_generate_reports_cached_prompt_tokens_in_usage() {
+        let mut output = collected(&[10, 20, 30, 40], vec![30], FinishReason::stop_eos());
+        output.usage.prompt_cache_usage = PromptCacheUsage {
+            cached_token_count: 3,
+            cache_creation_token_count: 1,
+        };
 
-    fn step(
-        token_ids: Vec<u32>,
-        positions: Option<Vec<PositionLogprobs>>,
-        finish_reason: Option<FinishReason>,
-    ) -> vllm_llm::Result<GenerateOutput> {
-        let mut output = stream_output(None, token_ids, finish_reason);
-        output.logprobs = positions.map(|positions| Logprobs { positions });
-        Ok(output)
+        let response = collect_generate(
+            output,
+            "raw-usage".to_string(),
+            "model".to_string(),
+            0,
+            ApiServerOptions {
+                enable_prompt_tokens_details: true,
+                ..Default::default()
+            },
+            ResponseOptions::default(),
+            None,
+        )
+        .expect("response");
+
+        let usage = serde_json::to_value(&response.usage).expect("usage serializes");
+        assert_eq!(usage["prompt_tokens"], 4);
+        assert_eq!(usage["completion_tokens"], 1);
+        assert_eq!(usage["total_tokens"], 5);
+        assert_eq!(usage["prompt_tokens_details"]["cached_tokens"], 3);
     }
 
-    /// The body of a non-streaming response, or its status if it is an error.
+    /// One engine step carrying `rows` as raw engine logprobs.
+    fn step(
+        prompt_token_ids: Option<&[u32]>,
+        token_ids: Vec<u32>,
+        rows: Option<&[DecodedPositionLogprobs]>,
+        finish_reason: Option<FinishReason>,
+    ) -> GenerateOutput {
+        let mut output = stream_output(prompt_token_ids, token_ids, finish_reason);
+        output.logprobs = rows.map(|rows| vllm_llm::Logprobs {
+            positions: rows
+                .iter()
+                .map(|row| vllm_llm::PositionLogprobs {
+                    entries: row
+                        .entries
+                        .iter()
+                        .map(|entry| vllm_llm::TokenLogprob {
+                            token_id: entry.token_id,
+                            logprob: entry.logprob,
+                            rank: entry.rank,
+                        })
+                        .collect(),
+                })
+                .collect(),
+        });
+        output
+    }
+
+    /// The body of a non-streaming response with one choice per step list, or
+    /// its status if it is an error.
     async fn response_body(
-        steps: Vec<vllm_llm::Result<GenerateOutput>>,
+        choices: Vec<Vec<GenerateOutput>>,
         options: ResponseOptions,
     ) -> Result<String, axum::http::StatusCode> {
         let response = collect_response(
-            stream::iter(steps),
+            choices.into_iter().map(text_events).collect(),
             "top-k-1".to_string(),
+            "model".to_string(),
+            0,
             ApiServerOptions::default(),
             options,
             None,
         )
-        .await;
+        .await
+        .unwrap_or_else(IntoResponse::into_response);
         if response.status() != axum::http::StatusCode::OK {
             return Err(response.status());
         }
@@ -1388,15 +1683,16 @@ mod tests {
 
     #[tokio::test]
     async fn top_k_body_is_exact() {
-        let steps = |row: Vec<(u32, f32, u32)>| {
-            vec![step(
+        let steps = |row: &[(u32, f32, u32)]| {
+            vec![vec![step(
+                Some(&[11]),
                 vec![7],
-                Some(vec![position(&row)]),
+                Some(&[position(row)]),
                 Some(FinishReason::Length),
-            )]
+            )]]
         };
         let body = response_body(
-            steps(vec![(7, -0.5, 1), (3, -1.0, 2), (9, -2.0, 3)]),
+            steps(&[(7, -0.5, 1), (3, -1.0, 2), (9, -2.0, 3)]),
             top_k_options(1),
         )
         .await
@@ -1404,18 +1700,23 @@ mod tests {
         assert_eq!(
             body,
             [
-                r#"{"request_id":"top-k-1","choices":[{"index":0,"logprobs":{"#,
+                r#"{"request_id":"top-k-1","model":"model","created":0,"usage":{"#,
+                r#""prompt_tokens":1,"total_tokens":2,"completion_tokens":1,"#,
+                r#""completion_tokens_details":null},"output_mode":"tokens","#,
+                r#""choices":[{"index":0,"logprobs":{"#,
                 r#""content":null,"top_k":{"num_positions":1,"k":1,"#,
                 r#""token_ids":"AwAAAA==","logprobs":"AACAvw=="}},"#,
                 r#""finish_reason":"length","stop_reason":null,"token_ids":[7],"#,
                 r#""routed_experts":null,"sampling_mask":null,"weight_versions":null}],"#,
-                EMPTY_TAIL,
+                r#""prompt_logprobs":null,"prompt_token_id_logprobs":null,"#,
+                r#""prompt_token_ids":null,"mm_placeholders":null,"mm_hashes":null,"#,
+                r#""kv_transfer_params":null,"ec_transfer_params":null,"metrics":null}"#,
             ]
             .concat()
         );
         // Raw engine bits: the -inf candidate is not clamped.
         let body = response_body(
-            steps(vec![(7, f32::NAN, 0), (3, f32::NEG_INFINITY, 1)]),
+            steps(&[(7, f32::NAN, 0), (3, f32::NEG_INFINITY, 1)]),
             top_k_options(1),
         )
         .await
@@ -1433,7 +1734,7 @@ mod tests {
     async fn top_k_matches_default_render_of_the_same_rows() {
         // Greedy rows (sampled token = top-1), so the default `top_logprobs`
         // and the `top_k` engine slots 1..=k name the same candidates.
-        let rows: Vec<PositionLogprobs> = (0..300_u32)
+        let rows: Vec<DecodedPositionLogprobs> = (0..300_u32)
             .map(|i| {
                 let mut entries = vec![(i, -0.1 - i as f32 * 1e-3, 1)];
                 entries.extend((0..3).map(|j| (i + j * 1000, -0.1 - (i + j) as f32 * 1e-3, j + 1)));
@@ -1442,16 +1743,16 @@ mod tests {
             .collect();
         let steps = || {
             vec![
-                step((0..100).collect(), Some(rows[..100].to_vec()), None),
-                step((100..300).collect(), Some(rows[100..].to_vec()), None),
+                step(Some(&[11]), (0..100).collect(), Some(&rows[..100]), None),
+                step(None, (100..300).collect(), Some(&rows[100..]), None),
                 // Abort: terminal output with no new tokens or logprobs.
-                step(vec![], None, Some(FinishReason::Abort)),
+                step(None, vec![], None, Some(FinishReason::Abort)),
             ]
         };
         let parse = |body: String| serde_json::from_str::<serde_json::Value>(&body).unwrap();
         let default = parse(
             response_body(
-                steps(),
+                vec![steps()],
                 ResponseOptions {
                     include_logprobs: true,
                     ..Default::default()
@@ -1460,35 +1761,36 @@ mod tests {
             .await
             .unwrap(),
         );
-        let packed = parse(response_body(steps(), top_k_options(3)).await.unwrap());
+        // Two choices (n = 2), each with its own block.
+        let packed = parse(response_body(vec![steps(), steps()], top_k_options(3)).await.unwrap());
 
         let content = default["choices"][0]["logprobs"]["content"].as_array().unwrap();
-        let logprobs = &packed["choices"][0]["logprobs"];
-        assert!(logprobs["content"].is_null());
-        assert_eq!(
-            packed["choices"][0]["token_ids"],
-            default["choices"][0]["token_ids"]
-        );
-        assert_eq!(packed["choices"][0]["finish_reason"], "abort");
-        let as_f32 = |value: &serde_json::Value| value.as_f64().unwrap() as f32;
-        let top_k = &logprobs["top_k"];
-        assert_eq!(top_k["num_positions"], 300);
-        assert_eq!(top_k["k"], 3);
-        let (token_ids, bits) = decode_top_k(top_k);
-        assert_eq!((token_ids.clone(), bits.clone()), engine_top_k(&rows, 3));
         let default_top: Vec<(i32, f32)> = content
             .iter()
             .flat_map(|c| c["top_logprobs"].as_array().unwrap())
             .map(|entry| {
                 (
                     entry["token_id"].as_i64().unwrap() as i32,
-                    as_f32(&entry["logprob"]),
+                    entry["logprob"].as_f64().unwrap() as f32,
                 )
             })
             .collect();
-        let packed_top: Vec<(i32, f32)> =
-            token_ids.into_iter().zip(bits.into_iter().map(f32::from_bits)).collect();
-        assert_eq!(packed_top, default_top);
+        let choices = packed["choices"].as_array().unwrap();
+        assert_eq!(choices.len(), 2);
+        for choice in choices {
+            let logprobs = &choice["logprobs"];
+            assert!(logprobs["content"].is_null());
+            assert_eq!(choice["token_ids"], default["choices"][0]["token_ids"]);
+            assert_eq!(choice["finish_reason"], "abort");
+            let top_k = &logprobs["top_k"];
+            assert_eq!(top_k["num_positions"], 300);
+            assert_eq!(top_k["k"], 3);
+            let (token_ids, bits) = decode_top_k(top_k);
+            assert_eq!((token_ids.clone(), bits.clone()), engine_top_k(&rows, 3));
+            let packed_top: Vec<(i32, f32)> =
+                token_ids.into_iter().zip(bits.into_iter().map(f32::from_bits)).collect();
+            assert_eq!(packed_top, default_top);
+        }
     }
 
     /// Outputs the layout cannot represent fail the request with a 500.
@@ -1501,41 +1803,38 @@ mod tests {
                     .collect::<Vec<_>>(),
             )
         };
+        let last = |token: u32, rows: &[DecodedPositionLogprobs]| {
+            vec![step(
+                Some(&[11]),
+                vec![token],
+                Some(rows),
+                Some(FinishReason::Length),
+            )]
+        };
         let cases = [
             (
                 "token id beyond int32",
-                vec![step(
-                    vec![1],
-                    Some(vec![position(&[
-                        (1, -0.1, 1),
-                        (1 << 31, -0.2, 1),
-                        (2, -0.3, 2),
-                    ])]),
-                    Some(FinishReason::Length),
-                )],
+                last(
+                    1,
+                    &[position(&[(1, -0.1, 1), (1 << 31, -0.2, 1), (2, -0.3, 2)])],
+                ),
             ),
             (
                 "token without payload",
                 vec![
-                    step(vec![1], None, None),
-                    step(vec![2], Some(vec![row(2, 3)]), Some(FinishReason::Length)),
+                    step(Some(&[11]), vec![1], None, None),
+                    step(
+                        None,
+                        vec![2],
+                        Some(&[row(2, 3)]),
+                        Some(FinishReason::Length),
+                    ),
                 ],
             ),
-            (
-                "row narrower than k + 1",
-                vec![step(
-                    vec![1],
-                    Some(vec![row(1, 2)]),
-                    Some(FinishReason::Length),
-                )],
-            ),
+            ("row narrower than k + 1", last(1, &[row(1, 2)])),
             (
                 "empty row",
-                vec![step(
-                    vec![1],
-                    Some(vec![PositionLogprobs { entries: vec![] }]),
-                    Some(FinishReason::Length),
-                )],
+                last(1, &[DecodedPositionLogprobs { entries: vec![] }]),
             ),
         ];
         // Only emitted (top-k) ids must fit int32; the sampled slot and the
@@ -1546,16 +1845,9 @@ mod tests {
             (2, -0.3, 2),
             (u32::MAX, -1.0, 3),
         ]);
-        assert!(
-            response_body(
-                vec![step(vec![1], Some(vec![wide]), Some(FinishReason::Length))],
-                top_k_options(2)
-            )
-            .await
-            .is_ok()
-        );
+        assert!(response_body(vec![last(1, &[wide])], top_k_options(2)).await.is_ok());
         for (name, steps) in cases {
-            let status = response_body(steps, top_k_options(2)).await.expect_err(name);
+            let status = response_body(vec![steps], top_k_options(2)).await.expect_err(name);
             assert_eq!(
                 status,
                 axum::http::StatusCode::INTERNAL_SERVER_ERROR,
