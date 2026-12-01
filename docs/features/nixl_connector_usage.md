@@ -165,6 +165,12 @@ NIXL pull transfers with `--decode-context-parallel-size` greater than 1 require
     - In bidirectional mode, the decoder caches KV blocks for multi-turn conversations. This TTL controls how long those blocks are held before being released. Unlike the prefiller lease, this TTL is not renewed via heartbeats.
     - Example: `--kv-transfer-config '{"kv_connector_extra_config": {"decoder_kv_blocks_ttl": 600}}'`
 
+- `max_mamba_checkpoint_backoff_tokens` (via `kv_connector_extra_config`): The most tokens P and D widen the prefill backoff by to reach a Mamba prefix-cache checkpoint. (Optional)
+    - Default: unset (no limit)
+    - For a prefix-cached Mamba model, P stops the prompt at the last Mamba checkpoint and D recomputes the rest, so later turns on D hit that state. The tail is up to one checkpoint stride long, and D prefills it inside its decode steps. Models whose checkpoints sit far apart (e.g. 16384 tokens with whole-block prefix matching) can set this to bound that work: past the limit, P and D cut at the plain backoff, which costs P that tail (TTFT) and the D-local hit. `0` never widens the backoff.
+    - P and D must use the same value; in push mode the handshake rejects a mismatch.
+    - Example: `--kv-transfer-config '{"kv_connector_extra_config": {"max_mamba_checkpoint_backoff_tokens": 0}}'`
+
 ## Bidirectional KV Transfer (Multi-turn)
 
 In standard disaggregated prefilling, KV cache flows in one direction: Prefill (P) computes the KV cache and Decode (D) reads from P. For multi-turn conversations this is wasteful — D already holds the KV cache corresponding to the generated tokens from prior turns, yet P must recompute it from scratch on every new turn. Bidirectional KV transfer lets P **pull** existing KV blocks from D via RDMA before computing only the new tokens, significantly reducing Time-To-First-Token (TTFT) for long-prefill such as **multi-turn heavy scenarios**.

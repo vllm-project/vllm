@@ -151,6 +151,24 @@ def _get_speculative_compatibility_factors(
     }
 
 
+def mamba_checkpoint_backoff_limit(kv_transfer_config: Any) -> int | None:
+    """`max_mamba_checkpoint_backoff_tokens` from `kv_connector_extra_config`: the
+    most tokens the P/D backoff widens by to reach a Mamba prefix-cache checkpoint
+    (None: no limit)."""
+    if kv_transfer_config is None:
+        return None
+    limit = kv_transfer_config.get_from_extra_config(
+        "max_mamba_checkpoint_backoff_tokens", None
+    )
+    if limit is None:
+        return None
+    if int(limit) < 0:
+        raise ValueError(
+            f"max_mamba_checkpoint_backoff_tokens must be >= 0, got {limit}"
+        )
+    return int(limit)
+
+
 def compute_nixl_compatibility_hash(
     vllm_config: VllmConfig,
     attn_backend_name: str,
@@ -168,6 +186,7 @@ def compute_nixl_compatibility_hash(
     - Attention backend
     - EAGLE/MTP configuration that affects transferred state
     - Transfer mode (push vs pull)
+    - Push mode: the Mamba checkpoint backoff limit, when set
 
     The transfer mode is included because the push (WRITE) and pull (READ)
     connectors use incompatible transfer protocols; a push connector and a
@@ -209,6 +228,12 @@ def compute_nixl_compatibility_hash(
         # push (WRITE) and pull (READ) connectors are protocol-incompatible
         "transfer_mode": transfer_mode,
     }
+    # Push mode registers the decoder's blocks at the cut it mirrors before the
+    # prefiller computes, so both must bound the Mamba checkpoint backoff alike
+    # (pull mode follows the prefiller's count). Unset, the hash is unchanged.
+    backoff_limit = mamba_checkpoint_backoff_limit(vllm_config.kv_transfer_config)
+    if transfer_mode == "push" and backoff_limit is not None:
+        factors["max_mamba_checkpoint_backoff_tokens"] = backoff_limit
 
     compat_hash = hash_factors(factors)
     logger.debug(

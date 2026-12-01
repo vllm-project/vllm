@@ -4848,6 +4848,33 @@ def test_speculative_config_compatibility_hash(
     assert (local_hash == remote_hash) is should_match
 
 
+@pytest.mark.parametrize(
+    "mode,local,remote,should_match",
+    [
+        ("push", None, None, True),
+        ("push", 0, 0, True),
+        ("push", 0, None, False),
+        ("push", 0, 64, False),
+        ("pull", 0, None, True),
+    ],
+)
+@pytest.mark.skip_global_cleanup
+def test_mamba_checkpoint_backoff_limit_compatibility_hash(
+    mode: str, local: int | None, remote: int | None, should_match: bool
+):
+    """A push-mode decoder registers its blocks at the cut it mirrors, so P and D
+    with different `max_mamba_checkpoint_backoff_tokens` must not handshake; a
+    pull-mode decoder follows the prefiller's count, so they may."""
+
+    def config(limit: int | None):
+        extra = {} if limit is None else {"max_mamba_checkpoint_backoff_tokens": limit}
+        return create_vllm_config(kv_connector_extra_config=extra)
+
+    local_hash = compute_nixl_compatibility_hash(config(local), "FLASH_ATTN", mode)
+    remote_hash = compute_nixl_compatibility_hash(config(remote), "FLASH_ATTN", mode)
+    assert (local_hash == remote_hash) is should_match
+
+
 @pytest.mark.skip_global_cleanup
 def test_missing_speculative_config_changes_compatibility_hash():
     regular_config = create_vllm_config()

@@ -22,6 +22,7 @@ from vllm.config import KVTransferConfig, set_current_vllm_config
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl import base_worker as bw
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     NixlAgentMetadata,
+    mamba_checkpoint_backoff_limit,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.worker import (
     NixlConnectorWorker,
@@ -1852,19 +1853,35 @@ def test_mamba_checkpoint_cut(num_tokens, expected, push):
 @pytest.mark.cpu_test
 @pytest.mark.parametrize("push", [False, True], ids=["pull", "push"])
 @pytest.mark.parametrize(
-    "limit,num_tokens,expected",
-    [(None, 50, 48), (1, 50, 48), (0, 50, 49), (0, 49, 48)],
-    ids=["no_limit", "within_limit", "past_limit", "n1_is_checkpoint"],
+    "limit,backoff,num_tokens,expected",
+    [
+        (None, 1, 50, 48),
+        (1, 1, 50, 48),
+        (0, 1, 50, 49),
+        (0, 1, 49, 48),
+        # A 3-token backoff (multi-module MTP) widens by 15 past itself to 32.
+        (15, 3, 50, 32),
+        (14, 3, 50, 47),
+    ],
+    ids=[
+        "no_limit",
+        "within_limit",
+        "past_limit",
+        "n1_is_checkpoint",
+        "wide_backoff_within",
+        "wide_backoff_past",
+    ],
 )
-def test_mamba_checkpoint_cut_limit(limit, num_tokens, expected, push):
-    """`max_mamba_checkpoint_backoff` bounds how many tokens P and D widen the
-    backoff by to reach a Mamba checkpoint; past it both cut at the plain
+def test_mamba_checkpoint_cut_limit(limit, backoff, num_tokens, expected, push):
+    """`max_mamba_checkpoint_backoff_tokens` bounds how many tokens P and D widen
+    the backoff by to reach a Mamba checkpoint; past it both cut at the plain
     backoff, so D recomputes no more than that."""
     make = make_nixl_push_scheduler if push else make_nixl_scheduler
     p_sched, d_sched = make(has_mamba=True), make(has_mamba=True)
     for sched in (p_sched, d_sched):
         _bind_mamba_checkpoints(sched)
-        sched.max_mamba_checkpoint_backoff = limit
+        sched.max_mamba_checkpoint_backoff_tokens = limit
+        sched.vllm_config.num_reprefillable_tokens = backoff
 
     p_req = create_request(num_tokens=num_tokens, do_remote_decode=True)
     p_sched.on_new_request(p_req)
@@ -1872,6 +1889,29 @@ def test_mamba_checkpoint_cut_limit(limit, num_tokens, expected, push):
 
     d_req = create_request(num_tokens=num_tokens, do_remote_prefill=True)
     assert d_sched.get_num_new_matched_tokens(d_req, 0) == (expected, True)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("value,expected", [(None, None), (0, 0), ("64", 64)])
+def test_mamba_checkpoint_backoff_limit_config(value, expected):
+    extra = {} if value is None else {"max_mamba_checkpoint_backoff_tokens": value}
+    config = KVTransferConfig(
+        kv_connector="NixlConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config=extra,
+    )
+    assert mamba_checkpoint_backoff_limit(config) == expected
+
+
+@pytest.mark.cpu_test
+def test_mamba_checkpoint_backoff_limit_rejects_negative():
+    config = KVTransferConfig(
+        kv_connector="NixlConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={"max_mamba_checkpoint_backoff_tokens": -1},
+    )
+    with pytest.raises(ValueError, match=">= 0"):
+        mamba_checkpoint_backoff_limit(config)
 
 
 @pytest.mark.cpu_test
