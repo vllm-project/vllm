@@ -19,7 +19,7 @@ use uuid::Uuid;
 use vllm_engine_core_client::protocol::output::StopReason;
 use vllm_llm::{
     CollectedGenerateOutput, FinishReason, GenerateOutput, GenerateOutputStreamExt as _,
-    GeneratePromptInfo, GenerateRequest, Logprobs, PositionLogprobs,
+    GeneratePromptInfo, GenerateRequest, Logprobs, PositionLogprobs, TokenLogprob,
 };
 
 use crate::error::{Error, Result};
@@ -62,6 +62,21 @@ fn rank_key(value: f64) -> f64 {
     } else {
         value
     }
+}
+
+/// Entry indices of a step's top `limit` tokens, best first. Entry 0 is the
+/// step's sampled token, not a candidate, and entries past the top `limit`
+/// only carry requested logprobs. The engine's top-k leaves the order of equal
+/// logprobs unspecified, so ties go to the lower token ID, as greedy sampling's
+/// argmax does: a width-1 search decodes greedily.
+fn ranked_candidates(position: &PositionLogprobs, limit: usize) -> Vec<usize> {
+    let mut ranked = (1..position.entries.len()).take(limit).collect::<Vec<_>>();
+    ranked.sort_by(|&a, &b| {
+        let (a, b) = (&position.entries[a], &position.entries[b]);
+        let logprob = |entry: &TokenLogprob| rank_key(f64::from(entry.logprob));
+        (logprob(b).total_cmp(&logprob(a))).then(a.token_id.cmp(&b.token_id))
+    });
+    ranked
 }
 
 /// Index of a [`Node`] in [`BeamSearch::nodes`].
@@ -228,9 +243,7 @@ impl BeamSearch {
             let Some(position) = position else {
                 continue;
             };
-            // The top `2 * beam_width`, not the step's sampled token; further
-            // entries are only for the requested logprobs.
-            for entry in (1..position.entries.len()).take(2 * self.beam_width) {
+            for entry in ranked_candidates(position, 2 * self.beam_width) {
                 let token_logprob = &position.entries[entry];
                 if !self.ignore_eos && self.eos_token_ids.contains(&token_logprob.token_id) {
                     self.finish(*beam, position, entry);
@@ -244,7 +257,7 @@ impl BeamSearch {
             }
         }
 
-        // Stable, so ties keep beam then rank order.
+        // Stable, so ties keep beam order, then candidate order.
         candidates.sort_by(|a, b| rank_key(b.cum_logprob).total_cmp(&rank_key(a.cum_logprob)));
         candidates.truncate(self.beam_width);
         self.live = candidates
@@ -630,7 +643,6 @@ impl TextLlm {
 #[cfg(test)]
 mod tests {
     use expect_test::expect;
-    use vllm_llm::TokenLogprob;
 
     use super::*;
 
@@ -863,15 +875,28 @@ mod tests {
     }
 
     #[test]
-    fn ties_keep_beam_then_candidate_order() {
+    fn ties_keep_beam_order_then_lower_token_id() {
         let mut search = search(3);
-        search.step(&[Some(position(&[(10, 0.0), (10, 0.0), (20, 0.0)]))]);
+        search.step(&[Some(position(&[(10, 0.0), (20, 0.0), (10, 0.0)]))]);
         search.step(&[
-            Some(position(&[(1, -1.0), (1, -1.0), (2, -1.0)])),
-            Some(position(&[(3, -1.0), (3, -1.0), (4, f32::NAN)])),
+            Some(position(&[(2, -1.0), (2, -1.0), (1, -1.0)])),
+            Some(position(&[(3, -1.0), (4, f32::NAN), (3, -1.0)])),
         ]);
         let live = search.live.iter().map(|beam| tokens(&search, beam)).collect::<Vec<_>>();
         assert_eq!(live, [vec![10, 1], vec![10, 2], vec![20, 3]]);
+    }
+
+    /// The engine's top-k may list equal logprobs in any order; a width-1
+    /// search still takes greedy decoding's token.
+    #[test]
+    fn width_one_breaks_ties_like_greedy_decoding() {
+        let mut search = search(1);
+        search.step(&[Some(position(&[
+            (323, -1.06),
+            (11401, -1.06),
+            (323, -1.06),
+        ]))]);
+        assert_eq!(tokens(&search, &search.live[0]), [323]);
     }
 
     /// A finished hypothesis that `beam_width` better ones outrank is dropped
