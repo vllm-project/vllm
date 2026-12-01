@@ -1,0 +1,14 @@
+model_name: "zai-org/GLM-5.3-Flash"
+accuracy_threshold: 0.92
+num_questions: 1319
+num_fewshot: 5
+startup_max_wait_seconds: 2400
+server_args: >-
+  --tensor-parallel-size 8
+  --max-model-len 8192
+  --tokenizer-mode glm5_next
+  --attention-backend ROCM_AITER_MLA_SPARSE
+  --limit-mm-per-prompt '{"image":0,"video":0}'
+env:
+  VLLM_ROCM_USE_AITER: "1"
+  VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA: "1"
