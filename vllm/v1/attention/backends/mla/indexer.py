@@ -425,6 +425,8 @@ class DeepseekV32IndexerPrefillChunkMetadata:
     token_start: int
     token_end: int
     num_reqs: int
+    # The batch index of the chunk's first request.
+    req_start: int = 0
     skip_kv_gather: bool = False
     local_cu_seq_lens: torch.Tensor | None = None
     local_total_seq_lens: int = 0
@@ -693,6 +695,12 @@ class DeepseekV32IndexerPrefillMetadata:
     # tokens, gathered compactly in the order their top-k is written: the
     # indices of those tokens.
     shardq_gather_indices: torch.Tensor | None = None
+    # The split behind shardq_gather_indices and the requests' query ranges
+    # over those tokens.
+    shardq_split: ShardQSplit | None = None
+    shardq_query_start_loc_cpu: torch.Tensor | None = None
+    # The tokens' rows on the device, uploaded by the first layer to exchange.
+    shardq_rows: torch.Tensor | None = None
 
 
 @dataclass(slots=True)
@@ -1027,6 +1035,10 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         layers = self.vllm_config.compilation_config.static_forward_context
         self.use_shardq = self.dcp_world_size == 1 and any(
             getattr(layers.get(name), "use_shardq", False) for name in self.layer_names
+        )
+        self.use_sp_shardq = all(
+            getattr(layers.get(name), "use_sp_shardq", False)
+            for name in self.layer_names
         )
         # KV compression (DeepseekV4). Default to 1 for no compression.
         self.compress_ratio = 1
@@ -1577,6 +1589,18 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         assert num_decodes + num_prefills == num_reqs
         assert num_decode_tokens + num_prefill_tokens == num_tokens
 
+        split = (
+            build_shardq_split(
+                common_attn_metadata, self.vllm_config, self.use_sp_shardq
+            )
+            if self.use_shardq
+            else None
+        )
+        if split is not None and split.sequence_parallel:
+            # Score local decode rows through the same causal prefill chunks.
+            num_decodes = num_decode_tokens = 0
+            num_prefills, num_prefill_tokens = num_reqs, num_tokens
+
         prefill_metadata = None
         if num_prefills > 0:
             compressed_seq_lens = (
@@ -1593,9 +1617,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 else seq_lens_cpu
             )
             positions = shardq_gather_indices = None
-            if self.use_shardq and (
-                split := build_shardq_split(common_attn_metadata, self.vllm_config)
-            ):
+            if split is not None:
                 # Tokens this builder counts as decodes stay in place there.
                 assert num_decode_tokens <= split.num_decode_tokens
                 # Every rank scores every decode token in place, then its own
@@ -1615,6 +1637,9 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                     - query_start_loc[token_to_req + 1]
                 )
                 query_start_loc = async_tensor_h2d(query_start_loc_cpu, self.device)
+                if split.sequence_parallel:
+                    # Q and head weights already arrive in the local row order.
+                    shardq_gather_indices = None
             prefill_query_lens_cpu = torch.diff(
                 query_start_loc_cpu[num_decodes : num_decodes + num_prefills + 1]
             )
@@ -1700,6 +1725,10 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                     else 0
                 ),
                 shardq_gather_indices=shardq_gather_indices,
+                shardq_split=split,
+                shardq_query_start_loc_cpu=query_start_loc_cpu
+                if split is not None
+                else None,
             )
 
         decode_metadata = None
@@ -2107,6 +2136,7 @@ def build_prefill_chunk_metadata(
         token_start=token_start,
         token_end=token_end,
         num_reqs=num_reqs,
+        req_start=start_idx,
         skip_kv_gather=skip_kv_gather,
         local_cu_seq_lens=local_cu_seq_lens,
         local_total_seq_lens=local_total_seq_lens,
