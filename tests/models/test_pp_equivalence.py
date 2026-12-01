@@ -82,6 +82,9 @@ MOE_ON_EVERY_STAGE: dict[str, dict[str, object]] = {
     "Lfm2MoeForCausalLM": {"num_dense_layers": 0},
     "Step3p5ForCausalLM": {"mlp_layer_types": ["sparse"] * max(NUM_LAYERS.values())},
 }
+REDUCED_WIDTH: dict[str, dict[str, object]] = {
+    "ErgoForCausalLM": {"hidden_size": 1024},
+}
 
 # Architectures whose layers read the KV cache of an earlier layer, which must be
 # on the same stage: the layer count and a `VLLM_PP_LAYER_PARTITION` that puts a
@@ -175,7 +178,11 @@ def _hf_overrides(hf_config, *, arch: str, info: _HfExamplesInfo, num_layers: in
     hf_config = dummy_hf_overrides(
         hf_config,
         model_arch=arch,
-        exist_overrides={**info.hf_overrides, **MOE_ON_EVERY_STAGE.get(arch, {})},
+        exist_overrides={
+            **info.hf_overrides,
+            **MOE_ON_EVERY_STAGE.get(arch, {}),
+            **REDUCED_WIDTH.get(arch, {}),
+        },
         num_hidden_layers=num_layers,
     )
     if arch not in hf_config.architectures:

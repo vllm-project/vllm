@@ -1014,6 +1014,23 @@ ERGO_STRICT_THINKING = (
 
 class ErgoForCausalLMConfig(VerifyAndUpdateConfig):
     @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        from vllm.distributed.utils import get_pp_indices
+
+        pp_size = vllm_config.parallel_config.pipeline_parallel_size
+        num_layers = vllm_config.model_config.hf_text_config.num_hidden_layers
+        if any(
+            start == end
+            for start, end in (
+                get_pp_indices(num_layers, rank, pp_size) for rank in range(pp_size)
+            )
+        ):
+            raise ValueError(
+                "Ergo needs at least one decoder layer on every pipeline stage; "
+                "adjust VLLM_PP_LAYER_PARTITION."
+            )
+
+    @staticmethod
     def verify_and_update_model_config(model_config: "ModelConfig") -> None:
         # Ergo is served with strict thinking; it reads the Ergo tokenizer.
         if model_config.skip_tokenizer_init or model_config.tokenizer_mode != "ergo":

@@ -14,7 +14,9 @@ from torch import nn
 
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
+from vllm.distributed import get_pp_group
 from vllm.distributed.eplb.eplb_state import EplbState
+from vllm.distributed.utils import get_pp_indices
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization.modelopt import ModelOptMxFp8Config
 from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4Config
@@ -27,6 +29,12 @@ from vllm.model_executor.models.interfaces import (
     EagleModelMixin,
     MixtureOfExperts,
     SupportsEagle3,
+    SupportsPP,
+)
+from vllm.model_executor.models.utils import (
+    PPMissingLayer,
+    is_pp_missing_parameter,
+    spec_decode_needs_target_embed,
 )
 from vllm.sequence import IntermediateTensors
 
@@ -34,7 +42,7 @@ from ..configs import ErgoConfig
 from .attention import ErgoAttention
 from .moe import ErgoMLP, ErgoMoE, non_expert_linear_quant_config
 from .norm import ErgoResidual, ErgoRMSNorm
-from .ops.norm import residual_norm
+from .ops.norm import residual_norm, residual_norm_input
 
 _EXPERT_SLAB_RE = re.compile(r"(.+\.feed_forward\.(up_proj|down_proj))\[(\d+):(\d+)\]")
 
@@ -121,64 +129,107 @@ class ErgoDecoderLayer(nn.Module):
         )
 
 
-@support_torch_compile(dynamic_arg_dims={"input_ids": 0, "positions": -1})
+@support_torch_compile(
+    dynamic_arg_dims={
+        "input_ids": 0,
+        "positions": -1,
+        "intermediate_tensors": 0,
+        "inputs_embeds": 0,
+    }
+)
 class ErgoModel(nn.Module, EagleModelMixin):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
         config: ErgoConfig = vllm_config.model_config.hf_config
         self.config = config
         self.dtype = vllm_config.model_config.dtype
-        self.start_layer = 0
-        self.end_layer = config.num_hidden_layers
-        self.embed_tokens = VocabParallelEmbedding(
-            config.vocab_size,
-            config.hidden_size,
-            params_dtype=torch.float32,
-            prefix=f"{prefix}.embed_tokens",
+        pp_group = get_pp_group()
+        if pp_group.is_first_rank or spec_decode_needs_target_embed(vllm_config):
+            self.embed_tokens = VocabParallelEmbedding(
+                config.vocab_size,
+                config.hidden_size,
+                params_dtype=torch.float32,
+                prefix=f"{prefix}.embed_tokens",
+            )
+        else:
+            self.embed_tokens = PPMissingLayer()
+        self.start_layer, self.end_layer = get_pp_indices(
+            config.num_hidden_layers, pp_group.rank_in_group, pp_group.world_size
         )
         self.layers = nn.ModuleList(
             ErgoDecoderLayer(
-                vllm_config,
-                layer_id,
-                prefix=f"{prefix}.layers.{layer_id}",
+                vllm_config, layer_id, prefix=f"{prefix}.layers.{layer_id}"
             )
+            if self.start_layer <= layer_id < self.end_layer
+            else PPMissingLayer()
             for layer_id in range(config.num_hidden_layers)
         )
-        self.norm = ErgoRMSNorm(config.hidden_size, config.rms_norm_eps)
+        if pp_group.is_last_rank:
+            self.norm = ErgoRMSNorm(config.hidden_size, config.rms_norm_eps)
+        else:
+            self.norm = PPMissingLayer()
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
+
+    def make_empty_intermediate_tensors(
+        self, batch_size: int, dtype: torch.dtype, device: torch.device
+    ) -> IntermediateTensors:
+        return IntermediateTensors(
+            {
+                "residual": torch.zeros(
+                    (batch_size, self.config.hidden_size),
+                    dtype=torch.float32,
+                    device=device,
+                )
+            }
+        )
 
     def forward(
         self,
         input_ids: torch.Tensor | None,
         positions: torch.Tensor,
+        intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
-    ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
-        if inputs_embeds is None:
-            assert input_ids is not None
-            inputs_embeds = self.embed_input_ids(input_ids)
-        residual = inputs_embeds.float()
-        hidden_states = self.layers[0].attention_norm(residual).to(self.dtype)
+    ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
+        if get_pp_group().is_first_rank:
+            if inputs_embeds is None:
+                assert input_ids is not None
+                inputs_embeds = self.embed_input_ids(input_ids)
+            residual = inputs_embeds.float()
+            hidden_states = self.layers[0].attention_norm(residual).to(self.dtype)
+        else:
+            assert intermediate_tensors is not None
+            residual = intermediate_tensors["residual"]
+            hidden_states = residual_norm_input(
+                residual,
+                self.layers[self.start_layer].attention_norm.weight,
+                self.config.rms_norm_eps,
+                self.dtype,
+            )
         aux_hidden_states: list[torch.Tensor] = []
-        for layer_id, layer in enumerate(self.layers):
+        for layer_id in range(self.start_layer, self.end_layer):
+            layer = self.layers[layer_id]
             # The aux state of layer i is the output of layer i - 1.
             if layer_id in self.aux_hidden_state_layers:
                 aux_hidden_states.append(residual.to(self.dtype))
-            next_norm = (
-                self.layers[layer_id + 1].attention_norm
-                if layer_id + 1 < len(self.layers)
-                else self.norm
-            )
+            if layer_id + 1 < self.end_layer:
+                next_norm = self.layers[layer_id + 1].attention_norm
+            elif get_pp_group().is_last_rank:
+                next_norm = self.norm
+            else:
+                next_norm = layer.attention_norm
             residual, hidden_states = layer(
                 positions, residual, hidden_states, next_norm
             )
+        if not get_pp_group().is_last_rank:
+            return IntermediateTensors({"residual": residual})
         if aux_hidden_states:
             return hidden_states, aux_hidden_states
         return hidden_states
 
 
-class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
+class ErgoForCausalLM(nn.Module, SupportsPP, SupportsEagle3, MixtureOfExperts):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
         config: ErgoConfig = vllm_config.model_config.hf_config
@@ -187,17 +238,26 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
             vllm_config.quant_config, (Mxfp4Config, ModelOptMxFp8Config)
         )
         self.model = ErgoModel(vllm_config=vllm_config, prefix=f"{prefix}model")
-        self.lm_head = ParallelLMHead(
-            config.vocab_size,
-            config.hidden_size,
-            prefix=f"{prefix}lm_head",
-        )
+        if get_pp_group().is_last_rank:
+            self.lm_head = ParallelLMHead(
+                config.vocab_size,
+                config.hidden_size,
+                prefix=f"{prefix}lm_head",
+            )
+        else:
+            self.lm_head = PPMissingLayer()
         self.logits_processor = LogitsProcessor(config.vocab_size)
+        self.make_empty_intermediate_tensors = (
+            self.model.make_empty_intermediate_tensors
+        )
 
         moe_ffns = [m for m in self.modules() if isinstance(m, ErgoMoE)]
         self.moe_layers = [m.experts for m in moe_ffns]
-        example = moe_ffns[0]
         self.num_moe_layers = len(moe_ffns)
+        self._initial_slots: list[tuple[int, int, int]] = []
+        if not moe_ffns:
+            return
+        example = moe_ffns[0]
         self.num_expert_groups = 1
         self.num_logical_experts = example.n_logical_experts
         self.num_physical_experts = example.n_physical_experts
@@ -236,8 +296,8 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
         positions: torch.Tensor,
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
-    ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
-        return self.model(input_ids, positions, inputs_embeds)
+    ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
+        return self.model(input_ids, positions, intermediate_tensors, inputs_embeds)
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         return self.logits_processor(self.lm_head, hidden_states)
@@ -248,6 +308,8 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
 
     def is_unused_checkpoint_weight(self, name: str) -> bool:
         """Expert slabs holding none of this rank's experts are never read."""
+        if is_pp_missing_parameter(_param_name(name), self):
+            return True
         slab = _EXPERT_SLAB_RE.fullmatch(name)
         if slab is None:
             return False
@@ -258,12 +320,9 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
         params = dict(self.named_parameters())
         loaded: set[str] = set()
         for checkpoint_name, weight in weights:
-            if checkpoint_name.startswith("output."):
-                name = "lm_head." + checkpoint_name.removeprefix("output.")
-            else:
-                name = "model." + checkpoint_name.replace(
-                    "tok_embeddings.", "embed_tokens.", 1
-                )
+            name = _param_name(checkpoint_name)
+            if is_pp_missing_parameter(name, self):
+                continue
             slab = _EXPERT_SLAB_RE.fullmatch(name)
             if slab is not None:
                 loaded |= self._load_experts(
@@ -359,6 +418,12 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
             )
             if name.endswith(param_name)
         }
+
+
+def _param_name(checkpoint_name: str) -> str:
+    if checkpoint_name.startswith("output."):
+        return "lm_head." + checkpoint_name.removeprefix("output.")
+    return "model." + checkpoint_name.replace("tok_embeddings.", "embed_tokens.", 1)
 
 
 def _expert_param_name(leaf: str, is_scale: bool) -> str:

@@ -51,6 +51,7 @@ steps:
   source_file_dependencies:
   - vllm/model_executor/model_loader/sharded_state_loader.py
   - vllm/model_executor/models/
+  - vllm/models/ergo/
   - vllm/v1/worker/gpu/model_states/default.py
   - vllm/v1/worker/gpu/pp_utils.py
   - tests/basic_correctness/
@@ -64,6 +65,7 @@ steps:
   - pytest models/multimodal -v -s -m 'distributed(num_gpus=2)' --ignore models/multimodal/generation/test_whisper.py
   - VLLM_WORKER_MULTIPROC_METHOD=spawn pytest models/multimodal/generation/test_whisper.py -v -s -m 'distributed(num_gpus=2)'
   - VLLM_TRITON_FORCE_FIRST_CONFIG=1 pytest -v -s models/test_pp_equivalence.py -m 'distributed(num_gpus=2)'
+  - VLLM_TRITON_FORCE_FIRST_CONFIG=1 pytest -v -s models/ergo/test_pp.py
   mirror:
     amd:
       automatic_shard: true
