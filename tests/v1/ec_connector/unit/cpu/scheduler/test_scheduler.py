@@ -4,6 +4,7 @@ import uuid
 
 import vllm.distributed.ec_transfer.ec_connector.cpu.scheduler as sched_mod
 from tests.v1.ec_connector.unit.utils import create_ec_vllm_config
+from vllm.config.ec_events import ECEventsConfig
 from vllm.config.ec_transfer import ECRole
 from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
     ECCPUWorkerMetadata,
@@ -12,6 +13,7 @@ from vllm.distributed.ec_transfer.ec_connector.cpu.ec_shared_region import (
     ECSharedRegion,
 )
 from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler import ECCPUScheduler
+from vllm.distributed.ec_transfer.ec_events import ECRemoved, ECStored
 
 _N = 16
 _BS = 64
@@ -66,6 +68,7 @@ def _make_scheduler(
     *,
     ec_role: ECRole = "ec_both",
     tensor_parallel_size=1,
+    ec_events_config: ECEventsConfig | None = None,
 ) -> ECCPUScheduler:
     region = ECSharedRegion(
         engine_id=str(uuid.uuid4()),
@@ -78,6 +81,7 @@ def _make_scheduler(
         create_ec_vllm_config(
             ec_role=ec_role,
             tensor_parallel_size=tensor_parallel_size,
+            ec_events_config=ec_events_config,
         )
     )
 
@@ -168,6 +172,34 @@ def test_cpu_region_fifo_eviction(monkeypatch):
     s.build_connector_meta(scheduler_output=None)
     assert s.has_cache_item("A") is False  # evicted
     assert s.has_cache_item("B") is True
+
+
+def test_events_follow_save_completion_and_eviction(monkeypatch):
+    s = _make_scheduler(
+        monkeypatch,
+        num_blocks=1,
+        ec_events_config=ECEventsConfig(enable_ec_cache_events=True),
+    )
+    s.update_state_after_alloc(_Request([_Feature("A", length=1)]), 0)
+    s.build_connector_meta(scheduler_output=None)
+    # The save is not loadable until the worker confirms the copy.
+    assert s.take_events() == []
+    s.update_connector_output(_WorkerOutput(saves=["A"]))
+    assert s.take_events() == [ECStored(["A"], "CPU")]
+
+    s.update_state_after_alloc(_Request([_Feature("B", length=1)]), 0)
+    s.build_connector_meta(scheduler_output=None)
+    assert s.take_events() == [ECRemoved(["A"], "CPU")]
+    s.shutdown()
+
+
+def test_events_disabled_without_config(monkeypatch):
+    s = _make_scheduler(monkeypatch, num_blocks=1)
+    s.update_state_after_alloc(_Request([_Feature("A", length=1)]), 0)
+    s.build_connector_meta(scheduler_output=None)
+    s.update_connector_output(_WorkerOutput(saves=["A"]))
+    assert s.take_events() == []
+    s.shutdown()
 
 
 def test_multiple_mm_items_per_request(monkeypatch):

@@ -119,6 +119,10 @@ medium)` and `AllECCleared()`, delivered in an `ECEventBatch`. The GPUs of the
 scheduler's own encoder cache report `medium="GPU"`; a connector that offloads
 encoder outputs adds its own events through `ECConnectorBase.take_events()`.
 Local GPU cache events are published even when no EC connector is configured.
+`ECCPUConnector` reports its CPU region with `medium="CPU"`: `ECStored` once
+an offloaded or fetched output can be loaded, and `ECRemoved` when it is
+evicted. Resetting the encoder cache does not clear this region, so its entries
+stay valid after `AllECCleared`.
 
 Events are off by default and use the `null` publisher when disabled. Subscribe
 the same way as for KV events, decoding `ECEventBatch` from
