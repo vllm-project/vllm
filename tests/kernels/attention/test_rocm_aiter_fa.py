@@ -1446,11 +1446,12 @@ def test_aiter_fa_metadata_build_does_not_sync(sliding_window, num_speculative_t
     common.seq_lens_cpu_upper_bound[0] += 100
 
     # Fails the test if build() blocks the CPU waiting on queued GPU work.
+    previous_sync_debug_mode = torch.cuda.get_sync_debug_mode()
     torch.cuda.set_sync_debug_mode("error")
     try:
         metadata = builder.build(0, common)
     finally:
-        torch.cuda.set_sync_debug_mode("default")
+        torch.cuda.set_sync_debug_mode(previous_sync_debug_mode)
 
     assert (metadata.num_decodes, metadata.num_extends, metadata.num_prefills) == (
         1,

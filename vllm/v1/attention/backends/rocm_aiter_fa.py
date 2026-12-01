@@ -814,9 +814,8 @@ class AiterFlashAttentionMetadataBuilder(
 
         query_start_loc_cpu = common_attn_metadata.query_start_loc_cpu
 
-        # Exact for prefill and extend rows, the only rows read from it here.
-        # Async speculative rows overshoot but are always decodes:
-        # supports_spec_as_decode keeps the threshold >= max_decode_query_len.
+        # Async speculative rows are always decodes (supports_spec_as_decode),
+        # so the bound is exact for the prefill and extend rows read here.
         seq_lens = (
             common_attn_metadata.seq_lens_cpu_upper_bound
             if num_prefills > 0 or num_extends > 0
