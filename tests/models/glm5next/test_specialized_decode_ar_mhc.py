@@ -6,17 +6,22 @@ all-gather and the stock PyTorch reference of mHC post, pre and RMSNorm."""
 import pytest
 import torch
 
-from vllm.distributed.parallel_state import get_tp_group
+from vllm.distributed.parallel_state import get_tensor_model_parallel_rank, get_tp_group
 from vllm.model_executor.kernels.mhc.torch import mhc_post_torch, mhc_pre_torch
 from vllm.model_executor.layers.fused_moe.moe_output import (
     MoEOutput,
     UnfinalizedMoEOutput,
 )
+from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
+from vllm.model_executor.model_loader import register_model_loader
+from vllm.model_executor.model_loader.dummy_loader import DummyModelLoader
+from vllm.model_executor.model_loader.weight_utils import initialize_single_dummy_weight
 from vllm.platforms import current_platform
 
 from .tp4 import TP, run_tp4
 
 HIDDEN, HC, SINKHORN, EPS, TOP_K = 4096, 4, 20, 1e-6, 8
+HOPPER_LOAD_FORMAT = "glm5next_hopper_dummy"
 
 
 def _reference(peers, i):
@@ -194,6 +199,22 @@ def test_all_reduce_mhc_boundary_matches_reference():
     run_tp4(_boundary)
 
 
+@register_model_loader(HOPPER_LOAD_FORMAT)
+class _HopperDummyModelLoader(DummyModelLoader):
+    def load_weights(self, model, model_config) -> None:
+        super().load_weights(model, model_config)
+        # Identical dummy LM-head shards give each score four copies in the
+        # global vocabulary, crowding distinct candidates out of the top five.
+        seed = 1234 + get_tensor_model_parallel_rank()
+        for layer in model.modules():
+            if isinstance(layer, ParallelLMHead):
+                initialize_single_dummy_weight(layer.weight, seed=seed)
+
+
+class _HopperLoaderInWorkers:
+    """Import this module in workers to register the test loader."""
+
+
 @pytest.fixture
 def hopper_model_config(tmp_path):
     from transformers import Glm5NextConfig, Glm5NextTextConfig
@@ -342,7 +363,8 @@ def test_hopper_default_preserves_generation(
     for backend in ("stock", "auto"):
         with vllm_runner(
             hopper_model_config,
-            load_format="dummy",
+            load_format=HOPPER_LOAD_FORMAT,
+            worker_extension_cls=f"{__name__}._HopperLoaderInWorkers",
             skip_tokenizer_init=True,
             tensor_parallel_size=TP,
             block_size=64,
