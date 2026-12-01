@@ -197,32 +197,73 @@ mod tests {
 
     #[test]
     fn matches_opencv_float32_area_reference() {
-        let reference: serde_json::Value =
-            serde_json::from_str(include_str!("fixtures/resize.json")).unwrap();
-        for case in reference["cases"].as_array().unwrap() {
-            let dim = |key: &str, index: usize| case[key][index].as_u64().unwrap() as usize;
-            let (sh, sw, h, w) = (
-                dim("source", 0),
-                dim("source", 1),
-                dim("target", 0),
-                dim("target", 1),
-            );
-            let input = (0..sh * sw * 3)
-                .map(|index| ((index * 37 + 19) % 256) as f32 / 255.0)
+        // OpenCV 5.1.0 INTER_AREA; RGB input is (index * 37 + 19) % 256 / 255 in FP32.
+        // Cover fractional/integer downsampling, upsampling, mixed axes, singleton axes,
+        // and identity with full, small reference outputs.
+        #[rustfmt::skip]
+        let cases: &[(usize, usize, usize, usize, &[f32])] = &[
+            (3, 5, 2, 3, &[
+                0.30483663, 0.44993466, 0.5950327, 0.5997386, 0.343268, 0.48836607,
+                0.69385624, 0.63816994, 0.38169938, 0.5296732, 0.6747713, 0.5521569,
+                0.42300656, 0.5681046, 0.44549024, 0.51712424, 0.46143794, 0.3388236,
+            ]),
+            (4, 4, 2, 2, &[
+                0.40980393, 0.55490196, 0.4490196, 0.527451, 0.42156866, 0.56666666,
+                0.6294118, 0.5235294, 0.41764706, 0.49607843, 0.64117646, 0.5352941,
+            ]),
+            (2, 2, 3, 3, &[
+                0.07450981, 0.21960784, 0.3647059, 0.29215688, 0.4372549, 0.58235294,
+                0.50980395, 0.654902, 0.8, 0.50980395, 0.15294118, 0.29803923,
+                0.4764706, 0.37058824, 0.5156863, 0.4431373, 0.5882353, 0.73333335,
+                0.94509804, 0.08627451, 0.23137255, 0.6607843, 0.30392158, 0.4490196,
+                0.3764706, 0.52156866, 0.6666667,
+            ]),
+            (3, 2, 2, 3, &[
+                0.3647059, 0.17516339, 0.32026142, 0.41503268, 0.39281046, 0.5379085,
+                0.46535948, 0.61045754, 0.75555557, 0.85620916, 0.6666667, 0.14248367,
+                0.5718954, 0.5496732, 0.36013073, 0.2875817, 0.43267974, 0.5777778,
+            ]),
+            (1, 2, 2, 3, &[
+                0.07450981, 0.21960784, 0.3647059, 0.29215688, 0.4372549, 0.58235294,
+                0.50980395, 0.654902, 0.8, 0.07450981, 0.21960784, 0.3647059,
+                0.29215688, 0.4372549, 0.58235294, 0.50980395, 0.654902, 0.8,
+            ]),
+            (2, 1, 3, 2, &[
+                0.07450981, 0.21960784, 0.3647059, 0.07450981, 0.21960784, 0.3647059,
+                0.29215688, 0.4372549, 0.58235294, 0.29215688, 0.4372549, 0.58235294,
+                0.50980395, 0.654902, 0.8, 0.50980395, 0.654902, 0.8,
+            ]),
+            (2, 2, 2, 2, &[
+                0.07450981, 0.21960784, 0.3647059, 0.50980395, 0.654902, 0.8,
+                0.94509804, 0.08627451, 0.23137255, 0.3764706, 0.52156866, 0.6666667,
+            ]),
+        ];
+        for &(sh, sw, h, w, expected) in cases {
+            let bytes = (0..sh * sw * 3)
+                .map(|index| ((index * 37 + 19) % 256) as u8)
                 .collect::<Vec<_>>();
-            let actual = area(&input, sh, sw, h, w);
-            let expected = case["expected"].as_array().unwrap();
+            let input = bytes.iter().map(|&value| value as f32 / 255.0).collect::<Vec<_>>();
+            let actual = area_rgb(&bytes, sh, sw, h, w, Some(255.0));
+            assert_eq!(actual, area(&input, sh, sw, h, w));
             assert_eq!(actual.len(), expected.len());
             let max_error = actual
                 .iter()
                 .zip(expected)
-                .map(|(a, b)| (a - b.as_f64().unwrap() as f32).abs())
+                .map(|(actual, expected)| (actual - expected).abs())
                 .fold(0.0_f32, f32::max);
             assert!(
                 max_error < 4e-7,
                 "{sh}x{sw} -> {h}x{w}: max error {max_error}"
             );
         }
+
+        // Round the emulated-area weight to FP32 before extracting its fraction.
+        // At this boundary, retaining FP64 would select the next source pixel.
+        let input = (0..14 * 3)
+            .map(|index| ((index * 37 + 19) % 256) as f32 / 255.0)
+            .collect::<Vec<_>>();
+        let actual = area(&input, 14, 1, 58, 1);
+        assert_eq!(&actual[29 * 3..30 * 3], &[0.6784314, 0.8235294, 0.96862745]);
     }
 
     #[test]
