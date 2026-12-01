@@ -3352,7 +3352,9 @@ class Scheduler(SchedulerInterface):
             if self.ec_connector is not None:
                 self.ec_connector.on_new_request(request)
 
-    def _effective_long_prefill_threshold(self, num_eligible_reqs: int) -> int:
+    def _effective_long_prefill_threshold(self, num_requests: int) -> int:
+        # Sessions awaiting client input retain a worker slot, not a token share.
+        num_eligible_reqs = num_requests - self.num_waiting_for_streaming_input
         scheduler_config = self.scheduler_config
         if not scheduler_config.enable_chunked_prefill or num_eligible_reqs <= 1:
             return 0
