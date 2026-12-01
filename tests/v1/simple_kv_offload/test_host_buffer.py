@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import gc
 import mmap
 import sys
 
@@ -84,3 +85,24 @@ def test_transparent_hugepages_is_explicit(thp, monkeypatch):
     monkeypatch.setenv("THP_MEM_ALLOC_ENABLE", "0" if thp else "1")
     buf = alloc_host_buffer(4 << 20, transparent_hugepages=thp)
     assert _thp_eligible(buf.data_ptr()) == thp
+
+
+def test_on_release_runs_once_while_still_mapped():
+    calls = []
+
+    def on_release(address):
+        with open("/proc/self/maps") as f:
+            mapped = any(
+                int(lo, 16) <= address < int(hi, 16)
+                for lo, hi in (line.split()[0].split("-") for line in f)
+            )
+        calls.append((address, mapped))
+
+    buf = alloc_host_buffer(mmap.PAGESIZE, on_release=on_release)
+    address = buf.data_ptr()
+    view = buf[:8]
+    del buf
+    assert calls == []  # the view still holds the mapping
+    del view
+    gc.collect()
+    assert calls == [(address, True)]
