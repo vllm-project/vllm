@@ -10,7 +10,7 @@ use llm_multimodal::{ImageFrame, Modality, PreprocessedEncoderInputs, VisionPrep
 use vllm_engine_core_client::protocol::dtype::ModelDtype;
 
 use super::timing::MM_STAGE_TARGET;
-use super::{MmModality, MultimodalModelInfo, PreparedMedia, VisionModalitySupport, item};
+use super::{MmModality, MultimodalModelInfo, PreparedMedia, item};
 use crate::error::{Result, bail_multimodal, multimodal};
 
 /// Forward-kwargs name of the primary image encoder input.
@@ -36,7 +36,16 @@ impl MultimodalModelInfo {
             .image
             .as_ref()
             .ok_or_else(|| self.unsupported_modality(MmModality::Image))?;
-        let preprocessed = self.preprocess_images(support, &frames, preprocessing_context).await?;
+        let processor = match &support.processor {
+            super::VisionProcessor::Standard(processor) => processor,
+            super::VisionProcessor::NemotronShortcut(processor) => {
+                return processor
+                    .prepare_images(frames, uuids, &self.context, support, model_dtype)
+                    .await;
+            }
+        };
+        let preprocessed =
+            self.preprocess_images(processor, &frames, preprocessing_context).await?;
         let replacements = support.spec.prompt_replacements_for(&self.context, &preprocessed)?;
         if replacements.len() != frames.len() {
             bail_multimodal!(
@@ -65,11 +74,11 @@ impl MultimodalModelInfo {
     /// conversion.
     async fn preprocess_images(
         &self,
-        support: &VisionModalitySupport,
+        processor: &Arc<dyn llm_multimodal::VisionPreProcessor>,
         image_frames: &[Arc<ImageFrame>],
         preprocessing_context: VisionPreprocessingContext,
     ) -> Result<PreprocessedEncoderInputs> {
-        let processor = Arc::clone(&support.processor);
+        let processor = Arc::clone(processor);
         let images = image_frames
             .iter()
             .map(|frame| frame.image().cloned())

@@ -52,6 +52,7 @@ mod video;
 
 use self::expand::expand_prompt_token_ids;
 pub use self::input::MultimodalInput;
+use self::models::nemotron_shortcut;
 use self::timing::MM_STAGE_TARGET;
 pub use self::timing::{mm_request_span, mm_timing_layer};
 
@@ -152,9 +153,14 @@ impl MultimodalModelContext {
         model_spec: &'static dyn ModelProcessorSpec,
         preprocessor_config: &PreProcessorConfig,
         modality: Modality,
-    ) -> Result<Option<Arc<dyn VisionPreProcessor>>> {
+    ) -> Result<Option<VisionProcessor>> {
+        if nemotron_shortcut::SPEC.matches(&self.metadata()) {
+            return Ok(Some(VisionProcessor::NemotronShortcut(Arc::new(
+                nemotron_shortcut::Processor::new(&self.config, preprocessor_config)?,
+            ))));
+        }
         match model_spec.vision_processor(&self.config, preprocessor_config, modality) {
-            Ok(processor) => Ok(Some(Arc::from(processor))),
+            Ok(processor) => Ok(Some(VisionProcessor::Standard(Arc::from(processor)))),
             Err(ModelRegistryError::UnsupportedModality { .. }) => Ok(None),
             Err(error) => Err(error.into()),
         }
@@ -295,10 +301,17 @@ struct VisionModalitySupport {
     placeholder: ResolvedPlaceholder,
     /// Built by the spec with this modality's preprocessor config resolved
     /// into it; reused across requests.
-    processor: Arc<dyn VisionPreProcessor>,
+    processor: VisionProcessor,
     /// The modality's preprocessor config, consulted per request by the
     /// video sampling policy and media-aware prompt replacements.
     config: PreProcessorConfig,
+}
+
+/// Nemotron Shortcut needs ragged CHW tensors and a list of frame tensors per video.
+#[derive(Clone)]
+enum VisionProcessor {
+    Standard(Arc<dyn VisionPreProcessor>),
+    NemotronShortcut(Arc<nemotron_shortcut::Processor>),
 }
 
 /// Model-owned audio preprocessor plus the resolved model contract for its output.
@@ -464,7 +477,7 @@ impl MultimodalModelInfo {
         limit_mm_per_prompt: MmLimitPerPrompt,
         mm_processor_kwargs: &HashMap<String, serde_json::Value>,
     ) -> Result<Option<Self>> {
-        let config = match files.config {
+        let mut config = match files.config {
             Some(path) => {
                 let text = fs::read_to_string(path)
                     .map_err(|error| multimodal!("failed to read config.json: {error}"))?;
@@ -496,6 +509,17 @@ impl MultimodalModelInfo {
         let preprocessor_config = image_config.unwrap_or_default();
         let video_preprocessor_config = video_config.unwrap_or_else(|| preprocessor_config.clone());
         let audio_preprocessor_config = audio_config.unwrap_or_else(|| preprocessor_config.clone());
+
+        if config.get("model_type").and_then(Value::as_str) == Some("nemotron4") {
+            let tokenizer_config =
+                files.config.and_then(|p| p.parent()).map(|p| p.join("tokenizer_config.json"));
+            nemotron_shortcut::resolve_media_tokens(
+                &mut config,
+                files.processor_config,
+                tokenizer_config.as_deref(),
+                tokenizer.as_ref(),
+            )?;
+        }
 
         let context = MultimodalModelContext {
             model_id,
@@ -1248,7 +1272,9 @@ impl MultimodalModelInfo {
         // (`rgba_background_color`), except for a processor that handles the
         // alpha channel itself (Kimi-K3, whose Python renderer keeps it).
         let transparency = match &self.image {
-            Some(image) if image.processor.keeps_alpha() => TransparencyPolicy::KeepAlpha,
+            Some(image) if matches!(&image.processor, VisionProcessor::Standard(p) if p.keeps_alpha()) => {
+                TransparencyPolicy::KeepAlpha
+            }
             _ => TransparencyPolicy::CompositeOverWhite,
         };
         let mut tracker = AsyncMultiModalTracker::new(Arc::clone(&self.media_connector))
@@ -2335,7 +2361,10 @@ mod tests {
         // structural tokens only appear inside the replacement sequence.
         assert_eq!(image.placeholder.marker_token_ids, vec![STEP3_IM_PATCH_ID]);
         assert_eq!(image.placeholder.embed_token_id, STEP3_IM_PATCH_ID);
-        assert_eq!(image.processor.model_name(), "step3_vl");
+        let VisionProcessor::Standard(processor) = &image.processor else {
+            panic!("expected the standard Step3 processor")
+        };
+        assert_eq!(processor.model_name(), "step3_vl");
     }
 
     #[test]

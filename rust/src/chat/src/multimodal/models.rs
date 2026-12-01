@@ -20,11 +20,13 @@ use super::MmModality;
 mod hy_v4_vl;
 mod inkling2;
 mod muse_spark;
+pub(super) mod nemotron_shortcut;
 mod step3_vl;
 
 /// Specs for models that `llm-multimodal` does not have yet, one model per
 /// submodule.
 static SPECS: &[&dyn ModelProcessorSpec] = &[
+    &nemotron_shortcut::SPEC,
     &step3_vl::Step3VLVisionSpec, // Step3-VL, Step5-VL
     &muse_spark::MuseSparkSpec,   // MuseSpark (image + video + audio)
     &hy_v4_vl::Hy4VLSpec,         // HY4-VL (image + video)
@@ -44,6 +46,7 @@ const MODEL_TYPE_ALIASES: &[(&str, &str)] = &[
 /// Keyed by the checkpoint's `model_type` rather than the resolved spec, which
 /// may also match a model by its path.
 const DEFAULT_ITEM_LIMITS: &[(&str, MmModality, usize)] = &[
+    ("nemotron4", MmModality::Video, 1),
     // Python's `Qwen3VLProcessingInfo` and the subclasses served by the
     // `qwen3_vl` spec.
     ("qwen3_vl", MmModality::Video, 32),
