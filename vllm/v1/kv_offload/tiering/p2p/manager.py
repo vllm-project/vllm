@@ -30,7 +30,6 @@ from vllm.v1.kv_offload.config import OffloadAccessMode
 from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.tiering.base import (
     JobResult,
-    SecondaryTierManager,
     SecondaryTierRequestContext,
     TransferJob,
 )
@@ -231,7 +230,7 @@ class _UnboundStoreBatch:
     submitted_at: float = field(default_factory=time.monotonic)
 
 
-class P2PSecondaryTierManager(DeferredPrimaryRegionSetup, SecondaryTierManager):
+class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
     """Secondary tier for P2P KV cache sharing.
 
     A single P2PSession per remote peer handles both client-role (loading
@@ -401,7 +400,7 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup, SecondaryTierManager):
                 self._control.close()
                 raise
 
-        self._init_region(init_data, defer=offloading_spec.async_init)
+        self._init_region(init_data)
 
         self._sessions: dict[str, P2PSession] = {}
         # peer_id → (backoff, retry_at); see _schedule_reconnect_backoff.
@@ -505,8 +504,9 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup, SecondaryTierManager):
         Requests without a `remote_decoder` opt out of cascades of newly
         stored primary chunks, since there is no destination to receive them.
         """
-        if not self._admit_request(req_context):
-            return SecondaryTierRequestContext(receives_stores=False)
+        context = super().on_new_request(req_context)
+        if not context.receives_stores:
+            return context
         _annotate_req_context(req_context)
         source = req_context.get_state(P2PSourceInfo)
         if source is not None:
@@ -760,6 +760,8 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup, SecondaryTierManager):
         the session and the reap's close() sets the event, so every event
         is set on return.
         """
+        if not self.is_ready():
+            return
         start = time.monotonic()
         self._reap_unbound_stores(force=True)
         self._kv_to_session.clear()
@@ -1294,7 +1296,7 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup, SecondaryTierManager):
 
     @override
     def shutdown(self) -> None:
-        self._finish_background_init()
+        super().shutdown()
         if not self.is_ready():
             self._control.close()
             return

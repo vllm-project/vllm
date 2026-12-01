@@ -9,24 +9,28 @@ from typing import ClassVar
 
 from vllm.logger import init_logger
 from vllm.v1.kv_offload.base import ReqContext
-from vllm.v1.kv_offload.tiering.base import SecondaryTierRequestContext
+from vllm.v1.kv_offload.tiering.base import (
+    SecondaryTierManager,
+    SecondaryTierRequestContext,
+)
 
 logger = init_logger(__name__)
 
+_REGISTRATION_JOIN_TIMEOUT_S = 5.0
 
-class DeferredPrimaryRegionSetup:
+
+class DeferredPrimaryRegionSetup(SecondaryTierManager):
     """Register primary memory after worker setup and admit requests once ready."""
 
     supports_async_init: ClassVar[bool] = True
-    tier_type: str
     _ready = True
     _init_lock: threading.Lock | None = None
     _init_thread: threading.Thread | None = None
     _pending_init: Callable[[], None] | None = None
     _skipped_requests: set[str] | None = None
 
-    def _init_region(self, initialize: Callable[[], None], *, defer: bool) -> None:
-        if not defer:
+    def _init_region(self, initialize: Callable[[], None]) -> None:
+        if not self._offloading_spec.async_init:
             initialize()
             return
         self._ready = False
@@ -69,16 +73,11 @@ class DeferredPrimaryRegionSetup:
         return self._ready
 
     def on_new_request(self, req_context: ReqContext) -> SecondaryTierRequestContext:
-        return SecondaryTierRequestContext(
-            receives_stores=self._admit_request(req_context)
-        )
-
-    def _admit_request(self, req_context: ReqContext) -> bool:
         if self._ready:
-            return True
+            return super().on_new_request(req_context)
         assert self._skipped_requests is not None
         self._skipped_requests.add(req_context.req_id)
-        return False
+        return SecondaryTierRequestContext(receives_stores=False)
 
     def _request_is_ready(self, req_context: ReqContext) -> bool:
         return self._ready and (
@@ -100,5 +99,14 @@ class DeferredPrimaryRegionSetup:
         with self._init_lock:
             self._pending_init = None
             if self._init_thread is not None:
-                self._init_thread.join()
+                self._init_thread.join(timeout=_REGISTRATION_JOIN_TIMEOUT_S)
+                if self._init_thread.is_alive():
+                    raise TimeoutError(
+                        f"{self.tier_type} tier memory registration is still running "
+                        f"after {_REGISTRATION_JOIN_TIMEOUT_S}s"
+                    )
                 self._init_thread = None
+
+    def shutdown(self) -> None:
+        self._finish_background_init()
+        super().shutdown()

@@ -126,6 +126,11 @@ including lookups and stores that arrive after it becomes ready. In async mode a
 and the engine can continue using the remaining tiers. Configurations that include
 KVCR or a custom tier without `supports_async_init` use synchronous setup.
 
+During shutdown, a P2P or object storage tier waits up to 5 seconds for an
+active memory registration to finish. If registration is still running,
+shutdown raises `TimeoutError` and keeps the CPU memory mapped. Shutdown can
+be retried after registration finishes.
+
 `async_init_pin_pace` controls the pause between background pin calls (default
 `2.0`, as a multiple of each call's duration). Preparing memory later does not
 reduce its eventual RAM requirement: an insufficient container memory limit can

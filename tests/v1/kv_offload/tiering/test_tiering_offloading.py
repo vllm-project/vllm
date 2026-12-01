@@ -284,6 +284,43 @@ def test_shutdown_before_workers_ready_cancels_registration(
     assert region.mmap_obj is None
 
 
+def test_shutdown_preserves_primary_until_registration_finishes(
+    deferred_tiering_manager, monkeypatch
+):
+    create, primary, spec, region = deferred_tiering_manager
+    started = threading.Event()
+    release = threading.Event()
+    register = MockNixlAgent._register_memory
+
+    def register_after_release(agent, *args, **kwargs):
+        started.set()
+        assert release.wait(10)
+        return register(agent, *args, **kwargs)
+
+    monkeypatch.setattr(MockNixlAgent, "_register_memory", register_after_release)
+    tier, _ = _make_tier(
+        offloading_spec=spec, primary_kv_view=primary.get_kv_memoryview()
+    )
+    manager = create(tier)
+    with manager.lock:
+        manager.on_workers_ready()
+    try:
+        assert started.wait(5)
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                "vllm.v1.kv_offload.tiering.deferred_setup._REGISTRATION_JOIN_TIMEOUT_S",
+                0,
+            )
+            for _ in range(2):
+                with pytest.raises(TimeoutError, match="registration"):
+                    manager.shutdown()
+                assert region.mmap_obj is not None
+    finally:
+        release.set()
+    manager.shutdown()
+    assert region.mmap_obj is None
+
+
 def to_keys(int_ids: Iterable[int]) -> list[OffloadKey]:
     return [make_offload_key(str(i).encode(), 0) for i in int_ids]
 

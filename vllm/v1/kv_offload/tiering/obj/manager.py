@@ -28,7 +28,6 @@ from vllm.v1.kv_offload.tiering.base import (
     JobId,
     JobResult,
     ScheduleEndContext,
-    SecondaryTierManager,
     TransferJob,
 )
 from vllm.v1.kv_offload.tiering.deferred_setup import DeferredPrimaryRegionSetup
@@ -122,7 +121,7 @@ class ObjAsyncLookupManager(AsyncLookupManager):
         return (r is not None for r in results)
 
 
-class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup, SecondaryTierManager):
+class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
     """Secondary tier that offloads KV cache blocks to an S3-compatible store.
 
     Handles CPU DRAM <-> S3 transfers only. GPU <-> CPU is managed by the
@@ -210,9 +209,7 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup, SecondaryTierM
         self._next_obj_dev_id: int = 1  # dev_id=0 is reserved for _exists() probes
 
         self._dram_prepped_handle: nixl_prepped_dlist_handle | None = None
-        self._init_region(
-            self._register_primary_region, defer=offloading_spec.async_init
-        )
+        self._init_region(self._register_primary_region)
 
     def _register_primary_region(self) -> None:
         self._probe_connectivity()
@@ -500,7 +497,7 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup, SecondaryTierM
             time.sleep(0.001)
 
     def shutdown(self) -> None:
-        self._finish_background_init()
+        super().shutdown()
         if not self.is_ready():
             return
         self._lookup_manager.shutdown()
