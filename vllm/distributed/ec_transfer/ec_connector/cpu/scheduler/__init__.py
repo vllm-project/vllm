@@ -716,6 +716,12 @@ class ECCPUScheduler:
             logger.debug("EC consumer: mm_hash=%s unpinned after load", mm_hash)
 
     def take_events(self) -> list["ECCacheEvent"]:
+        # TODO: CPU events have no reset epoch, unlike GPU events. Because
+        # `reset()` does not clear the CPU region yet, `reset_encoder_cache`
+        # publishes events queued before the reset after `AllECCleared`, and a
+        # save in flight across the reset still reports `ECStored` when it
+        # lands. Both advertise a pre-reset embedding as live; fix with the
+        # reset follow-up.
         return self._cache.take_events()
 
     def has_pending_push_work(self) -> bool:
