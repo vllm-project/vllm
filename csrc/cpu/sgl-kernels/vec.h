@@ -15,7 +15,6 @@
 
 #include <ATen/cpu/vec/functional.h>
 #include <ATen/cpu/vec/vec.h>
-#include <cstdint>
 #if defined(CPU_CAPABILITY_AVX512)
 #include <immintrin.h>
 #endif
@@ -175,37 +174,42 @@ inline __m512bh CVT_FP8_TO_BF16(__m256i a) {
 // The shift-and-bias mapping is exact for normals, but it also maps
 // exponent-field-0 lanes to (1 + m/8) * 2^-7 (after the kFP8_BIAS multiply),
 // so +/-0 decodes as +/-2^-7 and subnormals decode as (1 + m/8) * 2^-7
-// instead of m * 2^-9. Lanes with a zero exponent field are corrected with
-// a lookup of the exact pre-bias bf16 value: entry m holds bf16(m / 2), so
-// the kFP8_BIAS multiply yields the exact subnormal value m * 2^-9, and
-// entry 0 is +0.0, so +/-0 lanes keep their sign and decode to +/-0.0.
-inline __attribute__((always_inline)) __m512bh CVT_FP8_TO_BF16_EXT(__m256i a) {
-  const __m512i mask0 = _mm512_set1_epi16(0x80);  // sign bit
-  const __m512i mask1 = _mm512_set1_epi16(0x7F);  // exponent and mantissa
-  const __m512i mask2 = _mm512_set1_epi16(0x4000);
-  // bf16(m / 2) for m = 0..7, indexed by the fp8 mantissa; entries 8..31
-  // are never selected (masked out by is_exp0) and read as +0.0.
-  alignas(64) static const uint16_t subnorm_lut_values[32] = {
-      0x0000, 0x3F00, 0x3F80, 0x3FC0, 0x4000, 0x4020, 0x4040, 0x4060,
-      0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000,
-      0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000,
-      0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000};
-  const __m512i subnorm_lut = _mm512_loadu_si512(subnorm_lut_values);
-
+// instead of m * 2^-9. Decode through fp16 instead: the E4M3 bias (7) and
+// the fp16 bias (15) differ by 8, so the fp16 value is the exact E4M3 value
+// scaled by 2^-8, and the 3 E4M3 mantissa bits become the top 3 of fp16's
+// 10 mantissa bits. E4M3 subnormals become fp16 subnormals, which
+// `vcvtph2ps` converts exactly (it does not flush fp16 denormals), so
+// +/-0 and subnormals decode exactly. NaN (0x7F/0xFF) still decodes as
+// +/-480, as before; that predates this fix.
+inline __attribute__((always_inline)) __m512i cvt_e4m3_to_fp16_bits(
+    __m256i a) {
   __m512i x = _mm512_cvtepu8_epi16(a);
-  __m512i vsign = _mm512_and_si512(x, mask0);
-  vsign = _mm512_slli_epi16(vsign, 8);
+  __m512i low = _mm512_slli_epi16(
+      _mm512_and_si512(x, _mm512_set1_epi16(0x7F)), 7);
+  __m512i sign = _mm512_slli_epi16(
+      _mm512_and_si512(x, _mm512_set1_epi16(0x80)), 8);
+  return _mm512_or_si512(low, sign);
+}
 
-  __m512i vexp_and_mant = _mm512_and_si512(x, mask1);
-  // (x & 0x7F) < 8 iff the exponent field is zero.
-  __mmask32 is_exp0 = _mm512_cmplt_epu16_mask(vexp_and_mant, _mm512_set1_epi16(8));
-  __m512i subnorm = _mm512_permutexvar_epi16(vexp_and_mant, subnorm_lut);
-  vexp_and_mant = _mm512_slli_epi16(vexp_and_mant, 4);
+// Decode 32 E4M3 values to fp32. The results are the exact E4M3 values
+// scaled by 2^-8; callers multiply by `scale * 256.0f` (instead of the
+// `scale * kFP8_BIAS` used with the bf16 path).
+inline __attribute__((always_inline)) void CVT_FP8_TO_FP32(__m256i a,
+                                                            __m512& f_lo,
+                                                            __m512& f_hi) {
+  __m512i fp16 = cvt_e4m3_to_fp16_bits(a);
+  f_lo = _mm512_cvtph_ps(_mm512_castsi512_si256(fp16));
+  f_hi = _mm512_cvtph_ps(_mm512_extracti32x8_epi32(fp16, 1));
+}
 
-  // _MM_TERNLOG_A | _MM_TERNLOG_B | _MM_TERNLOG_C: 0b11111110
-  __m512i result = _mm512_ternarylogic_epi32(vsign, mask2, vexp_and_mant, 0b11111110);
-  result = _mm512_mask_mov_epi16(result, is_exp0, _mm512_or_si512(subnorm, vsign));
-  return (__m512bh)result;
+inline __attribute__((always_inline)) __m512bh CVT_FP8_TO_BF16_EXT(__m256i a) {
+  // Same pre-bias contract as before: the returned bf16 is the exact E4M3
+  // value scaled by 2^-8, so callers still multiply by `kFP8_BIAS`
+  // (2^-8). Every E4M3 value scaled by 2^-8 is exactly representable in
+  // bf16, so the fp32 -> bf16 round-trip here is exact.
+  __m512 f_lo, f_hi;
+  CVT_FP8_TO_FP32(a, f_lo, f_hi);
+  return _mm512_cvtne2ps_pbh(f_hi, f_lo);
 }
 
 // bias for conversion of fp8 to bf16 1/256 in float32

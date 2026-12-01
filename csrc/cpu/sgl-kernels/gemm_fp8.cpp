@@ -95,8 +95,9 @@ inline void unpack_B(
   const int64_t K2 = K >> 1;
   const int64_t ldb2 = ldb;  // ldb * 2 >> 1;
   const uint16_t* b_ptr = reinterpret_cast<const uint16_t*>(packed_B);
-  const __m512 vexp = _mm512_castsi512_ps(_mm512_set1_epi32(kFP8_BIAS));
-  const __m512 vd = _mm512_mul_ps(_mm512_set1_ps(scale), vexp);
+  // CVT_FP8_TO_FP32 returns the exact E4M3 values scaled by 2^-8, so the
+  // scale vector carries 2^8 instead of the kFP8_BIAS (2^-8) used before.
+  const __m512 vd = _mm512_mul_ps(_mm512_set1_ps(scale), _mm512_set1_ps(256.0f));
 
   constexpr int BLOCK_N = block_size_n();
   static_assert(BLOCK_N == 32);
@@ -114,22 +115,18 @@ inline void unpack_B(
     __m256i b8_0 = _mm512_extracti32x8_epi32(b8, 0);
     __m256i b8_1 = _mm512_extracti32x8_epi32(b8, 1);
 
-    __m512bh bf16_0 = CVT_FP8_TO_BF16_EXT(b8_0);
-    __m512bh bf16_1 = CVT_FP8_TO_BF16_EXT(b8_1);
+    __m512 f0_lo, f0_hi, f1_lo, f1_hi;
+    CVT_FP8_TO_FP32(b8_0, f0_lo, f0_hi);
+    CVT_FP8_TO_FP32(b8_1, f1_lo, f1_hi);
 
     // Apply scale
-    __m512 f0_lo = CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32((__m512i)bf16_0, 0));
-    __m512 f0_hi = CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32((__m512i)bf16_0, 1));
-    __m512 f1_lo = CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32((__m512i)bf16_1, 0));
-    __m512 f1_hi = CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32((__m512i)bf16_1, 1));
-
     f0_lo = _mm512_mul_ps(f0_lo, vd);
     f0_hi = _mm512_mul_ps(f0_hi, vd);
     f1_lo = _mm512_mul_ps(f1_lo, vd);
     f1_hi = _mm512_mul_ps(f1_hi, vd);
 
-    bf16_0 = _mm512_cvtne2ps_pbh(f0_hi, f0_lo);
-    bf16_1 = _mm512_cvtne2ps_pbh(f1_hi, f1_lo);
+    __m512bh bf16_0 = _mm512_cvtne2ps_pbh(f0_hi, f0_lo);
+    __m512bh bf16_1 = _mm512_cvtne2ps_pbh(f1_hi, f1_lo);
 
     _mm512_storeu_si512(Btmp + k * ldb_tmp * 2 + 0, (__m512i)bf16_0);
     _mm512_storeu_si512(Btmp + k * ldb_tmp * 2 + 32, (__m512i)bf16_1);
