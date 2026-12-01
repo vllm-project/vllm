@@ -532,6 +532,35 @@ def test_early_sync_load_start_applies_to_its_step_only(
     assert events == ["handle", "bind", "start"]
 
 
+def test_early_sync_load_start_keeps_its_failures(monkeypatch: pytest.MonkeyPatch):
+    """Sync loads started before state preparation are tracked like those
+    started in pre_forward(): polling pauses and their failures go to their
+    own step's output, not to an earlier pending one."""
+    connector = _polling_connector(monkeypatch)
+    backend = _backend(connector)
+    backend.starts_sync_loads_before_state_prep = True
+    earlier_take = connector.transfer_results_taker()
+
+    output = _scheduler_output(True, has_pending_kv_transfers=True)
+    connector.handle_preemptions(output)
+    connector.start_sync_loads(output, _input_batch())
+    assert connector.next_poll_time() is None
+    connector.pre_forward(output, _input_batch(), attn_metadata={})
+    take = connector.transfer_results_taker()
+    assert earlier_take is not None and take is not None
+    backend.get_block_ids_with_load_errors.return_value = {7}
+    connector.post_forward(set())
+    backend.get_block_ids_with_load_errors.return_value = set()
+    assert backend.start_load_kv.call_count == 1
+
+    earlier = _empty_output()
+    earlier_take(earlier)
+    assert earlier.kv_connector_output == KVConnectorOutput()
+    later = _empty_output()
+    take(later)
+    assert later.kv_connector_output.invalid_block_ids == {7}
+
+
 def test_multi_connector_starts_sync_loads_early_only_if_all_children_do():
     from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
         MultiConnector,
