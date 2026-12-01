@@ -161,18 +161,6 @@ pub enum Error {
         #[source]
         error: BoxedError,
     },
-    #[error(
-        "gpt_oss uses native Harmony output parsing; generic {kind} parser override `{selection}` is not supported"
-    )]
-    HarmonyParserOverrideUnsupported {
-        kind: &'static str,
-        selection: String,
-    },
-    #[error("harmony output parsing failed")]
-    HarmonyOutputParsing {
-        #[source]
-        error: BoxedError,
-    },
     #[error("chat request stream `{request_id}` closed before terminal output")]
     StreamClosedBeforeTerminalOutput { request_id: String },
     #[error("tool call stream state is inconsistent: {message}")]
@@ -263,8 +251,6 @@ impl Error {
             | Self::ParserInitialization { .. }
             | Self::UnusableAutoParser { .. }
             | Self::OutputParserInitialization { .. }
-            | Self::HarmonyParserOverrideUnsupported { .. }
-            | Self::HarmonyOutputParsing { .. }
             | Self::StreamClosedBeforeTerminalOutput { .. }
             | Self::ToolCallStreamInvariant { .. }
             | Self::Tokenizer(vllm_tokenizer::TokenizerError::Backend { .. }) => {

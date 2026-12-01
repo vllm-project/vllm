@@ -9,7 +9,6 @@
 //! added-vocabulary IDs, and each text piece is encoded on its own with the
 //! base vocabulary, so special-token spellings in client text stay plain text.
 
-pub(crate) mod encoding;
 mod format;
 
 use std::collections::HashMap;
