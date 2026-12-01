@@ -53,6 +53,9 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kNvfp4DynamicToken,
     kNvfp4Static,
 )
+from vllm.model_executor.layers.quantization.utils.w8a8_utils import (
+    cutlass_fp8_supported,
+)
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -366,10 +369,15 @@ def test_modelopt_mixed_precision_dispatches_every_linear_algo(algo):
     assert isinstance(method, ModelOptLinearMethod), (algo, type(method).__name__)
 
 
+@pytest.mark.skipif(
+    current_platform.is_rocm() or not cutlass_fp8_supported(),
+    reason="Requires CUDA with CUTLASS FP8 support",
+)
 def test_modelopt_fp8_pc_pt_scheme_and_preprocessed_weights(default_vllm_config):
     """FP8_PER_CHANNEL_PER_TOKEN uses kFp8StaticChannelSym end-to-end across
-    resolve, SCHEME_FOR, pre-processed CUDA support, and weight-dims setup.
+    resolve, SCHEME_FOR, pre-processed CUTLASS support, and weight-dims setup.
     """
+    from vllm.config import KernelConfig
     from vllm.config.quantization import QuantSpec
     from vllm.model_executor.kernels.linear.scaled_mm import (
         CutlassFP8ScaledMMLinearKernel,
@@ -379,7 +387,6 @@ def test_modelopt_fp8_pc_pt_scheme_and_preprocessed_weights(default_vllm_config)
         kFp8StaticTokenSym,
     )
     from vllm.model_executor.utils import weights_already_processed
-    from vllm.platforms import PlatformEnum
 
     cfg = ModelOptFp8Config(
         quant_method="FP8_PER_CHANNEL_PER_TOKEN",
@@ -398,24 +405,16 @@ def test_modelopt_fp8_pc_pt_scheme_and_preprocessed_weights(default_vllm_config)
     assert isinstance(m.SCHEME_FOR[kFp8StaticChannelSym], m.KFp8StaticChannel)
     assert kFp8StaticTokenSym not in m.SCHEME_FOR
 
+    default_vllm_config.kernel_config = KernelConfig(linear_backend="cutlass")
     method = ModelOptLinearMethod(spec, ctx, fmt)
     layer = torch.nn.Module()
-    with (
-        patch.object(
-            CutlassFP8ScaledMMLinearKernel, "is_supported", return_value=(True, None)
-        ),
-        patch("vllm.model_executor.kernels.linear.current_platform") as platform_mock,
-    ):
-        platform_mock._enum = PlatformEnum.CUDA
-        platform_mock.get_device_capability.return_value = None
-        platform_mock.is_rocm.return_value = False
-        method.kernel = m.select_linear_kernel(
-            spec,
-            layer,
-            m.RuntimeDtypes(torch.bfloat16, torch.bfloat16),
-            weight_shape=(64, 32),
-            ctx=ctx,
-        )
+    method.kernel = m.select_linear_kernel(
+        spec,
+        layer,
+        m.RuntimeDtypes(torch.bfloat16, torch.bfloat16),
+        weight_shape=(64, 32),
+        ctx=ctx,
+    )
 
     assert isinstance(method.kernel, CutlassFP8ScaledMMLinearKernel)
     assert method.supports_pre_processed_weights is True

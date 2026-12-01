@@ -12,6 +12,7 @@ from unittest.mock import patch
 import pytest
 import torch
 
+from vllm._aiter_ops import is_aiter_found_and_supported
 from vllm.config import KernelConfig, VllmConfig, set_current_vllm_config
 from vllm.model_executor.kernels.linear import (
     _POSSIBLE_KERNELS,
@@ -37,7 +38,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8Static128BlockSym,
     kFp8StaticTensorSym,
 )
-from vllm.platforms import PlatformEnum
+from vllm.platforms import PlatformEnum, current_platform
 from vllm.utils.deep_gemm import is_deep_gemm_fp8_linear_requested
 
 pytestmark = pytest.mark.cpu_test
@@ -279,6 +280,10 @@ def test_aiter_int8_per_tensor_weight_selection_and_loading(
     assert torch.equal(layer.weight_scale.flatten(), expected)
 
 
+@pytest.mark.skipif(
+    not is_aiter_found_and_supported(),
+    reason="Requires ROCm CDNA3+ with aiter",
+)
 @pytest.mark.parametrize(
     "scheme_kind",
     ["fbgemm_fp8", "modelopt_pc_pt", "online_reload"],
@@ -304,9 +309,6 @@ def test_fbgemm_and_modelopt_fp8_select_aiter_ptpc_kernels_and_canonicalize_scal
     canonicalize 1-D (N,) and 2-D scales, preserve 3-D activation shapes, and
     keep addresses across direct reloads.
     """
-    from types import SimpleNamespace
-
-    import vllm._aiter_ops as aiter_ops_mod
     from tests.single_rank_group import SingleRankGroup, override_parallel_groups
     from vllm._aiter_ops import rocm_aiter_ops
     from vllm.config import ModelConfig
@@ -329,80 +331,34 @@ def test_fbgemm_and_modelopt_fp8_select_aiter_ptpc_kernels_and_canonicalize_scal
         record_checkpoint_layout,
     )
     from vllm.model_executor.model_loader.utils import process_weights_after_loading
-    from vllm.platforms import current_platform
     from vllm.utils.torch_utils import set_default_torch_dtype
 
-    aiter_kernels = (
-        aiter_mod.AiterHipbMMPerTokenFp8ScaledMMLinearKernel,
-        aiter_mod.AiterPreshuffledPerTokenFp8ScaledMMLinearKernel,
-        aiter_mod.AiterPerTokenFp8ScaledMMLinearKernel,
-    )
     target_kernel = getattr(aiter_mod, target_kernel_name)
-
-    monkeypatch.setattr(current_platform, "_enum", PlatformEnum.ROCM)
-    monkeypatch.setattr(current_platform, "is_rocm", lambda: True)
-    monkeypatch.setattr(current_platform, "is_fp8_fnuz", lambda: False)
-    monkeypatch.setattr(current_platform, "fp8_dtype", lambda: torch.float8_e4m3fn)
-    monkeypatch.setattr(
-        current_platform, "has_device_capability", lambda cap, device_id=0: True
-    )
-    monkeypatch.setattr(
-        current_platform, "get_device_capability", lambda device_id=0: (9, 4)
-    )
-    monkeypatch.setattr(
-        torch.cuda,
-        "get_device_properties",
-        lambda _d=None: SimpleNamespace(gcnArchName="gfx942"),
-    )
-    monkeypatch.setattr(aiter_ops_mod, "is_aiter_found_and_supported", lambda: True)
+    is_hipb_mm = target_kernel is aiter_mod.AiterHipbMMPerTokenFp8ScaledMMLinearKernel
+    device = torch.device("cuda")
+    n_out, k_in = 128, 128
 
     monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
     monkeypatch.setenv("VLLM_ROCM_USE_AITER_LINEAR", "1")
-    monkeypatch.setenv(
-        "VLLM_ROCM_USE_AITER_LINEAR_HIPBMM",
-        "1" if target_kernel_name.startswith("AiterHipbMM") else "0",
-    )
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER_LINEAR_HIPBMM", "1" if is_hipb_mm else "0")
     rocm_aiter_ops.refresh_env_variables()
     try:
-        for cls in aiter_kernels:
-            supported = cls is target_kernel
+        if not is_hipb_mm:
             monkeypatch.setattr(
-                cls,
-                "is_supported",
-                classmethod(
-                    lambda _c, cc=None, ok=supported: (
-                        ok,
-                        None if ok else "disabled in test",
-                    )
+                rocm_aiter_ops,
+                "is_shuffled_per_token_w8a8_gemm_tuned",
+                lambda n, k, dt: (
+                    target_kernel
+                    is aiter_mod.AiterPreshuffledPerTokenFp8ScaledMMLinearKernel
                 ),
             )
-        monkeypatch.setattr(
-            rocm_aiter_ops,
-            "is_shuffled_per_token_w8a8_gemm_tuned",
-            lambda n, k, dt: (
-                target_kernel
-                is aiter_mod.AiterPreshuffledPerTokenFp8ScaledMMLinearKernel
-            ),
-        )
-        monkeypatch.setattr(
-            rocm_aiter_ops,
-            "is_per_token_w8a8_gemm_tuned",
-            lambda n, k, dt: (
-                target_kernel is aiter_mod.AiterPerTokenFp8ScaledMMLinearKernel
-            ),
-        )
-
-        def _fallback_shuffle(tensor: torch.Tensor, layout=(16, 16)):
-            r, c = tensor.shape
-            br, bc = layout
-            return (
-                tensor.reshape(r // br, br, c // bc, bc)
-                .permute(0, 2, 1, 3)
-                .contiguous()
-                .view_as(tensor)
+            monkeypatch.setattr(
+                rocm_aiter_ops,
+                "is_per_token_w8a8_gemm_tuned",
+                lambda n, k, dt: (
+                    target_kernel is aiter_mod.AiterPerTokenFp8ScaledMMLinearKernel
+                ),
             )
-
-        monkeypatch.setattr(rocm_aiter_ops, "shuffle_weight", _fallback_shuffle)
 
         default_vllm_config.model_config = ModelConfig(dtype="bfloat16")
         if scheme_kind == "fbgemm_fp8":
@@ -424,10 +380,10 @@ def test_fbgemm_and_modelopt_fp8_select_aiter_ptpc_kernels_and_canonicalize_scal
             )
 
         def _build_and_load(seed: int):
-            n_out, k_in = 64, 32
             with (
                 override_parallel_groups(SingleRankGroup()),
                 set_default_torch_dtype(torch.bfloat16),
+                device,
             ):
                 layer = ReplicatedLinear(
                     k_in,
@@ -458,68 +414,61 @@ def test_fbgemm_and_modelopt_fp8_select_aiter_ptpc_kernels_and_canonicalize_scal
             record_checkpoint_layout(layer)
             torch.manual_seed(seed)
             if scheme_kind == "online_reload":
-                w_bf16 = torch.randn(n_out, k_in, dtype=torch.bfloat16) * 0.5 + (
-                    seed * 0.25
-                )
+                w_bf16 = torch.randn(
+                    n_out, k_in, dtype=torch.bfloat16, device=device
+                ) * 0.5 + (seed * 0.25)
                 layer.weight.weight_loader(layer.weight, w_bf16)
                 assert layer.weight_scale.shape == (n_out,)
                 w_ckpt = layer.weight.detach().clone()
                 ws_ckpt = layer.weight_scale.detach().clone()
             else:
-                w_ckpt = (torch.randn(n_out, k_in) * 0.5).to(torch.float8_e4m3fn)
-                ws_ckpt = torch.linspace(0.1, 1.0, n_out, dtype=torch.float32).reshape(
-                    scale_shape
-                ) + (seed * 0.25)
+                w_ckpt = (torch.randn(n_out, k_in, device=device) * 0.5).to(
+                    torch.float8_e4m3fn
+                )
+                ws_ckpt = torch.linspace(
+                    0.1, 1.0, n_out, dtype=torch.float32, device=device
+                ).reshape(scale_shape) + (seed * 0.25)
                 layer.weight.weight_loader(layer.weight, w_ckpt)
                 layer.weight_scale.weight_loader(layer.weight_scale, ws_ckpt)
             process_weights_after_loading(
-                layer, default_vllm_config.model_config, torch.device("cpu")
+                layer, default_vllm_config.model_config, device
             )
             return layer, w_ckpt, ws_ckpt
 
         layer, _, ws_cold = _build_and_load(seed=0)
-        expected_scale_shape = (
-            (1, 64)
-            if target_kernel is aiter_mod.AiterHipbMMPerTokenFp8ScaledMMLinearKernel
-            else (64, 1)
-        )
+        expected_scale_shape = (1, n_out) if is_hipb_mm else (n_out, 1)
         assert layer.weight_scale.shape == expected_scale_shape
         assert layer.weight_scale.is_contiguous()
-        assert torch.equal(layer.weight_scale.flatten(), ws_cold.flatten())
-        if target_kernel is aiter_mod.AiterHipbMMPerTokenFp8ScaledMMLinearKernel:
-            assert layer.weight.shape == (32, 64)
+        scale_multiplier = 2.0 if current_platform.is_fp8_fnuz() else 1.0
+        torch.testing.assert_close(
+            layer.weight_scale.flatten(),
+            ws_cold.flatten() * scale_multiplier,
+            rtol=0,
+            atol=0,
+        )
+        if is_hipb_mm:
+            assert layer.weight.shape == (k_in, n_out)
             assert not layer.weight.is_contiguous()
 
-        kernel = (
-            layer.quant_method.fp8_linear
-            if scheme_kind == "fbgemm_fp8"
-            else layer.quant_method.kernel
-        )
         seen_bs_shapes: list[tuple[int, ...]] = []
-        monkeypatch.setattr(
-            kernel,
-            "quant_fp8",
-            lambda x_2d, _xs, _ub: (
-                x_2d.to(torch.float8_e4m3fn),
-                torch.ones((x_2d.shape[0], 1), dtype=torch.float32),
-            ),
-        )
 
         def _make_fake_gemm(n_dim: int):
             def _gemm(a, b, _as, bs, _bias, dt):
                 seen_bs_shapes.append(tuple(bs.shape))
-                return torch.zeros((a.shape[0], b.shape[n_dim]), dtype=dt)
+                return torch.zeros(
+                    (a.shape[0], b.shape[n_dim]), dtype=dt, device=a.device
+                )
 
             return _gemm
 
         monkeypatch.setattr(rocm_aiter_ops, "hipb_mm_fp8", _make_fake_gemm(1))
         for op_name in ("preshuffled_per_token_w8a8_gemm", "w8a8_gemm"):
             monkeypatch.setattr(rocm_aiter_ops, op_name, _make_fake_gemm(0))
-        x_3d = torch.ones((2, 4, 32), dtype=torch.bfloat16)
+        x_3d = torch.ones((2, 4, k_in), dtype=torch.bfloat16, device=device)
         out_3d, _ = layer(x_3d)
         out_apply_3d = layer.quant_method.apply(layer, x_3d)
-        assert out_3d.shape == (2, 4, 64)
-        assert out_apply_3d.shape == (2, 4, 64)
+        assert out_3d.shape == (2, 4, n_out)
+        assert out_apply_3d.shape == (2, 4, n_out)
         assert seen_bs_shapes == [expected_scale_shape, expected_scale_shape]
 
         cold_w_ptr = layer.weight.data_ptr()
@@ -528,19 +477,24 @@ def test_fbgemm_and_modelopt_fp8_select_aiter_ptpc_kernels_and_canonicalize_scal
         begin_direct_reload(layer)
         torch.manual_seed(1)
         if scheme_kind == "online_reload":
-            w_bf16_new = torch.randn(64, 32, dtype=torch.bfloat16) * 0.5 + 0.25
+            w_bf16_new = (
+                torch.randn(n_out, k_in, dtype=torch.bfloat16, device=device) * 0.5
+                + 0.25
+            )
             layer.weight.weight_loader(layer.weight, w_bf16_new)
         else:
-            w_new = (torch.randn(64, 32) * 0.5).to(torch.float8_e4m3fn)
+            w_new = (torch.randn(n_out, k_in, device=device) * 0.5).to(
+                torch.float8_e4m3fn
+            )
             ws_new = (
-                torch.linspace(0.1, 1.0, 64, dtype=torch.float32).reshape(ws_cold.shape)
+                torch.linspace(
+                    0.1, 1.0, n_out, dtype=torch.float32, device=device
+                ).reshape(ws_cold.shape)
                 + 0.25
             )
             layer.weight.weight_loader(layer.weight, w_new)
             layer.weight_scale.weight_loader(layer.weight_scale, ws_new)
-        finish_direct_reload(
-            layer, default_vllm_config.model_config, torch.device("cpu")
-        )
+        finish_direct_reload(layer, default_vllm_config.model_config, device)
 
         fresh_layer, _, _ = _build_and_load(seed=1)
         assert layer.weight.data_ptr() == cold_w_ptr
