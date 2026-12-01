@@ -46,7 +46,7 @@ touch, what order to change them in, and which tests to run.
 
 ## CLAUDE.md Stubs
 
-Every `AGENTS.md` needs a sibling `CLAUDE.md` containing only `@AGENTS.md`. Claude Code skips `AGENTS.md` files when a contributor has their own `CLAUDE.md` or `CLAUDE.local.md` at or above the working directory, but always loads `CLAUDE.md` files and their imports. Put all content in `AGENTS.md`.
+Every `AGENTS.md` needs a sibling `CLAUDE.md` containing only `@AGENTS.md`. Claude Code skips `AGENTS.md` files when a contributor has their own `CLAUDE.md` or `CLAUDE.local.md` at or above the working directory, but always loads `CLAUDE.md` files and their imports. Put all content in `AGENTS.md`; pre-commit creates a missing stub for you to `git add`.
 
 ## Skills
 

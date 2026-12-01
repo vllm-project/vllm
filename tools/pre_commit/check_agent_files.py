@@ -115,7 +115,8 @@ def check_claude_md_stubs(files: dict[str, str]) -> list[str]:
         if name == "AGENTS.md":
             stub = posixpath.join(posixpath.dirname(path), "CLAUDE.md")
             if stub not in files:
-                errors.append(f"{stub}: missing; it must contain {CLAUDE_STUB!r}")
+                Path(stub).write_text(CLAUDE_STUB)
+                errors.append(f"{stub}: was missing; created it, please `git add` it")
         elif name == "CLAUDE.md" and (
             Path(path).read_text() != CLAUDE_STUB
             or posixpath.join(posixpath.dirname(path), "AGENTS.md") not in files

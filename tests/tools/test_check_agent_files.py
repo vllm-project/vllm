@@ -87,11 +87,6 @@ def test_valid_repo_passes():
             id="no-frontmatter",
         ),
         pytest.param(
-            lambda: os.unlink("CLAUDE.md"),
-            "missing",
-            id="claude-md-stub-missing",
-        ),
-        pytest.param(
             lambda: write("CLAUDE.md", "@AGENTS.md\nMore rules.\n"),
             "allowed only",
             id="claude-md-not-stub",
@@ -133,6 +128,14 @@ def test_broken_convention_is_reported(break_repo, expected):
     errors, _ = check(tracked())
     assert len(errors) == 1
     assert expected in errors[0]
+
+
+def test_missing_claude_md_stub_is_created():
+    os.unlink("CLAUDE.md")
+    errors, _ = check(tracked())
+    assert len(errors) == 1
+    assert "created it" in errors[0]
+    assert Path("CLAUDE.md").read_text() == "@AGENTS.md\n"
 
 
 def test_description_without_trigger_is_advisory():
