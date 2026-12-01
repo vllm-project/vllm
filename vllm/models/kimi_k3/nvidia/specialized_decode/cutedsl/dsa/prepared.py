@@ -253,7 +253,7 @@ class PreparedDsa:
         self.impl, self.indexer = layer.impl, attention.dsa_indexer
         # The KV format: fp8_ds_mla (FlashMLA sparse), else FlashInfer
         # sparse's per-tensor FP8 query over a per-tensor FP8 cache (trtllm-gen or
-        # prims_ts) or an nvfp4_ds_mla one (prims_ts).
+        # prims_ts) or a nvfp4_ds_mla one (prims_ts).
         self.fp8 = dsa_on_flashinfer(attention)
         self.nvfp4 = layer.kv_cache_dtype == "nvfp4_ds_mla"
         if not (self.fp8 or isinstance(self.impl, FlashMLASparseImpl)):

@@ -212,7 +212,7 @@ def _fused_save_compress_norm_kernel(
                 prev = ring + ((position - 1) % STATE_BLOCK) * STATE_ROW_STRIDE
                 if HAS_PREV_ROWS:
                     prev_idx = tl.load(prev_row_indices + pid)
-                    # ROCm's pointer canonicalization fails on an scf.if that
+                    # ROCm's pointer canonicalization fails on a scf.if that
                     # merges a >2 GiB ring pointer with a smaller tensor's
                     # (triton-lang/triton#12695).
                     prev = tl.where(

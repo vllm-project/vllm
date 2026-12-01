@@ -37,7 +37,7 @@ working, not as the base for new ones.
   `abstract_tool_parser.py` or `structural_tag_registry.py` only for behavior
   every parser needs, and say so in the PR.
 - Set `structural_tag_model` only to a key in `SUPPORTED_STRUCTURAL_TAG_MODELS`
-  (an xgrammar builtin, or one registered with `register_vllm_structural_tag`).
+  (a xgrammar builtin, or one registered with `register_vllm_structural_tag`).
   It only takes effect under `VLLM_ENFORCE_STRICT_TOOL_CALLING`, where it also
   disables the generic required/named handling for that parser.
 - Comment only where the code alone would leave a reader with a question —

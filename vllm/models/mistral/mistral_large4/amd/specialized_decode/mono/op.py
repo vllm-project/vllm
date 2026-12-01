@@ -611,7 +611,7 @@ class Ml4MonoKernel:
             )
             # The FP8 plane is ATOM's: 128 key bytes and an fp32 row scale in
             # separate per-page segments, allocated 144 bytes wide. ATOM carves
-            # it from a uint8 pool and binds it as fp8.
+            # it from an uint8 pool and binds it as fp8.
             fp8_index = self.index_cache_dtype == "fp8"
             index_width = INDEX_PAGE_ROW if fp8_index else INDEX_DIM
             index_dtypes = (

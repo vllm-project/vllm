@@ -43,7 +43,7 @@ load_staged = partial(
 # The stock composed decode's Triton math (causal_conv1d_update, fused_recurrent_kda,
 # rms_norm_gated): tl.exp is ex2.approx of x * log2(e), tl.sqrt is sqrt.approx.ftz and
 # an FP32 ``/`` is div.full.f32. For a positive divisor b that is a * rcp.approx(b)
-# bit for bit, with a and b first scaled by 1/4 when b > 2^126
+# bit for bit, with an and b first scaled by 1/4 when b > 2^126
 # (test_div_full_is_reciprocal_product); so it is computed as that, without
 # div.full's slow-path branch, and the reciprocal of a shared divisor once. The
 # flush-to-zero forms of ex2 and rcp (no subnormal fixups) give the same bits here:

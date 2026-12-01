@@ -1739,7 +1739,7 @@ L93: verifies the concrete contents in the designated repository. This evaluatio
 L94: not only more reliable (Zhong et al., 2017; Chen et al., 2021; Wang et al., 
 L95: 2022) than comparing the textual surface-form action sequences (Puig et al., 
 L96: 2018; Deng et al., 2023) but also accommodate a range of potential valid paths 
-L97: to achieve the same goal, which is a ubiquitous phenomenon in sufficiently 
+L97: to achieve the same goal, which is an ubiquitous phenomenon in sufficiently 
 L98: complex tasks.
 L99: 
 L100: We use this benchmark to evaluate several agents that can follow NL command and 

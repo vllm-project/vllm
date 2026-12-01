@@ -286,7 +286,7 @@ def preprocess_video(
     aligned_n = (n_frames // vds) * vds
     if aligned_n == 0:
         aligned_n = vds
-        # `list()` because `+` on an ndarray adds elementwise.
+        # `list()` because `+` on a ndarray adds elementwise.
         padding_count = aligned_n - n_frames
         frames = list(frames) + [frames[-1]] * padding_count
         timestamps = list(timestamps) + [timestamps[-1]] * padding_count
