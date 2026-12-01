@@ -8,6 +8,10 @@ from pathlib import Path
 import pytest
 
 import vllm
+from vllm.platforms import current_platform
+
+if not current_platform.is_xpu():
+    pytest.skip("XPU-only model packages", allow_module_level=True)
 
 ROOT = Path(vllm.__file__).parent / "models" / "mistral"
 XPU_DIRS = [ROOT / "xpu", ROOT / "mistral_large4" / "xpu"]

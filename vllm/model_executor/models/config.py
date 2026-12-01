@@ -173,6 +173,27 @@ class MistralLarge4ForCausalLM(VerifyAndUpdateConfig):
                     f"{cache_config.cache_dtype} yet (XPU_MLA_SPARSE reads a "
                     "bfloat16 latent cache); use --kv-cache-dtype auto or bfloat16."
                 )
+            # The Pixtral vision encoder output does not match CUDA on XPU yet.
+            mm_config = getattr(vllm_config.model_config, "multimodal_config", None)
+            if mm_config is not None and mm_config.get_limit_per_prompt("image") > 0:
+                raise ValueError(
+                    "Mistral Large 4 on XPU does not support image inputs yet; "
+                    "pass --language-model-only or "
+                    "--limit-mm-per-prompt '{\"image\": 0}'."
+                )
+            # The compressed-tensors (MXFP4xFP8) checkpoint quantizes the DSpark
+            # draft weights, while the Mistral Large 4 draft is built in bfloat16.
+            spec_config = vllm_config.speculative_config
+            if (
+                spec_config is not None
+                and spec_config.method == "dspark"
+                and vllm_config.model_config.quantization == "compressed-tensors"
+            ):
+                raise ValueError(
+                    "Mistral Large 4 DSpark on XPU does not support "
+                    "compressed-tensors checkpoints yet (their draft weights are "
+                    "quantized; the DSpark draft is built in bfloat16)."
+                )
         if cache_config.cache_dtype == "auto" and getattr(
             text_config, "fp8_kv_cache", False
         ):
