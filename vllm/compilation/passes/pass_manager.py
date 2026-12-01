@@ -182,6 +182,11 @@ class PostGradPassManager(CustomGraphPass):  # type: ignore[misc]
                     self.passes += [RocmAiterAllReduceFusionPass(config)]
                 elif current_platform.is_cuda():
                     self.passes += [AllReduceFusionPass(config)]
+                else:
+                    logger.warning_once(
+                        "Skipping all-reduce RMSNorm fusion: requires CUDA or "
+                        "ROCm with AITER enabled."
+                    )
 
             if enable_transformers_norm_canonicalization:
                 # Let AR+RMS match before moving output reshapes ahead of the
