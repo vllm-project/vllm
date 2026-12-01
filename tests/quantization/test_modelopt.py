@@ -2069,3 +2069,59 @@ def test_nvfp4_strict_fused_shards_reject_different_global_scales():
     with pytest.raises(ValueError, match=r"qkv_proj.*differ by up to 50\.00%"):
         KNvfp4Static().process(layer, WEIGHT)
 
+
+QKV = "model.layers.0.self_attn.qkv_proj"
+GATE_UP = "model.layers.0.mlp.gate_up_proj"
+ALL_SHARDS = ["q_proj", "k_proj", "v_proj", "gate_proj", "up_proj"]
+
+
+def _nvfp4_config_with_fused_layers(exclude_modules: list[str]) -> ModelOptNvFp4Config:
+    config = ModelOptNvFp4Config(
+        is_checkpoint_nvfp4_serialized=True,
+        kv_cache_quant_algo=None,
+        exclude_modules=exclude_modules,
+    )
+    config.packed_modules_mapping = {
+        "qkv_proj": ["q_proj", "k_proj", "v_proj"],
+        "gate_up_proj": ["gate_proj", "up_proj"],
+    }
+    return config
+
+
+@pytest.mark.parametrize(
+    ("exclude_modules", "excluded"),
+    [
+        # Wildcards that cover every shard exclude the fused layer (on main the
+        # fused layer was quantized, and loading its BF16 shards failed).
+        ([f"*.{shard}" for shard in ALL_SHARDS], True),
+        (["*.self_attn.[qkv]_proj", "*.mlp.gate_proj", "*.mlp.up_proj"], True),
+        # Wildcards that cover some shards leave the fused layer quantized, as on
+        # main.
+        (["*.q_proj", "*.gate_proj"], False),
+        (["*.self_attn.v_proj", "*.mlp.up_proj"], False),
+        # Rules main already had: exact shard names, the fused name, a wildcard
+        # matching the fused name, and a substring of it.
+        (
+            [f"model.layers.0.self_attn.{shard}" for shard in ALL_SHARDS[:3]]
+            + [f"model.layers.0.mlp.{shard}" for shard in ALL_SHARDS[3:]],
+            True,
+        ),
+        ([QKV, GATE_UP], True),
+        (["*qkv_proj", "*gate_up_proj"], True),
+        (["layers.0"], True),
+        (["lm_head"], False),
+    ],
+)
+def test_modelopt_exclusions_of_non_mamba_fused_layers(exclude_modules, excluded):
+    config = _nvfp4_config_with_fused_layers(exclude_modules)
+    for prefix in (QKV, GATE_UP):
+        assert config.is_layer_excluded(prefix) is excluded
+        assert config.get_linear_format(prefix) == (
+            None if excluded else config.quant_method
+        )
+
+
+def test_modelopt_exact_partial_fused_layer_exclusion_still_raises():
+    config = _nvfp4_config_with_fused_layers(["model.layers.0.self_attn.q_proj"])
+    with pytest.raises(ValueError, match="some but not all shards"):
+        config.is_layer_excluded(QKV)
