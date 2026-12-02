@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import math
 import queue
 import threading
 from collections import OrderedDict, defaultdict
@@ -275,6 +276,7 @@ def test_worker_get_finished_counts_structured_release_fan_in():
     worker._completed_notification_owners = {}
     worker._pending_unmapped_acks = []
     worker._reqs_to_send = {}
+    worker._next_read_lease_expiry = math.inf
     worker._expired_read_leases = OrderedDict()
 
     assert worker.get_finished() == (set(), set())
@@ -302,6 +304,7 @@ def test_worker_reports_unexpected_heartbeat_exit(exit_kind):
     )
     worker._pending_unmapped_acks = []
     worker._reqs_to_send = {}
+    worker._next_read_lease_expiry = math.inf
     worker._expired_read_leases = OrderedDict()
     worker._consumer_notification_counts = {}
     worker._completed_consumer_notifications = set()
@@ -805,6 +808,7 @@ def _consumer_worker(events: list[str], mode: MoRIIOMode) -> MoRIIOConnectorWork
     worker._ready_requests = queue.Queue()
     worker.load_ready_flag = {}
     worker._reqs_to_send = {}
+    worker._next_read_lease_expiry = math.inf
     worker._eager_handshake_all_dp_ranks = lambda metadata: set()  # type: ignore[method-assign]
     worker._read_blocks_for_req = lambda req_id, meta: events.append(f"read:{req_id}")  # type: ignore[method-assign]
     worker._await_reads_issued_this_step = lambda: None  # type: ignore[method-assign]
@@ -835,6 +839,7 @@ def test_producer_start_load_kv_posts_no_read(stream_events):
     worker._consumer_notification_counts = {}
     worker._completed_consumer_notifications = set()
     worker._reqs_to_send = {}
+    worker._next_read_lease_expiry = math.inf
     worker._completed_notification_owners = {}
     wrapper = RecordingWrapper()
     worker.moriio_wrapper = wrapper

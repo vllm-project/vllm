@@ -2443,6 +2443,8 @@ class MoRIIOConnectorWorker:
 
         # READ: lease expiry (this worker's perf_counter) of unreleased requests.
         self._reqs_to_send: dict[ReqId, float] = {}
+        # No lease in `_reqs_to_send` expires before this.
+        self._next_read_lease_expiry = math.inf
         # Transfers whose lease expired before decode released them.
         self._expired_read_leases: OrderedDict[TransferId, None] = OrderedDict()
 
@@ -3392,6 +3394,8 @@ class MoRIIOConnectorWorker:
         done_sending, done_recving = set(), set()
 
         if self.is_producer:
+            if self.mode == MoRIIOMode.READ:
+                self._renew_read_leases()
             # pop_finished_req_ids returns release ACKs sent by decode. Keep
             # duplicate ACKs because heterogeneous TP can fan multiple decode
             # ranks into one prefill rank for the same transfer_id.
@@ -3399,8 +3403,6 @@ class MoRIIOConnectorWorker:
             # whose transfer_id wasn't mapped yet (notify raced ahead of
             # start_load_kv); retry the lookup every tick. Buffered before
             # resolve_moriio_transfer_ack so each ACK is counted exactly once.
-            if self.mode == MoRIIOMode.READ:
-                self._renew_read_leases()
             finished_acks = self._pending_unmapped_acks + list(
                 self.moriio_wrapper.pop_finished_req_ids()
             )
@@ -3488,20 +3490,25 @@ class MoRIIOConnectorWorker:
     def _reap_expired_read_leases(self, done_sending: set[ReqId]) -> None:
         """Release READ blocks decode stopped leasing, into `done_sending`.
 
-        Entries the scheduler no longer maps were released (or capped) there.
-        Renewals update expiries in place, so every entry is scanned.
+        Renewals only move expiries later, so the leases are scanned only once
+        `_next_read_lease_expiry` is due, not on every poll. Entries the
+        scheduler no longer maps were released (or capped) there.
         """
-        if not self._reqs_to_send:
-            return
+        for req_id in done_sending:
+            self._reqs_to_send.pop(req_id, None)
         now = time.perf_counter()
+        if now < self._next_read_lease_expiry:
+            return
         transfer_ids = {req: tid for tid, req in self.transfer_id_to_request_id.items()}
         expired: list[ReqId] = []
+        self._next_read_lease_expiry = math.inf
         for req_id, expiry in list(self._reqs_to_send.items()):
             transfer_id = transfer_ids.get(req_id)
-            if transfer_id is None or req_id in done_sending:
+            if transfer_id is None:
                 del self._reqs_to_send[req_id]
                 continue
             if now < expiry:
+                self._next_read_lease_expiry = min(self._next_read_lease_expiry, expiry)
                 continue
             del self._reqs_to_send[req_id]
             done_sending.add(req_id)
@@ -3974,6 +3981,7 @@ class MoRIIOConnectorWorker:
                 expiry = time.perf_counter() + self.moriio_config.defer_timeout
                 for req_id in metadata.reqs_to_send:
                     self._reqs_to_send[req_id] = expiry
+                self._next_read_lease_expiry = min(self._next_read_lease_expiry, expiry)
             self.moriio_wrapper.async_wait_reqid()
             return
         if self.mode == MoRIIOMode.WRITE:

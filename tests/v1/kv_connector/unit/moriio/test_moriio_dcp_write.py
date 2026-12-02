@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """MoRIIO WRITE into a decode instance with decode context parallelism (DCP)."""
 
+import math
 import queue
 import threading
 from collections import OrderedDict
@@ -546,6 +547,7 @@ def _handshake_worker(is_producer: bool, handshake) -> MoRIIOConnectorWorker:
     worker._ready_requests = queue.Queue()
     worker._invalid_block_ids = set()
     worker._reqs_to_send = {}
+    worker._next_read_lease_expiry = math.inf
     worker.tp_group = SimpleNamespace(cpu_group=None)
     worker.shutdown = lambda: None  # type: ignore[method-assign]
     return worker

@@ -3,6 +3,7 @@
 """READ mode: prefill frees a request's blocks when decode's lease on them
 expires, and decode renews that lease while the request waits."""
 
+import math
 import threading
 import time
 from collections import OrderedDict
@@ -95,6 +96,7 @@ def _prefill_worker() -> MoRIIOConnectorWorker:
     worker._pending_unmapped_acks = []
     worker.moriio_config = SimpleNamespace(defer_timeout=LEASE)
     worker._reqs_to_send = {}
+    worker._next_read_lease_expiry = math.inf
     worker._expired_read_leases = OrderedDict()
     return worker
 
@@ -158,13 +160,17 @@ def test_prefill_keeps_blocks_past_defer_timeout_while_decode_may_read(clock):
 
 def test_prefill_frees_blocks_once_renewals_stop(clock):
     worker = _prefill_worker()
-    _step(worker, {"tx-1": "req-1"}, new=["req-1"])
+    _step(worker, {"tx-1": "req-1", "tx-2": "req-2"}, new=["req-1", "req-2"])
 
-    # Renewed every LEASE / 6, the blocks outlive the original lease.
+    # Renewed every LEASE / 6, req-1's blocks outlive the original lease;
+    # req-2's, never renewed, are freed when it ends.
+    freed = []
     for _ in range(12):
         clock.now += LEASE / 6
         _send(worker.moriio_wrapper, {"type": "renew_lease", "transfer_ids": ["tx-1"]})
-        assert worker.get_finished() == (set(), set())
+        freed.append(worker.get_finished())
+    assert freed[5] == ({"req-2"}, set())
+    assert all(f == (set(), set()) for f in freed[:5] + freed[6:])
 
     clock.now += LEASE * 2 / 3
     assert worker.get_finished() == ({"req-1"}, set())
@@ -188,7 +194,9 @@ def test_prefill_frees_blocks_on_release_and_forgets_freed_requests(clock):
     assert worker.get_finished() == (set(), set())
 
     # The scheduler freed req-2 itself (renewal cap); the worker drops it too.
-    _step(worker, {})
+    # Neither is freed again when its lease would have ended.
+    _step(worker, {"tx-1": "req-1"})
+    clock.now += LEASE
     assert worker.get_finished() == (set(), set())
     assert worker._reqs_to_send == {}
     assert worker._expired_read_leases == {}
