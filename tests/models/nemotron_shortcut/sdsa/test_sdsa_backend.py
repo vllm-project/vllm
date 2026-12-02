@@ -246,8 +246,13 @@ class SdsaFixture:
         index_query = inputs[0][:rows].float()
         if self.sdsa.indexer_dtype == "fp8":
             largest = index_query.abs().amax(-1, keepdim=True)
-            scale = 448.0 / largest.clamp(min=1e-12)
-            index_query = (index_query * scale).clamp(-448.0, 448.0).to(E4M3).float()
+            scale = prefill.E4M3_MAX / largest.clamp(min=prefill.E4M3_SCALE_EPS)
+            index_query = (
+                (index_query * scale)
+                .clamp(-prefill.E4M3_MAX, prefill.E4M3_MAX)
+                .to(E4M3)
+                .float()
+            )
         keys = self.history[..., :128].flatten(0, 1).float()
         keys_values = self.history[..., 128:].flatten(0, 1).float()
         query = inputs[2][:rows].float()
@@ -553,8 +558,8 @@ def test_nvfp4_writer_and_conversion_roundtrip() -> None:
 
 @torch.inference_mode()
 def test_write_index_qk_fp8_scaling_and_edge_cases() -> None:
-    """FP8 write saturates keys to +-448, scales each query row by 448 / amax,
-    and emits no NaN on zero, tiny or inf rows."""
+    """FP8 write saturates keys to +-E4M3_MAX, scales each query row by
+    E4M3_MAX / amax, and emits no NaN on zero, tiny or inf rows."""
     key = torch.tensor(
         [[600.0, -500.0, 1.5] + [0.0] * 125, [10.0] * 128],
         dtype=torch.bfloat16,
@@ -565,17 +570,17 @@ def test_write_index_qk_fp8_scaling_and_edge_cases() -> None:
     query = torch.zeros(5, 128, dtype=torch.bfloat16, device="cuda")
     query[0, :2] = torch.tensor([2.0, -0.5], dtype=torch.bfloat16)  # scale 224
     query[1, :2] = torch.tensor([896.0, -224.0], dtype=torch.bfloat16)  # scale 0.5
-    query[2, 0] = 2.0**-120  # below 1e-12 floor; must stay finite
-    query[3, 0] = float("inf")  # 448 / inf is 0; must not produce NaN
+    query[2, 0] = 2.0**-120  # below E4M3_SCALE_EPS; must stay finite
+    query[3, 0] = float("inf")  # E4M3_MAX / inf is 0; must not produce NaN
     # query[4] stays all zeros
     query_slots = torch.arange(len(query), dtype=torch.int64, device="cuda")
     packed_query = torch.empty(len(query), 128, dtype=E4M3, device="cuda")
     prefill.write_index_qk(key, slots, keys, query, query_slots, packed_query)
-    assert keys[1, :3].float().tolist() == [448.0, -448.0, 1.5]
+    assert keys[1, :3].float().tolist() == [prefill.E4M3_MAX, -prefill.E4M3_MAX, 1.5]
     assert bool((keys[0].float() == 0).all())  # slot -1 skipped
-    assert packed_query[0, :2].float().tolist() == [448.0, -112.0]
-    assert packed_query[1, :2].float().tolist() == [448.0, -112.0]
+    assert packed_query[0, :2].float().tolist() == [prefill.E4M3_MAX, -112.0]
+    assert packed_query[1, :2].float().tolist() == [prefill.E4M3_MAX, -112.0]
     assert not bool(packed_query.isnan().any())
     assert packed_query[2, 0].float().item() == 0.0
-    assert packed_query[3, 0].float().item() == 448.0
+    assert packed_query[3, 0].float().item() == prefill.E4M3_MAX
     assert bool((packed_query[4].float() == 0).all())

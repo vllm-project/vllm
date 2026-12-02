@@ -61,6 +61,9 @@ PANEL_ROWS = 12288
 # The most keys a step's context can have for the union core: group_union_masks
 # keeps a bit per key in shared memory, and 2**19 keys fit at every group and K.
 UNION_KEY_LIMIT = 2**19
+# E4M3 finite range and floor on per-row absmax when scaling FP8 queries.
+E4M3_MAX = torch.finfo(torch.float8_e4m3fn).max
+E4M3_SCALE_EPS = 1e-12
 
 
 DecodeCore = Literal["token", "fa4"]
@@ -377,6 +380,8 @@ def _write_index_qk_kernel(
     num_keys,
     DIM: tl.constexpr,
     FP8: tl.constexpr,
+    FP8_MAX: tl.constexpr,
+    FP8_EPS: tl.constexpr,
 ):
     item = tl.program_id(0)
     columns = tl.arange(0, DIM)
@@ -385,19 +390,19 @@ def _write_index_qk_kernel(
         if slot >= 0:
             row = tl.load(key + item.to(tl.int64) * key_stride + columns)
             if FP8:  # saturated to E4M3's largest value
-                row = tl.clamp(row.to(tl.float32), -448.0, 448.0).to(tl.float8e4nv)
+                row = tl.clamp(row.to(tl.float32), -FP8_MAX, FP8_MAX).to(tl.float8e4nv)
             tl.store(keys + slot * keys_stride + columns, row)
     else:
         item -= num_keys
         slot = tl.load(query_slots + item).to(tl.int64)
         row = tl.load(query + item.to(tl.int64) * query_stride + columns)
-        if FP8:  # per-row absmax to +-448 (positive scale keeps key ranking)
+        if FP8:  # per-row absmax to +-FP8_MAX (positive scale keeps key ranking)
             row = row.to(tl.float32)
             largest = tl.max(tl.abs(row))
             scale = tl.where(
-                largest < float("inf"), 448.0 / tl.maximum(largest, 1e-12), 1.0
+                largest < float("inf"), FP8_MAX / tl.maximum(largest, FP8_EPS), 1.0
             )
-            row = tl.clamp(row * scale, -448.0, 448.0).to(tl.float8e4nv)
+            row = tl.clamp(row * scale, -FP8_MAX, FP8_MAX).to(tl.float8e4nv)
         tl.store(packed_query + slot * DIM + columns, row)
 
 
@@ -411,9 +416,9 @@ def write_index_qk(
 ) -> None:
     """BF16 or FP8 indexer: write key i to cache row slots[i] of `keys` (none
     for -1) and query token j to row query_slots[j] of `packed_query`, in one
-    launch. FP8 keys are saturated to +-448. Each FP8 query row is scaled by
-    448 / amax, which no score undoes: a query row's scores only rank its
-    keys."""
+    launch. FP8 keys are saturated to +-E4M3_MAX. Each FP8 query row is scaled
+    by E4M3_MAX / amax, which no score undoes: a query row's scores only rank
+    its keys."""
     items = len(key) + len(query)
     if items:
         _write_index_qk_kernel[(items,)](
@@ -429,6 +434,8 @@ def write_index_qk(
             len(key),
             DIM=key.shape[1],
             FP8=keys.dtype == torch.float8_e4m3fn,
+            FP8_MAX=E4M3_MAX,
+            FP8_EPS=E4M3_SCALE_EPS,
         )
 
 
