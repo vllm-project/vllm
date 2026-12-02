@@ -285,6 +285,8 @@ if TYPE_CHECKING:
     VLLM_ROCM_QUICK_REDUCE_MAX_SIZE_BYTES_MB: int | None = None
     VLLM_ROCM_QUICK_REDUCE_MIN_SIZE_BYTES_MB: int | None = None
     VLLM_ROCM_QUICK_REDUCE_QUANTIZATION_MIN_SIZE_KB: int | None = None
+    VLLM_ROCM_QUICK_REDUCE_FLYDSL_CODECS: str | None = None
+    VLLM_ROCM_QUICK_REDUCE_FLYDSL_ALGORITHM: Literal["ring", "mesh"] = "ring"
     VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT: int = 480
     VLLM_MOONCAKE_CONNECTOR_TIMEOUT: float = 30.0
     VLLM_ENABLE_CUDAGRAPH_GC: bool = False
@@ -1542,6 +1544,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # QuickReduce. This does not affect QuickReduce eligibility.
     "VLLM_ROCM_QUICK_REDUCE_QUANTIZATION_MIN_SIZE_KB": lambda: maybe_convert_int(
         os.environ.get("VLLM_ROCM_QUICK_REDUCE_QUANTIZATION_MIN_SIZE_KB", None)
+    ),
+    # Wire codecs "<rs>/<ag>" (int6/int6, int6/int4, int4/int4, fp16/fp16) of
+    # AITER's FlyDSL QuickReduce on PCIe-only nodes with more than two GPUs,
+    # where the HIP QuickReduce kernels are disabled. When set, eager BF16
+    # all-reduces of VLLM_ROCM_QUICK_REDUCE_MIN_SIZE_BYTES_MB (default 4 MB)
+    # and more run through it. Lossy: int6/int6 measures 26-30 dB SQNR.
+    "VLLM_ROCM_QUICK_REDUCE_FLYDSL_CODECS": lambda: (
+        os.environ.get("VLLM_ROCM_QUICK_REDUCE_FLYDSL_CODECS") or None
+    ),
+    # Schedule of FlyDSL QuickReduce on PCIe: "ring" (each lap to the next
+    # GPU) or "mesh" (one int4 or fp16 codec).
+    "VLLM_ROCM_QUICK_REDUCE_FLYDSL_ALGORITHM": env_with_choices(
+        "VLLM_ROCM_QUICK_REDUCE_FLYDSL_ALGORITHM", "ring", ["ring", "mesh"]
     ),
     # Enable parallel decode top-16 selection for the MiniMax-M3.1 NVFP4
     # indexer on ROCm gfx950 (MI355X). Set to 1 to enable; disabled by default.

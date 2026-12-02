@@ -152,6 +152,153 @@ def test_close_closes_flydsl_int4():
     assert quick_reduce._flydsl_int4 is None
 
 
+class _FakeFlyDSLPcie(_FakeFlyDSLInt4):
+    def __init__(self, **options):
+        super().__init__()
+        self.min_bytes = options.get("min_bytes", 4 * MB)
+        self.options = options
+        self.preloaded = False
+        self.algorithm = options.get("algorithm")
+        self.rs_codec = options.get("rs_codec")
+        self.ag_codec = options.get("ag_codec")
+
+    def is_beneficial(self, nbytes: int) -> bool:
+        return nbytes >= self.min_bytes
+
+    def preload(self):
+        self.preloaded = True
+
+
+def _make_flydsl_pcie_for_test() -> tuple[QuickAllReduce, _FakeFlyDSLPcie]:
+    quick_reduce = QuickAllReduce.__new__(QuickAllReduce)
+    quick_reduce.disabled = False
+    quick_reduce.flydsl_only = True
+    fake = _FakeFlyDSLPcie()
+    quick_reduce._flydsl_int4 = fake
+    return quick_reduce, fake
+
+
+@pytest.mark.parametrize(
+    "inp, expected",
+    [
+        pytest.param(_bf16(2 * MB), True, id="bf16_at_min"),
+        pytest.param(_bf16(2 * MB - 8), False, id="bf16_below_min"),
+        pytest.param(torch.empty(2 * MB, dtype=torch.float16), False, id="fp16"),
+        pytest.param(_bf16(4 * MB)[::2], False, id="non_contiguous"),
+    ],
+)
+def test_flydsl_pcie_takes_large_eager_bf16_only(inp: torch.Tensor, expected: bool):
+    quick_reduce, _ = _make_flydsl_pcie_for_test()
+
+    assert quick_reduce.should_quick_allreduce(inp) is expected
+    assert quick_reduce.uses_flydsl_int4(inp) is expected
+
+
+def test_flydsl_pcie_leaves_graph_capture_to_other_backends(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    quick_reduce, _ = _make_flydsl_pcie_for_test()
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+
+    assert not quick_reduce.should_quick_allreduce(_bf16(2 * MB))
+
+
+def test_flydsl_pcie_all_reduce_runs_flydsl_only(monkeypatch: pytest.MonkeyPatch):
+    quick_reduce, fake = _make_flydsl_pcie_for_test()
+    hip_calls = []
+    monkeypatch.setattr(ops, "qr_all_reduce", lambda *args: hip_calls.append(args))
+
+    quick_reduce.quick_all_reduce(_bf16(2 * MB))
+
+    assert fake.allreduce_calls == 1
+    assert not hip_calls
+
+
+@pytest.mark.parametrize(
+    "codecs, min_size_mb, expected",
+    [
+        pytest.param("int6/int6", None, ("int6", "int6", 4 * MB), id="int6"),
+        pytest.param("int4", None, ("int4", "int4", 4 * MB), id="one_codec"),
+        pytest.param("int6/int4", 8, ("int6", "int4", 8 * MB), id="min_override"),
+    ],
+)
+def test_init_flydsl_pcie_builds_the_configured_codecs(
+    monkeypatch: pytest.MonkeyPatch,
+    envs_cache_disabled,
+    codecs: str,
+    min_size_mb: int | None,
+    expected: tuple[str, str, int],
+):
+    monkeypatch.setenv("VLLM_ROCM_QUICK_REDUCE_FLYDSL_CODECS", codecs)
+    if min_size_mb is None:
+        monkeypatch.delenv("VLLM_ROCM_QUICK_REDUCE_MIN_SIZE_BYTES_MB", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_ROCM_QUICK_REDUCE_MIN_SIZE_BYTES_MB", str(min_size_mb))
+    monkeypatch.setattr(
+        aiter_ops.rocm_aiter_ops,
+        "is_flydsl_quick_reduce_available",
+        classmethod(lambda cls: True),
+    )
+    built = []
+
+    def create(*, group, device, rank, world_size, **options):
+        built.append(_FakeFlyDSLPcie(**options))
+        return built[-1]
+
+    monkeypatch.setattr(
+        aiter_ops.rocm_aiter_ops,
+        "create_flydsl_quick_all_reduce_int4",
+        staticmethod(create),
+    )
+    quick_reduce = QuickAllReduce.__new__(QuickAllReduce)
+    quick_reduce.disabled = True
+    quick_reduce._flydsl_int4 = None
+    quick_reduce.group = None
+    quick_reduce.device = torch.device("cpu")
+    quick_reduce.rank = 0
+    quick_reduce.world_size = 4
+
+    quick_reduce._init_flydsl_pcie()
+
+    rs_codec, ag_codec, min_bytes = expected
+    assert built[0].options == {
+        "algorithm": "ring",
+        "rs_codec": rs_codec,
+        "ag_codec": ag_codec,
+        "min_bytes": min_bytes,
+    }
+    assert built[0].preloaded
+    assert quick_reduce.flydsl_only
+    assert not quick_reduce.disabled
+
+
+def test_init_flydsl_pcie_stays_disabled_without_aiter(
+    monkeypatch: pytest.MonkeyPatch, envs_cache_disabled
+):
+    monkeypatch.setenv("VLLM_ROCM_QUICK_REDUCE_FLYDSL_CODECS", "int6/int6")
+    monkeypatch.setattr(
+        aiter_ops.rocm_aiter_ops,
+        "is_flydsl_quick_reduce_available",
+        classmethod(lambda cls: False),
+    )
+    quick_reduce = QuickAllReduce.__new__(QuickAllReduce)
+    quick_reduce.disabled = True
+    quick_reduce._flydsl_int4 = None
+
+    quick_reduce._init_flydsl_pcie()
+
+    assert quick_reduce.disabled
+    assert not quick_reduce.flydsl_only
+
+
+def test_flydsl_pcie_env_defaults(monkeypatch: pytest.MonkeyPatch, envs_cache_disabled):
+    monkeypatch.delenv("VLLM_ROCM_QUICK_REDUCE_FLYDSL_CODECS", raising=False)
+    monkeypatch.delenv("VLLM_ROCM_QUICK_REDUCE_FLYDSL_ALGORITHM", raising=False)
+
+    assert envs.VLLM_ROCM_QUICK_REDUCE_FLYDSL_CODECS is None
+    assert envs.VLLM_ROCM_QUICK_REDUCE_FLYDSL_ALGORITHM == "ring"
+
+
 def test_should_quick_allreduce_uses_builtin_min_size_when_unset():
     quick_reduce = _make_quick_allreduce_for_test(min_size_mb=None)
 
