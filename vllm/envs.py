@@ -121,6 +121,11 @@ if TYPE_CHECKING:
     VLLM_PLUGINS: list[str] | None = None
     VLLM_LORA_RESOLVER_CACHE_DIR: str | None = None
     VLLM_LORA_RESOLVER_HF_REPO_LIST: str | None = None
+    VLLM_PREFILL_DP_TOKEN_BALANCE: str = "0"
+    VLLM_PREFILL_DP_TOKEN_BALANCE_SLACK: float = 1.05
+    VLLM_PREFILL_DP_TOKEN_BALANCE_ROUND: int = 256
+    VLLM_PREFILL_DP_TOKEN_BALANCE_MIN_TOKENS: int = 8192
+    VLLM_PREFILL_DP_TOKEN_BALANCE_LOG_STEPS: int = 200
     VLLM_USE_AOT_COMPILE: bool = False
     VLLM_USE_BYTECODE_HOOK: bool = True
     VLLM_FORCE_AOT_LOAD: bool = False
@@ -795,6 +800,28 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Dump fx graphs to the given directory.
     # It will override CompilationConfig.debug_dump_path if set.
     "VLLM_DEBUG_DUMP_PATH": lambda: os.environ.get("VLLM_DEBUG_DUMP_PATH", None),
+    # Cap each DP rank's next prefill step at about the mean of the ranks'
+    # schedulable tokens (opt-in, prefill engines with DP + EP). "1"/"cap":
+    # cap; "log": measure only; "0": off. See vllm/v1/core/sched/dp_token_balance.py.
+    "VLLM_PREFILL_DP_TOKEN_BALANCE": lambda: os.getenv(
+        "VLLM_PREFILL_DP_TOKEN_BALANCE", "0"
+    ),
+    # Headroom over the mean demand when capping.
+    "VLLM_PREFILL_DP_TOKEN_BALANCE_SLACK": lambda: float(
+        os.getenv("VLLM_PREFILL_DP_TOKEN_BALANCE_SLACK") or "1.05"
+    ),
+    # Round the cap up to a multiple of this many tokens.
+    "VLLM_PREFILL_DP_TOKEN_BALANCE_ROUND": lambda: int(
+        os.getenv("VLLM_PREFILL_DP_TOKEN_BALANCE_ROUND") or "256"
+    ),
+    # The cap never goes below this many tokens (or one cache block).
+    "VLLM_PREFILL_DP_TOKEN_BALANCE_MIN_TOKENS": lambda: int(
+        os.getenv("VLLM_PREFILL_DP_TOKEN_BALANCE_MIN_TOKENS") or "8192"
+    ),
+    # Log the balancer's statistics every this many steps.
+    "VLLM_PREFILL_DP_TOKEN_BALANCE_LOG_STEPS": lambda: int(
+        os.getenv("VLLM_PREFILL_DP_TOKEN_BALANCE_LOG_STEPS") or "200"
+    ),
     # Feature flag to enable/disable AOT compilation. This will ensure
     # compilation is done in warmup phase and the compilation will be
     # reused in subsequent calls.

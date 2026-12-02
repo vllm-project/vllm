@@ -2700,6 +2700,10 @@ class DPEngineCoreProc(EngineCoreProc):
             engine_index=dp_rank,
             tensor_queue=tensor_queue,
         )
+        # None unless VLLM_PREFILL_DP_TOKEN_BALANCE is set.
+        from vllm.v1.core.sched.dp_token_balance import DPTokenBalancer
+
+        self._dp_token_balancer = DPTokenBalancer.maybe_create(self)
 
     def _init_data_parallel(self, vllm_config: VllmConfig):
         # Configure GPUs and stateless process group for data parallel.
@@ -2935,6 +2939,12 @@ class DPEngineCoreProc(EngineCoreProc):
         raise SystemExit
 
     def _has_global_unfinished_reqs(self, local_unfinished: bool) -> bool:
+        # Every DP rank reaches this once per lockstep
+        # iteration (ranks without work after their dummy batch), so the
+        # per-step exchange cannot be skipped by any rank.
+        balancer = getattr(self, "_dp_token_balancer", None)
+        if balancer is not None:
+            balancer.step(self)
         # Sync step 1 too: an idle pause needs one dummy batch, not a full interval.
         self.step_counter += 1
         if self.step_counter != 1 and self.step_counter % self.dp_sync_interval != 0:
@@ -2955,6 +2965,8 @@ class DPEngineCoreProc(EngineCoreProc):
             # Coordinator disabled: never idle-pause; engines keep stepping.
             return True
 
+        if not has_unfinished and balancer is not None:
+            balancer.end_wave(self)
         return has_unfinished
 
     def reinitialize_distributed(

@@ -162,6 +162,12 @@ class Scheduler(SchedulerInterface):
         self.adaptive_long_prefill_threshold = (
             self.scheduler_config.long_prefill_token_threshold_adaptive
         )
+        # DPEngineCoreProc sets the next step's token cap
+        # (v1/core/sched/dp_token_balance.py); None keeps the budget as is.
+        self.dp_token_budget: int | None = None
+        self._dp_balance_on = False
+        self._dp_last_scheduled_tokens = 0
+        self._dp_new_req_tokens_ema: float | None = None
         self.max_model_len = vllm_config.model_config.max_model_len
         self.enable_kv_cache_events = (
             self.kv_events_config is not None
@@ -759,6 +765,8 @@ class Scheduler(SchedulerInterface):
         req_to_new_blocks: dict[str, KVCacheBlocks] = {}
         num_scheduled_tokens: dict[str, int] = {}
         token_budget = self.max_num_scheduled_tokens
+        if self.dp_token_budget is not None:
+            token_budget = min(token_budget, self.dp_token_budget)
         spec = self.vllm_config.speculative_config
         draft_slots = spec.max_num_new_slots_for_drafting if spec is not None else 0
         input_budget = self.scheduler_config.max_num_batched_tokens
@@ -1272,6 +1280,14 @@ class Scheduler(SchedulerInterface):
                         num_new_local_computed_tokens + num_external_computed_tokens
                     )
                     assert num_computed_tokens <= request.num_tokens
+                    if self._dp_balance_on:
+                        from vllm.v1.core.sched.dp_token_balance import (
+                            observe_new_request_tokens,
+                        )
+
+                        observe_new_request_tokens(
+                            self, request.num_tokens - num_computed_tokens
+                        )
                     # DSV41 SWA bounded replay: a KV load that carries the
                     # window is taken as is; any other hit no longer than the
                     # replayed window would be recomputed in full and save
@@ -1704,6 +1720,7 @@ class Scheduler(SchedulerInterface):
 
         # Check if the scheduling constraints are satisfied.
         total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
+        self._dp_last_scheduled_tokens = total_num_scheduled_tokens
         assert total_num_scheduled_tokens <= self.max_num_scheduled_tokens
 
         assert token_budget >= 0
