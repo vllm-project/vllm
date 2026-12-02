@@ -244,13 +244,34 @@ steps:
     - vllm/v1/kv_offload/
     - tests/v1/kv_offload/
     - tests/v1/kv_connector/unit/test_offloading_connector.py
+    - tests/v1/kv_connector/unit/offloading_connector/
   commands:
     - >-
       bash .buildkite/scripts/hardware_ci/run-intel-test.sh
       'export VLLM_WORKER_MULTIPROC_METHOD=spawn &&
       cd tests &&
       pytest -v -s v1/kv_offload &&
-      pytest -v -s v1/kv_connector/unit/test_offloading_connector.py'
+      pytest -v -s v1/kv_connector/unit/test_offloading_connector.py &&
+      pytest -v -s v1/kv_connector/unit/offloading_connector'
+
+- label: ":intel: (BMG) KV Offload GSM8K accuracy (2 GPUs)"
+  key: xpu-kv-offload-gsm8k-2-gpus
+  timeout_in_minutes: 45
+  device: intel_gpu_k8s
+  num_devices: 2
+  resource_claim_template: b70-2
+  working_dir: "/vllm-workspace/"
+  env:
+    VLLM_TEST_DEVICE: "xpu"
+    VLLM_WORKER_MULTIPROC_METHOD: "spawn"
+  source_file_dependencies:
+    - vllm/distributed/kv_transfer/kv_connector/v1/offloading/
+    - vllm/v1/kv_offload/
+    - vllm/platforms/xpu.py
+    - tests/evals/gsm8k/test_gsm8k_offloading_xpu.py
+  commands:
+    - cd tests
+    - pytest -s -v evals/gsm8k/test_gsm8k_offloading_xpu.py
 
 - label: ":intel: (BMG) NixlConnector PD accuracy (4 GPUs)"
   key: nixlconnector-pd-accuracy-4-gpus
