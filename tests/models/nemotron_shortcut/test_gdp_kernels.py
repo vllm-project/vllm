@@ -211,12 +211,15 @@ def test_ragged_verify_runs_without_sync_and_in_a_graph(drafts):
     torch.testing.assert_close(ssm, eager_states[1], atol=0, rtol=0)
 
 
+# Cake on SM100/SM103 requires three Householder steps.
+@pytest.mark.parametrize("backend,householder", [("auto", 2), ("auto", 3), ("cake", 3)])
 @pytest.mark.parametrize("heads", [4, 24])
 @pytest.mark.parametrize("lengths", [(1,), (7, 130), (64, 1, 200)])
-def test_prefill_kernel_matches_recurrence(lengths, heads):
+def test_prefill_kernel_matches_recurrence(lengths, heads, householder, backend):
     """Prefill over packed sequences of different lengths, from initial
-    states, with each token's Householder steps on dim 1."""
-    mixer = _mixer(heads)
+    states, with each token's Householder steps on dim 1, on each
+    `--gdp-prefill-backend`."""
+    mixer = _mixer(heads, householder)
     device = mixer.A_log.device
     torch.manual_seed(7)
     heads, n, tokens = mixer.num_heads, mixer.num_householder, sum(lengths)
@@ -229,7 +232,7 @@ def test_prefill_kernel_matches_recurrence(lengths, heads):
     starts = torch.tensor([0, *lengths], device=device).cumsum(0).to(torch.int32)
     decay = -mixer.A_log.float().exp() * F.softplus(a.float() + mixer.dt_bias)
     out, last = gdp_prefill(
-        q, k, v, decay, b.float().sigmoid(), initial.clone(), starts
+        q, k, v, decay, b.float().sigmoid(), initial.clone(), starts, backend=backend
     )
     expected = torch.empty(tokens, heads, VALUE, device=device)
     for request, (start, stop) in enumerate(zip(starts[:-1], starts[1:])):

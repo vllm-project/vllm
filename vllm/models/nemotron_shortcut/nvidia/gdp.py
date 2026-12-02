@@ -13,6 +13,7 @@ gdp_recur.py instead.
 import functools
 import importlib
 from dataclasses import dataclass
+from typing import Literal
 
 import torch
 from torch import nn
@@ -157,6 +158,7 @@ def gdp_prefill(
     cu_seqlens: torch.Tensor,
     out: torch.Tensor | None = None,
     gates: tuple[torch.Tensor, torch.Tensor] | None = None,
+    backend: Literal["auto", "cudnn", "cake"] = "auto",
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Chunked GDP prefill over packed sequences: the outputs and each
     sequence's final state. `key`, `value` and `beta` hold each token's
@@ -176,6 +178,7 @@ def gdp_prefill(
         initial_state,
         cu_seqlens,
         out,
+        backend=backend,
     )
 
 
@@ -507,6 +510,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         compilation_config.static_forward_context[prefix] = self
         self.kv_cache = (torch.tensor([]), torch.tensor([]))
         self.num_spec = vllm_config.num_speculative_tokens
+        self.prefill_backend = vllm_config.mamba_config.gdp_prefill_backend
         self.vllm_config = vllm_config
         # The MTP verify's kernel: the CUDA recurrence where it serves this
         # layer's shapes (gdp_recur.supported), else FlashInfer's. The verify
@@ -1239,6 +1243,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
                 query_start_loc,
                 out,
                 gates=gates,
+                backend=self.prefill_backend,
             )
             # The final-state scatter in one PDL launch, else index_put_.
             if not (pdl and gdp_pdl.scatter_rows(ssm_state, state_indices, last_state)):
@@ -1322,6 +1327,9 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         nothing written, when the series does not apply: an offset off the
         64-token cadence or a call FROST does not chain (the two calls are then
         as fast). `pdl`: gdp_pdl.py."""
+        # Only cuDNN can export the intermediate states in one call.
+        if self.prefill_backend == "cake":
+            return None
         if split.series_rows is None:
             gdp_series.count("off_cadence")
             return None
@@ -1437,6 +1445,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
                 init,
                 cu_seqlens,
                 output,
+                backend=self.prefill_backend,
             )
 
         n1 = split.num_tokens_1
