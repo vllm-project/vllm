@@ -46,7 +46,7 @@ impl HfChatBackend {
     ) -> Result<Self> {
         let model_config = load_model_config(files.config_path.as_deref())?;
         let model_type = model_config.model_type().unwrap_or_default();
-        let multimodal_model_info = if options.language_model_only {
+        let mut multimodal_model_info = if options.language_model_only {
             None
         } else {
             MultimodalModelInfo::from_paths(
@@ -67,6 +67,11 @@ impl HfChatBackend {
         };
         if multimodal_model_info.is_none() && !options.mm_processor_kwargs.is_empty() {
             bail_multimodal!("mm_processor_kwargs requires a supported multimodal processor");
+        }
+        if let Some(info) = multimodal_model_info.as_mut() {
+            info.set_video_pruning_rate(options.video_pruning_rate)?;
+        } else if options.video_pruning_rate.is_some_and(|rate| f64::from(rate) > 0.0) {
+            bail_multimodal!("video_pruning_rate requires a supported multimodal processor");
         }
         let multimodal_render_info = resolve_multimodal_render_info(multimodal_model_info.as_ref());
         let response_template = load_response_template(&files)?;
@@ -175,6 +180,11 @@ pub(super) async fn load_model_backends(
     options: LoadModelBackendsOptions,
     registry: &ModelRegistry,
 ) -> Result<LoadedModelBackends> {
+    if options.skip_tokenizer_init
+        && options.video_pruning_rate.is_some_and(|rate| f64::from(rate) > 0.0)
+    {
+        bail_multimodal!("video_pruning_rate requires tokenizer initialization");
+    }
     let mut files = ResolvedModelFiles::from_sources(&ModelFileSources {
         model: ModelSource {
             id: model_id.to_string(),
@@ -352,6 +362,7 @@ mod tests {
                 limit_mm_per_prompt: HashMap::new(),
                 mm_processor_kwargs: HashMap::new(),
                 media_access: Default::default(),
+                video_pruning_rate: None,
                 skip_tokenizer_init: false,
                 hf_token: None,
             },
@@ -1022,6 +1033,20 @@ mod tests {
             &dir.path().join("config.json"),
             r#"{"model_type":"qwen3","vocab_size":128}"#,
         );
+
+        let pruning_error = super::load_model_backends(
+            dir.path().to_str().unwrap(),
+            LoadModelBackendsOptions {
+                skip_tokenizer_init: true,
+                video_pruning_rate: Some(0.5.try_into().unwrap()),
+                ..Default::default()
+            },
+            &crate::registry::builtin(),
+        )
+        .await
+        .err()
+        .expect("pruning requires frontend tokenization");
+        assert!(pruning_error.to_report_string().contains("requires tokenizer initialization"));
 
         let backends = super::load_model_backends(
             dir.path().to_str().unwrap(),
