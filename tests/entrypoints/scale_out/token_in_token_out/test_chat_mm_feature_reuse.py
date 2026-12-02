@@ -391,6 +391,27 @@ def test_engine_input_from_features_rejects_out_of_bounds():
         engine_input_from_features([1] * 100, features, mm_cache=None)
 
 
+def test_metadata_only_accepted_with_remote_prefill():
+    """The reuse-time gate accepts the same two mechanisms as the
+    parse-time gate: metadata-only items with no ec_transfer_params are
+    valid when kv_transfer_params carries do_remote_prefill=true (the KV
+    transfer prefill handoff), so the two gates cannot drift."""
+    features = MultiModalFeatures(
+        mm_hashes={"image": ["image_A"]},
+        mm_placeholders={"image": [PlaceholderRangeInfo(offset=0, length=1)]},
+        kwargs_data={"image": [None]},
+        mm_metadata={"image": [_valid_features().kwargs_data["image"][0]]},
+    )
+    # Without either mechanism: rejected.
+    with pytest.raises(ValueError, match="do_remote_prefill"):
+        engine_input_from_features([1, 2, 3], features, mm_cache=None)
+    # With the remote-prefill handoff: accepted.
+    engine_input = engine_input_from_features(
+        [1, 2, 3], features, mm_cache=None, remote_prefill=True
+    )
+    assert engine_input["type"] == "multimodal"
+
+
 def test_engine_input_from_features_rejects_metadata_only_without_ec():
     features = MultiModalFeatures(
         mm_hashes={"image": ["image_A"]},

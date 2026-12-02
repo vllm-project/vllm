@@ -1025,6 +1025,10 @@ class OnlineRenderer:
                     cache_salt=getattr(request, "cache_salt", None),
                     mm_cache=renderer.mm_processor_cache,
                     ec_transfer_params=getattr(request, "ec_transfer_params", None),
+                    remote_prefill=(
+                        getattr(request, "kv_transfer_params", None) or {}
+                    ).get("do_remote_prefill")
+                    is True,
                 )
             except ValueError as e:
                 raise VLLMValidationError(

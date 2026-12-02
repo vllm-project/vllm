@@ -213,18 +213,23 @@ def validate_feature_bounds(
 
 
 def validate_metadata_only(
-    features: MultiModalFeatures, ec_transfer_params: dict[str, Any] | None
+    features: MultiModalFeatures,
+    ec_transfer_params: dict[str, Any] | None,
+    *,
+    remote_prefill: bool = False,
 ) -> None:
-    """Check metadata-only items are only used with EC transfer.
+    """Check metadata-only items arrive with a transfer mechanism.
 
     A `None` entry in `kwargs_data` means the item's embeddings are
-    expected to arrive through the encoder-cache connector; without
-    `ec_transfer_params` the engine has no pixel values and would fail
-    deep in engine core instead of returning a 400. Shared by the
-    `GenerateRequest` parse-time validator and
-    `engine_input_from_features`.
+    expected to arrive through the encoder-cache connector or the KV
+    transfer prefill handoff; without `ec_transfer_params` or
+    `kv_transfer_params.do_remote_prefill` the engine has no pixel
+    values and would fail deep in engine core instead of returning a
+    400. Shared by the `GenerateRequest` parse-time validator and
+    `engine_input_from_features`, which accept the same two mechanisms
+    so the parse-time gate and the reuse-time gate cannot drift.
     """
-    if ec_transfer_params:
+    if ec_transfer_params or remote_prefill:
         return
     if not any(
         item is not None
@@ -240,7 +245,8 @@ def validate_metadata_only(
             for metadata, kwargs in zip(metadata_items, kwargs_items, strict=True)
         ):
             raise ValueError(
-                "metadata-only multimodal items require ec_transfer_params"
+                "metadata-only multimodal items require ec_transfer_params "
+                "or kv_transfer_params with do_remote_prefill=true"
             )
 
 
@@ -251,6 +257,7 @@ def engine_input_from_features(
     cache_salt: str | None = None,
     mm_cache: BaseMultiModalProcessorCache | None = None,
     ec_transfer_params: dict[str, Any] | None = None,
+    remote_prefill: bool = False,
 ) -> MultiModalInput:
     """Build a multimodal engine input from forwarded render features.
 
@@ -276,7 +283,7 @@ def engine_input_from_features(
     do not remove one side — the chat path only has this gate.
     """
     validate_feature_bounds(token_ids, features)
-    validate_metadata_only(features, ec_transfer_params)
+    validate_metadata_only(features, ec_transfer_params, remote_prefill=remote_prefill)
 
     # Deserialize full tensor data and optional metadata-only data.
     mm_kwargs = mm_kwargs_from_features(features)
