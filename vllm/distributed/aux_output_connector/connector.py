@@ -230,11 +230,12 @@ class AuxOutputSchedulerConnector(ABC):
     def _emit_start(request: Request) -> int:
         if request.num_output_tokens:
             return request.num_tokens - 1
-        params = request.sampling_params
-        assert params is not None
-        start = params.aux_prompt_start or params.routed_experts_prompt_start
+        assert request.sampling_params is not None
         # A P/D prefiller may cut the prompt short of the requested start.
-        return min(start, request.num_prompt_tokens)
+        return min(
+            request.sampling_params.routed_experts_prompt_start,
+            request.num_prompt_tokens,
+        )
 
 
 class InlineAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):

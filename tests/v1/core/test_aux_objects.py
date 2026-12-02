@@ -80,7 +80,7 @@ def _requests(
         params = SamplingParams(
             max_tokens=max_tokens,
             ignore_eos=True,
-            aux_prompt_start=prompt_start,
+            routed_experts_prompt_start=prompt_start,
         )
         params.update_from_generation_config({}, EOS_TOKEN_ID)
         out.append(
@@ -278,7 +278,7 @@ def _check(engine: _Engine):
         if aborted and objects is None:
             continue
         assert objects is not None
-        start = req.sampling_params.aux_prompt_start
+        start = req.sampling_params.routed_experts_prompt_start
         first, end = start - start % _BLOCK, num_tokens - 1
         assert len({k for k, _, _ in objects}) == len(objects)
         tail_re = re.compile(rf"{_PREFIX}/{re.escape(salt_dir)}/tail-[0-9a-f]{{32}}")
@@ -446,7 +446,7 @@ def test_only_requests_of_a_cache_salt_hit_its_blocks(
     ],
     ids=["hit-blocks", "mid-block", "prompt-length", "prompt-length-then-decode"],
 )
-def test_listing_covers_the_positions_from_aux_prompt_start(
+def test_listing_covers_the_positions_from_the_prompt_start(
     prompt, max_tokens, prompt_start, hit, expected
 ):
     engine = _Engine()

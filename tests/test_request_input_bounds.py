@@ -208,42 +208,6 @@ def test_routed_experts_offset_validated_before_engine_submission(offset):
 
 
 @pytest.mark.parametrize(
-    "start,alias,enabled,expected",
-    [
-        (2, 0, True, 2),
-        (0, 2, True, 2),
-        (2, 2, True, 2),
-        (3, 0, True, 3),
-        (2, 1, True, "disagree"),
-        (4, 0, True, "between 0 and"),
-        (-1, 0, True, "between 0 and"),
-        (2**127, 0, False, "aux_prompt_start"),
-        (-1, 0, False, "aux_prompt_start"),
-    ],
-)
-def test_aux_prompt_start_validated_before_engine_submission(
-    start, alias, enabled, expected
-):
-    processor = _mock_input_processor()
-    processor.vllm_config.aux_output_config = AuxOutputConfig(
-        enable_return_routed_experts=enabled
-    )
-    params = SamplingParams(aux_prompt_start=start, routed_experts_prompt_start=alias)
-    prompt = {"type": "token", "prompt_token_ids": [1, 2, 3]}
-    args = (processor, "0", prompt, params, ("generate",))
-    if isinstance(expected, str):
-        with pytest.raises(VLLMValidationError, match=expected):
-            InputProcessor.process_inputs(*args)
-        return
-    request = InputProcessor.process_inputs(*args)
-    assert request.sampling_params.aux_prompt_start == expected
-    assert (params.aux_prompt_start, params.routed_experts_prompt_start) == (
-        start,
-        alias,
-    )
-
-
-@pytest.mark.parametrize(
     "key_prefix,enabled,cache_salt,kwargs,resumable,error",
     [
         ("job", True, "user", {}, False, None),
