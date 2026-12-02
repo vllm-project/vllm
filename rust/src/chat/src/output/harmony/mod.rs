@@ -398,11 +398,13 @@ async fn harmony_assistant_event_stream(
         match event {
             DecodedTextEvent::Start {
                 prompt_token_ids,
+                prompt_cache_usage,
                 prompt_logprobs,
                 ..
             } => {
                 y.yield_ok(AssistantEvent::Start {
                     prompt_token_ids,
+                    prompt_cache_usage,
                     prompt_logprobs,
                 })
                 .await;
