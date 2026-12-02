@@ -563,6 +563,8 @@ class SingleDirectionOffloadingHandler:
         job_id: int,
         device_ptrs: DevicePointers,
         cpu_spec: BlockIDsLoadStoreSpec,
+        *,
+        ready_event: torch.Event | None = None,
     ) -> bool:
         cpu_blocks = cpu_spec.block_ids
         assert cpu_blocks.ndim == 1
@@ -636,7 +638,14 @@ class SingleDirectionOffloadingHandler:
         # the step that allocates it for the load and cannot retract zeroing
         # shipped in an earlier step for a since-reallocated block; with async
         # scheduling nothing else orders that zeroing against this copy.
-        stream.wait_stream(current_platform.current_stream())
+        if self.gpu_to_cpu:
+            # The caller says what position the copied data is valid after. It
+            # records one event, created on first use and re-recorded since, so
+            # this wait binds the record that exists here.
+            if ready_event is not None:
+                stream.wait_event(ready_event)
+        else:
+            stream.wait_stream(current_platform.current_stream())
         if self._transfers:
             last_transfer: Transfer = self._transfers[-1]
             last_event = last_transfer.end_event
@@ -957,11 +966,18 @@ class CPUOffloadingWorker(OffloadingWorker):
         self._ready.set()
 
     def submit_store(
-        self, job_id: int, device_ptrs: DevicePointers, dst_spec: LoadStoreSpec
+        self,
+        job_id: int,
+        device_ptrs: DevicePointers,
+        dst_spec: LoadStoreSpec,
+        *,
+        ready_event: torch.Event | None = None,
     ) -> bool:
         """Async GPU -> CPU."""
         assert isinstance(dst_spec, BlockIDsLoadStoreSpec)
-        return self._store_handler.transfer_async(job_id, device_ptrs, dst_spec)
+        return self._store_handler.transfer_async(
+            job_id, device_ptrs, dst_spec, ready_event=ready_event
+        )
 
     def submit_load(
         self,

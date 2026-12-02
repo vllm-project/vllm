@@ -13,11 +13,13 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     OffloadingConnectorMetadata,
     OffloadingWorkerMetadata,
     ReqId,
+    store_lag,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
     get_offloading_group_ids,
 )
 from vllm.logger import init_logger
+from vllm.platforms import current_platform
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -33,6 +35,7 @@ from vllm.v1.kv_offload.base import (
     OffloadingSpec,
     OffloadingWorker,
 )
+from vllm.v1.kv_offload.config import StoreSyncMode
 from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers
 
 logger = init_logger(__name__)
@@ -67,12 +70,24 @@ class OffloadingConnectorWorker:
         # job_id -> req_id for in-flight loads (None for sync loads).
         self._load_jobs: dict[int, ReqId | None] = {}
         self._failed_recving: set[ReqId] = set()
+        # Deferred stores: job_id, GPU source, destination, and the step that
+        # wrote the data the job copies.
         self._unsubmitted_store_jobs: list[
-            tuple[int, GPULoadStoreSpec, LoadStoreSpec]
+            tuple[int, GPULoadStoreSpec, LoadStoreSpec, int | None]
         ] = []
         self._connector_worker_meta = OffloadingWorkerMetadata()
         # Under async_init, report readiness once.
         self._report_ready = self.spec.async_init
+        # Steps between the data of a store and its copy that need no fence
+        # against the compute stream.
+        self._store_lag = store_lag(vllm_config)
+        self._store_sync_mode = StoreSyncMode.from_config(
+            getattr(spec.config, "store_sync_mode", None)
+        )
+        # The compute stream's current position, for a copy that must wait for
+        # it. Created lazily, once, and re-recorded for every copy: a wait that
+        # is already queued keeps the record it saw.
+        self._tail: torch.Event | None = None
 
     def _init_worker(self, kv_caches: CanonicalKVCaches) -> None:
         self._kv_caches = kv_caches
@@ -240,43 +255,77 @@ class OffloadingConnectorWorker:
 
         self._init_worker(canonical_kv_caches)
 
+    def _store_needs_tail(self, job_record_step: int | None, current_step: int) -> bool:
+        """Whether a store copy must wait for the compute stream's tail.
+
+        The tail is the compute stream's position at submission. `blocking`
+        waits for it always. Under `lag` a copy waits only while the step that
+        wrote its data may still be running: the engine has received the
+        output of step `current_step - lag`. A completed load
+        (`job_record_step is None`) wrote the data outside any step of this
+        engine.
+        """
+        if self._store_sync_mode is StoreSyncMode.BLOCKING:
+            return True
+        if job_record_step is None:
+            return False
+        return current_step - job_record_step < self._store_lag
+
+    def _capture_tail(self) -> torch.Event:
+        """An event that completes when the compute stream reaches this point."""
+        if self._tail is None:
+            self._tail = self._new_event()
+        self._tail.record(current_platform.current_stream())
+        return self._tail
+
+    def _submit_store(
+        self,
+        job: tuple[int, GPULoadStoreSpec, LoadStoreSpec, int | None],
+        current_step: int,
+    ) -> None:
+        assert self.worker is not None
+        job_id, src_spec, dst_spec, job_record_step = job
+        device_ptrs = resolve_device_pointers(src_spec, self._kv_caches)
+        needs_tail = self._store_needs_tail(job_record_step, current_step)
+        success = self.worker.submit_store(
+            job_id,
+            device_ptrs,
+            dst_spec,
+            ready_event=self._capture_tail() if needs_tail else None,
+        )
+        assert success
+
     def handle_preemptions(self, kv_connector_metadata: OffloadingConnectorMetadata):
         assert self.worker is not None
+        current_step = kv_connector_metadata.current_step
+        jobs_to_flush = kv_connector_metadata.jobs_to_flush or set()
 
-        # Pop jobs_to_flush from store_jobs into _unsubmitted_store_jobs
-        # so the existing submission loop below submits them before wait().
-        if kv_connector_metadata.jobs_to_flush:
-            for job_id in kv_connector_metadata.jobs_to_flush:
-                entry = kv_connector_metadata.store_jobs.pop(job_id, None)
-                if entry is not None:
-                    if not self._is_store_writer:
-                        self._connector_worker_meta.mark_completed(job_id)
-                        continue
-                    assert isinstance(entry.src_spec, GPULoadStoreSpec)
-                    self._unsubmitted_store_jobs.append(
-                        (job_id, entry.src_spec, entry.dst_spec)
-                    )
+        # Pop the flushed jobs out of store_jobs, so the submission loop below
+        # covers them and prepare_store_kv does not defer them to a later step.
+        flushed: list[tuple[int, GPULoadStoreSpec, LoadStoreSpec, int | None]] = []
+        for job_id in jobs_to_flush:
+            entry = kv_connector_metadata.store_jobs.pop(job_id, None)
+            if entry is None:
+                continue
+            if not self._is_store_writer:
+                self._connector_worker_meta.mark_completed(job_id)
+                continue
+            assert isinstance(entry.src_spec, GPULoadStoreSpec)
+            flushed.append((job_id, entry.src_spec, entry.dst_spec, entry.record_step))
 
-        # Submit deferred stores from previous step (and jobs_to_flush above).
-        for job_id, src_spec, dst_spec in self._unsubmitted_store_jobs:
-            assert isinstance(src_spec, GPULoadStoreSpec)
-            device_ptrs = resolve_device_pointers(src_spec, self._kv_caches)
-            success = self.worker.submit_store(job_id, device_ptrs, dst_spec)
-            assert success
-        self._unsubmitted_store_jobs.clear()
+        for job in flushed + self._unsubmitted_store_jobs:
+            self._submit_store(job, current_step)
+        self._unsubmitted_store_jobs = []
 
-        if kv_connector_metadata.jobs_to_flush:
-            self.worker.wait(kv_connector_metadata.jobs_to_flush)
+        if jobs_to_flush:
+            self.worker.wait(jobs_to_flush)
 
     def start_kv_transfers(self, metadata: OffloadingConnectorMetadata):
         assert self.worker is not None
         if not metadata.offloading_enabled:
             assert not metadata.store_jobs and not metadata.load_jobs
-        for job_id, src_spec, dst_spec in self._unsubmitted_store_jobs:
-            assert isinstance(src_spec, GPULoadStoreSpec)
-            device_ptrs = resolve_device_pointers(src_spec, self._kv_caches)
-            success = self.worker.submit_store(job_id, device_ptrs, dst_spec)
-            assert success
+        for job in self._unsubmitted_store_jobs:
+            self._submit_store(job, metadata.current_step)
         self._unsubmitted_store_jobs.clear()
 
         sync_job_ids: set[int] = set()
@@ -308,7 +357,7 @@ class OffloadingConnectorWorker:
             # to token sampling, thereby avoiding delays to token generation.
             assert isinstance(entry.src_spec, GPULoadStoreSpec)
             self._unsubmitted_store_jobs.append(
-                (job_id, entry.src_spec, entry.dst_spec)
+                (job_id, entry.src_spec, entry.dst_spec, entry.record_step)
             )
 
     def get_finished(self, finished_req_ids: set[str]) -> tuple[set[str], set[str]]:
@@ -356,6 +405,15 @@ class OffloadingConnectorWorker:
                 finished_recving.add(req_id)
 
         return set(), finished_recving
+
+    @staticmethod
+    def _new_event() -> torch.Event:
+        stream = current_platform.current_stream()
+        # A platform stream wrapper need not expose its device.
+        device = getattr(stream, "device", None) or torch.device(
+            current_platform.device_type
+        )
+        return torch.Event(device=device)
 
     def take_failed_recving(self) -> set[ReqId]:
         """Drain the requests whose load failed since the last call."""

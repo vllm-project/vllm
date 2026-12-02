@@ -149,6 +149,7 @@ Files are named by block content hash, so blocks written by an earlier run or by
 | `max_tracker_size` | no | `64000` | single-tier | Max entries in the lookup tracker. |
 | `async_init` | no | `false` | single-tier | Pre-fault and pin the CPU buffer in the background; the engine serves without offloading until every worker is ready. CUDA and XPU only. |
 | `async_init_pin_pace` | no | `2.0` | single-tier | Pause after each background pin call, as a multiple of its duration. |
+| `store_sync_mode` | no | `blocking` | both | When a store copy may start, relative to the step that wrote its data. `lag` releases the copy once the engine has queued enough later steps that the writing step is known to be done. `blocking` makes every copy wait for the compute stream's current position. A model whose runner writes a block before a store copy reads it needs `blocking`: it zeroes a new block when the KV cache needs zeroing, and it copies a block on a prefix-cache hit that ends inside it. Any other mode is rejected at startup for such a model. |
 | `secondary_tiers` | no | `[]` | multi-tier | List of secondary tier configs (see below). |
 | `tier_poll_interval_s` | no | `0.001` | multi-tier | Pause between tier-poll rounds for tiers that must be serviced between engine steps (currently `p2p`). See [Threading model](#threading-model). Set to `0` to disable the thread and service those tiers once per engine step instead. |
 | `offload_prompt_only` | no | `true` | both | If `true`, only prompt (prefill) blocks are offloaded; decode blocks are skipped. |
@@ -265,7 +266,9 @@ If you control the process that constructs the vLLM engine (e.g. an embedding ap
 ```python
 from vllm.v1.kv_offload.cpu.policies.factory import CachePolicyFactory
 
-CachePolicyFactory.register_cache_policy("my_policy", "my_package.my_module", "MyCachePolicy")
+CachePolicyFactory.register_cache_policy(
+    "my_policy", "my_package.my_module", "MyCachePolicy"
+)
 ```
 
 Then set `"eviction_policy": "my_policy"` in `kv_connector_extra_config`, the same as `"lru"`/`"arc"`. This only takes effect within the process that ran the `register_cache_policy` call — it does not help when the server is launched as a separate process (e.g. via the `vllm serve` CLI), where the out-of-tree `cache_policy_module_path` config above is the only option.

@@ -761,9 +761,19 @@ class OffloadingWorker(ABC):
 
     @abstractmethod
     def submit_store(
-        self, job_id: int, device_ptrs: DevicePointers, dst_spec: LoadStoreSpec
+        self,
+        job_id: int,
+        device_ptrs: DevicePointers,
+        dst_spec: LoadStoreSpec,
+        *,
+        ready_event: torch.Event | None = None,
     ) -> bool:
-        """Async device -> offloaded medium."""
+        """Async device -> offloaded medium.
+
+        The copy starts only after `ready_event` completes. `None` means the
+        data is already valid, so the copy needs no order against the compute
+        stream.
+        """
 
     @abstractmethod
     def submit_load(

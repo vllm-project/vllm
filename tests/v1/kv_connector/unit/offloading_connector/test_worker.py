@@ -7,6 +7,7 @@ import pytest
 import torch
 
 from tests.v1.kv_connector.unit.offloading_connector.utils import (
+    FakeEvent,
     make_kv_cache_group,
     make_kv_cache_group_from_specs,
 )
@@ -42,6 +43,7 @@ from vllm.v1.kv_offload.config import (
     OffloadingConfig,
     OffloadingModelConfig,
     OffloadingParallelConfig,
+    StoreSyncMode,
 )
 
 NUM_BLOCKS = 10
@@ -84,7 +86,11 @@ def _allocate_kv_caches(
     )
 
 
-def _single_rank_vllm_config(total_kv_heads: int):
+def _single_rank_vllm_config(
+    total_kv_heads: int,
+    max_concurrent_batches: int = 1,
+    speculative_config=None,
+):
     """A one-rank (TP=1) parallel config, as canonical mappings are derived
     from it."""
     vllm_config = MagicMock()
@@ -96,6 +102,8 @@ def _single_rank_vllm_config(total_kv_heads: int):
     parallel_config.world_size = 1
     parallel_config.rank = 0
     vllm_config.model_config.get_total_num_kv_heads.return_value = total_kv_heads
+    vllm_config.max_concurrent_batches = max_concurrent_batches
+    vllm_config.speculative_config = speculative_config
     return vllm_config
 
 
@@ -105,6 +113,9 @@ def _make_worker(
     rank: int = 0,
     canonical_layout: bool = False,
     config_replicated_layout: bool = True,
+    max_concurrent_batches: int = 1,
+    speculative_config=None,
+    store_sync_mode: StoreSyncMode = StoreSyncMode.LAG,
 ):
     """Create an OffloadingConnectorWorker with mocked dependencies."""
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
@@ -119,14 +130,19 @@ def _make_worker(
     spec.config.canonical_layout = canonical_layout
     spec.config.parallel.rank = rank
     spec.config.parallel.local_world_size = 4
+    spec.config.store_sync_mode = store_sync_mode
     spec.get_worker.return_value = MagicMock()
 
     worker = OffloadingConnectorWorker(
         spec=spec,
-        vllm_config=_single_rank_vllm_config(NUM_KV_HEADS),
+        vllm_config=_single_rank_vllm_config(
+            NUM_KV_HEADS, max_concurrent_batches, speculative_config
+        ),
         kv_cache_config=kv_cache_config,
     )
     worker.worker = MagicMock()
+    # The CPU platform records no events, so the tests supply a stand-in.
+    worker._new_event = FakeEvent  # type: ignore[method-assign]
 
     page_size = 128
     tensor = torch.zeros(NUM_BLOCKS, page_size, dtype=torch.int8, device=DEVICE_TYPE)
@@ -140,7 +156,9 @@ def _make_worker(
     return worker, spec
 
 
-def _store_metadata(job_id: int) -> OffloadingConnectorMetadata:
+def _store_metadata(
+    job_id: int, record_step: int | None = None, step: int = 0
+) -> OffloadingConnectorMetadata:
     return OffloadingConnectorMetadata(
         load_jobs={},
         store_jobs={
@@ -148,12 +166,16 @@ def _store_metadata(job_id: int) -> OffloadingConnectorMetadata:
                 req_id="req",
                 src_spec=GPULoadStoreSpec([0], group_sizes=(1,), block_indices=(0,)),
                 dst_spec=LoadStoreSpec(),
+                record_step=record_step,
             )
         },
+        current_step=step,
     )
 
 
-def _load_metadata(job_id: int, sync: bool = False) -> OffloadingConnectorMetadata:
+def _load_metadata(
+    job_id: int, sync: bool = False, step: int = 0
+) -> OffloadingConnectorMetadata:
     return OffloadingConnectorMetadata(
         load_jobs={
             job_id: TransferJob(
@@ -164,11 +186,14 @@ def _load_metadata(job_id: int, sync: bool = False) -> OffloadingConnectorMetada
             )
         },
         store_jobs={},
+        current_step=step,
     )
 
 
-def _empty_metadata() -> OffloadingConnectorMetadata:
-    return OffloadingConnectorMetadata(load_jobs={}, store_jobs={})
+def _empty_metadata(step: int = 0, jobs_to_flush: set[int] | None = None):
+    return OffloadingConnectorMetadata(
+        load_jobs={}, store_jobs={}, jobs_to_flush=jobs_to_flush, current_step=step
+    )
 
 
 def _offloading_config(rank: int = 0) -> OffloadingConfig:
@@ -876,3 +901,81 @@ def test_register_kv_caches_uniform_type(backend):
     assert layer_b_mapping is not None
     assert layer_a_mapping.parallelism_agnostic
     assert not layer_b_mapping.parallelism_agnostic
+
+
+# ---------------------------------------------------------------------------
+# Store ordering: when a store copy may skip the compute stream
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "lag,record_step,step,skips",
+    [
+        # The step that built the job: the copy must wait for that forward.
+        (1, 5, 5, False),
+        # The engine already consumed step 4's output when it scheduled step 5.
+        (1, 4, 5, True),
+        (2, 4, 5, False),
+        (2, 3, 5, True),
+        # A chunk that a completed load brought in was written by no step.
+        (2, None, 5, True),
+    ],
+)
+def test_store_skips_the_compute_wait_once_the_lag_passed(
+    lag: int, record_step: int | None, step: int, skips: bool
+):
+    worker, _ = _make_worker(_kv_cache_config(1), max_concurrent_batches=lag)
+
+    worker.prepare_store_kv(_store_metadata(21, record_step, step))
+    worker.start_kv_transfers(_empty_metadata(step))
+
+    assert worker.worker is not None
+    worker.worker.submit_store.assert_called_once()
+    ready_event = worker.worker.submit_store.call_args.kwargs["ready_event"]
+    assert (ready_event is None) is skips
+
+
+def test_a_drafter_adds_a_step_of_lag():
+    """The drafter of step K - N runs after the output the engine waited for."""
+    worker, _ = _make_worker(
+        _kv_cache_config(1), max_concurrent_batches=1, speculative_config=MagicMock()
+    )
+    assert worker._store_lag == 2
+
+    worker.prepare_store_kv(_store_metadata(22, record_step=4, step=5))
+    worker.start_kv_transfers(_empty_metadata(5))
+
+    assert worker.worker is not None
+    assert worker.worker.submit_store.call_args.kwargs["ready_event"] is worker._tail
+
+
+@pytest.mark.parametrize("lag", [1, 2])
+def test_blocking_mode_keeps_a_flush_copy_waiting_on_the_stream(lag: int):
+    """`blocking` holds a copy whatever the lag between its data and this step."""
+    worker, _ = _make_worker(
+        _kv_cache_config(1),
+        max_concurrent_batches=lag,
+        store_sync_mode=StoreSyncMode.BLOCKING,
+    )
+    metadata = _store_metadata(23, record_step=1, step=5)
+    metadata.jobs_to_flush = {23}
+
+    worker.handle_preemptions(metadata)
+
+    assert worker.worker is not None
+    worker.worker.submit_store.assert_called_once()
+    assert worker.worker.submit_store.call_args.kwargs["ready_event"] is worker._tail
+
+
+def test_blocking_mode_holds_a_store_that_is_not_a_flush():
+    worker, _ = _make_worker(
+        _kv_cache_config(1),
+        max_concurrent_batches=1,
+        store_sync_mode=StoreSyncMode.BLOCKING,
+    )
+
+    worker.prepare_store_kv(_store_metadata(24, record_step=4, step=5))
+    worker.start_kv_transfers(_empty_metadata(5))
+
+    assert worker.worker is not None
+    assert worker.worker.submit_store.call_args.kwargs["ready_event"] is worker._tail

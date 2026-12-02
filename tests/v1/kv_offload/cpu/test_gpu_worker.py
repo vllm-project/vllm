@@ -41,6 +41,13 @@ NUM_MAPPINGS = [3]
 NUM_MAPPINGS_PER_GROUP = [2]
 
 
+def _data_ready() -> torch.Event:
+    """Marks the position after everything the current stream wrote so far."""
+    event = torch.Event(device=DEVICE_TYPE)
+    event.record()
+    return event
+
+
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm-specific test")
 def test_rocm_cpu_to_gpu_uses_dma(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(gpu_worker, "HAS_TRITON", True)
@@ -584,7 +591,7 @@ def test_transfer(
     # call transfer function via public API
     start_time = time.time()
     if gpu_to_cpu:
-        assert worker.submit_store(1, device_ptrs, cpu_spec)
+        assert worker.submit_store(1, device_ptrs, cpu_spec, ready_event=_data_ready())
     else:
         assert worker.submit_load(1, cpu_spec, device_ptrs)
     assert {x.job_id for x in handler._transfers} == {1}
@@ -807,7 +814,7 @@ def test_transfer_multi_group(
     orig_cpu_tensors = [x.clone() for x in cpu_tensors]
 
     if gpu_to_cpu:
-        assert worker.submit_store(1, device_ptrs, cpu_spec)
+        assert worker.submit_store(1, device_ptrs, cpu_spec, ready_event=_data_ready())
     else:
         assert worker.submit_load(1, cpu_spec, device_ptrs)
     assert {x.job_id for x in handler._transfers} == {1}
@@ -987,7 +994,9 @@ def test_device_fault_does_not_fail_the_next_kernel_launch(
     cpu_spec = CPULoadStoreSpec(list(range(num_blocks)))
     try:
         if gpu_to_cpu:
-            assert worker.submit_store(1, device_ptrs, cpu_spec)
+            assert worker.submit_store(
+                1, device_ptrs, cpu_spec, ready_event=_data_ready()
+            )
         else:
             assert worker.submit_load(1, cpu_spec, device_ptrs)
         if not faulted:

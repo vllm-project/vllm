@@ -261,4 +261,5 @@ class OnComputeStoreHandler(StoreTriggerHandler):
                 store_output.store_spec,
                 fenced_block_ids=fenced_block_ids or None,
                 deferred_fence_block_ids=deferred_fence_block_ids,
+                record_step=sink.current_step,
             )
