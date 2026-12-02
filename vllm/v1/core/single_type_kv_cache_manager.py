@@ -1623,6 +1623,9 @@ class ShortConvStateManager(DFlashSlidingWindowManager):
     def __init__(self, kv_cache_group: KVCacheGroup, **kwargs) -> None:
         super().__init__(kv_cache_group, **kwargs)
         assert self.retention_interval == 0
+        params = self.manager_config.params
+        assert isinstance(params, ShortConvStateManager.Params)
+        self.tail_tokens += params.extra_retained_tokens
         self._null_block = self.block_pool.discard_block
         self._reachable_boundaries: dict[str, tuple[int, ...]] = {}
 
@@ -1634,12 +1637,6 @@ class ShortConvStateManager(DFlashSlidingWindowManager):
     def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
         self._reachable_boundaries.pop(request_id, None)
         return super().pop_blocks_for_free(request_id)
-
-    def _num_unbacked_leading_blocks(self, num_tokens_main_model: int) -> int:
-        params = self.manager_config.params
-        assert isinstance(params, ShortConvStateManager.Params)
-        num_tail_tokens = self.tail_tokens + params.extra_retained_tokens
-        return max(num_tokens_main_model - num_tail_tokens, 0) // self.block_size
 
     def _boundary_tail_mask(
         self, request_id: str, start_block: int, end_block: int
@@ -1685,6 +1682,9 @@ class ShortConvStateManager(DFlashSlidingWindowManager):
             self._num_unbacked_leading_blocks(num_tokens_main_model),
             cdiv(num_tokens, self.block_size),
         )
+        if first_block >= last_block and request_id in self.num_cached_block:
+            # A running step with no rows below its tail, e.g. a decode step.
+            return num_blocks
         num_loaded_blocks = 0
         if request_id not in self.num_cached_block:
             first_block = max(
