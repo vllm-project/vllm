@@ -1632,6 +1632,11 @@ def init_tp_lane_group() -> GroupCoordinator:
     return _TP_LANE
 
 
+def in_tp_lane() -> bool:
+    """Whether this thread runs a concurrent forward through the lane."""
+    return "tp" in _tp_lane.__dict__
+
+
 @contextmanager
 def use_tp_lane():
     """Route this thread's TP collectives through the lane communicator."""

@@ -14,6 +14,7 @@ import vllm.envs as envs
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.config.cache import CacheConfig, CacheDType
 from vllm.distributed import get_tensor_model_parallel_world_size
+from vllm.distributed.parallel_state import in_tp_lane
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention.attention import (
@@ -90,6 +91,18 @@ _OCTAVE_WINDOW = 64
 _OCTAVE_DRAFT_WINDOW = rocm_octave.MAX_EXACT_WINDOW
 
 logger = init_logger(__name__)
+
+
+def topk_indices_buffer(layer: torch.nn.Module) -> torch.Tensor:
+    """The layer's top-k selection buffer. The prefill lane runs the same
+    layers concurrently with the main forward, so it selects into its own."""
+    if not in_tp_lane():
+        return layer.topk_indices_buffer
+    buffer = layer.__dict__.get("_lane_topk_indices_buffer")
+    if buffer is None:
+        buffer = torch.empty_like(layer.topk_indices_buffer)
+        layer._lane_topk_indices_buffer = buffer
+    return buffer
 
 
 class Qwen4ExpQSAMetadataBuilder(FlashAttentionMetadataBuilder):
@@ -191,6 +204,16 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
     supports_dcp: bool = False
     supports_pcp: bool = False
 
+    # Set per forward; the prefill lane runs one concurrently with the main
+    # forward, so each thread keeps its own.
+    @property
+    def _octave_positions(self) -> torch.Tensor | None:
+        return self._octave_positions_by_lane[in_tp_lane()]
+
+    @_octave_positions.setter
+    def _octave_positions(self, positions: torch.Tensor | None) -> None:
+        self._octave_positions_by_lane[in_tp_lane()] = positions
+
     def __init__(
         self,
         num_heads: int,
@@ -242,7 +265,7 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
                 vllm_config.attention_config.tq_max_kv_splits_for_cuda_graph
             )
             self._octave_capacity = _octave_mid_o_capacity(vllm_config)
-            self._octave_positions: torch.Tensor | None = None
+            self._octave_positions_by_lane: list[torch.Tensor | None] = [None, None]
             self.octave_window = _OCTAVE_WINDOW
             device = torch.device("cuda", torch.accelerator.current_device_index())
             dtype = vllm_config.model_config.dtype
@@ -351,10 +374,9 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
         if num_tokens == 0:
             return output
 
-        topk_buffer = getattr(layer, "topk_indices_buffer", None)
-        if topk_buffer is None:
+        if getattr(layer, "topk_indices_buffer", None) is None:
             raise RuntimeError("QSA owner did not provide its top-k buffer")
-        logical_indices = topk_buffer[:num_tokens]
+        logical_indices = topk_indices_buffer(layer)[:num_tokens]
         token_to_req = token_to_req[:num_tokens]
         if self.octave_fmt is not None:
             assert self._octave_positions is not None
@@ -676,7 +698,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         selected, main_outputs = self.indexer(
             hidden_states,
             positions,
-            self.topk_indices_buffer[:num_tokens],
+            topk_indices_buffer(self)[:num_tokens],
             attn=self,
             qkv=qkv,
             slot_mapping=main_metadata.slot_mapping,

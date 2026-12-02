@@ -11,6 +11,7 @@ from torch import nn
 from transformers import Qwen4ExpTextConfig
 
 from vllm.config import VllmConfig
+from vllm.distributed.parallel_state import in_tp_lane
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
@@ -136,6 +137,16 @@ class QSAIndexer(nn.Module):
     ``index_qk_proj``, ``q_layernorm`` and ``k_layernorm`` under that prefix.
     """
 
+    # The drafter toggles this between its steps while the prefill lane may be
+    # running the same layers, so each thread keeps its own.
+    @property
+    def skip_topk(self) -> bool:
+        return self._skip_topk[in_tp_lane()]
+
+    @skip_topk.setter
+    def skip_topk(self, skip: bool) -> None:
+        self._skip_topk[in_tp_lane()] = skip
+
     def __init__(
         self,
         *,
@@ -172,7 +183,7 @@ class QSAIndexer(nn.Module):
         self.prefix = prefix
         # MTP step 0 selects the target-aligned rows; later steps reuse them
         # while continuing to update the QSA side cache.
-        self.skip_topk = False
+        self._skip_topk = [False, False]
 
         self.index_qk_proj = ReplicatedLinear(
             int(config.hidden_size),
