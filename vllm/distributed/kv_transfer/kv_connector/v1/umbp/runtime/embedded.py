@@ -319,6 +319,8 @@ def _coalesce_load_layout(
     """Merge adjacent runs within one registered storage and one object.
 
     Equal block strides keep adjacent runs contiguous for every block ID.
+    Object offsets are a running sum of `sizes` in input order, so merged
+    runs stay contiguous in the object as well.
     """
     out_bases: list[int] = []
     out_strides: list[int] = []
@@ -332,7 +334,6 @@ def _coalesce_load_layout(
             storage == last_storage
             and stride == out_strides[-1]
             and out_bases[-1] + out_sizes[-1] == base
-            and out_offsets[-1] + out_sizes[-1] == offset
         ):
             out_sizes[-1] += size
             continue

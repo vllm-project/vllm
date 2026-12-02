@@ -1055,15 +1055,6 @@ def test_coalesce_load_layout_merges_runs_that_touch_for_every_block():
         [100, 100],
         [0, 100],
     )
-    # A gap in the object keeps the runs apart even when the GPU runs touch.
-    assert _coalesce_load_layout(
-        [0, 100], [200, 200], [100, 100], [0, 150], [0, 0]
-    ) == (
-        [0, 100],
-        [200, 200],
-        [100, 100],
-        [0, 150],
-    )
     # Runs that touch but belong to different registered storages stay apart.
     assert _coalesce_load_layout(
         [0, 100], [200, 200], [100, 100], [0, 100], [0, 100]
