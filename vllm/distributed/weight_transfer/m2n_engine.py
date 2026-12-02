@@ -34,6 +34,7 @@ from vllm.distributed.weight_transfer.base import (
 from vllm.distributed.weight_transfer.m2n_common import (
     M2N_WIRE_SCHEMA_VERSION,
     MESH_NDIMS,
+    M2NAgreementRejected,
     M2NLayout,
     M2NMesh,
     M2NParamMeta,
@@ -70,6 +71,7 @@ from vllm.logger import init_logger
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.distributed.utils import StatelessProcessGroup
     from vllm.model_executor.model_loader.reload import LoadPlan
 
 logger = init_logger(__name__)
@@ -237,12 +239,19 @@ class M2NWeightTransferEngine(
         self._dst_mesh: M2NMesh | None = None
         self._parameter_destinations: list[M2NDestination] = []
         self._index: dict[str, int] = {}
+        self._metadata_group: StatelessProcessGroup | None = None
+        self._source_digest = ""
         self._plan: LoadPlan | None = None
         self._staging: torch.Tensor | None = None
         self._staging_bytes = 0
 
     def init_transfer_engine(self, init_info: M2NWeightTransferInitInfo) -> None:
-        """Agree on source and local readiness before constructing NCCL."""
+        """Agree on source and local readiness before constructing NCCL.
+
+        The model is untouched; destinations are planned by the first update.
+        """
+        from vllm.model_executor.model_loader.reload import check_plannable
+
         if self._handle is not None or self.model_update_group is not None:
             raise RuntimeError(
                 "nccl_m2n weight transfer is already initialized; call "
@@ -259,87 +268,52 @@ class M2NWeightTransferEngine(
         )
 
         wire_params: tuple[M2NWireParam, ...] = ()
-        source_error: str | None = None
-        try:
-            self._m2n = import_m2n()
-            wire_params = init_info.parse_wire_params()
-            self._prepare_source_plan(wire_params, init_info.rank_offset)
-        except Exception as exc:
-            source_error = f"{type(exc).__name__}: {exc}"
-            self._metas = []
-        check_source_plan_agreement(
-            metadata_group,
-            wire_params,
-            expected_digest=init_info.source_digest,
-            local_error=source_error,
-        )
-
-        self._dst_mesh = M2NMesh(
-            cast(tuple[int, int], tuple(init_info.dst_mesh_dims)), init_info.rank_offset
-        )
-        destination_error: str | None = None
-        masks = None
-        try:
-            masks = self._prepare_destination_plan(
-                metadata_group.rank - init_info.rank_offset
-            )
-        except Exception as exc:
-            destination_error = f"{type(exc).__name__}: {exc}"
-        placements = agree_destination_placements(
-            metadata_group,
-            self._metas,
-            self._dst_mesh,
-            masks,
-            destination_error,
-        )
-        complete_plan_error: str | None = None
-        try:
-            assert self._plan is not None
-            worker = metadata_group.rank - init_info.rank_offset
-            self._parameter_destinations = [
-                plan_destination(
-                    placement,
-                    self._plan.get_dest(meta.name),
-                    meta,
-                    self._dst_mesh,
-                    worker,
-                )
-                for meta, placement in zip(self._metas, placements)
-            ]
-            self._staging_bytes = max(
-                (
-                    prod(stop - start for start, stop in dst.box) * meta.dtype.itemsize
-                    for meta, dst in zip(self._metas, self._parameter_destinations)
-                    if dst.kind == "staged"
-                ),
-                default=0,
-            )
-            validate_transfer_plan(self._metas, self._dst_mesh, placements)
-        except Exception as exc:
-            complete_plan_error = f"{type(exc).__name__}: {exc}"
-        check_complete_plan_agreement(
-            metadata_group,
-            init_info.source_digest,
-            self._dst_mesh,
-            placements,
-            complete_plan_error,
-        )
-
-        unique_id_bytes: bytes | None = None
-        data_plane_error: str | None = None
-        try:
-            unique_id_bytes = init_info.nccl_unique_id_bytes
-        except Exception as exc:
-            data_plane_error = f"{type(exc).__name__}: {exc}"
-        check_data_plane_agreement(
-            metadata_group,
-            unique_id_bytes,
-            data_plane_error,
-        )
-
         handle = None
         group = None
         try:
+            source_error: str | None = None
+            try:
+                self._m2n = import_m2n()
+                wire_params = init_info.parse_wire_params()
+                self._prepare_source_plan(wire_params, init_info.rank_offset)
+                # Refuse configuration errors before any update starts a reload.
+                if self.parallel_config.pipeline_parallel_size != 1:
+                    raise ValueError(
+                        "nccl_m2n load plans require pipeline_parallel_size=1"
+                    )
+                check_plannable(self.model)
+                self._dst_mesh = M2NMesh(
+                    cast(tuple[int, int], tuple(init_info.dst_mesh_dims)),
+                    init_info.rank_offset,
+                )
+                for meta in self._metas:
+                    if not candidate_placements(meta, self._dst_mesh):
+                        raise ValueError(
+                            f"nccl_m2n: no placement of '{meta.name}' on "
+                            f"destination mesh {self._dst_mesh.dims} fits the "
+                            "M2N limits"
+                        )
+            except Exception as exc:
+                source_error = f"{type(exc).__name__}: {exc}"
+            check_source_plan_agreement(
+                metadata_group,
+                wire_params,
+                expected_digest=init_info.source_digest,
+                local_error=source_error,
+            )
+
+            unique_id_bytes: bytes | None = None
+            data_plane_error: str | None = None
+            try:
+                unique_id_bytes = init_info.nccl_unique_id_bytes
+            except Exception as exc:
+                data_plane_error = f"{type(exc).__name__}: {exc}"
+            check_data_plane_agreement(
+                metadata_group,
+                unique_id_bytes,
+                data_plane_error,
+            )
+
             runtime_error: str | None = None
             nccl = None
             device = None
@@ -354,6 +328,9 @@ class M2NWeightTransferEngine(
             group = create_m2n_communicator(nccl, metadata_group, unique_id_bytes)
 
         except BaseException:
+            self._metas = []
+            self._index = {}
+            self._dst_mesh = None
             if group is not None:
                 try:
                     # Transport cleanup only; reload validity belongs to the
@@ -372,6 +349,8 @@ class M2NWeightTransferEngine(
                     )
             raise
 
+        self._source_digest = init_info.source_digest
+        self._metadata_group = metadata_group
         self._handle = handle
         self.model_update_group = group
 
@@ -400,33 +379,85 @@ class M2NWeightTransferEngine(
             meta = M2NParamMeta(param.name, dtype, param.shape, layout)
             expected_local_shape(meta)
             self._metas.append(meta)
-
-    def _prepare_destination_plan(self, worker: int) -> list[int]:
-        """Bake in checkpoint layout and advertise this worker's capabilities."""
-        from vllm.model_executor.model_loader.reload import (
-            check_plannable,
-            plan_loads,
-            start_reload,
-        )
-
-        if self.parallel_config.pipeline_parallel_size != 1:
-            raise ValueError("nccl_m2n load plans require pipeline_parallel_size=1")
-        check_plannable(self.model)
-        # Init leaves weights pending; the first complete update must precede serving.
-        start_reload(self.model)
-        self._plan = plan_loads(self.model, self._metas)
         self._index = {meta.name: i for i, meta in enumerate(self._metas)}
-        assert self._dst_mesh is not None
-        return [
-            accepted_placements(
-                self._plan.get_boxes(meta.name),
-                meta,
-                self._dst_mesh,
-                candidate_placements(meta, self._dst_mesh),
-                worker,
+
+    def _requested_indices(
+        self, update_info: M2NWeightTransferUpdateInfo
+    ) -> list[tuple[str, int]]:
+        """Resolve the update's names to their declared order."""
+        if not isinstance(update_info.names, list) or any(
+            not isinstance(name, str) for name in update_info.names
+        ):
+            raise TypeError("nccl_m2n update names must be a list of strings")
+        requested = []
+        for name in update_info.names:
+            index = self._index.get(name)
+            if index is None:
+                raise ValueError(
+                    f"parameter '{name}' was not declared at init; the "
+                    "trainer must send the same parameter set it announced"
+                )
+            requested.append((name, index))
+        return requested
+
+    def _agree_destination_plan(self, local_error: str | None = None) -> None:
+        """Plan destinations against the reloading model and agree them with
+        every participant; state is committed only once all ranks accept."""
+        from vllm.model_executor.model_loader.reload import plan_loads
+
+        group, mesh = self._metadata_group, self._dst_mesh
+        assert group is not None and mesh is not None
+        worker = group.rank - mesh.start_rank
+        plan = None
+        masks = None
+        error = local_error
+        if error is None:
+            try:
+                plan = plan_loads(self.model, self._metas)
+                masks = [
+                    accepted_placements(
+                        plan.get_boxes(meta.name),
+                        meta,
+                        mesh,
+                        candidate_placements(meta, mesh),
+                        worker,
+                    )
+                    for meta in self._metas
+                ]
+            except Exception as exc:
+                error = f"{type(exc).__name__}: {exc}"
+        placements = agree_destination_placements(
+            group, self._metas, mesh, masks, error
+        )
+        destinations: list[M2NDestination] = []
+        staging_bytes = 0
+        error = None
+        try:
+            assert plan is not None
+            destinations = [
+                plan_destination(
+                    placement, plan.get_dest(meta.name), meta, mesh, worker
+                )
+                for meta, placement in zip(self._metas, placements)
+            ]
+            staging_bytes = max(
+                (
+                    prod(stop - start for start, stop in dst.box) * meta.dtype.itemsize
+                    for meta, dst in zip(self._metas, destinations)
+                    if dst.kind == "staged"
+                ),
+                default=0,
             )
-            for meta in self._metas
-        ]
+            validate_transfer_plan(self._metas, mesh, placements)
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"
+        check_complete_plan_agreement(
+            group, self._source_digest, mesh, placements, error
+        )
+        self._plan = plan
+        self._parameter_destinations = destinations
+        self._staging_bytes = staging_bytes
+        self._metadata_group = None
 
     def start_weight_update(self) -> None:
         """Reset checkpoint views and completeness for every full update."""
@@ -450,27 +481,43 @@ class M2NWeightTransferEngine(
                 "nccl_m2n weight transfer not initialized. "
                 "Call init_transfer_engine() first."
             )
-        if not isinstance(update_info.names, list) or any(
-            not isinstance(name, str) for name in update_info.names
-        ):
-            raise TypeError("nccl_m2n update names must be a list of strings")
-
-        requested = []
-        for name in update_info.names:
-            index = self._index.get(name)
-            if index is None:
-                raise ValueError(
-                    f"parameter '{name}' was not declared at init; the "
-                    "trainer must send the same parameter set it announced"
-                )
-            requested.append((name, index))
+        requested: list[tuple[str, int]] = []
+        preflight_error: str | None = None
+        try:
+            requested = self._requested_indices(update_info)
+        except Exception as exc:
+            if self._plan is not None:
+                raise
+            preflight_error = f"{type(exc).__name__}: {exc}"
 
         from vllm.model_executor.model_loader.reload.direct import mark_loaded
 
-        stream = torch.cuda.current_stream()
-
+        if self._plan is None:
+            # The first update plans against the model `start_weight_update`
+            # put in reload; the trainer's first `_send` joins this agreement.
+            if self._metadata_group is None:
+                raise RuntimeError(
+                    "nccl_m2n destination agreement failed on the transport; "
+                    "call shutdown_weight_transfer_engine() and re-initialize"
+                )
+            try:
+                self._agree_destination_plan(preflight_error)
+            except M2NAgreementRejected:
+                # Every rank saw this rejection and the trainer releases its
+                # side too, so a retry needs only a fresh init.
+                try:
+                    self.shutdown()
+                except BaseException:
+                    logger.exception("failed to release nccl_m2n after agreement")
+                raise
+            except BaseException:
+                # A local transport failure leaves the group's counters out
+                # of step; refuse later agreements instead of reusing it.
+                self._metadata_group = None
+                raise
         plan = self._plan
         assert plan is not None
+        stream = torch.cuda.current_stream()
         if self._staging_bytes and self._staging is None:
             self._staging = torch.empty(
                 self._staging_bytes, dtype=torch.uint8, device=self.device
@@ -568,6 +615,7 @@ class M2NWeightTransferEngine(
         self._m2n = None
         self._metas = []
         self._dst_mesh = None
+        self._metadata_group = None
         self._parameter_destinations = []
         self._index = {}
         self._plan = None

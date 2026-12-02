@@ -182,7 +182,7 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
         self._wire_params: list[M2NWireParam] = []
         self._source_digest = ""
         self._dst_mesh: M2NMesh | None = None
-        self._dst_placements: list[Placements | None] = []
+        self._dst_placements: list[Placements | None] | None = None
         self._metadata_group: StatelessProcessGroup | None = None
         self._num_trainer_ranks = 0
 
@@ -201,9 +201,8 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
         build local state and join the communicator. Every rank participates
         in every reshard and sends its local shard.
 
-        Build a local validation envelope, start the worker RPC without
-        waiting, join the metadata rendezvous, and require unanimous source,
-        data-plane, and runtime readiness before constructing NCCL.
+        Init requires unanimous source, data-plane and runtime readiness before
+        constructing NCCL; the initial sync then agrees destination placements.
         """
         if source is None:
             raise ValueError(
@@ -284,23 +283,6 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
             self._dst_mesh = M2NMesh(
                 init_info.destination_mesh_dims, init_info.num_trainer_ranks
             )
-            destination_placements = agree_destination_placements(
-                metadata_group, self._metas, self._dst_mesh
-            )
-            complete_plan_error: str | None = None
-            try:
-                validate_transfer_plan(
-                    self._metas, self._dst_mesh, destination_placements
-                )
-            except Exception as exc:
-                complete_plan_error = f"{type(exc).__name__}: {exc}"
-            check_complete_plan_agreement(
-                metadata_group,
-                plan_digest,
-                self._dst_mesh,
-                destination_placements,
-                complete_plan_error,
-            )
             unique_id_bytes: bytes | None = None
             data_plane_error: str | None = None
             try:
@@ -363,7 +345,6 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
         self._metadata_group = metadata_group
         self._handle = handle
         self.group = group
-        self._dst_placements = destination_placements
 
     def _worker_init_info(self, init_info: M2NTrainerInitInfo) -> dict[str, Any]:
         """Handshake payload: rendezvous, both meshes, and the transfer plan."""
@@ -500,11 +481,34 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
                 "nccl_m2n worker update failed on trainer rank zero: " + error
             )
 
+    def _agree_destination_plan(self) -> list[Placements | None]:
+        """Join the workers' first-update placement and complete-plan agreement."""
+        assert self._metadata_group is not None and self._dst_mesh is not None
+        placements = agree_destination_placements(
+            self._metadata_group, self._metas, self._dst_mesh
+        )
+        error: str | None = None
+        try:
+            validate_transfer_plan(self._metas, self._dst_mesh, placements)
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"
+        check_complete_plan_agreement(
+            self._metadata_group,
+            self._source_digest,
+            self._dst_mesh,
+            placements,
+            error,
+        )
+        return placements
+
     def _send(self) -> None:
         """Reshard each local shard into its worker-planned destination."""
         assert self.group is not None
         assert self._dst_mesh is not None
         assert self.source is not None
+        if self._dst_placements is None:
+            self._dst_placements = self._agree_destination_plan()
+        planned = self._dst_placements
         m2n = self._m2n
         stream = torch.cuda.current_stream()
 
@@ -536,9 +540,7 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
             src_mesh, src_placements = resolve_layout(
                 meta.source_layout.mesh, meta.source_layout.placements
             )
-            dst_mesh, dst_placements = resolve_layout(
-                self._dst_mesh, self._dst_placements[sent]
-            )
+            dst_mesh, dst_placements = resolve_layout(self._dst_mesh, planned[sent])
             m2n.reshard(
                 shard,
                 None,
@@ -571,7 +573,7 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
         handle, self._handle = self._handle, None
         group, self.group = self.group, None
         self._metadata_group = None
-        self._dst_placements = []
+        self._dst_placements = None
         self._dst_mesh = None
         self._m2n = None
 

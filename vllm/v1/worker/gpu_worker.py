@@ -1736,18 +1736,12 @@ class Worker(WorkerBase):
             init_info: Dictionary containing backend-specific initialization info
 
         """
-        from vllm.model_executor.model_loader.reload.direct import direct_reload_active
-
         self._check_weight_transfer_engine()
         assert self.weight_transfer_engine is not None
         # Parse dict into backend-specific typed dataclass
         typed_init_info = self.weight_transfer_engine.parse_init_info(init_info)
-        try:
-            with set_current_vllm_config(self.vllm_config):
-                self.weight_transfer_engine.init_transfer_engine(typed_init_info)
-        finally:
-            if direct_reload_active(self.get_model()):
-                self._incomplete_weight_updates.add(False)
+        with set_current_vllm_config(self.vllm_config):
+            self.weight_transfer_engine.init_transfer_engine(typed_init_info)
 
     def shutdown_weight_transfer_engine(self) -> None:
         """Release a trainer connection without shutting down inference."""

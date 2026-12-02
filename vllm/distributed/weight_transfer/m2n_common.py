@@ -626,6 +626,10 @@ def check_source_plan_agreement(
     return canonical
 
 
+class M2NAgreementRejected(RuntimeError):
+    """An agreement every participant rejected from the same gathered records."""
+
+
 def check_complete_plan_agreement(
     group: "StatelessProcessGroup",
     source_digest: str,
@@ -683,7 +687,7 @@ def check_complete_plan_agreement(
                     f"rank {rank}: complete-plan digest disagrees with rank 0"
                 )
     if errors:
-        raise RuntimeError(
+        raise M2NAgreementRejected(
             "nccl_m2n complete-plan preflight rejected before first reshard: "
             + "; ".join(errors)
         )
@@ -883,7 +887,7 @@ def agree_destination_placements(
     if len(worker_masks) != mesh.size and not errors:
         errors.append("destination agreement does not cover every worker")
     if errors:
-        raise RuntimeError(
+        raise M2NAgreementRejected(
             "nccl_m2n destination agreement rejected: " + "; ".join(errors)
         )
     chosen = []
@@ -892,7 +896,7 @@ def agree_destination_placements(
         for bits in worker_masks:
             common &= bits[index]
         if not common:
-            raise RuntimeError(
+            raise M2NAgreementRejected(
                 f"nccl_m2n: no placement of '{meta.name}' on destination mesh "
                 f"{mesh.dims} fits every worker within the M2N limits"
             )

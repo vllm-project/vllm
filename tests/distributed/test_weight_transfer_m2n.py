@@ -7,12 +7,12 @@ validation, and the vLLM-owned source contract. The transfer itself needs the
 M2N runtime and multiple GPUs, so it is exercised separately.
 """
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from functools import cached_property
 from math import prod
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import Mock, call
+from unittest.mock import Mock, call, patch
 
 import pybase64 as base64
 import pytest
@@ -35,6 +35,7 @@ from vllm.distributed.weight_transfer.m2n_common import (
     M2N_WIRE_SCHEMA_VERSION,
     REPLICATE,
     REPLICATED,
+    M2NAgreementRejected,
     M2NLayout,
     M2NMesh,
     M2NParamMeta,
@@ -72,10 +73,12 @@ from vllm.distributed.weight_transfer.nccl_common import (
 )
 from vllm.model_executor.model_loader.reload import lifecycle
 from vllm.model_executor.model_loader.reload.direct import (
+    direct_reload_active,
     record_checkpoint_layout,
     track_loaded_params,
 )
 from vllm.model_executor.model_loader.reload.plan import Entry, LoadPlan
+from vllm.model_executor.model_loader.reload.trace import TraceTensor
 from vllm.platforms import current_platform
 from vllm.utils.network_utils import get_open_port
 
@@ -96,12 +99,12 @@ def test_shutdown_releases_resources_once(monkeypatch, engine_type, group_attrib
     synchronize = Mock()
     monkeypatch.setattr(torch.accelerator, "synchronize", synchronize)
 
+    engine._metadata_group = Mock()
     if engine_type is M2NWeightTransferEngine:
         engine._parameter_destinations = [Mock()]
         engine._staging = None
     else:
         engine._dst_placements = [REPLICATED]
-        engine._metadata_group = Mock()
 
     engine.shutdown()
     engine.shutdown()
@@ -112,11 +115,11 @@ def test_shutdown_releases_resources_once(monkeypatch, engine_type, group_attrib
     group.destroy.assert_not_called()
     assert engine._handle is None
     assert getattr(engine, group_attribute) is None
+    assert engine._metadata_group is None
     if engine_type is M2NWeightTransferEngine:
         assert engine._parameter_destinations == []
     else:
-        assert engine._dst_placements == []
-        assert engine._metadata_group is None
+        assert engine._dst_placements is None
 
 
 @pytest.mark.parametrize(
@@ -136,8 +139,7 @@ def test_shutdown_attempts_all_cleanup_after_failure(
     engine._handle = handle
     engine._staging = None
     setattr(engine, group_attribute, group)
-    if engine_type is M2NTrainerWeightTransferEngine:
-        engine._metadata_group = Mock()
+    engine._metadata_group = Mock()
 
     synchronize = Mock()
     if failure == "synchronize":
@@ -154,8 +156,7 @@ def test_shutdown_attempts_all_cleanup_after_failure(
     group.abort.assert_called_once_with()
     assert engine._handle is None
     assert getattr(engine, group_attribute) is None
-    if engine_type is M2NTrainerWeightTransferEngine:
-        assert engine._metadata_group is None
+    assert engine._metadata_group is None
 
     engine.shutdown()
     synchronize.assert_called_once_with()
@@ -490,13 +491,7 @@ class TestWireTypes:
     @pytest.fixture
     def worker_init_env(self, monkeypatch):
         metadata_group = Mock(rank=1, world_size=3)
-
-        def gather(envelope):
-            if envelope["phase"] == "destination":
-                return [dict(envelope, masks=None), envelope, envelope]
-            return [envelope] * 3
-
-        metadata_group.all_gather_obj.side_effect = gather
+        metadata_group.all_gather_obj.side_effect = lambda envelope: [envelope] * 3
         init_metadata = Mock(return_value=metadata_group)
         monkeypatch.setattr(
             "vllm.distributed.weight_transfer.m2n_engine.worker_init_metadata_group",
@@ -575,8 +570,6 @@ class TestWireTypes:
         def gather(envelope):
             if envelope["phase"] == "runtime_ready":
                 return [dict(envelope, error="late init failure"), envelope, envelope]
-            if envelope["phase"] == "destination":
-                return [dict(envelope, masks=None), envelope, envelope]
             return [envelope] * 3
 
         worker_init_env.metadata_group.all_gather_obj.side_effect = gather
@@ -585,6 +578,52 @@ class TestWireTypes:
 
         worker_init_env.make_communicator.assert_not_called()
         worker_init_env.handle.destroy.assert_called_once_with()
+
+    @pytest.mark.parametrize("failure", [None, "trainer", "names"])
+    def test_first_update_agrees_destinations_once(
+        self, monkeypatch, worker_init_env, failure
+    ):
+        """Init leaves the model alone; the first update agrees the plan once,
+        and a rejection, including a local preflight error, releases every
+        rank's transport together."""
+        engine = worker_init_env.engine
+        phases = []
+
+        def gather(envelope):
+            phases.append(envelope["phase"])
+            if envelope["phase"] == "destination":
+                return [dict(envelope, masks=None), envelope, envelope]
+            if envelope["phase"] == "complete_plan" and failure == "trainer":
+                trainer = dict(envelope, digest=None, error="trainer rejected")
+                return [trainer, envelope, envelope]
+            return [envelope] * 3
+
+        worker_init_env.metadata_group.all_gather_obj.side_effect = gather
+        param = self._param(dtype_name="float32", shape=(4,))
+        engine.init_transfer_engine(self._init_info(params=[param.to_dict()]))
+        assert not direct_reload_active(engine.model)
+
+        reshard = Mock()
+        monkeypatch.setattr(engine, "_reshard", reshard)
+        monkeypatch.setattr(torch.cuda, "current_stream", Mock())
+        monkeypatch.setattr(torch.accelerator, "synchronize", Mock())
+        engine.start_weight_update()
+        update = M2NWeightTransferUpdateInfo(names=["w"])
+        if failure is not None:
+            match = "trainer rejected"
+            if failure == "names":
+                update = M2NWeightTransferUpdateInfo(names=["w", "unknown"])
+                match = "'unknown' was not declared"
+            with pytest.raises(M2NAgreementRejected, match=match):
+                engine.receive_weights(update)
+            assert engine._handle is None and engine._plan is None
+            worker_init_env.communicator.abort.assert_called_once_with()
+            assert direct_reload_active(engine.model)
+            return
+        engine.receive_weights(update)
+        engine.receive_weights(update)
+        assert phases.count("complete_plan") == 1
+        assert reshard.call_count == 2
 
     def test_destination_mesh_must_cover_the_workers(self):
         """The trainer declares the inference mesh, so one that does not cover
@@ -617,6 +656,7 @@ class TestWireTypes:
         engine._handle = object()
         engine.model_update_group = object()
         engine._index = {"valid": 0}
+        engine._plan = object()  # later updates reject locally
         engine._metas = [
             M2NParamMeta(
                 "valid",
@@ -785,13 +825,7 @@ class TestTrainerSourceContract:
         self, monkeypatch
     ):
         metadata_group = Mock(rank=0, world_size=2)
-
-        def gather(envelope):
-            if envelope["phase"] == "destination":
-                return [envelope, dict(envelope, masks=[])]
-            return [envelope] * 2
-
-        metadata_group.all_gather_obj.side_effect = gather
+        metadata_group.all_gather_obj.side_effect = lambda envelope: [envelope] * 2
         monkeypatch.setattr(
             "vllm.distributed.weight_transfer.m2n_trainer."
             "stateless_init_metadata_group",
@@ -1369,7 +1403,8 @@ class _ReceiveModel(torch.nn.Module):
     def load_weights(self, weights):
         loaded = set()
         for name, tensor in weights:
-            self.received.append(name)
+            if not isinstance(tensor, TraceTensor):  # `plan_loads` traces once
+                self.received.append(name)
             if name == "column_sharded":
                 tensor = tensor + 1
             elif name == "weight":
@@ -1708,9 +1743,7 @@ def _plan_worker(master_port, trainers, workers, rank, all_direct):
                 params=[param.to_dict() for param in params],
             )
         )
-        destinations = engine._parameter_destinations
         names = [meta.name for meta in source.metadata]
-        kinds = {name: dst.kind for name, dst in zip(names, destinations)}
         for version in range(4):
             engine.start_weight_update()
             engine.update_weights({"names": names})
@@ -1728,6 +1761,8 @@ def _plan_worker(master_port, trainers, workers, rank, all_direct):
                 engine.start_weight_update()
                 with pytest.raises(RuntimeError, match="did not load"):
                     engine.finish_weight_update()
+        destinations = engine._parameter_destinations
+        kinds = {name: dst.kind for name, dst in zip(names, destinations)}
         engine.shutdown()
     assert kinds["left"] == kinds["right"] == "direct"
     assert set(kinds.values()) == (
@@ -1787,7 +1822,10 @@ class _LLMTrainer:
     def __init__(self, receiver, port, failure=None):
         from transformers import AutoModelForCausalLM
 
-        from vllm.distributed.weight_transfer import RayVLLMWeightSyncClient
+        from vllm.distributed.weight_transfer import (
+            RayVLLMWeightSyncClient,
+            m2n_trainer,
+        )
 
         device = _assigned_device()
         self.model = AutoModelForCausalLM.from_pretrained(
@@ -1798,28 +1836,31 @@ class _LLMTrainer:
         class Client(RayVLLMWeightSyncClient):
             def init_weight_transfer_engine(self, init_info):
                 if failure == "init":
-                    # A valid but mismatched UID fails after load-plan preparation.
+                    # A valid but mismatched UID fails data-plane agreement.
                     init_info = dict(
                         init_info,
                         nccl_unique_id_b64=base64.b64encode(bytes(128)).decode(),
                     )
                 super().init_weight_transfer_engine(init_info)
 
-            def start_weight_update(self):
-                if failure == "sync":
-                    raise RuntimeError("initial sync rejected")
-                super().start_weight_update()
-
-        self.engine = M2NTrainerWeightTransferEngine.trainer_init(
-            M2NTrainerInitInfo(
-                master_address="127.0.0.1",
-                master_port=port,
-                world_size=2,
-                rank=0,
-            ),
-            client=Client(receiver),
-            source=ModuleSource(self.model),
+        # A "sync" failure rejects the plan agreed in the first update, after
+        # workers started it.
+        reject = patch.object(
+            m2n_trainer,
+            "validate_transfer_plan",
+            side_effect=RuntimeError("initial sync rejected"),
         )
+        with reject if failure == "sync" else nullcontext():
+            self.engine = M2NTrainerWeightTransferEngine.trainer_init(
+                M2NTrainerInitInfo(
+                    master_address="127.0.0.1",
+                    master_port=port,
+                    world_size=2,
+                    rank=0,
+                ),
+                client=Client(receiver),
+                source=ModuleSource(self.model),
+            )
 
     def ready(self):
         return True
@@ -1878,11 +1919,12 @@ def test_m2n_llm_repeated_updates_keep_captured_graphs():
                 ),
                 use_tqdm=False,
             )
+            token_ids = list(outputs[0].outputs[0].token_ids)
             if token is not None:
-                assert outputs[0].outputs[0].token_ids == [token] * 3
+                assert token_ids == [token] * 3
             graphs = self.collective_rpc(_llm_graphs)[0]
             assert graphs, "LLM did not capture a CUDA graph"
-            return graphs
+            return token_ids, graphs
 
         def incomplete(self):
             return any(self.collective_rpc("has_incomplete_weight_update"))
@@ -1890,23 +1932,28 @@ def test_m2n_llm_repeated_updates_keep_captured_graphs():
     receiver = cast(Any, ray.remote(num_gpus=1)(Receiver)).remote()
     trainer = None
     try:
-        graphs = ray.get(receiver.check.remote(), timeout=300)
+        original = ray.get(receiver.check.remote(), timeout=300)
+        _, graphs = original
         for failure in ("init", "sync"):
             trainer = cast(Any, _LLMTrainer).remote(receiver, get_open_port(), failure)
             match = "data-plane" if failure == "init" else "initial sync rejected"
             with pytest.raises(ray.exceptions.RayActorError, match=match):
                 ray.get(trainer.ready.remote(), timeout=300)
-            assert ray.get(receiver.incomplete.remote(), timeout=60)
+            # A failed init leaves the model untouched; a failed sync does not.
+            incomplete = ray.get(receiver.incomplete.remote(), timeout=60)
+            assert incomplete == (failure == "sync")
+            if failure == "init":
+                assert ray.get(receiver.check.remote(), timeout=300) == original
             ray.kill(trainer)
             trainer = None
             ray.get(receiver.shutdown_weight_transfer_engine.remote(), timeout=60)
         trainer = cast(Any, _LLMTrainer).remote(receiver, get_open_port())
         ray.get(trainer.ready.remote(), timeout=300)
         assert not ray.get(receiver.incomplete.remote(), timeout=60)
-        assert ray.get(receiver.check.remote(10), timeout=300) == graphs
+        assert ray.get(receiver.check.remote(10), timeout=300)[1] == graphs
         for token in (11, 12):
             ray.get(trainer.send.remote(token), timeout=300)
-            assert ray.get(receiver.check.remote(token), timeout=300) == graphs
+            assert ray.get(receiver.check.remote(token), timeout=300)[1] == graphs
         ray.get(trainer.close.remote(), timeout=60)
     finally:
         if trainer is not None:
