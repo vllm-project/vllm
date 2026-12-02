@@ -11,10 +11,10 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from tests.v1.kv_connector.unit.utils import as_single_stage
 import vllm.distributed.aux_output_connector.worker as aux_output_worker
 import vllm.v1.worker.gpu.model_runner as model_runner_module
 from tests.v1.core.utils import new_kv_cache_group
-from tests.v1.kv_connector.unit.utils import as_single_stage
 from vllm.config import (
     AttentionConfig,
     CacheConfig,
@@ -333,15 +333,13 @@ def test_qsa_circular_group_uses_custom_slot_mapping(monkeypatch):
         head_size=128,
         dtype=torch.bfloat16,
     )
-    kv_cache_config = as_single_stage(
-        KVCacheConfig(
-            num_blocks=1,
-            kv_cache_tensors=[],
-            kv_cache_groups=[
-                new_kv_cache_group(["raw"], raw_layer),
-                new_kv_cache_group(["compressed"], compressed_spec),
-            ],
-        )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=1,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group(["raw"], raw_layer),
+            new_kv_cache_group(["compressed"], compressed_spec),
+        ],
     )
 
     class FakeAttnCGSupport:
@@ -372,7 +370,7 @@ def test_qsa_circular_group_uses_custom_slot_mapping(monkeypatch):
     monkeypatch.setattr(model_runner_module, "BlockTables", capture_block_tables)
 
     with pytest.raises(BlockTablesCaptured):
-        runner.initialize_kv_cache(kv_cache_config)
+        runner.initialize_kv_cache(as_single_stage(kv_cache_config))
 
     assert captured["max_num_blocks_per_group"] == [1, 1]
     assert captured["slot_mapping_enabled"] == [False, True]
@@ -411,15 +409,13 @@ def test_initialize_kv_cache_does_not_dcp_shard_mamba_block_table(
         enable_prefix_caching=enable_prefix_caching,
         num_speculative_blocks=num_speculative_blocks,
     )
-    kv_cache_config = as_single_stage(
-        KVCacheConfig(
-            num_blocks=1,
-            kv_cache_tensors=[],
-            kv_cache_groups=[
-                new_kv_cache_group(["attention"], full_attention_spec),
-                new_kv_cache_group(["kda"], mamba_spec, mamba_config),
-            ],
-        )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=1,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group(["attention"], full_attention_spec),
+            new_kv_cache_group(["kda"], mamba_spec, mamba_config),
+        ],
     )
     parallel_config = SimpleNamespace(
         decode_context_parallel_size=dcp_size,
@@ -452,7 +448,7 @@ def test_initialize_kv_cache_does_not_dcp_shard_mamba_block_table(
     )
 
     with pytest.raises(_CapturedWidths):
-        GPUModelRunner.initialize_kv_cache(runner, kv_cache_config)
+        GPUModelRunner.initialize_kv_cache(runner, as_single_stage(kv_cache_config))
 
     # Attention KV is local to one of eight DCP ranks; KDA state is replicated
     # and therefore needs one table entry for every global 16-token page.

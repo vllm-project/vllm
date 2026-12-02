@@ -12,11 +12,7 @@ import torch
 
 from tests.v1.core.utils import uniform_spec
 from tests.v1.kv_connector.unit.offloading_connector.utils import make_kv_cache_group
-from tests.v1.kv_connector.unit.utils import (
-    as_single_stage,
-    create_scheduler,
-    set_mtp_config,
-)
+from tests.v1.kv_connector.unit.utils import as_single_stage, create_scheduler, set_mtp_config
 from vllm import SamplingParams
 from vllm.config import (
     CacheConfig,
@@ -133,13 +129,12 @@ def _make_kv_cache_config(
             )
         )
         byte_offset += _BYTES_PER_BLOCK * num_blocks
-    return as_single_stage(
-        KVCacheConfig(
-            num_blocks=num_blocks,
-            kv_cache_tensors=tensors,
-            kv_cache_groups=groups,
-        )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=tensors,
+        kv_cache_groups=groups,
     )
+    return as_single_stage(kv_cache_config)
 
 
 def _make_scratch_kv_cache_config(
@@ -166,21 +161,20 @@ def _make_scratch_kv_cache_config(
     )
     assert not scratch_group.prefix_cacheable
     scratch_bytes = scratch_spec.page_size_bytes * num_blocks
-    return as_single_stage(
-        KVCacheConfig(
-            num_blocks=num_blocks,
-            kv_cache_tensors=fa_config.kv_cache_tensors
-            + [
-                KVCacheTensor(
-                    size=scratch_bytes,
-                    layers=scratch_layers,
-                    layer_stride=scratch_bytes,
-                    block_stride=scratch_spec.page_size_bytes,
-                )
-            ],
-            kv_cache_groups=fa_config.kv_cache_groups + [scratch_group],
-        )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=fa_config.kv_cache_tensors
+        + [
+            KVCacheTensor(
+                size=scratch_bytes,
+                layers=scratch_layers,
+                layer_stride=scratch_bytes,
+                block_stride=scratch_spec.page_size_bytes,
+            )
+        ],
+        kv_cache_groups=fa_config.kv_cache_groups + [scratch_group],
     )
+    return as_single_stage(kv_cache_config)
 
 
 def _make_vllm_config(block_size: int = BLOCK_SIZE) -> VllmConfig:
@@ -2976,12 +2970,10 @@ def _make_two_group_scheduler(
         )
         for group, spec in zip(groups, (attention_spec, second_spec))
     ]
-    kv_cache_config = as_single_stage(
-        KVCacheConfig(
-            num_blocks=num_gpu_blocks,
-            kv_cache_tensors=tensors,
-            kv_cache_groups=groups,
-        )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=num_gpu_blocks,
+        kv_cache_tensors=tensors,
+        kv_cache_groups=groups,
     )
     vllm_config = _make_cp_vllm_config(dcp_world_size=dcp_world_size)
     vllm_config.cache_config.prefix_cache_retention_interval = 0
@@ -3065,21 +3057,19 @@ def _make_dcp_hybrid_engine(
         if draft_sliding_window
         else make_kv_cache_group(["draft"], draft_spec),
     ]
-    kv_cache_config = as_single_stage(
-        KVCacheConfig(
-            num_blocks=num_blocks,
-            kv_cache_tensors=[
-                KVCacheTensor(
-                    size=group.page_size_bytes * num_blocks,
-                    layers=list(group.layer_names),
-                    layer_stride=group.page_size_bytes * num_blocks,
-                    block_stride=group.page_size_bytes,
-                )
-                for group in groups
-            ],
-            kv_cache_groups=groups,
-            prefix_cache_retention_interval=0,
-        )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=group.page_size_bytes * num_blocks,
+                layers=list(group.layer_names),
+                layer_stride=group.page_size_bytes * num_blocks,
+                block_stride=group.page_size_bytes,
+            )
+            for group in groups
+        ],
+        kv_cache_groups=groups,
+        prefix_cache_retention_interval=0,
     )
     kv_cache_config.cache_hit_alignment_tokens = resolve_cache_hit_alignment_tokens(
         kv_cache_config, config, 2 * BLOCK_SIZE, hash_block_size
@@ -3818,13 +3808,12 @@ def _make_qsa_hybrid_kv_cache_config(num_blocks: int) -> KVCacheConfig:
         )
         for group in groups
     ]
-    return as_single_stage(
-        KVCacheConfig(
-            num_blocks=num_blocks,
-            kv_cache_tensors=tensors,
-            kv_cache_groups=groups,
-        )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=tensors,
+        kv_cache_groups=groups,
     )
+    return as_single_stage(kv_cache_config)
 
 
 def _make_qsa_scheduler(
@@ -3893,12 +3882,10 @@ def test_qsa_ring_group_is_never_stored_or_loaded() -> None:
 
 def test_lazy_target_blocks_ignore_non_prefix_cacheable_groups() -> None:
     with_ring = _make_qsa_hybrid_kv_cache_config(num_blocks=16)
-    without_ring = as_single_stage(
-        KVCacheConfig(
-            num_blocks=16,
-            kv_cache_tensors=with_ring.kv_cache_tensors[:1],
-            kv_cache_groups=with_ring.kv_cache_groups[:1],
-        )
+    without_ring = KVCacheConfig(
+        num_blocks=16,
+        kv_cache_tensors=with_ring.kv_cache_tensors[:1],
+        kv_cache_groups=with_ring.kv_cache_groups[:1],
     )
     max_batched = 64
     target_with = SimpleCPUOffloadScheduler._estimate_lazy_target_blocks(

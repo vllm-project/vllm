@@ -13,7 +13,6 @@ from __future__ import annotations
 import pytest
 
 from tests.v1.kv_connector.unit.offloading_connector.utils import make_kv_cache_group
-from tests.v1.kv_connector.unit.utils import as_single_stage
 from tests.v1.simple_kv_offload.test_scheduler import (
     _BYTES_PER_BLOCK,
     BLOCK_SIZE,
@@ -33,6 +32,7 @@ from tests.v1.simple_kv_offload.test_scheduler import (
     make_scheduler_output,
     simulate_store_completion,
 )
+from tests.v1.kv_connector.unit.utils import as_single_stage
 from vllm import SamplingParams
 from vllm.config.kv_events import KVEventsConfig
 from vllm.distributed.kv_events import (
@@ -146,13 +146,13 @@ def _make_mixed_kv_cache_config(
             )
         )
 
-    return as_single_stage(
-        KVCacheConfig(
-            num_blocks=num_blocks,
-            kv_cache_tensors=tensors,
-            kv_cache_groups=groups,
-        )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=tensors,
+        kv_cache_groups=groups,
     )
+
+    return as_single_stage(kv_cache_config)
 
 
 def make_events_scheduler(

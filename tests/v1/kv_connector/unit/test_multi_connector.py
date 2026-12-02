@@ -12,7 +12,6 @@ import pytest
 import torch
 
 from tests.v1.kv_connector.unit.utils import (
-    as_single_stage,
     create_vllm_config,
     maybe_update_block_size,
     set_mtp_config,
@@ -266,8 +265,8 @@ def mc() -> MultiConnector:
         },
     )
 
-    kv_cache_config = as_single_stage(
-        KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[])
+    kv_cache_config = KVCacheConfig(
+        num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[]
     )
 
     mc = MultiConnector(
@@ -1192,9 +1191,7 @@ def test_multi_connector_children_use_configured_lookahead_hashes(
     connector = KVConnectorFactory.create_connector(
         vllm_config,
         KVConnectorRole[role],
-        as_single_stage(
-            KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[])
-        ),
+        KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[]),
     )
 
     warned = "does not support hash lookahead" in caplog_vllm.text
@@ -1348,8 +1345,8 @@ def test_handshake_metadata_reaches_only_its_connector():
         kv_connector_extra_config={"connectors": children},
         kv_role="kv_both",
     )
-    kv_cache_config = as_single_stage(
-        KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[])
+    kv_cache_config = KVCacheConfig(
+        num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[]
     )
     worker = KVConnectorFactory.create_connector(
         vllm_config, KVConnectorRole.WORKER, kv_cache_config
@@ -1388,8 +1385,8 @@ def test_handshake_metadata_of_subclass_reaches_every_connector():
         },
         kv_role="kv_both",
     )
-    kv_cache_config = as_single_stage(
-        KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[])
+    kv_cache_config = KVCacheConfig(
+        num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[]
     )
     worker = LastHandshakeMultiConnector(
         vllm_config, KVConnectorRole.WORKER, kv_cache_config
@@ -1423,12 +1420,10 @@ def _make_multi_connector(connector_names: list[str]) -> MultiConnector:
         kv_connector="MultiConnector",
         kv_connector_extra_config={"connectors": connectors},
     )
-    kv_cache_config = as_single_stage(
-        KVCacheConfig(
-            num_blocks=0,
-            kv_cache_tensors=[],
-            kv_cache_groups=[],
-        )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=0,
+        kv_cache_tensors=[],
+        kv_cache_groups=[],
     )
     return MultiConnector(
         vllm_config=vllm_config,

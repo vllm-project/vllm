@@ -11,7 +11,6 @@ import pytest
 import torch
 
 from tests.v1.core.utils import new_kv_cache_group
-from tests.v1.kv_connector.unit.utils import as_single_stage
 from tests.v1.worker.test_utils import _TestReplaySSMMixer
 from vllm.config import CacheConfig
 from vllm.config.mamba import MambaConfig
@@ -476,12 +475,10 @@ def _make_kv_cache_config(cfg: _TestConfig, layer_names: list[str]) -> KVCacheCo
     group = new_kv_cache_group(
         layer_names, mamba_spec, MambaManager.config(enable_prefix_caching=True)
     )
-    return as_single_stage(
-        KVCacheConfig(
-            num_blocks=cfg.num_blocks,
-            kv_cache_tensors=[],
-            kv_cache_groups=[group],
-        )
+    return KVCacheConfig(
+        num_blocks=cfg.num_blocks,
+        kv_cache_tensors=[],
+        kv_cache_groups=[group],
     )
 
 
@@ -564,12 +561,10 @@ def test_replayssm_gpu_copy_layout_preserves_canonical_cpu_copies():
         shapes=mixer.get_state_shape(),
         dtypes=mixer.get_state_dtype(),
     )
-    kv_config = as_single_stage(
-        KVCacheConfig(
-            num_blocks=3,
-            kv_cache_tensors=[],
-            kv_cache_groups=[new_kv_cache_group(["mixer"], spec)],
-        )
+    kv_config = KVCacheConfig(
+        num_blocks=3,
+        kv_cache_tensors=[],
+        kv_cache_groups=[new_kv_cache_group(["mixer"], spec)],
     )
     cfg = _TestConfig(num_layers=1, max_num_reqs=2)
     device = torch.device("cpu")
@@ -798,15 +793,13 @@ def test_mamba_groups_support_different_state_specs():
     short_conv_config = MambaManager.config(
         enable_prefix_caching=True, num_speculative_blocks=3
     )
-    kv_cache_config = as_single_stage(
-        KVCacheConfig(
-            num_blocks=8,
-            kv_cache_tensors=[],
-            kv_cache_groups=[
-                new_kv_cache_group(["gdn.0", "gdn.1"], gdn_spec, gdn_config),
-                new_kv_cache_group(["ple.0"], short_conv_spec, short_conv_config),
-            ],
-        )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=8,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group(["gdn.0", "gdn.1"], gdn_spec, gdn_config),
+            new_kv_cache_group(["ple.0"], short_conv_spec, short_conv_config),
+        ],
     )
 
     mamba_groups = get_mamba_groups(kv_cache_config)
@@ -873,19 +866,17 @@ def test_mamba_groups_support_mixed_specs_in_uniform_group():
         "gdn.1": gdn_spec,
         "ple.0": short_conv_spec,
     }
-    kv_cache_config = as_single_stage(
-        KVCacheConfig(
-            num_blocks=8,
-            kv_cache_tensors=[],
-            kv_cache_groups=[
-                KVCacheGroup.from_layers(
-                    {
-                        name: KVCacheLayerConfig(mamba_config, spec)
-                        for name, spec in layer_specs.items()
-                    }
-                )
-            ],
-        )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=8,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroup.from_layers(
+                {
+                    name: KVCacheLayerConfig(mamba_config, spec)
+                    for name, spec in layer_specs.items()
+                }
+            )
+        ],
     )
 
     assert kv_cache_config.has_mamba_layers

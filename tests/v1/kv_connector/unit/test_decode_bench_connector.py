@@ -14,7 +14,6 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
     make_kv_cache_group,
     sliding_window_layer,
 )
-from tests.v1.kv_connector.unit.utils import as_single_stage
 from vllm import SamplingParams
 from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorRole
 
@@ -259,15 +258,13 @@ def test_decode_bench_connector_fills_each_hma_group():
         head_size=1,
         dtype=torch.float32,
     )
-    kv_cache_config = as_single_stage(
-        KVCacheConfig(
-            num_blocks=num_gpu_blocks,
-            kv_cache_tensors=[],
-            kv_cache_groups=[
-                make_kv_cache_group(["group_0_layer"], kv_cache_spec),
-                make_kv_cache_group(["group_1_layer"], kv_cache_spec),
-            ],
-        )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=num_gpu_blocks,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            make_kv_cache_group(["group_0_layer"], kv_cache_spec),
+            make_kv_cache_group(["group_1_layer"], kv_cache_spec),
+        ],
     )
     connector = DecodeBenchConnector(
         vllm_config,
@@ -304,23 +301,21 @@ def test_decode_bench_connector_zero_fills_circular_buffer_groups():
         max_num_batched_tokens=1000,
         kv_connector="DecodeBenchConnector",
     )
-    kv_cache_config = as_single_stage(
-        KVCacheConfig(
-            num_blocks=num_gpu_blocks,
-            kv_cache_tensors=[],
-            kv_cache_groups=[
-                make_kv_cache_group(
-                    ["circular_layer"],
-                    circular_buffer_layer(
-                        block_size=2,
-                        num_kv_heads=1,
-                        head_size=16,
-                        head_size_v=0,
-                        dtype=torch.bfloat16,
-                    ),
+    kv_cache_config = KVCacheConfig(
+        num_blocks=num_gpu_blocks,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            make_kv_cache_group(
+                ["circular_layer"],
+                circular_buffer_layer(
+                    block_size=2,
+                    num_kv_heads=1,
+                    head_size=16,
+                    head_size_v=0,
+                    dtype=torch.bfloat16,
                 ),
-            ],
-        )
+            ),
+        ],
     )
     connector = DecodeBenchConnector(
         vllm_config,
@@ -372,12 +367,10 @@ def test_decode_bench_connector_selects_external_blocks_per_group():
     connector = DecodeBenchConnector(
         vllm_config,
         KVConnectorRole.SCHEDULER,
-        as_single_stage(
-            KVCacheConfig(
-                num_blocks=8,
-                kv_cache_tensors=[],
-                kv_cache_groups=kv_cache_groups,
-            )
+        KVCacheConfig(
+            num_blocks=8,
+            kv_cache_tensors=[],
+            kv_cache_groups=kv_cache_groups,
         ),
     )
     num_local_tokens = 32
@@ -428,27 +421,25 @@ def test_decode_bench_connector_skips_non_transfer_groups():
         max_num_batched_tokens=1000,
         kv_connector="DecodeBenchConnector",
     )
-    kv_cache_config = as_single_stage(
-        KVCacheConfig(
-            num_blocks=8,
-            kv_cache_tensors=[],
-            kv_cache_groups=[
-                make_kv_cache_group(
-                    ["attention"],
-                    AttentionSpec(
-                        block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32
-                    ),
+    kv_cache_config = KVCacheConfig(
+        num_blocks=8,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            make_kv_cache_group(
+                ["attention"],
+                AttentionSpec(
+                    block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32
                 ),
-                make_kv_cache_group(
-                    ["hot"],
-                    HiSparseHotManager.layer_config(
-                        HiSparsePageSpec(block_size=16, page_size=1024),
-                        blocks_per_request=2,
-                    ),
-                    enable_kv_transfer=False,
+            ),
+            make_kv_cache_group(
+                ["hot"],
+                HiSparseHotManager.layer_config(
+                    HiSparsePageSpec(block_size=16, page_size=1024),
+                    blocks_per_request=2,
                 ),
-            ],
-        )
+                enable_kv_transfer=False,
+            ),
+        ],
     )
     scheduler_connector = DecodeBenchConnector(
         vllm_config, KVConnectorRole.SCHEDULER, kv_cache_config
@@ -492,12 +483,10 @@ def test_decode_bench_connector_selects_unaligned_external_block():
     connector = DecodeBenchConnector(
         vllm_config,
         KVConnectorRole.SCHEDULER,
-        as_single_stage(
-            KVCacheConfig(
-                num_blocks=4,
-                kv_cache_tensors=[],
-                kv_cache_groups=[make_kv_cache_group(["layer"], kv_cache_spec)],
-            )
+        KVCacheConfig(
+            num_blocks=4,
+            kv_cache_tensors=[],
+            kv_cache_groups=[make_kv_cache_group(["layer"], kv_cache_spec)],
         ),
     )
     num_local_tokens = 23
@@ -537,12 +526,10 @@ def test_decode_bench_connector_skips_null_padding():
     connector = DecodeBenchConnector(
         vllm_config,
         KVConnectorRole.SCHEDULER,
-        as_single_stage(
-            KVCacheConfig(
-                num_blocks=8,
-                kv_cache_tensors=[],
-                kv_cache_groups=[make_kv_cache_group(["layer"], kv_cache_layer)],
-            )
+        KVCacheConfig(
+            num_blocks=8,
+            kv_cache_tensors=[],
+            kv_cache_groups=[make_kv_cache_group(["layer"], kv_cache_layer)],
         ),
     )
     num_external_tokens = 4 * block_size
@@ -600,15 +587,13 @@ def test_decode_bench_connector_uses_per_group_dcp_block_sizes():
     connector = DecodeBenchConnector(
         vllm_config,
         KVConnectorRole.SCHEDULER,
-        as_single_stage(
-            KVCacheConfig(
-                num_blocks=8,
-                kv_cache_tensors=[],
-                kv_cache_groups=[
-                    make_kv_cache_group(["full_attention"], full_attention),
-                    make_kv_cache_group(["sliding_window"], sliding_window),
-                ],
-            )
+        KVCacheConfig(
+            num_blocks=8,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                make_kv_cache_group(["full_attention"], full_attention),
+                make_kv_cache_group(["sliding_window"], sliding_window),
+            ],
         ),
     )
     num_external_tokens = block_size * dcp_world_size + 1
@@ -885,12 +870,10 @@ def _fill_single_block(cache_dtype, spec_dtype, kv_quant_mode, cache, fill_std=0
     connector = DecodeBenchConnector(
         vllm_config,
         KVConnectorRole.WORKER,
-        as_single_stage(
-            KVCacheConfig(
-                num_blocks=cache.shape[0],
-                kv_cache_tensors=[],
-                kv_cache_groups=[make_kv_cache_group(["layer"], kv_cache_spec)],
-            )
+        KVCacheConfig(
+            num_blocks=cache.shape[0],
+            kv_cache_tensors=[],
+            kv_cache_groups=[make_kv_cache_group(["layer"], kv_cache_spec)],
         ),
     )
     connector.register_kv_caches({"layer": cache})
@@ -951,19 +934,17 @@ def test_decode_bench_connector_startup_fill_fills_registered_caches(fill_std):
         kv_connector="DecodeBenchConnector",
         kv_connector_extra_config={"startup_fill": True, "fill_std": fill_std},
     )
-    kv_cache_config = as_single_stage(
-        KVCacheConfig(
-            num_blocks=4,
-            kv_cache_tensors=[],
-            kv_cache_groups=[
-                make_kv_cache_group(
-                    ["attention", "transposed"],
-                    AttentionSpec(
-                        block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32
-                    ),
+    kv_cache_config = KVCacheConfig(
+        num_blocks=4,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            make_kv_cache_group(
+                ["attention", "transposed"],
+                AttentionSpec(
+                    block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32
                 ),
-            ],
-        )
+            ),
+        ],
     )
     connector = DecodeBenchConnector(
         vllm_config, KVConnectorRole.WORKER, kv_cache_config
@@ -999,12 +980,10 @@ def test_decode_bench_connector_startup_fill_encodes_fp8_caches(fill_std):
     connector = DecodeBenchConnector(
         vllm_config,
         KVConnectorRole.WORKER,
-        as_single_stage(
-            KVCacheConfig(
-                num_blocks=4,
-                kv_cache_tensors=[],
-                kv_cache_groups=[make_kv_cache_group(["layer"], kv_cache_spec)],
-            )
+        KVCacheConfig(
+            num_blocks=4,
+            kv_cache_tensors=[],
+            kv_cache_groups=[make_kv_cache_group(["layer"], kv_cache_spec)],
         ),
     )
     cache = torch.zeros(4, 16, 8, dtype=torch.uint8)
@@ -1028,28 +1007,26 @@ def test_decode_bench_connector_startup_fill_keeps_zeroed_groups_per_request():
         kv_connector_extra_config={"startup_fill": True},
     )
     # Mamba layers make planning require zeroing new attention blocks.
-    kv_cache_config = as_single_stage(
-        KVCacheConfig(
-            num_blocks=4,
-            kv_cache_tensors=[],
-            needs_kv_cache_zeroing=True,
-            kv_cache_groups=[
-                make_kv_cache_group(
-                    ["attention"],
-                    AttentionSpec(
-                        block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32
-                    ),
+    kv_cache_config = KVCacheConfig(
+        num_blocks=4,
+        kv_cache_tensors=[],
+        needs_kv_cache_zeroing=True,
+        kv_cache_groups=[
+            make_kv_cache_group(
+                ["attention"],
+                AttentionSpec(
+                    block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32
                 ),
-                make_kv_cache_group(
-                    ["mamba"],
-                    MambaSpec(
-                        block_size=16,
-                        shapes=((4,), (4,)),
-                        dtypes=(torch.float32, torch.float32),
-                    ),
+            ),
+            make_kv_cache_group(
+                ["mamba"],
+                MambaSpec(
+                    block_size=16,
+                    shapes=((4,), (4,)),
+                    dtypes=(torch.float32, torch.float32),
                 ),
-            ],
-        )
+            ),
+        ],
     )
     scheduler_connector = DecodeBenchConnector(
         vllm_config, KVConnectorRole.SCHEDULER, kv_cache_config
@@ -1132,25 +1109,23 @@ def test_decode_bench_connector_startup_fill_keeps_circular_buffer_zero_fill():
         kv_connector="DecodeBenchConnector",
         kv_connector_extra_config={"startup_fill": True},
     )
-    kv_cache_config = as_single_stage(
-        KVCacheConfig(
-            num_blocks=8,
-            kv_cache_tensors=[],
-            kv_cache_groups=[
-                make_kv_cache_group(
-                    ["full_attention"],
-                    AttentionSpec(
-                        block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32
-                    ),
+    kv_cache_config = KVCacheConfig(
+        num_blocks=8,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            make_kv_cache_group(
+                ["full_attention"],
+                AttentionSpec(
+                    block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32
                 ),
-                make_kv_cache_group(
-                    ["compressor_ring"],
-                    circular_buffer_layer(
-                        block_size=32, num_kv_heads=1, head_size=1, dtype=torch.float32
-                    ),
+            ),
+            make_kv_cache_group(
+                ["compressor_ring"],
+                circular_buffer_layer(
+                    block_size=32, num_kv_heads=1, head_size=1, dtype=torch.float32
                 ),
-            ],
-        )
+            ),
+        ],
     )
     scheduler_connector = DecodeBenchConnector(
         vllm_config, KVConnectorRole.SCHEDULER, kv_cache_config
