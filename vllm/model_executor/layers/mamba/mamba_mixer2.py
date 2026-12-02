@@ -36,7 +36,10 @@ from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
     causal_conv1d_fn,
     causal_conv1d_update,
 )
-from vllm.model_executor.layers.mamba.ops.layernorm_gated import rms_norm_gated
+from vllm.model_executor.layers.mamba.ops.layernorm_gated import (
+    MAX_FUSED_SIZE_BYTES,
+    rms_norm_gated,
+)
 from vllm.model_executor.layers.mamba.ops.selective_state_update_replayssm_output_only import (  # noqa: E501
     selective_state_update_replayssm_output_only,
 )
@@ -185,15 +188,22 @@ class Mixer2RMSNormGated(CustomOp):
             # Keep gate in float32 for numerical stability during silu
             return x * nn.functional.silu(gate.to(torch.float32)).to(input_dtype)
 
-        if ((self.n_groups % self.tp_size) != 0) or self.n_groups != 1:
+        weight = self.weight
+        if (
+            self.n_groups % self.tp_size != 0
+            or self.group_size * x.element_size() > MAX_FUSED_SIZE_BYTES
+            # The fused output has x.dtype, unlike native dtype promotion.
+            or weight.dtype != input_dtype
+        ):
             return self.forward_native(x, gate)
 
         return rms_norm_gated(
             x,
-            self.weight.data,
+            weight.data,
             bias=None,
             z=gate,
             eps=self.variance_epsilon,
+            group_size=self.group_size,
             norm_before_gate=False,
         )
 

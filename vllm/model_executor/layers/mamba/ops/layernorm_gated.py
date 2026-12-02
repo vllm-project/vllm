@@ -3,9 +3,62 @@
 # Copyright (c) 2024, Tri Dao.
 # Adapted from https://github.com/state-spaces/mamba/blob/60dadf2e0ee730ac337035d5533de10bc26e4847/mamba_ssm/ops/triton/layernorm_gated.py
 
+import contextlib
+
 import torch
 
 from vllm.triton_utils import tl, triton
+
+MAX_FUSED_SIZE_BYTES = 65536
+
+
+@triton.jit
+def _rms_norm_gated_fwd_1pass_kernel(
+    X,
+    Y,
+    W,
+    Z,
+    stride_x_row: tl.int64,
+    stride_z_row: tl.int64,
+    eps,
+    NGROUPS: tl.constexpr,
+    N: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    EVEN_N: tl.constexpr,
+):
+    # 1D grid (M * NGROUPS,) with group fastest-varying for contiguous row
+    # locality and to support M > 65535 without hitting gridDim.y limits.
+    pid = tl.program_id(0)
+    row = pid.to(tl.int64) if NGROUPS == 1 else (pid // NGROUPS).to(tl.int64)
+    offset = 0 if NGROUPS == 1 else (pid % NGROUPS) * N
+
+    X += row * stride_x_row + offset
+    Y += row * (NGROUPS * N) + offset
+    Z += row * stride_z_row + offset
+    W += offset
+
+    cols = tl.arange(0, BLOCK_N)
+    if EVEN_N:
+        x = tl.load(X + cols).to(tl.float32)
+        z = tl.load(Z + cols).to(tl.float32)
+        w = tl.load(W + cols).to(tl.float32)
+    else:
+        mask = cols < N
+        x = tl.load(X + cols, mask=mask, other=0.0).to(tl.float32)
+        z = tl.load(Z + cols, mask=mask, other=0.0).to(tl.float32)
+        w = tl.load(W + cols, mask=mask, other=0.0).to(tl.float32)
+
+    x = x * (z * tl.sigmoid(z))
+    if not EVEN_N:
+        x = tl.where(mask, x, 0.0)
+    # Inductor may pass eps as fp64; keep the normalization in fp32.
+    mean_sq = tl.sum(x * x, axis=0) * (1.0 / N)
+    rstd = tl.rsqrt(mean_sq + eps.to(tl.float32))
+    y = (x * rstd) * w
+    if EVEN_N:
+        tl.store(Y + cols, y)
+    else:
+        tl.store(Y + cols, y, mask=mask)
 
 
 @triton.heuristics({"HAS_BIAS": lambda args: args["B"] is not None})
@@ -112,7 +165,7 @@ def _layer_norm_fwd(
     )
     rstd = torch.empty((ngroups * M,), dtype=torch.float32, device=x.device)
     # Less than 64KB per feature: enqueue fused kernel
-    MAX_FUSED_SIZE = 65536 // x.element_size()
+    MAX_FUSED_SIZE = MAX_FUSED_SIZE_BYTES // x.element_size()
     BLOCK_N = min(MAX_FUSED_SIZE, triton.next_power_of_2(group_size))
     if group_size > BLOCK_N:
         raise RuntimeError("This layer norm doesn't support feature dim >= 64KB.")
@@ -146,17 +199,56 @@ def rms_norm_gated(
     x, weight, bias, z=None, eps=1e-6, group_size=None, norm_before_gate=True
 ):
     x_shape_og = x.shape
-    # reshape input data into 2D tensor
-    x = x.reshape(-1, x.shape[-1])
+    is_2d = x.ndim == 2
+    if not is_2d:
+        x = x.reshape(-1, x.shape[-1])
     if x.stride(-1) != 1:
         x = x.contiguous()
     if z is not None:
         assert z.shape == x_shape_og
-        z = z.reshape(-1, z.shape[-1])
+        if not is_2d:
+            z = z.reshape(-1, z.shape[-1])
         if z.stride(-1) != 1:
             z = z.contiguous()
-    weight = weight.contiguous()
-    if bias is not None:
+    if not weight.is_contiguous():
+        weight = weight.contiguous()
+
+    # Fast inference path (no bias, gate-before-norm, no rstd allocation).
+    if bias is None and z is not None and not norm_before_gate:
+        M, N = x.shape
+        gs = N if group_size is None else group_size
+        assert N % gs == 0 and weight.shape == (N,)
+        # A preserved singleton row stride can change Triton's reduction layout.
+        out = torch.empty_like(x, memory_format=torch.contiguous_format)
+        if M == 0:
+            return out if is_2d else out.reshape(x_shape_og)
+        block_n = 1 << (gs - 1).bit_length()
+        if block_n > MAX_FUSED_SIZE_BYTES // x.element_size():
+            raise RuntimeError("This layer norm doesn't support feature dim >= 64KB.")
+        ngroups = N // gs
+        ctx = (
+            contextlib.nullcontext()
+            if torch.compiler.is_compiling()
+            else torch.accelerator.device_index(x.device.index)
+        )
+        with ctx:
+            _rms_norm_gated_fwd_1pass_kernel[(M * ngroups,)](
+                x,
+                out,
+                weight,
+                z,
+                x.stride(0),
+                z.stride(0),
+                eps,
+                NGROUPS=ngroups,
+                N=gs,
+                BLOCK_N=block_n,
+                EVEN_N=gs == block_n,
+                num_warps=min(max(block_n // 256, 1), 8),
+            )
+        return out if is_2d else out.reshape(x_shape_og)
+
+    if bias is not None and not bias.is_contiguous():
         bias = bias.contiguous()
     y, _, _ = _layer_norm_fwd(
         x,
@@ -168,5 +260,4 @@ def rms_norm_gated(
         norm_before_gate=norm_before_gate,
         is_rms_norm=True,
     )
-
-    return y.reshape(x_shape_og)
+    return y if is_2d else y.reshape(x_shape_og)
