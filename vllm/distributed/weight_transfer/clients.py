@@ -78,11 +78,15 @@ class HTTPVLLMWeightSyncClient:
         path: str,
         json: dict[str, Any] | None = None,
         params: dict[str, Any] | None = None,
+        wait_forever: bool = False,
     ) -> Any:
         import requests
 
         response = requests.post(
-            f"{self.base_url}/{path}", json=json, params=params, timeout=self.timeout
+            f"{self.base_url}/{path}",
+            json=json,
+            params=params,
+            timeout=None if wait_forever else self.timeout,
         )
         response.raise_for_status()
         return response.json()
@@ -104,8 +108,11 @@ class HTTPVLLMWeightSyncClient:
         self._post("shutdown_weight_transfer_engine")
 
     def stage_weights(self, update_info: WeightTransferUpdatePayload) -> None:
+        # Blocks for the whole stage, which may outlast `self.timeout`.
         self._post(
-            "stage_weights", {"update_info": _json_safe_update_payload(update_info)}
+            "stage_weights",
+            {"update_info": _json_safe_update_payload(update_info)},
+            wait_forever=True,
         )
 
     def start_weight_update(self) -> None:

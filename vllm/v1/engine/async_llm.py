@@ -19,6 +19,7 @@ from vllm.config.profiler import (
 from vllm.distributed.weight_transfer.base import (
     WeightTransferInitRequest,
     WeightTransferUpdateRequest,
+    staging_finished,
 )
 from vllm.engine.arg_utils import AsyncEngineArgs
 from vllm.engine.protocol import EngineClient, StreamingInput
@@ -1556,7 +1557,7 @@ class AsyncLLM(EngineClient):
         # Workers can't hold an RPC reply open without stalling execute_model,
         # so poll a status RPC. Each poll costs a step of async-scheduling
         # overlap, hence the long interval. Swap here for a completion signal.
-        while not await self.engine_core.staging_done_async():
+        while not staging_finished(await self.engine_core.staging_status_async()):
             await asyncio.sleep(_STAGING_POLL_INTERVAL_S)
 
     async def start_weight_update(self) -> None:

@@ -549,6 +549,7 @@ class SparseDiskTrainerWeightTransferEngine(
             source=source,
             is_sender=init_info.is_sender,
         )
+        engine._apply_pause_config(init_info)
         if engine.is_sender:
             client.init_weight_transfer_engine(
                 {"patch_dir": engine.patch_dir, "base_version": engine.version}

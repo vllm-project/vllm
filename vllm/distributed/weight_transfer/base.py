@@ -4,7 +4,7 @@
 
 import math
 from abc import ABC, abstractmethod
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import cached_property
@@ -411,6 +411,18 @@ class TrainerInitInfo:
         return self.rank == 0
 
 
+def staging_finished(statuses: Iterable[tuple[bool, str | None]]) -> bool:
+    """Whether every worker's `staging_status` is done; raise if any failed."""
+    statuses = list(statuses)
+    if not all(done for done, _ in statuses):
+        return False
+    if errors := [error for _, error in statuses if error is not None]:
+        raise RuntimeError(
+            f"stage_weights failed on {len(errors)} worker(s): {errors[0]}"
+        )
+    return True
+
+
 def check_pause_mode(init_info: TrainerInitInfo) -> None:
     if init_info.pause_mode not in ("abort", "wait", "keep"):
         raise ValueError(
@@ -752,10 +764,10 @@ class TrainerWeightTransferEngine(ABC, Generic[TTrainerInitInfo]):
             yield
             return
         client = self.client
+        client.pause_generation(
+            mode=self.pause_mode, clear_cache=self.pause_clear_cache
+        )
         try:
-            client.pause_generation(
-                mode=self.pause_mode, clear_cache=self.pause_clear_cache
-            )
             yield
         except Exception:
             logger.error(

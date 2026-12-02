@@ -1739,6 +1739,7 @@ class Worker(WorkerBase):
         assert self.weight_transfer_engine is not None
         # Parse dict into backend-specific typed dataclass
         typed_init_info = self.weight_transfer_engine.parse_init_info(init_info)
+        self._wait_for_staging()  # a new trainer session drops the old stage
         self.weight_transfer_engine.init_transfer_engine(typed_init_info)
 
     def shutdown_weight_transfer_engine(self) -> None:
@@ -1747,9 +1748,7 @@ class Worker(WorkerBase):
             raise RuntimeError(
                 "Cannot release a trainer connection during a weight update"
             )
-        if (future := self._staging_future) is not None:
-            self._staging_future = None
-            future.exception()  # wait; a dropped stage's error no longer matters
+        self._wait_for_staging()
         if self.weight_transfer_engine is not None:
             self.weight_transfer_engine.shutdown()
 
@@ -1790,21 +1789,27 @@ class Worker(WorkerBase):
             engine.stage_weights, typed_update_info
         )
 
-    def staging_done(self) -> bool:
-        """Whether the last `stage_weights` finished; raises its error, once."""
+    def staging_status(self) -> tuple[bool, str | None]:
+        """(done, error) of the last `stage_weights`.
+
+        Returns the error instead of raising it: a per-rank RPC error would
+        leave the other ranks' replies unread.
+        """
         future = self._staging_future
         if future is None:
-            return True
+            return True, None
         if not future.done():
-            return False
-        self._staging_future = None
-        future.result()
-        return True
+            return False, None
+        error = future.exception()
+        return True, None if error is None else repr(error)
 
     def _wait_for_staging(self) -> None:
-        if (future := self._staging_future) is not None:
-            self._staging_future = None
-            future.result()
+        """Wait for staging in flight; a failed stage is logged and dropped."""
+        if (future := self._staging_future) is None:
+            return
+        self._staging_future = None
+        if (error := future.exception()) is not None:
+            logger.warning("stage_weights failed; applying unstaged: %r", error)
 
     def has_incomplete_weight_update(self) -> bool:
         return bool(self._incomplete_weight_updates)
@@ -1829,7 +1834,8 @@ class Worker(WorkerBase):
     def _start_weight_update(self, is_draft: bool = False) -> None:
         self._check_weight_transfer_engine()
         assert self.weight_transfer_engine is not None
-        # The apply may assume staged data is ready.
+        # The apply may use staged data. Never raise here: a staging error on
+        # some ranks would leave the others inside an update.
         self._wait_for_staging()
 
         if is_draft and not self.weight_transfer_engine.supports_draft_weight_update:

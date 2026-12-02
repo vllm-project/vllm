@@ -6,6 +6,7 @@ import time
 from vllm.distributed.weight_transfer.base import (
     WeightTransferInitRequest,
     WeightTransferUpdateRequest,
+    staging_finished,
 )
 from vllm.entrypoints.common.offline import OfflineInferenceMixin
 
@@ -40,7 +41,7 @@ class RLOfflineMixin(OfflineInferenceMixin):
         self.llm_engine.collective_rpc(
             "stage_weights", kwargs={"update_info": update_info_dict}
         )
-        while not all(self.llm_engine.collective_rpc("staging_done")):
+        while not staging_finished(self.llm_engine.collective_rpc("staging_status")):
             time.sleep(0.1)
 
     def start_weight_update(self) -> None:

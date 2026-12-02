@@ -390,7 +390,7 @@ class EngineCoreClient(ABC):
     async def stage_weights_async(self, update_info: Any) -> None:
         raise NotImplementedError
 
-    async def staging_done_async(self) -> bool:
+    async def staging_status_async(self) -> list[tuple[bool, str | None]]:
         raise NotImplementedError
 
     async def handle_fault(
@@ -1517,12 +1517,12 @@ class AsyncMPClient(MPClient):
             "collective_rpc", "stage_weights", None, (), {"update_info": update_info}
         )
 
-    async def staging_done_async(self) -> bool:
-        """Whether every worker of every engine finished `stage_weights`."""
+    async def staging_status_async(self) -> list[tuple[bool, str | None]]:
+        """`staging_status` of every worker of every engine."""
         per_engine = await self.call_utility_all_async(
-            "collective_rpc", "staging_done", None, (), None
+            "collective_rpc", "staging_status", None, (), None
         )
-        return all(all(workers) for workers in per_engine)
+        return [tuple(status) for workers in per_engine for status in workers]
 
     async def compute_weight_checksums_async(self) -> list[dict[str, str]]:
         per_engine = await self.call_utility_all_async("compute_weight_checksums")

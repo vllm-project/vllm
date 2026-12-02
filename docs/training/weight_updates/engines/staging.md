@@ -2,7 +2,8 @@
 
 `stage_weights` lets a backend prepare the next weight version on the inference
 nodes while the engine keeps serving, so the pause only covers the apply. None of
-the in-tree engines (NCCL, IPC, sparse NCCL, sharded RDT, NCCL M2N) stage: their
+the in-tree engines (NCCL, IPC, sparse NCCL, sparse disk, sharded RDT, NCCL M2N)
+stage: their
 transfers already fit inside the pause.
 
 A round with staging looks like this:
@@ -16,8 +17,9 @@ client.resume_generation()
 ```
 
 `stage_weights` on `AsyncLLM`, `LLM`, the `/stage_weights` route and
-`VLLMWeightSyncClient` returns once every worker has finished staging, or raises
-the first worker's staging error.
+`VLLMWeightSyncClient` returns once every worker has finished staging, and raises
+if any worker's staging failed. The HTTP client waits without a timeout. Run one
+`stage_weights` at a time.
 
 ## When to Use It
 
@@ -56,8 +58,10 @@ class MyEngine(WeightTransferEngine[MyInitInfo, MyUpdateInfo]):
 
 - Call `stage_weights` only outside a `start_weight_update` /
   `finish_weight_update` window; inside one it raises.
-- `start_weight_update` waits for staging in progress and re-raises its error.
-  An error is reported once, by `stage_weights` or by `start_weight_update`.
+- `start_weight_update` waits for staging in progress. It never raises a
+  staging error: it logs it and the apply runs unstaged, so `receive_weights`
+  must work whether or not the last stage succeeded. `init_weight_transfer_engine`
+  and `shutdown_weight_transfer_engine` also wait for it and drop it.
 - Calling it again overwrites the previous staged version: the new call runs
   after the one in flight.
 - Engine shutdown during staging relies on timeouts, as for `update_weights`.
