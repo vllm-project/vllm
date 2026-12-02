@@ -104,6 +104,12 @@ impl MultimodalModelInfo {
                 clip_replacements.len()
             );
         }
+        if let Some(rate) = self.video_pruning_rate {
+            rate.apply(
+                &mut clip_replacements[0],
+                support.placeholder.embed_token_id,
+            );
+        }
         let item = build_video_item(support, preprocessed, mm_hash, model_dtype)?;
         Ok((clip_replacements.pop().unwrap(), item))
     }

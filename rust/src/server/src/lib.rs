@@ -153,6 +153,7 @@ async fn build_state(
                 .unwrap_or_default(),
             limit_mm_per_prompt: config.limit_mm_per_prompt.clone(),
             mm_processor_kwargs: config.mm_processor_kwargs.clone(),
+            video_pruning_rate: config.video_pruning_rate,
         },
     )
     .await
