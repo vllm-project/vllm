@@ -2179,7 +2179,7 @@ class TestTieringOffloadingManager:
         )
         self._simulate_on_schedule_end()
         self.secondary_tier1.chunks[secondary] = True
-        # The walk promotes the secondary copy and records its origin.
+        # The walk queues the secondary copy and records its origin.
         assert self.manager.lookup(secondary, _CTX) is LookupResult.HIT_PENDING
 
         sources = self.manager.commit_hits([resident, secondary], _CTX)

@@ -109,6 +109,8 @@ class RequestState:
     # Provenance of the request's hit keys: the lookup records promotions,
     # and the commit trims this to exactly the keys the load reads.
     plan_sources: dict[OffloadKey, CacheHitSource] = field(default_factory=dict)
+
+    # Promotion jobs submitted on account of this request.
     promotion_job_ids: set[JobId] = field(default_factory=set)
 
     # Remaining promotion demand budget for the current scheduler step;
@@ -684,7 +686,7 @@ class TieringOffloadingManager(OffloadingManager):
         self._processed_jobs_this_step = True
         self._process_finished_jobs()
 
-    def _maybe_update_load_sources(
+    def _maybe_update_plan_sources(
         self, job_metadata: JobMetadata, failed_keys: Collection[OffloadKey]
     ):
         """Update request load sources for failed keys of a transfer job"""
@@ -712,7 +714,7 @@ class TieringOffloadingManager(OffloadingManager):
             req_id = transfer_job.req_context.req_id
             if req_id in self._req_state:
                 self._promotion_failed_requests.add(req_id)
-            self._maybe_update_load_sources(
+            self._maybe_update_plan_sources(
                 job_metadata, set(transfer_job.requested_keys)
             )
             return
@@ -731,7 +733,7 @@ class TieringOffloadingManager(OffloadingManager):
         # primary and were not fetched from the tier for this request; drop
         # their entries so they are reported as host hits.
         already_in_primary = set(transfer_job.requested_keys) - set(transfer_job.keys)
-        self._maybe_update_load_sources(job_metadata, failed_keys | already_in_primary)
+        self._maybe_update_plan_sources(job_metadata, failed_keys | already_in_primary)
 
         if successful_keys:
             self.primary_tier.complete_write(
@@ -970,7 +972,7 @@ class TieringOffloadingManager(OffloadingManager):
     ) -> Mapping[OffloadKey, CacheHitSource] | None:
         """Record the set a request will read and return its provenance.
 
-        The lookup walk promotes and records first; this call reconciles the
+        The lookup walk queues promotion and records first; this call reconciles the
         recorded set with what the request will actually read, refuses the
         whole set if a key is not present, and returns the key -> source map.
         All-or-nothing: a set it cannot take is released and None returned.
@@ -998,7 +1000,9 @@ class TieringOffloadingManager(OffloadingManager):
 
         # A recorded key can be evicted while the plan waits; check every key.
         for key in keys:
-            if self.primary_tier.lookup(key, req_context) is LookupResult.MISS:
+            if (
+                self.primary_tier.lookup(key, req_context) is LookupResult.MISS
+            ) and key not in self._inflight_promotion_keys:
                 self._release_plan(req_id)
                 return None
 
@@ -1423,7 +1427,7 @@ class TieringOffloadingManager(OffloadingManager):
             # Cancellation prevents materialization. Safe to update
             # inflight promotion keys book-keeping.
             self._inflight_promotion_keys.difference_update(transfer_job.requested_keys)
-            self._maybe_update_load_sources(job_meta, transfer_job.requested_keys)
+            self._maybe_update_plan_sources(job_meta, transfer_job.requested_keys)
 
     def _cancel_request_promotions(self, req_id: str) -> None:
         """Stop a finished request's promotions before they materialize.
