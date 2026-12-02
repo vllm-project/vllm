@@ -1,18 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""SynthID-Text tournament sampling.
-
-A token's tournament multiplier depends only on its g-bit pattern, so the layers
-run chunk by chunk on per-row histograms of the probability mass over the
-`2**chunk_bits` patterns of the chunk, reweighted by the earlier chunks. Each
-chunk takes one pass over the vocabulary; a last pass adds the per-pattern log
-multipliers to the logits and samples with the Gumbel noise of `gumbel_sample`.
-"""
+"""Tokens with the same g-bit pattern share a tournament multiplier in each chunk."""
 
 import torch
 
 from vllm.triton_utils import tl, triton
-from vllm.v1.watermarking.prfs.philox import _UINT32_MASK as _UINT32_MASK_VALUE
+from vllm.v1.watermarking.prfs.philox import _UINT32_MASK
 from vllm.v1.worker.gpu.sample.gumbel import (
     _gumbel_combine_kernel,
     gumbel_noised_argmax,
@@ -56,7 +49,6 @@ def _log_multiplier_kernel(
     NUM_CHUNKS: tl.constexpr,
     DEPTH: tl.constexpr,
 ):
-    """Run the chunk's layers on the row's pattern histogram."""
     row = tl.program_id(0).to(tl.int64)
     if tl.load(skip_mask_ptr + row):
         return
@@ -70,8 +62,7 @@ def _log_multiplier_kernel(
             layer_mass = mass * multiplier
             zero = tl.sum(tl.where(g, 0.0, layer_mass), axis=0)
             one = tl.sum(tl.where(g, layer_mass, 0.0), axis=0)
-            # 1 + g - G with G = one / (zero + one), written so that a G that
-            # rounds to 1 cannot make the g = 0 multipliers negative.
+            # Use zero mass directly to avoid cancellation when one mass dominates.
             multiplier *= g.to(tl.float32) + zero / (zero + one)
     tl.store(log_multipliers_ptr + offset + patterns, tl.log(multiplier))
 
@@ -150,7 +141,6 @@ def _synthid_text_kernel(
     TILES_PER_PROGRAM: tl.constexpr,
     USE_FP64: tl.constexpr,
 ):
-    """Add the mass of chunk CHUNK, or sample once CHUNK == NUM_CHUNKS."""
     row = tl.program_id(0).to(tl.int64)
     program = tl.program_id(1)
     num_programs = tl.num_programs(1)
@@ -164,16 +154,15 @@ def _synthid_text_kernel(
     state_0, state_1, state_2, state_3 = _philox_context_state(
         contexts_ptr + row * context_stride, key_0, key_1, CONTEXT_WIDTH
     )
-    if CHUNK < NUM_CHUNKS:
-        programs = tl.arange(0, PROGRAMS_POW2)
-        row_max = tl.max(
-            tl.load(
-                row_max_ptr + row * num_programs + programs,
-                mask=programs < num_programs,
-                other=float("-inf"),
-            ),
-            axis=0,
-        )
+    programs = tl.arange(0, PROGRAMS_POW2)
+    row_max = tl.max(
+        tl.load(
+            row_max_ptr + row * num_programs + programs,
+            mask=(skip == 0) & (programs < num_programs),
+            other=float("-inf"),
+        ),
+        axis=0,
+    )
     row_mass_ptr = mass_ptr + row * (NUM_CHUNKS << CHUNK_BITS)
     row_log_multipliers_ptr = log_multipliers_ptr + row * (NUM_CHUNKS << CHUNK_BITS)
     if CHUNK == NUM_CHUNKS:
@@ -201,14 +190,17 @@ def _synthid_text_kernel(
                 row_log_multipliers_ptr, words, skip, chunk, CHUNK_BITS
             )
 
+        adjusted_logits = tl.where(
+            skip != 0, logits, (logits - row_max) + log_multiplier
+        )
         if CHUNK < NUM_CHUNKS:
-            mass = tl.exp(logits + log_multiplier - row_max) * _MASS_SCALE + 0.5
+            mass = tl.exp(adjusted_logits) * _MASS_SCALE + 0.5
             mass = mass.to(tl.int64)
             patterns = CHUNK * (1 << CHUNK_BITS) + _patterns(words, CHUNK, CHUNK_BITS)
             tl.atomic_add(row_mass_ptr + patterns, mass, mask=mass != 0, sem="relaxed")
         else:
             value, index = gumbel_noised_argmax(
-                logits + log_multiplier,
+                adjusted_logits,
                 tokens,
                 mask,
                 seed,
@@ -243,11 +235,7 @@ def synthid_text_sample(
     positions: torch.Tensor,
     use_fp64: bool = False,
 ) -> torch.Tensor:
-    """Sample each row with `depth` tournament layers, or plainly where skipped.
-
-    `logits` are processed (temperature, top-k/top-p already applied); skipped
-    rows get the token `gumbel_sample` draws from them.
-    """
+    """Sample processed logits, matching `gumbel_sample` on skipped rows."""
     if logits.stride(-1) != 1:
         logits = logits.contiguous()
     if contexts.stride(-1) != 1:
@@ -297,7 +285,7 @@ def synthid_text_sample(
             temperatures,
             seeds,
             positions,
-            key & _UINT32_MASK_VALUE,
+            key & _UINT32_MASK,
             key >> 32,
             vocab_size,
             CONTEXT_WIDTH=contexts.shape[-1],

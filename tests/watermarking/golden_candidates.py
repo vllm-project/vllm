@@ -51,7 +51,7 @@ WATERMARK_CONFIG_FIELDS = (
     "allow_target_only_watermarking",
     "enforce",
 )
-# Recorded only for SynthID-Text candidates; the other algorithms ignore them.
+# Keep existing Gumbel goldens stable.
 SYNTHID_TEXT_CONFIG_FIELDS = ("depth",)
 
 # round(((i + 1) * (5**0.5 - 1) / 2) % 1.0, 4) for i in range(64)

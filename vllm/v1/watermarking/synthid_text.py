@@ -17,6 +17,8 @@ from vllm.v1.watermarking.watermarker import (
     WatermarkSample,
 )
 
+_DOMAIN = b"synthid_text"
+
 
 def synthid_text_logits(
     logits: torch.Tensor, contexts: torch.Tensor, prf: PhiloxPRF, depth: int
@@ -29,8 +31,7 @@ def synthid_text_logits(
         g_values = ((words >> layer) & 1).to(torch.float32)
         zero_mass = (probs * (1 - g_values)).sum(dim=-1, keepdim=True)
         one_mass = (probs * g_values).sum(dim=-1, keepdim=True)
-        # 1 + g - G with G = one_mass / (zero_mass + one_mass), written so that a
-        # G that rounds to 1 cannot make the g = 0 probabilities negative.
+        # Use zero mass directly to avoid cancellation when one mass dominates.
         probs = probs * (g_values + zero_mass / (zero_mass + one_mass))
     return probs.log()
 
@@ -56,7 +57,7 @@ class SynthIDTextWatermarker(Watermarker):
     def __init__(self, key: int, context_width: int = 4, depth: int = 30) -> None:
         _validate_depth(depth)
         _validate_context_width(context_width)
-        self.prf = PhiloxPRF(derive_watermark_key(key, b"synthid_text"))
+        self.prf = PhiloxPRF(derive_watermark_key(key, _DOMAIN))
         self.depth = depth
         self._context_width = context_width
 
@@ -114,7 +115,7 @@ class SynthIDTextWatermarkDetector(WatermarkDetector):
     ) -> None:
         _validate_depth(depth)
         super().__init__(context_width, p_value_threshold, deduplicate_contexts)
-        self.prf = PhiloxPRF(derive_watermark_key(key, b"synthid_text"))
+        self.prf = PhiloxPRF(derive_watermark_key(key, _DOMAIN))
         self.depth = depth
 
     def _score_tokens(

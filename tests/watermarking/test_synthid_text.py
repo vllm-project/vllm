@@ -13,27 +13,17 @@ from vllm.v1.watermarking import (
 from vllm.v1.watermarking.synthid_text import _binomial_survival, synthid_text_logits
 
 
-def _argmax_sampler(logits: torch.Tensor) -> torch.Tensor:
-    return logits.argmax(dim=-1)
-
-
 def _tournament_winner_distribution(
     probs: list[float], g_values: list[list[int]]
 ) -> list[float]:
-    """Play every two-candidate match of each layer, breaking ties evenly."""
+    """Choosing the first token on ties splits their mass evenly over ordered pairs."""
     vocabulary = range(len(probs))
     for layer_g in g_values:
         winner = [0.0] * len(probs)
         for first in vocabulary:
             for second in vocabulary:
                 match = probs[first] * probs[second]
-                if layer_g[first] == layer_g[second]:
-                    winner[first] += match / 2
-                    winner[second] += match / 2
-                elif layer_g[first] > layer_g[second]:
-                    winner[first] += match
-                else:
-                    winner[second] += match
+                winner[first if layer_g[first] >= layer_g[second] else second] += match
         probs = winner
     return probs
 
@@ -62,7 +52,7 @@ def test_skipped_rows_use_the_unwatermarked_logits():
     watermarker = SynthIDTextWatermarker(key=42)
     watermarked = synthid_text_logits(logits, contexts, watermarker.prf, 30)
 
-    sample = watermarker.sample(logits, contexts, _argmax_sampler, skip_mask)
+    sample = watermarker.sample(logits, contexts, lambda x: x.argmax(-1), skip_mask)
 
     expected = torch.where(skip_mask, logits.argmax(-1), watermarked.argmax(-1))
     assert torch.equal(sample.token_ids, expected)

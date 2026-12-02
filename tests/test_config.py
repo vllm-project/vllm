@@ -5362,10 +5362,13 @@ def test_gumbel_rejects_speculative_decoding_without_target_only():
         config._check_supports_watermarking()
 
 
-def test_synthid_text_rejects_target_only_speculative_decoding():
+@pytest.mark.parametrize("allow_target_only", [False, True])
+def test_synthid_text_rejects_speculative_decoding(allow_target_only):
     config = _watermarked_vllm_config()
     config.watermark_config = WatermarkConfig(
-        algorithm="synthid_text", key=42, allow_target_only_watermarking=True
+        algorithm="synthid_text",
+        key=42,
+        allow_target_only_watermarking=allow_target_only,
     )
     config.speculative_config = fake_speculative_config(
         method="mtp",
@@ -5373,7 +5376,7 @@ def test_synthid_text_rejects_target_only_speculative_decoding():
         rejection_sample_method="standard",
     )
 
-    with pytest.raises(ValueError, match="SynthID-Text.*speculative decoding"):
+    with pytest.raises(ValueError, match="'synthid_text'.*speculative decoding"):
         config._check_supports_watermarking()
 
 

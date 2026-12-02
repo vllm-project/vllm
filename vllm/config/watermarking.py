@@ -3,7 +3,7 @@
 
 import hashlib
 from pathlib import Path
-from typing import Any, Literal, Self
+from typing import Any, Literal, Self, assert_never
 
 import regex as re
 from pydantic import ConfigDict, Field, model_validator
@@ -17,6 +17,7 @@ logger = init_logger(__name__)
 WatermarkingAlgorithm = Literal["gumbel", "dual_key_gumbel", "synthid_text"]
 WatermarkPRFName = Literal["philox"]
 WatermarkContextScope = Literal["none", "single_turn", "all"]
+WatermarkSpeculativeDecodingMode = Literal["forbidden", "target_only_opt_in", "native"]
 
 _MIN_RECOMMENDED_DEDUP_HISTORY = 1024
 
@@ -90,8 +91,20 @@ class WatermarkConfig:
     """Override request-level opt-outs; unsupported decoding remains unwatermarked."""
 
     @property
+    def speculative_decoding_mode(self) -> WatermarkSpeculativeDecodingMode:
+        match self.algorithm:
+            case "gumbel":
+                return "target_only_opt_in"
+            case "dual_key_gumbel":
+                return "native"
+            case "synthid_text":
+                return "forbidden"
+            case unreachable:
+                assert_never(unreachable)
+
+    @property
     def supports_speculative_decoding(self) -> bool:
-        return self.algorithm == "dual_key_gumbel"
+        return self.speculative_decoding_mode == "native"
 
     @model_validator(mode="before")
     @classmethod

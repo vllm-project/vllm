@@ -9,10 +9,19 @@ pytest.importorskip("triton")
 if not current_platform.is_cuda_alike():
     pytest.skip("CUDA required for the SynthID-Text kernel", allow_module_level=True)
 
+from tests.model_executor.test_watermark_sample_warmup import make_warmup_worker
+from vllm.config.watermarking import WatermarkConfig
+from vllm.model_executor.warmup.watermark_sample_warmup import watermark_sample_warmup
 from vllm.v1.watermarking.prfs import PhiloxPRF
 from vllm.v1.watermarking.synthid_text import synthid_text_logits
-from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
-from vllm.v1.worker.gpu.sample.synthid_text import synthid_text_sample
+from vllm.v1.watermarking.watermarker import RandomSampler
+from vllm.v1.worker.gpu.sample.gumbel import _gumbel_combine_kernel, gumbel_sample
+from vllm.v1.worker.gpu.sample.synthid_text import (
+    _log_multiplier_kernel,
+    _row_max_kernel,
+    _synthid_text_kernel,
+    synthid_text_sample,
+)
 
 DEVICE = current_platform.device_type
 KEY = 0x0123_4567_89AB_CDEF
@@ -22,7 +31,6 @@ NUM_ROWS = 8
 def _batch(vocab_size: int, dtype: torch.dtype) -> dict[str, torch.Tensor]:
     torch.manual_seed(0)
     logits = torch.randn(NUM_ROWS, vocab_size, device=DEVICE) * 4
-    # Rows 2 and 5 are top-k filtered.
     for row in (2, 5):
         kth = logits[row].topk(20).values[-1]
         logits[row] = logits[row].masked_fill(logits[row] < kth, float("-inf"))
@@ -42,18 +50,7 @@ def _batch(vocab_size: int, dtype: torch.dtype) -> dict[str, torch.Tensor]:
 
 
 def _sample(batch: dict[str, torch.Tensor], depth: int, use_fp64: bool = False):
-    return synthid_text_sample(
-        batch["logits"],
-        batch["contexts"],
-        KEY,
-        depth,
-        batch["skip_mask"],
-        batch["expanded_idx_mapping"],
-        batch["temperatures"],
-        batch["seeds"],
-        batch["positions"],
-        use_fp64=use_fp64,
-    )
+    return synthid_text_sample(key=KEY, depth=depth, use_fp64=use_fp64, **batch)
 
 
 @pytest.mark.parametrize("vocab_size", [1000, 151936])
@@ -92,7 +89,6 @@ def test_rows_sample_the_same_token_in_any_batch():
 
 
 def test_peaked_top_k_rows_match_reference():
-    """Peaked bf16 rows with all but 40 tokens masked, as the sampler passes them."""
     num_rows, vocab_size = 64, 151936
     torch.manual_seed(0)
     rows = torch.arange(num_rows, device=DEVICE)
@@ -120,3 +116,73 @@ def test_peaked_top_k_rows_match_reference():
     assert logits[rows, tokens].isfinite().all()
     assert not watermarked.isnan().any()
     assert torch.equal(tokens, expected)
+
+
+@pytest.mark.parametrize(("use_fp64", "seed"), [(False, 11), (True, 51)])
+def test_tournament_is_invariant_to_logit_offset(use_fp64, seed):
+    logits = torch.full((1, 16385), -torch.inf, device=DEVICE)
+    logits[:, :32] = 0
+    logits[:, :32:7] = -torch.inf
+    contexts = torch.arange(4, device=DEVICE).reshape(1, 4)
+    zero = torch.zeros(1, dtype=torch.int64, device=DEVICE)
+    state = (zero, torch.ones(1, device=DEVICE), zero + seed, zero)
+    skip_mask = torch.zeros_like(zero, dtype=torch.bool)
+    watermarked = synthid_text_logits(logits, contexts, PhiloxPRF(KEY), 12)
+    expected = gumbel_sample(
+        watermarked,
+        *state,
+        apply_temperature=False,
+        is_drafting=False,
+        use_fp64=use_fp64,
+    )
+
+    for offset in (2**24, -(2**24)):
+        sampled = synthid_text_sample(
+            logits + offset, contexts, KEY, 12, skip_mask, *state, use_fp64=use_fp64
+        )
+        assert torch.equal(sampled, expected)
+
+
+def test_skipped_row_preserves_gumbel_rounding():
+    logits = torch.full((1, 2), 10000.0, device=DEVICE)
+    contexts = torch.zeros(1, 4, dtype=torch.int32, device=DEVICE)
+    zero = torch.zeros(1, dtype=torch.int64, device=DEVICE)
+    state = (zero, torch.ones(1, device=DEVICE), zero + 405, zero)
+
+    sampled = synthid_text_sample(
+        logits, contexts, KEY, 1, torch.ones_like(zero, dtype=torch.bool), *state
+    )
+    expected = gumbel_sample(logits, *state, apply_temperature=False, is_drafting=False)
+
+    assert torch.equal(sampled, expected)
+
+
+def test_warmup_reuses_synthid_specializations(monkeypatch):
+    worker = make_warmup_worker(
+        WatermarkConfig(key=KEY, algorithm="synthid_text"), device=DEVICE
+    )
+    kernels = (
+        _row_max_kernel,
+        _log_multiplier_kernel,
+        _synthid_text_kernel,
+        _gumbel_combine_kernel,
+    )
+    device = torch.accelerator.current_device_index()
+    for kernel in kernels:
+        monkeypatch.delitem(kernel.device_caches, device, raising=False)
+
+    watermark_sample_warmup(worker)
+    warmed = [set(kernel.device_caches[device][0]) for kernel in kernels]
+    assert all(warmed)
+
+    rows = torch.arange(2, device=DEVICE)
+    sampler = RandomSampler(rows, torch.ones(2, device=DEVICE), rows + 42, rows)
+    contexts = torch.arange(8, dtype=torch.int32, device=DEVICE).reshape(2, 4)
+    skip_mask = torch.tensor([False, True], device=DEVICE)
+    for dtype in (torch.bfloat16, torch.float32):
+        logits = torch.zeros(2, 128, dtype=dtype, device=DEVICE)
+        worker.model_runner.sampler.watermarker.sample(
+            logits, contexts, sampler, skip_mask
+        )
+
+    assert [set(kernel.device_caches[device][0]) for kernel in kernels] == warmed
