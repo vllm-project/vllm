@@ -7,7 +7,7 @@ from tests.multimodal.utils import create_long_gop_video
 from tests.utils import RemoteOpenAIServer
 
 
-def test_systemone_validates_options_for_the_selected_video_decoder():
+def test_systemone_decodes_video_with_torchcodec():
     model = "vllm-sr/d3-edge"
     video = base64.b64encode(create_long_gop_video(num_frames=8, fps=4)).decode()
     args = [
@@ -17,9 +17,11 @@ def test_systemone_validates_options_for_the_selected_video_decoder():
         "--max-model-len",
         "2048",
         "--media-io-kwargs",
-        '{"video":{"backend":"torchcodec","hw_decoders":1}}',
+        '{"video":{"backend":"torchcodec"}}',
     ]
-    with RemoteOpenAIServer(model, args) as server:
+    with RemoteOpenAIServer(
+        model, args, env_dict={"OPENCV_VIDEOIO_PRIORITY_FFMPEG": "0"}
+    ) as server:
         response = requests.post(
             server.url_for("v1/systemone"),
             json={
@@ -29,6 +31,5 @@ def test_systemone_validates_options_for_the_selected_video_decoder():
                 "videos": [f"data:video/mp4;base64,{video}"],
             },
         )
-    assert response.status_code == 400, response.text
-    message = response.json()["error"]["message"]
-    assert "hw_decoders is not supported by the 'torchcodec' backend" in message
+    assert response.status_code == 200, response.text
+    assert "red" in response.json()["answers"]

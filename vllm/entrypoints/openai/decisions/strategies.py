@@ -177,10 +177,16 @@ class ReadStrategy(ABC):
             return []
         connector = self._connector
         config = connector.media_io_kwargs.get("video", {})
+        backend = config.get("backend", "opencv")
         if "backend" in config:
-            backend = config["backend"]
             _, decoder_kwargs = resolve_video_backend_kwargs(backend, config)
             sampling.update(backend=backend, **decoder_kwargs)
+        if config.get("frame_recovery"):
+            if backend != "opencv":
+                raise ValueError(
+                    f"frame_recovery is not supported by the {backend!r} backend"
+                )
+            sampling["frame_recovery"] = True
         reader = VideoMediaIO(ImageMediaIO(), num_frames=-1, **sampling)
         return await asyncio.gather(
             *(

@@ -1518,7 +1518,7 @@ class ClefOmniVideoBackend(VideoBackend):
     ) -> list[int]:
         if source.original_fps <= 0:
             raise ValueError("video has an unknown frame rate")
-        step = source.original_fps / target.fps
+        step = max(1.0, source.original_fps / target.fps)
         indices = []
         k = 0
         while (index := math.ceil(k * step - 1e-6)) < source.total_frames_num:
