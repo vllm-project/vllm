@@ -15,6 +15,7 @@ from vllm.distributed.kv_transfer.kv_connector.utils import (
     BlockIds,
     EngineId,
     clip_ssm_state_blocks,
+    get_mm_aligned_prompt_cut,
     yield_req_data,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
@@ -415,13 +416,23 @@ class NixlBaseConnectorScheduler:
     def bind_kv_cache_manager(self, kv_cache_manager: "KVCacheManager") -> None:
         self._kv_cache_manager = kv_cache_manager
 
-    def _num_prefill_backoff_tokens(self, num_prompt_tokens: int) -> int:
+    def _num_prefill_backoff_tokens(self, request: "Request") -> int:
         """Trailing prompt tokens the prefiller skips and the decoder
         recomputes: `_prefill_backoff()`, widened for a prefix-cached Mamba
         model down to the last checkpoint a local prefill would cache. P then
         backs off up to one block and sends a state that sits on a checkpoint;
         D recomputes the tail and caches that state, so later D-local turns of
-        the conversation hit it."""
+        the conversation hit it.
+
+        The cut never lands inside a multimodal item. That would leave P with
+        an item that ends past its truncated prompt, which M-RoPE position
+        building and models that can't split an item
+        (`disable_chunked_mm_input`) don't handle. If the checkpoint lands in
+        an item, P falls back to the minimum backoff; a cut that still lands
+        in an item moves back to the item's start, and D recomputes the whole
+        item. P and D both derive the cut from the request's placeholder
+        ranges, so they agree on it."""
+        num_prompt_tokens = request.num_prompt_tokens
         backoff = self._prefill_backoff()
         if backoff and num_prompt_tokens <= backoff:
             return 0
@@ -430,9 +441,16 @@ class NixlBaseConnectorScheduler:
         checkpoint = self._kv_cache_manager.get_state_checkpoint_tokens(
             num_prompt_tokens - backoff + 1
         )
-        if checkpoint > 0:
-            return num_prompt_tokens - checkpoint
-        return backoff
+        min_cut = num_prompt_tokens - backoff
+        cut = checkpoint if checkpoint > 0 else min_cut
+        aligned = get_mm_aligned_prompt_cut(request, cut)
+        if aligned != cut:
+            # The checkpoint lands in an item, so it is lost either way. Cut
+            # as late as the minimum backoff allows: D then skips that item
+            # altogether, or at least the items before the last one.
+            aligned = get_mm_aligned_prompt_cut(request, min_cut)
+        # 0 when an item covers the whole kept prefix: D then loads nothing.
+        return num_prompt_tokens - aligned
 
     def _get_remote_prefill_token_count(self, request: "Request") -> int:
         """D-side only. The number of prompt tokens to load from the prefiller:
@@ -453,9 +471,11 @@ class NixlBaseConnectorScheduler:
         if request.skip_reading_external_kv:
             # P doesn't truncate these, see `_truncate_request_for_prefill`.
             return max_tokens
-        expected = num_prompt_tokens - self._num_prefill_backoff_tokens(
-            num_prompt_tokens
-        )
+        expected = num_prompt_tokens - self._num_prefill_backoff_tokens(request)
+        if expected == 0:
+            # An item covers everything P would keep: P doesn't truncate, and
+            # this decoder recomputes the whole prompt.
+            return 0
         params = request.kv_transfer_params or {}
         remote_num_tokens = params.get("remote_num_tokens")
         if not remote_num_tokens or remote_num_tokens == expected:
@@ -494,13 +514,15 @@ class NixlBaseConnectorScheduler:
 
         Guarded by `_p_side_truncated` to avoid repeated truncation if the
         request is preempted and rescheduled."""
-        backoff = self._num_prefill_backoff_tokens(request.num_prompt_tokens)
+        backoff = self._num_prefill_backoff_tokens(request)
         params = request.kv_transfer_params
         if (
             backoff
             and params is not None
             # Guard against repeated truncation after preemption/reschedule.
             and not params.get("_p_side_truncated")
+            # Nothing left to prefill: D recomputes the whole prompt.
+            and backoff < request.num_prompt_tokens
             # A request that skips reading external KV (prompt logprobs)
             # loads nothing on the decoder, which recomputes past its local hit.
             and not request.skip_reading_external_kv
@@ -514,6 +536,14 @@ class NixlBaseConnectorScheduler:
 
             del request._all_token_ids[-backoff:]
             request.num_prompt_tokens -= backoff
+            # The cut sits on an item boundary, so items past it are the
+            # decoder's to compute. Keeping them would schedule their encoder
+            # here and break M-RoPE position building past the prompt end.
+            request.mm_features = [
+                f
+                for f in request.mm_features
+                if f.mm_position.offset < request.num_prompt_tokens
+            ]
             request.max_tokens = 1
             hash_block_size = self.kv_cache_config.hash_block_size
             assert hash_block_size is not None

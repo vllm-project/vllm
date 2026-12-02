@@ -2156,6 +2156,7 @@ class NixlBaseConnectorWorker:
                 for name in names
             },
             packed_member_layouts=self._packed_member_layouts,
+            accepts_mm_inputs=self._accepts_mm_inputs(),
         )
         # Wrap metadata in payload with hash for defensive decoding
         assert self.compat_hash is not None
@@ -2751,6 +2752,7 @@ class NixlBaseConnectorWorker:
                 head_sharded_kv_heads=self._head_sharded_draft_kv_heads,
             )
 
+        self._validate_remote_mm_inputs(nixl_agent_meta)
         remote_agent_name = self.nixl_wrapper.add_remote_agent(
             nixl_agent_meta.agent_metadata
         )
@@ -2968,6 +2970,56 @@ class NixlBaseConnectorWorker:
                 "consumer without Mamba, DCP or mixed-memory KV caches, and HMA "
                 "only for attention KV without MLA or CSA-linear caches."
             )
+
+    def _accepts_mm_inputs(self) -> bool:
+        mm_config = self.vllm_config.model_config.multimodal_config
+        return mm_config is not None and not mm_config.language_model_only
+
+    def _validate_remote_mm_inputs(self, nixl_agent_meta: NixlAgentMetadata) -> None:
+        """Refuse to pair a text-only instance with one that takes multimodal
+        inputs when the decoder recomputes trailing prompt tokens.
+
+        The prefiller stops short of the prompt end (Mamba, bounded replay,
+        multi-module MTP) and the decoder recomputes the rest. That tail can
+        hold image or video tokens, which an instance started with
+        --language-model-only can't compute: it would embed their placeholder
+        ids as text and answer wrongly. This is a deployment mismatch, so fail
+        at handshake rather than per request.
+        """
+        local_text_only = (
+            self.vllm_config.model_config.multimodal_config is not None
+            and not self._accepts_mm_inputs()
+        )
+        if not (
+            (local_text_only and nixl_agent_meta.accepts_mm_inputs)
+            or (self._accepts_mm_inputs() and self._remote_text_only(nixl_agent_meta))
+        ):
+            return
+        bounded_replay = any(
+            g.prefix_replay_tokens > 0 for g in self.kv_cache_config.kv_cache_groups
+        )
+        backoff = max(
+            1 if self._has_mamba or bounded_replay else 0,
+            self.vllm_config.num_reprefillable_tokens,
+        )
+        if backoff == 0:
+            return
+        raise RuntimeError(
+            "NIXL handshake refused: one side runs with --language-model-only "
+            "while the other accepts multimodal inputs, and the decoder "
+            f"recomputes at least the last {backoff} prompt token(s), which "
+            "can be image or video tokens. Start both sides with the same "
+            f"--language-model-only setting (remote engine "
+            f"{nixl_agent_meta.engine_id})."
+        )
+
+    def _remote_text_only(self, nixl_agent_meta: NixlAgentMetadata) -> bool:
+        # The remote runs the same model, so it is multimodal exactly when the
+        # local model is; it is text-only if it then doesn't take MM inputs.
+        return (
+            self.vllm_config.model_config.multimodal_config is not None
+            and not nixl_agent_meta.accepts_mm_inputs
+        )
 
     def _validate_remote_agent_handshake(
         self,
