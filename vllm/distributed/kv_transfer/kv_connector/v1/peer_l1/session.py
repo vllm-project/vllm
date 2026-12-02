@@ -160,9 +160,13 @@ class NativeOwnerChannel:
         )
 
     def cancel_unsubmitted(self, seq: int) -> None:
-        """Cancel only before a copy can post; failed RPCs enqueue reliable cleanup."""
-        n, _ = self._rpc(Operation.CANCEL, seq, [])
-        if n < 0:
-            self.cleanup.enqueue(
-                self.cleanup.create(self.endpoint, self.epoch, self.reader, seq)
+        """Queue cleanup of a grant before any copy can post."""
+        self.cleanup.enqueue(
+            self.cleanup.create(
+                self.endpoint,
+                self.epoch,
+                self.reader,
+                seq,
+                lease_ms=int((self.lease_s or 0) * 1000),
             )
+        )

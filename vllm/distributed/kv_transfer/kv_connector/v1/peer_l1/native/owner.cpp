@@ -164,6 +164,9 @@ int64_t l1_cleanup_start(int timeout_ms) noexcept {
         new vllm::peer_l1::CleanupQueue(timeout_ms));
   });
 }
+int64_t l1_cleanup_drain(void* queue) noexcept {
+  return checked([&] { return handle<CleanupQueue>(queue)->drain(); });
+}
 int64_t l1_cleanup_stop(void* queue) noexcept {
   return checked([&] {
     delete static_cast<vllm::peer_l1::CleanupQueue*>(queue);

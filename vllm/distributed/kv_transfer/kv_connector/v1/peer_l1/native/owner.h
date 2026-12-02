@@ -918,6 +918,8 @@ struct Cleanup {
 // preallocated nodes through the lock-free head_. Join only after callbacks can
 // no longer run.
 class CleanupQueue {
+  static constexpr int kMaxBackoffMs = 1000;
+
  public:
   explicit CleanupQueue(int timeout_ms)
       : timeout_ms_(timeout_ms), wake_(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)) {
@@ -932,7 +934,7 @@ class CleanupQueue {
   ~CleanupQueue() {
     stop_.store(true);
     wake();
-    thread_.join();
+    if (thread_.joinable()) thread_.join();
     close(wake_);
     for (auto* node : pending_nodes_) delete node;
     auto* node = head_.exchange(nullptr);
@@ -951,6 +953,16 @@ class CleanupQueue {
                                           std::memory_order_relaxed));
     wake();
   }
+  uint64_t drain() {
+    // Allow two maximum-backoff intervals plus an RPC to finish.
+    drain_deadline_.store(
+        Clock::now() +
+        std::chrono::milliseconds(2 * kMaxBackoffMs + int64_t{timeout_ms_}));
+    wake();
+    if (thread_.joinable()) thread_.join();
+    check_error();
+    return pending();
+  }
   uint64_t pending() const { return pending_.load(); }
   void check_error() const { error_.check(); }
 
@@ -960,10 +972,21 @@ class CleanupQueue {
     while (write(wake_, &one, sizeof(one)) < 0 && errno == EINTR) {
     }
   }
+  int drain_timeout() const {
+    auto deadline = drain_deadline_.load();
+    if (deadline == Clock::time_point::max()) return -1;
+    return std::clamp<int64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(deadline -
+                                                              Clock::now())
+            .count(),
+        0, std::numeric_limits<int>::max());
+  }
   void run() noexcept {
     try {
       auto& pending = pending_nodes_;
       while (!stop_.load()) {
+        int time_left = drain_timeout();
+        if (time_left == 0 || (time_left > 0 && !this->pending())) return;
         auto* node = head_.exchange(nullptr, std::memory_order_acquire);
         while (node) {
           auto* next = node->next;
@@ -1006,24 +1029,33 @@ class CleanupQueue {
           Request request = first->request;
           request.op = Cleanups;
           request.n = requests.size();
-          auto result = rpc(first->endpoint.c_str(), request, requests.data(),
-                            nullptr, timeout_ms_);
+          bool owner_absent = false;
+          time_left = drain_timeout();
+          if (stop_.load() || time_left == 0) return;
+          auto result = rpc(
+              first->endpoint.c_str(), request, requests.data(), nullptr,
+              time_left < 0 ? timeout_ms_ : std::min(time_left, timeout_ms_),
+              &owner_absent);
           for (auto position : positions) {
             auto* item = pending[position];
-            if (result == 0 || result == -2) {
+            // A missing IPC listener during shutdown has left the shared
+            // failure domain. A live listener can still be slow, so retry it.
+            if (result == 0 || result == -2 ||
+                (owner_absent && drain_timeout() >= 0)) {
               delete item;
               pending[position] = nullptr;
               pending_.fetch_sub(1);
             } else {
               item->retry =
                   Clock::now() + std::chrono::milliseconds(item->delay_ms);
-              item->delay_ms = std::min(1000, item->delay_ms * 2);
+              item->delay_ms = std::min(kMaxBackoffMs, item->delay_ms * 2);
             }
           }
         }
         pending.erase(std::remove(pending.begin(), pending.end(), nullptr),
                       pending.end());
-        int timeout = -1;
+        int timeout = drain_timeout();
+        if (timeout == 0 || (timeout > 0 && !this->pending())) return;
         for (auto* item : pending) {
           auto left = std::max<int64_t>(
               0, std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1046,6 +1078,7 @@ class CleanupQueue {
   std::vector<Cleanup*> pending_nodes_;
   int timeout_ms_, wake_;
   std::atomic<bool> stop_{false};
+  std::atomic<Clock::time_point> drain_deadline_{Clock::time_point::max()};
   std::atomic<Cleanup*> head_{nullptr};
   std::atomic<uint64_t> pending_{0};
   std::thread thread_;

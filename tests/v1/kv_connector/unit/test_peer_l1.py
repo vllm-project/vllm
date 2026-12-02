@@ -204,6 +204,7 @@ def test_group_keys_aliases_and_duplicate_rows(owner_resources):
     assert owner.refs == 1
     assert owner.absorb() == ([1], [], [])
     channel.cancel_unsubmitted(grant.sequence)
+    wait_until(lambda: not channel.cleanup.pending)
     assert owner.absorb() == ([], [1], [])
     assert not owner.retire(1, withhold=False)
     assert channel.acquire_exact([a]) is None
@@ -260,6 +261,7 @@ def test_absorb_preserves_acquires_and_releases(owner_resources, action, before_
         if action == "acquire":
             return channel.acquire_exact([key])
         channel.cancel_unsubmitted(sequence)
+        wait_until(lambda: not channel.cleanup.pending)
 
     if before_absorb:
         grant = rpc()
@@ -272,6 +274,7 @@ def test_absorb_preserves_acquires_and_releases(owner_resources, action, before_
     if action == "acquire":
         assert touched == [1] and not freed
         channel.cancel_unsubmitted(grant.sequence)
+        wait_until(lambda: not channel.cleanup.pending)
         assert owner.absorb() == ([], [1], [])
     else:
         assert touched == freed
@@ -441,7 +444,7 @@ def test_multi_connector_peer_grant_selection(scheduler_resources, pd_tokens, bu
             assert isinstance(metadata, PeerMetadata)
             assert bool(metadata.jobs) == (pd_tokens == 0)
             if pd_tokens:
-                assert owner.refs == 0
+                wait_until(lambda: owner.refs == 0)
                 assert peer.get_num_new_matched_tokens(request, 0) == (64, False)
                 with pytest.raises(RuntimeError, match="allocation differs"):
                     peer.update_state_after_alloc(request, blocks, 16)
@@ -487,6 +490,7 @@ def test_publication_waits_for_gpu_watermark_and_ignores_partial_keys(
     grant = channel.acquire_exact([full])
     assert grant is not None
     channel.cancel_unsubmitted(grant.sequence)
+    wait_until(lambda: not channel.cleanup.pending)
     scheduler.build()
     pool.free_blocks([block])
     assert pool.reset_prefix_cache()
@@ -911,9 +915,11 @@ def test_fan_in_waits_for_owner_progress_with_a_fixed_deadline(
         owner.publish(keys, list(range(1, len(keys) + 1)))
         for reader in readers:
             wait_until(lambda r=reader: r._replica.query(keys).all())
+        cleanups = [r._cleanup for r in readers if r._cleanup is not None]
         first_reader, first_request = pending.pop(0)
         assert first_reader.match(first_request, 0) == (32, False)
         first_reader.finished(first_request.request_id)
+        wait_until(lambda: owner.refs == 0)
         for _ in range(2):
             for reader, request in pending:
                 assert reader.match(request, 0) == (None, False)
@@ -930,6 +936,7 @@ def test_fan_in_waits_for_owner_progress_with_a_fixed_deadline(
                 for reader in readers:
                     assert reader._replica is not None
                     generations.append(reader._replica.generation(0))
+                wait_until(lambda: not any(q.pending for q in cleanups))
                 owner.absorb()
                 now[0] += 0.01
                 for reader, generation in zip(readers, generations):
@@ -946,6 +953,7 @@ def test_fan_in_waits_for_owner_progress_with_a_fixed_deadline(
                         reader.finished(request.request_id)
                 assert len(remaining) < len(pending)
                 pending = remaining
+        wait_until(lambda: not any(q.pending for q in cleanups))
         assert owner.refs == 0
         owner.absorb()
         assert owner.admission_reserve() == 10
@@ -1001,6 +1009,7 @@ def test_mtp_lookahead_peer_hit_matches_local_five_group_hit(
     wait_until(lambda: scheduler._replica.query(keys)[:, 0].all())
     assert scheduler.match(request, 0) == (local_tokens, False)
     scheduler.finished(request.request_id)
+    wait_until(lambda: not scheduler._cleanup.pending)
     sibling = make_request(
         "mtp-different-lookahead",
         request.prompt_token_ids[:-2] + [prompt_length + 1, prompt_length + 2],
@@ -1099,6 +1108,7 @@ def test_adaptive_window_preserves_multigroup_allocation(
         pool.free_blocks(blocks)
     if grant is not None:
         channel.cancel_unsubmitted(grant.sequence)
+        wait_until(lambda: not channel.cleanup.pending)
     peer.build()
     assert pool.free_block_queue.num_free_blocks == free
     assert peer._owner.absorb_stats()["owner_effective_window"] == min(
@@ -1120,6 +1130,7 @@ def test_pinned_in_use_invalidation_adopts_a_pool_lease(adaptive_peer):
     peer.build()
     assert block.ref_cnt == 1
     channel.cancel_unsubmitted(grant.sequence)
+    wait_until(lambda: not channel.cleanup.pending)
     peer.build()
     assert block.ref_cnt == 0
     pool.free_blocks(allocated)
@@ -1183,6 +1194,7 @@ def test_deferred_queue_blocks_reset_until_cancelled(adaptive_peer):
     assert not pool.reset_prefix_cache()
     assert all(block.block_hash is not None for block in blocks)
     channel.cancel_unsubmitted(pending.value.sequence)
+    wait_until(lambda: not channel.cleanup.pending)
     source.build()
     assert pool.reset_prefix_cache()
     assert all(block.block_hash is None for block in blocks)
@@ -1234,6 +1246,7 @@ def test_deferred_enqueue_wakes_and_revalidates_after_snapshot(adaptive_peer):
     assert all(block.ref_cnt == 2 for block in blocks)
     assert not source.pending()
     channel.cancel_unsubmitted(grant.sequence)
+    wait_until(lambda: not channel.cleanup.pending)
     source.build()
     assert all(block.ref_cnt == 1 for block in blocks)
 
@@ -1352,6 +1365,7 @@ def test_deferred_decision_uses_the_original_lease_clock(
             else:
                 assert owner.refs == 1
                 channel.cancel_unsubmitted(grant.sequence)
+                wait_until(lambda: not channel.cleanup.pending)
         owner.absorb()
         assert owner.freeze()
         owner.thaw(clear=True)
@@ -1509,7 +1523,7 @@ def test_resolver_replaces_epoch_without_releasing_the_new_owner_grant(
         wait_until(lambda: not cleanup.pending)
         assert new.refs == 1
         current.cancel_unsubmitted(grant.sequence)
-        assert new.refs == 0
+        wait_until(lambda: new.refs == 0)
     finally:
         resolver.close()
 
@@ -1643,7 +1657,10 @@ def test_source_tiering_requires_a_remote_gain(
     job = scheduled.kv_connector_metadata.jobs[0]
     assert (job.grant.lease_s is not None) is asynchronous
     assert (remote.refs > 0) is asynchronous
-    assert (ipc.refs > 0) is not asynchronous
+    if asynchronous:
+        wait_until(lambda: ipc.refs == 0)
+    else:
+        assert ipc.refs > 0
 
 
 @pytest.mark.parametrize("scheduler_resources", [{"mtp": True}], indirect=True)
@@ -2993,3 +3010,94 @@ def test_snapshot_retries_then_falls_back_when_scan_outlives_log(snapshot_poll_p
         ]
         assert attempts() == 2
         assert owner.absorb_stats()["owner_snapshot_builds"] == 1
+
+
+def test_cleanup_drain_times_out_once_when_ipc_owner_never_replies(caplog):
+    import socket
+
+    endpoint = f"cleanup-drain/{uuid4().hex}"
+    cleanup = CleanupQueue(timeout_ms=20)
+    done = threading.Event()
+    worker = None
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            listener.bind("\0" + endpoint)
+            listener.listen()
+            listener.settimeout(5)
+            cleanup.enqueue(cleanup.create(endpoint, 1, 1, 1))
+            client, _ = listener.accept()
+            with client:
+
+                def drain():
+                    cleanup.close(drain=True)
+                    done.set()
+
+                worker = threading.Thread(target=drain)
+                worker.start()
+                assert done.wait(5), "hung IPC owner blocked cleanup shutdown"
+        warnings = [
+            record.getMessage()
+            for record in caplog.records
+            if "Peer L1 cleanup drain timed out" in record.getMessage()
+        ]
+        assert warnings == [
+            "Peer L1 cleanup drain timed out with 1 outstanding cleanup(s)"
+        ]
+    finally:
+        if worker is not None:
+            worker.join(timeout=5)
+        else:
+            cleanup.close()
+
+
+def test_delayed_cancel_cannot_release_newer_grant(owner_resources):
+    import socket
+    import struct
+
+    owner, _, _ = owner_resources
+    endpoint = f"cleanup-blocker/{uuid4().hex}"
+    with ExitStack() as stack:
+        listener = stack.enter_context(
+            socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        )
+        listener.bind("\0" + endpoint)
+        listener.listen()
+        listener.settimeout(5)
+        cleanup = CleanupQueue(timeout_ms=5000)
+        stack.callback(cleanup.close)
+        cleanup.enqueue(cleanup.create(endpoint, 1, 1, 1))
+        blocked = stack.enter_context(listener.accept()[0])
+        blocked.settimeout(5)
+        stream = stack.enter_context(blocked.makefile("rb"))
+        assert len(stream.read(80 + 32)) == 112
+
+        channel = NativeOwnerChannel(owner.endpoint, owner.epoch, 9, cleanup)
+        keys = [peer_key(b"old grant"), peer_key(b"new grant")]
+        owner.publish(keys, [1, 2])
+        old = channel.acquire_exact(keys[:1])
+        assert old is not None
+        channel.cancel_unsubmitted(old.sequence)
+        new = channel.acquire_exact(keys[1:])
+        assert new is not None and new.sequence > old.sequence
+        assert owner.refs == 2
+        blocked.sendall(struct.pack("<2Q", 1, 0))
+        wait_until(lambda: not cleanup.pending)
+        assert owner.refs == 1
+        retried = channel.acquire_exact(keys[1:], sequence=new.sequence)
+        assert retried is not None and retried.rows == new.rows
+        channel.cancel_unsubmitted(new.sequence)
+        cleanup.close(drain=True)
+        assert owner.refs == 0
+
+
+@pytest.mark.parametrize("scheduler_resources", [{"mtp": True}], indirect=True)
+def test_scheduler_close_drains_cancel_to_live_ipc_owner(scheduler_resources):
+    reader, _, (owner,) = scheduler_resources
+    channel = NativeOwnerChannel(owner.endpoint, owner.epoch, 9, reader._cleanup)
+    key = peer_key(b"cancel before reader shutdown")
+    owner.publish([key], [1])
+    grant = channel.acquire_exact([key])
+    assert grant is not None and owner.refs == 1
+    channel.cancel_unsubmitted(grant.sequence)
+    reader.close()
+    assert owner.refs == 0

@@ -322,6 +322,7 @@ def test_native_deferred_budget_includes_reserve_and_release_ack(cap):
         assert len(touched) == demand
         owner.complete_absorb(1000 - demand)
         channel.cancel_unsubmitted(grant.sequence)
+        wait_until(lambda: not channel.cleanup.pending)
         _, freed, _ = owner.absorb(free_blocks=1000 - demand)
         assert len(freed) == demand
         # Pool references still exist until the scheduler acknowledges its actions.
@@ -370,6 +371,7 @@ def test_decode_admission_loss_stays_bounded_across_window_recomputation(
     allocated = pool.get_new_blocks(available)
     assert pool.get_num_free_blocks() == 0
     channel.cancel_unsubmitted(grant.sequence)
+    wait_until(lambda: not channel.cleanup.pending)
     peer.build()
     assert (free - available) - pool.get_num_free_blocks() <= cap
     pool.free_blocks(allocated)
@@ -403,6 +405,7 @@ def test_decode_request_gates_block_new_grants_but_keep_existing_ones(adaptive_p
     assert peer.match(request, 0) == (0, False)
     assert peer.get_stats().data["gauges"]["decode_gate_open"] == 0
 
+    wait_until(lambda: not channel.cleanup.pending)
     peer.build()
     assert not peer.pending()
     for pending in (request, another, third):
@@ -449,6 +452,7 @@ def test_shared_rows_charge_once_and_gated_deferred_plans_are_rejected():
         )
         channel.cancel_unsubmitted(first.sequence)
         channel.cancel_unsubmitted(second.sequence)
+        wait_until(lambda: not channel.cleanup.pending)
         owner.absorb(free_blocks=99)
         assert not owner.freeze()
         owner.thaw()

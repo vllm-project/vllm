@@ -15,6 +15,9 @@ from pathlib import Path
 import numpy as np
 
 from vllm import envs
+from vllm.logger import init_logger
+
+logger = init_logger(__name__)
 
 
 class Operation(IntEnum):
@@ -103,6 +106,7 @@ def library():
         "replica_query_any": [ptr, ptr, size, ptr],
         "cleanup_start": [integer],
         "cleanup_stop": [ptr],
+        "cleanup_drain": [ptr],
         "cleanup_pending": [ptr],
         "cleanup_create": [ptr, string, u64, u64, u64, u64, u64, ptr, ptr],
     }
@@ -487,8 +491,18 @@ class CleanupQueue:
             raise RuntimeError("peer L1 handle is closed")
         self._lib.l1_cleanup_enqueue(node)
 
-    def close(self) -> None:
-        """Join the sender after the caller has stopped all callback producers."""
+    def close(self, *, drain: bool = False) -> None:
+        """Close after all producers stop, optionally delivering queued work."""
         if self._handle:
-            self._lib.l1_cleanup_stop(self._handle)
-            self._handle = 0
+            try:
+                if drain:
+                    remaining = self._lib.l1_cleanup_drain(self._handle)
+                    if remaining:
+                        logger.warning(
+                            "Peer L1 cleanup drain timed out with %d "
+                            "outstanding cleanup(s)",
+                            remaining,
+                        )
+            finally:
+                self._lib.l1_cleanup_stop(self._handle)
+                self._handle = 0

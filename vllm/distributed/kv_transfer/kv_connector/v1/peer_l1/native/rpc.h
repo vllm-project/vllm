@@ -36,7 +36,7 @@ inline TcpConnection& connection(const char* endpoint) {
 // ABI result: nonnegative = reply words, -1 = unknown, -2 = changed owner
 // epoch. The caller blocks only until the common connect/send/receive deadline.
 inline int64_t rpc(const char* endpoint, Request request, const Key* keys,
-                   int64_t* out, int timeout_ms) {
+                   int64_t* out, int timeout_ms, bool* owner_absent = nullptr) {
   SocketAddress addr;
   try {
     addr = address(endpoint);
@@ -53,9 +53,17 @@ inline int64_t rpc(const char* endpoint, Request request, const Key* keys,
   if (fd < 0) return -1;
   auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
   int64_t result = -1;
-  if (!fresh ||
-      (no_delay(fd, addr.storage.ss_family) &&
-       (connect(fd, addr.data(), addr.length) == 0 || errno == EINPROGRESS))) {
+  bool connected = !fresh;
+  if (fresh && no_delay(fd, addr.storage.ss_family)) {
+    connected = connect(fd, addr.data(), addr.length) == 0;
+    if (!connected) {
+      if (owner_absent && addr.storage.ss_family == AF_UNIX &&
+          errno == ECONNREFUSED)
+        *owner_absent = true;
+      connected = errno == EINPROGRESS;
+    }
+  }
+  if (connected) {
     Reply reply{};
     if (transfer_bytes(fd, &request, sizeof(request), true, deadline) &&
         transfer_bytes(fd, const_cast<Key*>(keys),

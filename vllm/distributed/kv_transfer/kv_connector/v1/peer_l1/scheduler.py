@@ -1058,11 +1058,13 @@ class PeerScheduler:
             self._resolver.close()
         if self._local_replica is not None:
             self._local_replica.close()
-        if self._cleanup is not None:
-            self._cleanup.close()
-        if self._owner is not None:
-            self._owner.close()
-        if self._pool is not None:
-            self._pool.lease_guard = None
-            if self.decode_only:
-                self._pool.eviction_order_policy = None
+        try:
+            if self._cleanup is not None:
+                self._cleanup.close(drain=True)
+        finally:
+            if self._owner is not None:
+                self._owner.close()
+            if self._pool is not None:
+                self._pool.lease_guard = None
+                if self.decode_only:
+                    self._pool.eviction_order_policy = None
