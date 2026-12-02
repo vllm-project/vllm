@@ -218,13 +218,16 @@ def test_short_context_video_limit(num_frames: int | None, dummy_tokens: int):
     assert len(processed["prompt_token_ids"]) <= 2048
 
 
-@pytest.mark.parametrize(("num_frames", "rejected"), [(102, False), (104, True)])
+@pytest.mark.parametrize(
+    ("max_model_len", "group_tokens", "num_frames", "rejected"),
+    [(7043, 130, 102, False), (7043, 130, 104, True), (7296, 135, 102, False)],
+)
 def test_short_context_admits_low_resolution_videos_that_fit(
-    num_frames: int, rejected: bool
+    max_model_len: int, group_tokens: int, num_frames: int, rejected: bool
 ):
     ctx = build_model_context(
         MODEL_ID,
-        model_config_kwargs={"max_model_len": 7043},
+        model_config_kwargs={"max_model_len": max_model_len},
         limit_mm_per_prompt={"image": 0, "video": 1},
     )
     processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
@@ -233,7 +236,7 @@ def test_short_context_admits_low_resolution_videos_that_fit(
         return processor(
             processor.dummy_inputs.get_dummy_text({"video": 1}),
             mm_items=processor.info.parse_mm_data(
-                {"video": [_video(num_frames, 28, 130 * 28)]}
+                {"video": [_video(num_frames, 28, group_tokens * 28)]}
             ),
             hf_processor_mm_kwargs={},
         )
@@ -243,21 +246,26 @@ def test_short_context_admits_low_resolution_videos_that_fit(
             process()
         return
     tokens = processor.info.get_mm_max_tokens_per_item(
-        seq_len=7043, mm_counts={"video": 1}
+        seq_len=max_model_len, mm_counts={"video": 1}
     )
+    dummy = processor.get_dummy_mm_inputs({"video": 1})
     processed = process()
+    video_tokens = num_frames // 2 * group_tokens
 
     assert tokens is not None
-    assert processed["mm_placeholders"]["video"][0].get_num_embeds() == 6630
-    assert tokens["video"] >= 6630
-    assert len(processed["prompt_token_ids"]) <= 7043
+    assert processed["mm_placeholders"]["video"][0].get_num_embeds() == video_tokens
+    assert tokens["video"] >= video_tokens
+    assert dummy["mm_placeholders"]["video"][0].get_num_embeds() >= video_tokens
+    assert len(processed["prompt_token_ids"]) <= max_model_len
+    assert len(dummy["prompt_token_ids"]) <= max_model_len
 
 
-def test_unlimited_loader_frames_keep_dummy_prompt_within_context():
+@pytest.mark.parametrize("max_model_len", [7400, 8191, 32768])
+def test_unlimited_loader_frames_keep_dummy_prompt_within_context(max_model_len: int):
     ctx = build_model_context(
         MODEL_ID,
         model_config_kwargs={
-            "max_model_len": 8191,
+            "max_model_len": max_model_len,
             "media_io_kwargs": {"video": {"num_frames": -1}},
         },
         limit_mm_per_prompt={"image": 0, "video": 1},
@@ -265,4 +273,4 @@ def test_unlimited_loader_frames_keep_dummy_prompt_within_context():
     processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
     dummy = processor.get_dummy_mm_inputs({"video": 1})
 
-    assert len(dummy["prompt_token_ids"]) <= 8191
+    assert len(dummy["prompt_token_ids"]) <= max_model_len

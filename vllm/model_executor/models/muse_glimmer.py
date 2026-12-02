@@ -205,19 +205,12 @@ class MuseGlimmerProcessingInfo(BaseProcessingInfo):
             "image": int(mm_kwargs["images_kwargs"]["max_image_tokens"]),
             "video": int(video_kwargs["max_video_frame_tokens"]),
         }
-        budget, max_groups, text_tokens = self._get_video_limits(
+        num_groups, tokens_per_group = self._get_video_groups(
             seq_len, num_videos, video_kwargs
         )
-        max_video_tokens = max_groups * group_tokens["video"]
         return group_tokens, {
             **group_tokens,
-            "video": max(
-                min(
-                    tokens * self._get_fitting_groups(budget, text_tokens, tokens),
-                    max_video_tokens,
-                )
-                for tokens in range(group_tokens["video"], 0, -1)
-            ),
+            "video": num_groups * tokens_per_group,
         }
 
     def _is_video_admitted(
@@ -251,7 +244,7 @@ class MuseGlimmerProcessingInfo(BaseProcessingInfo):
 
     @cached_property
     def _video_text_tokens(self) -> list[int]:
-        return [1]
+        return [2]
 
     def _get_video_limits(
         self,
@@ -306,13 +299,16 @@ class MuseGlimmerProcessingInfo(BaseProcessingInfo):
         budget, max_groups, text_tokens = self._get_video_limits(
             seq_len, num_videos, video_kwargs
         )
-        if max_frames is not None:
-            max_groups = min(max_groups, -(-max_frames // temporal_patch_size))
+        max_tokens = max_groups * max_group_tokens
+        frame_groups = (
+            max_tokens if max_frames is None else -(-max_frames // temporal_patch_size)
+        )
         return max(
             (
                 (
                     min(
-                        max_groups,
+                        frame_groups,
+                        max_tokens // tokens,
                         self._get_fitting_groups(budget, text_tokens, tokens),
                     ),
                     tokens,
