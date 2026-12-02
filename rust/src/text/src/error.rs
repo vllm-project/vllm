@@ -152,6 +152,7 @@ impl Error {
                 // An empty tokenized prompt detected later, at request prepare
                 // time, surfaces through the transparent Llm wrapper.
                 LlmError::EmptyPromptTokenIds { .. } => ErrorKind::invalid_param("prompt"),
+                LlmError::NoRoomForOutput { .. } => ErrorKind::invalid_param("input_tokens"),
                 LlmError::PromptLogprobsUnsupported { parameter } => {
                     ErrorKind::invalid_param(parameter)
                 }
