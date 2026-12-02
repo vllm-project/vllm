@@ -67,6 +67,7 @@ def _verify_input_scales(experts: list[int], use_global_sf: bool) -> None:
     )
     model = SimpleNamespace(
         config=SimpleNamespace(engram_layer_ids=None, num_experts=4),
+        local_engram_layer_ids=[],
         loaded_parts={
             "layers.1.mlp.experts.w13_input_scale": {
                 (i, s) for i in experts for s in ("w1", "w3")
