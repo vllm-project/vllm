@@ -20,6 +20,7 @@ pub mod harmony;
 pub mod hf;
 mod inkling;
 mod kimi_k3;
+mod prompt_writer;
 mod selection;
 #[cfg(test)]
 mod test_utils;
