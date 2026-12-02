@@ -40,9 +40,12 @@ from vllm.entrypoints.openai.chat_completion.protocol import (
 )
 from vllm.tool_parsers.tool_strict_level import ToolStrictLevel
 from vllm.tool_parsers.utils import (
+    TOOL_SEARCH_TOOL_NAME,
     custom_tool_parameters,
     get_function_tools,
+    is_client_tool_search,
     require_function_tools,
+    tool_search_as_function_dict,
 )
 
 ToolChoice: TypeAlias = (
@@ -209,6 +212,7 @@ def get_model_structural_tag(
     if not tools or tool_choice == "none":
         return None
 
+    has_client_tool_search = any(is_client_tool_search(tool) for tool in tools)
     tools = get_structural_tag_tools(model, tools, tool_choice)
     if not tools:
         return None
@@ -217,7 +221,10 @@ def get_model_structural_tag(
         return None
 
     dumped_tools = [_dump_tool_for_xgrammar(tool) for tool in tools]
-    dumped_tool_choice = _dump_tool_choice_for_xgrammar(tool_choice)
+    dumped_tool_choice = _dump_tool_choice_for_xgrammar(
+        tool_choice,
+        has_client_tool_search=has_client_tool_search,
+    )
 
     if model in _VLLM_STRUCTURAL_TAG_REGISTRY:
         function_tools, builtin_tools, simplified_tool_choice = normalize_tool_choice(
@@ -296,6 +303,16 @@ def _dump_tool_for_xgrammar(
         if tool.description is not None:
             function["description"] = tool.description
         return {"type": "function", "function": function}
+    if is_client_tool_search(tool):
+        shim = tool_search_as_function_dict(tool)
+        return {
+            "type": "function",
+            "function": {
+                "name": shim["name"],
+                "description": shim["description"],
+                "parameters": shim["parameters"],
+            },
+        }
     dumped_tool = tool.model_dump(mode="json", exclude_none=True)
     if isinstance(tool, ChatCompletionToolsParam):
         return dumped_tool
@@ -304,6 +321,8 @@ def _dump_tool_for_xgrammar(
 
 def _dump_tool_choice_for_xgrammar(
     tool_choice: ToolChoice,
+    *,
+    has_client_tool_search: bool = False,
 ) -> dict[str, Any] | str | None:
     """Convert tool_choice objects to xgrammar's expected protocol."""
     if tool_choice is None:
@@ -327,7 +346,10 @@ def _dump_tool_choice_for_xgrammar(
             "allowed_tools": {
                 "mode": tool_choice.mode,
                 "tools": [
-                    _dump_allowed_tool_ref_for_xgrammar(tool)
+                    _dump_allowed_tool_ref_for_xgrammar(
+                        tool,
+                        has_client_tool_search=has_client_tool_search,
+                    )
                     for tool in tool_choice.tools
                 ],
             },
@@ -336,7 +358,11 @@ def _dump_tool_choice_for_xgrammar(
     return tool_choice.model_dump(mode="json", exclude_none=True)
 
 
-def _dump_allowed_tool_ref_for_xgrammar(tool_ref: AllowedToolRef) -> AllowedToolRef:
+def _dump_allowed_tool_ref_for_xgrammar(
+    tool_ref: AllowedToolRef,
+    *,
+    has_client_tool_search: bool = False,
+) -> AllowedToolRef:
     if (
         tool_ref.get("type") == "function"
         and "function" not in tool_ref
@@ -345,6 +371,11 @@ def _dump_allowed_tool_ref_for_xgrammar(tool_ref: AllowedToolRef) -> AllowedTool
         return {
             "type": "function",
             "function": {"name": tool_ref["name"]},
+        }
+    if has_client_tool_search and tool_ref.get("type") == "tool_search":
+        return {
+            "type": "function",
+            "function": {"name": TOOL_SEARCH_TOOL_NAME},
         }
     return tool_ref
 

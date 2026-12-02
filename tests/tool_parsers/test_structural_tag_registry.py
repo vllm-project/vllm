@@ -7,7 +7,12 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
-from openai.types.responses import CustomTool, ToolChoiceFunction
+from openai.types.responses import (
+    CustomTool,
+    FunctionTool,
+    ToolChoiceFunction,
+    ToolSearchTool,
+)
 from openai.types.responses.tool_choice_allowed import ToolChoiceAllowed
 from xgrammar import Grammar, StructuralTag
 from xgrammar import get_model_structural_tag as get_xgrammar_builtin_structural_tag
@@ -62,6 +67,7 @@ from vllm.tool_parsers.structural_tag_registry import (
     VLLM_BUILTIN_STRUCTURAL_TAG_MODELS,
     XGRAMMAR_BUILTIN_STRUCTURAL_TAG_MODELS,
     ToolChoice,
+    _dump_tool_for_xgrammar,
     get_function_parameters,
     get_model_structural_tag,
 )
@@ -2403,3 +2409,115 @@ def test_responses_parallel_tool_calls_false_limits_grammar_to_one_call():
     assert grammar is not None
     assert _is_grammar_accept_string(grammar, call)
     assert not _is_grammar_accept_string(grammar, call * 2)
+
+
+def _client_tool_search_tools() -> list[ToolSearchTool | FunctionTool]:
+    return [
+        ToolSearchTool(type="tool_search", execution="client"),
+        FunctionTool(
+            type="function",
+            name="get_weather",
+            parameters={
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"],
+            },
+        ),
+    ]
+
+
+@pytest.mark.parametrize("model", ["hermes", "qwen_3", "kimi_k3", "harmony"])
+def test_tool_search_named_tool_choice_builds_grammar(model: str):
+    tag = get_model_structural_tag(
+        model=model,
+        tools=_client_tool_search_tools(),
+        tool_choice=ToolChoiceFunction(type="function", name="tool_search"),
+        reasoning=False,
+    )
+    assert isinstance(tag, StructuralTag)
+    grammar = Grammar.from_structural_tag(tag)
+    if model == "hermes":
+        search_call = (
+            '<tool_call>\n{"name": "tool_search", "arguments": {"query": "weather"}}'
+            "\n</tool_call>"
+        )
+        weather_call = (
+            '<tool_call>\n{"name": "get_weather", "arguments": {"city": "Paris"}}'
+            "\n</tool_call>"
+        )
+        assert _is_grammar_accept_string(grammar, search_call)
+        assert not _is_grammar_accept_string(grammar, weather_call)
+        assert not _is_grammar_accept_string(grammar, "plain text")
+
+
+@pytest.mark.parametrize("mode", ["required", "auto"])
+@pytest.mark.parametrize("model", ["hermes", "qwen_3", "harmony"])
+def test_tool_search_allowed_tools_builds_grammar(
+    model: str,
+    mode: str,
+):
+    tag = get_model_structural_tag(
+        model=model,
+        tools=_client_tool_search_tools(),
+        tool_choice=ToolChoiceAllowed(
+            type="allowed_tools",
+            mode=mode,  # type: ignore[arg-type]
+            tools=[{"type": "tool_search"}],
+        ),
+        reasoning=False,
+    )
+    assert isinstance(tag, StructuralTag)
+    grammar = Grammar.from_structural_tag(tag)
+    if model == "hermes":
+        search_call = (
+            '<tool_call>\n{"name": "tool_search", "arguments": {"query": "weather"}}'
+            "\n</tool_call>"
+        )
+        weather_call = (
+            '<tool_call>\n{"name": "get_weather", "arguments": {"city": "Paris"}}'
+            "\n</tool_call>"
+        )
+        assert _is_grammar_accept_string(grammar, search_call)
+        assert not _is_grammar_accept_string(grammar, weather_call)
+        assert _is_grammar_accept_string(grammar, "plain text") == (mode == "auto")
+
+
+def test_tool_search_allowed_tools_does_not_match_plain_function():
+    tools = [
+        FunctionTool(
+            type="function",
+            name="tool_search",
+            parameters={
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+                "required": ["query"],
+            },
+        )
+    ]
+    with pytest.raises(ValueError, match="tool_search"):
+        get_model_structural_tag(
+            model="hermes",
+            tools=tools,
+            tool_choice=ToolChoiceAllowed(
+                type="allowed_tools",
+                mode="required",
+                tools=[{"type": "tool_search"}],
+            ),
+            reasoning=False,
+        )
+
+
+def test_dump_tool_for_xgrammar_client_tool_search():
+    client_tool = ToolSearchTool(
+        type="tool_search",
+        execution="client",
+        description="Find matching tools.",
+    )
+    dumped = _dump_tool_for_xgrammar(client_tool)
+    assert dumped["type"] == "function"
+    assert dumped["function"]["name"] == "tool_search"
+    assert dumped["function"]["description"] == "Find matching tools."
+    assert dumped["function"]["parameters"]["required"] == ["query"]
+
+    server_tool = ToolSearchTool(type="tool_search", execution="server")
+    assert _dump_tool_for_xgrammar(server_tool)["type"] == "tool_search"
