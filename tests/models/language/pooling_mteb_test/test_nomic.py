@@ -12,10 +12,6 @@ MODELS = [
     EmbedModelInfo(
         "nomic-ai/nomic-embed-text-v1",
         architecture="NomicBertModel",
-        # Fixme:
-        #  Update nomic-embed code to support the latest
-        #  HF version and remove revision set.
-        revision="720244025c1a7e15661a174c63cce63c8218e52b",
         mteb_score=0.737568559,
         mteb_tol=2e-3,
         enable_test=True,
@@ -35,7 +31,7 @@ MODELS = [
     EmbedModelInfo(
         "nomic-ai/nomic-embed-text-v2-moe",
         trust_remote_code=True,
-        architecture="NomicBertModel",
+        architecture="NomicBertMoEModel",
         mteb_score=0.715488912,
         mteb_tol=2e-3,
         enable_test=True,

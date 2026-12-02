@@ -136,8 +136,7 @@ class AttentionFuser(BaseFuser):
         Encoders often don't declare `layer_idx`, so fall back to the module's
         position in the layer stack if `prefix` has exactly one index.
         """
-        layer_idx = getattr(module, "layer_idx", None)
-        if isinstance(layer_idx, int):
+        if isinstance(layer_idx := getattr(module, "layer_idx", None), int):
             return layer_idx
         indices = [int(part) for part in prefix.split(".") if part.isdigit()]
         return indices[0] if len(indices) == 1 else None

@@ -409,9 +409,6 @@ def test_quantization(
         "Qwen/Qwen3-Embedding-0.6B",
         # Layers live in `model.layers`
         "meta-llama/Llama-3.2-1B-Instruct",
-        # Attention modules declare no `layer_idx`
-        "nomic-ai/nomic-embed-text-v1",
-        "Snowflake/snowflake-arctic-embed-m-v2.0",
     ],
 )
 def test_embed_loading(vllm_runner, model):
