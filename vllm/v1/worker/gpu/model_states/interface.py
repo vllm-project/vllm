@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import ABC, abstractmethod
-from typing import Any, ClassVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import torch
 import torch.nn as nn
@@ -23,6 +23,14 @@ from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.mm.encoder_runner import EncoderRunner
 from vllm.v1.worker.gpu.states import RequestState
 from vllm.v1.worker.utils import AttentionGroup
+
+if TYPE_CHECKING:
+    from vllm.v1.worker.gpu.cudagraph_utils import (
+        BatchExecutionDescriptor,
+        ModelCudaGraphManager,
+    )
+    from vllm.v1.worker.gpu.model_runner import BatchReqState
+    from vllm.v1.worker.gpu.spec_decode.speculator import BaseSpeculator
 
 
 class ModelSpecificAttnMetadata:
@@ -47,6 +55,9 @@ class ModelState(ABC):
     """Whether the positions this state prepares depend on encoder outputs.
     Only the first PP stage runs the encoder, so later stages take the
     positions from it."""
+
+    filters_local_cudagraphs: bool = False
+    """Whether this state filters graph dispatch at data parallel size one."""
 
     def __init__(
         self,
@@ -142,6 +153,22 @@ class ModelState(ABC):
     ) -> None:
         """Hook run after the KV cache tensors are allocated and bound."""
         return None
+
+    def configure_cudagraphs(
+        self,
+        manager: "ModelCudaGraphManager",
+        speculator: "BaseSpeculator | None",
+    ) -> None:
+        """Configure this initialization's graph managers before capture."""
+        return None
+
+    def filter_local_cudagraph(
+        self,
+        batch: "BatchReqState",
+        descriptor: "BatchExecutionDescriptor",
+    ) -> "BatchExecutionDescriptor":
+        """Filter an already-selected descriptor for a real single-DP batch."""
+        return descriptor
 
     def capture_inner_cudagraphs(
         self,
