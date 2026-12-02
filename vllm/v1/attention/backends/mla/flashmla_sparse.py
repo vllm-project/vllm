@@ -375,9 +375,7 @@ class FlashMLASparseMetadata(SparseMLACommonMetadata):
         decode: Decode | None = None
         prefill: Prefill | None = None
 
-        # True only for this rank's local ShardQ prefill kernel call. It
-        # selects padded_out as the output workspace; it is not a global
-        # ShardQ switch.
+        # Set on a ShardQ rank's local call, whose output stays in padded_out.
         is_shardq_local: bool = False
 
     fp8_extra_metadata: FP8SeparatePrefillDecode | FP8KernelMetadata | None = None
@@ -754,30 +752,19 @@ class FlashMLASparseMetadataBuilder(
         local_ids = shardq.local_token_ids_cpu
         assert local_ids is not None
 
-        num_decodes = metadata.num_decodes
         local_request_ids, chunk_ranges = _localize_prefill_chunks(
             common_attn_metadata.query_start_loc_cpu,
-            num_decodes,
+            metadata.num_decodes,
             prefill.chunks,
             local_ids,
         )
-
-        FP8Meta = FlashMLASparseMetadata.FP8SeparatePrefillDecode
-        chunks = []
-        for index, start, end in chunk_ranges:
-            chunk = prefill.chunks[index]
-            chunks.append(
-                FP8Meta.Prefill.Chunk(
-                    tokens_slice=slice(start, end),
-                    block_table=chunk.block_table,
-                    req_start_idx=chunk.req_start_idx,
-                    workspace_starts=chunk.workspace_starts,
-                    chunk_tot_seqlen=chunk.chunk_tot_seqlen,
-                    seq_lens=chunk.seq_lens,
-                )
-            )
+        chunks = [
+            replace(prefill.chunks[index], tokens_slice=slice(start, end))
+            for index, start, end in chunk_ranges
+        ]
         assert chunks, "ShardQ prefill produced no local tokens"
 
+        FP8Meta = FlashMLASparseMetadata.FP8SeparatePrefillDecode
         return FP8Meta(
             num_prefills=full.num_prefills,
             num_prefill_tokens=len(local_ids),
@@ -807,23 +794,19 @@ class FlashMLASparseMetadataBuilder(
                 )
         if metadata.shardq is not None:
             # ShardQ's tokens run in their own kernel call, with all heads, so
-            # they need their own lazily initialized metadata.
+            # they need their own lazily initialized metadata. Host-backed KV
+            # cannot feed the mixed-batch kernel, so HiSparse keeps the separate
+            # prefill path, narrowed to this rank's tokens.
             shardq_metadata = metadata.shardq.attn_metadata
             assert isinstance(shardq_metadata, FlashMLASparseMetadata)
-            if self.vllm_config.attention_config.hisparse_config is not None:
-                # Host-backed KV cannot feed the mixed-batch kernel. Keep the
-                # separate prefill path, narrowed to this rank's tokens.
-                shardq_metadata.fp8_use_mixed_batch = False
-                shardq_metadata.fp8_extra_metadata = (
-                    self._build_fp8_separate_prefill_decode_local(
-                        common_attn_metadata, metadata, metadata.shardq
-                    )
+            shardq_metadata.fp8_use_mixed_batch = not self.use_hisparse
+            shardq_metadata.fp8_extra_metadata = (
+                self._build_fp8_separate_prefill_decode_local(
+                    common_attn_metadata, metadata, metadata.shardq
                 )
-            else:
-                shardq_metadata.fp8_use_mixed_batch = True
-                shardq_metadata.fp8_extra_metadata = (
-                    self._build_fp8_mixed_decode_prefill()
-                )
+                if self.use_hisparse
+                else self._build_fp8_mixed_decode_prefill()
+            )
 
         return metadata
 
@@ -954,24 +937,13 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
                 )
             prefill_query_heads = num_heads
             if self.pcp_dcp_kv_gather and self.dcp_world_size > self.pcp_world_size:
-                # PCP+DCP all-gathers the query heads before the prefill kernel.
                 prefill_query_heads *= parallel_config.tensor_parallel_size
-            # ShardQ exchanges a token shard so every rank's heads run in the
-            # prefill kernel; the padded output workspace must fit them. Only
-            # HiSparse needs these wider buffers: without it ShardQ uses the
-            # mixed-batch path for local head counts below the BF16 threshold.
-            use_hisparse_shardq = (
-                self.use_shardq
-                and vllm_config.attention_config.hisparse_config is not None
-            )
-            shardq_query_heads = (
-                num_heads * parallel_config.tensor_parallel_size
-                if use_hisparse_shardq
-                else 0
-            )
+            padded_query_heads = prefill_query_heads
+            if self.use_shardq and vllm_config.attention_config.hisparse_config:
+                # HiSparse ShardQ prefills every rank's heads on this path.
+                padded_query_heads = num_heads * parallel_config.tensor_parallel_size
             padded_prefill_query_heads = round_up(
-                max(prefill_query_heads, shardq_query_heads),
-                self.prefill_padding,
+                padded_query_heads, self.prefill_padding
             )
             self.workspace_specs.extend(
                 (shape, torch.bfloat16)
@@ -1333,14 +1305,9 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
                 current_workspace_manager().get_simultaneous(*self.workspace_specs)
             )
             if fp8_metadata.is_shardq_local:
-                # ShardQ's local-token call runs with every rank's heads. The
-                # padded workspace may be wider than the actual head count, so
-                # expose only the real heads to the copy and unshard paths.
-                assert q.shape[1] <= padded_out.shape[1]
                 attn_out = padded_out[:num_mqa_tokens, : q.shape[1]]
             else:
-                assert q.shape[1] <= compact_out.shape[1]
-                attn_out = compact_out[:num_mqa_tokens, : q.shape[1]]
+                attn_out = compact_out[:num_mqa_tokens]
 
             if num_decode_tokens > 0:
                 attn_out[:num_decode_tokens] = _fp8_decode(
@@ -1664,38 +1631,30 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
             // self.prefill_padding
             * self.prefill_padding
         )
-        use_small_head_kernel = self._should_use_bf16_small_head_kernel(
-            num_tokens, actual_num_heads
-        )
-        kernel_num_heads = (
-            actual_num_heads if use_small_head_kernel else padded_num_heads
-        )
-        if use_small_head_kernel:
+        if self._should_use_bf16_small_head_kernel(num_tokens, actual_num_heads):
             q = q[:, :actual_num_heads]
+            if out is not None:
+                out = out[:, :actual_num_heads]
         elif q.shape[1] < padded_num_heads:
             logger.warning_once(
                 f"Padding num_heads from {actual_num_heads} to "
                 f"{padded_num_heads} for BF16 sparse prefill kernel"
             )
             if out is None:
-                q_padded = q.new_empty((num_tokens, padded_num_heads, q.shape[2]))
+                q_padded = q.new_empty((q.shape[0], padded_num_heads, q.shape[2]))
             else:
-                *_, q_workspace, _, _ = current_workspace_manager().get_simultaneous(
+                *_, q_padded, _, _ = current_workspace_manager().get_simultaneous(
                     *self.workspace_specs
                 )
-                q_padded = q_workspace[:num_tokens, :padded_num_heads]
-            q_padded[:, actual_num_heads:padded_num_heads].zero_()
-            q_padded[:, :actual_num_heads].copy_(q[:, :actual_num_heads])
+                q_padded = q_padded[:num_tokens, :padded_num_heads]
+            q_padded[:, actual_num_heads:].zero_()
+            q_padded[:, :actual_num_heads, :] = q
             q = q_padded
-
-        q = q[:, :kernel_num_heads]
-        if out is not None and use_small_head_kernel:
-            out = out[:, :kernel_num_heads]
-        elif out is not None:
-            # The padded kernel needs a contiguous out. A wider workspace only
-            # reaches here as scratch, so pack the call into its leading rows.
-            out = out.view(-1)[: num_tokens * kernel_num_heads * out.shape[-1]].view(
-                num_tokens, kernel_num_heads, out.shape[-1]
+        if out is not None and out.shape[1] > q.shape[1]:
+            # The padded kernel needs a contiguous out; a wider workspace is
+            # only scratch here, so use its leading elements.
+            out = out.view(-1)[: q.shape[0] * q.shape[1] * out.shape[-1]].view(
+                q.shape[0], q.shape[1], -1
             )
 
         topk_indices = topk_indices.view(num_tokens, 1, -1)

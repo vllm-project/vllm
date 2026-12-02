@@ -149,19 +149,13 @@ class AttentionConfig:
     the query and the attention output between the layouts. Applies to steps
     with at least `sparse_mla_shard_q_min_tokens` prefill tokens on the
     FlashInfer sparse MLA or FlashAttention sparse MLA backend, or on FlashMLA
-    sparse with a quantized DeepSeek DS-MLA KV cache.
-    Under DCP (on FlashInfer and SM100, with the DCP group equal to the TP
-    group), each rank attends a gathered copy of its tokens' context instead
-    of the DCP-local cache. On FlashMLA sparse, HiSparse host-backed KV is
-    supported only with the quantized DS-MLA cache formats and only with DCP
-    and PCP disabled. Model-level residual sequence parallelism stays disabled
-    under HiSparse (see #68074); this path enables only attention-level
-    ShardQ. The HY V4 sink-aware implementation keeps ordinary ShardQ support
-    but does not enable the HiSparse combination. PCP is not supported. A
-    mixed step's decode tokens stay sharded by head in the default mode (on
-    the DCP path under DCP); steps whose HiSparse decode boundary disagrees
-    with the ShardQ speculative-verification boundary skip ShardQ for that
-    step. On ROCm, models that opt in (currently HY4) shard on
+    sparse with an FP8 DeepSeek KV cache, without PCP. With HiSparse it runs
+    only on FlashMLA sparse, without DCP.
+    Under DCP (on FlashInfer and SM100, with
+    the DCP group equal to the TP group), each rank attends a gathered copy of
+    its tokens' context instead of the DCP-local cache. A mixed step's decode
+    tokens stay sharded by head in the default mode (on the DCP path under
+    DCP). On ROCm, models that opt in (currently HY4) shard on
     `ROCM_AITER_MLA_SPARSE` with an `fp8_ds_mla` KV cache or
     `VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA=1`, and only with fewer than 16
     local heads (e.g. HY4 at TP8). DeepSeek-V4.1 on ROCm shards only its

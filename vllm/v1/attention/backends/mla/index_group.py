@@ -277,10 +277,8 @@ class HiSparseMLAIndexGroup(SparseMLAIndexGroup):
 
     @staticmethod
     def _prefill_num_decodes(attn_metadata: Any) -> int:
-        # A ShardQ-narrowed batch reports no decodes but still stages against
-        # the full batch's prefill rows. The shared HiSparse index group also
-        # serves metadata without shardq_num_decodes (e.g. Qwen4 QSA), so fall
-        # back to num_decodes.
+        # ShardQ-narrowed metadata stages against the full batch's prefill
+        # rows. Qwen4 QSA metadata has no shardq_num_decodes.
         return (
             getattr(attn_metadata, "shardq_num_decodes", 0) or attn_metadata.num_decodes
         )

@@ -167,11 +167,8 @@ def build_shardq_split(
         )
     )
     if vllm_config.attention_config.hisparse_config is not None:
-        # The sparse-MLA builder classifies decodes with the same threshold and
-        # requires uniform decode lengths under HiSparse. The indexer writes
-        # the token-sharded top-k layout from this split and the separate
-        # prefill path asserts both boundaries agree; skip ShardQ for this step
-        # rather than let them diverge.
+        # HiSparse's separate prefill path needs this split to match the
+        # builder's, which requires uniform decode lengths.
         hs_num_decodes, _, hs_num_decode_tokens, _ = split_decodes_and_prefills(
             common_attn_metadata,
             decode_threshold=decode_threshold,
