@@ -479,6 +479,49 @@ def check_punica_wrapper(punica_wrapper) -> bool:
         return False
 
 
+@pytest.mark.parametrize("num_bits", [None, 2, 4, 8])
+def test_embedding_lora_loads_with_packed_weights(
+    default_vllm_config, dist_init, num_bits
+):
+    """Embedding adapters must not require a dense base weight tensor."""
+    from compressed_tensors.quantization import QuantizationArgs
+
+    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_embedding import (  # noqa: E501
+        CompressedTensorsEmbeddingWNA16Int,
+    )
+
+    quant_method = (
+        CompressedTensorsEmbeddingWNA16Int(
+            QuantizationArgs(
+                num_bits=num_bits,
+                type="int",
+                symmetric=True,
+                strategy="group",
+                group_size=16,
+            )
+        )
+        if num_bits is not None
+        else None
+    )
+    with torch.device("cpu"):
+        base = VocabParallelEmbedding(
+            64, 32, params_dtype=torch.float16, quant_method=quant_method
+        )
+        config = LoRAConfig(max_lora_rank=8, lora_dtype=torch.bfloat16)
+        layer = from_layer(base, 1, config, [])
+        assert isinstance(layer, VocabParallelEmbeddingWithLoRA)
+        assert layer.lora_a_stacked.shape == (1, 64, 8)
+        assert layer.lora_b_stacked.shape == (1, 1, 32, 8)
+        for buffer in (layer.lora_a_stacked, layer.lora_b_stacked):
+            assert buffer.device == next(base.parameters()).device
+            assert buffer.dtype == torch.bfloat16
+        lora_a = torch.arange(8 * 64, dtype=torch.bfloat16).reshape(8, 64)
+        lora_b = torch.arange(32 * 8, dtype=torch.bfloat16).reshape(32, 8)
+        layer.set_lora(0, lora_a, lora_b)
+        torch.testing.assert_close(layer.lora_a_stacked[0], lora_a.T, rtol=0, atol=0)
+        torch.testing.assert_close(layer.lora_b_stacked[0, 0], lora_b, rtol=0, atol=0)
+
+
 class _ScaledVocabParallelEmbedding(VocabParallelEmbedding):
     """Scales its lookup, like a Transformers `*ScaledWordEmbedding`."""
 
