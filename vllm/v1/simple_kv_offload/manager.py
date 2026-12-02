@@ -3,10 +3,10 @@
 """Scheduler-side manager for SimpleCPUOffloadConnector."""
 
 import contextlib
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field, fields, replace
 from enum import Enum, auto
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 
 from vllm.config import VllmConfig
 from vllm.distributed.kv_events import (
@@ -25,6 +25,7 @@ from vllm.v1.core.kv_cache_coordinator import (
     get_kv_cache_coordinator,
 )
 from vllm.v1.core.kv_cache_utils import (
+    BlockHash,
     BlockHashWithGroupId,
     ExternalBlockHash,
     get_block_hash,
@@ -40,11 +41,13 @@ from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import (
     ChunkedLocalAttentionManager,
     FullAttentionManager,
+    MambaManager,
     SlidingWindowManager,
     get_kv_cache_kind,
 )
 from vllm.v1.kv_cache_interface import get_reusable_prefix_length
 from vllm.v1.outputs import KVConnectorOutput
+from vllm.v1.request import RequestStatus
 from vllm.v1.simple_kv_offload.metadata import (
     SimpleCPUOffloadMetadata,
     SimpleCPUOffloadWorkerMetadata,
@@ -63,6 +66,103 @@ if TYPE_CHECKING:
     from vllm.v1.request import Request
 
 logger = init_logger(__name__)
+
+# Sentinel marking a tip already extended once (t-1 fallback); a second
+# extension detects a shared fork point and stops tracking it.
+_FALLBACK_TIP: Final[BlockHash] = BlockHash(b"")
+
+
+@dataclass(slots=True)
+class _MambaTipTracker:
+    """Tracks per-group `k=1` Mamba tip chains for CPU pool deprioritization."""
+
+    group_id: int
+    block_size: int
+    alignment_tokens: int
+    keep_decode_resume_state: bool
+    tips: dict[BlockHash, BlockHash | None] = field(default_factory=dict)
+    req_hit: dict[str, BlockHash] = field(default_factory=dict)
+    req_tip: dict[str, tuple[int, BlockHash]] = field(default_factory=dict)
+
+    def record_tip(self, req_id: str, num_tokens: int, block_hash: BlockHash) -> None:
+        if num_tokens <= 0:
+            return
+        prev = self.req_tip.get(req_id)
+        if prev is None or num_tokens > prev[0]:
+            self.req_tip[req_id] = (num_tokens, block_hash)
+
+    def clear_req(self, req_id: str) -> None:
+        self.req_hit.pop(req_id, None)
+        self.req_tip.pop(req_id, None)
+
+    def reset(self) -> None:
+        self.tips.clear()
+        self.req_hit.clear()
+        self.req_tip.clear()
+
+    def advance(
+        self,
+        request: "Request",
+        cpu_pool: BlockPool,
+        gpu_pool: BlockPool | None,
+    ) -> BlockHash | None:
+        """Advance the `k=1` tip chain on request finish; return superseded `t-2`."""
+        hit_hash = self.req_hit.pop(request.request_id, None)
+        tip = self.req_tip.pop(request.request_id, None)
+        if request.status not in (
+            RequestStatus.FINISHED_STOPPED,
+            RequestStatus.FINISHED_LENGTH_CAPPED,
+            RequestStatus.FINISHED_REPETITION,
+        ):
+            return None
+
+        tips = self.tips
+        gids = [self.group_id]
+        align = self.alignment_tokens
+        j_idx = (
+            request.shared_prefix_boundary // align * align // cpu_pool.hash_block_size
+            - 1
+        )
+        junction_hash = (
+            request.block_hashes[j_idx]
+            if 0 <= j_idx < len(request.block_hashes)
+            else None
+        )
+        if junction_hash is not None:
+            tips.pop(junction_hash, None)
+
+        tip_hash = tip[1] if tip is not None else None
+        if tip_hash is None or tip_hash in (hit_hash, junction_hash):
+            return None
+
+        superseded: BlockHash | None = None
+        if hit_hash is None or hit_hash not in tips:
+            tips[tip_hash] = None
+        elif (prev := tips[hit_hash]) == _FALLBACK_TIP:
+            tips.pop(hit_hash)
+            tips[tip_hash] = None
+        else:
+            tips[hit_hash] = _FALLBACK_TIP
+            tips[tip_hash] = hit_hash
+            if prev is not None and tips.pop(prev, None) is not None:
+                superseded = prev
+                if stale := cpu_pool.get_cached_block(prev, gids):
+                    cpu_pool.deprioritize_blocks(stale)
+
+        max_tips = cpu_pool.num_gpu_blocks + (
+            gpu_pool.num_gpu_blocks if gpu_pool is not None else 0
+        )
+        if len(tips) > max_tips:
+            self.tips = {
+                h: v
+                for h, v in tips.items()
+                if cpu_pool.get_cached_block(h, gids) is not None
+                or (
+                    gpu_pool is not None
+                    and gpu_pool.get_cached_block(h, gids) is not None
+                )
+            }
+        return superseded
 
 
 @dataclass(slots=True)
@@ -222,6 +322,20 @@ class SimpleCPUOffloadScheduler:
         self.fa_block_size: int = self.group_block_sizes[self.fa_gidx]
         assert self.block_size % self.fa_block_size == 0
         self.cpu_block_pool: BlockPool = self.cpu_coordinator.block_pool
+        self._mamba_trackers: dict[int, _MambaTipTracker] = {
+            mgr.kv_cache_group_id: _MambaTipTracker(
+                group_id=mgr.kv_cache_group_id,
+                block_size=mgr.block_size,
+                alignment_tokens=mgr.cache_hit_alignment_tokens,
+                keep_decode_resume_state=mgr.keep_decode_resume_state,
+            )
+            for mgr in self.cpu_coordinator.single_type_managers
+            if isinstance(mgr, MambaManager) and mgr.enable_caching
+        }
+        self._mamba_probe_group_ids: list[int] = [
+            self.fa_gidx,
+            *self._mamba_trackers,
+        ]
         # GPU block pool reference - bound after scheduler builds kv_cache_manager
         self._gpu_block_pool: BlockPool | None = None
 
@@ -242,6 +356,15 @@ class SimpleCPUOffloadScheduler:
         # Eager mode: local prefix length from get_num_new_matched_tokens(),
         # whose CPU copy update_state_after_alloc() refreshes.
         self._pending_local_hits: dict[str, int] = {}
+        # Local GPU Mamba hit hash observed at lookup time, carried until
+        # update_state_after_alloc() confirms admission.
+        self._pending_local_mamba_hits: dict[str, BlockHash] = {}
+        # Eager mode: superseded Mamba hashes whose stores or requeues are
+        # still in flight, mapped to the store-event fence covering them.
+        self._pending_deprioritize_hashes: dict[BlockHashWithGroupId, int] = {}
+        # Lazy mode: superseded GPU Mamba hashes skipped during lazy offload
+        # scans (distinguished from evict_first GPU blocks after CPU eviction).
+        self._superseded_mamba_hashes: set[BlockHashWithGroupId] = set()
 
         # Store metadata
         self._lazy_mode = lazy_offload
@@ -365,6 +488,7 @@ class SimpleCPUOffloadScheduler:
         if stale := self._pending_cpu_hits.pop(request.request_id, None):
             self._free_pending_cpu_hit(stale)
         self._pending_local_hits.pop(request.request_id, None)
+        self._pending_local_mamba_hits.pop(request.request_id, None)
 
         if request.skip_reading_external_kv:
             return 0, False
@@ -373,6 +497,11 @@ class SimpleCPUOffloadScheduler:
             # Refreshed at admission: a request waiting for blocks repeats
             # this lookup every step.
             self._pending_local_hits[request.request_id] = num_computed_tokens
+
+        if self._mamba_trackers and (
+            local_hit := self._find_local_mamba_hit_hash(request, num_computed_tokens)
+        ):
+            self._pending_local_mamba_hits[request.request_id] = local_hit
 
         if num_computed_tokens % self.block_size != 0:
             # Transfers are whole-block copies, so an external suffix cannot
@@ -446,10 +575,12 @@ class SimpleCPUOffloadScheduler:
                 num_stored_blocks=[0] * num_groups,
             )
 
+        local_mamba_hit = self._pending_local_mamba_hits.pop(req_id, None)
+        requeued_hit: tuple[list[KVCacheBlock], ...] | None = None
         if num_local_tokens := self._pending_local_hits.pop(req_id, None):
             # Eager CPU is inclusive: a GPU prefix hit also uses the CPU copy,
             # but eager stores skip it, so move it to the MRU end here.
-            self._requeue_cpu_prefix(request, num_local_tokens)
+            requeued_hit = self._requeue_cpu_prefix(request, num_local_tokens)
 
         # Pop the CPU hit cached by get_num_new_matched_tokens(). The
         # found blocks were pinned there to survive LRU eviction in the window
@@ -457,6 +588,8 @@ class SimpleCPUOffloadScheduler:
         pending = self._pending_cpu_hits.pop(req_id, None)
 
         if num_external_tokens == 0:
+            if self._mamba_trackers:
+                self._record_local_mamba_hit(req_id, local_mamba_hit, requeued_hit)
             if pending is not None:
                 logger.warning(
                     "SimpleCPUOffloadScheduler: update_state_after_alloc "
@@ -532,6 +665,10 @@ class SimpleCPUOffloadScheduler:
         self.cpu_block_pool.touch(cpu_blocks_to_touch)
         # Release the temporary pin held since get_num_new_matched_tokens().
         self._free_pending_cpu_hit(pending)
+
+        for gid, tracker in self._mamba_trackers.items():
+            if hit_hash := self._last_mamba_block_hash(cpu_hit_blocks, gid):
+                tracker.req_hit[req_id] = hit_hash
 
         # Touch GPU blocks to prevent freeing during async load
         assert self._gpu_block_pool is not None
@@ -618,7 +755,13 @@ class SimpleCPUOffloadScheduler:
         list[dict[BlockHashWithGroupId, BlockStoreMeta]] | None,
     ]:
         """Prepare store specs for the store event."""
+        if self._mamba_trackers and scheduler_output.preempted_req_ids:
+            for req_id in scheduler_output.preempted_req_ids:
+                for tracker in self._mamba_trackers.values():
+                    tracker.clear_req(req_id)
         if self._lazy_mode:
+            if self._mamba_trackers:
+                self._track_lazy_mamba_tips(scheduler_output)
             return self._prepare_lazy_store_specs()
         else:
             return self._prepare_eager_store_specs(scheduler_output)
@@ -656,6 +799,7 @@ class SimpleCPUOffloadScheduler:
             if (
                 bhash is not None
                 and not node.is_null
+                and bhash not in self._superseded_mamba_hashes
                 and cpu_pool.cached_block_hash_to_block.get_one_block(bhash) is None
             ):
                 gpu_ids.append(node.block_id)
@@ -729,9 +873,7 @@ class SimpleCPUOffloadScheduler:
                 stats.dropped_request_gone += len(entries)
                 continue
             scheduled_for_req = False
-            # ``boundary_tokens`` is not needed here: the cache key comes from
-            # the handed-off block itself, not from the offered boundary.
-            for _, gpu_block_id, _ in entries:
+            for group_id, gpu_block_id, boundary_tokens in entries:
                 stats.published += 1
                 gpu_block = gpu_block_pool.blocks[gpu_block_id]
                 admission = self._classify_store_candidate(gpu_block)
@@ -765,6 +907,9 @@ class SimpleCPUOffloadScheduler:
                     merged_block_meta.append({})
                 in_flight.add(gpu_block_id)
                 gpu_block_pool.touch([gpu_block])
+                self._record_mamba_boundary_tip(
+                    req_id, group_id, gpu_block, boundary_tokens
+                )
                 num_free -= 1
                 stats.stored += 1
                 scheduled_for_req = True
@@ -1072,7 +1217,7 @@ class SimpleCPUOffloadScheduler:
         meta = connector_output.kv_connector_worker_meta
         if not isinstance(meta, SimpleCPUOffloadWorkerMetadata):
             return
-        for event_idx, count in meta.completed_store_events.items():
+        for event_idx, count in sorted(meta.completed_store_events.items()):
             total = self._store_event_pending_counts.get(event_idx, 0) + count
             if total >= self._expected_worker_count:
                 self._store_event_pending_counts.pop(event_idx, None)
@@ -1118,6 +1263,7 @@ class SimpleCPUOffloadScheduler:
                 ):
                     self._requeue_cpu_prefix(state.request)
                     self._cleanup_store_request(req_id)
+            self._flush_pending_mamba_deprioritizations()
 
     def _process_store_completion(
         self,
@@ -1259,6 +1405,7 @@ class SimpleCPUOffloadScheduler:
         if pending is not None:
             self._free_pending_cpu_hit(pending)
         self._pending_local_hits.pop(req_id, None)
+        self._pending_local_mamba_hits.pop(req_id, None)
 
         # Handle load: defer cleanup if load is in-flight
         load_state = self._reqs_to_load.get(req_id)
@@ -1278,6 +1425,8 @@ class SimpleCPUOffloadScheduler:
                     self._requeue_cpu_prefix(request)
                     self._cleanup_store_request(req_id)
 
+        self._deprioritize_superseded_mamba_states(request)
+
         return False, None
 
     def request_finished_all_groups(
@@ -1285,7 +1434,11 @@ class SimpleCPUOffloadScheduler:
         request: "Request",
         block_ids: tuple[list[int], ...],
     ) -> tuple[bool, dict[str, Any] | None]:
-        self._queue_finished_eager_store(request, block_ids)
+        if self._lazy_mode:
+            if self._mamba_trackers:
+                self._record_lazy_finished_mamba_tips(request, block_ids)
+        else:
+            self._queue_finished_eager_store(request, block_ids)
         return self.request_finished(request, block_ids=[])
 
     def _queue_finished_eager_store(
@@ -1449,7 +1602,7 @@ class SimpleCPUOffloadScheduler:
 
     def _requeue_cpu_prefix(
         self, request: "Request", max_length: int | None = None
-    ) -> None:
+    ) -> tuple[list["KVCacheBlock"], ...]:
         """Requeue the CPU prefix a lookup of `request` would hit as most recent.
 
         Stores land in prefix order and an admission-time requeue ages while
@@ -1465,6 +1618,205 @@ class SimpleCPUOffloadScheduler:
         blocks = [blk for grp in hit for blk in grp if not blk.is_null]
         self.cpu_block_pool.touch(blocks)
         self.cpu_block_pool.free_blocks(reversed(blocks))
+        return hit
+
+    @staticmethod
+    def _last_mamba_block_hash(
+        blocks_by_group: Sequence[Sequence["KVCacheBlock"]] | None,
+        group_id: int,
+    ) -> BlockHash | None:
+        if blocks_by_group is None or group_id >= len(blocks_by_group):
+            return None
+        for block in reversed(blocks_by_group[group_id]):
+            if not block.is_null and block.block_hash is not None:
+                return get_block_hash(block.block_hash)
+        return None
+
+    def _record_mamba_boundary_tip(
+        self,
+        req_id: str,
+        group_id: int,
+        gpu_block: "KVCacheBlock",
+        fallback_num_tokens: int,
+    ) -> bool:
+        tracker = self._mamba_trackers.get(group_id)
+        if tracker is None or gpu_block.is_null or gpu_block.block_hash is None:
+            return False
+        if self._superseded_mamba_hashes:
+            self._superseded_mamba_hashes.discard(gpu_block.block_hash)
+        num_tokens = gpu_block.block_hash_num_tokens or fallback_num_tokens
+        tracker.record_tip(req_id, num_tokens, get_block_hash(gpu_block.block_hash))
+        return True
+
+    def _find_local_mamba_hit_hash(
+        self, request: "Request", num_computed_tokens: int
+    ) -> BlockHash | None:
+        """Resolve the request's local GPU Mamba hit hash before allocation."""
+        block_hashes = request.block_hashes
+        if not block_hashes or request.num_tokens <= 1:
+            return None
+        gpu_pool = self._gpu_block_pool
+        if gpu_pool is None:
+            idx = num_computed_tokens // self.hash_block_size - 1
+            return block_hashes[idx] if 0 <= idx < len(block_hashes) else None
+
+        # Scheduler rounds fine-grained local hits down to a scheduler-block
+        # boundary before calling get_num_new_matched_tokens(), so probe up to
+        # the end of that block. Scanning downward also resolves the reconciled
+        # local Mamba hit when a hybrid hit diverged (FA > Mamba).
+        max_tokens = (
+            num_computed_tokens + self.block_size - self.hash_block_size
+            if (
+                self.hash_block_size < self.block_size
+                and num_computed_tokens % self.block_size == 0
+            )
+            else num_computed_tokens
+        )
+        max_idx = min(
+            len(block_hashes),
+            max_tokens // self.hash_block_size,
+            (request.num_tokens - 1) // self.hash_block_size,
+        )
+        for idx in range(max_idx - 1, -1, -1):
+            bhash = block_hashes[idx]
+            if gpu_pool.get_cached_block(bhash, self._mamba_probe_group_ids):
+                return bhash
+        return None
+
+    def _record_local_mamba_hit(
+        self,
+        req_id: str,
+        local_hit: BlockHash | None,
+        requeued_hit: tuple[list["KVCacheBlock"], ...] | None,
+    ) -> None:
+        gpu_pool = self._gpu_block_pool
+        for gid, tracker in self._mamba_trackers.items():
+            cpu_hit = self._last_mamba_block_hash(requeued_hit, gid)
+            hit_hash = local_hit or cpu_hit
+            if (
+                not self._lazy_mode
+                and local_hit is not None
+                and cpu_hit is not None
+                and local_hit != cpu_hit
+                and self.cpu_block_pool.get_cached_block(local_hit, [gid]) is None
+                and not (
+                    gpu_pool is not None
+                    and (blks := gpu_pool.get_cached_block(local_hit, [gid]))
+                    is not None
+                    and blks[0].block_id in self._in_flight_store_gpu_blocks
+                )
+            ):
+                hit_hash = cpu_hit
+            if hit_hash is not None:
+                tracker.req_hit[req_id] = hit_hash
+
+    def _track_lazy_mamba_tips(self, scheduler_output: SchedulerOutput) -> None:
+        block_state = scheduler_output.kv_connector_block_state
+        gpu_pool = self._gpu_block_pool
+        if (
+            gpu_pool is None
+            or block_state is None
+            or not block_state.boundary_state_offloads
+        ):
+            return
+        preempted = scheduler_output.preempted_req_ids or ()
+        finished = scheduler_output.finished_req_ids or ()
+        for req_id, entries in block_state.boundary_state_offloads.items():
+            if req_id in preempted or req_id in finished:
+                continue
+            for group_id, gpu_block_id, boundary_tokens in entries:
+                if group_id in self._mamba_trackers:
+                    self._record_mamba_boundary_tip(
+                        req_id, group_id, gpu_pool.blocks[gpu_block_id], boundary_tokens
+                    )
+
+    def _record_lazy_finished_mamba_tips(
+        self, request: "Request", block_ids: tuple[list[int], ...]
+    ) -> None:
+        gpu_pool = self._gpu_block_pool
+        if gpu_pool is None:
+            return
+        req_id = request.request_id
+        processed = max(0, request.num_computed_tokens - request.num_in_flight_tokens)
+        for gid, tracker in self._mamba_trackers.items():
+            if gid >= len(block_ids):
+                continue
+            group_ids = block_ids[gid]
+            for i in range(len(group_ids) - 1, -1, -1):
+                if self._record_mamba_boundary_tip(
+                    req_id,
+                    gid,
+                    gpu_pool.blocks[group_ids[i]],
+                    (i + 1) * tracker.block_size,
+                ):
+                    break
+            if tracker.keep_decode_resume_state:
+                idx = processed // tracker.block_size - 1
+                if (
+                    request.num_prompt_tokens // tracker.block_size
+                    <= idx
+                    < len(group_ids)
+                ):
+                    decode_block = gpu_pool.blocks[group_ids[idx]]
+                    decode_tokens = (idx + 1) * tracker.block_size
+                    hash_idx = decode_tokens // self.hash_block_size - 1
+                    if (
+                        not decode_block.is_null
+                        and decode_block.block_hash is None
+                        and 0 <= hash_idx < len(request.block_hashes)
+                    ):
+                        tracker.record_tip(
+                            req_id, decode_tokens, request.block_hashes[hash_idx]
+                        )
+
+    def _deprioritize_superseded_mamba_states(self, request: "Request") -> None:
+        if not self._mamba_trackers:
+            return
+        fence: int | None = None
+        if not self._lazy_mode:
+            if self._pending_finished_stores:
+                fence = self._store_event_counter
+            elif self._store_event_to_blocks:
+                fence = self._store_event_counter - 1
+        gpu_pool = self._gpu_block_pool
+        for gid, tracker in self._mamba_trackers.items():
+            superseded = tracker.advance(request, self.cpu_block_pool, gpu_pool)
+            if superseded is None:
+                continue
+            key = make_block_hash_with_group_id(superseded, gid)
+            if self._lazy_mode:
+                self._superseded_mamba_hashes.add(key)
+            elif fence is not None and fence > self._pending_deprioritize_hashes.get(
+                key, -1
+            ):
+                self._pending_deprioritize_hashes[key] = fence
+        if (
+            self._lazy_mode
+            and gpu_pool is not None
+            and len(self._superseded_mamba_hashes) > gpu_pool.num_gpu_blocks
+        ):
+            self._superseded_mamba_hashes = {
+                h
+                for h in self._superseded_mamba_hashes
+                if gpu_pool.cached_block_hash_to_block.get_one_block(h) is not None
+            }
+
+    def _flush_pending_mamba_deprioritizations(self) -> None:
+        if not self._pending_deprioritize_hashes:
+            return
+        min_active = min(self._store_event_to_blocks, default=self._store_event_counter)
+        blocks_to_deprioritize: list[KVCacheBlock] = []
+        to_remove: list[BlockHashWithGroupId] = []
+        for bhash, fence in self._pending_deprioritize_hashes.items():
+            block = self.cpu_block_pool.cached_block_hash_to_block.get_one_block(bhash)
+            if block is not None:
+                blocks_to_deprioritize.append(block)
+            if min_active > fence:
+                to_remove.append(bhash)
+        if blocks_to_deprioritize:
+            self.cpu_block_pool.deprioritize_blocks(blocks_to_deprioritize)
+        for bhash in to_remove:
+            del self._pending_deprioritize_hashes[bhash]
 
     def _cleanup_store_request(self, req_id: str) -> None:
         """Release store metadata for a request.
@@ -1503,6 +1855,11 @@ class SimpleCPUOffloadScheduler:
             self._free_pending_cpu_hit(pending)
         self._pending_cpu_hits.clear()
         self._pending_local_hits.clear()
+        self._pending_local_mamba_hits.clear()
+        self._pending_deprioritize_hashes.clear()
+        self._superseded_mamba_hashes.clear()
+        for tracker in self._mamba_trackers.values():
+            tracker.reset()
 
         self._abandoned_store_event_to_blocks.update(self._store_event_to_blocks)
         for transfer in self._pending_finished_stores.values():
