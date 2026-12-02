@@ -2,10 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Frontend transport for multimodal tensors in Azure Blob Storage."""
 
-import os
 from collections.abc import Callable
 from typing import Any
 
+import vllm.envs as envs
 from vllm.config.mm_tensor_refs import MMTensorRefsConfig
 from vllm.exceptions import RetryableRequestError
 from vllm.multimodal.tensor_transport import (
@@ -46,22 +46,22 @@ def _create_blob_service_client(config: MMTensorRefsConfig) -> Any:
     transport = RequestsTransport(
         connection_pool_maxsize=max(10, config.max_concurrent_reads)
     )
-    if connection_string := os.environ.get("AZURE_STORAGE_CONNECTION_STRING"):
+    if connection_string := envs.AZURE_STORAGE_CONNECTION_STRING:
         return BlobServiceClient.from_connection_string(
             connection_string, transport=transport
         )
 
-    account_name = os.environ.get("AZURE_STORAGE_ACCOUNT_NAME")
+    account_name = envs.AZURE_STORAGE_ACCOUNT_NAME
     if not account_name:
         raise ValueError(
             "Azure Blob credentials required: set AZURE_STORAGE_CONNECTION_STRING "
             "or AZURE_STORAGE_ACCOUNT_NAME"
         )
 
-    suffix = os.environ.get("AZURE_STORAGE_ENDPOINT_SUFFIX", "blob.core.windows.net")
+    suffix = envs.AZURE_STORAGE_ENDPOINT_SUFFIX
     credential: Any = (
-        os.environ.get("AZURE_STORAGE_SAS_TOKEN", "").lstrip("?")
-        or os.environ.get("AZURE_STORAGE_ACCOUNT_KEY")
+        (envs.AZURE_STORAGE_SAS_TOKEN or "").lstrip("?")
+        or envs.AZURE_STORAGE_ACCOUNT_KEY
         or DefaultAzureCredential()
     )
     return BlobServiceClient(
