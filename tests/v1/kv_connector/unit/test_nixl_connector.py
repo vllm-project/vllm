@@ -645,14 +645,12 @@ class FakeNixlConnectorWorker(NixlConnectorWorker):
         )
         self.slot_size_per_layer = [slot_size_bytes]
         self.block_len_per_layer = [slot_size_bytes * self.block_size]
-        self.num_blocks = self.kv_cache_config.num_blocks
         self.num_regions = 1
         self.block_stride_per_layer = list(self.block_len_per_layer)
-        self.region_num_blocks = [self.num_blocks]
+        self.region_num_blocks = [self.kv_cache_config.num_blocks]
         self.region_group_ids = [0]
         self.region_mem_types = [self.nixl_memory_type]
         self.kv_caches_base_addr[self.engine_id][self.tp_rank] = [0x1000]
-        self.dst_num_blocks[self.engine_id] = self.num_blocks
         self._set_region_layers([["layer0"]])
 
         assert expected_engine_id == self.REMOTE_ENGINE_ID
@@ -682,7 +680,6 @@ class FakeNixlConnectorWorker(NixlConnectorWorker):
                     agent_metadata=FakeNixlWrapper.AGENT_METADATA,
                     kv_caches_base_addr=[0],
                     device_id=remote_tp_rank,
-                    num_blocks=self.num_blocks,
                     block_lens=remote_block_lens,
                     block_strides=remote_block_lens,
                     kv_cache_layout="LBHNC",
@@ -711,7 +708,7 @@ class FakeNixlConnectorWorker(NixlConnectorWorker):
         if len(self.block_stride_per_layer) != num_regions:
             self.block_stride_per_layer = list(self.block_len_per_layer)
         if len(self.region_num_blocks) != num_regions:
-            self.region_num_blocks = [self.num_blocks] * num_regions
+            self.region_num_blocks = [self.kv_cache_config.num_blocks] * num_regions
         return super().add_remote_agent(*args, **kwargs)
 
 
@@ -1094,8 +1091,7 @@ class TestNixlHandshake:
         # Minimal local registration params used by add_remote_agent
         worker.slot_size_per_layer = [4096]
         worker.block_len_per_layer = [4096 * worker.block_size]
-        worker.num_blocks = 1
-        worker.dst_num_blocks[worker.engine_id] = worker.num_blocks
+        worker.region_num_blocks = [1] * len(worker.block_len_per_layer)
 
         def check_handshake(remote_tp_size: int):
             tp_ratio = remote_tp_size // local_tp_size
@@ -1352,8 +1348,7 @@ class TestNixlHandshake:
             # Minimal local registration params used by add_remote_agent
             worker.slot_size_per_layer = [4096]
             worker.block_len_per_layer = [4096 * worker.block_size]
-            worker.num_blocks = 1
-            worker.dst_num_blocks[worker.engine_id] = worker.num_blocks
+            worker.region_num_blocks = [1] * len(worker.block_len_per_layer)
 
             # Metadata with different kv_cache_layout than local worker
             mismatched_layout = (
@@ -1364,7 +1359,7 @@ class TestNixlHandshake:
                 agent_metadata=FakeNixlWrapper.AGENT_METADATA,
                 kv_caches_base_addr=[0],
                 device_id=0,
-                num_blocks=1,
+                region_num_blocks=[1],
                 block_lens=worker.block_len_per_layer,
                 block_strides=worker.block_len_per_layer,
                 kv_cache_layout=mismatched_layout,
@@ -1418,8 +1413,7 @@ class TestNixlHandshake:
             # Minimal local registration params used by add_remote_agent
             worker.slot_size_per_layer = [2048]
             worker.block_len_per_layer = [2048 * worker.block_size]
-            worker.num_blocks = 1
-            worker.dst_num_blocks[worker.engine_id] = worker.num_blocks
+            worker.region_num_blocks = [1] * len(worker.block_len_per_layer)
 
             # Metadata with different kv_cache_layout than local worker
             # prefill TP=1, decode TP=2, remote block_lens is double to local
@@ -1429,7 +1423,7 @@ class TestNixlHandshake:
                 agent_metadata=FakeNixlWrapper.AGENT_METADATA,
                 kv_caches_base_addr=[0],
                 device_id=0,
-                num_blocks=1,
+                region_num_blocks=[1],
                 block_lens=remote_block_lens,
                 block_strides=remote_block_lens,
                 kv_cache_layout="LBHNC",
@@ -1459,7 +1453,7 @@ class TestNixlHandshake:
         remote_block_len = 2048
         local_block_len = remote_block_len // 2
         worker.block_len_per_layer = [local_block_len]
-        worker.num_blocks = 1
+        worker.region_num_blocks = [1]
         worker.num_regions = 1
         worker._has_mamba = True
         worker.transfer_tp_size, worker.transfer_tp_rank = 2, 1
@@ -1468,14 +1462,13 @@ class TestNixlHandshake:
             agent_metadata=FakeNixlWrapper.AGENT_METADATA,
             kv_caches_base_addr=[0x1000],
             device_id=0,
-            num_blocks=1,
+            region_num_blocks=[1],
             block_lens=[remote_block_len],
             block_strides=[remote_block_len],
             kv_cache_layout="LBHNC",
             block_size=worker.block_size,
             attn_backend_name=worker.backend_name,
             physical_blocks_per_group=[1],
-            region_num_blocks=None,
         )
         _advertise_one_layer_per_region(worker, meta)
 
@@ -1516,9 +1509,7 @@ class TestNixlHandshake:
             worker.slot_size_per_layer = [4096, 512]
             worker.block_len_per_layer = [fa_len, idx_len]
             _use_mla_spec(worker, "layer2", idx_len)
-            worker.num_blocks = 1
             worker.region_num_blocks = [1, 1]
-            worker.dst_num_blocks[worker.engine_id] = worker.num_blocks
             worker.kv_caches_base_addr[worker.engine_id][worker.tp_rank] = [0, 0]
             worker.block_stride_per_layer = list(worker.block_len_per_layer)
 
@@ -1530,7 +1521,7 @@ class TestNixlHandshake:
                 agent_metadata=FakeNixlWrapper.AGENT_METADATA,
                 kv_caches_base_addr=[0, 0],
                 device_id=0,
-                num_blocks=1,
+                region_num_blocks=[1] * 2,
                 block_lens=[fa_len * tp_ratio, idx_len],
                 block_strides=[fa_len * tp_ratio, idx_len],
                 kv_cache_layout=worker.kv_cache_layout,
@@ -1586,9 +1577,7 @@ class TestNixlHandshake:
             head_size=64 // draft_heads,
             dtype=torch.int8,
         )
-        worker.num_blocks = 1
         worker.region_num_blocks = [1, 1]
-        worker.dst_num_blocks[worker.engine_id] = worker.num_blocks
         worker.kv_caches_base_addr[worker.engine_id][worker.tp_rank] = [0, 0]
         worker.block_stride_per_layer = list(worker.block_len_per_layer)
 
@@ -1600,7 +1589,7 @@ class TestNixlHandshake:
             agent_metadata=FakeNixlWrapper.AGENT_METADATA,
             kv_caches_base_addr=[0x10000, 0x20000],
             device_id=0,
-            num_blocks=1,
+            region_num_blocks=[1] * 2,
             block_lens=[mla_len, remote_draft_len],
             block_strides=[mla_len, remote_draft_len],
             kv_cache_layout=worker.kv_cache_layout,
@@ -1663,10 +1652,9 @@ class TestNixlHandshake:
 
         worker.kv_cache_layout = "BLHNC"
         worker.block_stride_per_layer = [local_page, local_page]
-        worker.num_blocks = num_blocks
-        worker.dst_num_blocks[worker.engine_id] = num_blocks
+        worker.region_num_blocks = [num_blocks] * 2
         meta.kv_cache_layout = "BLHNC"
-        meta.num_blocks = num_blocks
+        meta.region_num_blocks = [num_blocks] * 2
         meta.kv_caches_base_addr = [remote_page_base, remote_page_base + mla_len]
         meta.block_strides = [remote_page, remote_page]
         worker.add_remote_agent(meta, remote_tp_size=1)
@@ -1738,8 +1726,7 @@ class TestNixlHandshake:
 
             worker.slot_size_per_layer = [4096]
             worker.block_len_per_layer = [4096 * worker.block_size]
-            worker.num_blocks = 1
-            worker.dst_num_blocks[worker.engine_id] = worker.num_blocks
+            worker.region_num_blocks = [1] * len(worker.block_len_per_layer)
 
             # Remote P with TP=8 also has 1 head/rank -> identical
             # block_len despite tp_ratio == 2.
@@ -1748,7 +1735,7 @@ class TestNixlHandshake:
                 agent_metadata=FakeNixlWrapper.AGENT_METADATA,
                 kv_caches_base_addr=[0],
                 device_id=0,
-                num_blocks=1,
+                region_num_blocks=[1],
                 block_lens=list(worker.block_len_per_layer),
                 block_strides=list(worker.block_len_per_layer),
                 kv_cache_layout="LBHNC",
@@ -1801,8 +1788,7 @@ class TestNixlHandshake:
             slot_size = 4096
             worker.slot_size_per_layer = [slot_size]
             worker.block_len_per_layer = [slot_size * worker.block_size]
-            worker.num_blocks = 1
-            worker.dst_num_blocks[worker.engine_id] = worker.num_blocks
+            worker.region_num_blocks = [1] * len(worker.block_len_per_layer)
 
             # Remote P_TP=2 has 16 heads/rank -> head_ratio = 16/8 = 2.
             # Correct remote block_len = local * 2.  Send local * 1
@@ -1812,7 +1798,7 @@ class TestNixlHandshake:
                 agent_metadata=FakeNixlWrapper.AGENT_METADATA,
                 kv_caches_base_addr=[0],
                 device_id=0,
-                num_blocks=1,
+                region_num_blocks=[1],
                 block_lens=list(worker.block_len_per_layer),
                 block_strides=list(worker.block_len_per_layer),
                 kv_cache_layout="LBHNC",
@@ -1902,14 +1888,13 @@ class TestNixlHandshake:
         local_len = spec.page_size_bytes
         remote_len = local_len * max(1, num_kv_heads // remote_tp) // spec.num_kv_heads
         worker.block_len_per_layer = [local_len]
-        worker.num_blocks = 1
-        worker.dst_num_blocks[worker.engine_id] = worker.num_blocks
+        worker.region_num_blocks = [1] * len(worker.block_len_per_layer)
         meta = NixlAgentMetadata(
             engine_id=FakeNixlConnectorWorker.REMOTE_ENGINE_ID,
             agent_metadata=FakeNixlWrapper.AGENT_METADATA,
             kv_caches_base_addr=[0],
             device_id=0,
-            num_blocks=1,
+            region_num_blocks=[1],
             block_lens=[remote_len],
             block_strides=[remote_len],
             kv_cache_layout=worker.kv_cache_layout,
@@ -3183,7 +3168,6 @@ def test_shutdown_cleans_up_resources(default_vllm_config, dist_init):
         worker._remote_agents = {"engine1": {(0, 0): "agent1"}}
         # _cleanup_remote_engine (called by shutdown) also clears these:
         worker.kv_caches_base_addr["engine1"] = {0: [0xABC]}
-        worker.dst_num_blocks["engine1"] = 50
         worker.source_ranks["engine1"] = MagicMock()
         worker._engine_last_active["engine1"] = time.perf_counter()
         worker._registered_descs = ["desc1", "desc2"]
@@ -3309,7 +3293,7 @@ def test_checkpoint_restore_creates_the_agent_under_a_new_engine_id(
     connector.restore_kv_caches()
     assert worker.nixl_wrapper is not source_agent
     assert not worker._remote_agents
-    assert set(worker.dst_num_blocks) == {"restored"}
+    assert set(worker.kv_caches_base_addr) == {"restored"}
     assert worker._registered_descs
     payload = worker.xfer_handshake_metadata
     assert payload is not None
@@ -3459,7 +3443,6 @@ def _setup_worker_with_remote_engine(
     worker._remote_agents[engine_id] = {(0, 0): "agent_0", (0, 1): "agent_1"}
     remote_stage(worker, engine_id).xfer_side_handles = {0: 100, 1: 200}
     worker.kv_caches_base_addr[engine_id] = {0: [0xABC]}
-    worker.dst_num_blocks[engine_id] = 50
     worker.source_ranks[engine_id] = MagicMock()
     worker._engine_last_active[engine_id] = time.perf_counter()
 
@@ -3489,7 +3472,6 @@ def test_engine_ttl_eviction(default_vllm_config, dist_init):
         assert engine_id not in worker._remote_agents
         assert engine_id not in worker._remote_stages
         assert engine_id not in worker.kv_caches_base_addr
-        assert engine_id not in worker.dst_num_blocks
         assert engine_id not in worker.source_ranks
         assert engine_id not in worker._engine_last_active
         worker.transfer_topo.unregister_remote_engine.assert_called_with(engine_id)
@@ -5198,7 +5180,7 @@ def test_compatibility_hash_validation(
         agent_metadata=FakeNixlWrapper.AGENT_METADATA,
         kv_caches_base_addr=[0],
         device_id=0,
-        num_blocks=1,
+        region_num_blocks=[1],
         block_lens=prefill_block_lens,
         block_strides=prefill_block_lens,
         kv_cache_layout="LBHNC",

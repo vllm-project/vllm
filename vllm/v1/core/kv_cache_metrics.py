@@ -61,15 +61,15 @@ class KVCacheMetricsCollector:
 
     def on_block_allocated(self, block: "KVCacheBlock") -> None:
         if self.should_sample_block():
-            self.block_metrics[block.block_id] = BlockMetricsState()
+            self.block_metrics[block.index] = BlockMetricsState()
 
     def on_block_accessed(self, block: "KVCacheBlock") -> None:
-        metrics = self.block_metrics.get(block.block_id)
+        metrics = self.block_metrics.get(block.index)
         if metrics:
             metrics.record_access()
 
     def on_block_evicted(self, block: "KVCacheBlock") -> None:
-        metrics = self.block_metrics.pop(block.block_id, None)
+        metrics = self.block_metrics.pop(block.index, None)
         if not metrics:
             return
 

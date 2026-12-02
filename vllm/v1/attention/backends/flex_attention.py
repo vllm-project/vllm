@@ -852,7 +852,6 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
 
         self.model_config = vllm_config.model_config
         self.parallel_config = vllm_config.parallel_config
-        self.cache_config = vllm_config.cache_config
 
         self.num_heads_q = self.model_config.get_num_attention_heads(
             self.parallel_config
@@ -862,6 +861,7 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
         self.block_size = kv_cache_spec.block_size
         self.kv_cache_spec = kv_cache_spec
         layers = get_layers_from_vllm_config(vllm_config, Attention, layer_names)
+        self.kv_cache_layer = layers[layer_names[0]]
         self.uses_paged_kv = (
             get_attn_type_from_layers(vllm_config, layer_names)
             != AttentionType.ENCODER_ONLY
@@ -1043,21 +1043,23 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
 
         block_size = self.kv_cache_spec.block_size
         max_possible_seq_len = self.model_config.max_model_len
-        num_gpu_blocks = self.cache_config.num_gpu_blocks
-
-        assert num_gpu_blocks is not None, (
-            "FlexAttention requires num_gpu_blocks to be set"
-        )
-        total_cache_tokens = num_gpu_blocks * block_size
+        if self.uses_paged_kv:
+            # The layer's (num_blocks, num_kv_heads, block_size, 2 * head_size).
+            kv_cache = self.kv_cache_layer.kv_cache
+            total_cache_tokens = kv_cache.shape[0] * kv_cache.shape[2]
+        else:
+            # No KV cache: the block table holds only the null block.
+            total_cache_tokens = block_size
+        num_blocks = total_cache_tokens // block_size
 
         inverse_block_table = physical_to_logical_mapping(
-            block_table_tensor, seq_lens, block_size, num_gpu_blocks
+            block_table_tensor, seq_lens, block_size, num_blocks
         )
         if self.persistent_physical_to_logical is None:
             max_num_seqs = self.vllm_config.scheduler_config.max_num_seqs
             self.persistent_physical_to_logical = torch.empty(
                 max_num_seqs,
-                num_gpu_blocks,
+                num_blocks,
                 dtype=torch.long,
                 device=self.device,
             )

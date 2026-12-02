@@ -107,6 +107,8 @@ class _FakeScheduler(moriio_connector.MoRIIOConnectorScheduler):  # type: ignore
         self.vllm_config = SimpleNamespace(num_hash_lookahead_tokens=0)
         for k, v in attrs.items():
             setattr(self, k, v)
+        if "_read_group_ids" not in attrs:
+            self._read_group_ids = [*self._attn_group_ids, *self._mamba_group_ids]
 
 
 class _FakeConnector(moriio_connector.MoRIIOConnector):  # type: ignore[name-defined]
@@ -345,6 +347,7 @@ def test_scheduler_rejects_hybrid_without_attention_group():
         ],
     )
     config.transfer_groups = tuple(config.kv_cache_groups)
+    config.transfer_group_ids = tuple(range(len(config.kv_cache_groups)))
 
     with pytest.raises(moriio_common.MoRIIOError, match="attention group"):
         moriio_connector.MoRIIOConnectorScheduler(_gate_vllm_config(), "engine", config)
@@ -410,11 +413,18 @@ def _mixed_precision_mla_kv_cache_config(block_size: int) -> KVCacheConfig:
 def _group_kv_cache_layers(layers: dict[str, KVCacheLayerConfig]) -> KVCacheConfig:
     vllm_config = SimpleNamespace(
         scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
-        parallel_config=SimpleNamespace(pipeline_parallel_size=1),
+        parallel_config=SimpleNamespace(
+            pipeline_parallel_size=1, decode_context_parallel_size=1
+        ),
         speculative_config=None,
         cache_config=SimpleNamespace(
-            get_resolved_kv_cache_layout=lambda: KVCacheLayout.BLHNC
+            get_resolved_kv_cache_layout=lambda: KVCacheLayout.BLHNC,
+            block_size=None,
+            prefix_match_unit=None,
+            prefix_cache_retention_interval=None,
         ),
+        model_config=SimpleNamespace(max_model_len=4096),
+        max_in_flight_tokens=4096,
     )
     groups = get_kv_cache_groups(vllm_config, layers)
     return KVCacheConfig(num_blocks=64, kv_cache_tensors=[], kv_cache_groups=groups)
@@ -488,10 +498,12 @@ def test_glm5_next_mtp_read_pairs_every_group(external_tokens):
     else:
         assert local == [[], [], []]
 
+    # Ids of one group are unrelated to the same ids of another group.
+    zero = ([100], [100, 101, 102], [300, 101])
     output = SchedulerOutput.make_empty()
-    output.new_block_ids_to_zero = [100, 101, 102, 300]
+    output.new_block_ids_to_zero = zero
     consumer.build_connector_meta(output)
-    expected_zero = [102] if external_tokens else [100, 101, 102, 300]
+    expected_zero = ([100], [102], [101]) if external_tokens else zero
     assert output.new_block_ids_to_zero == expected_zero
 
 
@@ -503,6 +515,7 @@ def test_read_blocks_routes_each_hybrid_layer_to_its_group():
         _has_mamba=True,
         _num_attn_transfer_groups=2,
         _num_mamba_transfer_groups=1,
+        _read_attn_group_ids=[0, 1],
         _hybrid_payload_index_by_layer={"mla.0": 0, "tail.0": 1, "kda.0": 2},
         layer_name_to_local_kv_cache_metadata={"mla.0": 0, "tail.0": 0, "kda.0": 0},
         moriio_wrapper=SimpleNamespace(lock=threading.Lock(), shutdown=lambda: None),
@@ -548,7 +561,7 @@ def test_read_blocks_routes_each_hybrid_layer_to_its_group():
         "tail.0": ([300], [50]),
         "kda.0": ([200], [90]),
     }
-    assert worker._recving_local_blocks["req"] == [100, 101, 300]
+    assert worker._recving_local_blocks["req"] == [(0, 100), (0, 101), (1, 300)]
 
 
 def test_read_blocks_without_destination_only_releases_the_producer():
@@ -604,6 +617,7 @@ def test_scheduler_rejects_incompatible_mamba_groups():
         ]
     )
     config.transfer_groups = tuple(config.kv_cache_groups)
+    config.transfer_group_ids = tuple(range(len(config.kv_cache_groups)))
 
     with pytest.raises(moriio_common.MoRIIOError, match="same cache spec"):
         moriio_connector.MoRIIOConnectorScheduler(_gate_vllm_config(), "engine", config)
@@ -617,6 +631,7 @@ def test_scheduler_rejects_mamba_group_without_two_states():
         ],
     )
     config.transfer_groups = tuple(config.kv_cache_groups)
+    config.transfer_group_ids = tuple(range(len(config.kv_cache_groups)))
 
     with pytest.raises(moriio_common.MoRIIOError, match="exactly two Mamba states"):
         moriio_connector.MoRIIOConnectorScheduler(_gate_vllm_config(), "engine", config)
@@ -630,6 +645,7 @@ def test_scheduler_rejects_non_dspark_speculative_hybrid_write():
         ],
     )
     config.transfer_groups = tuple(config.kv_cache_groups)
+    config.transfer_group_ids = tuple(range(len(config.kv_cache_groups)))
 
     with pytest.raises(moriio_common.MoRIIOError, match="speculative decoding"):
         moriio_connector.MoRIIOConnectorScheduler(
@@ -660,6 +676,7 @@ def _dspark_multi_layer_attention_config(*, dcp_sharded: bool = True):
         ],
     )
     config.transfer_groups = tuple(config.kv_cache_groups)
+    config.transfer_group_ids = tuple(range(len(config.kv_cache_groups)))
     return config
 
 
@@ -858,6 +875,7 @@ def test_hybrid_write_keeps_separate_draft_groups_and_their_block_spans():
     config.transfer_groups = tuple(
         g for g in config.kv_cache_groups if g.enable_kv_transfer
     )
+    config.transfer_group_ids = (0, 2, 3)
     config.select_transfer_block_ids = lambda blocks: (blocks[0], blocks[2], blocks[3])
     sched = moriio_connector.MoRIIOConnectorScheduler(
         _gate_vllm_config(
@@ -1008,6 +1026,7 @@ def test_scheduler_rejects_circular_buffer_without_mamba():
         ],
     )
     config.transfer_groups = tuple(config.kv_cache_groups)
+    config.transfer_group_ids = tuple(range(len(config.kv_cache_groups)))
 
     with pytest.raises(NotImplementedError, match="CircularBufferManager"):
         moriio_connector.MoRIIOConnectorScheduler(_gate_vllm_config(), "engine", config)
@@ -1026,6 +1045,7 @@ def test_scheduler_rejects_circular_buffer_in_hybrid_write():
         ],
     )
     config.transfer_groups = tuple(config.kv_cache_groups)
+    config.transfer_group_ids = tuple(range(len(config.kv_cache_groups)))
 
     with pytest.raises(NotImplementedError, match="CircularBufferManager"):
         moriio_connector.MoRIIOConnectorScheduler(
@@ -1041,6 +1061,7 @@ def test_write_keeps_circular_buffer_block_without_mamba():
     )
     config = SimpleNamespace(kv_cache_groups=[_attn_group(), tail])
     config.transfer_groups = tuple(config.kv_cache_groups)
+    config.transfer_group_ids = tuple(range(len(config.kv_cache_groups)))
     config.select_transfer_block_ids = lambda blocks: tuple(blocks)
 
     sched = moriio_connector.MoRIIOConnectorScheduler(
@@ -1249,21 +1270,26 @@ def test_update_state_drops_decode_recompute_tail_block(
     assert sched._req_kv_params["req"]["remote_block_ids"] == remote_blocks
 
     output = SchedulerOutput.make_empty()
-    output.new_block_ids_to_zero = None if zero_ids is None else list(zero_ids)
+    # The same id in the Mamba group is other memory, so it is still zeroed.
+    mamba_zero_ids = ([101],) if has_mamba else ()
+    output.new_block_ids_to_zero = (
+        None if zero_ids is None else (list(zero_ids), *mamba_zero_ids)
+    )
     before = asdict(output)
     meta = sched.build_connector_meta(output)
     assert meta.reqs_to_recv["req"].local_block_ids == expected_blocks
     if external_tokens and zero_ids:
-        before["new_block_ids_to_zero"] = [
-            b for b in zero_ids if b not in expected_blocks[0]
-        ]
+        before["new_block_ids_to_zero"] = (
+            [b for b in zero_ids if b not in expected_blocks[0]],
+            *mamba_zero_ids,
+        )
     assert asdict(output) == before
 
     # A later local allocation of the same pages must still be zeroed.
-    output.new_block_ids_to_zero = [100, 101, 102]
+    output.new_block_ids_to_zero = ([100, 101, 102], *mamba_zero_ids)
     meta = sched.build_connector_meta(output)
     assert not meta.reqs_to_recv
-    assert output.new_block_ids_to_zero == [100, 101, 102]
+    assert output.new_block_ids_to_zero == ([100, 101, 102], *mamba_zero_ids)
 
 
 @pytest.mark.usefixtures("restore_moriio_role")
@@ -1302,7 +1328,7 @@ def test_read_meta_orders_reads_after_stream_work(
     )
     output = SchedulerOutput.make_empty()
     output.has_sync_kv_loads = num_external_tokens > 0
-    output.new_block_ids_to_zero = zero_ids
+    output.new_block_ids_to_zero = None if zero_ids is None else (zero_ids,)
     output.kv_cache_block_copies = copies
 
     meta = scheduler.build_connector_meta(output)
@@ -1337,7 +1363,7 @@ def test_hybrid_read_waits_only_when_state_is_copied_into_its_destination(
     output = SchedulerOutput.make_empty()
     output.has_sync_kv_loads = True
     output.num_scheduled_tokens = {"req": num_scheduled_tokens}
-    output.new_block_ids_to_zero = [100, 101, 102]
+    output.new_block_ids_to_zero = ([], [100, 101, 102], [])
 
     meta = scheduler.build_connector_meta(output)
 
@@ -1352,7 +1378,7 @@ def _mixed_precision_read_step(scheduler, local_block_ids):
     )
     step = SchedulerOutput.make_empty()
     step.has_sync_kv_loads = True
-    step.new_block_ids_to_zero = list(local_block_ids)
+    step.new_block_ids_to_zero = (list(local_block_ids),)
     return step, scheduler.build_connector_meta(step)
 
 
@@ -1360,7 +1386,7 @@ def _report_read_result(scheduler, meta, dst_block_ids, read_failed):
     worker = _FakeWorker(
         _has_mamba=False,
         _single_kv_cache_group=True,
-        _recving_local_blocks={"req": dst_block_ids},
+        _recving_local_blocks={"req": [(0, b) for b in dst_block_ids]},
         _invalid_block_ids=set(),
         _unzeroed_read_block_ids=meta.unzeroed_read_block_ids,
         _failed_read_block_ids_to_zero=set(),
@@ -1391,14 +1417,14 @@ def test_failed_read_destinations_are_zeroed_in_the_next_step(
         _mixed_precision_mla_kv_cache_config(block_size=64),
     )
     read_step, meta = _mixed_precision_read_step(scheduler, [100, 101, 102])
-    assert read_step.new_block_ids_to_zero == [102]
+    assert read_step.new_block_ids_to_zero == ([102],)
     _report_read_result(scheduler, meta, [100, 101], read_failed)
     next_step = SchedulerOutput.make_empty()
-    next_step.new_block_ids_to_zero = [300]
+    next_step.new_block_ids_to_zero = ([300],)
 
     scheduler.build_connector_meta(next_step)
 
-    assert next_step.new_block_ids_to_zero == expected_zero_ids
+    assert next_step.new_block_ids_to_zero == (expected_zero_ids,)
 
 
 @pytest.mark.usefixtures("restore_moriio_role")
@@ -1413,8 +1439,8 @@ def test_failed_read_destination_reused_by_a_read_is_not_zeroed():
 
     next_step, next_meta = _mixed_precision_read_step(scheduler, [100, 300, 301])
 
-    assert next_step.new_block_ids_to_zero == [301, 101]
-    assert next_meta.unzeroed_read_block_ids == {100, 300}
+    assert next_step.new_block_ids_to_zero == ([301, 101],)
+    assert next_meta.unzeroed_read_block_ids == {(0, 100), (0, 300)}
 
 
 def test_update_state_pairs_shorter_local_blocks_with_remote_suffix():
@@ -1735,7 +1761,7 @@ def _make_register_worker(caches, geoms, *, disable_hma: bool = True):
         _transfer_layer_names=set(caches),
         block_size=16,
         engine_id="e0",
-        dst_num_blocks={},
+        num_blocks={},
         block_lens={},
         layer_name_to_local_kv_cache_metadata={},
         kv_caches_base_addr={},
@@ -1793,14 +1819,16 @@ def test_register_kv_caches_allows_hybrid_divergent_block_len():
 
 
 def test_register_kv_caches_advertises_where_each_layer_starts():
-    """Peers holding other layers (pipeline stages) find a layer by name."""
+    """Peers holding other layers (pipeline stages) find a layer by name, and
+    each layer's own block count."""
     Geom = moriio_layout.LayerTransferGeometry
     caches = {
         "layer0": torch.zeros(2, 4, 16, 1, 8, dtype=torch.float16),
-        "layer1": torch.zeros(2, 4, 16, 1, 8, dtype=torch.float16),
+        "layer1": torch.zeros(2, 8, 16, 1, 8, dtype=torch.float16),
     }
     geoms = {
-        name: Geom(4, 16, 2112, 132, 2112, None, None, 1, 1, False) for name in caches
+        "layer0": Geom(4, 16, 2112, 132, 2112, None, None, 1, 1, False),
+        "layer1": Geom(8, 16, 2112, 132, 2112, None, None, 1, 1, False),
     }
     worker = _make_register_worker(caches, geoms)
     advertised = []
@@ -1813,6 +1841,7 @@ def test_register_kv_caches_advertises_where_each_layer_starts():
     worker.register_kv_caches(caches)
 
     assert advertised[0].layer_base_addr_index == {"layer0": 0, "layer1": 1}
+    assert advertised[0].num_blocks == {"layer0": 4, "layer1": 8}
     assert advertised[0].kv_caches_base_addr == [
         caches["layer0"].data_ptr(),
         caches["layer1"].data_ptr(),

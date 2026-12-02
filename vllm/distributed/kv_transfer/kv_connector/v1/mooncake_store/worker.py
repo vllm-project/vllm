@@ -2358,7 +2358,11 @@ class MooncakeStoreWorker:
             assert isinstance(v, torch.Tensor | list)
             return [v] if isinstance(v, torch.Tensor) else v
 
-        self.num_blocks = self._kv_cache_config.num_blocks
+        config = self._kv_cache_config
+        num_blocks_per_group = [
+            config.num_blocks_per_group()[group_id]
+            for group_id in config.prefix_cacheable_group_ids
+        ]
         use_group_regions = self._kv_cache_config.hisparse_host_num_blocks is not None
         register_kv = not self._reuse_pd_transfer_engine
         if not register_kv:
@@ -2402,8 +2406,13 @@ class MooncakeStoreWorker:
                         )
                     else:
                         self._device_regions[base_addr] = region_len
-            for group_id, (group, db) in enumerate(
-                zip(self._kv_cache_groups, self.token_dbs, strict=True)
+            for group_id, (group, db, num_blocks) in enumerate(
+                zip(
+                    self._kv_cache_groups,
+                    self.token_dbs,
+                    num_blocks_per_group,
+                    strict=True,
+                )
             ):
                 tp_shared = self.store_tp_size is not None
                 group_views = [
@@ -2422,12 +2431,12 @@ class MooncakeStoreWorker:
                     group_tensors = cache_tensors
                 if not isinstance(db.store_layout, RankLocalStoreLayout):
                     group_tensors = [
-                        group_kernel_blocks(cache, self.num_blocks)
+                        group_kernel_blocks(cache, num_blocks)
                         for cache in group_tensors
                     ]
                 db.store_layout.register_kv_caches(
                     group_tensors,
-                    self.num_blocks,
+                    num_blocks,
                     layer_names=[name for name, views in group_views for _ in views],
                 )
 
@@ -2435,7 +2444,9 @@ class MooncakeStoreWorker:
         num_host_segments = 0
         num_device_segments = 0
 
-        for group, db in zip(self._kv_cache_groups, self.token_dbs, strict=True):
+        for group, db, num_blocks in zip(
+            self._kv_cache_groups, self.token_dbs, num_blocks_per_group, strict=True
+        ):
             if not use_group_regions:
                 continue
             missing_layers = [
@@ -2457,11 +2468,6 @@ class MooncakeStoreWorker:
             for layer_name, value in group_caches:
                 cache = _layer_views(value)[0]
                 is_host_resident = group.host_resident
-                if is_host_resident:
-                    num_blocks = self._kv_cache_config.hisparse_host_num_blocks
-                    assert num_blocks is not None
-                else:
-                    num_blocks = self._kv_cache_config.num_blocks
                 cache, block_compact = group_compact_kernel_blocks(cache, num_blocks)
                 cache_storage = cache.untyped_storage()
                 if is_host_resident:

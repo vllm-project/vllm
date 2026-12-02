@@ -249,7 +249,7 @@ class EngineCoreSentinel:
                 blk_end = end // mgr.block_size
                 for blk in blocks[blk_start : blk_end + 1]:
                     if not blk.is_null:
-                        dirty_block_ids.add(blk.block_id)
+                        dirty_block_ids.add(blk.index)
 
         if dirty_block_ids:
             kv_cache_manager.evict_blocks(dirty_block_ids)

@@ -833,7 +833,6 @@ def _eviction_worker(
     # _cleanup_remote_engine touches these when reaping an engine.
     w.nixl_wrapper = MagicMock()
     w.kv_caches_base_addr = {}
-    w.dst_num_blocks = {}
     w.source_ranks = {}
     w.transfer_topo = None
     monkeypatch.setattr(w, "_logical_to_kernel_block_ids", lambda blocks, ratio: blocks)
@@ -1622,7 +1621,7 @@ class TestPushPipelineParallel:
             agent_metadata=b"agent",
             kv_caches_base_addr=[10, 11, 12, 13],  # full 4-layer model
             device_id=0,
-            num_blocks=4,
+            region_num_blocks=[4] * 4,
             block_lens=[block_len] * 4,
             # Non-interleaved: consecutive blocks abut, so stride == block length.
             block_strides=[block_len] * 4,
@@ -1859,7 +1858,7 @@ def _agent_metadata(
         agent_metadata=b"agent",
         kv_caches_base_addr=base_addresses,
         device_id=7,
-        num_blocks=2,
+        region_num_blocks=[2] * len(base_addresses),
         block_lens=block_lens,
         block_strides=list(block_lens if block_strides is None else block_strides),
         kv_cache_layout="LBHNC",
@@ -1894,15 +1893,12 @@ def _prep_whole_blocks(worker, metadata, pairs, base_addresses) -> list[np.ndarr
     """Prepare desc lists moving every paired block whole with remote rank 0,
     and return them expanded to one row per block."""
     engine_id = metadata.engine_id
-    num_remote = len(metadata.kv_caches_base_addr)
     stage = remote_stage(worker, engine_id)
     stage.pairs = pairs
     stage.byte_ranges = [
         {0: [(0, 0, worker.block_len_per_layer[local])]} for local in pair_locals(pairs)
     ]
-    stage.region_num_blocks = metadata.region_num_blocks or (
-        [metadata.num_blocks] * num_remote
-    )
+    stage.region_num_blocks = metadata.region_num_blocks
     worker.nixl_memory_type = "VRAM"
     worker.kv_caches_base_addr = {worker.engine_id: {worker.tp_rank: base_addresses}}
     worker.block_stride_per_layer = getattr(
@@ -1990,7 +1986,6 @@ def test_layer_descriptors_pair_layers_across_asymmetric_pp_split(
         [["L3"], ["L4"], ["L5"]], {"L3": 0, "L4": 1, "L5": 0}
     )
     worker.block_stride_per_layer = [256, 256, 512]
-    worker.num_blocks = 4
     worker.region_num_blocks = [*local_num_blocks, local_num_blocks[0]]
     worker.device_id = 0
 
@@ -2000,7 +1995,6 @@ def test_layer_descriptors_pair_layers_across_asymmetric_pp_split(
         [128, 128, 128, 128],
         [256, 512, 1024, 256],
     )
-    consumer.num_blocks = 4
     consumer.region_num_blocks = [*remote_num_blocks, remote_num_blocks[0]]
     pairs, _ = worker._pair_regions(consumer)
 
@@ -2116,7 +2110,6 @@ def test_layer_handshake_rejects_unsupported_geometry(
     worker.use_mla = False
     worker.nixl_wrapper = MagicMock()
     worker.kv_caches_base_addr = defaultdict(dict)
-    worker.dst_num_blocks = {}
     worker.source_ranks = {}
     worker.transfer_topo = TransferTopology(
         tp_rank=0,
@@ -2134,7 +2127,6 @@ def test_layer_handshake_rejects_unsupported_geometry(
     worker.nixl_wrapper.add_remote_agent.assert_not_called()
     worker.nixl_wrapper.prep_xfer_dlist.assert_not_called()
     assert not worker.source_ranks
-    assert not worker.dst_num_blocks
     assert not worker.kv_caches_base_addr
     with pytest.raises(KeyError):
         worker.transfer_topo.get_engine_info(metadata.engine_id)

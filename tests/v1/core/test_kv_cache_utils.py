@@ -53,6 +53,7 @@ from vllm.multimodal.inputs import (
 from vllm.platforms import current_platform
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256, sha256_cbor, xxhash, xxhash_cbor
+from vllm.utils.math_utils import round_up
 from vllm.v1.attention.backend import MultipleOf
 from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
@@ -1684,8 +1685,11 @@ def test_dcp_target_allocates_replicated_draft_independently(
     assert layout == KVCacheLayout.BLHNC
     groups = get_kv_cache_groups(config, specs)
     assert [group.layer_names for group in groups] == [["target"], ["draft"]]
+    # A request holds whole slabs.
     widths = [g.max_num_blocks_per_req(config, 1024) for g in groups]
-    assert widths == [16, 64]
+    assert widths == [
+        round_up(blocks, g.blocks_per_slab) for blocks, g in zip((16, 64), groups)
+    ]
 
     cache_config = kv_cache_planning.get_kv_cache_config_from_groups(
         config, groups, num_blocks=128
@@ -1707,7 +1711,9 @@ def test_dcp_target_allocates_replicated_draft_independently(
     request = make_request("replicated-draft", [1] * 65, block_size=16, hash_fn=sha256)
     blocks = manager.allocate_slots(request, 65)
     assert blocks is not None
-    assert [len(group) for group in blocks.blocks] == [2, 5]
+    assert [len(group) for group in blocks.blocks] == [
+        round_up(blocks, g.blocks_per_slab) for blocks, g in zip((2, 5), groups)
+    ]
     manager.cache_blocks(request, 64)
     cached_request = make_request(
         "cached-draft", [1] * 65, block_size=16, hash_fn=sha256
@@ -1719,7 +1725,7 @@ def test_dcp_target_allocates_replicated_draft_independently(
 
 def test_dcp_hybrid_target_pads_replicated_draft_pages(monkeypatch):
     """A hybrid target keeps a layer-compact layout next to a replicated draft:
-    the draft's pages are padded to the target's instead of packing blocks."""
+    the draft's blocks take the target's stride instead of packing blocks."""
     monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
     config = VllmConfig(model_config=ModelConfig(max_model_len=1024))
     config.parallel_config.decode_context_parallel_size = 4
@@ -1745,9 +1751,12 @@ def test_dcp_hybrid_target_pads_replicated_draft_pages(monkeypatch):
     layout = resolve_kv_cache_layout(config, [["LBHNC", "BLHNC"]], specs.values())
     assert layout == KVCacheLayout.LBHNC
     groups = get_kv_cache_groups(config, specs)
-    assert {
-        spec.page_size_bytes for g in groups for spec in g.kv_cache_specs.values()
-    } == {target.page_size_bytes}
+    kv_cache_config = kv_cache_planning.get_kv_cache_config_from_groups(
+        config, groups, num_blocks=4
+    )
+    assert {tensor.block_stride for tensor in kv_cache_config.kv_cache_tensors} == {
+        target.page_size_bytes
+    }
 
 
 def test_dcp_replicated_kpool_tail_keeps_block_interior_layout(monkeypatch):

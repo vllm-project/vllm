@@ -308,7 +308,7 @@ class UMBPStoreConnectorScheduler:
         max_model_len = getattr(
             model_config,
             "max_model_len",
-            kv_cache_config.num_blocks * self.block_size,
+            max(kv_cache_config.num_blocks_per_group(), default=0) * self.block_size,
         )
         lookup_config = replace(
             kv_cache_config,
@@ -900,11 +900,10 @@ class UMBPStoreConnectorScheduler:
                     else (plan.block_id for plan in plans)
                 )
             }
-            scheduler_output.new_block_ids_to_zero = [
-                block_id
-                for block_id in scheduler_output.new_block_ids_to_zero
-                if block_id not in loaded
-            ]
+            (block_ids_to_zero,) = scheduler_output.new_block_ids_to_zero
+            scheduler_output.new_block_ids_to_zero = (
+                [block_id for block_id in block_ids_to_zero if block_id not in loaded],
+            )
 
         for request_id in scheduler_output.preempted_req_ids or set():
             meta.preempted_request_ids.add(request_id)

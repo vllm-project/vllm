@@ -5431,7 +5431,9 @@ def test_async_load_fences_block_writes(
     assert not output.num_scheduled_tokens
     assert not output.kv_cache_block_copies
     if layout == "mixed-swa":
-        assert reserved_blocks <= set(output.new_block_ids_to_zero or ())
+        assert reserved_blocks <= {
+            b for ids in output.new_block_ids_to_zero or () for b in ids
+        }
         assert metadata.jobs_to_flush == overlapping_stores
     else:
         assert not output.new_block_ids_to_zero

@@ -221,7 +221,6 @@ class NixlBaseConnectorWorker:
     model_config: Any
     attn_backends: list[Any]
     block_size: int
-    num_blocks: int
     pp_size: int
     _has_mamba: bool
     vllm_config: "VllmConfig"
@@ -230,7 +229,6 @@ class NixlBaseConnectorWorker:
     _layer_specs: dict[str, KVCacheSpec]
     _remote_block_splits: dict[EngineId, int]
     _physical_blocks_per_logical_kv_block: int
-    _logical_num_blocks: int
 
     @property
     def transfer_kv_cache_layout(self) -> str:
@@ -757,7 +755,6 @@ class NixlBaseConnectorWorker:
         # MLA is either fully replicated or fully sharded across transfer ranks.
         self.dcp_rank = self.transfer_tp_rank % self.dcp_size
 
-        self.num_blocks = kv_cache_config.num_blocks
         self.enable_permute_local_kv = False
         self.enable_heterogeneous_attn_post_process = False
 
@@ -880,9 +877,6 @@ class NixlBaseConnectorWorker:
         # Push decode side: per engine and PP stage, the ranks pushing here.
         self._push_senders = defaultdict[EngineId, dict[int, int]](dict)
 
-        # Map of engine_id -> num_blocks. All ranks in the same deployment will
-        # have the same number of blocks.
-        self.dst_num_blocks: dict[EngineId, int] = {}
         # engine_id -> pp_rank -> that stage of the engine. A PP=1 remote is
         # a single stage 0.
         self._remote_stages: dict[EngineId, dict[int, _RemoteStage]] = {}
@@ -974,7 +968,6 @@ class NixlBaseConnectorWorker:
         self._physical_blocks_per_logical_kv_block = 1
         self._sync_block_size_with_kernel()
         self._physical_blocks_per_group = [1] * len(kv_cache_config.transfer_groups)
-        self._logical_num_blocks = getattr(self, "_logical_num_blocks", self.num_blocks)
 
         self._group_spec_types = tuple(
             get_representative_spec_type(g)
@@ -1032,7 +1025,6 @@ class NixlBaseConnectorWorker:
         check_compressed_kernel_split(
             self.vllm_config, self.kv_cache_config, kernel_block_size
         )
-        self._logical_num_blocks = self.num_blocks
         if self.block_size != kernel_block_size:
             logger.info_once(
                 "User-specified logical block size (%s) does not match"
@@ -1045,7 +1037,6 @@ class NixlBaseConnectorWorker:
                 self.block_size // kernel_block_size
             )
             self.block_size = kernel_block_size
-            self.num_blocks *= self._physical_blocks_per_logical_kv_block
 
     def _nixl_handshake(
         self,
@@ -1465,9 +1456,8 @@ class NixlBaseConnectorWorker:
         group_by_layer = self.kv_cache_config.transfer_group_index_by_layer
         config = self.kv_cache_config
         group_num_blocks = [
-            (config.hisparse_host_num_blocks if group.host_resident else 0)
-            or config.num_blocks
-            for group in config.transfer_groups
+            config.num_blocks_per_group()[group_id]
+            for group_id in config.transfer_group_ids
         ]
         physical_blocks_per_group = [1] * len(group_num_blocks)
         for name, cache in kv_caches.items():
@@ -1686,15 +1676,12 @@ class NixlBaseConnectorWorker:
         }
 
         self.device_kv_caches = kv_caches
-        self.dst_num_blocks[self.engine_id] = self.num_blocks
 
         if self._has_mamba:
             logger.info(
-                "Hybrid SSM registration: num_blocks=%s, "
-                "logical_num_blocks=%s, ratio=%s, num_regions=%s, "
-                "block_len_per_layer=%s",
-                self.num_blocks,
-                self._logical_num_blocks,
+                "Hybrid SSM registration: region_num_blocks=%s, ratio=%s, "
+                "num_regions=%s, block_len_per_layer=%s",
+                set(self.region_num_blocks),
                 self._physical_blocks_per_logical_kv_block,
                 self.num_regions,
                 set(self.block_len_per_layer),
@@ -1716,7 +1703,6 @@ class NixlBaseConnectorWorker:
             agent_metadata=self.nixl_wrapper.get_agent_metadata(),
             device_id=self.device_id,
             kv_caches_base_addr=self.kv_caches_base_addr[self.engine_id][self.tp_rank],
-            num_blocks=self.num_blocks,
             block_lens=self.block_len_per_layer,
             block_strides=self.block_stride_per_layer,
             kv_cache_layout=self.transfer_kv_cache_layout,
@@ -2000,7 +1986,6 @@ class NixlBaseConnectorWorker:
             self.block_size,
         )
         meta.block_size //= split
-        meta.num_blocks *= split
         meta.physical_blocks_per_group = [
             num * (1 if _is_ssm_spec(self._group_spec_types[group]) else split)
             for group, num in enumerate(meta.physical_blocks_per_group)
@@ -2161,8 +2146,6 @@ class NixlBaseConnectorWorker:
             nixl_agent_meta.agent_metadata
         )
 
-        self.dst_num_blocks.setdefault(engine_id, nixl_agent_meta.num_blocks)
-
         # Keep track of remote agent kv caches base addresses.
         self.kv_caches_base_addr[engine_id][remote_tp_rank] = (
             nixl_agent_meta.kv_caches_base_addr
@@ -2211,7 +2194,6 @@ class NixlBaseConnectorWorker:
         """Register one PP stage of a remote engine (the whole engine when
         `pp_size` is 1) once for all its TP ranks."""
         engine_id = nixl_agent_meta.engine_id
-        num_regions = len(nixl_agent_meta.kv_caches_base_addr)
         stage = _RemoteStage(
             pp_rank=pp_rank,
             pairs=pairs,
@@ -2223,8 +2205,7 @@ class NixlBaseConnectorWorker:
                     if name in self._region_by_layer
                 }
             ),
-            region_num_blocks=nixl_agent_meta.region_num_blocks
-            or [nixl_agent_meta.num_blocks] * num_regions,
+            region_num_blocks=nixl_agent_meta.region_num_blocks,
         )
         stages = self._remote_stages.setdefault(engine_id, {})
         # Another TP rank of the stage may have registered it already.
@@ -2295,19 +2276,17 @@ class NixlBaseConnectorWorker:
                         req_id,
                         ",".join(map(str, meta.local_physical_block_ids)),
                     )
-                # blocking
-                block_ids = [
-                    block_id
-                    for group in meta.local_physical_block_ids
-                    for block_id in group
-                ]
-                self.copy_blocks(
-                    self.device_kv_caches,
-                    self.host_xfer_buffers,
-                    block_ids,
-                    block_ids,
-                    "d2h",
-                )
+                # Each group's blocks index only its own layers' caches.
+                for group, block_ids in zip(
+                    self.kv_cache_config.transfer_groups, meta.local_physical_block_ids
+                ):
+                    self.copy_blocks(
+                        {n: self.device_kv_caches[n] for n in group.layer_names},
+                        {n: self.host_xfer_buffers[n] for n in group.layer_names},
+                        block_ids,
+                        block_ids,
+                        "d2h",
+                    )
 
     def post_process_device_kv_on_receive(
         self,
@@ -3282,7 +3261,6 @@ class NixlBaseConnectorWorker:
         self._invalid_remote_engines.discard(engine_id)
 
         self.kv_caches_base_addr.pop(engine_id, None)
-        self.dst_num_blocks.pop(engine_id, None)
         self.source_ranks.pop(engine_id, None)
         self.remote_group_ids.pop(engine_id, None)
         self._remote_physical_blocks_per_group.pop(engine_id, None)
@@ -3366,12 +3344,9 @@ class NixlBaseConnectorWorker:
         self._has_agent = True
         engine_id = self.kv_transfer_config.engine_id
         assert engine_id is not None
-        local_state: tuple[dict[EngineId, Any], ...] = (
-            self.kv_caches_base_addr,
-            self.dst_num_blocks,
+        self.kv_caches_base_addr[engine_id] = self.kv_caches_base_addr.pop(
+            self.engine_id
         )
-        for state in local_state:
-            state[engine_id] = state.pop(self.engine_id)
         if self.transfer_topo is not None:
             self.transfer_topo.engine_id = engine_id
         self.engine_id = engine_id

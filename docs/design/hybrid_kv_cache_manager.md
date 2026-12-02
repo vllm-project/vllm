@@ -44,15 +44,15 @@ To serve these models efficiently, our [KVCacheManager][vllm.v1.core.kv_cache_ma
 
 ### High level idea
 
-We use a single memory pool for all layer types. The memory pool is split into multiple blocks with the same page size. [KVCacheManager][vllm.v1.core.kv_cache_manager.KVCacheManager] allocates different numbers of blocks to different layers according to its attention type.
+We use a single memory pool for all layer types. The memory pool is split into **slabs** of the same size. A slab belongs to one KV cache group at a time, and that group cuts it into blocks of its own page size. [KVCacheManager][vllm.v1.core.kv_cache_manager.KVCacheManager] allocates different numbers of blocks to different layers according to its attention type.
 
-The core challenge is ensuring every layer type uses the same **page size**.  For full-attention-only models, the page size is straightforward, defined as:
+For full-attention-only models a slab is one block, and the page size is straightforward, defined as:
 
 $$
 \text{page_size} = \text{block_size} \times \text{num_hidden_layers} \times \text{kv_hidden_size}
 $$
 
-However, in hybrid models, `num_hidden_layers` varies by attention type, which would normally produce mismatched page sizes. The cases below show how we unify them.
+In hybrid models, `num_hidden_layers` and `kv_hidden_size` vary by layer type, so the page sizes of the groups differ. The cases below show how the groups are formed and how a slab holds the blocks of each.
 
 ### Case 1: toy model
 
@@ -92,7 +92,7 @@ Here, "/" denotes no block needed (sliding‑window layers don't need slots for 
 See the formal definition below. The layers are divided into multiple *KV Cache Groups* so that there is:
 
 1. **Identical attention type inside each group**: Each group only contains layers with the same attention type and thus need the same number of blocks for a given request. This enables layers in the same group share the same block ids without memory waste.
-2. **Identical page size across groups**: Because our memory pool only have one page size.
+2. **Similar layer counts across groups**: In layer-outermost layouts a slab is one slice of every layer's region, so a group with fewer layers than another leaves part of its slabs unused.
 
 Our example model is divided into 3 KV cache groups:
 
@@ -110,48 +110,24 @@ as their page size.
 
 ### Case 3: same `kv_hidden_size` and no regular pattern
 
-Unfortunately, not all models have such a beautiful ratio, and approach in Case 2 will produce too many small groups. For example, Gemma-3-27b has 52 sliding window attention layers and 10 full attention layers. With the constraints in case 2, it would be 26 sliding window groups and 5 full attention groups, each contains 2 layers. The allocation is still inefficient. To reduce the number of kv cache groups, we group layers using the smallest layer count among all attention types. For example, min(52, 10)=10 layers per group in Gemma-3-27b. Then the grouping result is:
+Unfortunately, not all models have such a beautiful ratio, and approach in Case 2 will produce too many small groups. For example, Gemma-3-27b has 52 sliding window attention layers and 10 full attention layers. With the constraints in case 2, it would be 26 sliding window groups and 5 full attention groups, each contains 2 layers. The allocation is still inefficient. To reduce the number of kv cache groups, the planner tries several group sizes and keeps the one for which the blocks of a `max_model_len` request take the fewest bytes, splitting an attention type into at most 8 groups. For Gemma-3-27b that is at most 10 layers per group:
 
-- Group 0: 10 full attention layers (full.0 - full.9)
-- Group 1: 10 sliding window attention layers (sw.0 - sw.9)
-- Group 2: 10 sliding window attention layers (sw.10 - sw.19)
-- Group 3: 10 sliding window attention layers (sw.20 - sw.29)
-- Group 4: 10 sliding window attention layers (sw.30 - sw.39)
-- Group 5: 10 sliding window attention layers (sw.40 - sw.49)
-- Group 6: 2 sliding window attention layers (sw.50 - sw.51) and 8 padding layers
+- Group 0: 10 full attention layers
+- Groups 1 - 6: the 52 sliding window attention layers, 8 or 9 in each
 
-We will update this algorithm if this heuristic leads to a bad result when a new model comes out (e.g., 20 full + 30 sw, the group size should be 10 instead of 20).
+A slab has room for 10 layers, so the sliding window groups leave one or two layers' worth of each of their slabs unused. With 20 full + 30 sw layers the group size is 10 and nothing is unused.
 
-This case happens in Gemma-3 series models, and models in case 2 but with eagle speculative decoding which introduce one full attention layer. The solution has some memory waste and is not perfect. Please report any cases where padding overhead becomes unacceptable so we can refine the algorithm.
+This case happens in Gemma-3 series models, and models in case 2 but with eagle speculative decoding which introduce one full attention layer. Block-outermost layouts need no splitting: a slab holds whole blocks, and a group with fewer layers puts more blocks in each slab.
 
 ### Case 4: different `kv_hidden_size` (mainly hybrid mamba models)
 
-Some architectures (e.g., Bamba, Minimax) interleave standard attention layers with Mamba layers, where each Mamba layer's state size per token can be much larger than the attention layers' `kv_hidden_size`. Because we only support a single page size across all groups, we must reconcile these differing hidden sizes.
+Some architectures (e.g., Bamba, Minimax) interleave standard attention layers with Mamba layers, where each Mamba layer's state can be much larger than an attention layer's page. Groups keep their own page sizes, and a slab holds a different number of blocks for each group:
 
-The current algorithm is:
+- A slab is at least as large as the largest page of any group, which is usually one Mamba state.
+- A group with smaller pages puts several blocks side by side in each slab. A request of that group takes whole slabs and holds every block in them.
+- The slab size is chosen, between one and four of the largest blocks, so that the blocks of a `max_model_len` request take the fewest bytes.
 
-1. Increase the `block_size` of attention layers until
-
-    $$
-    \text{block_size} \times \text{kv_hidden_size}_{\text{att}} \ge \text{state_size}_{\text{mamba}}
-    $$
-
-2. Pad the mamba state per layer to
-
-    $$
-    \text{block_size} \times \text{kv_hidden_size}_{\text{att}}
-    $$
-
-3. Apply the grouping strategy in case 3.
-
-!!! note
-    This can lead to more than 400 `block_size` for attention layers, which is too large. Another padding strategy is to increase `block_size` until
-
-    $$
-    \text{block_size} \times \text{kv_hidden_size}_{\text{att}} \times \text{num_attn_layers} \ge \text{state_size}_{\text{mamba}}
-    $$
-
-    This padding strategy is still a work in progress.
+For example, if one Mamba state takes as many bytes as 12 attention blocks, a slab holds either one Mamba state or 12 attention blocks. The attention layers keep the `block_size` their backend prefers.
 
 ### Case 5: KV sharing
 

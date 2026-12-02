@@ -77,10 +77,10 @@ def test_packed_dsv4_zeroer_zeroes_only_each_layers_page():
         static_forward_context={
             f"layer.{i}": SimpleNamespace(kv_cache=views[i]) for i in range(NUM_LAYERS)
         },
-        num_blocks=NUM_BLOCKS,
+        num_blocks=[NUM_BLOCKS],
     )
-    assert zeroer._meta is not None
-    seg_addrs, seg_block_strides, seg_page_sizes, _, _, n_segs = zeroer._meta
+    assert zeroer._meta[0] is not None
+    seg_addrs, seg_block_strides, seg_page_sizes, _, _, n_segs = zeroer._meta[0]
 
     assert n_segs == NUM_LAYERS
     # Segments step by the full packed row per block...
@@ -100,10 +100,9 @@ def test_packed_dsv4_zeroer_zeroes_only_each_layers_page():
     assert last_end <= base + raw.numel()
 
 
-def test_overlaid_zeroer_dedups_segments_with_max_span():
-    """Two groups overlay one allocation; the zeroer must emit one segment per distinct
-    byte offset, spanning the widest overlaid page, so a newly allocated block is fully
-    zeroed no matter which group owns it."""
+def test_overlaid_zeroer_keeps_segments_per_group():
+    """Two groups overlay one allocation; a block id addresses only its own group's
+    layers, so each group gets the segments of its own layers' pages."""
     from unittest.mock import MagicMock
 
     from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
@@ -149,19 +148,22 @@ def test_overlaid_zeroer_dedups_segments_with_max_span():
         static_forward_context={
             name: SimpleNamespace(kv_cache=views[name]) for name in views
         },
-        num_blocks=config.num_blocks,
+        num_blocks=config.num_blocks_per_group(),
     )
-    assert zeroer._meta is not None
-    seg_addrs, seg_block_strides, seg_page_sizes, _, _, n_segs = zeroer._meta
 
-    # g1.big and g2.huge overlay at offset 0 -> one segment with g2's wider
-    # span; g1.small keeps its own segment.
-    assert n_segs == 2
     pages = {n: s.page_size_bytes for n, s in (g1_specs | g2_specs).items()}
-    by_offset = {
-        a - buf_ptr: p * 4 for a, p in zip(seg_addrs.tolist(), seg_page_sizes.tolist())
-    }
-    assert by_offset[0] == max(pages["g1.big"], pages["g2.huge"])
-    assert by_offset[pages["g1.big"]] == pages["g1.small"]
     packed_block_stride = max(sum(pages[n] for n in g) for g in (g1_specs, g2_specs))
-    assert (seg_block_strides * 4 == packed_block_stride).all()
+    expected = [
+        {0: pages["g1.big"], pages["g1.big"]: pages["g1.small"]},
+        {0: pages["g2.huge"]},
+    ]
+    for meta, expected_pages in zip(zeroer._meta, expected, strict=True):
+        assert meta is not None
+        seg_addrs, seg_block_strides, seg_page_sizes, _, _, n_segs = meta
+        assert n_segs == len(expected_pages)
+        by_offset = {
+            a - buf_ptr: p * 4
+            for a, p in zip(seg_addrs.tolist(), seg_page_sizes.tolist())
+        }
+        assert by_offset == expected_pages
+        assert (seg_block_strides * 4 == packed_block_stride).all()

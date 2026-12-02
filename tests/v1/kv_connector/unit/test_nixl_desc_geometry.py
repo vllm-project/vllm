@@ -55,6 +55,7 @@ from vllm.v1.attention.backends.mla.indexer import (
 )
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.attention.backends.triton_attn import TritonAttentionBackend
+from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
     FullAttentionManager,
@@ -449,7 +450,6 @@ def test_packed_mla_rejects_unequal_block_sizes_before_peer_registration(
         producer.add_remote_agent(metadata)
     assert not producer.nixl_wrapper.dlists  # No desc list was prepared.
     assert producer.source_ranks == {}
-    assert "remote" not in producer.dst_num_blocks
     with pytest.raises(KeyError):
         producer.transfer_topo.get_engine_info("remote")
 
@@ -532,19 +532,16 @@ def _register_overlaid_mla_worker(
     worker._is_csa_linear = False
     worker.vllm_config = MagicMock()
     worker.backend_name = "FLASHMLA"
-    worker.num_blocks = num_blocks
     worker.nixl_memory_type = "VRAM"
     worker.nixl_backends = None
     worker.nixl_wrapper = _RecordingNixl()
     worker._has_agent = True
     worker._registered_descs = []
-    worker.dst_num_blocks = {}
     worker._remote_stages = {}
     worker.kv_caches_base_addr = defaultdict(dict)
     worker.kv_cache_layout = "LBNHC"
     worker.host_buffer_kv_cache_layout = "LBNHC"
     worker._physical_blocks_per_logical_kv_block = 1
-    worker._logical_num_blocks = num_blocks
     worker.region_mem_types = []
     worker.region_group_ids = []
     worker._mixed_mem_types = False
@@ -902,7 +899,7 @@ def test_nixl_keeps_packed_sparse_mla_manager_block(indexer_backend, tokens_per_
         for name, b in backends.items()
     }
     worker = object.__new__(bw.NixlBaseConnectorWorker)
-    worker.block_size, worker.num_blocks, worker.attn_backends = 1152, 2, []
+    worker.block_size, worker.attn_backends = 1152, []
     worker._physical_blocks_per_logical_kv_block = 1
     worker.vllm_config = SimpleNamespace(
         cache_config=SimpleNamespace(
@@ -1070,7 +1067,7 @@ def test_token_major_kernel_rows_split_into_transfer_blocks(
     spec = layer.spec if isinstance(layer, KVCacheLayerConfig) else layer
     page = spec.real_page_size_bytes // split
     assert worker.block_size == transfer_block_size
-    assert worker.num_blocks == caches[0].shape[0] == 3 * split
+    assert set(worker.region_num_blocks) == {caches[0].shape[0]} == {3 * split}
     assert set(worker.block_len_per_layer) == {page}
     assert set(worker.block_stride_per_layer) == {page}
 
@@ -1355,7 +1352,6 @@ def _make_remote_meta(
         agent_metadata=b"remote-agent-meta",
         device_id=0,
         kv_caches_base_addr=base_addrs,
-        num_blocks=remote_num_logical * remote_ppl,
         block_lens=block_lens,
         # Non-interleaved remote: consecutive blocks abut, so stride == page length.
         block_strides=list(block_lens),
@@ -1660,7 +1656,7 @@ def _run_hetero_case(
     # The local page is split into sub-descs of one transfer unit each.
     mla_page = local_unified // worker._physical_blocks_per_logical_kv_block
     desc_page = mla_page * unit // kernel
-    meta_r_num_blocks_bytes = (meta_r.num_blocks // remote_ppl) * remote_unified
+    meta_r_num_blocks_bytes = max(2 * n_remote + 4, 8) * remote_unified
     covered_tokens = set()
     for _op, lh, lids, rh, rids in nixl.xfers:
         larr, rarr = nixl.dlists[lh], nixl.dlists[rh]
@@ -2732,16 +2728,21 @@ def test_real_model_layout_pull_copies_every_page(model, p_layout, d_layout):
     p = _real_model_worker("P", p_config, p_kv_config, p_caches)
     d = _real_model_worker("D", d_config, d_kv_config, d_caches)
 
-    # Block ids run up from 1 on P and down from the last block on D.
+    # Each side's block pool hands out its ids; D takes its groups' blocks in
+    # the opposite order, so the two sides' ids differ.
     groups = d_kv_config.transfer_groups
-    p_ids: list[list[int]] = []
-    d_ids: list[list[int]] = []
-    for g in groups:
-        n = _blocks_per_request(g)
-        p_ids.append([1 + sum(map(len, p_ids)) + k for k in range(n)])
-        d_ids.append(
-            [d_kv_config.num_blocks - 1 - sum(map(len, d_ids)) - k for k in range(n)]
-        )
+
+    def allocate(kv_config, order):
+        pool = BlockPool(kv_config.num_blocks, False, kv_config.hash_block_size or 1)
+        side_groups = kv_config.transfer_groups
+        ids: list[list[int]] = [[] for _ in side_groups]
+        for i in order:
+            n = _blocks_per_request(side_groups[i])
+            ids[i] = [b.block_id for b in pool.get_new_blocks(n, side_groups[i])[:n]]
+        return ids
+
+    p_ids = allocate(p_kv_config, range(len(groups)))
+    d_ids = allocate(d_kv_config, reversed(range(len(groups))))
     for g, ids in zip(groups, p_ids):
         for layer in g.layer_names:
             for pos, block in enumerate(ids):

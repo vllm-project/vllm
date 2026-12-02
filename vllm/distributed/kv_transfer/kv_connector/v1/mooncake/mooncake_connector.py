@@ -2558,9 +2558,7 @@ class MooncakeConnectorWorker:
         packed_storage_to_region: dict[int, int] = {}
         packed_view_to_region: dict[tuple[int, int, int], int] = {}
         collapsed_views = 0
-        num_blocks = (
-            self.kv_cache_config.num_blocks * self._physical_blocks_per_logical_kv_block
-        )
+        num_blocks_per_group = self.kv_cache_config.num_blocks_per_group()
         skip_host = self.kv_cache_config.hisparse_shared_host_pool and (
             self.tp_rank != get_hisparse_host_leader_rank(self.vllm_config)
         )
@@ -2587,7 +2585,14 @@ class MooncakeConnectorWorker:
                 kv_data_lens.append(storage.nbytes())
 
             is_mla_region = isinstance(layer_spec, MLAAttentionSpec)
-            tensor_blocks = cache.shape[0] if cache.ndim > 1 else num_blocks
+            tensor_blocks = (
+                cache.shape[0]
+                if cache.ndim > 1
+                else num_blocks_per_group[
+                    self.kv_cache_config.transfer_group_ids[group_index]
+                ]
+                * self._physical_blocks_per_logical_kv_block
+            )
             if cache.ndim == 1:
                 # A flat buffer is block-major only when it is an integral run
                 # of this layer's pages. NIXL uses the same remainder check.

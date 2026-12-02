@@ -20,7 +20,15 @@ import pytest
 import torch
 
 from tests.v1.attention.utils import dense_kv_cache_views
-from tests.v1.core.utils import create_requests, create_scheduler, mock_kv
+from tests.v1.core.utils import (
+    create_requests,
+    create_scheduler,
+    get_kv_cache_configs,
+    mock_kv,
+    new_kv_cache_layer,
+    new_kv_cache_spec,
+    new_sliding_window_layer,
+)
 from tests.v1.kv_connector.unit.offloading_connector.utils import (
     circular_buffer_layer,
     make_kv_cache_group,
@@ -29,6 +37,7 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
     sliding_window_layer,
 )
 from tests.v1.kv_connector.unit.utils import create_model_runner_output, gdn_spec
+from vllm.config import ModelConfig, VllmConfig
 from vllm.distributed import mooncake_store
 from vllm.distributed.kv_events import KVEventAggregator
 from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
@@ -5832,6 +5841,42 @@ def test_tp_shared_registration_follows_cache_group_layer_order():
         second.data_ptr(),
         first.data_ptr(),
     ]
+
+
+def test_registration_uses_each_group_block_count():
+    vllm_config = VllmConfig(model_config=ModelConfig(max_model_len=16))
+    vllm_config.cache_config.kv_cache_layout = "LBNHC"
+    vllm_config.cache_config.prefix_cache_retention_interval = None
+    specs = {f"full.{i}": new_kv_cache_layer() for i in range(2)}
+    specs |= {f"sw.{i}": new_sliding_window_layer() for i in range(4)}
+    page = new_kv_cache_spec().page_size_bytes
+    config = get_kv_cache_configs(vllm_config, [specs], [page * 6 * 32])[0]
+    num_blocks = config.num_blocks_per_group()
+    assert num_blocks[0] != num_blocks[1]
+    worker = _make_bare_worker()
+    worker._kv_cache_config = config
+    worker._kv_cache_groups = list(config.kv_cache_groups)
+    worker.token_dbs = [
+        ChunkedTokenDatabase(
+            KeyMetadata("test-model", 0, 0, 0, (0, 6), group_id=group_id),
+            chunk_size=16,
+            hash_block_size=16,
+        )
+        for group_id in range(2)
+    ]
+    caches = {
+        name: torch.zeros((num_blocks[group_id], page), dtype=torch.uint8)
+        for group_id, group in enumerate(config.kv_cache_groups)
+        for name in group.layer_names
+    }
+
+    _register_with_mocked_threads(worker, caches)
+
+    # Each group addresses its own blocks: one page per block id.
+    for db in worker.token_dbs:
+        layout = db.store_layout
+        assert isinstance(layout, RankLocalStoreLayout)
+        assert layout.block_stride == [page] * len(layout.kv_caches_base_addr)
 
 
 def test_start_load_kv_queues_async_load():

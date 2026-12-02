@@ -25,6 +25,7 @@ from vllm.config import VllmConfig
 from vllm.logger import init_logger
 from vllm.multimodal.utils import get_mm_features_in_window
 from vllm.utils.hashing import xxhash, xxhash_cbor
+from vllm.utils.math_utils import cdiv
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroup,
@@ -162,7 +163,7 @@ class KVCacheBlock:
 
     # Block ID, ranging from 0 to num_gpu_blocks - 1.
     block_id: int
-    # Reference count.
+    # Reference count. A slab's first block counts for all the slab's blocks.
     ref_cnt: int = 0
     # Deferred frees may contain blocks from multiple pools. Weak to avoid ref cycles.
     pool: "weakref.ref[BlockPool] | None" = field(
@@ -182,6 +183,14 @@ class KVCacheBlock:
 
     # Whether the block is a null block that should never be cached.
     is_null: bool = False
+
+    # Position in its pool. It is the block ID unless the block's slab holds
+    # several blocks, whose IDs the group that holds the slab numbers.
+    index: int = field(default=-1, kw_only=True)
+
+    def __post_init__(self) -> None:
+        if self.index < 0:
+            self.index = self.block_id
 
     def set_block_hash(
         self,
@@ -243,6 +252,7 @@ def trim_null_head(blocks: _BlockSeq) -> _BlockSeq:
 class KVCacheBlockCopy(NamedTuple):
     src_block_id: int
     dst_block_id: int
+    kv_cache_group_id: int = 0
 
 
 class FreeKVCacheBlockQueue:
@@ -1148,8 +1158,8 @@ def get_max_concurrency_for_kv_cache_config(
 ) -> float:
     """Get the maximum concurrency for the given KV cache configuration.
 
-    A request at max_model_len consumes whole blocks from each group's block
-    table, and all device groups draw those block ids from one shared pool, so
+    A request at max_model_len consumes whole slabs for each group's block
+    table, and all device groups draw those slabs from one shared pool, so
     the per-request total is the sum over groups.
 
     Host groups use a separate pool; the smaller concurrency limit applies.
@@ -1157,7 +1167,9 @@ def get_max_concurrency_for_kv_cache_config(
     num_blocks_per_request = 0
     host_blocks_per_request = 0
     for group in kv_cache_config.kv_cache_groups:
-        required = group.max_allocated_blocks_per_request(vllm_config)
+        required = cdiv(
+            group.max_allocated_blocks_per_request(vllm_config), group.blocks_per_slab
+        )
         if group.host_resident:
             host_blocks_per_request += required
         else:

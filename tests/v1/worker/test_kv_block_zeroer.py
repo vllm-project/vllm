@@ -39,10 +39,10 @@ def test_attention_blocks_are_zeroed():
         static_forward_context={
             layer_name: SimpleNamespace(kv_cache=storage),
         },
-        num_blocks=4,
+        num_blocks=[4],
     )
 
-    zeroer.zero_block_ids([1])
+    zeroer.zero_block_ids(([1],))
     torch.accelerator.synchronize()
 
     expected = torch.ones_like(storage)
@@ -87,10 +87,10 @@ def test_layers_in_one_group_may_use_different_kernel_pages_per_block():
             "wide": SimpleNamespace(kv_cache=wide),
             "narrow": SimpleNamespace(kv_cache=narrow),
         },
-        num_blocks=num_blocks,
+        num_blocks=[num_blocks],
     )
 
-    zeroer.zero_block_ids([num_blocks - 1])
+    zeroer.zero_block_ids(([num_blocks - 1],))
     torch.accelerator.synchronize()
 
     expected_wide = torch.ones_like(wide)
@@ -116,14 +116,16 @@ def test_block_ids_are_not_overwritten_while_copy_is_in_flight():
     # in-flight copy behavior without constructing model attention groups.
     zeroer = KVBlockZeroer.__new__(KVBlockZeroer)
     zeroer.device = device
-    zeroer._meta = (
-        torch.tensor([storage.data_ptr()], dtype=torch.uint64, device=device),
-        torch.tensor([page_size_el], dtype=torch.int64, device=device),
-        torch.tensor([page_size_el], dtype=torch.int64, device=device),
-        page_size_el // page_size_el,  # max_chunks = 1
-        page_size_el,  # blk_size
-        1,  # n_segs
-    )
+    zeroer._meta = [
+        (
+            torch.tensor([storage.data_ptr()], dtype=torch.uint64, device=device),
+            torch.tensor([page_size_el], dtype=torch.int64, device=device),
+            torch.tensor([page_size_el], dtype=torch.int64, device=device),
+            page_size_el // page_size_el,  # max_chunks = 1
+            page_size_el,  # blk_size
+            1,  # n_segs
+        )
+    ]
 
     stream = torch.Stream(device)
     with stream:
@@ -132,8 +134,8 @@ def test_block_ids_are_not_overwritten_while_copy_is_in_flight():
         # first copy is not corrupted before it runs.
         if current_platform.is_cuda_alike():
             torch.cuda._sleep(10_000_000)
-        zeroer.zero_block_ids([1])
-        zeroer.zero_block_ids([2])
+        zeroer.zero_block_ids(([1],))
+        zeroer.zero_block_ids(([2],))
     stream.synchronize()
 
     assert torch.all(storage[0] == 1)
@@ -164,22 +166,24 @@ def test_non_uniform_page_sizes():
 
     blk_size = min(1 << (max_ps - 1).bit_length(), 1024)
 
-    zeroer._meta = (
-        torch.tensor(
-            [storage_a.data_ptr(), storage_b.data_ptr()],
-            dtype=torch.uint64,
-            device=device,
-        ),
-        torch.tensor(seg_page_sizes, dtype=torch.int64, device=device),
-        torch.tensor(seg_page_sizes, dtype=torch.int64, device=device),
-        (max_ps + blk_size - 1) // blk_size,
-        blk_size,
-        2,
-    )
+    zeroer._meta = [
+        (
+            torch.tensor(
+                [storage_a.data_ptr(), storage_b.data_ptr()],
+                dtype=torch.uint64,
+                device=device,
+            ),
+            torch.tensor(seg_page_sizes, dtype=torch.int64, device=device),
+            torch.tensor(seg_page_sizes, dtype=torch.int64, device=device),
+            (max_ps + blk_size - 1) // blk_size,
+            blk_size,
+            2,
+        )
+    ]
 
     stream = torch.Stream(device)
     with stream:
-        zeroer.zero_block_ids([1, 2])
+        zeroer.zero_block_ids(([1, 2],))
     stream.synchronize()
 
     for storage in (storage_a, storage_b):
@@ -206,20 +210,22 @@ def test_packed_segment_zeros_only_its_last_block_page():
 
     zeroer = KVBlockZeroer.__new__(KVBlockZeroer)
     zeroer.device = device
-    zeroer._meta = (
-        torch.tensor(
-            [backing.data_ptr() + page_offset_el * backing.element_size()],
-            dtype=torch.uint64,
-            device=device,
-        ),
-        torch.tensor([block_stride_el], dtype=torch.int64, device=device),
-        torch.tensor([page_size_el], dtype=torch.int64, device=device),
-        1,
-        page_size_el,
-        1,
-    )
+    zeroer._meta = [
+        (
+            torch.tensor(
+                [backing.data_ptr() + page_offset_el * backing.element_size()],
+                dtype=torch.uint64,
+                device=device,
+            ),
+            torch.tensor([block_stride_el], dtype=torch.int64, device=device),
+            torch.tensor([page_size_el], dtype=torch.int64, device=device),
+            1,
+            page_size_el,
+            1,
+        )
+    ]
 
-    zeroer.zero_block_ids([num_blocks - 1])
+    zeroer.zero_block_ids(([num_blocks - 1],))
     torch.accelerator.synchronize()
 
     expected = torch.ones_like(backing)
@@ -245,20 +251,17 @@ def test_large_dsv4_launch_geometry(monkeypatch):
     }
     zeroer = KVBlockZeroer(
         device,
-        attn_groups_iter=[
-            AttentionGroup(None, [name], spec, group_id)
-            for group_id, name in enumerate(layer_names)
-        ],
-        kernel_block_sizes=[1] * n_segs,
+        attn_groups_iter=[AttentionGroup(None, layer_names, spec, 0)],
+        kernel_block_sizes=[1],
         static_forward_context={
             name: SimpleNamespace(kv_cache=storage)
             for name, storage in storages.items()
         },
-        num_blocks=1,
+        num_blocks=[1],
     )
 
-    assert zeroer._meta is not None
-    _, _, seg_page_sizes, max_chunks, blk_size, n_segs = zeroer._meta
+    assert zeroer._meta[0] is not None
+    _, _, seg_page_sizes, max_chunks, blk_size, n_segs = zeroer._meta[0]
     assert seg_page_sizes.tolist() == page_sizes
     assert (max_chunks, blk_size, n_segs) == (10, 1024, 181)
 
@@ -276,7 +279,7 @@ def test_large_dsv4_launch_geometry(monkeypatch):
         lambda values, **kwargs: torch.tensor(values, dtype=torch.int64),
     )
 
-    zeroer.zero_block_ids(list(range(n_blocks)))
+    zeroer.zero_block_ids((list(range(n_blocks)),))
 
     old_max_chunks = max(page_sizes) // 4
     assert math.prod((n_blocks, n_segs, old_max_chunks)) > 2**31 - 1
@@ -300,14 +303,18 @@ def test_warmup_compiles_for_all_block_counts():
 
     zeroer = KVBlockZeroer.__new__(KVBlockZeroer)
     zeroer.device = device
-    zeroer._meta = (
-        torch.tensor([storage.data_ptr()], dtype=torch.uint64, device=device),
-        torch.tensor([page_size_el], dtype=torch.int64, device=device),
-        torch.tensor([page_size_el], dtype=torch.int64, device=device),
-        1,  # max_chunks
-        page_size_el,  # blk_size
-        1,  # n_segs
-    )
+    zeroer._meta = [
+        (
+            torch.tensor([storage.data_ptr()], dtype=torch.uint64, device=device),
+            torch.tensor([page_size_el], dtype=torch.int64, device=device),
+            torch.tensor([page_size_el], dtype=torch.int64, device=device),
+            1,  # max_chunks
+            page_size_el,  # blk_size
+            1,  # n_segs
+        )
+    ]
+
+    zeroer.num_blocks = [num_blocks]
 
     def compiled_variants() -> set:
         return {
@@ -322,7 +329,7 @@ def test_warmup_compiles_for_all_block_counts():
     assert warmed
 
     for n_blocks in (1, 2, 3, 16, 32):
-        zeroer.zero_block_ids(list(range(n_blocks)))
+        zeroer.zero_block_ids((list(range(n_blocks)),))
     torch.accelerator.synchronize()
 
     assert compiled_variants() == warmed
@@ -340,15 +347,18 @@ def test_warmup_respects_available_block_count():
 
     zeroer = KVBlockZeroer.__new__(KVBlockZeroer)
     zeroer.device = device
-    zeroer._meta = (
-        torch.tensor([storage.data_ptr()], dtype=torch.uint64, device=device),
-        torch.tensor([page_size_el], dtype=torch.int64, device=device),
-        torch.tensor([page_size_el], dtype=torch.int64, device=device),
-        1,
-        page_size_el,
-        1,
-    )
+    zeroer._meta = [
+        (
+            torch.tensor([storage.data_ptr()], dtype=torch.uint64, device=device),
+            torch.tensor([page_size_el], dtype=torch.int64, device=device),
+            torch.tensor([page_size_el], dtype=torch.int64, device=device),
+            1,
+            page_size_el,
+            1,
+        )
+    ]
 
+    zeroer.num_blocks = [0]
     zeroer.warmup(0)
     torch.accelerator.synchronize()
 
@@ -387,9 +397,9 @@ def test_zeroes_exactly_one_block_per_layer(layout: KVCacheLayout):
         attn_groups_iter=iter(groups),
         kernel_block_sizes=[spec.block_size],
         static_forward_context=ctx,
-        num_blocks=num_blocks,
+        num_blocks=[num_blocks],
     )
-    zeroer.zero_block_ids([2])
+    zeroer.zero_block_ids(([2],))
     torch.accelerator.synchronize()
 
     for view in views:

@@ -77,13 +77,14 @@ KV_CACHE_WARMUP_RESERVE_FRACTION = 0.1
 class ExtensibleKVCache:
     """Growable backing allocation for the KV cache.
 
-    Reserves address space for `kv_cache_config.num_blocks` and commits a
-    prefix of blocks on demand. Blocks keep fixed offsets, so views over the
-    reservation and captured CUDA graphs stay valid as more are committed. The
-    allocation splits into segments holding num_blocks blocks each: one per
-    layer for block-compact layer-outermost layouts (sized by that layer's
-    block stride, possibly padded apart by `pad_kv_cache_segments`), one
-    overall for block-outermost. Host-resident tensors live outside it.
+    Reserves address space for `kv_cache_config.num_blocks` slabs (the
+    "blocks" counted here) and commits a prefix of them on demand. Slabs keep
+    fixed offsets, so views over the reservation and captured CUDA graphs stay
+    valid as more are committed. The allocation splits into segments holding
+    num_blocks slabs each: one per layer for block-compact layer-outermost
+    layouts (sized by that layer's slab stride, possibly padded apart by
+    `pad_kv_cache_segments`), one overall for block-outermost. Host-resident
+    tensors live outside it.
     """
 
     def __init__(
@@ -135,17 +136,17 @@ class ExtensibleKVCache:
     def _segments(
         self, tensors: list[KVCacheTensor], layout: KVCacheLayout
     ) -> tuple[list[int], list[int]]:
-        """Segment offsets and block strides covering the allocation.
+        """Segment offsets and slab strides covering the allocation.
 
-        Block-compact layer-outermost layouts give each layer a num_blocks-block
+        Block-compact layer-outermost layouts give each layer a num_blocks-slab
         region, which may be padded apart. Otherwise the segments are implied by
-        the one block stride.
+        the one slab stride.
         """
         if not layout.is_block_compact or layout.is_block_outermost:
-            block_strides = {tensor.block_stride for tensor in tensors}
+            block_strides = {t.blocks_per_slab * t.block_stride for t in tensors}
             if len(block_strides) != 1:
                 raise ValueError(
-                    "KV cache tensors with different block strides need a "
+                    "KV cache tensors with different slab strides need a "
                     "block-compact layer-outermost layout for the extensible KV "
                     "cache."
                 )
@@ -164,11 +165,11 @@ class ExtensibleKVCache:
         for tensor in tensors:
             for layer_idx in range(len(tensor.layers)):
                 offset = tensor.offset + layer_idx * tensor.layer_stride
-                stride = segments.setdefault(offset, tensor.block_stride)
-                if stride != tensor.block_stride:
+                slab_stride = tensor.blocks_per_slab * tensor.block_stride
+                if segments.setdefault(offset, slab_stride) != slab_stride:
                     raise ValueError(
                         f"KV cache tensors alias offset {offset} with different "
-                        "block strides."
+                        "slab strides."
                     )
         offsets = sorted(segments)
         strides = [segments[offset] for offset in offsets]
@@ -258,7 +259,7 @@ class ExtensibleKVCache:
                 (view,) = create_kv_cache_views(
                     self.buffer.segment_view(segment),
                     spec,
-                    kv_cache_config.num_blocks,
+                    kv_cache_config.num_blocks_of(tensor),
                     layout,
                     replace(tensor, layers=[layer_name], offset=offset),
                     kernel_block_size=kernel_block_size,
@@ -355,11 +356,12 @@ class ExtensibleKVCache:
                     # The layer keeps the whole reservation as its storage.
                     offset = start
                 committed.append(
-                    KVCacheTensor(
-                        size=size,
+                    replace(
+                        tensor,
                         layers=[layer_name],
-                        layer_stride=num_blocks * tensor.block_stride,
-                        block_stride=tensor.block_stride,
+                        layer_stride=num_blocks
+                        * tensor.blocks_per_slab
+                        * tensor.block_stride,
                         offset=offset,
                     )
                 )
@@ -453,7 +455,10 @@ def pad_kv_cache_segments(
         return kv_cache_config
     num_blocks = kv_cache_config.num_blocks
     tensors = kv_cache_config.kv_cache_tensors
-    assert all(t.layer_stride == num_blocks * t.block_stride for t in tensors)
+    assert all(
+        t.layer_stride == num_blocks * t.blocks_per_slab * t.block_stride
+        for t in tensors
+    )
     # Cache groups alias each other's layer regions.
     regions = {
         tensor.offset + layer_idx * tensor.layer_stride: tensor.layer_stride
@@ -586,11 +591,6 @@ def extend_kv_cache(
             runner.vllm_config,
             attn_groups,
         )
-        runner.kv_caches = [
-            cache
-            for cache in runner.kv_caches_by_layer.values()
-            if cache.device == runner.device
-        ]
     runner.kv_connector = get_kv_connector(
         runner.vllm_config, runner.kv_caches_by_layer
     )

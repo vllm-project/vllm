@@ -5,27 +5,14 @@
 from types import SimpleNamespace
 
 import pytest
-import torch
 
 from vllm.config.attention import AttentionConfig, HiSparseConfig
-from vllm.model_executor.layers.attention.attention import (
-    Attention,
-    _largest_kernel_block_within,
-)
+from vllm.model_executor.layers.attention.attention import _largest_kernel_block_within
 from vllm.v1.attention.backend import AttentionType, MultipleOf
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.attention.selector import get_attn_spec_kind
-from vllm.v1.core.kv_cache_planning import unify_kv_cache_spec_page_size
-from vllm.v1.core.single_type_kv_cache_manager import (
-    FullAttentionManager,
-    SlidingWindowManager,
-)
 from vllm.v1.hisparse.runtime import ResolvedHiSparseConfig
-from vllm.v1.kv_cache_interface import (
-    AttentionSpec,
-    KVCacheSpecKind,
-    get_kv_quant_mode,
-)
+from vllm.v1.kv_cache_interface import KVCacheSpecKind
 
 
 @pytest.mark.parametrize(
@@ -70,64 +57,6 @@ def test_largest_kernel_block_within_divisor_of(supported_sizes, divisor_of, exp
         Backend, per_token, per_token * divisor_of, divisor_of, divisor_of=divisor_of
     )
     assert got == expected
-
-
-@pytest.mark.parametrize("primary_block_size", [1648, 1536])
-@pytest.mark.parametrize("skip_page_size_padded", [None, 16384])
-def test_sliding_window_spec_unifies_without_padding(
-    primary_block_size, skip_page_size_padded
-):
-    # A SW draft layer next to a hybrid primary block, on a backend limited to
-    # small kernel blocks (FlashInfer on sm_120). Target skip_page_size_padded
-    # (16 KiB < draft's 16 * 2 KiB = 32 KiB minimum block) must not be
-    # inherited by the draft layer.
-    backend = SimpleNamespace(
-        is_mla=lambda: False,
-        customize_spec=lambda spec: spec,
-        get_supported_kernel_block_sizes=lambda kv_cache_spec=None: [16, 32, 64],
-        get_supported_kernel_block_sizes_for_layers=lambda *_: [16, 32, 64],
-    )
-    layer = SimpleNamespace(
-        attn_type=AttentionType.DECODER,
-        kv_cache_dtype="fp8",
-        kv_cache_torch_dtype=torch.float8_e4m3fn,
-        sliding_window=2048,
-        attn_backend=backend,
-        num_kv_heads=8,
-        head_size=128,
-        head_size_v=128,
-        layer_name="layer.0",
-        is_draft_layer=True,
-    )
-    vllm_config = SimpleNamespace(
-        cache_config=SimpleNamespace(
-            block_size=primary_block_size,
-            skip_page_size_padded=skip_page_size_padded,
-        ),
-        speculative_config=None,
-    )
-    sw_config = Attention.get_kv_cache_config(layer, vllm_config)
-    assert sw_config is not None
-    assert sw_config.manager_cls is SlidingWindowManager
-    assert isinstance(sw_config.spec, AttentionSpec)
-    assert sw_config.spec.page_size_padded is None
-    assert primary_block_size % sw_config.spec.block_size == 0
-
-    primary_spec = AttentionSpec(
-        block_size=primary_block_size,
-        num_kv_heads=4,
-        head_size=256,
-        dtype=torch.float8_e4m3fn,
-        kv_quant_mode=get_kv_quant_mode("fp8"),
-    )
-    unified = unify_kv_cache_spec_page_size(
-        {"sw": sw_config, "full": FullAttentionManager.layer_config(primary_spec)}
-    )
-    assert unified["sw"].manager_cls is SlidingWindowManager
-    unified_sw = unified["sw"].spec
-    assert isinstance(unified_sw, AttentionSpec)
-    assert unified_sw.block_size == primary_block_size
-    assert unified_sw.page_size_padded is None
 
 
 @pytest.mark.parametrize(

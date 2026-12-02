@@ -51,6 +51,7 @@ from vllm.v1.worker.utils import (
     bind_kv_cache_to_layers,
     clear_layer_kv_caches,
     copy_kv_cache_blocks_inplace,
+    copy_kv_cache_group_blocks,
     request_memory,
 )
 
@@ -1581,8 +1582,7 @@ def test_bind_and_copy_replayssm_cache_by_group(monkeypatch, layout):
     assert kv_config.num_blocks == 4
     pages = allocate_kv_cache(kv_config, torch.device("cpu"), layout)
     pages = {name: pages[name] for name in reversed(names)}
-    runner_pages: list[torch.Tensor] = []
-    bind_kv_cache(pages, ctx, runner_pages)
+    bind_kv_cache(pages, ctx, [])
     # ROCm rounds the shared allocation up to a 4 KiB RDMA page.
     expected_storage_size = 4096 if current_platform.is_rocm() else 4 * 256
     assert pages[names[0]].untyped_storage().nbytes() == expected_storage_size
@@ -1601,7 +1601,9 @@ def test_bind_and_copy_replayssm_cache_by_group(monkeypatch, layout):
     # The ring trackers are the last page state, so a plain page copy moves them.
     mixers[0].kv_cache[-1][1] = torch.tensor([7, 8], dtype=torch.int32)
     before = {name: page.clone() for name, page in pages.items()}
-    copy_kv_cache_blocks_inplace(runner_pages, 4, [KVCacheBlockCopy(1, 3)])
+    copy_kv_cache_group_blocks(
+        kv_config, pages, torch.device("cpu"), [KVCacheBlockCopy(1, 3, 0)]
+    )
     for name, page in pages.items():
         assert torch.equal(page[3], before[name][1])
         assert torch.equal(page[:3], before[name][:3])
@@ -1638,6 +1640,31 @@ def test_triton_replayssm_plans_in_first_layer_of_each_group():
     assign_replayssm_decode_planners(config, ctx)
 
     assert [m._plans_replayssm_decode for m in mixers] == [True, True, False]
+
+
+def test_block_copy_of_one_group_leaves_other_groups_untouched():
+    names = ["layers.0.mixer", "layers.1.mixer"]
+    spec = MambaSpec(block_size=16, shapes=((128,),), dtypes=(torch.int8,))
+    config = KVCacheConfig(
+        num_blocks=4,
+        kv_cache_tensors=[],
+        kv_cache_groups=[new_kv_cache_group([name], spec) for name in names],
+    )
+    pages = {name: torch.zeros((4, 1, 1, 128), dtype=torch.int8) for name in names}
+    for value, page in enumerate(pages.values(), start=1):
+        page[1] = value
+    before = {name: page.clone() for name, page in pages.items()}
+
+    copy_kv_cache_group_blocks(
+        config,
+        pages,
+        torch.device("cpu"),
+        [KVCacheBlockCopy(1, 3, kv_cache_group_id=1)],
+    )
+
+    assert torch.equal(pages[names[0]], before[names[0]])
+    assert torch.equal(pages[names[1]][3], before[names[1]][1])
+    assert torch.equal(pages[names[1]][:3], before[names[1]][:3])
 
 
 def test_bind_kv_cache(default_vllm_config):

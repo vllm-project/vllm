@@ -98,9 +98,7 @@ from vllm.models.common.ops.sequence_parallel import (
     sp_reduce_scatter,
     sp_shard,
 )
-from vllm.models.kimi_k3.common.dsa_cache import packed_dsa_block_size
 from vllm.models.kimi_k3.nvidia.dsa import KimiK3DSAAttention
-from vllm.models.kimi_k3.nvidia.gqa_draft import GQADraftKVCacheGrouping
 from vllm.models.kimi_k3.nvidia.kda import KimiK3DeltaAttention
 from vllm.models.kimi_k3.nvidia.latent_moe_runner import (
     LatentMoERunner,
@@ -1764,7 +1762,6 @@ class KimiK3ForConditionalGeneration(
     HasInnerState,
     IsHybrid,
     SupportsReplaySSM,
-    GQADraftKVCacheGrouping,
 ):
     """Kimi-K3 model with Kimi-K2.5 vision and KimiLinear text."""
 
@@ -2169,18 +2166,6 @@ class KimiK3ForConditionalGeneration(
     @classmethod
     def get_mamba_state_copy_func(cls):
         return KimiLinearForCausalLM.get_mamba_state_copy_func()
-
-    @classmethod
-    def get_packed_hybrid_block_size(
-        cls,
-        vllm_config: VllmConfig,
-        attn_page_size_1_token: int,
-        mamba_page_size: int,
-        alignment: int,
-    ) -> int | None:
-        return packed_dsa_block_size(
-            vllm_config, attn_page_size_1_token, mamba_page_size, alignment
-        )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
         loader = AutoWeightsLoader(self)
