@@ -3,7 +3,7 @@
 """The prefix token cache: ids equal to a whole encode, reuse across turns."""
 
 import pytest
-from tokenizers import AddedToken, Tokenizer, models, pre_tokenizers
+from tokenizers import AddedToken, Tokenizer, models, normalizers, pre_tokenizers
 from transformers import TokenizersBackend
 
 from vllm.renderers import prefix_token_cache as ptc
@@ -71,3 +71,49 @@ def test_eviction_keeps_ids_exact(monkeypatch):
     for text in _turns(8) + _turns(3):
         assert cache.encode(text) == tok.encode(text, add_special_tokens=False)
     assert cache._tokens <= 2000 or len(cache._entries) == 1
+
+
+def _normalized_tokenizer(normalizer=None, specials=SPECIALS) -> TokenizersBackend:
+    """Added tokens marked normalized, as DeepSeek-V4.1's chat tokens are."""
+    vocab = {chr(c): i for i, c in enumerate(range(32, 127))}
+    bpe = Tokenizer(models.BPE(vocab=vocab, merges=[], unk_token=" "))
+    bpe.pre_tokenizer = pre_tokenizers.Whitespace()
+    if normalizer is not None:
+        bpe.normalizer = normalizer
+    bpe.add_special_tokens(
+        [AddedToken(s, normalized=i % 2 == 0) for i, s in enumerate(specials)]
+    )
+    return TokenizersBackend(tokenizer_object=bpe)
+
+
+@pytest.mark.parametrize(
+    "normalizer", [None, normalizers.Sequence([])], ids=["none", "empty"]
+)
+def test_normalized_added_tokens_under_identity_normalizer(normalizer):
+    tok = _normalized_tokenizer(normalizer)
+    cache = ptc.PrefixTokenCache.maybe_create(tok)
+    assert cache is not None
+    for text in _turns(6):
+        assert cache.encode(text) == tok.encode(text, add_special_tokens=False)
+    assert cache.enabled
+
+
+def test_not_created_for_normalized_tokens_under_a_real_normalizer():
+    tok = _normalized_tokenizer(normalizers.Lowercase())
+    assert ptc.PrefixTokenCache.maybe_create(tok) is None
+
+
+@pytest.mark.parametrize(
+    "specials",
+    [["<x>", "x>y"], ["<x>", "a<x>b"]],
+    ids=["suffix-is-prefix", "inside"],
+)
+def test_not_created_for_overlapping_normalized_tokens(specials):
+    tok = _normalized_tokenizer(specials=specials)
+    assert ptc.PrefixTokenCache.maybe_create(tok) is None
+
+
+def test_overlap_check():
+    assert not ptc._may_overlap(["｜DSML｜", "<think>", "</think>"])
+    assert ptc._may_overlap(["<x>", "x>y"])
+    assert ptc._may_overlap(["<x>", "a<x>b"])
