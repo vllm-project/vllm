@@ -718,8 +718,8 @@ class AiterFlashAttentionMetadataBuilder(
         # the BF16 path are unused. This is a conservative default: if the group
         # also holds layers that keep the BF16 path (e.g. sliding-window layers
         # sharing the group), the whole group keeps the BF16 prefill metadata
-        # and workspace, while its eligible layers' extends still take the FP8
-        # call.
+        # and workspace, and its pure prefills keep the BF16 path, while its
+        # eligible layers' extends still take the FP8 call.
         self.fp8_extend_query = bool(fp8_query) and all(fp8_query)
         self.extend_workspace = (
             None
@@ -838,9 +838,14 @@ class AiterFlashAttentionMetadataBuilder(
             num_extend_tokens,
             num_prefill_tokens,
         ) = split_ret
-        if self.fp8_extend_query and num_prefills > 0:
+        if (
+            self.fp8_extend_query
+            and num_prefills > 0
+            and common_attn_metadata.causal is True
+        ):
             # The FP8 call reads the new tokens from the paged cache, so it
-            # covers pure prefills too.
+            # covers pure prefills too. It is causal, so non-causal prefills
+            # keep the BF16 path.
             num_extends += num_prefills
             num_extend_tokens += num_prefill_tokens
             num_prefills = 0
