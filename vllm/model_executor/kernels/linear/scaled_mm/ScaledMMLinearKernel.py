@@ -40,8 +40,9 @@ class FP8ScaledMMLinearLayerConfig(MMLinearLayerConfig):
     weight_shape: tuple[int, int]
     input_dtype: torch.dtype
     out_dtype: torch.dtype
-    # Other code reads the weight directly, so the kernel must not relayout it.
-    keep_weight_layout: bool = False
+    # The model reads the weight only through the kernel, so the kernel may
+    # shuffle it at load.
+    allow_weight_preshuffle: bool = False
 
 
 _FP8ParamsT = tuple[

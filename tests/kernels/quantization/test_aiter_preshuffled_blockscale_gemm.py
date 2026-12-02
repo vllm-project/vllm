@@ -1,13 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""AiterPreshuffledFp8BlockScaledMMKernel's vLLM side on the GPU: it shuffles
-the weight, quantizes the activation with a column-major scale and runs the
-AITER bpreshuffle GEMM, whose output must match a native torch reference.
+"""AiterPreshuffledFp8BlockScaledMMKernel.
 
-The GEMM itself is covered by AITER's op_tests and by the ck_bpreshuffle rows
-of test_w8a8_block_fp8_aiter_matmul. What only this file covers is the
-QuantFP8 -> AITER group quant -> GEMM scale layout and the weight shuffle, so
-the cases use M > 1 (one row has no layout to get wrong)."""
+Selection: the model must opt in, the plain AITER blockscale GEMM is preferred,
+and the bpreshuffle one only takes shapes whose plain table is less tuned than
+its own. That runs on any ROCm arch with aiter.
+
+On the GPU (gfx950): the kernel shuffles the weight, quantizes the activation
+with a column-major scale and runs the AITER bpreshuffle GEMM, whose output
+must match a native torch reference. The GEMM itself is covered by AITER's
+op_tests and by the ck_bpreshuffle rows of test_w8a8_block_fp8_aiter_matmul.
+What only these tests cover is the QuantFP8 -> AITER group quant -> GEMM scale
+layout and the weight shuffle, so the cases use M > 1 (one row has no layout to
+get wrong)."""
 
 import importlib.util
 
@@ -46,11 +51,13 @@ def _on_gfx950() -> bool:
 
 pytestmark = [
     pytest.mark.skipif(
-        not (_on_gfx950() and importlib.util.find_spec("aiter")),
-        reason="Requires gfx950 + aiter",
+        not (current_platform.is_rocm() and importlib.util.find_spec("aiter")),
+        reason="Requires ROCm + aiter",
     ),
     pytest.mark.usefixtures("default_vllm_config"),
 ]
+
+requires_gfx950 = pytest.mark.skipif(not _on_gfx950(), reason="Requires gfx950")
 
 BLOCK = 128
 # Mean relative error of the bf16 output; the same bound as the CK rows of
@@ -106,6 +113,7 @@ def _rel_diff(out: torch.Tensor, ref: torch.Tensor) -> float:
 
 
 # 576 is a multiple of 16, not of 128; (16384, 1536) is DeepSeek-V4 wq_b at TP4.
+@requires_gfx950
 @pytest.mark.parametrize(("n", "k"), [(576, 7168), (16384, 1536)])
 @pytest.mark.parametrize("m", [33, 4096])
 def test_preshuffled_gemm_matches_reference(m: int, n: int, k: int) -> None:
@@ -126,6 +134,7 @@ def test_preshuffled_gemm_matches_reference(m: int, n: int, k: int) -> None:
     assert _rel_diff(out, _reference(x, w, ws)) < REL_TOL
 
 
+@requires_gfx950
 def test_dequant_reads_preshuffled_weight() -> None:
     # MLA reads kv_b_proj back through get_and_maybe_dequant_weights; for a
     # preshuffled weight it runs the layer on an identity matrix.
@@ -153,3 +162,52 @@ def test_dequant_reads_preshuffled_weight() -> None:
 
     assert out.shape == (n, k)
     assert _rel_diff(out, ref) < REL_TOL
+
+
+@pytest.mark.parametrize(
+    ("plain", "shuffled", "triton", "gfx950", "opted_in", "picks_bpreshuffle"),
+    [
+        (0, 15, False, True, True, True),  # plain table empty: bpreshuffle
+        (6, 15, False, True, True, True),  # plain tuned at a few M only
+        (15, 15, False, True, True, False),  # tie: keep the checkpoint layout
+        (15, 6, False, True, True, False),
+        (15, 0, False, True, True, False),  # bpreshuffle untuned
+        (0, 0, False, True, True, False),
+        (0, 15, True, True, True, False),  # the plain Triton GEMM is tuned
+        (0, 15, False, False, True, False),  # gfx942 / gfx1250: never taken
+        (0, 15, False, True, False, False),  # the model has not opted in
+    ],
+)
+def test_selection_is_opt_in_and_plain_first(
+    monkeypatch: pytest.MonkeyPatch,
+    plain: int,
+    shuffled: int,
+    triton: bool,
+    gfx950: bool,
+    opted_in: bool,
+    picks_bpreshuffle: bool,
+) -> None:
+    def tuned_m_count(n: int, k: int, preshuffled: bool) -> int:
+        return shuffled if preshuffled else plain
+
+    monkeypatch.setattr(
+        rocm_aiter_ops, "blockscale_tuned_m_count", staticmethod(tuned_m_count)
+    )
+    monkeypatch.setattr(
+        rocm_aiter_ops, "is_triton_gemm_w8a8_tuned", lambda n, k: triton
+    )
+    monkeypatch.setattr(rocm_aiter_ops, "is_linear_fp8_enabled", lambda: True)
+    # The kernel is gated to gfx950; CI may run on another arch.
+    monkeypatch.setattr("vllm.platforms.rocm.on_gfx950", lambda: gfx950)
+    config = FP8ScaledMMLinearLayerConfig(
+        weight_quant_key=kFp8Static128BlockSym,
+        activation_quant_key=kFp8Dynamic128Sym,
+        input_dtype=torch.bfloat16,
+        out_dtype=torch.bfloat16,
+        weight_shape=(2048, 4096),
+        allow_weight_preshuffle=opted_in,
+    )
+
+    ok, reason = AiterPreshuffledFp8BlockScaledMMKernel.can_implement(config)
+
+    assert ok is picks_bpreshuffle, reason

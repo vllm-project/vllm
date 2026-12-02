@@ -1019,6 +1019,9 @@ class QuarkConfig(QuantizationConfig):
         if scheme_cls is QuarkOCP_MX:
             kwargs["scale_block_rows"] = scale_block_rows
 
+        if scheme_cls is QuarkW8A8Fp8PerBlock:
+            kwargs["allow_weight_preshuffle"] = self.allow_weight_preshuffle
+
         scheme = scheme_cls(**kwargs)
 
         # Raise error if device does not support the scheme

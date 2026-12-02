@@ -623,8 +623,9 @@ class AiterFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
 class AiterPreshuffledFp8BlockScaledMMKernel(AiterFp8BlockScaledMMKernel):
     """AITER CK FP8 block-scaled GEMM on a (16, 16) pre-shuffled weight.
 
-    A layer whose weight other code reads directly is built with
-    `keep_weight_layout`, so selection gives it the parent kernel.
+    Opt-in: a model sets `QuantizationConfig.allow_weight_preshuffle` once its
+    linears only reach their weight through the kernel, else selection gives
+    the parent kernel.
 
     TODO: fold the parent's gfx1250 Triton preshuffle (`use_bpreshuffle`) into
     this class.
@@ -665,8 +666,8 @@ class AiterPreshuffledFp8BlockScaledMMKernel(AiterFp8BlockScaledMMKernel):
         if not on_gfx950():
             return False, "only enabled on gfx950."
 
-        if config.keep_weight_layout:
-            return False, "the layer's weight is read in the checkpoint layout."
+        if not config.allow_weight_preshuffle:
+            return False, "the model has not opted in to a shuffled weight."
 
         # bpreshuffle GEMM requires aiter fp8 linear to be enabled and an fp8
         # 2D weight. shuffle_weight(layout=(16, 16)) tiles N by 16, and the
