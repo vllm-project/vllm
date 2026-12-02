@@ -294,7 +294,7 @@ impl JsonType {
     }
 
     /// Parse a schema type name, including aliases used by real tool schemas.
-    pub(crate) fn parse(name: &str) -> Option<Self> {
+    fn parse(name: &str) -> Option<Self> {
         let name = name.trim().to_ascii_lowercase();
         Some(match name.as_str() {
             "string" | "str" | "text" | "varchar" | "char" | "enum" => Self::String,

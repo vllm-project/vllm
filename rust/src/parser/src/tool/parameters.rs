@@ -421,7 +421,7 @@ pub(crate) fn convert_integer_text(value: &str) -> Option<Value> {
 
 /// Convert a whole number written as a float (`3.0`) to a JSON integer, since JSON Schema
 /// counts any number with a zero fractional part as an `integer`.
-pub(crate) fn convert_whole_number_text(value: &str) -> Option<Value> {
+fn convert_whole_number_text(value: &str) -> Option<Value> {
     let number = without_digit_separators(value.trim())?.parse::<f64>().ok()?;
     let in_range = number >= i64::MIN as f64 && number < i64::MAX as f64;
     (number.fract() == 0.0 && in_range).then(|| Value::Number(Number::from(number as i64)))
@@ -442,7 +442,7 @@ fn try_convert_number(value: &str) -> Option<Value> {
 }
 
 /// Convert one raw string value to a boolean.
-pub(crate) fn try_convert_boolean(value: &str) -> Option<Value> {
+fn try_convert_boolean(value: &str) -> Option<Value> {
     match value.trim().to_ascii_lowercase().as_str() {
         "true" | "1" => Some(Value::Bool(true)),
         "false" | "0" => Some(Value::Bool(false)),

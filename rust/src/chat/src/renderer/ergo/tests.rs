@@ -427,7 +427,7 @@ fn real_tokenizer_never_encodes_text_to_control_tokens() {
 
 /// The rendered prompt initializes the `ergo` parser, so a default prompt
 /// parses output as reasoning first and a thinking-off prompt as content; the
-/// final message carries reasoning, text, and the schema-typed tool call.
+/// final message carries reasoning, text, and the tool call.
 #[tokio::test]
 async fn rendered_prompt_drives_the_ergo_output_parser() {
     use futures::{StreamExt as _, stream};
@@ -510,7 +510,7 @@ async fn rendered_prompt_drives_the_ergo_output_parser() {
         (
             Some("brown".to_string()),
             "now".to_string(),
-            vec![("f".to_string(), r#"{"x": "1"}"#.to_string())]
+            vec![("f".to_string(), r#"{"x": 1}"#.to_string())]
         )
     );
     assert_eq!(

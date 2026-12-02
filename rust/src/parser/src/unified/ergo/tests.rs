@@ -261,47 +261,6 @@ fn unterminated_call_is_incomplete() {
     ));
 }
 
-/// Arguments are corrected by the tool schema like the Python engine's
-/// `_fix_arg_types`, in every chunking; values that match stay as written.
-#[test]
-fn arguments_follow_the_tool_schema() {
-    let tools = [Tool {
-        name: "f".to_string(),
-        description: None,
-        parameters: json!({
-            "type": "object",
-            "properties": {
-                "s": {"type": "string"},
-                "n": {"type": "integer"},
-                "o": {"type": "object", "properties": {"b": {"type": "boolean"}}},
-            },
-        }),
-        strict: None,
-        defer_loading: None,
-    }];
-    for (payload, arguments) in [
-        (
-            r#"{"name":"f","arguments":{"s":1,"n":"2","o":{"b":"true"},"z":"3"}}"#,
-            r#"{"s": "1", "n": 2, "o": {"b": true}, "z": "3"}"#,
-        ),
-        (
-            r#"{"name":"f","arguments":{"s":"1","n":2}}"#,
-            r#"{"s": "1", "n": 2}"#,
-        ),
-        // Another tool's arguments keep their types.
-        (r#"{"name":"g","arguments":{"s":1}}"#, r#"{"s": 1}"#),
-    ] {
-        let ids = structural(&format!("<ctrl3>{payload}<ctrl4>"));
-        for size in [1, usize::MAX] {
-            let mut parser = ErgoUnifiedParser::new(&tools, Arc::new(tokenizer())).unwrap();
-            parser.initialize(&[C2]).unwrap();
-            let output = stream(&mut parser, &ids, size);
-            let name = if payload.contains(r#""g""#) { "g" } else { "f" };
-            assert_eq!(calls(&output), [call(0, name, arguments)], "{payload}");
-        }
-    }
-}
-
 fn tool(name: &str, strict: Option<bool>) -> Tool {
     Tool {
         name: name.to_string(),

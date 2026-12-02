@@ -22,11 +22,10 @@
 //! `arguments` is not an object) and the streaming one for content after a
 //! call, which non-streaming Python drops.
 
-use std::collections::HashMap;
 use std::sync::LazyLock;
 
 use regex::Regex;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use thiserror_ext::AsReport as _;
 use vllm_tokenizer::{DecodedText, DynTokenizer, TokenAnchor};
 use winnow::stream::Partial;
@@ -42,7 +41,6 @@ use super::{
 use crate::output_grammar::{
     self, BuiltOutputGrammar, OutputGrammarContext, ToolStrictLevel, normalize_tool_choice,
 };
-use crate::tool::fix_arg_types::fix_arg_types;
 use crate::tool::{JsonStyle, Tool, ToolCallDelta};
 use crate::utils::{JsonObjectScanState, JsonStringScanState, take_json_object, take_json_string};
 
@@ -78,8 +76,8 @@ enum ErgoMode {
     /// Inside `<ctrl3>…<ctrl4>`, buffering the JSON payload.
     ToolCall {
         payload: String,
-        /// Index and name of the call once its name has been emitted.
-        call: Option<(usize, String)>,
+        /// Index of the call once its name has been emitted.
+        call: Option<usize>,
     },
 }
 
@@ -90,8 +88,6 @@ pub struct ErgoUnifiedParser {
     /// Every special token ID, for the output grammar.
     special_token_ids: Vec<u32>,
     eos_token_id: Option<u32>,
-    /// Top-level `properties` of each tool's parameters, for argument types.
-    tool_properties: HashMap<String, Map<String, Value>>,
     buffer: DecodedText,
     mode: ErgoMode,
     emitted_tool_count: usize,
@@ -99,7 +95,7 @@ pub struct ErgoUnifiedParser {
 
 impl ErgoUnifiedParser {
     /// Create an Ergo parser.
-    pub fn new(tools: &[Tool], tokenizer: DynTokenizer) -> Result<Self> {
+    pub fn new(_tools: &[Tool], tokenizer: DynTokenizer) -> Result<Self> {
         let special = |token: &str| {
             let id = token_id(tokenizer.as_ref(), token)?;
             if !tokenizer.is_special_id(id) {
@@ -124,20 +120,12 @@ impl ErgoUnifiedParser {
             .filter(|&id| tokenizer.is_special_id(id))
             .collect();
         let eos_token_id = tokenizer.token_to_id(EOS);
-        let tool_properties = tools
-            .iter()
-            .filter_map(|tool| match tool.parameters.get("properties") {
-                Some(Value::Object(properties)) => Some((tool.name.clone(), properties.clone())),
-                _ => None,
-            })
-            .collect();
 
         Ok(Self {
             tokenizer,
             markers,
             special_token_ids,
             eos_token_id,
-            tool_properties,
             buffer: DecodedText::default(),
             mode: ErgoMode::Reasoning,
             emitted_tool_count: 0,
@@ -171,7 +159,7 @@ impl ErgoUnifiedParser {
                 {
                     let index = self.emitted_tool_count;
                     self.emitted_tool_count += 1;
-                    *call = Some((index, name.clone()));
+                    *call = Some(index);
                     output.push_call(ToolCallDelta {
                         tool_index: index,
                         name: Some(name),
@@ -228,28 +216,16 @@ impl ErgoUnifiedParser {
         }
     }
 
-    /// Emit the arguments of a closed call, corrected by the tool's schema
-    /// like the Python engine's `_fix_arg_types`. A payload that never spelled
-    /// a name has no call to complete and is dropped, as the Python engine does.
-    fn close_call(
-        &self,
-        payload: &str,
-        call: Option<(usize, String)>,
-        output: &mut UnifiedParserOutput,
-    ) {
-        let Some((tool_index, name)) = call else {
+    /// Emit the arguments of a closed call. A payload that never spelled a name
+    /// has no call to complete and is dropped, as the Python engine does.
+    fn close_call(&self, payload: &str, call: Option<usize>, output: &mut UnifiedParserOutput) {
+        let Some(tool_index) = call else {
             return;
         };
-        let arguments = call_arguments(payload);
-        let arguments = self
-            .tool_properties
-            .get(&name)
-            .and_then(|properties| fix_arg_types(&arguments, properties))
-            .unwrap_or(arguments);
         output.push_call(ToolCallDelta {
             tool_index,
             name: None,
-            arguments,
+            arguments: call_arguments(payload),
         });
     }
 
