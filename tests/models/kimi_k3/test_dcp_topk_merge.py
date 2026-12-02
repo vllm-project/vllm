@@ -3,8 +3,8 @@
 """Single-GPU tests of the exact one-round DCP decode top-k merge: the packed
 layout, sizing and gating, the construction gate, the host-side call checks
 and the packed-mode contract helper. The merge itself (select, rescue, CUDA
-graphs, late peers) runs over a real DCP group in
-`tests/distributed/test_dcp_topk_merge.py`.
+graphs, late peers, the round-1 mailbox) runs over a real DCP group in
+`tests/models/kimi_k3/test_dcp_topk_merge_dist.py`.
 """
 
 import pytest
@@ -160,6 +160,122 @@ def test_init_fails_closed(monkeypatch):
     assert collectives == [1]
     assert gate.dcp_topk_merge_max_rows(TOPK, 384) == 0
     assert not gate.dcp_topk_merge_fits(1, TOPK, 384)
+
+
+@pytest.mark.parametrize(
+    ("exchange", "producer_only", "interleave", "mailbox"),
+    [
+        ("auto", False, 1, False),  # stock: no multicast memory
+        ("one_round", False, 1, True),
+        ("one_round", True, 1, False),  # a prefill-only instance never decodes
+        ("one_round", False, 64, False),  # no decode step takes the merge
+    ],
+)
+def test_mailbox_only_with_one_round(
+    monkeypatch, exchange, producer_only, interleave, mailbox
+):
+    """The rescue workspace is set up as before; the round-1 multicast
+    mailbox (and its memory) only with sparse_indexer_dcp_topk_exchange=
+    one_round on a decode instance whose interleave stays 1. Its warmup
+    registers the mailbox variants exactly then."""
+    from types import SimpleNamespace
+
+    import vllm.distributed as distributed
+    import vllm.v1.attention.ops.cp_common as cp_common
+    import vllm.v1.attention.ops.dcp as dcp
+    from vllm.models.kimi_k3.nvidia.ops import dcp_topk_merge as gate
+    from vllm.models.kimi_k3.nvidia.ops.dcp_topk_merge import kernels
+
+    kv_transfer = None
+    if producer_only:
+        kv_transfer = SimpleNamespace(
+            is_kv_producer=True, is_kv_consumer=False, is_kv_transfer_instance=True
+        )
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            decode_context_parallel_size=8,
+            prefill_context_parallel_size=1,
+            cp_kv_cache_interleave_size=interleave,
+            use_ubatching=False,
+        ),
+        kernel_config=SimpleNamespace(
+            sparse_indexer_topk_backend="auto",
+            sparse_indexer_dcp_topk_exchange=exchange,
+            enable_jit_warmup=True,
+        ),
+        model_config=SimpleNamespace(max_model_len=262_144),
+        kv_transfer_config=kv_transfer,
+    )
+    calls: dict[str, list] = {"rescue": [], "mailbox": [], "warmup": []}
+
+    def all_reduce(tensor, op=None, group=None):
+        pass  # every rank agrees
+
+    monkeypatch.setattr(gate, "_MERGE_MAX_ROWS", {})
+    monkeypatch.setattr(gate, "_MERGE_INIT", {})
+    monkeypatch.setattr(
+        distributed, "get_dcp_group", lambda: SimpleNamespace(cpu_group=None)
+    )
+    monkeypatch.setattr(dcp, "get_dcp_workspace_max_num_tokens", lambda cfg: 64)
+    monkeypatch.setattr(cp_common, "direct_cp_enabled", lambda *args: True)
+    monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
+    monkeypatch.setattr(
+        kernels,
+        "init_dcp_topk_rescue_workspace",
+        lambda *args: calls["rescue"].append(args),
+    )
+    monkeypatch.setattr(
+        kernels,
+        "init_dcp_topk_mailbox",
+        lambda *args: calls["mailbox"].append(args) or True,
+    )
+    monkeypatch.setattr(
+        kernels,
+        "register_dcp_topk_merge_warmup",
+        lambda *args, **kwargs: calls["warmup"].append(kwargs),
+    )
+    assert gate.init_dcp_topk_merge(config, TOPK) == 384
+    assert len(calls["rescue"]) == 1
+    assert len(calls["mailbox"]) == int(mailbox)
+    assert calls["warmup"] == [{"mailbox": mailbox}]
+
+
+def test_one_round_exchange_covers_step(monkeypatch):
+    """A covered step (bf16 logits DeepSelect reads, rows within the rescue
+    workspace, interleave 1) runs the merge once with the local row ends and
+    the local length bound, and reports it (True): the stock op then skips
+    its own top-k and merge."""
+    from vllm.models.kimi_k3.nvidia.ops import dcp_topk_merge as gate
+    from vllm.models.kimi_k3.nvidia.ops.dcp_topk_merge import kernels
+
+    n, world, max_model_len = 384, 8, 1 << 20
+    logits, _ = _local_case([5_000, 3_000, 1, 0], seed=11)
+    seq_lens = torch.tensor(
+        [[5_000], [3_000], [1], [0]], dtype=torch.int32, device="cuda"
+    )
+    out = torch.full((4, TOPK), -7, dtype=torch.int32, device="cuda")
+    calls = []
+
+    def merge(logits_, row_ends, topk_indices, local_topk, max_local_len=None):
+        calls.append((row_ends.tolist(), local_topk, max_local_len))
+        assert logits_ is logits and topk_indices is out
+
+    monkeypatch.setattr(gate, "_MERGE_INIT", {TOPK: n})
+    monkeypatch.setattr(gate, "_MERGE_MAX_ROWS", {(TOPK, n): 4})
+    monkeypatch.setattr(kernels, "dcp_topk_merge", merge)
+    covered = gate.one_round_dcp_topk_exchange(
+        logits=logits,
+        topk_indices=out,
+        seq_lens=seq_lens,
+        next_n=1,
+        topk_tokens=TOPK,
+        max_model_len=max_model_len,
+        dcp_rank=0,
+        dcp_world_size=world,
+        cp_interleave=1,
+    )
+    assert covered is True
+    assert calls == [([5_000, 3_000, 1, 0], n, max_model_len // world)]
 
 
 # --- Packed layout ---------------------------------------------------------

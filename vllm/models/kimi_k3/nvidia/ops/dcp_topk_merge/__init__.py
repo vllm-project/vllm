@@ -152,15 +152,27 @@ def _init_rescue(vllm_config: Any, topk: int, local_topk: int) -> int:
         )
         return 0
     from vllm.models.kimi_k3.nvidia.ops.dcp_topk_merge.kernels import (
+        init_dcp_topk_mailbox,
         init_dcp_topk_rescue_workspace,
         register_dcp_topk_merge_warmup,
     )
 
     init_dcp_topk_rescue_workspace(max_rows, topk, local_topk, group)
     _MERGE_MAX_ROWS[(topk, local_topk)] = max_rows
+    # The round-1 multicast mailbox (and its memory) only when the one-round
+    # exchange was selected, and only on an instance that decodes.
+    want_mailbox = (
+        one_round_exchange_selected(vllm_config)
+        and not _prefill_only(vllm_config)
+        and _interleave_stays_one(vllm_config)
+    )
+    mailbox = want_mailbox and init_dcp_topk_mailbox(topk, local_topk, group)
     if vllm_config.kernel_config.enable_jit_warmup:
         register_dcp_topk_merge_warmup(
-            topk, local_topk, parallel_config.decode_context_parallel_size
+            topk,
+            local_topk,
+            parallel_config.decode_context_parallel_size,
+            mailbox=mailbox,
         )
     logger.info_once(
         "DSA DCP top-k merge: exact one-round merge of each rank's local "
@@ -168,4 +180,163 @@ def _init_rescue(vllm_config: Any, topk: int, local_topk: int) -> int:
         local_topk,
         max_rows,
     )
+    if mailbox:
+        logger.info_once("DSA DCP top-k merge: round 1 by multicast mailbox.")
+    elif want_mailbox:
+        logger.warning_once(
+            "DSA DCP top-k merge: no multicast memory over the DCP group; "
+            "round 1 stays on the all-gather."
+        )
     return local_topk
+
+
+def one_round_exchange_selected(vllm_config: Any) -> bool:
+    """Whether `kernel_config.sparse_indexer_dcp_topk_exchange` selects the
+    one-round merge for the stock indexer op's DCP decode steps."""
+    return (
+        getattr(vllm_config.kernel_config, "sparse_indexer_dcp_topk_exchange", "auto")
+        == "one_round"
+    )
+
+
+def _prefill_only(vllm_config: Any) -> bool:
+    """A disaggregated prefill-only instance (kv_producer, not kv_consumer)
+    never decodes."""
+    kv_transfer = getattr(vllm_config, "kv_transfer_config", None)
+    return (
+        kv_transfer is not None
+        and kv_transfer.is_kv_producer
+        and not kv_transfer.is_kv_consumer
+    )
+
+
+def _interleave_stays_one(vllm_config: Any) -> bool:
+    """Whether DCP keeps sharding the KV cache token by token (interleave 1):
+    the packed ids decode as `local * W + rank`, so at another interleave no
+    stock decode step takes the merge. Model construction runs before
+    `VllmConfig.adjust_dcp_kv_cache_interleave_size` finalizes a P/D
+    instance's interleave (the deprecated `dcp_kv_cache_interleave_size`
+    overrides it, and NIXL raises an interleave that was not set explicitly to
+    the block size), so this reads the inputs of that decision."""
+    parallel_config = vllm_config.parallel_config
+    if getattr(parallel_config, "cp_kv_cache_interleave_size", 1) != 1:
+        return False
+    kv_transfer = getattr(vllm_config, "kv_transfer_config", None)
+    if kv_transfer is None or not kv_transfer.is_kv_transfer_instance:
+        return True
+    if getattr(parallel_config, "dcp_kv_cache_interleave_size", 1) > 1:
+        return False
+    if not getattr(parallel_config, "_allow_auto_resolve_cp_interleave_size", False):
+        return True
+    # The connectors whose interleave the engine raises to the block size.
+    if kv_transfer.has_connector("NixlPullConnector"):
+        return False
+    return not (
+        kv_transfer.has_connector("MoRIIOConnector")
+        and getattr(vllm_config, "speculative_config", None) is None
+    )
+
+
+def dcp_topk_merge_has_mailbox(topk: int, local_topk: int) -> bool:
+    """Whether the merge of (K, N) takes round 1 through the multicast
+    mailbox (built by `init_dcp_topk_merge` when `one_round` is selected)."""
+    if not local_topk:
+        return False
+    from vllm.models.kimi_k3.nvidia.ops.dcp_topk_merge.kernels import (
+        get_dcp_topk_rescue_workspace,
+    )
+
+    ws = get_dcp_topk_rescue_workspace(topk, local_topk)
+    return ws is not None and ws.mailbox is not None
+
+
+def one_round_dcp_topk_exchange(
+    *,
+    logits: Any,
+    topk_indices: Any,
+    seq_lens: Any,
+    next_n: int,
+    topk_tokens: int,
+    max_model_len: int,
+    dcp_world_size: int,
+    cp_interleave: int,
+    **_: Any,
+) -> bool | None:
+    """`SparseAttnIndexer.register_dcp_topk_exchange` implementation: the
+    local top-k and the DCP merge of one decode step in one call, writing
+    the global top-K ids into `topk_indices` `[T, K]`. Returns None (the
+    stock top-k + merge run) when the step is not covered: no merge for this
+    K, interleave other than 1, more rows than the rescue workspace holds, or
+    logits DeepSelect cannot read as bf16. Every input of that decision is
+    the same on every DCP rank, so all ranks take the same path."""
+    import torch
+
+    local_topk = _MERGE_INIT.get(topk_tokens, 0)
+    num_rows = logits.shape[0]
+    if (
+        local_topk <= 0
+        or cp_interleave != 1
+        or topk_indices.shape[0] != num_rows
+        or not dcp_topk_merge_fits(num_rows, topk_tokens, local_topk)
+        or logits.dtype != torch.bfloat16
+    ):
+        return None
+    from vllm.model_executor.layers.indexer_topk import (
+        SparseIndexerTopk,
+        is_deep_select_supported,
+    )
+
+    if not is_deep_select_supported(logits, local_topk):
+        return None
+    from vllm.models.kimi_k3.nvidia.ops.dcp_topk_merge.kernels import dcp_topk_merge
+
+    row_ends = SparseIndexerTopk._row_ends(seq_lens, next_n, num_rows).contiguous()
+    # Interleave 1: local lengths are at most cdiv(max_model_len, W).
+    dcp_topk_merge(
+        logits,
+        row_ends,
+        topk_indices,
+        local_topk,
+        max_local_len=-(-max_model_len // dcp_world_size),
+    )
+    return True
+
+
+def register_one_round_exchange(vllm_config: Any, topk: int, local_topk: int) -> bool:
+    """Install `one_round_dcp_topk_exchange` into the stock indexer op when
+    `sparse_indexer_dcp_topk_exchange=one_round` is selected. Returns whether
+    it was installed; when the merge is unavailable here (`local_topk == 0`)
+    or the indexer logits are not bf16 the stock exchange keeps running."""
+    if not one_round_exchange_selected(vllm_config):
+        return False
+    if vllm_config.parallel_config.decode_context_parallel_size <= 1:
+        # No DCP merge to replace (e.g. a P/D instance without DCP sharing
+        # the render's kernel config): nothing to install, nothing to warn.
+        return False
+    if local_topk <= 0:
+        logger.warning_once(
+            "sparse_indexer_dcp_topk_exchange=one_round: the one-round DCP "
+            "top-k merge is unavailable here (needs DCP 2-16 without PCP, "
+            "SM100, CuTe DSL, DeepSelect, symmetric memory, no ubatching and "
+            "a deep_select/auto top-k backend); using the stock exchange."
+        )
+        return False
+    logits_dtype = vllm_config.attention_config.resolve_indexer_logits_dtype(
+        "float32"
+    )
+    if logits_dtype != "bfloat16":
+        logger.warning_once(
+            "sparse_indexer_dcp_topk_exchange=one_round merges bf16 indexer "
+            "logits; set attention_config.indexer_logits_dtype=bfloat16 "
+            "(got %s). The stock indexer op keeps the auto exchange.",
+            logits_dtype,
+        )
+        return False
+    # The slot behind SparseAttnIndexer.register_dcp_topk_exchange (imported
+    # directly to keep this module import-light).
+    from vllm.v1.specialized_backend.slots import SPARSE_INDEXER_DCP_TOPK_EXCHANGE
+
+    SPARSE_INDEXER_DCP_TOPK_EXCHANGE.register(
+        one_round_dcp_topk_exchange, owner="kimi_k3.dcp_topk_merge"
+    )
+    return True

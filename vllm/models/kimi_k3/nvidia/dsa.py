@@ -52,7 +52,10 @@ from vllm.models.kimi_k3.nvidia.mla import (
     _GATE_MULTI_STREAM_TOKEN_THRESHOLD,
     _gate_sigmoid_mul,
 )
-from vllm.models.kimi_k3.nvidia.ops.dcp_topk_merge import init_dcp_topk_merge
+from vllm.models.kimi_k3.nvidia.ops.dcp_topk_merge import (
+    init_dcp_topk_merge,
+    register_one_round_exchange,
+)
 from vllm.models.kimi_k3.nvidia.ops.dsa_indexer import (
     dsa_fused_prologue,
     indexer_k_norm_quant_insert,
@@ -65,6 +68,7 @@ from vllm.models.kimi_k3.nvidia.ops.dsa_indexer_mxfp4 import (
 )
 from vllm.platforms import current_platform
 from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
+from vllm.utils.import_utils import has_cutedsl
 from vllm.utils.multi_stream_utils import maybe_execute_in_parallel
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE, _encode_layer_name
 from vllm.v1.attention.backends.mla import indexer as v32_indexer
@@ -237,8 +241,27 @@ class KimiK3DSAIndexer(nn.Module):
         self.dcp_rank = get_dcp_group().rank_in_group if self.dcp_world_size > 1 else 0
         self._cp_kv_cache_interleave_size: int | None = None
         # The specialized decode merges each rank's packed local top-N in one
-        # exchange (0 keeps the generic merge).
+        # exchange (0 keeps the generic merge); with
+        # sparse_indexer_dcp_topk_exchange=one_round the stock op's decode
+        # steps take it too.
         self.dcp_local_topk = init_dcp_topk_merge(vllm_config, index_topk)
+        register_one_round_exchange(vllm_config, index_topk, self.dcp_local_topk)
+        # Decode steps the one-round merge does not cover take the generic
+        # merge: warm its kernels as the stock SparseAttnIndexer does, or the
+        # first such step compiles them while serving.
+        if (
+            self.dcp_world_size > 1
+            and vllm_config.kernel_config.enable_jit_warmup
+            and current_platform.is_cuda()
+            and has_cutedsl()
+        ):
+            from vllm.model_executor.kernels.attention.dsa.dcp_indexer_cutedsl import (  # noqa: E501
+                _PACK_DCP_TOPK_CANDIDATES_KERNEL,
+                _STABLE_TOPK_FROM_GATHERED_CANDIDATES_KERNEL,
+            )
+
+            _PACK_DCP_TOPK_CANDIDATES_KERNEL.register_warmup()
+            _STABLE_TOPK_FROM_GATHERED_CANDIDATES_KERNEL.register_warmup()
 
     @property
     def cp_kv_cache_interleave_size(self) -> int:

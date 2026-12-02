@@ -1224,6 +1224,8 @@ def sparse_attn_indexer(
             decode_width = dcp_decode_logits_width(
                 max_model_len, dcp_world_size, cp_kv_cache_interleave_size
             )
+        # Set when a registered DCP top-k exchange covered the step.
+        decode_topk_done = False
         if current_platform.is_xpu():
             if padded_q_scale is not None:
                 raise RuntimeError("XPU fp8_paged_mqa_logits does not support FP4 Q")
@@ -1257,11 +1259,39 @@ def sparse_attn_indexer(
                 logits_dtype=logits_dtype,
                 indices=decode_metadata.indices,
             )
+            # A registered DCP top-k exchange (the one-round merge) takes the
+            # step's local top-k and merge from the logits as DeepGEMM emitted
+            # them, and returns None for steps it does not cover.
+            dcp_topk_exchange = SPARSE_INDEXER_DCP_TOPK_EXCHANGE.get()
+            if (
+                dcp_topk_exchange is not None
+                and decode_metadata.global_seq_lens is not None
+                and candidate_blocks is None
+            ):
+                decode_topk_done = (
+                    dcp_topk_exchange(
+                        logits=logits,
+                        topk_indices=topk_indices_buffer[
+                            :num_padded_tokens, :topk_tokens
+                        ],
+                        seq_lens=seq_lens,
+                        next_n=next_n,
+                        topk_tokens=topk_tokens,
+                        max_model_len=max_model_len,
+                        dcp_rank=dcp_rank,
+                        dcp_world_size=dcp_world_size,
+                        cp_interleave=cp_kv_cache_interleave_size,
+                    )
+                    is not None
+                )
             # Keeping bf16 halves top-k/candidate reads. SM100 decode is varlen:
             # one context length per row.
-            if dcp_world_size != 1 or not get_indexer_topk(
-                topk_backend
-            ).takes_bf16_logits(logits, topk_tokens, logits.shape[0]):
+            if not decode_topk_done and (
+                dcp_world_size != 1
+                or not get_indexer_topk(topk_backend).takes_bf16_logits(
+                    logits, topk_tokens, logits.shape[0]
+                )
+            ):
                 logits = as_fp32_logits(logits, seq_lens.view(-1))
         num_rows = logits.shape[0]
         if candidate_blocks is not None:
@@ -1299,18 +1329,19 @@ def sparse_attn_indexer(
                 )
         topk_indices = topk_indices_buffer[:num_padded_tokens, :topk_tokens]
 
-        # The backend comes from the layer (config is only readable at model
-        # construction); dispatchers are cached per backend.
-        get_indexer_topk(topk_backend)(
-            logits,
-            seq_lens,
-            next_n,
-            topk_indices,
-            topk_tokens,
-            attn_metadata_narrowed.max_seq_len,
-        )
+        if not decode_topk_done:
+            # The backend comes from the layer (config is only readable at
+            # model construction); dispatchers are cached per backend.
+            get_indexer_topk(topk_backend)(
+                logits,
+                seq_lens,
+                next_n,
+                topk_indices,
+                topk_tokens,
+                attn_metadata_narrowed.max_seq_len,
+            )
 
-        if decode_metadata.global_seq_lens is not None:
+        if decode_metadata.global_seq_lens is not None and not decode_topk_done:
             _merge_dcp_topk_global(
                 logits,
                 topk_indices,

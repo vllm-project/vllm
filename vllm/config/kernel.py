@@ -213,6 +213,7 @@ SparseIndexerTopkBackend = Literal[
 ]
 
 FlashInferSparseMLAKernel = Literal["auto", "trtllm", "prims_ts"]
+SparseIndexerDcpTopkExchange = Literal["auto", "one_round"]
 
 # DeepGEMM consumes the DeepSeek-V4 MXFP4 checkpoint recipe. CuTeDSL is
 # selected by quantization methods and is not architecture-specific.
@@ -560,6 +561,27 @@ class KernelConfig:
     kernel, avoiding a full FP32 logits copy.
     """
 
+    sparse_indexer_dcp_topk_exchange: SparseIndexerDcpTopkExchange = "auto"
+    """How the DSA sparse indexer merges each DCP rank's local top-k into the
+    global top-k of a decode step (decode_context_parallel_size > 1). Available
+    options:
+
+    - "auto": the stock exchange: the symmetric-memory direct exchange for
+      batches it holds when `dcp_comm_backend` is "a2a", else the NCCL
+      all-gather of every rank's (score, id) candidates
+    - "one_round": the exact one-round merge of each rank's packed local
+      top-N (~1.5x the fair share) with a rescue round for saturated ranks,
+      provided by a model that registers it
+      (`SparseAttnIndexer.register_dcp_topk_exchange`; Kimi K3 on SM100 with
+      CuTe DSL, DeepSelect, symmetric memory and bf16 indexer logits). Round 1
+      goes through a multicast mailbox when the DCP group has multicast
+      memory, else through an all-gather. Steps it does not cover (more rows
+      than its workspace holds, interleave > 1) take the "auto" exchange.
+      Where the merge cannot run (other platforms, fp32 indexer logits) Kimi
+      K3 warns and keeps the "auto" exchange; other models keep the "auto"
+      exchange.
+    """
+
     flashinfer_sparse_mla_kernel: FlashInferSparseMLAKernel = "auto"
     """Kernel of the SM100 FLASHINFER_MLA_SPARSE backend for D576 sparse MLA.
     Available options:
@@ -690,6 +712,13 @@ class KernelConfig:
     @field_validator("sparse_indexer_topk_backend", mode="before")
     @classmethod
     def _normalize_sparse_indexer_topk_backend(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return value.lower().replace("-", "_")
+        return value
+
+    @field_validator("sparse_indexer_dcp_topk_exchange", mode="before")
+    @classmethod
+    def _normalize_sparse_indexer_dcp_topk_exchange(cls, value: Any) -> Any:
         if isinstance(value, str):
             return value.lower().replace("-", "_")
         return value
