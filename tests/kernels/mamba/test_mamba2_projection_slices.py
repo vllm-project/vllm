@@ -145,6 +145,22 @@ def test_default_layout_is_one_fused_in_proj(bf16_cuda, config):
     assert mixer.in_proj.weight.shape == (sum(SIZES.values()), HIDDEN)
 
 
+def test_group_mapping_leaves_the_shared_class_mapping_alone(bf16_cuda):
+    # configure_quant_config hands the quant config the model class's own
+    # packed_modules_mapping, so the mixer must not write into that dict.
+    groups = [["z", "x"], ["B", "C", "dt"]]
+    class_mapping = {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}
+    config = FormatConfig(groups)
+    config.packed_modules_mapping = class_mapping
+    make_mixer(config)
+    assert class_mapping == {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}
+    assert config.packed_modules_mapping == {
+        **class_mapping,
+        "z_x_proj": ["z_proj", "x_proj"],
+        "B_C_dt_proj": ["B_proj", "C_proj", "dt_proj"],
+    }
+
+
 @pytest.mark.parametrize("groups", GROUPINGS, ids=str)
 def test_per_slice_tensors_load_into_groups(bf16_cuda, groups):
     fused = make_mixer()
