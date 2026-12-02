@@ -2079,7 +2079,11 @@ def _reject_auto_nvfp4_moe_on_xpu(layer: RoutedExperts) -> None:
     """XPU has no native NVFP4 MoE kernel. The emulation backend runs there but
     is not validated, so NVFP4 experts of a mixed-precision checkpoint do not
     select it automatically. A model with its own XPU experts returns its own
-    method first (e.g. `vllm/models/mistral/xpu/nvfp4.py`)."""
+    method first (e.g. `vllm/models/mistral/xpu/nvfp4.py`).
+
+    `--moe-backend` applies to every MoE layer, and the FP8 MoE backends have
+    no `emulation` (`oracle/fp8.py:_resolve_fp8_backend`), so a checkpoint
+    that also has FP8 routed experts has no working `--moe-backend` on XPU."""
     if not current_platform.is_xpu() or layer.moe_config.moe_backend != "auto":
         return
     from vllm.model_executor.layers.quantization.online.requantization import (
@@ -2088,9 +2092,11 @@ def _reject_auto_nvfp4_moe_on_xpu(layer: RoutedExperts) -> None:
 
     if not is_requantization_source():
         raise NotImplementedError(
-            "ModelOpt NVFP4 MoE has no automatic backend on XPU; "
+            "ModelOpt NVFP4 MoE has no automatic backend on XPU. "
             "`--moe-backend emulation` selects the dequantizing Triton "
-            "emulation, which is not validated on XPU."
+            "emulation, which is not validated on XPU, for every MoE layer; "
+            "checkpoints that also have FP8 MoE experts are not supported on "
+            "XPU yet (FP8 MoE has no emulation backend)."
         )
 
 

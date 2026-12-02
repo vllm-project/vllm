@@ -18,12 +18,16 @@ from transformers import PreTrainedConfig
 
 from vllm.config import VllmConfig
 from vllm.distributed import get_pp_group, tensor_model_parallel_all_reduce
+from vllm.model_executor.kernels.linear.scaled_mm.BlockScaledMMLinearKernel import (
+    Fp8BlockScaledMMLinearKernel,
+)
 from vllm.model_executor.layers.fused_moe import (
     fused_moe_make_expert_params_mapping,
 )
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
+from vllm.model_executor.layers.quantization.fp8 import Fp8Config
 from vllm.model_executor.layers.quantization.kv_cache import BaseKVCacheMethod
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
@@ -445,7 +449,7 @@ def _load_weights(
         f"{module_name}.{param_name}"
         for module_name, module in model.named_modules()
         if isinstance(getattr(module, "quant_method", None), BaseKVCacheMethod)
-        for param_name, _ in module.named_parameters()
+        for param_name, _ in module.named_parameters(recurse=False)
     }
     # The default loader skips this check for quantized models.
     if missing := sorted(set(params) - loaded - optional):
@@ -455,6 +459,27 @@ def _load_weights(
         assert lerope_alpha is not None, "Checkpoint is missing lerope.alpha"
         mistral_model.rotary_emb.set_lerope_alpha(lerope_alpha)
     return loaded
+
+
+def use_ue8m0_activation_scales(
+    model: nn.Module, quant_config: QuantizationConfig | None
+) -> None:
+    """Round the dynamic activation scales of the block-FP8 linears up to
+    powers of two (UE8M0).
+
+    On CUDA the same linears run DeepGEMM with `VLLM_USE_DEEP_GEMM_E8M0`
+    (default on), which quantizes activations with UE8M0 scales; the XPU
+    block-FP8 kernel keeps float scales by default. Matching CUDA closes most
+    of the logprob gap of the FP8 checkpoint against the CUDA reference. The
+    MoE experts quantize their activations inside the XPU fused-MoE kernel and
+    are not covered.
+    """
+    if not isinstance(quant_config, Fp8Config):
+        return
+    for module in model.modules():
+        kernel = getattr(getattr(module, "quant_method", None), "fp8_linear", None)
+        if isinstance(kernel, Fp8BlockScaledMMLinearKernel):
+            kernel.quant_fp8.use_ue8m0 = True
 
 
 class MistralLarge4ForCausalLM(nn.Module, SupportsEagle3):
@@ -478,6 +503,7 @@ class MistralLarge4ForCausalLM(nn.Module, SupportsEagle3):
         self.logits_processor = LogitsProcessor(
             config.vocab_size, soft_cap=getattr(config, "softmax_tanh_gating", None)
         )
+        use_ue8m0_activation_scales(self, vllm_config.quant_config)
         self.make_empty_intermediate_tensors = (
             self.model.make_empty_intermediate_tensors
         )

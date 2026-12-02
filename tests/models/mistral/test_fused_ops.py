@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Fused Mistral (ML4) eager kernels against the unfused ops they replace."""
 
+import functools
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -15,8 +17,8 @@ from vllm.config import (
 )
 from vllm.platforms import current_platform
 
-if not current_platform.is_cuda_alike():
-    pytest.skip("CUDA/ROCm-only kernels", allow_module_level=True)
+if not (current_platform.is_cuda_alike() or current_platform.is_xpu()):
+    pytest.skip("CUDA/ROCm/XPU-only kernels", allow_module_level=True)
 
 from vllm import _custom_ops as ops  # noqa: E402
 from vllm.model_executor.layers.layernorm import LayerNorm  # noqa: E402
@@ -45,6 +47,21 @@ if current_platform.is_rocm():
     from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (  # noqa: E402
         indexer_k_quant_and_cache_triton,
     )
+elif current_platform.is_xpu():
+    from vllm.models.mistral.xpu.indexer import (  # noqa: E402
+        MistralIndexerCache,
+        unfused_q_rope_quant,
+    )
+    from vllm.models.mistral.xpu.ops.indexer import (  # noqa: E402
+        fused_indexer_k_norm_rope,
+        fused_indexer_k_norm_rope_cache_write,
+        fused_indexer_q_ssmax_rope_quant,
+    )
+    from vllm.models.mistral.xpu.ops.layernorm import layer_norm  # noqa: E402
+    from vllm.models.mistral.xpu.ops.ssmax import (  # noqa: E402
+        fused_rope_ssmax_scaling_,
+        fused_ssmax_scaling,
+    )
 else:
     from vllm.models.mistral.nvidia.indexer import MistralIndexerCache  # noqa: E402
     from vllm.models.mistral.nvidia.ops.indexer import (  # noqa: E402
@@ -60,18 +77,18 @@ else:
 from vllm.utils.deep_gemm import mqa_logits_use_mx_scales  # noqa: E402
 
 ROPE_DIM = 64
-DEVICE = "cuda"
+DEVICE = current_platform.device_type
 
 
 def _rope_ref(rope, positions, q, k):
     """Unfused RoPE reference, in place on `q`/`k`.
 
     On CUDA this is the FlashInfer kernel the fused kernels reproduce bit for
-    bit. On ROCm the eager RoPE rounds each bf16 product separately, so the
-    reference is computed in fp32 (one final rounding, like the fused
+    bit. On ROCm and XPU the eager RoPE rounds each bf16 product separately,
+    so the reference is computed in fp32 (one final rounding, like the fused
     kernels) and compared to one bf16 ulp.
     """
-    if not current_platform.is_rocm():
+    if current_platform.is_cuda():
         q[...], k[...] = rope(positions, q, k)
         return
     q32, k32 = rope.forward_native(positions, q.float(), k.float())
@@ -80,7 +97,7 @@ def _rope_ref(rope, positions, q, k):
 
 
 def _assert_close_ulp(actual, expected, ulps=0):
-    if ulps == 0 or not current_platform.is_rocm():
+    if ulps == 0 or current_platform.is_cuda():
         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
         return
     a, e = actual.float(), expected.float()
@@ -181,17 +198,22 @@ def test_indexer_q(rope, num_tokens: int, use_rope: bool):
     weights = kw[:, head_dim:]
     softmax_scale, head_scale = head_dim**-0.5, num_heads**-0.5
 
-    if use_rope and not current_platform.is_cuda():
+    if use_rope and current_platform.is_rocm():
         pytest.skip("the fused_indexer_q_rope_quant reference is CUDA-only")
     # Unfused MistralIndexer.forward.
     q_ref = _ssmax_ref(q, log_positions, s, b)
-    if use_rope:
+    if use_rope and current_platform.is_cuda():
         q_fp8_ref, w_ref = fused_indexer_q_rope_quant(
             positions, q_ref, rope.cos_sin_cache, weights, softmax_scale,
             head_scale, False,
         )  # fmt: skip
         scales = (softmax_scale, head_scale)
     else:
+        if use_rope:
+            # XPU: fp32 RoPE on the leading dims, then the per-head quant.
+            q_ref = q_ref.clone()
+            q_pe = q_ref[..., :ROPE_DIM]
+            _rope_ref(rope, positions, q_pe, torch.empty_like(q_pe[:, :1]))
         q_fp8_ref, q_scale = per_token_group_quant_fp8(
             q_ref.reshape(-1, head_dim), 128, column_major_scales=False,
             use_ue8m0=True,
@@ -219,7 +241,53 @@ def test_indexer_q(rope, num_tokens: int, use_rope: bool):
     ).abs()
     assert code_diff.max() <= 1
     assert code_diff.count_nonzero() <= max(1, q.numel() // 100_000)
-    torch.testing.assert_close(w, w_ref, atol=0, rtol=0)
+    if use_rope and current_platform.is_xpu():
+        # A one-ulp fp32-RoPE difference can flip a head's power-of-two scale.
+        torch.testing.assert_close(w, w_ref)
+    else:
+        torch.testing.assert_close(w, w_ref, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not current_platform.is_xpu(), reason="XPU-only fallback")
+@pytest.mark.parametrize("use_rope", [True, False])
+def test_indexer_q_unfused(rope, use_rope: bool):
+    """The unfused fallback (`VLLM_ML4_FUSIONS` without `indexer_q`) matches
+    the fused launch."""
+    num_tokens, num_heads, head_dim = 77, 32, 128
+    positions, log_positions, s, b = _inputs(num_tokens, num_heads)
+    q = 3 * torch.randn(
+        num_tokens, num_heads, head_dim, device=DEVICE, dtype=torch.bfloat16
+    )
+    weights = torch.randn(num_tokens, num_heads, device=DEVICE, dtype=torch.bfloat16)
+    weights_scale = head_dim**-0.5 * num_heads**-0.5
+    softmax_scale, head_scale = (
+        (head_dim**-0.5, num_heads**-0.5) if use_rope else (weights_scale, 1.0)
+    )
+    q_fp8_ref, w_ref = fused_indexer_q_ssmax_rope_quant(
+        positions,
+        q,
+        rope.cos_sin_cache if use_rope else None,
+        weights,
+        log_positions,
+        s,
+        b,
+        softmax_scale,
+        head_scale,
+        is_neox=False,
+    )
+    q_fp8, w = unfused_q_rope_quant(
+        positions,
+        _ssmax_ref(q, log_positions, s, b),
+        rope if use_rope else None,
+        weights,
+        weights_scale,
+    )
+    code_diff = (
+        q_fp8.view(torch.uint8).int() - q_fp8_ref.view(torch.uint8).int()
+    ).abs()
+    assert code_diff.max() <= 1
+    assert code_diff.count_nonzero() <= max(1, q.numel() // 100_000)
+    torch.testing.assert_close(w, w_ref)
 
 
 @pytest.mark.parametrize("num_tokens", [1, 77, 1024])
@@ -324,7 +392,8 @@ def test_indexer_k_cache_write(
     cache_ref = empty_cache()
     k = fused_indexer_k_norm_rope(*args)
     # Same scale format and layout as the indexer's own cache insert (on ROCm
-    # the Triton insert, whose 16x16 SHUFFLE layout the readers expect).
+    # the Triton insert, whose 16x16 SHUFFLE layout the readers expect; on XPU
+    # the SYCL op).
     scale_fmt = "mxfp8" if mqa_logits_use_mx_scales() else "ue8m0"
     insert = (
         indexer_k_quant_and_cache_triton
@@ -441,3 +510,91 @@ def test_indexer_q_clears_topk(rope):
     torch.testing.assert_close(topk_indices, expected, atol=0, rtol=0)
     assert torch.equal(q_fp8.view(torch.uint8), q_fp8_ref.view(torch.uint8))
     torch.testing.assert_close(w, w_ref, atol=0, rtol=0)
+
+
+def _td_vs_pointer_cases(rope):
+    """`{name: run}` per kernel; `run(use_td)` returns the kernel's outputs.
+    ML4 shapes: 64 MLA heads (TP1), 32 indexer heads, hidden size 6144."""
+    from vllm.models.mistral.xpu.ops import indexer as xpu_indexer
+    from vllm.models.mistral.xpu.ops import layernorm as xpu_layernorm
+    from vllm.models.mistral.xpu.ops import ssmax as xpu_ssmax
+
+    num_tokens = 77
+    positions, log_positions, s64, b64 = _inputs(num_tokens, 64)
+    _, _, s32, b32 = _inputs(num_tokens, 32)
+    q_mla = torch.randn(num_tokens, 64, 128, device=DEVICE).bfloat16()
+    kv = torch.randn(num_tokens, 512 + ROPE_DIM, device=DEVICE).bfloat16()
+    q_idx = 3 * torch.randn(num_tokens, 32, 128, device=DEVICE).bfloat16()
+    kw = (2 * torch.randn(num_tokens, 128 + 32, device=DEVICE) + 0.5).bfloat16()
+    x = (2 * torch.randn(num_tokens, 6144, device=DEVICE) + 0.5).bfloat16()
+    w6k, b6k = torch.randn(2, 6144, device=DEVICE).bfloat16()
+    wk, bk = torch.randn(2, 128, device=DEVICE)
+    cache = rope.cos_sin_cache
+    slots = torch.randperm(40 * 16, device=DEVICE)[:num_tokens]
+
+    def mla_rope_ssmax(use_td):
+        q, kv_ = q_mla.clone(), kv.clone()
+        k = kv_[:, None, 512:]
+        args = (positions, cache, log_positions, s64, b64, 64, False)
+        xpu_ssmax.fused_rope_ssmax_scaling_(q, k, *args, use_td=use_td)
+        return q, kv_
+
+    def indexer_q(use_td, use_rope):
+        cs = cache if use_rope else None
+        args = (positions, q_idx, cs, kw[:, 128:], log_positions, s32, b32)
+        return xpu_indexer.fused_indexer_q_ssmax_rope_quant(
+            *args, 0.1, 0.2, is_neox=False, use_td=use_td
+        )
+
+    def indexer_k(use_td, use_rope):
+        args = (positions, kw[:, :128], wk, bk, 1e-6, cache if use_rope else None)
+        return (
+            xpu_indexer.fused_indexer_k_norm_rope(*args, is_neox=False, use_td=use_td),
+        )
+
+    def indexer_k_cache(use_td, use_rope):
+        out = torch.zeros(40, 16, 128 + 4, dtype=torch.uint8, device=DEVICE)
+        args = (positions, kw[:, :128], wk, bk, 1e-6, cache if use_rope else None)
+        xpu_indexer.fused_indexer_k_norm_rope_cache_write(
+            *args, False, kv_cache=out, slot_mapping=slots, use_td=use_td
+        )
+        return (out,)
+
+    cases = {
+        "ssmax": lambda td: (
+            xpu_ssmax.fused_ssmax_scaling(
+                q_mla, log_positions, s64, b64, 192, use_td=td
+            ),
+        ),
+        "mla_rope_ssmax": mla_rope_ssmax,
+        "layer_norm": lambda td: (
+            xpu_layernorm.layer_norm(x, w6k, b6k, 1e-6, use_td=td),
+        ),
+    }
+    for use_rope in (True, False):
+        tag = "rope" if use_rope else "nope"
+        for name, fn in (
+            ("indexer_q", indexer_q),
+            ("indexer_k", indexer_k),
+            ("indexer_k_cache", indexer_k_cache),
+        ):
+            cases[f"{name}_{tag}"] = functools.partial(fn, use_rope=use_rope)
+    return cases
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["ssmax", "mla_rope_ssmax", "layer_norm"]
+    + [
+        f"{name}_{tag}"
+        for name in ("indexer_q", "indexer_k", "indexer_k_cache")
+        for tag in ("rope", "nope")
+    ],
+)
+@pytest.mark.skipif(not current_platform.is_xpu(), reason="XPU-only TD paths")
+def test_td_matches_pointer(rope, case: str):
+    """The tensor-descriptor path stores the same bits as the pointer path
+    at the same (fixed) launch config."""
+    run = _td_vs_pointer_cases(rope)[case]
+    for td_out, ptr_out in zip(run(True), run(False), strict=True):
+        assert torch.equal(td_out.view(torch.uint8), ptr_out.view(torch.uint8))

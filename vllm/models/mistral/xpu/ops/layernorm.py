@@ -6,10 +6,11 @@
 Adapted for XPU: a tensor-descriptor path (`USE_TD`, RFC
 https://github.com/vllm-project/vllm/issues/42545) loads and stores the row
 as one `[1, block]` tile (columns past the hidden size read 0 and are not
-stored) next to the pointer path; both compute the same values in the same
-order. The launch config is the source's; it is not autotuned: the warp
-count changes the reduction order (and so the bits), and tuned warps measured
-no faster on prefill-sized batches on Arc Pro B70.
+stored) next to the pointer path, opt-in for the model
+(`VLLM_TRITON_USE_TD=1`); both compute the same values in the same order.
+The launch config is the source's; it is not autotuned: the warp count
+changes the reduction order (and so the bits), and tuned warps measured no
+faster on prefill-sized batches on Arc Pro B70.
 """
 
 import torch
@@ -17,7 +18,7 @@ import torch
 from vllm.models.mistral.xpu.ops.ssmax import _round_bf16
 from vllm.triton_utils import tl, triton
 
-from .platform import launch_path
+from .platform import launch_path, td_opt_in
 
 
 @triton.jit(do_not_specialize=["num_tokens"])
@@ -84,6 +85,10 @@ def layer_norm(
         return out
     block = triton.next_power_of_2(hidden_size)
     td, _ = launch_path(use_td, x, out)
+    # FIXME(triton-xpu): the descriptor path measured 1.01-1.06x slower than
+    # the pointer path (same fixed launch) on an Arc Pro B70; opt-in until
+    # it is no slower.
+    td = td_opt_in(td, use_td)
     _layer_norm_kernel[(num_tokens,)](
         x,
         x.stride(0),

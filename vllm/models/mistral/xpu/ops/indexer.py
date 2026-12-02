@@ -48,7 +48,7 @@ from vllm.triton_utils import tl, triton
 from vllm.utils.deep_gemm import mqa_logits_use_mx_scales
 
 from .autotune import autotune_warps, token_bucket
-from .platform import launch_path
+from .platform import launch_path, td_opt_in
 
 
 @triton.jit(do_not_specialize=["token_bucket"])
@@ -258,9 +258,7 @@ def indexer_q_launch_path(
         # the same time either way. Default it back to `launch_path` once
         # https://github.com/intel/intel-xpu-backend-for-triton/issues/9092
         # is fixed.
-        from vllm import envs
-
-        td = td and envs.VLLM_TRITON_USE_TD is True
+        td = td_opt_in(td, use_td)
     return td, tuned
 
 

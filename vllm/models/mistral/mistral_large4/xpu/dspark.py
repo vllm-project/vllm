@@ -38,6 +38,7 @@ from vllm.models.mistral.mistral_large4.xpu.model import (
     _STACKED_PARAMS,
     MistralLarge4DecoderLayer,
     _to_vllm_weight_name,
+    use_ue8m0_activation_scales,
 )
 from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
 
@@ -295,6 +296,7 @@ class MistralLarge4DSparkForCausalLM(nn.Module):
         )
         # Training soft-caps the base logits only, not the Markov bias.
         self.markov_logits_processor = LogitsProcessor(self.config.vocab_size)
+        use_ue8m0_activation_scales(self, get_draft_quant_config(vllm_config))
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
