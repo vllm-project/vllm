@@ -335,7 +335,7 @@ def test_swa_offload_window_covers_unaligned_hit(
             KVCacheConfig(num_blocks=256, kv_cache_tensors=[], kv_cache_groups=groups)
         ),
     )
-    request = MagicMock()
+    request = MagicMock(skip_shared_kv_cache=False)
     request.request_id = "unaligned"
     request.kv_transfer_params = None
     request.num_tokens = request.num_prompt_tokens = 4353
@@ -464,7 +464,7 @@ def _make_partial_tail_request(
     request_id: str = "req",
     num_tokens: int = 30,
 ) -> MagicMock:
-    request = MagicMock()
+    request = MagicMock(skip_shared_kv_cache=False)
     request.request_id = request_id
     request.kv_transfer_params = kv_transfer_params
     request.kv_hints = None
@@ -485,6 +485,7 @@ def _make_real_partial_tail_request(
     num_tokens: int = 30,
     *,
     resumable: bool = False,
+    transferred_mrope_position_delta: int | None = None,
 ) -> Request:
     init_none_hash(sha256)
     request = Request(
@@ -496,6 +497,7 @@ def _make_real_partial_tail_request(
             4, sha256, scheduler.num_hash_lookahead_tokens
         ),
         resumable=resumable,
+        transferred_mrope_position_delta=transferred_mrope_position_delta,
     )
     scheduler.on_new_request(request)
     return request
@@ -980,7 +982,7 @@ def _make_dcp_shaped_hybrid_scheduler(
 def _make_dcp_shaped_request(
     scheduler: OffloadingConnectorScheduler, num_tokens: int = 60
 ) -> MagicMock:
-    request = MagicMock()
+    request = MagicMock(skip_shared_kv_cache=False)
     request.request_id = "req"
     request.kv_transfer_params = None
     request.num_prompt_tokens = num_tokens
@@ -1803,6 +1805,51 @@ def test_pending_attention_bounds_the_junction_not_the_tail_search():
     assert probe.readable_full_attention_boundary == 32
 
 
+def test_offloading_bypasses_isolated_request():
+    """Keep both warm lookups and computed blocks out of shared offloading."""
+    config = create_vllm_config(
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={"cpu_bytes_to_use": 1 << 20},
+    )
+    scheduler = create_scheduler(config, num_blocks=16)
+    connector = scheduler.get_kv_connector()
+    assert isinstance(connector, OffloadingConnector)
+    assert connector.supports_mrope_kv_cache_isolation
+    init_none_hash(sha256)
+    request = Request(
+        request_id="isolated",
+        prompt_token_ids=list(range(49)),
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+        block_hasher=get_request_block_hasher(16, sha256),
+        transferred_mrope_position_delta=1,
+    )
+    manager = connector.scheduler.manager
+    assert isinstance(manager, CPUOffloadingManager)
+    producer = ReqContext("producer")
+    keys = [make_offload_key(block_hash, 0) for block_hash in request.block_hashes]
+    trigger = StoreTrigger.ON_COMPUTE
+    assert manager.prepare_store(keys[:1], [16], producer, trigger=trigger)
+    manager.complete_store(keys[:1], [16], producer, trigger=trigger)
+
+    scheduler.add_request(request)
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {request.request_id: 49}
+    metadata = output.kv_connector_metadata
+    assert isinstance(metadata, OffloadingConnectorMetadata)
+    assert not metadata.load_jobs
+    assert not metadata.store_jobs
+    scheduler.update_from_output(output, create_model_runner_output([request]))
+
+    metadata = scheduler.schedule().kv_connector_metadata
+    assert isinstance(metadata, OffloadingConnectorMetadata)
+    assert not metadata.store_jobs
+    assert manager.lookup(keys[0], producer) is LookupResult.HIT
+    assert manager.lookup(keys[1], producer) is LookupResult.MISS
+    scheduler.shutdown()
+
+
 def test_unconfirmed_attention_does_not_register_junction():
     """Another attention group cannot confirm a pending prefix on its behalf."""
     config = create_vllm_config(
@@ -1958,7 +2005,7 @@ def test_recurrent_group_unhashed_block_does_not_truncate_load_boundary():
     """
     scheduler = _make_partial_tail_scheduler()
 
-    request = MagicMock()
+    request = MagicMock(skip_shared_kv_cache=False)
     request.request_id = "req"
     request.kv_transfer_params = None
     request.num_prompt_tokens = 64
@@ -2079,7 +2126,7 @@ def test_external_cache_hit_sources_reconcile_different_group_chunk_sizes(
         kv_cache_groups=groups,
     )
     scheduler = runner.connector_scheduler
-    request = MagicMock(request_id="mixed")
+    request = MagicMock(request_id="mixed", skip_shared_kv_cache=False)
     req_status = RequestOffloadState(
         config=scheduler.config,
         req=request,
@@ -2230,7 +2277,7 @@ def test_external_cache_hit_sources_use_loaded_attention_ranges(
     kv_cache_config = as_single_stage(kv_cache_config)
     spec = MockOffloadingSpec(build_offloading_config(vllm_config, kv_cache_config))
     scheduler = OffloadingConnectorScheduler(spec, vllm_config, kv_cache_config)
-    request = MagicMock(request_id="sparse")
+    request = MagicMock(request_id="sparse", skip_shared_kv_cache=False)
     req_status = RequestOffloadState(
         config=scheduler.config,
         req=request,
@@ -9990,7 +10037,7 @@ class TestEagle:
             tensor_parallel_size=2, decode_context_parallel_size=2
         )
 
-        request = MagicMock()
+        request = MagicMock(skip_shared_kv_cache=False)
         request.request_id = "req"
         request.kv_transfer_params = None
         request.num_prompt_tokens = 1200
@@ -10833,7 +10880,7 @@ class TestMambaHybridOffloadServing:
                 )
 
         def make_request(req_id):
-            request = MagicMock()
+            request = MagicMock(skip_shared_kv_cache=False)
             request.request_id = req_id
             request.kv_transfer_params = None
             request.num_prompt_tokens = self.PROMPT_TOKENS
@@ -10893,17 +10940,19 @@ class TestMambaHybridOffloadServing:
         assert self._roundtrip_served_tokens(self._make_scheduler()) == 16
 
 
-def _make_real_dcp_offload_scheduler(cache_hit_alignment=4, hash_size=4):
+def _make_real_mamba_offload_scheduler(
+    cache_hit_alignment=4, hash_size=4, *, dcp_size=2
+):
     config = create_vllm_config(
         kv_connector="OffloadingConnector",
         kv_role="kv_both",
         kv_connector_extra_config={"cpu_bytes_to_use": 1 << 20},
     )
     config.cache_config.prefix_match_unit = hash_size
-    # Simulate two ranks without launching workers or probing the local GPU count.
+    # Simulate ranks without launching workers or probing the local GPU count.
     config.parallel_config = ParallelConfig(
-        tensor_parallel_size=2,
-        decode_context_parallel_size=2,
+        tensor_parallel_size=dcp_size,
+        decode_context_parallel_size=dcp_size,
         distributed_executor_backend="mp",
     )
     kv_config = _make_mamba_hybrid_kv_cache_config()
@@ -10917,23 +10966,57 @@ def _make_real_dcp_offload_scheduler(cache_hit_alignment=4, hash_size=4):
 @pytest.mark.cpu_test
 def test_dcp_partial_tail_follows_core_hit_alignment(alignment, enabled):
     """CPU tails must use boundaries core's prefix-cache managers can resume."""
-    scheduler = _make_real_dcp_offload_scheduler(alignment)
+    scheduler = _make_real_mamba_offload_scheduler(alignment)
     assert scheduler.config.supports_partial_tail is enabled
 
 
 @pytest.mark.cpu_test
 def test_dcp_partial_tail_supports_hash_sized_recurrent_blocks():
     """DCP still needs tails when hashing equals the unsharded Mamba block."""
-    scheduler = _make_real_dcp_offload_scheduler(16, hash_size=16)
+    scheduler = _make_real_mamba_offload_scheduler(16, hash_size=16)
     assert scheduler.config.supports_partial_tail
     assert scheduler.config.partial_tail_block_size == 32
+
+
+@pytest.mark.parametrize("isolated", [False, True])
+def test_offloading_bypasses_isolated_request_handoffs(isolated: bool):
+    """Neither aligned nor partial handoff blocks may enter shared offloading."""
+    scheduler = _make_real_mamba_offload_scheduler(dcp_size=1)
+    request = _make_real_partial_tail_request(
+        scheduler, "req", transferred_mrope_position_delta=1 if isolated else None
+    )
+    output = SchedulerOutput.make_empty()
+    output.scheduled_new_reqs = [
+        NewRequestData.from_request(
+            request, ([11, 12], [0, 23]), request.prefill_token_ids
+        )
+    ]
+    output.num_scheduled_tokens = {request.request_id: request.num_prompt_tokens}
+    output.total_num_scheduled_tokens = request.num_prompt_tokens
+    output.kv_connector_block_state = KVConnectorBlockState(
+        req_ids=set(),
+        resolve_block_ids={}.__getitem__,
+        boundary_state_offloads={request.request_id: [(1, 24, 16), (1, 25, 28)]},
+    )
+
+    metadata = scheduler.build_connector_meta(output)
+    assert isinstance(metadata, OffloadingConnectorMetadata)
+    if isolated:
+        assert not metadata.store_jobs
+    else:
+        stored_blocks: set[int] = set()
+        for job in metadata.store_jobs.values():
+            assert isinstance(job.src_spec, GPULoadStoreSpec)
+            stored_blocks.update(job.src_spec.block_ids.tolist())
+        assert {24, 25} <= stored_blocks
+    scheduler.shutdown()
 
 
 @pytest.mark.parametrize("split_handoffs", [False, True])
 @pytest.mark.cpu_test
 def test_dcp_partial_tail_store_is_independent_of_handoff_batching(split_handoffs):
     """Only the prompt checkpoint pairs attention with its recurrent state."""
-    scheduler = _make_real_dcp_offload_scheduler()
+    scheduler = _make_real_mamba_offload_scheduler()
     request = create_request(num_tokens=60, block_size=4)
     scheduler.on_new_request(request)
     request.status = RequestStatus.RUNNING

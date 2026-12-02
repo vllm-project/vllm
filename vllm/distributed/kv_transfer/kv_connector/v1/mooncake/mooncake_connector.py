@@ -854,6 +854,10 @@ class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA):
         return not self.connector_config.layerwise
 
     @property
+    def supports_mrope_kv_cache_isolation(self) -> bool:
+        return True
+
+    @property
     def supports_divergent_local_hybrid_hits(self) -> bool:
         # A decode pulls the unhashed blocks of every transfer group, so the
         # recurrent-state slot arrives even when the attention prefix is local.

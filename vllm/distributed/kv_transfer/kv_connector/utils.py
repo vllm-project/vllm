@@ -85,13 +85,13 @@ def get_transferred_mrope_position_delta(
 
 def validate_transferred_mrope_position_delta(
     vllm_config: VllmConfig, request: "Request"
-) -> None:
-    """Validate the offset and its resulting positions before worker dispatch."""
+) -> int | None:
+    """Return the validated offset to apply on the decode worker."""
     if any(feature.modality != "prompt_embeds" for feature in request.mm_features):
-        return
+        return None
     delta = get_transferred_mrope_position_delta(vllm_config, request.sampling_params)
     if delta is None or not vllm_config.model_config.uses_mrope:
-        return
+        return None
 
     assert vllm_config.kv_transfer_config is not None
     position_limit = vllm_config.kv_transfer_config.mrope_position_limit
@@ -113,6 +113,9 @@ def validate_transferred_mrope_position_delta(
             "The transferred M-RoPE positions exceed the decode worker's bounds.",
             parameter=f"kv_transfer_params.{MROPE_POSITION_DELTA_KEY}",
         )
+    if request.abort_immediately or vllm_config.device_config.device_type == "cpu":
+        return None
+    return delta
 
 
 def measure_mrope_position_limit(
