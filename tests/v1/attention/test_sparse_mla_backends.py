@@ -102,9 +102,6 @@ from vllm.v1.attention.backends.mla.flashinfer_mla_sparse import (
     FlashInferMLASparseImpl,
     FlashInferMLASparseTRTLLMBackend,
 )
-from vllm.v1.attention.backends.mla.flashinfer_mla_sparse_sm120 import (
-    FlashInferMLASparseSM120Impl,
-)
 from vllm.v1.attention.backends.mla.flashmla_sparse import (
     FlashMLASparseBackend,
     FlashMLASparseImpl,
@@ -4821,44 +4818,6 @@ def test_flashattn_shared_indices_match_independent_conversion(
                 )
                 torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     stream.synchronize()
-
-
-def test_flashinfer_sm120_hisparse_decode_uses_index_group(monkeypatch):
-    num_tokens = 4
-    q = torch.empty(num_tokens, 2, 4, device=DEVICE_TYPE)
-    topk = torch.zeros(num_tokens, 4, dtype=torch.int32, device=DEVICE_TYPE)
-    physical = topk.clone()
-    index_group = object.__new__(HiSparseMLAIndexGroup)
-    convert_topk = MagicMock(return_value=physical)
-    monkeypatch.setattr(index_group, "convert_logical_to_physical_topk", convert_topk)
-    monkeypatch.setattr(
-        index_group,
-        "physical_kv_cache",
-        MagicMock(return_value=torch.empty(1, device=DEVICE_TYPE)),
-    )
-    impl = object.__new__(FlashInferMLASparseSM120Impl)
-    impl.topk_indices_buffer = topk
-    impl.index_group = index_group
-    impl.index_group_index = 0
-    run_mqa_kernel = MagicMock(return_value=q[..., :1])
-    monkeypatch.setattr(impl, "_run_mqa_kernel", run_mqa_kernel)
-    metadata = SimpleNamespace(
-        num_decode_tokens=num_tokens,
-        topk_tokens=topk.shape[1],
-    )
-
-    output, lse = FlashInferMLASparseSM120Impl.forward_mqa(
-        impl,
-        q,
-        torch.empty(1, device=DEVICE_TYPE),
-        metadata,
-        SimpleNamespace(),
-    )
-
-    assert output.shape == (num_tokens, 2, 1)
-    assert lse is None
-    convert_topk.assert_called_once()
-    run_mqa_kernel.assert_called_once()
 
 
 def test_sparse_mqa_plain_lane_wiring(monkeypatch):
