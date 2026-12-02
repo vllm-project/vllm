@@ -874,17 +874,6 @@ class RoutedExperts(PluggableLayer):
                 )
                 return True if return_success else None
 
-            if (
-                "compressed" in quant_method_name.lower()
-                and param.data[expert_id] != 1
-                and (param.data[expert_id] - loaded_weight).abs() > 1e-5
-            ):
-                raise ValueError(
-                    "input_scales of w1 and w3 of a layer "
-                    f"must be equal. But got {param.data[expert_id]} "
-                    f"vs. {loaded_weight}"
-                )
-
             self._load_single_value(
                 param=param,
                 loaded_weight=loaded_weight,
