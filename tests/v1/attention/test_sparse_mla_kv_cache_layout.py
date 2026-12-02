@@ -91,9 +91,11 @@ def test_allocation_and_warmup_follow_addressing_mode(
         backend, MLAAttention.get_kv_cache_config(layer, config), "layer.0"
     )
     spec = layer_config.spec
-    indexer = SimpleNamespace(
-        cache_config=config.cache_config, head_dim=132, dtype=torch.uint8
-    )
+    indexer = DeepseekV32IndexerCache.__new__(DeepseekV32IndexerCache)
+    torch.nn.Module.__init__(indexer)
+    indexer.cache_config = config.cache_config
+    indexer.head_dim = 132
+    indexer.dtype = torch.uint8
     index_config = DeepseekV32IndexerCache.get_kv_cache_config(indexer, config)
     index_spec = index_config.spec
     assert spec.block_stride_alignment == stride_alignment
@@ -113,7 +115,9 @@ def test_allocation_and_warmup_follow_addressing_mode(
     layer.bind_kv_cache(views["mla"])
     assert layer.kv_cache.shape == views["mla"].squeeze(1).shape
     assert layer.kv_cache.data_ptr() == views["mla"].data_ptr()
-    DeepseekV32IndexerCache.bind_kv_cache(indexer, views["indexer"])
+    indexer.bind_kv_cache(views["indexer"])
+    assert indexer.kv_cache.shape == views["indexer"].squeeze(1).shape
+    assert indexer.kv_cache.data_ptr() == views["indexer"].data_ptr()
     assert indexer.kv_cache.stride(0) == views["indexer"].stride(0)
     alignment = spec.get_block_stride_alignment()
     assert views["mla"].stride(0) * views["mla"].element_size() % alignment == 0

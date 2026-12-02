@@ -60,6 +60,11 @@ SDSA_CORE_HEAD_SIZE = 256
 class SdsaIndexerBackend(AttentionBackend):
     """The indexer's key cache: packed NVFP4 keys and their scales."""
 
+    @classmethod
+    def get_runtime_views(cls, kv_cache: torch.Tensor) -> torch.Tensor:
+        # Indexer kernels address rows as [blocks, tokens, content].
+        return kv_cache.squeeze(1)
+
     @staticmethod
     def get_name() -> str:
         return "NEMOTRON_SHORTCUT_SDSA_INDEXER"

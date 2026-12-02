@@ -219,6 +219,11 @@ class PrepareUniformDecodeKernel(
 
 class DeepseekV32IndexerBackend(AttentionBackend):
     @classmethod
+    def get_runtime_views(cls, kv_cache: torch.Tensor) -> torch.Tensor:
+        # Indexer kernels address rows as [blocks, tokens, content].
+        return kv_cache.squeeze(1)
+
+    @classmethod
     def supports_pcp(cls) -> bool:
         return True
 
