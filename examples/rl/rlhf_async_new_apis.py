@@ -40,6 +40,7 @@ causes unexpected behavior.
 
 import asyncio
 import uuid
+from functools import partial
 
 import ray
 import torch
@@ -133,8 +134,13 @@ class TrainModel:
             source=ModuleSource(self.model),
         )
 
-    def broadcast_weights(self):
+    def broadcast_weights(self, weight_version: str):
         """Push weights to the inference engine (drives start/update/finish)."""
+        client = self.engine.client
+        # Commit the label with the weights, before send_weights resumes.
+        client.finish_weight_update = partial(
+            type(client).finish_weight_update, client, weight_version=weight_version
+        )
         self.engine.send_weights()
 
     @torch.inference_mode()
@@ -246,9 +252,8 @@ gen_futures = [
 
 ray.get(llm.pause_after_n_tokens.remote())
 
-# Label the new weights while still paused; send_weights resumes generation.
-ray.get(llm.update_weight_version.remote(WEIGHT_VERSION_V2))
-ray.get(train_model.broadcast_weights.remote())
+# send_weights labels the new weights and resumes generation.
+ray.get(train_model.broadcast_weights.remote(WEIGHT_VERSION_V2))
 results = []
 for output in ray.get(gen_futures):
     completion = output.outputs[0]

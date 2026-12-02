@@ -58,10 +58,10 @@ class MyEngine(WeightTransferEngine[MyInitInfo, MyUpdateInfo]):
 
 - Call `stage_weights` only outside a `start_weight_update` /
   `finish_weight_update` window; inside one it raises.
-- `start_weight_update` waits for staging in progress. It never raises a
-  staging error: it logs it and the apply runs unstaged, so `receive_weights`
-  must work whether or not the last stage succeeded. `init_weight_transfer_engine`
-  and `shutdown_weight_transfer_engine` also wait for it and drop it.
+- `start_weight_update` waits for staging in progress and raises if it failed on
+  any worker, before any worker starts. The failure stays until you call
+  `stage_weights` again, or `init_weight_transfer_engine` or
+  `shutdown_weight_transfer_engine`, which also wait for staging and drop it.
 - Calling it again overwrites the previous staged version: the new call runs
   after the one in flight.
 - Engine shutdown during staging relies on timeouts, as for `update_weights`.

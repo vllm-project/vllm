@@ -1562,10 +1562,14 @@ class AsyncLLM(EngineClient):
 
     async def start_weight_update(self) -> None:
         """Start a new weight update."""
+        # Check staging on all ranks first, so a failed stage raises before any
+        # rank starts.
+        await self._wait_for_staging()
         await self.collective_rpc("start_weight_update")
 
     async def start_draft_weight_update(self) -> None:
         """Start a new weight update targeting the speculative draft model."""
+        await self._wait_for_staging()
         await self.collective_rpc("start_draft_weight_update")
 
     async def update_weights(self, request: WeightTransferUpdateRequest) -> None:

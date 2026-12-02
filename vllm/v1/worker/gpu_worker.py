@@ -1804,7 +1804,11 @@ class Worker(WorkerBase):
         return True, None if error is None else repr(error)
 
     def _wait_for_staging(self) -> None:
-        """Wait for staging in flight; a failed stage is logged and dropped."""
+        """Wait for staging in flight and drop it.
+
+        Logs a failed stage instead of raising: the frontends raise it before
+        any rank starts, and a raise here would split the ranks.
+        """
         if (future := self._staging_future) is None:
             return
         self._staging_future = None
@@ -1834,8 +1838,6 @@ class Worker(WorkerBase):
     def _start_weight_update(self, is_draft: bool = False) -> None:
         self._check_weight_transfer_engine()
         assert self.weight_transfer_engine is not None
-        # The apply may use staged data. Never raise here: a staging error on
-        # some ranks would leave the others inside an update.
         self._wait_for_staging()
 
         if is_draft and not self.weight_transfer_engine.supports_draft_weight_update:
