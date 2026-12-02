@@ -526,7 +526,7 @@ async fn responses_per_request_metrics_follow_server_option() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn responses_header_request_id_takes_precedence() {
+async fn responses_body_request_id_takes_precedence() {
     let (app, engine_task) = test_app_with_engine_handle().await;
     let response = app
         .clone()
@@ -556,7 +556,7 @@ async fn responses_header_request_id_takes_precedence() {
     let payloads = sse_json_payloads(std::str::from_utf8(&body).expect("utf8 body"));
     assert_eq!(
         payloads.last().expect("terminal event")["response"]["id"],
-        "resp_header-req"
+        "resp_body-req"
     );
 }
 

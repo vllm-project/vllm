@@ -203,12 +203,14 @@ pub fn resolve_request_context(
 pub struct ResolvedRequestId(pub String);
 
 /// Resolve the base external request ID before API-specific prefixes such as
-/// `chatcmpl-`.
+/// `chatcmpl-`: the body's `request_id` when set, else `X-Request-Id`, else a
+/// new ID. A proxy can set or replace `X-Request-Id` (Modal's does), so the
+/// body is where a client puts an ID it can later abort by.
 pub fn resolve_base_request_id(
     request_id_header: Option<&str>,
     request_id: Option<&str>,
 ) -> String {
-    request_id_header.or(request_id).map(ToOwned::to_owned).unwrap_or_else(|| {
+    request_id.or(request_id_header).map(ToOwned::to_owned).unwrap_or_else(|| {
         let mut id = Uuid::new_v4().simple().to_string();
         id.truncate(8);
         id

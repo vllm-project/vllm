@@ -55,6 +55,7 @@ async fn connect_with_mock(
             seed: 0,
             log_requests: false,
             prefix_hash_block_size: DEFAULT_MOCK_BLOCK_SIZE,
+            step_delay_ms: 0,
         },
         shutdown.clone(),
     ));

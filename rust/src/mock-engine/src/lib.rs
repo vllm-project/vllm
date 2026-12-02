@@ -53,6 +53,11 @@ pub struct Opt {
     /// reports no prefix caching.
     #[arg(long, default_value_t = DEFAULT_MOCK_BLOCK_SIZE)]
     pub prefix_hash_block_size: u64,
+
+    /// Milliseconds each engine step takes, so requests stay in flight long
+    /// enough to cancel; `0` steps as fast as the loop runs.
+    #[arg(long, default_value_t = 0)]
+    pub step_delay_ms: u64,
 }
 
 /// Run one mock engine until shutdown or transport failure.

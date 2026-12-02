@@ -396,6 +396,15 @@ impl Engine {
     }
 }
 
+/// Wait for the next step: a scheduler yield, or `step_delay_ms` when set.
+async fn step_pause(step_delay_ms: u64) {
+    if step_delay_ms == 0 {
+        yield_now().await;
+    } else {
+        tokio::time::sleep(std::time::Duration::from_millis(step_delay_ms)).await;
+    }
+}
+
 /// Run the main loop for the mock engine, receiving `EngineInput` from `input_rx`
 /// and sending `EngineOutput` to `output_tx` until `shutdown` is cancelled.
 pub(crate) async fn run_engine_loop(
@@ -424,7 +433,7 @@ pub(crate) async fn run_engine_loop(
 
             // If there are active requests, step them once after yielding to the scheduler to
             // avoid blocking the engine loop while still making steady progress on request outputs.
-            _ = yield_now(), if !engine.active_requests.is_empty() => {
+            _ = step_pause(engine.opt.step_delay_ms), if !engine.active_requests.is_empty() => {
                 engine.step()
             }
         };

@@ -40,7 +40,7 @@ use vllm_engine_core_client::protocol::output::{
     EngineCoreFinishReason, EngineCoreOutput, EngineCoreOutputs, RequestBatchOutputs, RequestError,
     StopReason, UtilityCallOutput,
 };
-use vllm_engine_core_client::protocol::request::EngineCoreRequest;
+use vllm_engine_core_client::protocol::request::{EngineCoreRequest, EngineCoreRequestType};
 use vllm_engine_core_client::protocol::stats::PrefillStats;
 use vllm_engine_core_client::protocol::utility::{UtilityOutput, UtilityResultEnvelope};
 use vllm_engine_core_client::test_utils::{
@@ -1090,8 +1090,7 @@ async fn scale_out_generate_route_can_be_enabled() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn unimplemented_scale_out_routes_follow_scale_out_gate() {
-    const ROUTES: [&str; 7] = [
-        "/inference/v1/abort_requests",
+    const ROUTES: [&str; 6] = [
         "/v1/chat/completions/render",
         "/v1/completions/render",
         "/v1/messages/render",
@@ -1119,7 +1118,7 @@ async fn unimplemented_scale_out_routes_follow_scale_out_gate() {
     }
 
     let disabled = build_router_with_gates(state, RouteGates::default());
-    for uri in ROUTES {
+    for uri in ROUTES.into_iter().chain(["/inference/v1/abort_requests"]) {
         let response = disabled
             .clone()
             .call(
@@ -1725,7 +1724,7 @@ fn metric_delta(
 }
 
 #[tokio::test]
-async fn render_chat_returns_generate_request_with_header_request_id() {
+async fn render_chat_prefers_the_body_request_id_to_the_header() {
     let mut app = test_render_app();
     let response = app
         .call(
@@ -1756,7 +1755,7 @@ async fn render_chat_returns_generate_request_with_header_request_id() {
     let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
     let json: serde_json::Value = serde_json::from_slice(&body).expect("decode json");
 
-    assert_eq!(json["request_id"], "chatcmpl-header-req");
+    assert_eq!(json["request_id"], "chatcmpl-body-req");
     assert_eq!(json["model"], "render-model");
     assert_eq!(json["stream"], true);
     assert_eq!(json["stream_options"]["include_usage"], true);
@@ -6380,7 +6379,7 @@ async fn non_stream_completions_still_succeed() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn chat_completions_header_request_id_takes_precedence() {
+async fn chat_completions_body_request_id_takes_precedence() {
     let ipc = IpcNamespace::new().expect("create ipc namespace");
     let handshake_address = ipc.handshake_endpoint();
     let engine_id = b"engine-chat-request-id-precedence".to_vec();
@@ -6394,10 +6393,10 @@ async fn chat_completions_header_request_id_takes_precedence() {
                 let request = decode_add_request(&add);
                 assert_eq!(
                     request.external_req_id.as_deref(),
-                    Some("chatcmpl-header-req")
+                    Some("chatcmpl-body-req")
                 );
-                assert!(request.request_id.starts_with("chatcmpl-header-req-"));
-                assert_ne!(request.request_id, "chatcmpl-header-req");
+                assert!(request.request_id.starts_with("chatcmpl-body-req-"));
+                assert_ne!(request.request_id, "chatcmpl-body-req");
 
                 send_outputs(
                     push,
@@ -6450,7 +6449,7 @@ async fn chat_completions_header_request_id_takes_precedence() {
     engine_task.await.expect("mock engine task");
     let json: serde_json::Value = serde_json::from_slice(&body).expect("decode json");
 
-    assert_eq!(json["id"], "chatcmpl-header-req");
+    assert_eq!(json["id"], "chatcmpl-body-req");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -9202,6 +9201,104 @@ async fn is_paused_route_returns_json_payload() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
+async fn inference_abort_requests_aborts_a_chat_by_its_body_request_id() {
+    let (added_tx, added_rx) = tokio::sync::oneshot::channel::<()>();
+    let (aborted_tx, mut aborted_rx) = tokio::sync::oneshot::channel::<Vec<String>>();
+    let (app, engine_task) = test_admin_app_with_engine_script(move |dealer, push| {
+        boxed_test_future(async move {
+            let add = recv_engine_message(dealer).await;
+            let request = decode_add_request(&add);
+            // The body's ID wins over the one a proxy put in `X-Request-Id`.
+            assert_eq!(
+                request.external_req_id.as_deref(),
+                Some("chatcmpl-client-1")
+            );
+            send_outputs(
+                push,
+                engine_outputs_for_request(&request.request_id, vec![(vec![b'h' as u32], None)]),
+            )
+            .await;
+            added_tx.send(()).expect("signal add");
+
+            let abort = recv_engine_message(dealer).await;
+            assert!(matches!(
+                EngineCoreRequestType::from_frame(&abort[0]),
+                Some(EngineCoreRequestType::Abort)
+            ));
+            let ids: Vec<String> = rmp_serde::from_slice(&abort[1]).expect("decode abort");
+            aborted_tx.send(ids).expect("signal abort");
+        })
+    })
+    .await;
+
+    let chat_app = app.clone();
+    let chat = tokio::spawn(async move {
+        let response = chat_app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .header("X-Request-Id", "proxy-id")
+                    .body(Body::from(
+                        json!({
+                            "request_id": "client-1",
+                            "model": "Qwen/Qwen1.5-0.5B-Chat",
+                            "messages": [{"role": "user", "content": "hello"}],
+                            "stream": true
+                        })
+                        .to_string(),
+                    ))
+                    .expect("build request"),
+            )
+            .await
+            .expect("call app");
+        to_bytes(response.into_body(), usize::MAX).await.expect("read body")
+    });
+    tokio::time::timeout(Duration::from_secs(5), added_rx)
+        .await
+        .expect("add timeout")
+        .expect("request added");
+
+    let abort = |request_ids: serde_json::Value| {
+        app.clone().oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/inference/v1/abort_requests")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "request_ids": request_ids }).to_string(),
+                ))
+                .expect("build request"),
+        )
+    };
+    // An empty list aborts nothing.
+    let response = abort(json!([])).await.expect("call app");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), &mut aborted_rx).await.is_err(),
+        "an empty list aborted the request"
+    );
+
+    let response = abort(json!("chatcmpl-client-1")).await.expect("call app");
+    assert_eq!(response.status(), StatusCode::OK);
+    let aborted = tokio::time::timeout(Duration::from_secs(5), aborted_rx)
+        .await
+        .expect("abort timeout")
+        .expect("abort sent");
+    assert_eq!(aborted, vec!["chatcmpl-client-1".to_string()]);
+
+    let body = tokio::time::timeout(Duration::from_secs(5), chat)
+        .await
+        .expect("stream end timeout")
+        .expect("chat task");
+    let text = String::from_utf8_lossy(&body);
+    assert!(text.contains(r#""finish_reason":"abort""#), "{text}");
+    engine_task.abort_and_join().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
 async fn abort_requests_route_returns_ok_for_well_formed_body() {
     let (app, engine_task) =
         test_admin_app_with_engine_script(|_dealer, _push| boxed_test_future(async move {})).await;
@@ -11111,8 +11208,8 @@ async fn access_log_records_the_resolved_request_id() {
     let lines = access_log_lines(
         AccessLogConfig::default(),
         vec![
-            invalid_chat(Some("abc"), Some("ignored")),
-            invalid_chat(None, Some("from-body")),
+            invalid_chat(Some("abc"), None),
+            invalid_chat(Some("from-proxy"), Some("from-body")),
             invalid_chat(None, None),
             unauthorized,
         ],
