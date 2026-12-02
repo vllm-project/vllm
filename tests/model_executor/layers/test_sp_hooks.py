@@ -7,16 +7,16 @@ import pytest
 import torch
 from torch import nn
 
+from vllm.model_executor.layers import sp_hooks
 from vllm.model_executor.layers.linear import ColumnParallelLinear, RowParallelLinear
-from vllm.models.common.ops import sp_linear
-from vllm.models.common.ops.model_sp_adapter import ModelSPAdapter, SPRuntime
-from vllm.models.common.ops.sp_linear import (
+from vllm.model_executor.layers.sp_hooks import (
     FusedSPHook,
     PlainSPHook,
-    SPLinearBoundary,
     SPProjectionHook,
     TPOnlyHook,
 )
+from vllm.models.common.ops.model_sp_adapter import ModelSPAdapter, SPRuntime
+from vllm.models.common.ops.sp_linear import SPLinearBoundary
 
 
 def _linear(column: bool) -> ColumnParallelLinear | RowParallelLinear:
@@ -79,6 +79,19 @@ class _FusedHook(_Capture, FusedSPHook):
         return _Boundary(layer, self.can_fuse)
 
 
+def test_unregistered_linears_default_to_tp_only(dist_init, monkeypatch):
+    def unexpected_collective(x):
+        raise AssertionError("Unregistered linears must not run SP collectives")
+
+    monkeypatch.setattr(sp_hooks, "sp_all_gather", unexpected_collective)
+    monkeypatch.setattr(sp_hooks, "sp_reduce_scatter", unexpected_collective)
+    x = _input()
+
+    for column in (True, False):
+        layer = _linear(column)
+        torch.testing.assert_close(layer(x), _gemm(layer, x))
+
+
 def test_adapter_applies_tp_only_policy_to_each_projection(dist_init, monkeypatch):
     class Model(nn.Module):
         def __init__(self) -> None:
@@ -98,8 +111,8 @@ def test_adapter_applies_tp_only_policy_to_each_projection(dist_init, monkeypatc
     def unexpected_collective(x):
         raise AssertionError("TPOnlyHook must not run SP collectives")
 
-    monkeypatch.setattr(sp_linear, "sp_all_gather", unexpected_collective)
-    monkeypatch.setattr(sp_linear, "sp_reduce_scatter", unexpected_collective)
+    monkeypatch.setattr(sp_hooks, "sp_all_gather", unexpected_collective)
+    monkeypatch.setattr(sp_hooks, "sp_reduce_scatter", unexpected_collective)
     model = Model()
     Adapter().apply(model, SPRuntime(lambda: 4))
 
@@ -122,7 +135,7 @@ def test_column_sp_hook_selects_plain_fallback_or_fused(
     layer = _linear(True)
     x = _input()
     gathered = torch.cat((x, x + 1))
-    monkeypatch.setattr(sp_linear, "sp_all_gather", lambda _: gathered)
+    monkeypatch.setattr(sp_hooks, "sp_all_gather", lambda _: gathered)
     SPRuntime(lambda: 4).register_qkv_projection(layer, hook_factory())
 
     expected = _gemm(layer, x) + 5 if fused else _gemm(layer, gathered)
@@ -132,7 +145,7 @@ def test_column_sp_hook_selects_plain_fallback_or_fused(
 def test_row_hooks_set_independent_reduction_and_scatter_controls(
     dist_init, monkeypatch
 ):
-    monkeypatch.setattr(sp_linear, "sp_reduce_scatter", lambda output: output + 1)
+    monkeypatch.setattr(sp_hooks, "sp_reduce_scatter", lambda output: output + 1)
     x = _input()
     cases = (
         (_PlainHook(), 1, (True, False, True, False)),
@@ -150,8 +163,8 @@ def test_sp_inactive_uses_original_linear_path(dist_init, monkeypatch):
     def unexpected_collective(x):
         raise AssertionError("inactive SP must not run SP collectives")
 
-    monkeypatch.setattr(sp_linear, "sp_all_gather", unexpected_collective)
-    monkeypatch.setattr(sp_linear, "sp_reduce_scatter", unexpected_collective)
+    monkeypatch.setattr(sp_hooks, "sp_all_gather", unexpected_collective)
+    monkeypatch.setattr(sp_hooks, "sp_reduce_scatter", unexpected_collective)
     runtime = SPRuntime(lambda: None)
     x = _input()
 

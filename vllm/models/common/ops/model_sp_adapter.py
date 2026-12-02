@@ -14,10 +14,8 @@ from vllm.model_executor.layers.comm_hook import (
     PreCommHook,
 )
 from vllm.model_executor.layers.linear import ColumnParallelLinear, RowParallelLinear
-from vllm.models.common.ops.sp_linear import (
-    SPProjectionHook,
-    configure_sp_projection,
-)
+from vllm.model_executor.layers.sp_hooks import SPProjectionHook
+from vllm.models.common.ops.sp_linear import configure_sp_projection
 
 
 class SPRuntime:

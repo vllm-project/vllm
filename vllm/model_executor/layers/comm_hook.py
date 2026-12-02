@@ -59,6 +59,7 @@ class CommHook:
         self._post_hook: PostCommHook | None = None
         self._sp_num_tokens: Callable[[], int | None] | None = None
         self._configured = False
+        self._using_default = False
 
     @classmethod
     def install(cls, module: nn.Module) -> "CommHook":
@@ -67,18 +68,27 @@ class CommHook:
         object.__setattr__(module, "forward", comm_hook)
         return comm_hook
 
+    def configure_default(self, hook: Any) -> None:
+        if self._configured:
+            raise RuntimeError("Communication hooks are already configured")
+        self._pre_hook = hook.pre
+        self._post_hook = hook.post
+        self._configured = True
+        self._using_default = True
+
     def configure(
         self,
         pre_hook: PreCommHook | None,
         post_hook: PostCommHook | None,
         sp_num_tokens: Callable[[], int | None],
     ) -> None:
-        if self._configured:
+        if self._configured and not self._using_default:
             raise RuntimeError("SP communication hooks are already configured")
         self._pre_hook = pre_hook
         self._post_hook = post_hook
         self._sp_num_tokens = sp_num_tokens
         self._configured = True
+        self._using_default = False
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         num_tokens = self._sp_num_tokens() if self._sp_num_tokens else None
@@ -86,8 +96,6 @@ class CommHook:
 
         if self._pre_hook is not None:
             result = self._pre_hook(self.module, context, args, kwargs)
-        elif hasattr(self.module, "pre_comm_hook"):
-            result = self.module.pre_comm_hook(context, args, kwargs)
         else:
             result = None
         if result is not None:
@@ -100,6 +108,4 @@ class CommHook:
         if self._post_hook is not None:
             result = self._post_hook(self.module, context, output)
             return output if result is None else result
-        if hasattr(self.module, "post_comm_hook"):
-            return self.module.post_comm_hook(context, output)
         return output

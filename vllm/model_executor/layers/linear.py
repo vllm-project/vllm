@@ -16,8 +16,6 @@ from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
     split_tensor_along_last_dim,
-    tensor_model_parallel_all_gather,
-    tensor_model_parallel_all_reduce,
 )
 from vllm.logger import init_logger
 from vllm.model_executor.custom_op import PluggableLayer
@@ -31,6 +29,7 @@ from vllm.model_executor.layers.quantization.base_config import (
     QuantizationConfig,
     QuantizeMethodBase,
 )
+from vllm.model_executor.layers.sp_hooks import TPOnlyHook
 from vllm.model_executor.layers.utils import (
     cuda_unquantized_gemm,
     dispatch_unquantized_gemm,
@@ -66,23 +65,6 @@ WEIGHT_LOADER_V2_SUPPORTED = [
     # ModelOptLinearMethod self-registers via
     # register_weight_loader_v2_supported_method (see modelopt.py).
 ]
-
-
-def _get_forward_input(
-    args: tuple[Any, ...], kwargs: dict[str, Any]
-) -> torch.Tensor:
-    if args:
-        return args[0]
-    return next(iter(kwargs.values()))
-
-
-def _replace_forward_input(
-    args: tuple[Any, ...], kwargs: dict[str, Any], x: torch.Tensor
-) -> tuple[tuple[Any, ...], dict[str, Any]]:
-    if args:
-        return (x, *args[1:]), kwargs
-    input_name = next(iter(kwargs))
-    return args, {**kwargs, input_name: x}
 
 
 def register_weight_loader_v2_supported_method(cls):
@@ -292,7 +274,8 @@ class LinearBase(PluggableLayer):
         # OOT replacements may not call the in-tree Linear __init__, so install
         # the wrapper before either initializer runs.
         module = super().__new__(cls)
-        CommHook.install(module)
+        comm_hook = CommHook.install(module)
+        comm_hook.configure_default(TPOnlyHook())
         return module
 
     def configure_sp(
@@ -302,17 +285,6 @@ class LinearBase(PluggableLayer):
     ) -> None:
         self.comm_hook.configure(hook.pre, hook.post, sp_num_tokens)
         self.requires_unquantized_input = hook.requires_unquantized_input
-
-    def pre_comm_hook(
-        self,
-        context: SPExecutionContext,
-        args: tuple[Any, ...],
-        kwargs: dict[str, Any],
-    ) -> tuple[tuple[Any, ...], dict[str, Any]]:
-        return args, kwargs
-
-    def post_comm_hook(self, context: SPExecutionContext, output: Any) -> Any:
-        return output
 
     def supports_sp_fusion(self) -> bool:
         """Whether the communication hook may bypass this layer's GEMM."""
@@ -687,13 +659,6 @@ class ColumnParallelLinear(LinearBase):
             assert loaded_weight.numel() == 1
             loaded_weight = loaded_weight.reshape(1)
         param.load_column_parallel_weight(loaded_weight=loaded_weight)
-
-    def post_comm_hook(self, context: SPExecutionContext, output: Any) -> Any:
-        if self.gather_output and self.tp_size > 1:
-            if isinstance(output, tuple):
-                return tensor_model_parallel_all_gather(output[0]), output[1]
-            return tensor_model_parallel_all_gather(output)
-        return output
 
     def forward(
         self,
@@ -1928,13 +1893,6 @@ class RowParallelLinear(LinearBase):
             loaded_weight = loaded_weight.reshape(1)
 
         param.load_row_parallel_weight(loaded_weight=loaded_weight)
-
-    def post_comm_hook(self, context: SPExecutionContext, output: Any) -> Any:
-        if self.reduce_results and self.tp_size > 1:
-            if isinstance(output, tuple):
-                return tensor_model_parallel_all_reduce(output[0]), output[1]
-            return tensor_model_parallel_all_reduce(output)
-        return output
 
     def forward(
         self,
