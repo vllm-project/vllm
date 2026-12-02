@@ -555,7 +555,6 @@ class EngineCoreReadyResponse:
     allow_missing_mm_embeddings: bool = False
     max_mm_embeds_per_request: int | None = None
     device_type: str | None = None
-    max_unchunked_prompt_len: int | None = None
 
 
 ready_response = EngineCoreReadyResponse(
@@ -609,7 +608,6 @@ ready_response = EngineCoreReadyResponse(
     allow_missing_mm_embeddings=True,
     max_mm_embeds_per_request=16384,
     device_type="cpu",
-    max_unchunked_prompt_len=512,
 )
 
 nixl_stats = {

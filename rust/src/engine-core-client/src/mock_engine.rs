@@ -85,7 +85,6 @@ pub fn default_ready_response() -> EngineCoreReadyResponse {
         allow_missing_mm_embeddings: false,
         max_mm_embeds_per_request: None,
         device_type: None,
-        max_unchunked_prompt_len: None,
     }
 }
 

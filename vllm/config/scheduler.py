@@ -407,19 +407,10 @@ class SchedulerConfig:
         """Longest prompt that fits in one scheduling step, or None when
         prompts may be split across steps.
 
-        Without chunked prefill, a longer prompt can never be scheduled and
-        would block the waiting queue. The step also reserves the draft slots
-        of speculative decoding. `long_prefill_token_threshold` does not lower
-        this limit: the scheduler applies it only with chunked prefill. The
-        scheduler does not hold back multimodal encoder-only requests, so they
-        have no limit.
-
-        The engine reports this value to the frontends (Python and Rust), which
-        reject longer prompts on admission. This counts the whole prompt: with
-        prefix caching on, a prompt above the limit is rejected even when a
-        cache hit would leave few enough tokens to fit in one step (e.g. a warm
-        513-token prompt with a 512-token limit). That needs chunked prefill
-        off and a limit below `max_model_len`.
+        The step also reserves the draft slots of speculative decoding.
+        `long_prefill_token_threshold` does not lower this limit: the scheduler
+        applies it only with chunked prefill. The scheduler does not hold back
+        multimodal encoder-only requests, so they have no limit.
         """
         if self.enable_chunked_prefill or is_mm_encoder_only:
             return None
@@ -435,19 +426,34 @@ class SchedulerConfig:
         )
         return min(budget, self.max_num_batched_tokens - num_draft_slots)
 
+    def verify_unchunked_prefill(
+        self,
+        max_prompt_len: int,
+        speculative_config: "SpeculativeConfig | None" = None,
+        is_mm_encoder_only: bool = False,
+    ) -> None:
+        """Check that the longest prompt fits in one scheduling step when
+        chunked prefill is disabled.
+
+        A longer prompt would never be scheduled and would block the waiting
+        queue.
+        """
+        limit = self.max_unchunked_prompt_len(speculative_config, is_mm_encoder_only)
+        if limit is None or limit >= max_prompt_len:
+            return
+        raise ValueError(
+            "Chunked prefill is disabled, so each prompt is prefilled in one "
+            f"step, but a step fits only {limit} prompt tokens "
+            f"(max_num_batched_tokens={self.max_num_batched_tokens}, "
+            f"max_num_scheduled_tokens={self.max_num_scheduled_tokens}, less "
+            "any speculative decoding draft slots), fewer than the "
+            f"{max_prompt_len} that max_model_len allows. Please increase "
+            "max_num_batched_tokens (and max_num_scheduled_tokens, if set) or "
+            "decrease max_model_len."
+        )
+
     def verify_max_model_len(self, max_model_len: int) -> Self:
-        if (
-            self.max_num_batched_tokens < max_model_len
-            and not self.enable_chunked_prefill
-        ):
-            raise ValueError(
-                f"max_num_batched_tokens ({self.max_num_batched_tokens}) is "
-                f"smaller than max_model_len ({max_model_len}). "
-                "This effectively limits the maximum sequence length to "
-                "max_num_batched_tokens and makes vLLM reject longer "
-                "sequences. Please increase max_num_batched_tokens or "
-                "decrease max_model_len."
-            )
+        self.verify_unchunked_prefill(max_model_len)
 
         if self.max_num_batched_tokens < self.max_num_seqs:
             raise ValueError(

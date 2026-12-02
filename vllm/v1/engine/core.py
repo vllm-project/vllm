@@ -129,28 +129,6 @@ HANDSHAKE_TIMEOUT_MINS = 5
 _R = TypeVar("_R")  # Return type for collective_rpc
 
 
-def _warn_unchunked_prompt_limit(vllm_config: VllmConfig) -> None:
-    """Explain the prompt limit after chunked prefill is disabled at startup.
-
-    Startup config validation already ran with chunked prefill enabled, so the
-    token budget may be smaller than max_model_len. Longer prompts are rejected
-    on admission instead of waiting forever for a step that can hold them.
-    """
-    limit = vllm_config.scheduler_config.max_unchunked_prompt_len(
-        vllm_config.speculative_config, vllm_config.is_mm_encoder_only
-    )
-    max_model_len = vllm_config.model_config.max_model_len
-    if limit is not None and limit < max_model_len:
-        logger.warning(
-            "Chunked prefill is disabled, so a prompt must be scheduled in a "
-            "single step: prompts longer than %d tokens will be rejected "
-            "although max_model_len is %d. Increase --max-num-batched-tokens "
-            "(and --max-num-scheduled-tokens, if set) to accept longer prompts.",
-            limit,
-            max_model_len,
-        )
-
-
 class EngineCore:
     """Inner loop of vLLM's Engine."""
 
@@ -219,7 +197,24 @@ class EngineCore:
             if vllm_config.scheduler_config.enable_chunked_prefill:
                 logger.warning("Disabling chunked prefill for model without KVCache")
                 vllm_config.scheduler_config.enable_chunked_prefill = False
-                _warn_unchunked_prompt_limit(vllm_config)
+                # Config validation ran with chunked prefill on, and the workers
+                # are already sized by the step budget, so fit max_model_len to
+                # it: a longer prompt would never be scheduled.
+                max_model_len = vllm_config.model_config.max_model_len
+                limit = vllm_config.scheduler_config.max_unchunked_prompt_len(
+                    vllm_config.speculative_config, vllm_config.is_mm_encoder_only
+                )
+                if limit is not None and limit < max_model_len:
+                    logger.warning(
+                        "Lowering max_model_len from %d to %d, the most a model "
+                        "without KV cache can process in one step. Increase "
+                        "--max-num-batched-tokens (and --max-num-scheduled-tokens, "
+                        "if set) to accept longer prompts.",
+                        max_model_len,
+                        limit,
+                    )
+                    vllm_config.model_config.max_model_len = limit
+                    self.collective_rpc("update_max_model_len", args=(limit,))
             # There are no blocks to share, and the KV cache coordinator
             # requires a cacheable group when prefix caching is on.
             # This also overrides an explicit --enable-prefix-caching (#55049).
@@ -2233,10 +2228,6 @@ class EngineCoreProc(EngineCore):
             data_parallel_rank=self.engine_index,
             max_num_seqs=scheduler_config.max_num_seqs,
             max_num_batched_tokens=scheduler_config.max_num_batched_tokens,
-            max_unchunked_prompt_len=scheduler_config.max_unchunked_prompt_len(
-                self.vllm_config.speculative_config,
-                self.vllm_config.is_mm_encoder_only,
-            ),
             instance_id=self.vllm_config.instance_id,
             supports_lora=self.vllm_config.lora_config is not None,
             max_loras=(

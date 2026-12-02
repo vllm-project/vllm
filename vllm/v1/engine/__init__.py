@@ -181,12 +181,6 @@ class EngineCoreReadyResponse:
     # `DeviceConfig.device_type` of this engine (e.g. `cuda`, `cpu`), which the
     # stat loggers of frontends without a VllmConfig (the Rust frontend) print.
     device_type: str | None = None
-    # Longest prompt the engine can schedule in one step when it does not
-    # chunk prefills (`SchedulerConfig.max_unchunked_prompt_len`), else None.
-    # The engine may disable chunked prefill during initialization, e.g. for a
-    # model without KV cache. Frontends reject longer prompts, which could
-    # never be scheduled.
-    max_unchunked_prompt_len: int | None = None
 
 
 class EngineCoreRequest(

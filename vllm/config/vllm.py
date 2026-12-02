@@ -2197,6 +2197,17 @@ class VllmConfig:
             )
         current_platform.check_and_update_config(self)
 
+        # After the model and platform hooks, which may disable chunked prefill
+        # or change the step budget.
+        if (model_config := self.model_config) is not None:
+            # A generate request leaves room for one output token.
+            num_output_tokens = 1 if model_config.runner_type == "generate" else 0
+            self.scheduler_config.verify_unchunked_prefill(
+                model_config.max_model_len - num_output_tokens,
+                self.speculative_config,
+                self.is_mm_encoder_only,
+            )
+
         # After the platform hook, which has the last word on async scheduling.
         if (
             self.diffusion_config is not None
