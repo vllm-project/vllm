@@ -40,6 +40,7 @@ pub struct AppState {
     served_model_names: Vec<String>,
     /// Shared chat facade used by all requests.
     pub chat: ChatLlm,
+    pub(crate) forward_request_headers: Vec<crate::ForwardHeaderName>,
     /// HTTP/API-server behavior switches.
     pub api_server_options: ApiServerOptions,
     /// `system_fingerprint` of chat and completion responses, fixed at
@@ -88,6 +89,7 @@ impl AppState {
         Self {
             served_model_names,
             chat,
+            forward_request_headers: Vec::new(),
             api_server_options: ApiServerOptions::default(),
             system_fingerprint: None,
             cors: CorsConfig::default(),

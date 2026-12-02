@@ -18,7 +18,17 @@ use vllm_engine_core_client::test_utils::{
     decode_add_request, decode_prompt_token_ids, spawn_mock_engine_task,
 };
 use vllm_managed_engine::allocate_handshake_port;
+use vllm_proto as pb;
 use zeromq::{SocketRecv as _, SocketSend as _, ZmqMessage};
+
+fn token_only_model() -> Result<tempfile::TempDir> {
+    let dir = tempfile::tempdir()?;
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"model_type":"qwen3","vocab_size":128}"#,
+    )?;
+    Ok(dir)
+}
 
 fn serve(model: &Path, socket: &Path, alias: &str, args: &[&str]) -> Result<Child> {
     Ok(Command::new(env!("CARGO_BIN_EXE_vllm-rs"))
@@ -56,12 +66,8 @@ async fn wait_for_server(child: &mut Child, socket: &Path) -> Result<Client> {
 
 #[tokio::test]
 async fn remote_completion_uses_worker_default_for_frontend_alias() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = token_only_model()?;
     let model = dir.path();
-    std::fs::write(
-        model.join("config.json"),
-        r#"{"model_type":"qwen3","vocab_size":128}"#,
-    )?;
     let worker_socket = model.join("worker.sock");
     let frontend_socket = model.join("frontend.sock");
 
@@ -152,5 +158,117 @@ async fn remote_completion_uses_worker_default_for_frontend_alias() -> Result<()
     worker.kill().await?;
     drop(stop_engine);
     engine.await?;
+    Ok(())
+}
+
+struct RecordingWorker(tokio::sync::mpsc::UnboundedSender<(u32, tonic::metadata::MetadataMap)>);
+
+#[tonic::async_trait]
+impl pb::inference_server::Inference for RecordingWorker {
+    type GenerateStreamStream = tokio_stream::Pending<Result<pb::GenerateResponse, tonic::Status>>;
+
+    async fn generate(
+        &self,
+        _: tonic::Request<pb::GenerateRequest>,
+    ) -> Result<tonic::Response<pb::GenerateResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("expected GenerateStream"))
+    }
+
+    async fn generate_stream(
+        &self,
+        request: tonic::Request<pb::GenerateRequest>,
+    ) -> Result<tonic::Response<Self::GenerateStreamStream>, tonic::Status> {
+        let (metadata, _, request) = request.into_parts();
+        let Some(pb::generate_request::Prompt::TokenIds(prompt)) = request.prompt else {
+            return Err(tonic::Status::invalid_argument("expected token IDs"));
+        };
+        self.0.send((prompt.ids[0], metadata)).unwrap();
+        Ok(tonic::Response::new(tokio_stream::pending()))
+    }
+}
+
+#[tokio::test]
+async fn remote_generation_preserves_each_callers_routing_headers() -> Result<()> {
+    let dir = token_only_model()?;
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let (record, mut calls) = tokio::sync::mpsc::unbounded_channel();
+    let worker = tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(pb::inference_server::InferenceServer::new(RecordingWorker(
+                record,
+            )))
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+    );
+
+    let socket = dir.path().join("frontend.sock");
+    let port = allocate_handshake_port("127.0.0.1")?;
+    let mut frontend = serve(
+        dir.path(),
+        &socket,
+        "chat",
+        &[
+            "--grpc-port",
+            &port.to_string(),
+            "--remote-generation-url",
+            &url,
+            "--max-model-len",
+            "8",
+            "--forward-request-header=X-Route",
+            "--forward-request-header=x-route",
+            "--forward-request-header=x-region",
+        ],
+    )?;
+    let http = wait_for_server(&mut frontend, &socket).await?;
+    let mut grpc =
+        pb::inference_client::InferenceClient::connect(format!("http://127.0.0.1:{port}")).await?;
+    let batch = http
+        .post("http://localhost/v1/completions")
+        .header("x-route", "first")
+        .header("x-route", "second")
+        .header("x-unlisted", "private")
+        .json(&json!({"model":"chat","prompt":[[21],[22]],"max_tokens":1}))
+        .send();
+    let mut rpc = tonic::Request::new(pb::GenerateRequest {
+        prompt: Some(pb::generate_request::Prompt::TokenIds(pb::TokenIds {
+            ids: vec![23],
+        })),
+        response: Some(pb::ResponseOptions {
+            output_text: Some(false),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    rpc.metadata_mut().insert("x-region", "west".parse()?);
+    rpc.metadata_mut().insert("x-unlisted", "private".parse()?);
+    // Both callers stay in flight until the worker has seen all three submissions.
+    let mut observed = Vec::new();
+    tokio::select! {
+        result = batch => anyhow::bail!("HTTP batch returned early: {result:?}"),
+        result = grpc.generate(rpc) => anyhow::bail!("gRPC call returned early: {result:?}"),
+        result = timeout(Duration::from_secs(15), async {
+            for _ in 0..3 {
+                observed.push(calls.recv().await.context("worker stopped")?);
+            }
+            anyhow::Ok(())
+        }) => result.context("waiting for the worker to receive all prompts")??,
+    }
+    observed.sort_unstable_by_key(|(prompt, _)| *prompt);
+    let expected = [
+        (21, &["first", "second"][..], None),
+        (22, &["first", "second"][..], None),
+        (23, &[][..], Some("west")),
+    ];
+    for ((prompt, headers), (expected_prompt, routes, region)) in observed.into_iter().zip(expected)
+    {
+        assert_eq!(prompt, expected_prompt);
+        let values: Vec<_> =
+            headers.get_all("x-route").iter().map(|v| v.to_str().unwrap()).collect();
+        assert_eq!(values, routes);
+        assert_eq!(headers.get("x-region").map(|v| v.to_str().unwrap()), region);
+        assert!(headers.get("x-unlisted").is_none());
+    }
+    frontend.kill().await?;
+    worker.abort();
     Ok(())
 }
