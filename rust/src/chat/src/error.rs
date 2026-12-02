@@ -161,18 +161,6 @@ pub enum Error {
         #[source]
         error: BoxedError,
     },
-    #[error(
-        "gpt_oss uses native Harmony output parsing; generic {kind} parser override `{selection}` is not supported"
-    )]
-    HarmonyParserOverrideUnsupported {
-        kind: &'static str,
-        selection: String,
-    },
-    #[error("harmony output parsing failed")]
-    HarmonyOutputParsing {
-        #[source]
-        error: BoxedError,
-    },
     #[error("chat request stream `{request_id}` closed before terminal output")]
     StreamClosedBeforeTerminalOutput { request_id: String },
     #[error("tool call stream state is inconsistent: {message}")]
@@ -201,6 +189,28 @@ pub enum Error {
 pub type Result<T> = std::result::Result<T, Error>;
 
 impl Error {
+    /// Whether this is a media URL the request named that could not be
+    /// fetched: a malformed URL, a host that cannot be resolved or reached,
+    /// that answered an error status or ran out of the fetch budget, or a
+    /// download over the size cap. Answered as 422, as in Python; a fetch
+    /// that failed on this side stays a server error.
+    pub fn is_unfetchable_media(&self) -> bool {
+        use llm_multimodal::{MediaConnectorError, MediaErrorCode, MediaFault, MultiModalError};
+
+        match self {
+            Self::Media(MultiModalError::Media(error)) => match error {
+                MediaConnectorError::InvalidUrl(_)
+                | MediaConnectorError::PayloadTooLarge { .. } => true,
+                _ => {
+                    error.code() == MediaErrorCode::FetchFailed
+                        && error.fault() != MediaFault::Internal
+                }
+            },
+            Self::MediaAfterPreprocessed { source, .. } => source.is_unfetchable_media(),
+            _ => false,
+        }
+    }
+
     /// Classify this error as a client request-validation failure (with its
     /// canonical OpenAI `param`, if any), a request that cannot be taken now,
     /// or an internal server failure.
@@ -263,8 +273,6 @@ impl Error {
             | Self::ParserInitialization { .. }
             | Self::UnusableAutoParser { .. }
             | Self::OutputParserInitialization { .. }
-            | Self::HarmonyParserOverrideUnsupported { .. }
-            | Self::HarmonyOutputParsing { .. }
             | Self::StreamClosedBeforeTerminalOutput { .. }
             | Self::ToolCallStreamInvariant { .. }
             | Self::Tokenizer(vllm_tokenizer::TokenizerError::Backend { .. }) => {
