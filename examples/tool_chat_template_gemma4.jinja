@@ -84,7 +84,7 @@
     {%- endfor -%}
 {%- endmacro -%}
 {%- macro format_function_declaration(tool_data) -%}
-    declaration:{{- tool_data['function']['name'] -}}{description:<|"|>{{- tool_data['function']['description'] -}}<|"|>
+    declaration:{{- tool_data['function']['name'] -}}{description:<|"|>{{- tool_data['function']['description'] or '' -}}<|"|>
     {%- set params = tool_data['function']['parameters'] -%}
     {%- if params -%}
         ,parameters:{

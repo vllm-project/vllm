@@ -6,7 +6,10 @@ import pytest
 import torch
 
 from vllm.config import ModelConfig, VllmConfig
-from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
+from vllm.entrypoints.openai.chat_completion.protocol import (
+    ChatCompletionRequest,
+    ChatCompletionToolsParam,
+)
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs.engine import MultiModalInput
 from vllm.multimodal.inputs import MultiModalKwargsItems, PlaceholderRange
@@ -1256,3 +1259,40 @@ class TestGranite20bFcSystemMessage:
             add_generation_prompt=True,
         )
         assert result.rstrip().endswith("ASSISTANT:")
+
+
+@pytest.mark.parametrize(
+    "template_path",
+    sorted(EXAMPLES_DIR.glob("tool_chat_template_*.jinja")),
+    ids=lambda path: path.name,
+)
+def test_example_tool_template_renders_tool_without_description(template_path):
+    """The OpenAI API leaves a function's description optional, and a request
+    without one passes `description=None` to the template. It must neither
+    fail (a 400) nor show the model the string "None"."""
+    tool = ChatCompletionToolsParam(
+        type="function",
+        function={
+            "name": "get_weather",
+            "parameters": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+            },
+        },
+    )
+    # Some templates list the tools only next to a system message.
+    conversation: list[ConversationMessage] = [
+        {"role": "system", "content": "You are a helpful assistant."},
+        {"role": "user", "content": "What is the weather in Paris?"},
+    ]
+    result = safe_apply_chat_template(
+        ModelConfig("facebook/opt-125m", tokenizer="facebook/opt-125m"),
+        get_tokenizer("facebook/opt-125m"),
+        conversation,
+        tools=[tool.model_dump()],
+        chat_template=load_chat_template(template_path),
+        tokenize=False,
+        add_generation_prompt=True,
+    )
+    assert "get_weather" in result
+    assert "None" not in result
