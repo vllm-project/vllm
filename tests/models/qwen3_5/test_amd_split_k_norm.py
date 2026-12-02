@@ -32,9 +32,9 @@ def test_split_k_partials_norm_matches_unfused(
     if not rocm_aiter_ops.is_fused_reduce_add_rmsnorm_supported():
         pytest.skip("Needs AITER's fused_reduce_add_rmsnorm (ROCm/aiter#6678)")
 
-    from vllm.models.qwen3_5.amd.model import (
+    from vllm.models.qwen3_5.amd.model import Qwen3_5RMSNorm
+    from vllm.models.qwen3_5.amd.ops.split_k_linear import (
         SPLIT_K_NORM_MAX_TOKENS,
-        Qwen3_5RMSNorm,
         SplitKPartialsLinearMethod,
     )
 
