@@ -190,19 +190,13 @@ def _silu_mul_quant_fp8_packed_kernel(
     # persistent with grid_m-stride loop
     while row_start < M:
         if USE_ROW_EXPERT_IDS:
-            tile_rows = row_start + row_offsets
-            row_ids = tl.load(
-                row_expert_ids_ptr + tile_rows, mask=tile_rows < M, other=-1
-            )
-            live_rows = row_ids >= 0
-            process_row = tl.max(live_rows.to(tl.int32), axis=0) != 0
+            # Expert segments start on tile boundaries, with live rows first.
+            process_row = tl.load(row_expert_ids_ptr + row_start) >= 0
         else:
             process_row = True
         if process_row:
             rows = row_start + row_offsets
             row_mask = rows < M
-            if USE_ROW_EXPERT_IDS:
-                row_mask = row_mask & live_rows
             input_row_start = rows[:, None] * input_stride_m
             output_row_start = rows[:, None] * output_q_stride_m
 
@@ -293,7 +287,9 @@ def silu_mul_quant_fp8_packed_triton(
     exclusive end of an expert's live rows, including earlier alignment gaps.
     An expert starts at the preceding end rounded up to `expert_alignment`.
     Padding outputs are left unwritten and must not be consumed as live rows.
-    Alternatively, `row_expert_ids` marks padding with negative expert IDs.
+    Alternatively, `row_expert_ids` is the grouped scatter layout: each expert
+    starts on a row-tile boundary, with live rows followed by negative IDs.
+    Only tiles whose first ID is negative are skipped; mixed tiles are written.
     With neither layout the kernel quantizes every row.
     """
     assert input.dim() == 2
