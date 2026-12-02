@@ -1365,8 +1365,7 @@ def test_mooncake_compile_cache_store_e2e_rocm(vllm_runner, tmp_path, monkeypatc
             assert "Warmed up AITER GEMMs" in gen1.logs
             assert "Published the compile cache" in gen1.logs
             compiled = _cache_files(gen1_cache)
-            gemms = _cache_files(gen1_cache, "_gemm_a16_w16_kernel.*")
-            assert gemms
+            assert compiled
 
         # gen1 is fully stopped: only the Mooncake store can serve the bundle.
         gen2_start = time.time()
@@ -1385,13 +1384,14 @@ def test_mooncake_compile_cache_store_e2e_rocm(vllm_runner, tmp_path, monkeypatc
                 (gen2_cache / name).stat().st_mtime < gen2_start for name in compiled
             ), "gen2 recompiled instead of adopting the store's bundle"
 
-            # The engine hits the daemon-adopted GEMMs: same root. It still
-            # compiles the attention and sampling kernels the daemon never runs.
+            # The engine hits the daemon-adopted kernels: same root. It also
+            # compiles the attention and sampling kernels the daemon never runs,
+            # so only the adopted files can keep gen1's mtime.
             monkeypatch.setenv("TRITON_CACHE_DIR", str(gen2_cache))
             gen2_outputs = generate(vllm_runner, case, gen2.socket_dir, fallback=False)
-            assert _cache_files(gen2_cache, "_gemm_a16_w16_kernel.*") == gemms, (
-                "gen2 engine recompiled instead of hitting the daemon's cache"
-            )
+            assert all(
+                (gen2_cache / name).stat().st_mtime < gen2_start for name in compiled
+            ), "gen2 engine recompiled instead of hitting the daemon's cache"
 
     assert gen2_outputs == baseline_outputs
 
