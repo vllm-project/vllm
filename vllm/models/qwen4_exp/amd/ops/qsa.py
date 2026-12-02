@@ -381,11 +381,13 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     fp8_dtype: tl.constexpr = k_cache_ptr.dtype.element_ty
     if FP8_QK_DOTS:
         # e4m3 keeps 3 mantissa bits, so split each query row into hi + lo
-        # parts. A power-of-two row scale keeps BF16's 8 significant bits
-        # intact, so hi + lo holds them almost exactly. The row max lands in
-        # (64, 128], below both e4m3 maxima (240, 448) even if log2 rounds.
+        # parts: 4 + 4 significant bits hold a BF16 value's 8 almost exactly.
         query_f32 = query.to(tl.float32)
         query_amax = tl.maximum(tl.max(tl.abs(query_f32), axis=1), 1.0e-30)
+        # The scale must be a power of two: any other scale fills the fp32
+        # mantissa, and hi + lo keeps only 8 of its bits. 2^ceil(log2 amax)
+        # / 2^7 puts the row max in (64, 128], below both e4m3 maxima (240
+        # fnuz, 448 fn) even if log2 rounds the wrong way.
         query_scale = tl.math.exp2(tl.math.ceil(tl.math.log2(query_amax)) - 7.0)
         query_f32 = query_f32 / query_scale[:, None]
         query = query_f32.to(fp8_dtype)
