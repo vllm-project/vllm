@@ -77,6 +77,7 @@ def reload_weights(
         return
 
     if not is_checkpoint_format:
+        _validate_kernel_format_reload(model)
         logger.warning(
             "Reloading from disk means that weights will be in checkpoint format. "
             "Please use `is_checkpoint_format=True` "
@@ -112,6 +113,14 @@ def _get_reload_loader(model: nn.Module, load_config: LoadConfig) -> BaseModelLo
     return get_model_loader(load_config)
 
 
+def _validate_kernel_format_reload(model: nn.Module) -> None:
+    for module in model.modules():
+        method = getattr(module, "quant_method", None)
+        validate = getattr(method, "validate_kernel_weight_reload", None)
+        if validate is not None:
+            validate()
+
+
 def reload_weights_from_iterator(
     vllm_config: VllmConfig,
     model: nn.Module,
@@ -137,7 +146,8 @@ def reload_weights_from_iterator(
         finish_reload(model, model_config, device)
 
     else:
-        # load weights from kernel format
+        # Validate before copying any input from the iterator.
+        _validate_kernel_format_reload(model)
         logger.warning_once(
             "Reloading with `is_checkpoint_format=False` requires that "
             "weights be in kernel format and already sharded",
