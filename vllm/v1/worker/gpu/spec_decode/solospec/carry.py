@@ -26,11 +26,14 @@ def carry_source_rows(
     num_rejected: torch.Tensor,
     num_steps: int,
     num_rows: int,
+    carry_last_verify_row: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """The verified rows that predict each draft position of the next block.
 
     Draft row `r` (1-based) of a request reads the verifier row `r` past its
     last accepted one, which exists only for the rows that were rejected.
+    Without `carry_last_verify_row`, the last verify row is not carried:
+    `r <= num_rejected - 1`.
 
     Returns:
         `[num_reqs, num_steps]` row indices into the target's hidden states,
@@ -41,7 +44,8 @@ def carry_source_rows(
     last_accepted = query_start_loc[1:].to(torch.int64) - num_rejected - 1
     offsets = torch.arange(1, num_steps + 1, device=num_rejected.device)
     rows = last_accepted[:, None] + offsets[None, :]
-    valid = offsets[None, :] <= num_rejected[:, None]
+    num_carried = num_rejected if carry_last_verify_row else num_rejected - 1
+    valid = offsets[None, :] <= num_carried[:, None]
     return rows.clamp_(min=0, max=max(num_rows - 1, 0)), valid
 
 
@@ -60,13 +64,15 @@ def _slice_top_k_kernel(
     TOP_K: tl.constexpr,
     TOP_K_PAD: tl.constexpr,
     SLICE: tl.constexpr,
+    CARRY_LAST_VERIFY_ROW: tl.constexpr,
 ):
     row = tl.program_id(0)
     part = tl.program_id(1)
     req = row // NUM_STEPS
     step = row % NUM_STEPS
     num_rejected = tl.load(num_rejected_ptr + req)
-    if step >= num_rejected:
+    num_carried = num_rejected if CARRY_LAST_VERIFY_ROW else num_rejected - 1
+    if step >= num_carried:
         return
     src = tl.load(row_ends_ptr + req).to(tl.int64) - num_rejected + step
     offs = part * SLICE + tl.arange(0, SLICE)
@@ -108,14 +114,16 @@ def _carry_top_k_kernel(
     TOP_K_PAD: tl.constexpr,
     NUM_CANDIDATES: tl.constexpr,
     CANDIDATES_PAD: tl.constexpr,
+    CARRY_LAST_VERIFY_ROW: tl.constexpr,
 ):
     row = tl.program_id(0)
     req = row // NUM_STEPS
     step = row % NUM_STEPS
     num_rejected = tl.load(num_rejected_ptr + req)
+    num_carried = num_rejected if CARRY_LAST_VERIFY_ROW else num_rejected - 1
     k = tl.arange(0, TOP_K_PAD)
     in_k = k < TOP_K
-    valid = step < num_rejected
+    valid = step < num_carried
     tl.store(out_valid_ptr + row, valid)
     if not valid:
         # The blend reads these rows too, so they name a real token.
@@ -164,6 +172,7 @@ def carry_top_k(
     probs: torch.Tensor,
     # [num_reqs * num_steps], bool, written
     valid: torch.Tensor,
+    carry_last_verify_row: bool = True,
 ) -> None:
     """The verifier's top-k token ids for each draft row and their
     renormalized probabilities without the mask token: the drafter must not be
@@ -171,7 +180,8 @@ def carry_top_k(
 
     Draft row `r` (1-based) of request `i` reads row
     `row_ends[i] - num_rejected[i] + r - 1` of `logits`, which exists only for
-    `r <= num_rejected[i]`; `valid` tells which rows do.
+    `r <= num_rejected[i]`; `valid` tells which rows do. Without
+    `carry_last_verify_row`, the last of these rows is not carried either.
     """
     assert logits.stride(1) == 1
     num_rows = row_ends.shape[0] * num_steps
@@ -196,6 +206,7 @@ def carry_top_k(
         TOP_K=top_k,
         TOP_K_PAD=top_k_pad,
         SLICE=_SLICE,
+        CARRY_LAST_VERIFY_ROW=carry_last_verify_row,
     )
     num_candidates = num_slices * top_k
     _carry_top_k_kernel[(num_rows,)](
@@ -212,6 +223,7 @@ def carry_top_k(
         TOP_K_PAD=top_k_pad,
         NUM_CANDIDATES=num_candidates,
         CANDIDATES_PAD=triton.next_power_of_2(num_candidates),
+        CARRY_LAST_VERIFY_ROW=carry_last_verify_row,
     )
 
 

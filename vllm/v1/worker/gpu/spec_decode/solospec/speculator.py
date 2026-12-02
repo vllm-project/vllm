@@ -143,6 +143,7 @@ class SoloSpecSpeculator(DraftModelSpeculator):
         self.options = options
         self.mask_token_id = options.mask_token_id
         self.carry_top_k = options.carry_top_k
+        self.carry_last_verify_row = options.carry_last_verify_row
         self.adapter: DraftAdapter | None = None
         self.draft_routing: DraftRouting | None = None
 
@@ -475,6 +476,7 @@ class SoloSpecSpeculator(DraftModelSpeculator):
             self.carry_ids[:num_rows],
             self.carry_probs[:num_rows],
             self.carry_valid[:num_rows],
+            self.carry_last_verify_row,
         )
         blend_carry(
             embeds[: num_reqs * self.num_query_per_req].view(

@@ -34,6 +34,10 @@ class SoloSpecOptions(BaseModel):
     carry_top_k: int = Field(default=8, ge=0)
     """Width of the verifier distributions carried into the next draft block.
     0 drafts from mask tokens only."""
+    carry_last_verify_row: bool = True
+    """Whether the carry also seeds the draft position that the last verify
+    row predicts. False leaves that position a mask token, for an adapter
+    trained that way."""
     moe_routing: Literal["per_token", "shared"] = "per_token"
     """How the draft pass selects MoE experts: for each token, as the target
     does, or one set for all rows of a draft block, which costs less MoE time."""

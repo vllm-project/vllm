@@ -254,6 +254,62 @@ def test_carry_from_the_sampler_logits_equals_the_carry_from_the_lm_head():
         assert torch.equal(expected, actual)
 
 
+@pytest.mark.parametrize("carry_last_verify_row", [True, False])
+def test_carry_can_leave_out_the_last_verify_row(carry_last_verify_row):
+    """Three requests verified 3 drafts each and rejected 1, 3 and none of
+    them. Without carry_last_verify_row, the draft position that the block's
+    last verify row predicts is not carried."""
+    rows, valid = carry_source_rows(
+        torch.tensor([0, 4, 8, 12]),
+        torch.tensor([1, 3, 0]),
+        3,
+        12,
+        carry_last_verify_row,
+    )
+    assert rows.tolist() == [[3, 4, 5], [5, 6, 7], [11, 11, 11]]
+    if carry_last_verify_row:
+        assert valid.tolist() == [[1, 0, 0], [1, 1, 1], [0, 0, 0]]
+    else:
+        assert valid.tolist() == [[0, 0, 0], [1, 1, 0], [0, 0, 0]]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("carry_last_verify_row", [True, False])
+@torch.no_grad()
+def test_carry_top_k_carries_the_rows_that_carry_source_rows_marks(
+    carry_last_verify_row,
+):
+    """The carry kernels take the same rows, with or without the last verify
+    row. Each request's logits rows are its query rows, as the sampler's."""
+    device = "cuda"
+    query_start_loc = torch.tensor([0, 4, 8, 12], device=device)
+    num_rejected = torch.tensor([1, 3, 0], dtype=torch.int32, device=device)
+    rows, expected = carry_source_rows(
+        query_start_loc, num_rejected, 3, 12, carry_last_verify_row
+    )
+    # FP32, so that the top k has no ties.
+    logits = torch.randn(12, 5000, device=device)
+    token_ids = torch.zeros(9, 2, dtype=torch.int64, device=device)
+    probs = torch.zeros(9, 2, device=device)
+    valid = torch.zeros(9, dtype=torch.bool, device=device)
+
+    carry_top_k(
+        logits,
+        query_start_loc[1:],
+        num_rejected,
+        3,
+        MASK,
+        token_ids,
+        probs,
+        valid,
+        carry_last_verify_row,
+    )
+
+    assert torch.equal(valid, expected.flatten())
+    ref_ids, _ = _carry_reference(logits[rows.flatten()[valid]], MASK, 2)
+    assert torch.equal(token_ids[valid], ref_ids)
+
+
 class _Attention(torch.nn.Module):
     packed_modules_mapping = {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}
 
