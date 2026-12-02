@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Triton-based MoE expert implementations."""
 
+import os
+
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
@@ -70,6 +72,9 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.multi_stream_utils import maybe_execute_in_parallel
+
+# Fused activation + per-token FP8 quantization off ROCm, see cutlass_moe.py.
+_FUSED_ACT_QUANT = os.environ.get("VLLM_CUTLASS_MOE_FUSED_ACT_QUANT", "1") == "1"
 
 
 @triton.jit
@@ -672,9 +677,15 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                 quant_dtype=current_platform.fp8_dtype(),
             )
         elif (
-            # Only benchmarked on ROCm.
-            current_platform.is_rocm()
-            and activation == MoEActivation.SILU
+            # ROCm: SiLU only (as benchmarked there). Elsewhere also tanh-GELU,
+            # unless VLLM_CUTLASS_MOE_FUSED_ACT_QUANT=0.
+            (
+                (current_platform.is_rocm() and activation == MoEActivation.SILU)
+                or (
+                    _FUSED_ACT_QUANT
+                    and activation in (MoEActivation.SILU, MoEActivation.GELU_TANH)
+                )
+            )
             and self.activation_config.clamp_limit is None
             and self.quant_config.use_fp8_w8a8
             and self.per_act_token_quant
@@ -696,6 +707,7 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                 topk_ids if skip_invalid else None,
                 expert_map if skip_invalid else None,
                 num_align_experts,
+                gelu_tanh=activation == MoEActivation.GELU_TANH,
             )
         else:
             self.activation(
