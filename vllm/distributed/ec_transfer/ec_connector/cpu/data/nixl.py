@@ -17,6 +17,7 @@ from vllm.logger import init_logger
 
 logger = init_logger(__name__)
 _NIXL_DRAM = "DRAM"
+_NIXL_DRAM_DEVICE_ID = 0
 
 
 class NixlDataTransport(DataTransport):
@@ -74,10 +75,10 @@ class NixlDataTransport(DataTransport):
         """
         # Peers rebuild this dlist from the layout alone (add_remote_peer), so
         # the local dlist must come from the same layout.
-        layout = (base_ptr, num_blocks, block_size_bytes, 0)
+        layout = (base_ptr, num_blocks, block_size_bytes, _NIXL_DRAM_DEVICE_ID)
         block_descs = build_block_descs(*layout)
         self._reg_descs = self._nixl.get_reg_descs(
-            [(base_ptr, total_size_bytes, 0, "")], _NIXL_DRAM
+            [(base_ptr, total_size_bytes, _NIXL_DRAM_DEVICE_ID, "")], _NIXL_DRAM
         )
         self._nixl.register_memory(self._reg_descs, backends=["UCX"])
         try:
