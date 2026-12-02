@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use serde_json::{Map, Value, json};
 use thiserror_ext::AsReport as _;
 use vllm_text::Prompt;
-use vllm_text::tokenizer::{DynTokenizer, Tokenizer};
+use vllm_text::tokenizer::{AddedTokens, DynTokenizer, Tokenizer};
 
 use super::{ChatRenderer, RenderedPrompt, tool_call_arguments_or_empty};
 use crate::error::{Error, Result, bail_chat_template_render, chat_template_render};
@@ -199,8 +199,10 @@ impl ChatRenderer for ErgoChatRenderer {
 }
 
 /// Prompt token IDs built from CONTROL IDs and encoded text segments, each
-/// segment encoded on its own as the reference encoder does. Text never
-/// encodes to added tokens, so it cannot spell framing tokens.
+/// segment encoded on its own as the reference encoder does. Text skips the
+/// special added tokens, so it cannot spell framing tokens, but matches the
+/// non-special ones (SentencePiece pieces such as tab runs and HTML tags), as
+/// `ErgoTokenizer` does.
 struct TokenWriter<'a> {
     tokenizer: &'a dyn Tokenizer,
     ids: Vec<u32>,
@@ -209,9 +211,8 @@ struct TokenWriter<'a> {
 impl TokenWriter<'_> {
     fn text(&mut self, text: &str) -> Result<()> {
         if !text.is_empty() {
-            // TODO: skip only special added tokens once the tokenizer supports it;
-            // `ErgoTokenizer` matches the non-special ones (tab runs, HTML tags).
-            self.ids.extend(self.tokenizer.encode_ordinary(text)?);
+            self.ids
+                .extend(self.tokenizer.encode_with(text, false, AddedTokens::NonSpecial)?);
         }
         Ok(())
     }
