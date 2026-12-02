@@ -24,6 +24,8 @@ _MIN_PREFILL_HEADS = 8
 class FlashSM120Impl(FlashInferMLASparseSM120Impl):
     """SM120 impl that hands Hy4's per-head learnable sink to the kernel."""
 
+    supports_indexed_sliding_window = True
+
     def __init__(
         self,
         num_heads,
@@ -38,7 +40,7 @@ class FlashSM120Impl(FlashInferMLASparseSM120Impl):
         sinks = mla_args.pop("sinks", None)
         # The causal window comes from FlashWindowIndexer's indices, not the kernel.
         super().__init__(
-            num_heads, head_size, scale, num_kv_heads, alibi_slopes, None,
+            num_heads, head_size, scale, num_kv_heads, alibi_slopes, sliding_window,
             *args, **mla_args,
         )  # fmt: skip
         if sinks is not None and (
