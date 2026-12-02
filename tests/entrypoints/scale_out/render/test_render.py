@@ -13,10 +13,12 @@ import numpy as np
 import orjson
 import pytest
 import pytest_asyncio
+import torch
 from fastapi.responses import JSONResponse
 from PIL import Image
 
 from tests.utils import RemoteLaunchRenderServer
+from vllm.config import ModelConfig, VllmConfig
 from vllm.entrypoints.anthropic.protocol import (
     AnthropicCountTokensRequest,
     AnthropicCountTokensResponse,
@@ -28,9 +30,14 @@ from vllm.entrypoints.anthropic.serving import (
 )
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.entrypoints.openai.completion.protocol import CompletionRequest
+from vllm.entrypoints.openai.models.protocol import BaseModelPath
+from vllm.entrypoints.openai.models.serving import OpenAIModelRegistry
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.entrypoints.scale_out.render.api_router import router
 from vllm.entrypoints.scale_out.render.serving import ServingRender
+from vllm.entrypoints.scale_out.token_in_token_out.mm_serde import (
+    decode_mm_kwargs_item,
+)
 from vllm.entrypoints.scale_out.token_in_token_out.protocol import (
     GenerateRequest,
     MultiModalFeatures,
@@ -39,8 +46,10 @@ from vllm.entrypoints.scale_out.token_in_token_out.protocol import (
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
 from vllm.entrypoints.serve.utils.api_utils import create_json_response
 from vllm.multimodal.utils import encode_image_url, encode_video_url
+from vllm.renderers import renderer_from_config
 from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.sampling_params import SamplingParams
+from vllm.utils.serial_utils import tensor2base64
 
 MODEL_NAME = "vllm/tiny-random-LlamaForCausalLM"
 GPT_OSS_MODEL_NAME = "openai/gpt-oss-20b"
@@ -225,6 +234,132 @@ async def test_render_completion_rejects_beam_search(monkeypatch: pytest.MonkeyP
     render_completion.assert_not_awaited()
 
 
+@pytest.fixture(scope="module")
+def qwen2_vl_serving_render() -> ServingRender:
+    model_config = ModelConfig(
+        QWEN2_VL_MODEL, limit_mm_per_prompt={"image": 1}, enable_prompt_embeds=True
+    )
+    online_renderer = OnlineRenderer(
+        model_config=model_config,
+        renderer=renderer_from_config(VllmConfig(model_config=model_config)),
+        request_logger=None,
+        chat_template=None,
+        chat_template_content_format="auto",
+    )
+    models = OpenAIModelRegistry(
+        model_config=model_config,
+        base_model_paths=[
+            BaseModelPath(name=QWEN2_VL_MODEL, model_path=QWEN2_VL_MODEL)
+        ],
+    )
+    return ServingRender(models, online_renderer)
+
+
+def _spy_image_transform(
+    monkeypatch: pytest.MonkeyPatch, serving: ServingRender
+) -> list[tuple[int, int]]:
+    image_processor = (
+        serving.online_renderer.renderer.get_mm_processor().info.get_image_processor()
+    )
+    seen_sizes: list[tuple[int, int]] = []
+    preprocess = image_processor.preprocess
+
+    def spy(images, *args, **kwargs):
+        image_list = images if isinstance(images, list) else [images]
+        seen_sizes.extend(image.size for image in image_list)
+        return preprocess(images, *args, **kwargs)
+
+    monkeypatch.setattr(image_processor, "preprocess", spy)
+    return seen_sizes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mm_payload", ["tensors", "none"])
+async def test_render_with_prompt_embeds_transforms_images_only_for_tensors(
+    monkeypatch: pytest.MonkeyPatch,
+    qwen2_vl_serving_render: ServingRender,
+    mm_payload: str,
+):
+    """A chat mixing prompt embeds with an image follows the same rule.
+
+    Prompt embeds have no metadata, so "metadata" is rejected and not tested here.
+    """
+    serving = qwen2_vl_serving_render
+    seen_sizes = _spy_image_transform(monkeypatch, serving)
+    hidden_size = serving.online_renderer.model_config.get_hidden_size()
+    embeds = tensor2base64(torch.zeros(3, hidden_size, dtype=torch.bfloat16))
+    image = Image.new("RGB", (452, 341), color=(len(mm_payload), 7, 59))
+
+    response = await serving.render_chat_request(
+        ChatCompletionRequest(
+            model=QWEN2_VL_MODEL,
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "prompt_embeds", "data": embeds},
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": encode_image_url(image)},
+                        },
+                    ],
+                }
+            ],
+            mm_payload=mm_payload,
+        )
+    )
+
+    assert not isinstance(response, ErrorResponse), response
+    assert ((452, 341) in seen_sizes) is (mm_payload == "tensors")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mm_payload", ["tensors", "metadata", "none"])
+@pytest.mark.parametrize("endpoint", ["chat", "responses"])
+async def test_render_transforms_input_images_only_for_tensors(
+    monkeypatch: pytest.MonkeyPatch,
+    qwen2_vl_serving_render: ServingRender,
+    endpoint: str,
+    mm_payload: str,
+):
+    """The input image reaches the HF transform only when tensors are requested."""
+    serving = qwen2_vl_serving_render
+    seen_sizes = _spy_image_transform(monkeypatch, serving)
+    # A color per case, so the processor cache cannot serve an earlier case.
+    color = (len(endpoint), len(mm_payload), 59)
+    image = Image.new("RGB", (452, 341), color=color)
+    url = encode_image_url(image)
+    if endpoint == "chat":
+        response = await serving.render_chat_request(
+            ChatCompletionRequest(
+                model=QWEN2_VL_MODEL,
+                messages=[
+                    {
+                        "role": "user",
+                        "content": [{"type": "image_url", "image_url": {"url": url}}],
+                    }
+                ],
+                mm_payload=mm_payload,
+            )
+        )
+    else:
+        response = await serving.render_responses_request(
+            ResponsesRequest(
+                model=QWEN2_VL_MODEL,
+                input=[
+                    {
+                        "role": "user",
+                        "content": [{"type": "input_image", "image_url": url}],
+                    }
+                ],
+                mm_payload=mm_payload,
+            )
+        )
+
+    assert not isinstance(response, ErrorResponse), response
+    assert ((452, 341) in seen_sizes) is (mm_payload == "tensors")
+
+
 @pytest.mark.skip_global_cleanup
 def test_responses_render_route_is_registered():
     assert any(route.path == "/v1/responses/render" for route in router.routes)
@@ -282,6 +417,7 @@ async def test_render_responses_returns_generate_request_without_stored_state(
         previous_response_outputs=None,
         tool_server=serving.tool_server,
         skip_mm_cache=True,
+        mm_metadata_only=False,
     )
 
 
@@ -1398,6 +1534,33 @@ def test_chat_render_metadata_payload_omits_tensors_only(qwen2_vl_server, conten
     for key in ("mm_hashes", "mm_placeholders", "mm_metadata"):
         assert metadata["features"][key] == tensors["features"][key]
     assert responses["none"].json()["features"]["mm_metadata"] is None
+
+
+def test_chat_render_tensors_after_metadata_keep_pixel_values(qwen2_vl_server):
+    """A tensors render after a metadata render of the same image keeps pixel_values."""
+    image = Image.new("RGB", (448, 336), color=(7, 99, 201))
+    content = [{"type": "image_url", "image_url": {"url": encode_image_url(image)}}]
+    responses = {
+        mm_payload: httpx.post(
+            qwen2_vl_server.url_for("v1/chat/completions/render"),
+            json={
+                "model": QWEN2_VL_MODEL,
+                "messages": [{"role": "user", "content": content}],
+                "mm_payload": mm_payload,
+            },
+            timeout=120,
+        )
+        for mm_payload in ("metadata", "tensors")
+    }
+
+    assert {r.status_code for r in responses.values()} == {HTTPStatus.OK}
+    metadata = responses["metadata"].json()
+    tensors = responses["tensors"].json()
+    assert metadata["token_ids"] == tensors["token_ids"]
+    for key in ("mm_hashes", "mm_placeholders", "mm_metadata"):
+        assert metadata["features"][key] == tensors["features"][key]
+    (item,) = tensors["features"]["kwargs_data"]["image"]
+    assert "pixel_values" in decode_mm_kwargs_item(item)
 
 
 def test_chat_render_metadata_payload_rejects_modality_without_metadata(
