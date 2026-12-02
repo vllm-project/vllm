@@ -19,10 +19,7 @@ use crate::backend::{
 };
 use crate::error::{Error, Result, bail_multimodal};
 use crate::multimodal::{MultimodalConfigFiles, MultimodalModelInfo};
-use crate::output::{
-    DefaultChatOutputProcessor, HarmonyChatOutputProcessor, ResolvedParsers,
-    validate_harmony_parser_overrides,
-};
+use crate::output::{DefaultChatOutputProcessor, ResolvedParsers};
 use crate::parser::unified::{HfTemplateError, ResponseTemplate};
 use crate::renderer::hf::{HfChatRenderer, MultimodalRenderInfo};
 use crate::renderer::{
@@ -38,14 +35,7 @@ pub struct HfChatBackend {
     chat_renderer: DynChatRenderer,
     multimodal_model_info: Option<MultimodalModelInfo>,
     /// How model output is parsed, resolved from the parser selections.
-    output_parsers: OutputParsers,
-}
-
-/// How [`HfChatBackend`] parses model output.
-enum OutputParsers {
-    /// `gpt_oss` uses native Harmony output parsing.
-    Harmony,
-    Default(ResolvedParsers),
+    output_parsers: ResolvedParsers,
 }
 
 impl HfChatBackend {
@@ -80,21 +70,13 @@ impl HfChatBackend {
         }
         let multimodal_render_info = resolve_multimodal_render_info(multimodal_model_info.as_ref());
         let response_template = load_response_template(&files)?;
-        let output_parsers = if model_type == "gpt_oss" {
-            validate_harmony_parser_overrides(
-                &options.tool_call_parser,
-                &options.reasoning_parser,
-            )?;
-            OutputParsers::Harmony
-        } else {
-            OutputParsers::Default(ResolvedParsers::with_response_template(
-                &model_id,
-                tokenizer.clone(),
-                &response_template,
-                &options.tool_call_parser,
-                &options.reasoning_parser,
-            )?)
-        };
+        let output_parsers = ResolvedParsers::with_response_template(
+            &model_id,
+            tokenizer.clone(),
+            &response_template,
+            &options.tool_call_parser,
+            &options.reasoning_parser,
+        )?;
 
         let renderer = options.renderer.resolve(model_type);
         // Only the HF renderer renders Jinja templates.
@@ -111,14 +93,16 @@ impl HfChatBackend {
             RendererSelection::DeepSeekV32 => Arc::new(DeepSeekV32ChatRenderer::new(
                 options.default_chat_template_kwargs,
             )),
-            RendererSelection::DeepSeekV4 => Arc::new(DeepSeekV4ChatRenderer::new(
-                options.default_chat_template_kwargs,
-            )),
+            RendererSelection::DeepSeekV4 => Arc::new(
+                DeepSeekV4ChatRenderer::new(options.default_chat_template_kwargs)
+                    .with_tokenizer(tokenizer.clone())?,
+            ),
             RendererSelection::DeepSeekV41 => Arc::new(
                 DeepSeekV41ChatRenderer::new(options.default_chat_template_kwargs)
                     .with_tokenizer(tokenizer.clone())?,
             ),
             RendererSelection::Harmony => Arc::new(HarmonyChatRenderer::new(
+                tokenizer.clone(),
                 options.default_chat_template_kwargs,
             )?),
             RendererSelection::Inkling
@@ -199,28 +183,19 @@ impl ChatBackend for HfChatBackend {
         request: &mut ChatRequest,
         options: NewChatOutputProcessorOptions,
     ) -> Result<DynChatOutputProcessor> {
-        Ok(match &self.output_parsers {
-            OutputParsers::Harmony => Box::new(HarmonyChatOutputProcessor::new(request)?),
-            OutputParsers::Default(parsers) => Box::new(DefaultChatOutputProcessor::new(
-                request,
-                parsers,
-                options.tool_strict_level,
-            )?),
-        })
+        Ok(Box::new(DefaultChatOutputProcessor::new(
+            request,
+            &self.output_parsers,
+            options.tool_strict_level,
+        )?))
     }
 
     fn tool_call_parser_name(&self) -> Option<&str> {
-        match &self.output_parsers {
-            OutputParsers::Harmony => None,
-            OutputParsers::Default(parsers) => parsers.tool_call_parser_name(),
-        }
+        self.output_parsers.tool_call_parser_name()
     }
 
     fn reasoning_parser_name(&self) -> Option<&str> {
-        match &self.output_parsers {
-            OutputParsers::Harmony => None,
-            OutputParsers::Default(parsers) => parsers.reasoning_parser_name(),
-        }
+        self.output_parsers.reasoning_parser_name()
     }
 }
 
@@ -328,8 +303,44 @@ mod tests {
         .unwrap()
     }
 
+    /// A test tokenizer with the special tokens of the native `deepseek_v4`
+    /// renderer (which fails to load without them) and of the Harmony
+    /// `gpt_oss` renderer and parser.
     fn test_tokenizer() -> DynTokenizer {
-        Arc::new(TestTokenizer::new())
+        let tokens = [
+            "<｜begin▁of▁sentence｜>",
+            "<｜end▁of▁sentence｜>",
+            "<｜User｜>",
+            "<｜Assistant｜>",
+            "<think>",
+            "</think>",
+            "｜DSML｜",
+            "<｜ref｜>",
+            "<｜/ref｜>",
+            "<｜box｜>",
+            "<｜/box｜>",
+            "<｜point｜>",
+            "<｜/point｜>",
+            "<｜polygon｜>",
+            "<｜/polygon｜>",
+        ];
+        Arc::new(
+            (tokens.into_iter().zip(1000..)).fold(harmony_tokenizer(), |tokenizer, (token, id)| {
+                tokenizer.with_special_token(token, id)
+            }),
+        )
+    }
+
+    /// A tokenizer with the Harmony formatting tokens, which the `gpt_oss`
+    /// renderer and parser resolve at construction.
+    fn harmony_tokenizer() -> TestTokenizer {
+        TestTokenizer::new()
+            .with_special_token("<|return|>", 200002)
+            .with_special_token("<|channel|>", 200005)
+            .with_special_token("<|start|>", 200006)
+            .with_special_token("<|end|>", 200007)
+            .with_special_token("<|message|>", 200008)
+            .with_special_token("<|call|>", 200012)
     }
 
     fn backend_for_selection(
@@ -501,6 +512,8 @@ mod tests {
 
     #[test]
     fn native_renderer_inherits_deployment_reasoning_below_request_controls() {
+        let tokenizer = test_tokenizer();
+        let text = |prompt: Prompt| tokenizer.decode(&prompt.into_token_ids().unwrap(), false);
         let backend = HfChatBackend::from_resolved_model_files(
             resolved_files(r#"{"model_type":"deepseek_v4"}"#, "{}"),
             "test-model".to_string(),
@@ -512,17 +525,17 @@ mod tests {
                 .into(),
                 ..Default::default()
             },
-            test_tokenizer(),
+            tokenizer.clone(),
         )
         .unwrap();
         let mut request = request_with_user_text("hello");
         let rendered = backend.chat_renderer().render(&request).unwrap();
-        assert!(rendered.prompt.into_text().unwrap().ends_with("</think>"));
+        assert!(text(rendered.prompt).unwrap().ends_with("</think>"));
         assert_eq!(rendered.effective_template_kwargs["enable_thinking"], false);
 
         request.chat_options.reasoning_effort = Some(crate::EffortValue::from("max"));
         let rendered = backend.chat_renderer().render(&request).unwrap();
-        let prompt = rendered.prompt.into_text().unwrap();
+        let prompt = text(rendered.prompt).unwrap();
         assert!(prompt.contains("Reasoning Effort: Beyond maximum"));
         assert!(prompt.ends_with("<think>"));
         assert_eq!(
@@ -867,43 +880,53 @@ mod tests {
                 Ok(
                     (
                         Some(
-                            "musespark",
+                            "muse",
                         ),
                         Some(
-                            "musespark",
+                            "muse",
                         ),
                     ),
                 ),
                 Err(
-                    "gpt_oss uses native Harmony output parsing; generic tool parser override `json` is not supported",
+                    "tool parser `json` is not registered (choose from: deepseek_v3, deepseek_v31, deepseek_v32, deepseek_v4, deepseek_v41, glm45, glm47, granite4, hermes, internlm, kimi_k2, llama3_json, llama4_json, mimo, minimax_m2, minimax_m3, mistral, qwen3_coder, qwen3_json, qwen3_xml, seed_oss, step5)",
                 ),
             ]
         "#]].assert_debug_eq(&results);
     }
 
     #[test]
-    fn auto_uses_harmony_renderer_and_output_processor_for_gpt_oss_model_type() {
-        let backend = backend_for_selection(
-            RendererSelection::Auto,
-            r#"{"model_type":"gpt_oss"}"#,
-            r#"{"chat_template":"{{ messages[0].content }}"}"#,
-        );
+    fn auto_uses_harmony_renderer_and_parser_for_gpt_oss_model_type() {
+        let backend = HfChatBackend::from_resolved_model_files(
+            resolved_files(
+                r#"{"model_type":"gpt_oss"}"#,
+                r#"{"chat_template":"{{ messages[0].content }}"}"#,
+            ),
+            "openai/gpt-oss-20b".to_string(),
+            LoadModelBackendsOptions {
+                language_model_only: true,
+                ..Default::default()
+            },
+            test_tokenizer(),
+        )
+        .unwrap();
 
         let prompt =
             backend.chat_renderer().render(&request_with_user_text("hello")).unwrap().prompt;
         assert!(matches!(prompt, Prompt::TokenIds(_)));
 
+        let mut request = request_with_user_text("hello");
         backend
             .new_chat_output_processor(
-                &mut request_with_user_text("hello"),
+                &mut request,
                 NewChatOutputProcessorOptions {
                     tool_strict_level: None,
                 },
             )
             .unwrap();
-        // Harmony parses the output itself, so no selectable parser is reported.
-        assert_eq!(backend.tool_call_parser_name(), None);
-        assert_eq!(backend.reasoning_parser_name(), None);
+        // The parser matches Harmony markers by token identity.
+        assert_eq!(request.decode_options.skip_special_tokens, Some(false));
+        assert_eq!(backend.tool_call_parser_name(), Some("openai_gptoss"));
+        assert_eq!(backend.reasoning_parser_name(), Some("openai_gptoss"));
     }
 
     #[test]

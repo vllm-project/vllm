@@ -659,6 +659,25 @@ def test_store_reports_only_newly_written_blocks(fs_tier, monkeypatch, use_c_ext
     assert tier._job_block_counts == {}
 
 
+def test_tmp_suffix_ignores_global_seed():
+    """Engines reseed `random` to `--seed`, so temp names must not come from it."""
+    import random
+
+    import vllm.v1.kv_offload.tiering.fs.io as io_mod
+
+    state = random.getstate()
+    out = []
+    try:
+        for _ in range(2):
+            random.seed(0)
+            t = threading.Thread(target=lambda: out.append(io_mod._get_tmp_suffix()))
+            t.start()
+            t.join()
+    finally:
+        random.setstate(state)
+    assert out[0] != out[1]
+
+
 def test_store_load_roundtrip_without_o_direct(tmp_path, monkeypatch):
     """Buffered fallback must round-trip data when O_DIRECT is unsupported.
 

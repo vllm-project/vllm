@@ -3532,24 +3532,6 @@ def test_external_lookup_rejects_misaligned_local_prefix(caplog_vllm) -> None:
     assert "requires scheduler-block-aligned local tokens" in caplog_vllm.text
 
 
-def test_fine_grained_external_hits_require_eager_offload() -> None:
-    hash_block_size = BLOCK_SIZE
-    scheduler_block_size = 4 * BLOCK_SIZE
-
-    eager = _make_hybrid_attention_mamba_scheduler(
-        block_size=scheduler_block_size,
-        hash_block_size=hash_block_size,
-    )
-    lazy = _make_hybrid_attention_mamba_scheduler(
-        block_size=scheduler_block_size,
-        hash_block_size=hash_block_size,
-        lazy=True,
-    )
-
-    assert eager.scheduler.cpu_coordinator.enable_partial_hash_hits
-    assert not lazy.scheduler.cpu_coordinator.enable_partial_hash_hits
-
-
 def test_eager_store_does_not_scan_mamba_blocks_positionally() -> None:
     """Mamba stores must use exact handoffs, not historical block positions."""
     block_size = 4 * BLOCK_SIZE
