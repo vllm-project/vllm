@@ -1273,7 +1273,9 @@ def _canonical_gqa_spec(tp_size: int, layout: str = "LBNHC"):
         kv_cache_tensors=[],
         kv_cache_groups=[make_kv_cache_group(["layer"], cache_spec)],
     )
-    return TieringOffloadingSpec(build_offloading_config(config, as_single_stage(kv_config)))
+    return TieringOffloadingSpec(
+        build_offloading_config(config, as_single_stage(kv_config))
+    )
 
 
 @pytest.mark.parametrize(

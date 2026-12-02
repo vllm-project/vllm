@@ -186,11 +186,13 @@ def _make_kv_cache_config(
                 block_stride=_BYTES_PER_BLOCK,
             )
         )
-    return as_single_stage(KVCacheConfig(
-        num_blocks=num_blocks,
-        kv_cache_tensors=tensors,
-        kv_cache_groups=groups,
-    ))
+    return as_single_stage(
+        KVCacheConfig(
+            num_blocks=num_blocks,
+            kv_cache_tensors=tensors,
+            kv_cache_groups=groups,
+        )
+    )
 
 
 def _multi_connector_config(swa_enabled: bool = False):

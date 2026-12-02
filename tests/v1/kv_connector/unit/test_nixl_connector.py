@@ -29,8 +29,8 @@ from transformers import DeepseekV2Config
 from tests.v1.attention.utils import dense_kv_cache_views
 from tests.v1.core.utils import new_kv_cache_group, uniform_spec
 from tests.v1.kv_connector.unit.offloading_connector.utils import make_kv_cache_group
-from tests.v1.spec_decode.utils import fake_speculative_config
 from tests.v1.kv_connector.unit.utils import as_single_stage
+from tests.v1.spec_decode.utils import fake_speculative_config
 from vllm import LLM
 from vllm.config import (
     KVTransferConfig,
@@ -473,9 +473,11 @@ def test_kv_transfer_handshake(dist_init):
                 ),
             )
         ]
-        kv_cache_config = as_single_stage(KVCacheConfig(
-            num_blocks=2, kv_cache_tensors=[], kv_cache_groups=kv_cache_groups
-        ))
+        kv_cache_config = as_single_stage(
+            KVCacheConfig(
+                num_blocks=2, kv_cache_tensors=[], kv_cache_groups=kv_cache_groups
+            )
+        )
         prefill_connector = NixlConnector(
             vllm_config, KVConnectorRole.WORKER, kv_cache_config
         )
@@ -1880,23 +1882,25 @@ class TestNixlHandshake:
         """
         block_size = maybe_update_block_size(16)
         vllm_config = create_vllm_config(block_size=block_size)
-        kv_cache_config = as_single_stage(KVCacheConfig(
-            num_blocks=1,
-            kv_cache_tensors=[],
-            kv_cache_groups=[
-                make_kv_cache_group(
-                    ["layer0"],
-                    AttentionSpec(
-                        block_size=block_size,
-                        num_kv_heads=max(1, num_kv_heads // local_tp),
-                        head_size=16,
-                        dtype=torch.uint8,
-                        kv_quant_mode=kv_quant_mode,
-                        kv_head_major_slots=kv_head_major_slots,
-                    ),
-                )
-            ],
-        ))
+        kv_cache_config = as_single_stage(
+            KVCacheConfig(
+                num_blocks=1,
+                kv_cache_tensors=[],
+                kv_cache_groups=[
+                    make_kv_cache_group(
+                        ["layer0"],
+                        AttentionSpec(
+                            block_size=block_size,
+                            num_kv_heads=max(1, num_kv_heads // local_tp),
+                            head_size=16,
+                            dtype=torch.uint8,
+                            kv_quant_mode=kv_quant_mode,
+                            kv_head_major_slots=kv_head_major_slots,
+                        ),
+                    )
+                ],
+            )
+        )
         with patch(
             "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.get_tensor_model_parallel_world_size",  # noqa: E501
             return_value=local_tp,
@@ -2753,12 +2757,14 @@ def test_hisparse_shared_host_pool_dram_reader_per_node(nnodes):
             distributed_executor_backend="mp",
         )
     )
-    kv_cache_config = as_single_stage(KVCacheConfig(
-        num_blocks=1,
-        kv_cache_tensors=[],
-        kv_cache_groups=[],
-        hisparse_shared_host_pool=True,
-    ))
+    kv_cache_config = as_single_stage(
+        KVCacheConfig(
+            num_blocks=1,
+            kv_cache_tensors=[],
+            kv_cache_groups=[],
+            hisparse_shared_host_pool=True,
+        )
+    )
     dram_readers = []
     for tp_rank in range(tp_size):
         worker = object.__new__(NixlConnectorWorker)
@@ -2858,15 +2864,17 @@ def test_register_kv_caches(
             if separate_kv_head_groups
             else None,
         )
-        kv_cache_config = as_single_stage(KVCacheConfig(
-            num_blocks=num_blocks,
-            kv_cache_tensors=[],
-            kv_cache_groups=[
-                make_kv_cache_group(
-                    ["layer0", "layer1", "layer2", "layer3"], kv_cache_spec
-                )
-            ],
-        ))
+        kv_cache_config = as_single_stage(
+            KVCacheConfig(
+                num_blocks=num_blocks,
+                kv_cache_tensors=[],
+                kv_cache_groups=[
+                    make_kv_cache_group(
+                        ["layer0", "layer1", "layer2", "layer3"], kv_cache_spec
+                    )
+                ],
+            )
+        )
         # Create connector
         connector = NixlConnector(vllm_config, KVConnectorRole.WORKER, kv_cache_config)
         connector.connector_worker = FakeNixlConnectorWorker(
@@ -3043,14 +3051,16 @@ def test_register_packed_dsv4_mla_cache_as_single_region(
             [f"group{group_idx}.layer{idx}" for idx in range(num_layers)]
             for group_idx, (_, num_layers) in enumerate(groups)
         ]
-        kv_cache_config = as_single_stage(KVCacheConfig(
-            num_blocks=num_blocks,
-            kv_cache_tensors=[],
-            kv_cache_groups=[
-                make_kv_cache_group(layer_names, layer)
-                for layer_names, (layer, _) in zip(group_layers, groups)
-            ],
-        ))
+        kv_cache_config = as_single_stage(
+            KVCacheConfig(
+                num_blocks=num_blocks,
+                kv_cache_tensors=[],
+                kv_cache_groups=[
+                    make_kv_cache_group(layer_names, layer)
+                    for layer_names, (layer, _) in zip(group_layers, groups)
+                ],
+            )
+        )
         vllm_config = create_vllm_config(attention_backend="TRITON_ATTN")
         vllm_config.cache_config.block_size = 256
         vllm_config.cache_config.kv_cache_layout = "BLHNC"
@@ -3268,11 +3278,13 @@ def test_sleep_unregisters_and_restores_kv_caches(dist_init):
     spec = AttentionSpec(
         block_size=block_size, num_kv_heads=4, head_size=16, dtype=torch.float16
     )
-    kv_cache_config = as_single_stage(KVCacheConfig(
-        num_blocks=2,
-        kv_cache_tensors=[],
-        kv_cache_groups=[new_kv_cache_group(["layer0"], spec)],
-    ))
+    kv_cache_config = as_single_stage(
+        KVCacheConfig(
+            num_blocks=2,
+            kv_cache_tensors=[],
+            kv_cache_groups=[new_kv_cache_group(["layer0"], spec)],
+        )
+    )
     raw = torch.zeros(spec.page_size_bytes * 2, dtype=torch.int8)
     (cache,) = dense_kv_cache_views(
         raw, spec, 2, num_layers=1, layout=KVCacheLayout.BLHNC
@@ -5239,11 +5251,13 @@ def test_mla_broadcast_notif_uses_remote_request_id(
         head_size=vllm_config.model_config.get_head_size(),
         dtype=vllm_config.model_config.dtype,
     )
-    kv_cache_config = as_single_stage(KVCacheConfig(
-        num_blocks=16,
-        kv_cache_tensors=[],
-        kv_cache_groups=[make_kv_cache_group(["layer0"], spec)],
-    ))
+    kv_cache_config = as_single_stage(
+        KVCacheConfig(
+            num_blocks=16,
+            kv_cache_tensors=[],
+            kv_cache_groups=[make_kv_cache_group(["layer0"], spec)],
+        )
+    )
     with contextlib.ExitStack() as cleanup:
         if current_platform.is_cpu() and sys.platform == "linux":
             cleanup.callback(os.sched_setaffinity, 0, os.sched_getaffinity(0))
@@ -5465,22 +5479,24 @@ def test_pp_rejects_mamba_with_shared_error(
     config = create_vllm_config(kv_role="kv_producer", block_size=block_size)
     config.parallel_config.pipeline_parallel_size = 2
     cache = make_kv_cache_config(block_size=block_size)
-    cache = as_single_stage(KVCacheConfig(
-        num_blocks=cache.num_blocks,
-        kv_cache_tensors=cache.kv_cache_tensors,
-        kv_cache_groups=[
-            *cache.kv_cache_groups,
-            make_kv_cache_group(
-                ["mamba0"],
-                MambaSpec(
-                    block_size=block_size,
-                    shapes=((16, 3), (2, 4, 4)),
-                    dtypes=(torch.float16, torch.float32),
-                    mamba_type=MambaAttentionBackendEnum.MAMBA2,
+    cache = as_single_stage(
+        KVCacheConfig(
+            num_blocks=cache.num_blocks,
+            kv_cache_tensors=cache.kv_cache_tensors,
+            kv_cache_groups=[
+                *cache.kv_cache_groups,
+                make_kv_cache_group(
+                    ["mamba0"],
+                    MambaSpec(
+                        block_size=block_size,
+                        shapes=((16, 3), (2, 4, 4)),
+                        dtypes=(torch.float16, torch.float32),
+                        mamba_type=MambaAttentionBackendEnum.MAMBA2,
+                    ),
                 ),
-            ),
-        ],
-    ))
+            ],
+        )
+    )
 
     with pytest.raises(NotImplementedError, match="NIXL connectors.*Mamba/SSM"):
         connector_cls(

@@ -83,15 +83,17 @@ def region_pull_worker():
     spec = MLAAttentionSpec(
         block_size=64, num_kv_heads=1, head_size=8, dtype=torch.bfloat16
     )
-    worker.kv_cache_config = as_single_stage(KVCacheConfig(
-        num_blocks=100,
-        kv_cache_tensors=[],
-        kv_cache_groups=[
-            make_kv_cache_group(["resident"], spec, enable_kv_transfer=False),
-            make_kv_cache_group(["host"], spec),
-            make_kv_cache_group(["indexer"], spec),
-        ],
-    ))
+    worker.kv_cache_config = as_single_stage(
+        KVCacheConfig(
+            num_blocks=100,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                make_kv_cache_group(["resident"], spec, enable_kv_transfer=False),
+                make_kv_cache_group(["host"], spec),
+                make_kv_cache_group(["indexer"], spec),
+            ],
+        )
+    )
     worker._group_spec_types = (MLAAttentionSpec, MLAAttentionSpec)
     worker._dcp_replicated_groups = set()
     worker.region_group_ids = [0, 1]
@@ -2262,23 +2264,25 @@ def _make_hybrid_mla_kv_cache_config(num_blocks: int = 4):
     # The three groups overlay each other, so layer i of every group aliases the same
     # region: mla.i, kda_a.i and kda_b.i all live at i * layer_stride.
     layer_stride = num_blocks * unified_page
-    return as_single_stage(KVCacheConfig(
-        num_blocks=num_blocks,
-        kv_cache_tensors=[
-            KVCacheTensor(
-                size=2 * layer_stride,
-                layers=[f"{prefix}.0", f"{prefix}.1"],
-                layer_stride=layer_stride,
-                block_stride=unified_page,
-            )
-            for prefix in ("mla", "kda_a", "kda_b")
-        ],
-        kv_cache_groups=[
-            make_kv_cache_group(["mla.0", "mla.1"], mla_spec),
-            make_kv_cache_group(["kda_a.0", "kda_a.1"], kda_spec),
-            make_kv_cache_group(["kda_b.0", "kda_b.1"], kda_spec),
-        ],
-    ))
+    return as_single_stage(
+        KVCacheConfig(
+            num_blocks=num_blocks,
+            kv_cache_tensors=[
+                KVCacheTensor(
+                    size=2 * layer_stride,
+                    layers=[f"{prefix}.0", f"{prefix}.1"],
+                    layer_stride=layer_stride,
+                    block_stride=unified_page,
+                )
+                for prefix in ("mla", "kda_a", "kda_b")
+            ],
+            kv_cache_groups=[
+                make_kv_cache_group(["mla.0", "mla.1"], mla_spec),
+                make_kv_cache_group(["kda_a.0", "kda_a.1"], kda_spec),
+                make_kv_cache_group(["kda_b.0", "kda_b.1"], kda_spec),
+            ],
+        )
+    )
 
 
 @pytest.mark.cpu_test
@@ -2292,33 +2296,35 @@ def test_nixl_keeps_device_block_count_with_hisparse_host_pool(kernel_block_size
         head_size=8,
         dtype=torch.float16,
     )
-    kv_cache_config = as_single_stage(KVCacheConfig(
-        num_blocks=gpu_num_blocks,
-        hisparse_host_num_blocks=host_num_blocks,
-        kv_cache_tensors=[
-            KVCacheTensor(
-                size=host_num_blocks * spec.page_size_bytes,
-                layers=["mla.host"],
-                layer_stride=host_num_blocks * spec.page_size_bytes,
-                block_stride=spec.page_size_bytes,
-                host_resident=True,
-            ),
-            KVCacheTensor(
-                size=gpu_num_blocks * spec.page_size_bytes,
-                layers=["mla.device"],
-                layer_stride=gpu_num_blocks * spec.page_size_bytes,
-                block_stride=spec.page_size_bytes,
-            ),
-        ],
-        kv_cache_groups=[
-            make_kv_cache_group(
-                ["mla.host"],
-                spec,
-                host_resident=True,
-            ),
-            make_kv_cache_group(["mla.device"], spec),
-        ],
-    ))
+    kv_cache_config = as_single_stage(
+        KVCacheConfig(
+            num_blocks=gpu_num_blocks,
+            hisparse_host_num_blocks=host_num_blocks,
+            kv_cache_tensors=[
+                KVCacheTensor(
+                    size=host_num_blocks * spec.page_size_bytes,
+                    layers=["mla.host"],
+                    layer_stride=host_num_blocks * spec.page_size_bytes,
+                    block_stride=spec.page_size_bytes,
+                    host_resident=True,
+                ),
+                KVCacheTensor(
+                    size=gpu_num_blocks * spec.page_size_bytes,
+                    layers=["mla.device"],
+                    layer_stride=gpu_num_blocks * spec.page_size_bytes,
+                    block_stride=spec.page_size_bytes,
+                ),
+            ],
+            kv_cache_groups=[
+                make_kv_cache_group(
+                    ["mla.host"],
+                    spec,
+                    host_resident=True,
+                ),
+                make_kv_cache_group(["mla.device"], spec),
+            ],
+        )
+    )
     vllm_config = create_vllm_config(block_size=16)
     assert vllm_config.kv_transfer_config is not None
     vllm_config.kv_transfer_config.kv_buffer_device = "cuda"

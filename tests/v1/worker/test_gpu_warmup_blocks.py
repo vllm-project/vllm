@@ -408,16 +408,18 @@ def test_warmup_reserves_mamba_speculative_blocks(enable_prefix_caching):
 
 def _hybrid_kv_cache_config(num_blocks: int) -> KVCacheConfig:
     """Attention, circular, and Mamba groups exercise every reservation branch."""
-    return as_single_stage(KVCacheConfig(
-        num_blocks=num_blocks,
-        kv_cache_tensors=[],
-        kv_cache_groups=[
-            _attention_group(),
-            _circular_group(),
-            _mamba_group(False),
-            _mamba_group(True),
-        ],
-    ))
+    return as_single_stage(
+        KVCacheConfig(
+            num_blocks=num_blocks,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                _attention_group(),
+                _circular_group(),
+                _mamba_group(False),
+                _mamba_group(True),
+            ],
+        )
+    )
 
 
 def _row_length_config(dcp_world_size: int = 1) -> SimpleNamespace:
@@ -509,9 +511,11 @@ def test_reserved_block_count_scales_dcp_sharded_blocks():
     """Under DCP the scheduler's block of a sharded group spans every rank, so
     a long prompt holds `dcp_world_size` times fewer blocks than locally."""
     dcp_world_size = 4
-    kv_cache_config = as_single_stage(KVCacheConfig(
-        num_blocks=256, kv_cache_tensors=[], kv_cache_groups=[_attention_group()]
-    ))
+    kv_cache_config = as_single_stage(
+        KVCacheConfig(
+            num_blocks=256, kv_cache_tensors=[], kv_cache_groups=[_attention_group()]
+        )
+    )
     (group,) = kv_cache_config.kv_cache_groups
     manager = make_kv_cache_manager(
         kv_cache_config,

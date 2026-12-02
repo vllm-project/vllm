@@ -530,19 +530,21 @@ def _register_overlaid_mla_worker(
     worker.pcp_size = 1
     worker.kv_buffer_device = "cuda"
     worker._layer_specs = {name: spec for name in caches}
-    worker.kv_cache_config = as_single_stage(KVCacheConfig(
-        num_blocks=num_blocks,
-        kv_cache_tensors=[
-            KVCacheTensor(
-                size=allocation.nbytes,
-                layers=[name],
-                layer_stride=page_size,
-                block_stride=block_stride,
-            )
-            for name in caches
-        ],
-        kv_cache_groups=groups,
-    ))
+    worker.kv_cache_config = as_single_stage(
+        KVCacheConfig(
+            num_blocks=num_blocks,
+            kv_cache_tensors=[
+                KVCacheTensor(
+                    size=allocation.nbytes,
+                    layers=[name],
+                    layer_stride=page_size,
+                    block_stride=block_stride,
+                )
+                for name in caches
+            ],
+            kv_cache_groups=groups,
+        )
+    )
 
     with (
         patch.object(bw, "TransferTopology", return_value=MagicMock()),
@@ -690,22 +692,24 @@ def _make_mla_hybrid_worker(
         for prefix, num_layers in (("mla", 2), ("kda_a", num_tensors), ("kda_b", 2))
         if mamba or prefix == "mla"
     }
-    kv_cache_config = as_single_stage(KVCacheConfig(
-        num_blocks=num_logical_blocks,
-        kv_cache_tensors=[
-            KVCacheTensor(
-                size=len(names) * layer_stride,
-                layers=names,
-                layer_stride=layer_stride,
-                block_stride=unified_page,
-            )
-            for names in layer_names.values()
-        ],
-        kv_cache_groups=[
-            make_kv_cache_group(names, mla_spec if prefix == "mla" else kda_spec)
-            for prefix, names in layer_names.items()
-        ],
-    ))
+    kv_cache_config = as_single_stage(
+        KVCacheConfig(
+            num_blocks=num_logical_blocks,
+            kv_cache_tensors=[
+                KVCacheTensor(
+                    size=len(names) * layer_stride,
+                    layers=names,
+                    layer_stride=layer_stride,
+                    block_stride=unified_page,
+                )
+                for names in layer_names.values()
+            ],
+            kv_cache_groups=[
+                make_kv_cache_group(names, mla_spec if prefix == "mla" else kda_spec)
+                for prefix, names in layer_names.items()
+            ],
+        )
+    )
 
     vllm_config = create_vllm_config(block_size=local_block_size)
     vllm_config.cache_config.enable_prefix_caching = False
@@ -864,9 +868,9 @@ def test_nixl_keeps_packed_sparse_mla_manager_block(indexer_backend, tokens_per_
         ),
         compilation_config=SimpleNamespace(static_forward_context=layers),
     )
-    worker.kv_cache_config = as_single_stage(KVCacheConfig(
-        2, [], [make_kv_cache_group_from_specs(specs)]
-    ))
+    worker.kv_cache_config = as_single_stage(
+        KVCacheConfig(2, [], [make_kv_cache_group_from_specs(specs)])
+    )
 
     worker._sync_block_size_with_kernel()
 
@@ -892,7 +896,9 @@ def test_nixl_compressed_kernel_split(layout, kernel_block_size, raises):
     spec = MLAAttentionSpec(
         384, num_kv_heads=1, head_size=128, dtype=torch.uint8, tokens_per_state=8
     )
-    kv_cache_config = as_single_stage(KVCacheConfig(2, [], [make_kv_cache_group(["summary"], spec)]))
+    kv_cache_config = as_single_stage(
+        KVCacheConfig(2, [], [make_kv_cache_group(["summary"], spec)])
+    )
     vllm_config = create_vllm_config(block_size=384)
     vllm_config.cache_config.kv_cache_layout = layout.name
     assert vllm_config.kv_transfer_config is not None
@@ -950,9 +956,11 @@ def _register_kernel_rows_worker(layer, layout, transfer_block_size):
         worker = NixlPullConnectorWorker(
             vllm_config,
             "local-engine",
-            as_single_stage(KVCacheConfig(
-                num_blocks, [tensor], [make_kv_cache_group(layer_names, layer)]
-            )),
+            as_single_stage(
+                KVCacheConfig(
+                    num_blocks, [tensor], [make_kv_cache_group(layer_names, layer)]
+                )
+            ),
         )
         worker.use_mla = isinstance(spec, MLAAttentionSpec)
         worker.register_kv_caches(dict(zip(layer_names, caches)))
@@ -2021,26 +2029,28 @@ def _make_csa_linear_ple_worker(
     )
     region_sizes = [2 * stride for stride in block_strides]
     region_offsets = [sum(region_sizes[:index]) for index in range(len(region_sizes))]
-    kv_cache_config = as_single_stage(KVCacheConfig(
-        num_blocks=2,
-        kv_cache_tensors=[
-            KVCacheTensor(
-                size=sum(region_sizes),
-                layers=[layer_name],
-                layer_stride=region_sizes[region_index],
-                block_stride=block_strides[region_index],
-                offset=region_offsets[region_index],
-            )
-            for region_index, layer_names in enumerate(tensor_regions)
-            for layer_name in layer_names
-        ],
-        kv_cache_groups=[
-            group(compressed_sparse_specs),
-            group(compressor_state_specs, CircularBufferManager),
-            make_kv_cache_group(["mamba.sharded"], sharded_mamba_spec),
-            make_kv_cache_group(["mamba.ple"], ple_spec),
-        ],
-    ))
+    kv_cache_config = as_single_stage(
+        KVCacheConfig(
+            num_blocks=2,
+            kv_cache_tensors=[
+                KVCacheTensor(
+                    size=sum(region_sizes),
+                    layers=[layer_name],
+                    layer_stride=region_sizes[region_index],
+                    block_stride=block_strides[region_index],
+                    offset=region_offsets[region_index],
+                )
+                for region_index, layer_names in enumerate(tensor_regions)
+                for layer_name in layer_names
+            ],
+            kv_cache_groups=[
+                group(compressed_sparse_specs),
+                group(compressor_state_specs, CircularBufferManager),
+                make_kv_cache_group(["mamba.sharded"], sharded_mamba_spec),
+                make_kv_cache_group(["mamba.ple"], ple_spec),
+            ],
+        )
+    )
 
     vllm_config = create_vllm_config(block_size=4)
     vllm_config.cache_config.enable_prefix_caching = False
@@ -2309,21 +2319,26 @@ def _make_ring_worker():
     # than folding into the paged region they alias.
     tensor_regions = (("paged.0",), ("paged.1", "ring.0", "ring.1"))
     region_size, page_size = 512, 256
-    kv_cache_config = as_single_stage(KVCacheConfig(
-        num_blocks=2,
-        kv_cache_tensors=[
-            KVCacheTensor(
-                size=len(tensor_regions) * region_size,
-                layers=[layer_name],
-                layer_stride=region_size,
-                block_stride=page_size,
-                offset=region_index * region_size,
-            )
-            for region_index, layer_names in enumerate(tensor_regions)
-            for layer_name in layer_names
-        ],
-        kv_cache_groups=[group(paged_specs), group(ring_specs, CircularBufferManager)],
-    ))
+    kv_cache_config = as_single_stage(
+        KVCacheConfig(
+            num_blocks=2,
+            kv_cache_tensors=[
+                KVCacheTensor(
+                    size=len(tensor_regions) * region_size,
+                    layers=[layer_name],
+                    layer_stride=region_size,
+                    block_stride=page_size,
+                    offset=region_index * region_size,
+                )
+                for region_index, layer_names in enumerate(tensor_regions)
+                for layer_name in layer_names
+            ],
+            kv_cache_groups=[
+                group(paged_specs),
+                group(ring_specs, CircularBufferManager),
+            ],
+        )
+    )
 
     vllm_config = create_vllm_config(block_size=4)
     vllm_config.cache_config.enable_prefix_caching = False
@@ -2426,22 +2441,24 @@ def _make_shared_base_ring_worker():
         return make_kv_cache_group_from_specs(specs, manager_cls)
 
     swa_name, ring_name = "layers.0.swa", "layers.2.compressor"
-    kv_cache_config = as_single_stage(KVCacheConfig(
-        num_blocks=num_blocks,
-        kv_cache_tensors=[
-            KVCacheTensor(
-                size=raw.nbytes,
-                layers=[name],
-                layer_stride=raw.nbytes,
-                block_stride=block_stride,
-            )
-            for name in (swa_name, ring_name)
-        ],
-        kv_cache_groups=[
-            group({swa_name: swa_spec}),
-            group({ring_name: ring_spec}, CircularBufferManager),
-        ],
-    ))
+    kv_cache_config = as_single_stage(
+        KVCacheConfig(
+            num_blocks=num_blocks,
+            kv_cache_tensors=[
+                KVCacheTensor(
+                    size=raw.nbytes,
+                    layers=[name],
+                    layer_stride=raw.nbytes,
+                    block_stride=block_stride,
+                )
+                for name in (swa_name, ring_name)
+            ],
+            kv_cache_groups=[
+                group({swa_name: swa_spec}),
+                group({ring_name: ring_spec}, CircularBufferManager),
+            ],
+        )
+    )
 
     vllm_config = create_vllm_config(block_size=4)
     vllm_config.cache_config.enable_prefix_caching = False

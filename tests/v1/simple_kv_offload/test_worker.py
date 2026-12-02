@@ -130,18 +130,20 @@ def active_cpu_offload_connector(dist_init):
         ),
     )
     gpu = torch.zeros((NUM_BLOCKS, BLOCK_BYTES), dtype=torch.int8, device="cuda")
-    cache_config = as_single_stage(KVCacheConfig(
-        num_blocks=NUM_BLOCKS,
-        kv_cache_tensors=[
-            KVCacheTensor(
-                size=gpu.nbytes,
-                layers=["k"],
-                layer_stride=gpu.nbytes,
-                block_stride=BLOCK_BYTES,
-            )
-        ],
-        kv_cache_groups=[],
-    ))
+    cache_config = as_single_stage(
+        KVCacheConfig(
+            num_blocks=NUM_BLOCKS,
+            kv_cache_tensors=[
+                KVCacheTensor(
+                    size=gpu.nbytes,
+                    layers=["k"],
+                    layer_stride=gpu.nbytes,
+                    block_stride=BLOCK_BYTES,
+                )
+            ],
+            kv_cache_groups=[],
+        )
+    )
     ensure_kv_transfer_initialized(config, cache_config)
     connector = get_kv_transfer_group()
     assert isinstance(connector, SimpleCPUOffloadConnector)
@@ -436,18 +438,20 @@ def test_explicit_cpu_blocks_bound_live_worker_allocation(monkeypatch, num_layer
     raw = torch.zeros(
         num_layers * num_blocks * BLOCK_BYTES, dtype=torch.int8, device="cuda"
     )
-    config = as_single_stage(KVCacheConfig(
-        num_blocks=num_blocks,
-        kv_cache_tensors=[
-            KVCacheTensor(
-                size=raw.nbytes,
-                layers=names,
-                layer_stride=num_blocks * BLOCK_BYTES,
-                block_stride=BLOCK_BYTES,
-            )
-        ],
-        kv_cache_groups=[],
-    ))
+    config = as_single_stage(
+        KVCacheConfig(
+            num_blocks=num_blocks,
+            kv_cache_tensors=[
+                KVCacheTensor(
+                    size=raw.nbytes,
+                    layers=names,
+                    layer_stride=num_blocks * BLOCK_BYTES,
+                    block_stride=BLOCK_BYTES,
+                )
+            ],
+            kv_cache_groups=[],
+        )
+    )
     caches = dict(zip(names, raw.view(num_layers, num_blocks, BLOCK_BYTES)))
     worker = SimpleCPUOffloadWorker(None, config, 8 * BLOCK_BYTES, num_cpu_blocks=4)
     monkeypatch.setattr("vllm.v1.simple_kv_offload.worker.PIN_MEMORY", False)
@@ -477,18 +481,20 @@ def test_explicit_cpu_blocks_reject_heavier_worker_before_allocation(
     """A count that fits the scheduler's stage must fail on a smaller worker."""
     names = ["layer.0", "layer.1"]
     raw = torch.zeros(2 * 4 * BLOCK_BYTES, dtype=torch.int8, device="cuda")
-    config = as_single_stage(KVCacheConfig(
-        num_blocks=4,
-        kv_cache_tensors=[
-            KVCacheTensor(
-                size=raw.nbytes,
-                layers=names,
-                layer_stride=4 * BLOCK_BYTES,
-                block_stride=BLOCK_BYTES,
-            )
-        ],
-        kv_cache_groups=[],
-    ))
+    config = as_single_stage(
+        KVCacheConfig(
+            num_blocks=4,
+            kv_cache_tensors=[
+                KVCacheTensor(
+                    size=raw.nbytes,
+                    layers=names,
+                    layer_stride=4 * BLOCK_BYTES,
+                    block_stride=BLOCK_BYTES,
+                )
+            ],
+            kv_cache_groups=[],
+        )
+    )
     worker = SimpleCPUOffloadWorker(None, config, capacity_bytes, num_cpu_blocks=count)
     caches = dict(zip(names, raw.view(2, 4, BLOCK_BYTES)))
     with pytest.raises(ValueError, match=f"local offload capacity {local_capacity}"):
@@ -858,18 +864,20 @@ def test_cpu_caches_round_trip_on_pinned_host_buffer(hugepages, hugepage_with_fr
     raw = (torch.arange(num_layers * num_blocks * BLOCK_BYTES, device="cuda") % 127).to(
         torch.int8
     )
-    config = as_single_stage(KVCacheConfig(
-        num_blocks=num_blocks,
-        kv_cache_tensors=[
-            KVCacheTensor(
-                size=raw.nbytes,
-                layers=names,
-                layer_stride=num_blocks * BLOCK_BYTES,
-                block_stride=BLOCK_BYTES,
-            )
-        ],
-        kv_cache_groups=[],
-    ))
+    config = as_single_stage(
+        KVCacheConfig(
+            num_blocks=num_blocks,
+            kv_cache_tensors=[
+                KVCacheTensor(
+                    size=raw.nbytes,
+                    layers=names,
+                    layer_stride=num_blocks * BLOCK_BYTES,
+                    block_stride=BLOCK_BYTES,
+                )
+            ],
+            kv_cache_groups=[],
+        )
+    )
     caches = dict(zip(names, raw.view(num_layers, num_blocks, BLOCK_BYTES)))
     page = hugepage_with_free(1) if hugepages else None
     worker = SimpleCPUOffloadWorker(None, config, raw.nbytes, cpu_hugepage_size=page)

@@ -480,12 +480,14 @@ def _make_kv_cache_config(
         head_size=64,
         dtype=None,
     )
-    return as_single_stage(KVCacheConfig(
-        num_blocks=10,
-        kv_cache_tensors=[],
-        kv_cache_groups=[make_kv_cache_group(["layer0"], spec)],
-        prefix_cache_retention_interval=prefix_cache_retention_interval,
-    ))
+    return as_single_stage(
+        KVCacheConfig(
+            num_blocks=10,
+            kv_cache_tensors=[],
+            kv_cache_groups=[make_kv_cache_group(["layer0"], spec)],
+            prefix_cache_retention_interval=prefix_cache_retention_interval,
+        )
+    )
 
 
 def _make_hybrid_gdn_kv_cache_config(
@@ -510,51 +512,55 @@ def _make_hybrid_gdn_kv_cache_config(
         mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
         enable_prefix_caching=True,
     )
-    return as_single_stage(KVCacheConfig(
-        num_blocks=10,
-        kv_cache_tensors=[],
-        kv_cache_groups=[
-            make_kv_cache_group(["full"], full),
-            make_kv_cache_group(["gdn"], gdn),
-        ],
-    ))
+    return as_single_stage(
+        KVCacheConfig(
+            num_blocks=10,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                make_kv_cache_group(["full"], full),
+                make_kv_cache_group(["gdn"], gdn),
+            ],
+        )
+    )
 
 
 def _make_qsa_hybrid_kv_cache_config():
-    return as_single_stage(KVCacheConfig(
-        num_blocks=10,
-        kv_cache_tensors=[],
-        kv_cache_groups=[
-            make_kv_cache_group(
-                ["full"],
-                AttentionSpec(
-                    block_size=800,
-                    num_kv_heads=8,
-                    head_size=64,
-                    dtype=None,
+    return as_single_stage(
+        KVCacheConfig(
+            num_blocks=10,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                make_kv_cache_group(
+                    ["full"],
+                    AttentionSpec(
+                        block_size=800,
+                        num_kv_heads=8,
+                        head_size=64,
+                        dtype=None,
+                    ),
                 ),
-            ),
-            make_kv_cache_group(
-                ["qsa"],
-                circular_buffer_layer(
-                    block_size=8,
-                    num_kv_heads=1,
-                    head_size=64,
-                    head_size_v=0,
-                    dtype=torch.float16,
+                make_kv_cache_group(
+                    ["qsa"],
+                    circular_buffer_layer(
+                        block_size=8,
+                        num_kv_heads=1,
+                        head_size=64,
+                        head_size_v=0,
+                        dtype=torch.float16,
+                    ),
                 ),
-            ),
-            make_kv_cache_group(
-                ["mamba"],
-                mamba_layer(
-                    block_size=800,
-                    shapes=((1, 1),),
-                    dtypes=(torch.float32,),
-                    enable_prefix_caching=True,
+                make_kv_cache_group(
+                    ["mamba"],
+                    mamba_layer(
+                        block_size=800,
+                        shapes=((1, 1),),
+                        dtypes=(torch.float32,),
+                        enable_prefix_caching=True,
+                    ),
                 ),
-            ),
-        ],
-    ))
+            ],
+        )
+    )
 
 
 def _write_mooncake_config(tmp_path, config: dict[str, object]) -> str:
@@ -2923,22 +2929,26 @@ def test_worker_init_excludes_nonprefix_cache_groups(monkeypatch):
 def _make_two_full_attention_groups_kv_cache_config():
     """Two full-attention groups with different block sizes: no hybrid
     layers, but block-level failure reporting is still unsupported."""
-    return as_single_stage(KVCacheConfig(
-        num_blocks=10,
-        kv_cache_tensors=[],
-        kv_cache_groups=[
-            make_kv_cache_group(
-                ["full0"],
-                AttentionSpec(block_size=800, num_kv_heads=8, head_size=64, dtype=None),
-            ),
-            make_kv_cache_group(
-                ["full1"],
-                AttentionSpec(
-                    block_size=1600, num_kv_heads=8, head_size=64, dtype=None
+    return as_single_stage(
+        KVCacheConfig(
+            num_blocks=10,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                make_kv_cache_group(
+                    ["full0"],
+                    AttentionSpec(
+                        block_size=800, num_kv_heads=8, head_size=64, dtype=None
+                    ),
                 ),
-            ),
-        ],
-    ))
+                make_kv_cache_group(
+                    ["full1"],
+                    AttentionSpec(
+                        block_size=1600, num_kv_heads=8, head_size=64, dtype=None
+                    ),
+                ),
+            ],
+        )
+    )
 
 
 @pytest.mark.parametrize(
@@ -3782,11 +3792,13 @@ def test_worker_scales_uniform_attention_group_under_dcp(tmp_path, monkeypatch):
             block_size=16, num_kv_heads=4, head_size=64, dtype=None
         ),
     }
-    kv_cache_config = as_single_stage(KVCacheConfig(
-        num_blocks=10,
-        kv_cache_tensors=[],
-        kv_cache_groups=[make_kv_cache_group_from_specs(inner_specs)],
-    ))
+    kv_cache_config = as_single_stage(
+        KVCacheConfig(
+            num_blocks=10,
+            kv_cache_tensors=[],
+            kv_cache_groups=[make_kv_cache_group_from_specs(inner_specs)],
+        )
+    )
 
     w = worker.MooncakeStoreWorker(
         _make_vllm_config(decode_context_parallel_size=4),
@@ -4687,18 +4699,20 @@ def _make_bare_worker(
         block_size=block_size, num_kv_heads=8, head_size=64, dtype=None
     )
     group = make_kv_cache_group(["layer0", "__cross_layer__"], spec)
-    worker._kv_cache_config = as_single_stage(KVCacheConfig(
-        num_blocks=num_gpu_blocks,
-        kv_cache_tensors=[
-            KVCacheTensor(
-                size=0,
-                layers=["layer0", "__cross_layer__"],
-                layer_stride=0,
-                block_stride=0,
-            )
-        ],
-        kv_cache_groups=[group],
-    ))
+    worker._kv_cache_config = as_single_stage(
+        KVCacheConfig(
+            num_blocks=num_gpu_blocks,
+            kv_cache_tensors=[
+                KVCacheTensor(
+                    size=0,
+                    layers=["layer0", "__cross_layer__"],
+                    layer_stride=0,
+                    block_stride=0,
+                )
+            ],
+            kv_cache_groups=[group],
+        )
+    )
     worker._kv_cache_groups = [group]
     worker.pcp_size = 1
     worker.dcp_size = 1
@@ -5784,26 +5798,28 @@ def test_register_kv_caches_uses_transfer_group_memory_domain(extra_config):
         enable_kv_transfer=False,
         role=KVCacheGroupRole.HISPARSE_INDEXER,
     )
-    config = as_single_stage(KVCacheConfig(
-        num_blocks=gpu_num_blocks,
-        kv_cache_tensors=[
-            KVCacheTensor(
-                size=host_num_blocks * page_size,
-                layers=["source"],
-                layer_stride=host_num_blocks * page_size,
-                block_stride=page_size,
-                host_resident=True,
-            ),
-            KVCacheTensor(
-                size=gpu_num_blocks * page_size,
-                layers=["indexer"],
-                layer_stride=gpu_num_blocks * page_size,
-                block_stride=page_size,
-            ),
-        ],
-        kv_cache_groups=[source_group, indexer_group],
-        hisparse_host_num_blocks=host_num_blocks,
-    ))
+    config = as_single_stage(
+        KVCacheConfig(
+            num_blocks=gpu_num_blocks,
+            kv_cache_tensors=[
+                KVCacheTensor(
+                    size=host_num_blocks * page_size,
+                    layers=["source"],
+                    layer_stride=host_num_blocks * page_size,
+                    block_stride=page_size,
+                    host_resident=True,
+                ),
+                KVCacheTensor(
+                    size=gpu_num_blocks * page_size,
+                    layers=["indexer"],
+                    layer_stride=gpu_num_blocks * page_size,
+                    block_stride=page_size,
+                ),
+            ],
+            kv_cache_groups=[source_group, indexer_group],
+            hisparse_host_num_blocks=host_num_blocks,
+        )
+    )
     worker = _make_bare_worker(num_gpu_blocks=gpu_num_blocks)
     worker._kv_cache_config = config
     worker._kv_cache_groups = list(config.transfer_groups)
@@ -5960,26 +5976,31 @@ def _registered_worker(kind: str = "dense"):
         spec = AttentionSpec(
             block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float16
         )
-        config = as_single_stage(KVCacheConfig(
-            num_blocks=2,
-            kv_cache_tensors=[
-                KVCacheTensor(
-                    size=4 * 32,
-                    layers=["source"],
-                    layer_stride=4 * 32,
-                    block_stride=32,
-                    host_resident=True,
-                ),
-                KVCacheTensor(
-                    size=2 * 32, layers=["layer0"], layer_stride=2 * 32, block_stride=32
-                ),
-            ],
-            kv_cache_groups=[
-                make_kv_cache_group(["source"], spec, host_resident=True),
-                make_kv_cache_group(["layer0"], spec),
-            ],
-            hisparse_host_num_blocks=4,
-        ))
+        config = as_single_stage(
+            KVCacheConfig(
+                num_blocks=2,
+                kv_cache_tensors=[
+                    KVCacheTensor(
+                        size=4 * 32,
+                        layers=["source"],
+                        layer_stride=4 * 32,
+                        block_stride=32,
+                        host_resident=True,
+                    ),
+                    KVCacheTensor(
+                        size=2 * 32,
+                        layers=["layer0"],
+                        layer_stride=2 * 32,
+                        block_stride=32,
+                    ),
+                ],
+                kv_cache_groups=[
+                    make_kv_cache_group(["source"], spec, host_resident=True),
+                    make_kv_cache_group(["layer0"], spec),
+                ],
+                hisparse_host_num_blocks=4,
+            )
+        )
         worker._kv_cache_config = config
         worker._kv_cache_groups = list(config.transfer_groups)
         worker.token_dbs = [
@@ -6020,26 +6041,28 @@ def test_reused_engine_registers_host_kv_only():
     spec = AttentionSpec(
         block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float16
     )
-    config = as_single_stage(KVCacheConfig(
-        num_blocks=2,
-        kv_cache_tensors=[
-            KVCacheTensor(
-                size=4 * 32,
-                layers=["source"],
-                layer_stride=4 * 32,
-                block_stride=32,
-                host_resident=True,
-            ),
-            KVCacheTensor(
-                size=2 * 32, layers=["layer0"], layer_stride=2 * 32, block_stride=32
-            ),
-        ],
-        kv_cache_groups=[
-            make_kv_cache_group(["source"], spec, host_resident=True),
-            make_kv_cache_group(["layer0"], spec),
-        ],
-        hisparse_host_num_blocks=4,
-    ))
+    config = as_single_stage(
+        KVCacheConfig(
+            num_blocks=2,
+            kv_cache_tensors=[
+                KVCacheTensor(
+                    size=4 * 32,
+                    layers=["source"],
+                    layer_stride=4 * 32,
+                    block_stride=32,
+                    host_resident=True,
+                ),
+                KVCacheTensor(
+                    size=2 * 32, layers=["layer0"], layer_stride=2 * 32, block_stride=32
+                ),
+            ],
+            kv_cache_groups=[
+                make_kv_cache_group(["source"], spec, host_resident=True),
+                make_kv_cache_group(["layer0"], spec),
+            ],
+            hisparse_host_num_blocks=4,
+        )
+    )
     store_worker._kv_cache_config = config
     store_worker._kv_cache_groups = list(config.transfer_groups)
     store_worker.token_dbs = [

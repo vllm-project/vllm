@@ -341,7 +341,9 @@ def _replicated_layout(
         config.parallel_config.decode_context_parallel_size,
     )
 
-    return build_offloading_config(config, as_single_stage(kv_cache_config)).replicated_layout
+    return build_offloading_config(
+        config, as_single_stage(kv_cache_config)
+    ).replicated_layout
 
 
 _SWA_MLA_PAGE = _MLA_PAGE
@@ -489,7 +491,9 @@ def test_offloading_skips_scratch_group():
     ]
     config = _make_vllm_config()
 
-    offloading_config = build_offloading_config(config, as_single_stage(kv_cache_config))
+    offloading_config = build_offloading_config(
+        config, as_single_stage(kv_cache_config)
+    )
     scheduler_config = SchedulerOffloadConfig.from_spec(
         MockOffloadingSpec(offloading_config), config, kv_cache_config
     )
@@ -518,7 +522,9 @@ def test_hisparse_offloads_only_indexer_group():
     )
     config = _make_vllm_config()
 
-    offloading_config = build_offloading_config(config, as_single_stage(kv_cache_config))
+    offloading_config = build_offloading_config(
+        config, as_single_stage(kv_cache_config)
+    )
     scheduler_config = SchedulerOffloadConfig.from_spec(
         MockOffloadingSpec(offloading_config), config, kv_cache_config
     )
@@ -579,7 +585,9 @@ def test_zero_blocks_skips_tensor_layout_validation():
     kv_cache_config = _make_sizing_kv_cache_config(packed=False)
     kv_cache_config.num_blocks = 0
 
-    offloading_config = build_offloading_config(_make_vllm_config(), as_single_stage(kv_cache_config))
+    offloading_config = build_offloading_config(
+        _make_vllm_config(), as_single_stage(kv_cache_config)
+    )
 
     assert offloading_config.worker_kv_bytes_per_block == 0
 
@@ -590,7 +598,9 @@ def test_prefill_context_parallelism_does_not_scale_group_blocks():
         prefill_context_parallel_size=2,
     )
 
-    offloading_config = build_offloading_config(config, as_single_stage(_make_kv_cache_config()))
+    offloading_config = build_offloading_config(
+        config, as_single_stage(_make_kv_cache_config())
+    )
 
     assert tuple(group.tokens_per_block for group in offloading_config.groups) == (16,)
     assert offloading_config.cache.tokens_per_hash == 16
@@ -647,7 +657,9 @@ def test_dcp_scales_uniform_type_attention_group_blocks(dcp_size, expected):
         ],
     )
 
-    offloading_config = build_offloading_config(config, as_single_stage(kv_cache_config))
+    offloading_config = build_offloading_config(
+        config, as_single_stage(kv_cache_config)
+    )
 
     assert offloading_config.groups[0].tokens_per_block == expected
     assert offloading_config.cache.tokens_per_hash == expected
@@ -674,7 +686,9 @@ def test_dcp_scales_uniform_type_group_alongside_mamba(spec_kind, expected):
         ],
     )
 
-    offloading_config = build_offloading_config(config, as_single_stage(kv_cache_config))
+    offloading_config = build_offloading_config(
+        config, as_single_stage(kv_cache_config)
+    )
 
     assert tuple(group.tokens_per_block for group in offloading_config.groups) == (
         expected,
@@ -723,7 +737,9 @@ def test_group_carries_the_chunks_the_tier_keeps_per_request(
         kv_cache_groups=[kv_cache_group],
     )
 
-    offloading_config = build_offloading_config(_make_vllm_config(), as_single_stage(kv_cache_config))
+    offloading_config = build_offloading_config(
+        _make_vllm_config(), as_single_stage(kv_cache_config)
+    )
 
     assert offloading_config.groups[0].sliding_window_size_in_chunks == window_chunks
 
@@ -742,7 +758,9 @@ def test_model_config_carries_the_longest_request():
         kv_cache_groups=[make_kv_cache_group(["layer"], _full_attention_spec())],
     )
 
-    offloading_config = build_offloading_config(vllm_config, as_single_stage(kv_cache_config))
+    offloading_config = build_offloading_config(
+        vllm_config, as_single_stage(kv_cache_config)
+    )
 
     assert offloading_config.model.max_model_len == 32768
 
@@ -753,7 +771,9 @@ def test_preserves_data_parallel_config():
     config.parallel_config.data_parallel_size = 4
     config.parallel_config.data_parallel_rank_local = 1
 
-    offloading_config = build_offloading_config(config, as_single_stage(_make_kv_cache_config()))
+    offloading_config = build_offloading_config(
+        config, as_single_stage(_make_kv_cache_config())
+    )
 
     assert offloading_config.parallel.data_parallel_index == 2
     assert offloading_config.parallel.data_parallel_size == 4
@@ -764,7 +784,9 @@ def test_resolves_heterogeneous_hybrid_block_sizes():
     config = _make_vllm_config()
     config.cache_config.block_size = 4
 
-    offloading_config = build_offloading_config(config, as_single_stage(_make_hybrid_kv_cache_config()))
+    offloading_config = build_offloading_config(
+        config, as_single_stage(_make_hybrid_kv_cache_config())
+    )
 
     assert tuple(group.tokens_per_block for group in offloading_config.groups) == (
         12,
@@ -1245,7 +1267,9 @@ def test_canonical_mla_dsa_rows_are_tp_independent(tp_size):
     )
     config.cache_config.kv_cache_layout = "LBHNC"
     config.parallel_config.distributed_executor_backend = "mp"
-    offloading_config = build_offloading_config(config, as_single_stage(kv_cache_config))
+    offloading_config = build_offloading_config(
+        config, as_single_stage(kv_cache_config)
+    )
     spec = TieringOffloadingSpec(offloading_config)
     assert spec.kv_bytes_per_chunk == 196608
     assert spec.num_chunks == 8
@@ -1302,7 +1326,9 @@ def test_parallelism_agnostic_disabled_on_v2_model_runner():
         kv_cache_groups=[make_kv_cache_group(["l0"], _full_attention_spec())],
     )
 
-    offloading_config = build_offloading_config(config, as_single_stage(kv_cache_config))
+    offloading_config = build_offloading_config(
+        config, as_single_stage(kv_cache_config)
+    )
 
     assert not offloading_config.parallel.is_parallelism_agnostic
 
@@ -1310,7 +1336,9 @@ def test_parallelism_agnostic_disabled_on_v2_model_runner():
 def test_accepts_blocks_per_chunk_for_heterogeneous_groups():
     config = _make_vllm_config(extra_config={"blocks_per_chunk": 2})
 
-    offloading_config = build_offloading_config(config, as_single_stage(_make_hybrid_kv_cache_config()))
+    offloading_config = build_offloading_config(
+        config, as_single_stage(_make_hybrid_kv_cache_config())
+    )
 
     assert tuple(group.tokens_per_block for group in offloading_config.groups) == (
         12,

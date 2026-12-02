@@ -51,11 +51,13 @@ def _make_kv_cache_config(num_blocks: int = 16) -> KVCacheConfig:
             block_stride=_BYTES_PER_BLOCK,
         )
     ]
-    return as_single_stage(KVCacheConfig(
-        num_blocks=num_blocks,
-        kv_cache_tensors=tensors,
-        kv_cache_groups=groups,
-    ))
+    return as_single_stage(
+        KVCacheConfig(
+            num_blocks=num_blocks,
+            kv_cache_tensors=tensors,
+            kv_cache_groups=groups,
+        )
+    )
 
 
 def _make_connector(
@@ -156,27 +158,29 @@ def _make_ring_kv_cache_config(num_blocks: int = 16) -> KVCacheConfig:
     ring = AttentionSpec(
         block_size=6, num_kv_heads=1, head_size=32, head_size_v=0, dtype=DTYPE
     )
-    return as_single_stage(KVCacheConfig(
-        num_blocks=num_blocks,
-        kv_cache_tensors=[
-            KVCacheTensor(
-                size=_BYTES_PER_BLOCK * num_blocks,
-                layers=["attn"],
-                layer_stride=_BYTES_PER_BLOCK * num_blocks,
-                block_stride=_BYTES_PER_BLOCK,
-            ),
-            KVCacheTensor(
-                size=ring.page_size_bytes * num_blocks,
-                layers=["ring"],
-                layer_stride=ring.page_size_bytes * num_blocks,
-                block_stride=ring.page_size_bytes,
-            ),
-        ],
-        kv_cache_groups=[
-            make_kv_cache_group(["attn"], full),
-            make_kv_cache_group(["ring"], ring, CircularBufferManager),
-        ],
-    ))
+    return as_single_stage(
+        KVCacheConfig(
+            num_blocks=num_blocks,
+            kv_cache_tensors=[
+                KVCacheTensor(
+                    size=_BYTES_PER_BLOCK * num_blocks,
+                    layers=["attn"],
+                    layer_stride=_BYTES_PER_BLOCK * num_blocks,
+                    block_stride=_BYTES_PER_BLOCK,
+                ),
+                KVCacheTensor(
+                    size=ring.page_size_bytes * num_blocks,
+                    layers=["ring"],
+                    layer_stride=ring.page_size_bytes * num_blocks,
+                    block_stride=ring.page_size_bytes,
+                ),
+            ],
+            kv_cache_groups=[
+                make_kv_cache_group(["attn"], full),
+                make_kv_cache_group(["ring"], ring, CircularBufferManager),
+            ],
+        )
+    )
 
 
 def test_ring_scratch_group_is_accepted_and_never_offloaded() -> None:
