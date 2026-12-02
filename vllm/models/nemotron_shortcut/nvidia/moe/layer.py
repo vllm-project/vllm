@@ -17,6 +17,9 @@ from torch import nn
 import vllm.envs as envs
 from vllm import ir
 from vllm.config.parallel import ParallelConfig
+from vllm.distributed import get_dp_group
+from vllm.forward_context import get_forward_context, is_forward_context_available
+from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory, GateLinear
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
@@ -27,6 +30,10 @@ from vllm.models.nemotron_shortcut.nvidia.moe.config import NemotronShortcutMoEC
 from vllm.models.nemotron_shortcut.nvidia.moe.experts import (
     NemotronShortcutRoutedExperts,
 )
+from vllm.models.nemotron_shortcut.nvidia.moe.fused_topk import (
+    fused_logit_bias_topk,
+    fused_topk_supported,
+)
 from vllm.models.nemotron_shortcut.nvidia.moe.runner import (
     NemotronShortcutMoERunner,
     StagedDispatch,
@@ -34,6 +41,29 @@ from vllm.models.nemotron_shortcut.nvidia.moe.runner import (
 
 if TYPE_CHECKING:
     from transformers import PreTrainedConfig
+
+logger = init_logger(__name__)
+
+
+def dp_padding_rows(num_rows: int) -> torch.Tensor | None:
+    """The padding rows of the batch the router sees (DP padding to the busiest
+    engine's token count, CUDA graph padding) as a bool `[num_rows]` mask, under
+    data parallelism; None without DP, without a mask in the forward context
+    (the drafter's), with VLLM_MOE_SKIP_PADDING off, or for another row count
+    (rows gathered from other ranks)."""
+    if not envs.VLLM_MOE_SKIP_PADDING or not is_forward_context_available():
+        return None
+    if get_dp_group().world_size == 1:
+        return None
+    pad = get_forward_context().is_padding
+    if (
+        pad is None
+        or pad.dtype != torch.bool
+        or pad.shape != (num_rows,)
+        or not pad.is_contiguous()
+    ):
+        return None
+    return pad
 
 
 class NemotronShortcutMoEOutput(nn.Module):
@@ -77,6 +107,11 @@ class NemotronShortcutMoE(nn.Module):
         super().__init__()
         self.routed_scaling_factor = config.routed_scaling_factor
         self.top_k = config.num_experts_per_tok
+        # route_logit_space as one kernel (bitwise equal); the batch-invariant
+        # mode's sorted ids keep the torch ops.
+        self.fused_topk = not envs.VLLM_BATCH_INVARIANT and fused_topk_supported(
+            self.top_k, config.n_routed_experts
+        )
         self.n_routed_experts = config.n_routed_experts
         self.gate = GateLinear(
             config.hidden_size,
@@ -162,7 +197,28 @@ class NemotronShortcutMoE(nn.Module):
         topk: int,
         renormalize: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Select `topk(logits + bias)`; weight by the unbiased sigmoid scores."""
+        """Select `topk(logits + bias)`; weight by the unbiased sigmoid scores.
+        Padding rows (`dp_padding_rows`) get expert id -1 and weight 0, so no
+        rank's experts compute them."""
+        pad = dp_padding_rows(gating_output.shape[0])
+        if pad is not None:
+            logger.info_once(
+                "Nemotron Shortcut MoE: DP and CUDA graph padding rows are routed "
+                "to no expert"
+            )
+        if self.fused_topk:
+            logger.info_once("Nemotron Shortcut MoE: fused logit-space router top-k")
+            # The ops below in one kernel: the same ids in the same order
+            # (torch.topk(sorted=False)'s), bitwise equal weights, int32 ids
+            # (the router's cast of them is then a no-op).
+            return fused_logit_bias_topk(
+                gating_output.float(),
+                self.gate.e_score_correction_bias,
+                topk,
+                renormalize=renormalize,
+                routed_scaling_factor=self.routed_scaling_factor,
+                is_padding=pad,
+            )
         logits = gating_output.float()
         topk_ids = torch.topk(
             logits + self.gate.e_score_correction_bias,
@@ -175,7 +231,11 @@ class NemotronShortcutMoE(nn.Module):
             topk_weights = topk_weights / (
                 topk_weights.sum(dim=-1, keepdim=True) + 1e-20
             )
-        return topk_weights * self.routed_scaling_factor, topk_ids
+        topk_weights = topk_weights * self.routed_scaling_factor
+        if pad is not None:
+            topk_weights = topk_weights.masked_fill(pad.unsqueeze(1), 0.0)
+            topk_ids = topk_ids.masked_fill(pad.unsqueeze(1), -1)
+        return topk_weights, topk_ids
 
     def begin_staged(self, routed_hidden_states: torch.Tensor) -> StagedDispatch:
         logits, _ = self.gate(routed_hidden_states)
