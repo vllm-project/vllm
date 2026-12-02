@@ -77,7 +77,7 @@ is quantized as it is loaded;
 `fp8_per_tensor`, `fp8_per_block`, `fp8_per_channel` and `mxfp8` are supported
 on linear and MoE layers, and `mxfp4` (`--quantization-config.moe mxfp4`)
 and `nvfp4_per_token` on MoE layers. See
-[Direct Weight Reload](../../training/direct_reload.md#online-quantization)
+[Direct Weight Reload](../../training/weight_updates/direct_reload.md#online-quantization)
 for the refused schemes and the NVFP4 delivery rule.
 
 ## Advanced Configuration
@@ -177,6 +177,7 @@ Currently supported combinations are:
 | Serialized ModelOpt NVFP4 MoE | any online MoE method | Target-specific hardware requirements |
 | Serialized Quark NVFP4 MoE | any online MoE method | Target-specific hardware requirements |
 | Serialized FP8 MoE with dynamic activation quantization (`fp8`, compressed-tensors, Quark; per-tensor, per-channel or block weight scales) | any online MoE method | Target-specific hardware requirements |
+| Serialized MXFP4 MoE (`mxfp4` such as Kimi-K3's, and compressed-tensors W4A8 MXFP4; not GPT-OSS) | any online MoE method | Target-specific hardware requirements |
 
 For example, serialized ModelOpt MXFP8 linears can be converted to
 per-channel-weight/per-token-activation FP8 at load time:
@@ -209,6 +210,16 @@ Unconverted checkpoint-quantized layers require native support for their
 checkpoint format. NVFP4-to-MXFP4 conversion can reduce accuracy; validate it
 per model or consider MXFP8 for dense and attention linears.
 
+The MoE weight `int4_per_group_32` (ROCm only) quantizes routed experts to
+symmetric int4 with one scale per 32 input channels and BF16 activations. It
+runs on AITER's a16wi4 kernels on gfx942 with `VLLM_ROCM_USE_AITER=1`, and on
+Triton otherwise:
+
+```bash
+VLLM_ROCM_USE_AITER=1 vllm serve mistralai/Mistral-Large-4-1T-A52B \
+  --tensor-parallel-size 4 --quantization-config.moe.weight int4_per_group_32
+```
+
 !!! info
 
     Re-quantization is available for both linear and MoE layers.
@@ -229,6 +240,15 @@ vllm serve amd/Qwen3.5-35B-A3B-MXFP4 \
 ```
 
 adds MXFP8 quantization to the dense linear layers of a Quark checkpoint where only MOE experts are quantized.
+
+Online quantization targets can also select specific layers left unquantized in an otherwise quantized checkpoint. For example, the Muse Spark Open ModelOpt NVFP4 checkpoint retains BF16 routed experts in layers 0 and 61. The following command quantizes those experts to NVFP4 at load time using per-token activation scales:
+
+```bash
+vllm serve meta-models/Muse-Spark-Open-816B-A42B-NVFP4 \
+  --quantization-config '{"targets":{"*layers.0.feed_forward.experts*":"nvfp4_per_token","*layers.61.feed_forward.experts*":"nvfp4_per_token"}}'
+```
+
+This example requires a supported Blackwell GPU and the FlashInfer TRT-LLM backend. Targets must match only the BF16 experts; re-quantizing Muse Spark's existing NVFP4 experts is not supported.
 
 Similarly, the Quark MXFP4 checkpoint of Muse Spark Open keeps the routed experts of layers 0 and 61 in BF16. On ROCm, this rounds them to OCP MXFP4 at load, so every MoE layer runs the same AITER W4A4 experts (an opt-in numerics change):
 
