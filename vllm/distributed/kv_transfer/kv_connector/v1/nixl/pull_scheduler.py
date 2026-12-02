@@ -270,6 +270,9 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
             # initial lease, extended by heartbeats; D blocks: the turn-2 TTL.
             blocks_expiry_time = time.perf_counter() + request_kv_blocks_ttl
             self._reqs_need_send[request.request_id] = blocks_expiry_time
+            if is_p_node:
+                # Answer D's lease pins until the blocks are released.
+                self._hold_send_lease(request.request_id)
             # NOTE HMA will "mark" empty/null blocks in groups with 0s (eg SWA ones),
             # trimming down after allocating for the whole sequence length. Empty
             # blocks are always at the start of the list.

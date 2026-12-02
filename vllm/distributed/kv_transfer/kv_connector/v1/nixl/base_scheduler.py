@@ -5,8 +5,10 @@
 import ipaddress
 import threading
 import time
+from collections.abc import Callable, Mapping
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, cast
 
 import msgspec
 import psutil
@@ -26,6 +28,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     GET_META_MSG,
+    LEASE_PIN_MSG,
     HeartbeatInfo,
     NixlConnectorMetadata,
     NixlHandshakePayload,
@@ -58,6 +61,12 @@ class NixlBaseConnectorScheduler:
     # pull (READ) producer from a push (WRITE) one. Overridden by the push
     # scheduler.
     _TRANSFER_MODE: str = "pull"
+
+    # Lease-pin bookkeeping (P side), bound in __init__. The immutable class
+    # defaults keep schedulers built without __init__ (unit tests) inert.
+    _held_send_leases: "set[ReqId] | frozenset[ReqId]" = frozenset()
+    _held_send_leases_lock: "threading.Lock | None" = None
+    _pending_lease_pins: "Mapping[ReqId, float]" = MappingProxyType({})
 
     def __init__(
         self,
@@ -136,6 +145,13 @@ class NixlBaseConnectorScheduler:
         # Reqs to remove from processed set because they're not to send after
         # remote prefill or aborted.
         self._reqs_not_processed: set[ReqId] = set()
+        # P side, pull mode: requests whose blocks are held for a remote READ.
+        # Dropped when the workers report the send finished, before the blocks
+        # are freed; read by the side-channel listener thread to answer pins.
+        self._held_send_leases = set()
+        self._held_send_leases_lock = threading.Lock()
+        # P side: lease pins received on the side channel, for the next step.
+        self._pending_lease_pins = {}
 
         # Heartbeat tracking: requests needing periodic lease-renewal heartbeats to
         # remote P-side, stored as ready-to-send HeartbeatInfo grouped by remote engine
@@ -390,6 +406,7 @@ class NixlBaseConnectorScheduler:
                     self.side_channel_host,
                     self.side_channel_port,
                 ),
+                kwargs={"lease_pin": self._queue_lease_pins},
                 daemon=True,
                 name="nixl_handshake_listener",
             )
@@ -410,8 +427,10 @@ class NixlBaseConnectorScheduler:
         stop_event: threading.Event,
         host: str,
         port: int,
+        lease_pin: Callable[[list[str], float], list[bool]] | None = None,
     ):
-        """Background thread for getting new NIXL handshakes."""
+        """Background thread for getting new NIXL handshakes and answering
+        pull-mode lease pins (LEASE_PIN_MSG)."""
         # NOTE(rob): this is a simple implementation. We will move
         # to a better approach via HTTP endpoint soon.
 
@@ -428,8 +447,19 @@ class NixlBaseConnectorScheduler:
                     if stop_event.is_set():
                         break
                     continue
+                decoded = msgspec.msgpack.decode(msg)
+                if decoded and decoded[0] == LEASE_PIN_MSG:
+                    # (LEASE_PIN_MSG, [req_ids], pin seconds) -> [held].
+                    req_ids = [str(r) for r in decoded[1]]
+                    held = (
+                        lease_pin(req_ids, float(decoded[2]))
+                        if lease_pin is not None
+                        else [False] * len(req_ids)
+                    )
+                    sock.send_multipart((identity, b"", msgspec.msgpack.encode(held)))
+                    continue
                 # Decode (GET_META_MSG, pp_rank, tp_rank).
-                msg, target_pp_rank, target_tp_rank = msgspec.msgpack.decode(msg)
+                msg, target_pp_rank, target_tp_rank = decoded
                 logger.debug(
                     "Received message for pp rank %s, tp rank %s",
                     target_pp_rank,
@@ -647,6 +677,10 @@ class NixlBaseConnectorScheduler:
         meta.scheduler_clock = time.perf_counter()
         meta.reqs_in_batch = self._reqs_in_batch
         meta.reqs_not_processed = self._reqs_not_processed
+        if self._pending_lease_pins and self._held_send_leases_lock is not None:
+            with self._held_send_leases_lock:
+                meta.lease_pins = dict(self._pending_lease_pins)
+                self._pending_lease_pins = {}
 
         # Package heartbeats, throttled by heartbeat_interval.
         if self._heartbeat_by_engine:
@@ -675,10 +709,40 @@ class NixlBaseConnectorScheduler:
 
         return meta
 
+    def _hold_send_lease(self, req_id: ReqId) -> None:
+        if self._held_send_leases_lock is None:
+            return
+        with self._held_send_leases_lock:
+            self._held_send_leases.add(req_id)  # type: ignore[union-attr]
+
+    def _queue_lease_pins(self, req_ids: list[str], pin_s: float) -> list[bool]:
+        """P side (listener thread): a D posted the READs of these requests.
+        Pins for blocks still held are applied by the workers with the next
+        step's metadata; returns, per request, whether its blocks are held."""
+        if self._held_send_leases_lock is None:
+            return [False] * len(req_ids)
+        with self._held_send_leases_lock:
+            held = [r in self._held_send_leases for r in req_ids]
+            pins = cast(dict[ReqId, float], self._pending_lease_pins)
+            for req_id, is_held in zip(req_ids, held):
+                if is_held:
+                    pins[req_id] = max(pin_s, pins.get(req_id, 0.0))
+        return held
+
     def update_connector_output(self, connector_output: "KVConnectorOutput") -> None:
         """Stop heartbeating for requests whose KV transfer completed."""
         for req_id in connector_output.finished_recving or ():
             self._stop_heartbeat(req_id)
+        # Called before the scheduler frees the finished_sending blocks.
+        if (
+            connector_output.finished_sending
+            and self._held_send_leases
+            and self._held_send_leases_lock is not None
+        ):
+            with self._held_send_leases_lock:
+                self._held_send_leases.difference_update(  # type: ignore[union-attr]
+                    connector_output.finished_sending
+                )
 
     def has_pending_push_work(self) -> bool:
         return False

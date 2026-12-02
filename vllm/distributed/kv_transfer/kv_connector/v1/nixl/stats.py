@@ -43,7 +43,25 @@ class NixlKVConnectorStats(KVConnectorStats):
             "num_kv_expired_reqs": [],
             "num_notifications_after_expiry": [],
             "num_declined_expired_reads": [],
+            # Pull mode, per request and rank: first transfer start to last
+            # transfer end (seconds), so concurrent READs count once.
+            "request_xfer_duration": [],
+            # Pull mode, opt-in retry after a remote disconnect
+            # (`pull_retry_remote_disconnect`): pulls parked for their one
+            # retry, parked pulls re-posted after the peer re-handshook, and
+            # parked pulls that failed because the peer did not come back.
+            "num_pull_retries": [],
+            "num_pull_retry_reposts": [],
+            "num_pull_retry_give_ups": [],
         }
+
+    # Keys added after the original schema. Read with .get() so containers
+    # built from older serialized data still reduce.
+    _OPTIONAL_COUNTERS = (
+        "num_pull_retries",
+        "num_pull_retry_reposts",
+        "num_pull_retry_give_ups",
+    )
 
     def record_transfer(self, res: "nixlXferTelemetry | None"):
         # Keep metrics units consistent with rest of the code: time us->s
@@ -53,6 +71,23 @@ class NixlKVConnectorStats(KVConnectorStats):
         self.data["post_duration"].append(res.postDuration / 1e6)
         self.data["bytes_transferred"].append(res.totalBytes)
         self.data["num_descriptors"].append(res.descCount)
+
+    def record_request_xfer_duration(self, seconds: float):
+        """Record one request's transfer time on this rank: first transfer
+        start to last transfer end, so concurrent transfers count once."""
+        self.data["request_xfer_duration"].append(seconds)
+
+    def record_pull_retry(self):
+        """Record a pull parked for its one retry after a remote disconnect."""
+        self.data["num_pull_retries"].append(1)
+
+    def record_pull_retry_repost(self):
+        """Record a parked pull re-posted after its peer re-handshook."""
+        self.data["num_pull_retry_reposts"].append(1)
+
+    def record_pull_retry_give_up(self):
+        """Record a parked pull failed: its peer was not back in time."""
+        self.data["num_pull_retry_give_ups"].append(1)
 
     def record_failed_transfer(self):
         """Record a failed NIXL transfer operation."""
@@ -93,12 +128,13 @@ class NixlKVConnectorStats(KVConnectorStats):
             and len(self.data["num_kv_expired_reqs"]) == 0
             and len(self.data["num_notifications_after_expiry"]) == 0
             and len(self.data["num_declined_expired_reads"]) == 0
+            and not any(self.data.get(k) for k in self._OPTIONAL_COUNTERS)
         )
 
     def aggregate(self, other: KVConnectorStats) -> KVConnectorStats:
         if not other.is_empty():
             for k, v in other.data.items():
-                accumulator = self.data[k]
+                accumulator = self.data.setdefault(k, [])
                 assert isinstance(accumulator, list)
                 accumulator.extend(v)
         return self
@@ -120,6 +156,17 @@ class NixlKVConnectorStats(KVConnectorStats):
             "Num notifs after expiry": len(self.data["num_notifications_after_expiry"]),
             "Num declined expired reads": len(self.data["num_declined_expired_reads"]),
         }
+        # Opt-in pull retries: only shown once one happened.
+        retries = {
+            label: len(self.data.get(key, ()))
+            for label, key in (
+                ("Num pull retries", "num_pull_retries"),
+                ("Num pull retry reposts", "num_pull_retry_reposts"),
+                ("Num pull retry give-ups", "num_pull_retry_give_ups"),
+            )
+        }
+        if any(retries.values()):
+            failure_counts.update(retries)
         if self.num_successful_transfers == 0:
             # Timing / throughput stats only cover successful transfers. If
             # all requests in the interval were unsuccessful, the failure
@@ -150,6 +197,18 @@ class NixlKVConnectorStats(KVConnectorStats):
         total_time_seconds = xfer_time.sum()
         throughput_mb_s = total_mb / total_time_seconds
 
+        # A request moves its KV in several concurrent READs per rank, so the
+        # per-transfer times above hide how long the request waited.
+        req_xfer = self.data.get("request_xfer_duration") or []
+        req_xfer_stats = (
+            {
+                "Avg request xfer time (ms)": round(float(np.mean(req_xfer)) * 1e3, 3),
+                "Max request xfer time (ms)": round(float(np.max(req_xfer)) * 1e3, 3),
+            }
+            if req_xfer
+            else {}
+        )
+
         return {
             "Num successful transfers": n,
             "Avg xfer time (ms)": round(xfer_time.mean().item() * 1e3, 3),
@@ -159,6 +218,7 @@ class NixlKVConnectorStats(KVConnectorStats):
             "Avg MB per transfer": round(avg_mb.item(), 3),
             "Throughput (MB/s)": round(throughput_mb_s.item(), 3),
             "Avg number of descriptors": round(descs.mean().item(), 1),
+            **req_xfer_stats,
             **failure_counts,
         }
 
@@ -304,6 +364,53 @@ class NixlPromMetrics(KVConnectorPromMetrics):
             counter_nixl_num_declined_expired_reads, self.per_engine_labelvalues
         )
 
+        counter_nixl_num_pull_retries = self._counter_cls(
+            name="vllm:nixl_num_pull_retries",
+            documentation="Number of pulls parked for one retry after NIXL "
+            "reported a remote disconnect (pull_retry_remote_disconnect). "
+            "NOTE: This metric is tracked on the reading (consumer) instance.",
+            labelnames=labelnames,
+        )
+        self.counter_nixl_num_pull_retries = create_metric_per_engine(
+            counter_nixl_num_pull_retries, self.per_engine_labelvalues
+        )
+
+        counter_nixl_num_pull_retry_give_ups = self._counter_cls(
+            name="vllm:nixl_num_pull_retry_give_ups",
+            documentation="Number of parked pull retries that failed because the "
+            "peer was not re-handshaken in time. Each one is a request that "
+            "follows kv_load_failure_policy.",
+            labelnames=labelnames,
+        )
+        self.counter_nixl_num_pull_retry_give_ups = create_metric_per_engine(
+            counter_nixl_num_pull_retry_give_ups, self.per_engine_labelvalues
+        )
+
+        nixl_histogram_request_xfer_time = self._histogram_cls(
+            name="vllm:nixl_request_xfer_time_seconds",
+            documentation="Histogram of per-request NIXL KV transfer time on one "
+            "rank: first transfer start to last transfer end.",
+            buckets=[
+                0.005,
+                0.01,
+                0.025,
+                0.05,
+                0.075,
+                0.1,
+                0.2,
+                0.3,
+                0.5,
+                0.75,
+                1.0,
+                5.0,
+                10.0,
+            ],
+            labelnames=labelnames,
+        )
+        self.nixl_histogram_request_xfer_time = create_metric_per_engine(
+            nixl_histogram_request_xfer_time, self.per_engine_labelvalues
+        )
+
     def observe(self, transfer_stats_data: dict[str, Any], engine_idx: int = 0):
         for prom_obj, list_item_key in zip(
             [
@@ -348,3 +455,12 @@ class NixlPromMetrics(KVConnectorPromMetrics):
             for counter_item_key in counter_item_keys:
                 for list_item in transfer_stats_data[counter_item_key]:
                     counter_obj[engine_idx].inc(list_item)
+        # Keys added later: absent from older serialized data.
+        for list_item in transfer_stats_data.get("request_xfer_duration", ()):
+            self.nixl_histogram_request_xfer_time[engine_idx].observe(list_item)
+        for counter_obj, key in (
+            (self.counter_nixl_num_pull_retries, "num_pull_retries"),
+            (self.counter_nixl_num_pull_retry_give_ups, "num_pull_retry_give_ups"),
+        ):
+            for list_item in transfer_stats_data.get(key, ()):
+                counter_obj[engine_idx].inc(list_item)

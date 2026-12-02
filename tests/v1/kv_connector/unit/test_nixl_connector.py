@@ -5773,3 +5773,454 @@ def test_restored_agent_creates_the_startup_backends(dist_init):
     }
     assert worker.nixl_wrapper.created_backends == [("UCX", ucx_params)]
     assert worker._create_nixl_wrapper().created_backends == [("UCX", ucx_params)]
+class _SyncExecutor:
+    """Runs submitted work inline (deterministic lease pins in tests)."""
+
+    def submit(self, fn, *args, **kwargs):
+        future: Future = Future()
+        try:
+            future.set_result(fn(*args, **kwargs))
+        except Exception as e:  # pragma: no cover - surfaced via the future
+            future.set_exception(e)
+        return future
+
+    def shutdown(self, *args, **kwargs):
+        pass
+
+
+class TestPullRobustness:
+    """Pull-mode options, all opt-in: retry-once after a remote disconnect and
+    the lease pin. Each defers the P-side
+    notification until every read of the request has finished, so P never
+    frees blocks a read still needs. Also the request-level transfer time."""
+
+    @pytest.fixture
+    def extra(self, request):
+        return getattr(request, "param", {})
+
+    @pytest.fixture(autouse=True)
+    def setup(self, monkeypatch, extra):
+        from vllm.distributed.kv_transfer.kv_connector.v1.nixl import base_worker as bw
+        from vllm.v1.attention.backends.flash_attn import FlashAttentionBackend
+
+        class RemoteDisconnectError(RuntimeError):
+            pass
+
+        self.disconnect_cls = RemoteDisconnectError
+        monkeypatch.setattr(bw, "nixlRemoteDisconnectError", RemoteDisconnectError)
+        config = create_vllm_config(
+            kv_connector_extra_config={"engine_ttl": 0, **extra},
+            block_size=maybe_update_block_size(16),
+        )
+        _kv_transfer_config(config).kv_buffer_device = "cpu"
+        platform = SimpleNamespace(
+            device_type="cpu",
+            discover_numa_topology=lambda: [],
+            get_nixl_memory_type=lambda: "DRAM",
+            is_rocm=lambda: False,
+        )
+        with (
+            patch.object(bw, "NixlWrapper", FakeNixlWrapper),
+            patch.object(bw, "current_platform", platform),
+            patch.object(bw, "get_tensor_model_parallel_rank", return_value=0),
+            patch.object(bw, "get_tensor_model_parallel_world_size", return_value=1),
+            patch.object(
+                bw, "get_current_attn_backends", return_value=[FlashAttentionBackend]
+            ),
+        ):
+            self.worker = FakeNixlConnectorWorker(config, "local", hand_shake_latency=0)
+            self.nixl = self.worker.nixl_wrapper
+            self.transport = MagicMock(wraps=self.nixl)
+            self.worker.nixl_wrapper = self.transport
+            monkeypatch.setattr(
+                self.worker._handshake_initiation_executor,
+                "submit",
+                lambda *args: Future(),
+            )
+            self._connect("old")
+            yield
+            self.worker.shutdown()
+
+    def _disconnect(self) -> Exception:
+        return self.disconnect_cls("NIXL_ERR_REMOTE_DISCONNECT")
+
+    def _connect(self, engine_id="old", host="localhost", port=1234):
+        future = self.worker._ensure_handshake(engine_id, host, port, 1)
+        assert future is not None
+        self.worker.REMOTE_ENGINE_ID = engine_id
+        self.nixl.REMOTE_AGENT_NAME = engine_id
+        future.set_result(self.worker._nixl_handshake(host, port, 1, engine_id))
+
+    def _request(self, blocks=(1,), req_id="old-req", expiry=None):
+        metadata = NixlConnectorMetadata()
+        metadata.reqs_to_recv[req_id] = ReqMeta(
+            local_block_ids=(list(blocks),),
+            local_physical_block_ids=(list(blocks),),
+            tp_size=1,
+            remote=RemoteMeta(
+                ([b + 1 for b in blocks],),
+                "localhost",
+                1234,
+                "old",
+                "old-prefill",
+                blocks_expiry_time=expiry,
+            ),
+            awaiting_kvs=True,
+        )
+        return metadata
+
+    def _results(self):
+        # Peers are released by the next step's start_load_kv().
+        result = self.worker.get_transfer_results()
+        self.worker._step_housekeeping()
+        return result
+
+    def _notif_calls(self):
+        """Notification payloads sent to P outside of a transfer."""
+        return [
+            c.kwargs["notif_msg"] if "notif_msg" in c.kwargs else c.args[1]
+            for c in self.transport.mock_calls
+            if c[0] == "send_notif"
+        ]
+
+    def _xfer_notifs(self):
+        return [
+            c.kwargs.get("notif_msg")
+            for c in self.transport.make_prepped_xfer.call_args_list
+        ]
+
+    # -- defaults --------------------------------------------------------
+
+    def test_stock_defaults(self):
+        """Without the options a disconnect fails the pull at once and the
+        single read carries P's notification."""
+        assert self.worker._pull_retry_disconnect is False
+        assert self.worker._lease_pin_s == 0
+        self.transport.transfer.side_effect = self._disconnect()
+        self.worker.start_load_kv(self._request())
+        result = self._results()
+        assert result.finished_recving == result.failed_recving == {"old-req"}
+        assert not self.worker._pull_retry_pending
+        assert self._xfer_notifs() == [b"old-prefill:1"]
+        assert not self._notif_calls()
+        assert not self.worker.xfer_stats.data["num_pull_retries"]
+
+    # -- retry after a remote disconnect -----------------------------------
+
+    @pytest.mark.parametrize(
+        "extra", [{"pull_retry_remote_disconnect": True}], indirect=True
+    )
+    @pytest.mark.parametrize("where", ["status", "post"])
+    def test_disconnect_is_retried_once_and_succeeds(self, where):
+        if where == "post":
+            self.transport.transfer.side_effect = self._disconnect()
+        self.worker.start_load_kv(self._request())
+        if where == "status":
+            self.transport.check_xfer_state.side_effect = self._disconnect()
+
+        # Not reported: parked, and the dead peer is released.
+        result = self._results()
+        assert not result.finished_recving and not result.failed_recving
+        assert "old-req" in self.worker._pull_retry_pending
+        self.transport.remove_remote_agent.assert_called_once_with("old")
+        assert not self._notif_calls()
+        # The notification is deferred: no read carries it.
+        assert self._xfer_notifs() == [None]
+        assert self.worker.xfer_stats.data["num_pull_retries"] == [1]
+
+        # The retry re-handshakes, then re-posts the read.
+        self.transport.transfer.side_effect = None
+        self.transport.check_xfer_state.side_effect = None
+        self.transport.check_xfer_state.return_value = "DONE"
+        self.transport.make_prepped_xfer.reset_mock()
+        self.worker.start_load_kv(NixlConnectorMetadata())
+        assert "old" in self.worker._handshake_futures
+        self.transport.make_prepped_xfer.assert_not_called()
+        self._connect("old")
+        self.worker.start_load_kv(NixlConnectorMetadata())
+        self.transport.make_prepped_xfer.assert_called_once()
+        result = self._results()
+        assert result.finished_recving == {"old-req"} and not result.failed_recving
+        # Exactly one notification to P, after the successful retry.
+        assert self._notif_calls() == [b"old-prefill:1"]
+        assert not self.worker._pull_retry_pending
+        assert not self.worker._pull_retry_attempted
+        assert not self.worker._pending_recv_notifs
+        assert self.worker.xfer_stats.data["num_pull_retry_reposts"] == [1]
+
+    @pytest.mark.parametrize(
+        "extra", [{"pull_retry_remote_disconnect": True}], indirect=True
+    )
+    def test_second_disconnect_fails_without_notifying(self):
+        self.transport.transfer.side_effect = self._disconnect()
+        self.worker.start_load_kv(self._request())
+        self._results()
+        self.worker.start_load_kv(NixlConnectorMetadata())
+        self._connect("old")
+        self.worker.start_load_kv(NixlConnectorMetadata())
+        assert self.transport.make_prepped_xfer.call_count == 2
+        result = self._results()
+        assert result.finished_recving == result.failed_recving == {"old-req"}
+        # P frees its blocks on lease expiry, as for any failed pull.
+        assert not self._notif_calls()
+        assert not self.worker._pending_recv_notifs
+        assert not self.worker._pull_retry_pending
+        assert not self.worker._pull_retry_attempted
+
+    @pytest.mark.parametrize(
+        "extra", [{"pull_retry_remote_disconnect": True}], indirect=True
+    )
+    def test_retry_gives_up_while_peer_cannot_be_released(self):
+        self.worker._pull_retry_window_s = 0
+        # Another read keeps the invalid peer's descriptors alive.
+        self.worker._recving_metadata.update(self._request(req_id="slow").reqs_to_recv)
+        self.worker._recving_transfers["slow"] = [11]
+        self.transport.check_xfer_state.side_effect = lambda h: (
+            "PROC" if h == 11 else "DONE"
+        )
+        self.transport.transfer.side_effect = self._disconnect()
+        self.worker.start_load_kv(self._request())
+        result = self._results()
+        assert not result.finished_recving and not result.failed_recving
+        assert "old" in self.worker._invalid_remote_engines
+        self.worker.start_load_kv(NixlConnectorMetadata())
+        result = self._results()
+        assert result.finished_recving == result.failed_recving == {"old-req"}
+        self.transport.remove_remote_agent.assert_not_called()
+        assert self.worker.xfer_stats.data["num_pull_retry_give_ups"] == [1]
+
+    @pytest.mark.parametrize(
+        "extra", [{"pull_retry_remote_disconnect": True}], indirect=True
+    )
+    def test_request_arriving_at_invalid_peer_is_parked_then_read(self):
+        self.worker._recving_metadata.update(self._request(req_id="slow").reqs_to_recv)
+        self.worker._recving_transfers["slow"] = [11]
+        self.transport.check_xfer_state.side_effect = lambda h: (
+            "PROC" if h == 11 else "DONE"
+        )
+        self.transport.transfer.side_effect = self._disconnect()
+        self.worker.start_load_kv(self._request())
+        self._results()
+        assert "old" in self.worker._invalid_remote_engines
+        self.transport.transfer.side_effect = None
+        self.transport.make_prepped_xfer.reset_mock()
+
+        # Without the retry this fails fast; with it, it waits for the peer.
+        self.worker.start_load_kv(self._request(req_id="late"))
+        self.transport.make_prepped_xfer.assert_not_called()
+        assert {"old-req", "late"} <= set(self.worker._pull_retry_pending)
+
+        self.transport.check_xfer_state.side_effect = None
+        self.transport.check_xfer_state.return_value = "DONE"
+        result = self._results()  # "slow" drains; the peer is released
+        assert result.finished_recving == {"slow"}
+        self.transport.remove_remote_agent.assert_called_once_with("old")
+        self.worker.start_load_kv(NixlConnectorMetadata())
+        self._connect("old")
+        self.worker.start_load_kv(NixlConnectorMetadata())
+        assert self.transport.make_prepped_xfer.call_count == 2
+        result = self._results()
+        assert result.finished_recving == {"old-req", "late"}
+        assert not result.failed_recving
+
+    # -- lease pin -------------------------------------------------------------
+
+    @pytest.mark.parametrize("extra", [{"kv_lease_pin_s": 120}], indirect=True)
+    @pytest.mark.parametrize("fails", [False, True])
+    def test_lease_pin_extends_the_modelled_lease(self, monkeypatch, fails):
+        from vllm.distributed.kv_transfer.kv_connector.v1.nixl import base_worker as bw
+
+        pins = []
+
+        def fake_pin(host, port, req_ids, pin_s, timeout_s):
+            pins.append((host, port, list(req_ids), pin_s))
+            return [True] * len(req_ids)
+
+        monkeypatch.setattr(bw, "send_lease_pin", fake_pin)
+        self.worker._lease_pin_executor = _SyncExecutor()
+        expiry = time.perf_counter() + 20  # P's clock; the fake offset is 0
+        self.worker.start_load_kv(self._request(expiry=expiry))
+        assert pins == [("localhost", 1234, ["old-prefill"], 120.0)]
+        assert "old-req" in self.worker._lease_pinned_reqs
+        # A pinned read defers P's notification.
+        assert self._xfer_notifs() == [None]
+        if fails:
+            self.transport.check_xfer_state.return_value = "ERR"
+        else:
+            self.transport.check_xfer_state.return_value = "DONE"
+        result = self._results()
+        if not fails:
+            # The acknowledged pin extended the lease D checks the read against.
+            lease = self.worker._remote_leases[("old", "old-prefill")]
+            assert lease > expiry + 90
+        assert result.finished_recving == {"old-req"}
+        assert result.failed_recving == ({"old-req"} if fails else set())
+        # Success or failure, P is released by the deferred notification
+        # instead of waiting out the pin.
+        assert self._notif_calls() == [b"old-prefill:1"]
+        assert not self.worker._lease_pinned_reqs
+
+    @pytest.mark.parametrize("extra", [{"kv_lease_pin_s": 120}], indirect=True)
+    def test_unacknowledged_pin_keeps_the_lease(self, monkeypatch):
+        from vllm.distributed.kv_transfer.kv_connector.v1.nixl import base_worker as bw
+
+        # P had already released the blocks.
+        monkeypatch.setattr(bw, "send_lease_pin", lambda *a: [False])
+        self.worker._lease_pin_executor = _SyncExecutor()
+        self.worker.start_load_kv(self._request(expiry=time.perf_counter() + 20))
+        self.transport.check_xfer_state.return_value = "DONE"
+        self._results()
+        assert ("old", "old-prefill") not in self.worker._remote_leases
+
+    def test_p_worker_applies_pins(self):
+        now = time.perf_counter()
+        self.worker._reqs_to_send["held"] = now + 1
+        meta = NixlConnectorMetadata()
+        meta.lease_pins = {"held": 600.0, "unknown": 600.0}
+        self.worker.start_load_kv(meta)
+        assert self.worker._reqs_to_send["held"] >= now + 599
+        assert "unknown" not in self.worker._reqs_to_send
+
+    # -- request-level transfer time -------------------------------------------
+
+    def test_request_xfer_duration_spans_concurrent_reads(self):
+        self.worker._recving_metadata.update(self._request().reqs_to_recv)
+        self.worker._recving_transfers["old-req"] = [1, 2]
+        def telemetry(start_us: float, duration_us: float) -> SimpleNamespace:
+            return SimpleNamespace(
+                startTime=start_us,
+                xferDuration=duration_us,
+                postDuration=1.0,
+                totalBytes=1,
+                descCount=1,
+            )
+
+        spans = {1: telemetry(1_000.0, 4_000.0), 2: telemetry(3_000.0, 5_000.0)}
+        self.transport.check_xfer_state.return_value = "DONE"
+        self.transport.get_xfer_telemetry.side_effect = lambda h: spans[h]
+        self._results()
+        # 1 ms .. 8 ms on the telemetry clock (us).
+        assert self.worker.xfer_stats.data["request_xfer_duration"] == [
+            pytest.approx(0.007)
+        ]
+        reduced = self.worker.xfer_stats.reduce()
+        assert reduced["Avg request xfer time (ms)"] == pytest.approx(7.0)
+        assert reduced["Max request xfer time (ms)"] == pytest.approx(7.0)
+
+
+def test_lease_pin_side_channel_round_trip():
+    """D's pin reaches P's handshake listener, which answers per request and
+    queues pins only for blocks it still holds."""
+    import socket
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl import base_worker as bw
+
+    from .utils import make_nixl_scheduler
+
+    sched = make_nixl_scheduler(heartbeat=True)
+    sched._held_send_leases = set()
+    sched._held_send_leases_lock = threading.Lock()
+    sched._pending_lease_pins = {}
+    sched._hold_send_lease("held")
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    ready, stop = threading.Event(), threading.Event()
+    listener = threading.Thread(
+        target=sched._nixl_handshake_listener,
+        args=({}, ready, stop, "127.0.0.1", port),
+        kwargs={"lease_pin": sched._queue_lease_pins},
+        daemon=True,
+    )
+    listener.start()
+    try:
+        assert ready.wait(10)
+        held = bw.send_lease_pin("127.0.0.1", port, ["held", "gone"], 300.0, 10.0)
+    finally:
+        stop.set()
+        listener.join(10)
+    assert held == [True, False]
+
+    meta = sched.build_connector_meta(MagicMock())
+    assert meta.lease_pins == {"held": 300.0}
+    assert sched.build_connector_meta(MagicMock()).lease_pins == {}
+
+    # Released blocks are no longer pinnable.
+    sched.update_connector_output(KVConnectorOutput(finished_sending={"held"}))
+    assert sched._queue_lease_pins(["held"], 300.0) == [False]
+
+
+def test_scheduler_stubs_without_pin_state_stay_inert():
+    from .utils import make_nixl_scheduler
+
+    sched = make_nixl_scheduler(heartbeat=True)
+    sched._hold_send_lease("req")
+    assert sched._queue_lease_pins(["req"], 1.0) == [False]
+    assert sched.build_connector_meta(MagicMock()).lease_pins == {}
+    sched.update_connector_output(KVConnectorOutput(finished_sending={"req"}))
+
+
+def test_pull_retry_stats_reduce_and_prometheus():
+    from prometheus_client import CollectorRegistry, Counter, Gauge, Histogram
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.stats import (
+        NixlPromMetrics,
+    )
+
+    stats = NixlKVConnectorStats()
+    assert "Num pull retries" not in stats.reduce()
+    stats.record_pull_retry()
+    stats.record_pull_retry()
+    stats.record_pull_retry_repost()
+    stats.record_pull_retry_give_up()
+    assert not stats.is_empty()
+    reduced = stats.reduce()
+    assert reduced["Num pull retries"] == 2
+    assert reduced["Num pull retry reposts"] == 1
+    assert reduced["Num pull retry give-ups"] == 1
+
+    # Containers built from data without the new keys still reduce.
+    legacy = NixlKVConnectorStats(
+        data={k: [] for k in stats.data if not k.startswith("num_pull_retr")}
+    )
+    legacy.data.pop("request_xfer_duration")
+    assert legacy.is_empty()
+    assert "Num pull retries" not in legacy.reduce()
+    legacy.aggregate(stats)
+    assert legacy.reduce()["Num pull retries"] == 2
+
+    registry = CollectorRegistry()
+
+    class RegistryGauge(Gauge):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, registry=registry, **kwargs)
+
+    class RegistryCounter(Counter):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, registry=registry, **kwargs)
+
+    class RegistryHistogram(Histogram):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, registry=registry, **kwargs)
+
+    prom = NixlPromMetrics(
+        create_vllm_config(),
+        {Gauge: RegistryGauge, Counter: RegistryCounter, Histogram: RegistryHistogram},
+        labelnames=["engine"],
+        per_engine_labelvalues={0: ["engine-0"]},
+    )
+    stats.record_request_xfer_duration(0.25)
+    prom.observe(stats.data, engine_idx=0)
+    prom.observe(legacy.data | {"num_pull_retries": []}, engine_idx=0)
+
+    def sample(name: str) -> float:
+        for metric in registry.collect():
+            for s in metric.samples:
+                if s.name == name:
+                    return s.value
+        raise AssertionError(f"metric {name} not found")
+
+    assert sample("vllm:nixl_num_pull_retries_total") == 2.0
+    assert sample("vllm:nixl_num_pull_retry_give_ups_total") == 2.0
+    assert sample("vllm:nixl_request_xfer_time_seconds_count") == 1.0

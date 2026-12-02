@@ -49,9 +49,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorTransferResults,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStats
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl import nic_check
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     GET_META_MSG,
     HB_NOTIF_PREFIX,
+    LEASE_PIN_MSG,
     NixlAgentMetadata,
     NixlConnectorMetadata,
     NixlHandshakePayload,
@@ -143,6 +145,30 @@ RegionPair = tuple[int, int, int]
 # Max slack (s) kept before a remote lease deadline when heartbeating or reading:
 # absorbs clock-offset estimation error and notification/read latency.
 _KV_BLOCKS_EXPIRY_SAFETY_MARGIN = 5.0
+# Side-channel answer timeout of a pull lease pin (s).
+_LEASE_PIN_TIMEOUT_S = 5.0
+
+
+def send_lease_pin(
+    host: str, port: int, req_ids: list[str], pin_s: float, timeout_s: float
+) -> list[bool]:
+    """Tell a P engine's side channel that the READs of ``req_ids`` (P request
+    ids) are posted, so P keeps their blocks until D's completion notification
+    releases them, or ``pin_s`` at most. Returns, per request, whether P still
+    held the blocks; raises TimeoutError without an answer."""
+    path = make_zmq_path("tcp", host, port)
+    with zmq_ctx(zmq.REQ, path) as sock:
+        sock.setsockopt(zmq.LINGER, 0)
+        sock.setsockopt(zmq.RCVTIMEO, max(1, int(timeout_s * 1000)))
+        sock.send(msgspec.msgpack.encode((LEASE_PIN_MSG, req_ids, float(pin_s))))
+        try:
+            reply = sock.recv()
+        except zmq.Again as e:
+            raise TimeoutError(f"no lease pin answer from {path}") from e
+    held = msgspec.msgpack.decode(reply)
+    if not isinstance(held, list) or len(held) != len(req_ids):
+        raise ValueError(f"malformed lease pin answer from {path}: {held!r}")
+    return [h is True for h in held]
 
 
 @dataclass(slots=True)
@@ -231,6 +257,17 @@ class NixlBaseConnectorWorker:
     _remote_block_splits: dict[EngineId, int]
     _physical_blocks_per_logical_kv_block: int
     _logical_num_blocks: int
+
+    # Pull-mode robustness options (kv_connector_extra_config), set in
+    # __init__. The class defaults keep workers built without __init__ (unit
+    # tests) on the stock path: no retry, no pin.
+    _pull_retry_disconnect: bool = False
+    _pull_retry_window_s: float = 15.0
+    _lease_pin_s: float = 0.0
+    _lease_pin_executor: ThreadPoolExecutor | None = None
+    # Immutable class defaults; __init__ binds the mutable per-worker state.
+    _lease_pinned_reqs: "set[ReqId] | frozenset[ReqId]" = frozenset()
+    _xfer_span_us: dict[ReqId, list[float]] | None = None
 
     @property
     def transfer_kv_cache_layout(self) -> str:
@@ -669,6 +706,9 @@ class NixlBaseConnectorWorker:
         num_threads = vllm_config.kv_transfer_config.get_from_extra_config(
             "num_threads", self._DEFAULT_NUM_THREADS
         )
+        # Opt-in UCX transport settings (per-GPU NICs and UCX env defaults).
+        # UCX reads them when the agent's UCX backend is created.
+        self._configure_ucx_transport_env(self.kv_transfer_config)
         if nixl_agent_config is None:
             config = None
         else:
@@ -740,6 +780,48 @@ class NixlBaseConnectorWorker:
         self._engine_clock_offset: dict[EngineId, float] = {}
         # (remote engine, remote req id) -> lease deadline renewed by our heartbeats.
         self._remote_leases: dict[tuple[EngineId, str], float] = {}
+        # Successful handshakes per engine. A pull retry waits for a handshake
+        # newer than the one whose endpoints failed (or for the release).
+        self._engine_generation: dict[EngineId, int] = {}
+
+        # Pull mode, opt-in: re-post a request's reads once after NIXL reported
+        # a remote disconnect (re-handshaking first) instead of failing it and
+        # recomputing the prompt locally. Reads then defer their P-side
+        # notification until the request completes, so P keeps the blocks
+        # (under the lease, which D's heartbeats keep renewing) for the retry.
+        # A retry that cannot re-post within half the lease fails as before.
+        self._pull_retry_disconnect = self._TRANSFER_MODE == "pull" and bool(
+            self.kv_transfer_config.get_from_extra_config(
+                "pull_retry_remote_disconnect", False
+            )
+        )
+        self._pull_retry_window_s = kv_lease_duration / 2
+        # Requests whose read failed with a remote disconnect (retry
+        # candidates) -> the generation of the handshake whose endpoints failed.
+        self._disconnect_failed_reqs: dict[ReqId, int] = {}
+        # Requests that already used their retry.
+        self._pull_retry_attempted: set[ReqId] = set()
+        # Parked request -> (parked at, engine generation at the failure).
+        self._pull_retry_pending: dict[ReqId, tuple[float, int]] = {}
+
+        # Pull mode, opt-in (D side): when the READs of a request are posted,
+        # pin P's lease for this long over P's side channel, so a slow read
+        # (queued transport, delayed heartbeats) cannot outlive it. D's
+        # completion notification (also sent when a pinned pull fails) releases
+        # the blocks earlier. 0 = off.
+        self._lease_pin_s = (
+            float(self.kv_transfer_config.get_from_extra_config("kv_lease_pin_s", 0))
+            if self._TRANSFER_MODE == "pull"
+            else 0.0
+        )
+        self._lease_pin_executor = None
+        # Acknowledged pins, from the pin threads to the main thread:
+        # (lease key, sent at, initial deadline on our clock).
+        self._lease_pin_acks: queue.SimpleQueue[
+            tuple[tuple[EngineId, str], float, float]
+        ] = queue.SimpleQueue()
+        # Requests whose READs this worker pinned on P.
+        self._lease_pinned_reqs = set()
 
         # Metadata.
         self.engine_id: EngineId = engine_id
@@ -895,6 +977,9 @@ class NixlBaseConnectorWorker:
         # [req_id -> list[handle]]
         self._recving_metadata: dict[ReqId, ReqMeta] = {}
         self._recving_transfers = defaultdict[ReqId, list[TransferHandle]](list)
+        # [req_id -> [first start, last end]] of its done transfers (NIXL
+        # telemetry clock, us), for the request-level transfer time stat.
+        self._xfer_span_us = {}
         # Track the expiration time of requests that are waiting to be sent.
         self._reqs_to_send: dict[ReqId, float] = {}
         # Replicated-KV PCP ranks > 0 never transfer; requests they are asked
@@ -1400,6 +1485,10 @@ class NixlBaseConnectorWorker:
                     try:
                         remote_agents, clock_offset = f.result()
                         self._remote_agents[eid] = remote_agents
+                        if self._pull_retry_disconnect:
+                            self._engine_generation[eid] = (
+                                self._engine_generation.get(eid, 0) + 1
+                            )
                         self._engine_clock_offset[eid] = clock_offset
                         # Exported lease deadlines are rebased with this offset.
                         logger.info(
@@ -2486,14 +2575,27 @@ class NixlBaseConnectorWorker:
             for req_id in tuple(self._recv_failures):
                 if req_id not in self._recving_metadata:
                     self._recv_failures.remove(req_id)
+                    if self._pull_retry_disconnect:
+                        self._disconnect_failed_reqs.pop(req_id, None)
+                        self._pull_retry_attempted.discard(req_id)
                 elif req_id not in self._recving_transfers:
                     self._recv_failures.remove(req_id)
+                    # All of its reads have drained: retry a remote disconnect
+                    # once (opt-in) instead of reporting the failure.
+                    if self._should_retry_pull(req_id):
+                        self._schedule_pull_retry(req_id)
+                        # Drained, so _pop_done_transfers listed it as done.
+                        done_recving.discard(req_id)
+                        continue
+                    if self._pull_retry_disconnect:
+                        self._disconnect_failed_reqs.pop(req_id, None)
                     failed_recv_reqs.add(req_id)
             done_recving.update(failed_recv_reqs)
+        if done_recving and self._pull_retry_disconnect:
+            self._pull_retry_attempted.difference_update(done_recving)
         # KV read while the remote may have released the blocks must not be used.
-        failed_recv_reqs |= self._get_lease_lapsed_recvs(
-            done_recving - failed_recv_reqs
-        )
+        lease_lapsed = self._get_lease_lapsed_recvs(done_recving - failed_recv_reqs)
+        failed_recv_reqs |= lease_lapsed
 
         if len(done_sending) > 0 or len(done_recving) > 0:
             logger.debug(
@@ -2513,9 +2615,17 @@ class NixlBaseConnectorWorker:
             meta = self._recving_metadata.pop(req_id, None)
             assert meta is not None, f"{req_id} not found in recving_metadata list"
 
+            pinned = req_id in self._lease_pinned_reqs
+            if pinned:
+                self._lease_pinned_reqs.discard(req_id)  # type: ignore[union-attr]
             # Skip KV sync and post-processing for failed requests
             if req_id in failed_recv_reqs:
-                self._pending_recv_notifs.pop(req_id, None)
+                if pinned and req_id not in lease_lapsed:
+                    # Nothing of ours reads P any more: release the pinned
+                    # blocks now instead of after kv_lease_pin_s.
+                    self._send_pending_recv_notifs(req_id)
+                else:
+                    self._pending_recv_notifs.pop(req_id, None)
                 if self._report_invalid_block_ids:
                     self._invalid_block_ids.put(set(meta.local_block_ids[0]))
                 logger.warning(
@@ -2702,6 +2812,7 @@ class NixlBaseConnectorWorker:
                     if xfer_state == "DONE":
                         res = self.nixl_wrapper.get_xfer_telemetry(handle)
                         self.xfer_stats.record_transfer(res)
+                        self._note_xfer_span(req_id, res)
                         self.nixl_wrapper.release_xfer_handle(handle)
                     elif xfer_state == "PROC":
                         in_progress.append(handle)
@@ -2729,9 +2840,38 @@ class NixlBaseConnectorWorker:
             if not in_progress:
                 done_req_ids.add(req_id)
                 del transfers[req_id]
+                span = (
+                    self._xfer_span_us.pop(req_id, None)
+                    if self._xfer_span_us is not None
+                    else None
+                )
+                if span is not None and req_id not in failed_req_ids:
+                    self.xfer_stats.record_request_xfer_duration(
+                        (span[1] - span[0]) / 1e6
+                    )
             else:
                 transfers[req_id] = in_progress
+        if self._xfer_span_us is not None:
+            for req_id in failed_req_ids:
+                self._xfer_span_us.pop(req_id, None)
         return done_req_ids, failed_req_ids
+
+    def _note_xfer_span(self, req_id: str, res: Any) -> None:
+        """Extend the request's transfer span (first start to last end) by one
+        done transfer; skipped when the telemetry has no start time."""
+        if self._xfer_span_us is None:
+            return
+        try:
+            start = float(res.startTime)
+            end = start + float(res.xferDuration)
+        except Exception:
+            return
+        span = self._xfer_span_us.get(req_id)
+        if span is None:
+            self._xfer_span_us[req_id] = [start, end]
+        else:
+            span[0] = min(span[0], start)
+            span[1] = max(span[1], end)
 
     def _try_release_xfer_handle(self, req_id: str, handle: int) -> bool:
         """Release a handle, returning False if the caller must retain it."""
@@ -2783,9 +2923,245 @@ class NixlBaseConnectorWorker:
                     error, nixlRemoteDisconnectError
                 ):
                     self._disconnected_remote_engines.add(meta.remote.engine_id)
+                    if self._pull_retry_disconnect:
+                        self._disconnect_failed_reqs.setdefault(
+                            req_id,
+                            self._engine_generation.get(meta.remote.engine_id, 0),
+                        )
         if failed_req_ids is not None:
             failed_req_ids.add(req_id)
         return handle is None or self._try_release_xfer_handle(req_id, handle)
+
+    def _should_retry_pull(self, req_id: ReqId) -> bool:
+        """Whether a drained failed pull gets its one retry: retries are on, its
+        peer reported a remote disconnect, and it has not been retried yet."""
+        meta = self._recving_metadata.get(req_id)
+        return (
+            self._pull_retry_disconnect
+            and req_id in self._disconnect_failed_reqs
+            and req_id not in self._pull_retry_attempted
+            and meta is not None
+            and meta.remote is not None
+        )
+
+    def _schedule_pull_retry(
+        self, req_id: ReqId, generation: int | None = None
+    ) -> None:
+        """Park a request for one re-post of its reads.
+
+        Its reads have drained (or were never posted). The P-side notifications
+        were deferred, so P still holds the blocks; they stay queued so that a
+        retry that gives up can still release a pinned lease. The request's
+        local blocks stay allocated (it is still waiting for remote KV) and are
+        overwritten by the re-posted reads.
+        """
+        meta = self._recving_metadata[req_id]
+        assert meta.remote is not None
+        failed_generation = self._disconnect_failed_reqs.pop(req_id, None)
+        if generation is None:
+            generation = (
+                failed_generation
+                if failed_generation is not None
+                else self._engine_generation.get(meta.remote.engine_id, 0)
+            )
+        self._pull_retry_attempted.add(req_id)
+        self._pull_retry_pending[req_id] = (time.perf_counter(), generation)
+        self.xfer_stats.record_pull_retry()
+        logger.warning(
+            "NIXL pull for request %s from remote engine %s failed after a "
+            "remote disconnect; re-posting its reads once the peer is "
+            "re-handshaken.",
+            req_id,
+            meta.remote.engine_id,
+        )
+
+    def _pull_retry_ready(self, engine_id: EngineId, generation: int) -> bool:
+        """The peer's failed endpoints are gone: released (the next read
+        re-handshakes) or replaced by a newer handshake, and not invalid."""
+        if engine_id in self._invalid_remote_engines:
+            return False
+        return (
+            engine_id not in self._remote_agents
+            or self._engine_generation.get(engine_id, 0) > generation
+        )
+
+    def _pin_remote_lease(self, req_id: ReqId, meta: ReqMeta) -> None:
+        """D side, opt-in (``kv_lease_pin_s``): the READs of ``meta`` are being
+        posted; pin P's lease so a slow read cannot outlive it.
+
+        Fire and forget: P's acknowledgment extends our model of the lease
+        (``_drain_lease_pin_acks``) under the same rule as a heartbeat; a lost
+        pin leaves the heartbeats in charge. Every rank pins for its own reads
+        (P de-duplicates), since every rank gates its reads on the lease."""
+        remote = meta.remote
+        if (
+            self._lease_pin_s <= 0
+            or remote is None
+            or not meta.awaiting_kvs
+            or remote.blocks_expiry_time is None
+        ):
+            return
+        clock_offset = self._engine_clock_offset.get(remote.engine_id)
+        if clock_offset is None:
+            return
+        key = (remote.engine_id, remote.request_id)
+        initial_deadline = remote.blocks_expiry_time - clock_offset
+        sent_at = time.perf_counter()
+        if self._lease_pin_executor is None:
+            self._lease_pin_executor = ThreadPoolExecutor(
+                max_workers=2, thread_name_prefix="vllm-nixl-lease-pin"
+            )
+        pin_s = self._lease_pin_s
+        acks = self._lease_pin_acks
+        host, port, remote_req_id = remote.host, remote.port, remote.request_id
+
+        def _pin() -> None:
+            try:
+                held = send_lease_pin(
+                    host, port, [remote_req_id], pin_s, _LEASE_PIN_TIMEOUT_S
+                )
+            except Exception as e:
+                logger.debug(
+                    "NIXL lease pin of %s on engine %s failed: %r",
+                    remote_req_id,
+                    key[0],
+                    e,
+                )
+                return
+            if held[0]:
+                acks.put((key, sent_at, initial_deadline))
+
+        try:
+            self._lease_pin_executor.submit(_pin)
+        except RuntimeError:  # executor shut down
+            return
+        self._lease_pinned_reqs.add(req_id)  # type: ignore[union-attr]
+
+    def _drain_lease_pin_acks(self) -> None:
+        """Apply acknowledged pins to our model of the remote leases, as a
+        heartbeat sent at the pin's send time that extends by the pin."""
+        if self._lease_pin_s <= 0:
+            return
+        while True:
+            try:
+                key, sent_at, initial_deadline = self._lease_pin_acks.get_nowait()
+            except queue.Empty:
+                return
+            self._record_heartbeat_sent(
+                key, sent_at, initial_deadline, self._lease_pin_s
+            )
+
+    def _handle_lease_pins(self, pins: dict[ReqId, float]) -> None:
+        """P side: a D posted the READs of these requests; keep their leases
+        until D's notification releases them, or the pin (D died)."""
+        now = time.perf_counter()
+        for req_id, pin_s in pins.items():
+            if req_id in self._reqs_to_send:
+                self._reqs_to_send[req_id] = max(
+                    self._reqs_to_send[req_id], now + float(pin_s)
+                )
+
+    @classmethod
+    def _configure_ucx_transport_env(cls, kv_transfer_config: Any) -> None:
+        """Opt-in UCX transport settings from kv_connector_extra_config.
+        Without any of these keys the environment is left untouched."""
+        get = kv_transfer_config.get_from_extra_config
+        pinned = cls._select_ucx_net_devices(
+            get("ucx_net_devices_by_gpu", None),
+            nic_check_mode=get("nic_check", nic_check.DEFAULT_NIC_CHECK),
+        )
+        cls._set_ucx_env_opt_ins(
+            rndv_pipeline_error_handling=get(
+                "ucx_rndv_pipeline_error_handling", None
+            ),
+            disable_gpu_nic_assignment=get("ucx_disable_gpu_nic_assignment", None),
+            nics_pinned=pinned,
+        )
+
+    @staticmethod
+    def _set_ucx_env_opt_ins(
+        rndv_pipeline_error_handling: bool | str | None = None,
+        disable_gpu_nic_assignment: bool | None = None,
+        nics_pinned: bool = False,
+    ) -> None:
+        """Opt-in UCX environment defaults for KV transfers, set before the UCX
+        backend is created. An explicit UCX_* setting in the environment wins.
+
+        ``rndv_pipeline_error_handling`` (unset = UCX default): sets
+        UCX_RNDV_PIPELINE_ERROR_HANDLING. Without GPUDirect RDMA (no
+        nvidia_peermem, e.g. in containers) UCX stages GPU memory through host
+        fragments; its error-handling pipeline protocol for that moved 13-21
+        GB/s per GPU, and ``False`` (``n``) selects the fragmented
+        copy-in/copy-out protocol, which reached 98 GB/s (2 x 400 Gb/s NICs).
+        GPUDirect transfers use neither.
+
+        ``disable_gpu_nic_assignment``: sets UCX_GPU_NIC_ASSIGNMENT_MODE=off
+        when UCX_NET_DEVICES is set. With a per-rank NIC list, UCX (1.23) splits
+        those NICs among every GPU the process can see, so the rank's own GPU
+        can get none and its GPU-memory lanes are dropped (3-5 GB/s per reader
+        instead of 32). Unset = on only when ``ucx_net_devices_by_gpu`` pinned
+        this rank's NICs (``nics_pinned``); ``False`` never touches it.
+        """
+        if rndv_pipeline_error_handling is not None:
+            value = rndv_pipeline_error_handling
+            if isinstance(value, bool):
+                value = "y" if value else "n"
+            os.environ.setdefault("UCX_RNDV_PIPELINE_ERROR_HANDLING", str(value))
+            logger.info(
+                "NIXL: UCX_RNDV_PIPELINE_ERROR_HANDLING=%s",
+                os.environ["UCX_RNDV_PIPELINE_ERROR_HANDLING"],
+            )
+        disable = (
+            nics_pinned
+            if disable_gpu_nic_assignment is None
+            else bool(disable_gpu_nic_assignment)
+        )
+        if disable and os.environ.get("UCX_NET_DEVICES"):
+            os.environ.setdefault("UCX_GPU_NIC_ASSIGNMENT_MODE", "off")
+            logger.info(
+                "NIXL: UCX_GPU_NIC_ASSIGNMENT_MODE=%s",
+                os.environ["UCX_GPU_NIC_ASSIGNMENT_MODE"],
+            )
+
+    @staticmethod
+    def _select_ucx_net_devices(
+        spec: str | None,
+        gpu: int | None = None,
+        nic_check_mode: str | bool | None = nic_check.DEFAULT_NIC_CHECK,
+    ) -> bool:
+        """Set UCX_NET_DEVICES for this rank from ``spec``; returns whether it
+        did.
+
+        ``spec`` is ``;``-separated ``<gpus>=<devices>`` entries, ``<gpus>`` a
+        GPU index or an inclusive range, e.g.
+        ``"0-1=mlx5_0:1,mlx5_1:1;2-3=mlx5_6:1,mlx5_7:1"``; ``+`` also separates
+        devices (for comma-split CLI lists). Ranks that no entry
+        covers keep the inherited UCX_NET_DEVICES. ``<gpus>`` are node
+        (physical) indices: a rank whose visible devices are masked, e.g. one
+        process per attention-DP rank, still maps to its own NUMA-local NICs.
+        The selected list is validated against the node (``nic_check_mode``).
+        """
+        if not spec:
+            return False
+        if gpu is None:
+            gpu = torch.accelerator.current_device_index()
+            with contextlib.suppress(Exception):
+                gpu = current_platform.visible_device_id_to_physical_device_id(gpu)
+        mode = nic_check.normalize_mode(nic_check_mode)
+        entries = [e for e in spec.split(";") if e.strip()]
+        for entry in entries:
+            gpus, _, devices = entry.strip().partition("=")
+            lo, _, hi = gpus.strip().partition("-")
+            devices = devices.strip().replace("+", ",")
+            if devices and int(lo) <= gpu <= int(hi or lo):
+                # A table written for another node class names absent NICs;
+                # UCX would only warn and the handshakes would fail later.
+                checked = nic_check.select_and_check(devices, gpu, mode=mode)
+                assert checked is not None
+                os.environ["UCX_NET_DEVICES"] = checked
+                logger.info("NIXL: UCX_NET_DEVICES=%s for local GPU %d", checked, gpu)
+                return True
+        return False
 
     def _send_pending_recv_notifs(self, req_id: str) -> None:
         """Send notifications deferred by split DRAM/VRAM reads."""
@@ -2858,7 +3234,7 @@ class NixlBaseConnectorWorker:
             }
 
     def _record_heartbeat_sent(
-        self, key: tuple[EngineId, str], now: float, deadline: float, extension: int
+        self, key: tuple[EngineId, str], now: float, deadline: float, extension: float
     ) -> None:
         """Mirror the remote's `_handle_heartbeat` for a heartbeat sent at `now`:
         a live lease (initial `deadline`, our clock) renews to `now + extension`;
@@ -3314,6 +3690,8 @@ class NixlBaseConnectorWorker:
 
     def _finish_shutdown(self) -> None:
         self._recving_transfers.clear()
+        if self._xfer_span_us is not None:
+            self._xfer_span_us.clear()
         try:
             self._release_local_xfer_handles()
         except Exception:
@@ -3378,6 +3756,8 @@ class NixlBaseConnectorWorker:
             # error happens during init, no need to shutdown
             return
         self._handshake_initiation_executor.shutdown(wait=False)
+        if self._lease_pin_executor is not None:
+            self._lease_pin_executor.shutdown(wait=False, cancel_futures=True)
         for handles in self._recving_transfers.values():
             for handle in handles:
                 self.nixl_wrapper.release_xfer_handle(handle)

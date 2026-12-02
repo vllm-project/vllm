@@ -78,6 +78,34 @@ vllm serve <MODEL> \
   }'
 ```
 
+#### Per-GPU NICs and UCX transport options
+
+On nodes with several RDMA NICs, every rank should use the NICs on its own GPU's NUMA node. These `kv_connector_extra_config` keys are all opt-in; without them the UCX environment is left untouched. An explicit `UCX_*` environment variable always wins.
+
+- `ucx_net_devices_by_gpu`: sets `UCX_NET_DEVICES` per rank before the UCX backend is created, from `;`-separated `<gpus>=<devices>` entries keyed by the node (physical) GPU index, with `<gpus>` an index or an inclusive range, e.g. `"0-1=mlx5_0:1,mlx5_1:1;2-3=mlx5_6:1,mlx5_7:1"` (`+` also separates devices). Ranks no entry covers keep the inherited `UCX_NET_DEVICES`.
+- `nic_check` (`warn` default, `strict`, `off`): validates the selected list against sysfs (the device exists, its port is ACTIVE, it is a data-fabric NIC, and it is on the GPU's NUMA node). `warn` logs a mismatch, `strict` fails start-up. Used only with `ucx_net_devices_by_gpu`.
+- `ucx_disable_gpu_nic_assignment`: sets `UCX_GPU_NIC_ASSIGNMENT_MODE=off` when `UCX_NET_DEVICES` is set. With a per-rank NIC list, UCX 1.23 splits those NICs among every GPU the process can see, so a rank's own GPU can be assigned none and its GPU-memory lanes are dropped (measured: 3-5 GB/s per reader instead of 32 GB/s). Unset means on only when `ucx_net_devices_by_gpu` selected this rank's NICs; `false` never sets it.
+- `ucx_rndv_pipeline_error_handling` (unset = UCX default): sets `UCX_RNDV_PIPELINE_ERROR_HANDLING`. Without GPUDirect RDMA (no `nvidia_peermem`, e.g. in some containers) UCX stages GPU memory through host fragments; `false` (`n`) selects the fragmented copy-in/copy-out protocol, measured at 98 GB/s against 13-21 GB/s per GPU for the error-handling pipeline on 2 x 400 Gb/s NICs. GPUDirect transfers use neither protocol.
+
+```bash
+vllm serve <MODEL> \
+  --kv-transfer-config '{
+    "kv_connector":"NixlConnector",
+    "kv_role":"kv_both",
+    "kv_connector_extra_config":{
+      "ucx_net_devices_by_gpu":"0-1=mlx5_0:1,mlx5_1:1;2-3=mlx5_6:1,mlx5_7:1",
+      "ucx_rndv_pipeline_error_handling":false
+    }
+  }'
+```
+
+#### Pull robustness options
+
+These `kv_connector_extra_config` keys apply to pull (READ) mode and are off by default:
+
+- `pull_retry_remote_disconnect` (default `false`): when a read fails with `NIXL_ERR_REMOTE_DISCONNECT`, the decoder re-handshakes the peer and re-posts the request's reads once, instead of failing the load (and recomputing per `kv_load_failure_policy`). A retry that cannot re-post within half of `kv_lease_duration` fails as before. Reads defer P's completion notification until the request finishes, so P keeps the blocks under the lease for the retry. Counted in `vllm:nixl_num_pull_retries` and `vllm:nixl_num_pull_retry_give_ups`.
+- `kv_lease_pin_s` (default 0 = off, set on the decoder): when the decoder posts a request's reads it pins the prefiller's lease for this many seconds over the prefiller's side channel, so a read queued behind a saturated transport cannot outlive the lease. The decoder's completion notification (also sent when a pinned pull fails) releases the blocks earlier; the pin bounds how long a crashed decoder holds them. See [NIXL KV Cache Lease](../design/nixl_kv_cache_lease.md).
+
 #### Extensible KV cache
 
 The extensible KV cache (`--enable-extensible-kv-cache`) maps the KV cache with the driver's virtual memory API. Within a host, UCX can only reach that memory over NVLink through a CUDA fabric handle, which takes an IMEX channel; without one it falls back to TCP. So with NIXL on device memory and no channel, vLLM leaves the extensible KV cache off.

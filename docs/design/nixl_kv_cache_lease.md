@@ -202,6 +202,7 @@ The lease mechanism is controlled through `kv_connector_extra_config` in `--kv-t
 |-------------------------|---------|---------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `kv_lease_duration`     | 30s     | Initial lease duration on P. Heartbeat interval and extension amount are derived automatically (`interval = duration // 6`, `extension = duration * 2 // 3`). |
 | `decoder_kv_blocks_ttl` | 480s    | TTL for KV blocks cached on D in bidirectional transfer mode. Simple fixed timeout, not renewed via heartbeats.                                               |
+| `kv_lease_pin_s`        | 0 (off) | Set on D. When D posts the reads of a request, it pins P's lease for this long over P's side channel (one message per request and D rank). P keeps the blocks until D's completion notification releases them, or until the pin runs out (D died). D extends its own model of the lease by an acknowledged pin under the same rule as a heartbeat, so stale-read protection still applies. |
 
 ```bash
 vllm serve <MODEL> \

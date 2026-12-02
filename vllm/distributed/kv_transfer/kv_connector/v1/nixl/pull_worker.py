@@ -78,6 +78,9 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 self._recving_metadata[req_id] = meta
             self._read_blocks_for_req(req_id, meta)
 
+        # Re-post the reads of requests parked after a remote disconnect, once
+        # their peer has been released or re-handshaken (opt-in).
+        self._dispatch_pull_retries()
         # Start transfers for requests whose handshakes have now finished.
         while not self._ready_requests.empty():
             self._read_blocks_for_req(*self._ready_requests.get_nowait())
@@ -123,6 +126,10 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     )
                 self._reqs_to_send[req_id] = expiration_time
 
+        # D posted the reads of these requests and pinned their leases.
+        if metadata.lease_pins:
+            self._handle_lease_pins(metadata.lease_pins)
+
         self._step_housekeeping()
 
     def _is_remote_read_expired(self, meta: ReqMeta) -> bool:
@@ -131,6 +138,8 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         by the clock offset and extended by our heartbeats' renewals."""
         remote = meta.remote
         assert remote is not None
+        # Acknowledged lease pins extend the modelled lease (opt-in).
+        self._drain_lease_pin_acks()
         clock_offset = self._engine_clock_offset.get(remote.engine_id)
         # No read for a full local hit; no deadline (older peer): read as before.
         if (
@@ -170,6 +179,18 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         assert meta.remote is not None and self.transfer_topo is not None
         engine_id = meta.remote.engine_id
         if engine_id in self._invalid_remote_engines:
+            if (
+                self._pull_retry_disconnect
+                and meta.awaiting_kvs
+                and req_id not in self._pull_retry_attempted
+                and req_id in self._recving_metadata
+            ):
+                # Nothing was posted: wait for the peer's release and
+                # re-handshake instead of failing the request (one retry).
+                self._schedule_pull_retry(
+                    req_id, generation=self._engine_generation.get(engine_id, 0)
+                )
+                return
             self._handle_failed_transfer(
                 req_id, None, self._recv_failures, record_failed_transfer=False
             )
@@ -212,6 +233,8 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         self._engine_last_active[engine_id] = time.perf_counter()
 
         if any(len(group) > 0 for group in meta.local_block_ids):
+            # Opt-in: keep P's lease while these reads are in flight.
+            self._pin_remote_lease(req_id, meta)
             # The scheduler waits for finished_recving from *every* worker.
             # Under DCP a rank's slice can legitimately come out empty when its
             # interleaved positions fall past the end of the sequence. _read_blocks
@@ -473,6 +496,14 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         # remote stage holds layers of: just notify P that we have the blocks
         # we need.
         if not len(local_block_descs_ids):
+            if awaiting_kvs and self._pull_retry_disconnect:
+                # A retry re-posts every read of the request, this one too:
+                # defer the notification so that P counts this reader once.
+                self._pending_recv_notifs.setdefault(request_id, []).append(
+                    (agent_name, notif_id)
+                )
+                self._recving_transfers.setdefault(request_id, [])
+                return True
             # A full prefix cache hit is indicated with an empty list.
             try:
                 self.nixl_wrapper.send_notif(agent_name, notif_msg=notif_id)
@@ -517,20 +548,40 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     notif_id=notif_id,
                 )
                 return True
-            handle = self.nixl_wrapper.make_prepped_xfer(
-                "READ",
-                local_descs.handle,
-                local_block_descs_ids,
-                remote_xfer_side_handle,
-                remote_block_descs_ids,
-                notif_msg=notif_id,
+            # A possible retry must not let a read notify P, which frees its
+            # blocks on the notification: it is sent once every read of the
+            # request has finished (get_transfer_results). A pinned lease defers
+            # it too, so a failed pinned pull can still release P.
+            defer_notif = (
+                self._pull_retry_disconnect or request_id in self._lease_pinned_reqs
             )
+            if defer_notif:
+                handle = self.nixl_wrapper.make_prepped_xfer(
+                    "READ",
+                    local_descs.handle,
+                    local_block_descs_ids,
+                    remote_xfer_side_handle,
+                    remote_block_descs_ids,
+                )
+            else:
+                handle = self.nixl_wrapper.make_prepped_xfer(
+                    "READ",
+                    local_descs.handle,
+                    local_block_descs_ids,
+                    remote_xfer_side_handle,
+                    remote_block_descs_ids,
+                    notif_msg=notif_id,
+                )
 
             # Begin async xfer.
             self.nixl_wrapper.transfer(handle)
 
             # Use handle to check completion in future step().
             self._recving_transfers[request_id].append(handle)
+            if defer_notif:
+                self._pending_recv_notifs.setdefault(request_id, []).append(
+                    (agent_name, notif_id)
+                )
             return True
         except Exception as e:
             self._log_failure(
@@ -547,6 +598,48 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 assert handle is not None
                 self._recving_transfers[request_id].append(handle)
             return False
+
+    def _dispatch_pull_retries(self) -> None:
+        """Re-post parked requests whose peer is fresh again; fail those that
+        could not re-post within half the KV lease (``kv_lease_duration``)."""
+        if not self._pull_retry_disconnect or not self._pull_retry_pending:
+            return
+        now = time.perf_counter()
+        for req_id, (parked_at, generation) in list(self._pull_retry_pending.items()):
+            meta = self._recving_metadata.get(req_id)
+            if meta is None or meta.remote is None:
+                # Aborted while parked.
+                del self._pull_retry_pending[req_id]
+                self._pull_retry_attempted.discard(req_id)
+                self._pending_recv_notifs.pop(req_id, None)
+                continue
+            engine_id = meta.remote.engine_id
+            if self._pull_retry_ready(engine_id, generation):
+                del self._pull_retry_pending[req_id]
+                self.xfer_stats.record_pull_retry_repost()
+                logger.info(
+                    "Re-posting NIXL reads for request %s from remote engine %s "
+                    "after %.1f ms.",
+                    req_id,
+                    engine_id,
+                    (now - parked_at) * 1e3,
+                )
+                # The re-posted reads queue their own notifications.
+                self._pending_recv_notifs.pop(req_id, None)
+                self._read_blocks_for_req(req_id, meta)
+            elif now - parked_at > self._pull_retry_window_s:
+                del self._pull_retry_pending[req_id]
+                self.xfer_stats.record_pull_retry_give_up()
+                logger.warning(
+                    "NIXL pull retry for request %s gave up: remote engine %s was "
+                    "not re-handshaken within %.0fs.",
+                    req_id,
+                    engine_id,
+                    self._pull_retry_window_s,
+                )
+                self._handle_failed_transfer(
+                    req_id, None, self._recv_failures, record_failed_transfer=False
+                )
 
     def _read_blocks_mixed(
         self,

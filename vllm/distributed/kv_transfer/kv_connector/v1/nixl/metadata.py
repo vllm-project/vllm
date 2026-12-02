@@ -25,6 +25,12 @@ ReqId = str
 TransferId = str
 
 GET_META_MSG = b"get_meta_msg"
+# Pull-mode lease pin, D worker -> P scheduler side channel, sent when D posts
+# the READs of a request (opt-in, `kv_lease_pin_s`):
+# (LEASE_PIN_MSG, [P request ids], pin seconds) -> [bool]. True means P still
+# held the blocks and keeps them until D's completion notification releases
+# them, or for the pin seconds at most (D died).
+LEASE_PIN_MSG = b"lease_pin_msg"
 
 # Push-mode (WRITE-based) registration notification.
 # Sent worker-to-worker over NIXL: D worker -> P worker, encoded as
@@ -76,8 +82,9 @@ KV_CHECKSUM_NOTIF_PREFIX = b"KV_CHECKSUM:"
 #      slice_for_tp_transfer views
 #  19: Require transfer_id in kv_transfer_params and PUSH_REG for push mode
 #  20: Push WRITE completion notifs can carry KV checksums
+#  21: Add the pull-mode lease pin message (LEASE_PIN_MSG) to the side channel
 #
-NIXL_CONNECTOR_VERSION: int = 20
+NIXL_CONNECTOR_VERSION: int = 21
 
 
 @dataclass(slots=True)
@@ -321,6 +328,9 @@ class NixlConnectorMetadata(KVConnectorMetadata):
         self.reqs_not_processed: set[ReqId] = set()
         # Heartbeat data grouped by remote engine, sent by D worker to P.
         self.heartbeat_by_engine: dict[EngineId, HeartbeatInfo] = {}
+        # P side, pull mode: requests a D pinned over the side channel because
+        # it posted their READs -> pin seconds (see LEASE_PIN_MSG).
+        self.lease_pins: dict[ReqId, float] = {}
         # Push mode (D side): registration data the D worker should send to
         # P workers via NIXL notification on this step.
         self.push_registrations: dict[ReqId, dict[str, Any]] = {}
