@@ -2634,3 +2634,87 @@ def test_native_credential_bootstrap(case, request, tmp_path):
             wait_until(lambda: peer._cleanup.pending == 0)
         finally:
             peer.close()
+
+
+def test_native_flat_map_wrapped_clusters_and_fixed_cardinality_churn(tmp_path):
+    import shlex
+
+    from torch.utils.cpp_extension import get_cxx_compiler
+
+    source = tmp_path / "directory.cpp"
+    binary = tmp_path / "directory"
+    source.write_text(
+        """
+#include "directory.h"
+#include <cassert>
+#include <unordered_map>
+
+using namespace vllm::peer_l1;
+struct IdentityHash {
+  size_t operator()(uint64_t key) const { return key; }
+};
+
+int main() {
+  FlatMap<uint64_t, int, IdentityHash> map(8);
+  std::unordered_map<uint64_t, int> expected;
+  auto insert = [&](uint64_t key, int value) {
+    assert(map.insert(key, value) == expected.emplace(key, value).second);
+  };
+  auto erase = [&](uint64_t key) {
+    assert(map.erase(key) == bool(expected.erase(key)));
+    assert(!map.find(key));
+  };
+  auto check = [&]() {
+    for (auto [key, value] : expected) {
+      auto* actual = map.find(key);
+      assert(actual && *actual == value);
+    }
+    size_t entries = 0;
+    map.each([&](auto key, auto value) {
+      assert(expected.at(key) == value);
+      ++entries;
+    });
+    assert(entries == expected.size());
+  };
+
+  std::vector<uint64_t> keys;
+  for (uint64_t i = 1; keys.size() < 8; ++i)
+    if ((mix(i) & 15) == 14) keys.push_back(i);
+  for (int i = 0; i < 8; ++i) insert(keys[i], i);
+  auto builds = map.rebuilds();
+  insert(keys[1], 99);
+  erase(keys[0]);
+  check();
+  erase(keys[4]);
+  check();
+  insert(keys[0], 0);
+  insert(keys[4], 4);
+  const auto first = keys.back() + 1;
+  for (uint64_t i = first; i < first + 10000; ++i) {
+    auto index = i % keys.size();
+    erase(keys[index]);
+    insert(i, int(i));
+    keys[index] = i;
+    check();
+  }
+  assert(map.rebuilds() == builds);
+  insert(0, 10);
+  assert(map.rebuilds() == builds + 1);
+  check();
+}
+"""
+    )
+    headers = Path(native.__file__).with_suffix("")
+    subprocess.run(
+        [
+            *shlex.split(get_cxx_compiler()),
+            "-std=c++17",
+            "-I",
+            str(headers),
+            str(source),
+            "-o",
+            str(binary),
+        ],
+        check=True,
+    )
+    subprocess.run([str(binary)], check=True)

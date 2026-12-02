@@ -463,6 +463,7 @@ class Owner {
         int64_t (*clock_ns)() = nullptr, uint64_t protected_cap = ~uint64_t{0})
       : clock_ns_(clock_ns),
         rows_(rows),
+        directory_(rows),
         epoch_(epoch),
         cap_(cap),
         window_max_(window),

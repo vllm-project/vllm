@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 #pragma once
 #include "wire.h"
+#include <limits>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -26,60 +27,76 @@ struct ShortHash {
 template <class K, class V, class H>
 // No internal locking; callers hold the owner mutex or replica shard lock.
 class FlatMap {
-  // Accessed only under the containing map's external lock.
-  struct Slot {
-    std::optional<std::pair<K, V>> item;
-    bool tombstone = false;
-  };
-  std::vector<Slot> slots_ = std::vector<Slot>(16);
-  size_t size_ = 0, used_ = 0;
-  size_t position(const K& key) const {
-    auto pos = mix(H{}(key)) & (slots_.size() - 1);
-    while (slots_[pos].item || slots_[pos].tombstone) {
-      if (slots_[pos].item && slots_[pos].item->first == key) return pos;
-      pos = (pos + 1) & (slots_.size() - 1);
+  using Slot = std::optional<std::pair<K, V>>;
+  std::vector<Slot> slots_;
+  size_t size_ = 0;
+  size_t rebuilds_ = 0;
+
+  static size_t capacity(size_t live_keys) {
+    size_t result = 16;
+    while (live_keys > result / 2) {
+      if (result > std::numeric_limits<size_t>::max() / 2)
+        throw std::length_error("Peer L1 directory capacity overflow");
+      result *= 2;
     }
+    return result;
+  }
+  size_t home(const K& key) const {
+    return mix(H{}(key)) & (slots_.size() - 1);
+  }
+  size_t position(const K& key) const {
+    auto mask = slots_.size() - 1;
+    auto pos = home(key);
+    while (slots_[pos] && slots_[pos]->first != key) pos = (pos + 1) & mask;
     return pos;
   }
-  void rebuild() {
-    auto old = std::move(slots_);
-    slots_ = std::vector<Slot>(std::max<size_t>(16, size_ * 4));
-    // position() uses a mask, so capacity must remain a power of two.
-    size_t capacity = 16;
-    while (capacity < slots_.size()) capacity *= 2;
-    slots_.resize(capacity);
-    size_ = used_ = 0;
-    for (auto& s : old)
-      if (s.item) insert(s.item->first, std::move(s.item->second));
+  void grow() {
+    std::vector<Slot> old(capacity(size_ + 1));
+    slots_.swap(old);
+    for (auto& slot : old)
+      if (slot) slots_[position(slot->first)] = std::move(slot);
+    ++rebuilds_;
   }
 
  public:
+  explicit FlatMap(size_t live_keys = 0) : slots_(capacity(live_keys)) {}
+  size_t rebuilds() const { return rebuilds_; }
   V* find(const K& key) {
     auto& slot = slots_[position(key)];
-    return slot.item ? &slot.item->second : nullptr;
+    return slot ? &slot->second : nullptr;
   }
   bool insert(const K& key, V value) {
-    if ((used_ + 1) * 2 >= slots_.size()) rebuild();
     auto pos = position(key);
-    if (slots_[pos].item) return false;
-    slots_[pos].item.emplace(key, std::move(value));
-    slots_[pos].tombstone = false;
+    if (slots_[pos]) return false;
+    if (size_ == slots_.size() / 2) {
+      grow();
+      pos = position(key);
+    }
+    slots_[pos].emplace(key, std::move(value));
     ++size_;
-    ++used_;
     return true;
   }
   bool erase(const K& key) {
-    auto& slot = slots_[position(key)];
-    if (!slot.item) return false;
-    slot.item.reset();
-    slot.tombstone = true;
+    auto hole = position(key);
+    if (!slots_[hole]) return false;
+    auto mask = slots_.size() - 1;
+    for (auto next = (hole + 1) & mask; slots_[next];
+         next = (next + 1) & mask) {
+      auto start = home(slots_[next]->first);
+      // Move only entries that would have probed across the hole.
+      if (((hole - start) & mask) < ((next - start) & mask)) {
+        slots_[hole] = std::move(slots_[next]);
+        hole = next;
+      }
+    }
+    slots_[hole].reset();
     --size_;
     return true;
   }
   template <class F>
   void each(F fn) const {
     for (const auto& slot : slots_)
-      if (slot.item) fn(slot.item->first, slot.item->second);
+      if (slot) fn(slot->first, slot->second);
   }
   void clear() { *this = FlatMap{}; }
 };
