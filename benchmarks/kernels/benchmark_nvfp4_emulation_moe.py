@@ -207,7 +207,7 @@ def benchmark_us(fn: Callable[[], None], repeats: int = 20, samples: int = 5) ->
 
 def candidates(m: int, stage: int, bm: int, seed: Config) -> Iterator[Config]:
     """Narrow the standard ROCm MoE space for packed K16 weight scales."""
-    seed = {**seed, "BLOCK_SIZE_M": bm, "USE_GFX950_FP4_CVT": True}
+    seed = {**seed, "BLOCK_SIZE_M": bm}
     yield seed
     ns = (16, 32, 64) if m <= 8 else (32, 64, 128)
     ks = (32, 64, 128, 256) if stage == 0 else (32, 64, 128)
@@ -223,7 +223,7 @@ def candidates(m: int, stage: int, bm: int, seed: Config) -> Iterator[Config]:
             "num_warps": w,
             "num_stages": 2,
             "matrix_instr_nonkdim": 16,
-            "USE_GFX950_FP4_CVT": True,
+            "USE_GFX950_FP4_CVT": seed["USE_GFX950_FP4_CVT"],
             "COMPACT_SCALE_LOAD": seed.get("COMPACT_SCALE_LOAD", False),
         }
 
@@ -417,28 +417,37 @@ def benchmark_on_gpu(
 
         tuned.configs = None
         seed = tuned._get_gemm_configs(w1, w2, x.dtype, m, top_k)
-        if args.tune:
-            tuned.configs = tune(m, seed, tuned, run, matches)
-        run(tuned)
-        equal = matches()
-        if not equal:
-            raise RuntimeError(f"Non-bitwise result at M={m}, TP rank {args.rank}")
-        times = [[], []]
-        arms = (baseline, tuned)
-        for i in range(4):
-            for arm in (i % 2, 1 - i % 2):
-                times[arm].append(benchmark_us(partial(run, arms[arm]), repeats=40))
-        base_us, tuned_us = map(statistics.median, times)
-        result = {
-            "m": m,
-            "gpu": gpu_id,
-            "rank": args.rank,
-            "baseline_us": round(base_us, 2),
-            "tuned_us": round(tuned_us, 2),
-            "speedup": round(base_us / tuned_us, 3),
-            "bitwise_equal": equal,
-        }
-        print(json.dumps(result), flush=True)
+        # Tune hardware decode last so its config is exported as before.
+        for use_fp4_cvt in (False, True) if args.tune else (True,):
+            if args.tune:
+                fc1, fc2 = seed
+                arm_seed = (
+                    {**fc1, "USE_GFX950_FP4_CVT": use_fp4_cvt},
+                    {**fc2, "USE_GFX950_FP4_CVT": use_fp4_cvt},
+                )
+                tuned.configs = tune(m, arm_seed, tuned, run, matches)
+            run(tuned)
+            equal = matches()
+            if not equal:
+                raise RuntimeError(f"Non-bitwise result at M={m}, TP rank {args.rank}")
+            times = [[], []]
+            arms = (baseline, tuned)
+            for i in range(4):
+                for arm in (i % 2, 1 - i % 2):
+                    times[arm].append(benchmark_us(partial(run, arms[arm]), repeats=40))
+            base_us, tuned_us = map(statistics.median, times)
+            result = {
+                "m": m,
+                "gpu": gpu_id,
+                "rank": args.rank,
+                "baseline_us": round(base_us, 2),
+                "tuned_us": round(tuned_us, 2),
+                "speedup": round(base_us / tuned_us, 3),
+                "bitwise_equal": equal,
+            }
+            if args.tune:
+                result["use_gfx950_fp4_cvt"] = use_fp4_cvt
+            print(json.dumps(result), flush=True)
         pair = tuned.configs or seed
         return {
             stage: {k: v for k, v in cfg.items() if k != "USE_GFX950_FP4_CVT"}
