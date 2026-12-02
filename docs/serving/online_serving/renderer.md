@@ -126,11 +126,23 @@ the body does not list, fails with `INTERNAL`. As on
 the HTTP route, the `x-request-id` metadata sets the response `id`
 (`chatcmpl-<x-request-id>`).
 
+`Render` and `DerenderStream` also read the `x-session-id`, `x-vllm-priority` and
+`x-data-parallel-rank` metadata. A malformed value, such as a non-integer
+`x-vllm-priority`, fails with `INVALID_ARGUMENT`. Valid values do not change the
+response and are not forwarded to the worker.
+
 The render server uses default response options, so the output can differ from
 a `vllm serve` started with `--enable-prompt-tokens-details` or
 `--enable-force-include-usage`: `usage.prompt_tokens_details` is not returned,
 and usage is only streamed when the body asks for it. The render server has no
 fingerprint, so `system_fingerprint` is `null`.
+
+When the body omits `skip_special_tokens`, `DerenderStream` uses the default from
+the model's `generation_config.json`. `vllm-rs render` has no
+`--generation-config` or `--override-generation-config`, so if the worker uses
+those flags to change this default, set `skip_special_tokens` in the body and on
+the `GenerateRequest`. Otherwise the two sides decode different text, and a
+`stop` on a special token such as `<|im_end|>` can fail with `INTERNAL`.
 
 ## Get Responses prompt token IDs
 

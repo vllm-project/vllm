@@ -20,6 +20,11 @@ service Render {
 
   // Renders a raw JSON request body for the specified API into prompt token IDs
   // plus the generation settings that rendering decides.
+  //
+  // Render and DerenderStream read the `x-request-id`, `x-session-id`,
+  // `x-vllm-priority` and `x-data-parallel-rank` metadata as the HTTP routes read
+  // these headers, and reject a malformed value with INVALID_ARGUMENT. Only
+  // `x-request-id` affects a response: see DerenderStream.
   rpc Render (RenderRequest) returns (RenderResponse) {}
 
   // Turns the Inference.GenerateStream output of a request rendered with
