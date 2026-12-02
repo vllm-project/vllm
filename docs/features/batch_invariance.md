@@ -159,7 +159,8 @@ When batch invariance is enabled, vLLM:
    runs without `torch.compile` using breakable CUDA graphs so tile configs follow the runtime batch size; set `VLLM_USE_BREAKABLE_CUDAGRAPH=0` to opt out.
 6. Splits the LoRA shrink reduction into 8 fixed K chunks that are summed in a fixed order instead of with atomics
 7. Uses separate shrink and expand kernels for MoE LoRA, keeping the reduction and output-rounding path independent of batch size.
-8. With `TRITON_ATTN` on CUDA, splits attention over fixed 1024-token KV segments that both the split-KV decode kernel and the 2D kernel fold in the same order, so small decode batches keep split-KV parallelism and every row matches its prefill and any batch; sliding-window layers and contexts above 128k tokens run without the split
+8. On CUDA, prefers a batch-invariant mixed-precision linear kernel (Humming) for weight-only quantized layers; when none is available, compressed-tensors WNA16 layers unpack the weight and use the batch-invariant matmul
+9. With `TRITON_ATTN` on CUDA, splits attention over fixed 1024-token KV segments that both the split-KV decode kernel and the 2D kernel fold in the same order, so small decode batches keep split-KV parallelism and every row matches its prefill and any batch; sliding-window layers and contexts above 128k tokens run without the split
 
 For multimodal vision attention, `VLLM_BATCH_INVARIANT=1` disables Split-KV when
 the `FLASH_ATTN` encoder backend uses FlashAttention 3 on Hopper. On B200,

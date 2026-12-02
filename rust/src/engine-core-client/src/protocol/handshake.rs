@@ -152,6 +152,10 @@ pub struct EngineCoreReadyResponse {
     /// Whether the engine accepts placeholder metadata without embedding tensors.
     #[serde(default)]
     pub allow_missing_mm_embeddings: bool,
+    /// Whether the engine receives KV cache transferred from another instance
+    /// (`kv_role` is `kv_consumer` or `kv_both`).
+    #[serde(default)]
+    pub is_kv_consumer: bool,
     /// Encoder cache tokens a request's distinct multimodal items may need in
     /// total. Set without chunked prefill, when they are all encoded in one
     /// step, so a request needing more could never be scheduled.
