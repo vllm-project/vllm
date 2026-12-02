@@ -318,6 +318,7 @@ class _SM90State:
         # Planned per-work kv_end of the current plan, restored by each clamp;
         # sized on first plan to the planner's work capacity.
         self._saved_kv_end = torch.empty(0, dtype=torch.int32, device=device)
+        self.num_tokens: int | None = None
         self._planned_num_tokens = -1
         self._int_ws: torch.Tensor | None = None
         self._plan_offsets: tuple[int, int, int, int] | None = None
@@ -348,6 +349,7 @@ class _SM90State:
                 "FlashInferMLASparseSM90 plan() called inside CUDA graph "
                 "capture; lengths must be planned host-side before capture."
             )
+        self.num_tokens = num_tokens
         kv_lens = kv_lens.to(torch.int32)
         if cam is None or req_id_per_token is None:
             self._plan(num_tokens, kv_lens)
@@ -364,6 +366,7 @@ class _SM90State:
         self._clamp_kv_end(cam, req_id_per_token, row_ids)
 
     def _plan(self, num_tokens: int, kv_lens: torch.Tensor) -> None:
+        self.num_tokens = num_tokens
         # each replan gets fresh pinned storage so an in-flight H2D copy
         # cannot read metadata overwritten by the next plan
         pin_memory = self.device.type == "cuda"
@@ -509,7 +512,6 @@ class FlashInferMLASparseSM90Metadata(FlashInferMLASparseMetadata):
     # HiSparse reads prefill rows from a different cache than decode rows
     # when it stages them, so mixed batches plan them separately.
     prefill_state: _SM90State | None = None
-    num_mqa_rows: int | None = None
 
 
 class FlashInferMLASparseSM90Builder(FlashInferMLASparseMetadataBuilder):
@@ -683,7 +685,6 @@ class FlashInferMLASparseSM90Builder(FlashInferMLASparseMetadataBuilder):
             assert isinstance(local, FlashInferMLASparseSM90Metadata)
             local.state = self.shardq_state
             cpu_rows = torch.from_numpy(split.local_token_ids_cpu)
-            local.num_mqa_rows = len(cpu_rows)
             local_lens = kv_lens[decode_rows:][cpu_rows]
             self.shardq_state.plan(
                 len(cpu_rows),
@@ -695,7 +696,6 @@ class FlashInferMLASparseSM90Builder(FlashInferMLASparseMetadataBuilder):
             num_rows = decode_rows
             kv_lens = kv_lens[:num_rows]
             if num_rows == 0:
-                metadata.num_mqa_rows = 0
                 return metadata
         num_decode_rows = metadata.num_decode_tokens
         plan_prefill_separately = (
@@ -711,7 +711,6 @@ class FlashInferMLASparseSM90Builder(FlashInferMLASparseMetadataBuilder):
             metadata,
         )
         metadata.state = metadata.prefill_state = self.state
-        metadata.num_mqa_rows = num_rows
         if plan_prefill_separately:
             assert self.prefill_state is not None and self._batch_rows is not None
             self._plan(
@@ -787,6 +786,21 @@ class FlashInferMLASparseSM90Impl(SparseMLACommonImpl[FlashInferMLASparseSM90Met
         self.use_fp8_kv_cache = self.kv_cache_dtype in _FP8_KV_DTYPES
         self.use_shardq &= self.qk_rope_head_dim == 0
 
+    @staticmethod
+    def _planned_num_tokens(
+        attn_metadata: FlashInferMLASparseSM90Metadata, padded_num_tokens: int
+    ) -> int:
+        state = attn_metadata.state
+        if state is None:
+            return 0
+        planned = getattr(state, "num_tokens", None)
+        if planned is None:
+            return padded_num_tokens
+        prefill_state = getattr(attn_metadata, "prefill_state", None)
+        if prefill_state is not None and prefill_state is not state:
+            planned += getattr(prefill_state, "num_tokens", 0) or 0
+        return min(planned, padded_num_tokens)
+
     def forward_mqa(
         self,
         q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
@@ -798,34 +812,32 @@ class FlashInferMLASparseSM90Impl(SparseMLACommonImpl[FlashInferMLASparseSM90Met
             q_nope, q_rope = q
         else:
             q_nope, q_rope = q.split((self.kv_lora_rank, self.qk_rope_head_dim), dim=-1)
-        num_tokens = q_rope.shape[0]
-        active_tokens = (
-            num_tokens
-            if attn_metadata.num_mqa_rows is None
-            else min(attn_metadata.num_mqa_rows, num_tokens)
-        )
-        if active_tokens == 0:
+        padded_num_tokens = q_rope.shape[0]
+        num_tokens = self._planned_num_tokens(attn_metadata, padded_num_tokens)
+        if num_tokens == 0:
             return (
-                q_nope.new_zeros((num_tokens, q_nope.shape[1], self.kv_lora_rank)),
+                q_nope.new_zeros(
+                    (padded_num_tokens, q_nope.shape[1], self.kv_lora_rank)
+                ),
                 None,
             )
-        q_nope_active = q_nope[:active_tokens]
+        if num_tokens < padded_num_tokens:
+            q_nope = q_nope[:num_tokens]
+            q_rope = q_rope[:num_tokens]
         # NoPE models hand a zero-width rope tensor through; rope MLA hands
         # the real 64-dim part. The kernel takes both as-is.
-        q_pe = q_rope[:active_tokens].reshape(
-            active_tokens, q_nope.shape[1], self.qk_rope_head_dim
-        )
+        q_pe = q_rope.reshape(num_tokens, q_nope.shape[1], self.qk_rope_head_dim)
 
         assert self.topk_indices_buffer is not None
         start = attn_metadata.topk_start
-        topk_indices = self.topk_indices_buffer[start : start + active_tokens]
+        topk_indices = self.topk_indices_buffer[start : start + num_tokens]
         index_group = self.index_group
         if isinstance(index_group, HiSparseMLAIndexGroup):
-            num_decode_tokens = min(attn_metadata.num_decode_tokens, active_tokens)
+            num_decode_tokens = min(attn_metadata.num_decode_tokens, num_tokens)
             hot_cache = index_group.physical_kv_cache(self.index_group_index)
             prefill_cache = hot_cache
             if (
-                num_decode_tokens == active_tokens
+                num_decode_tokens == num_tokens
                 or index_group.cache(self.index_group_index).all_context_pages_resident
             ):
                 topk_slots, _ = index_group.convert_logical_to_physical_topk(
@@ -861,7 +873,7 @@ class FlashInferMLASparseSM90Impl(SparseMLACommonImpl[FlashInferMLASparseSM90Met
             if num_decode_tokens:
                 outputs.append(
                     self._run_mqa_kernel(
-                        q_nope_active[:num_decode_tokens],
+                        q_nope[:num_decode_tokens],
                         q_pe[:num_decode_tokens],
                         hot_cache,
                         decode_slots,
@@ -870,10 +882,10 @@ class FlashInferMLASparseSM90Impl(SparseMLACommonImpl[FlashInferMLASparseSM90Met
                         layer,
                     )
                 )
-            if num_decode_tokens < active_tokens:
+            if num_decode_tokens < num_tokens:
                 outputs.append(
                     self._run_mqa_kernel(
-                        q_nope_active[num_decode_tokens:],
+                        q_nope[num_decode_tokens:],
                         q_pe[num_decode_tokens:],
                         prefill_cache,
                         prefill_slots,
@@ -882,11 +894,11 @@ class FlashInferMLASparseSM90Impl(SparseMLACommonImpl[FlashInferMLASparseSM90Met
                         layer,
                     )
                 )
-            active_out = torch.cat(outputs) if len(outputs) > 1 else outputs[0]
-            if active_tokens == num_tokens:
-                return active_out, None
-            out = active_out.new_zeros((num_tokens, q_nope.shape[1], self.kv_lora_rank))
-            out[:active_tokens].copy_(active_out)
+            out = torch.cat(outputs) if len(outputs) > 1 else outputs[0]
+            if num_tokens < padded_num_tokens:
+                out = torch.nn.functional.pad(
+                    out, (0, 0, 0, 0, 0, padded_num_tokens - num_tokens)
+                )
             return out, None
 
         _, block_stride_rows = flat_kv_row_view(
@@ -904,7 +916,7 @@ class FlashInferMLASparseSM90Impl(SparseMLACommonImpl[FlashInferMLASparseSM90Met
             )
         else:
             topk_slots, _ = triton_convert_req_index_to_global_index(
-                attn_metadata.req_id_per_token[:active_tokens],
+                attn_metadata.req_id_per_token[:num_tokens],
                 attn_metadata.block_table,
                 topk_indices,
                 BLOCK_SIZE=attn_metadata.block_size,
@@ -912,8 +924,8 @@ class FlashInferMLASparseSM90Impl(SparseMLACommonImpl[FlashInferMLASparseSM90Met
                 NUM_TOPK_TOKENS=topk_indices.shape[1],
                 return_valid_counts=True,
             )
-        active_out = self._run_mqa_kernel(
-            q_nope_active,
+        out = self._run_mqa_kernel(
+            q_nope,
             q_pe,
             kv_c_and_k_pe_cache,
             topk_slots,
@@ -921,10 +933,10 @@ class FlashInferMLASparseSM90Impl(SparseMLACommonImpl[FlashInferMLASparseSM90Met
             attn_metadata.block_size,
             layer,
         )
-        if active_tokens == num_tokens:
-            return active_out, None
-        out = active_out.new_zeros((num_tokens, q_nope.shape[1], self.kv_lora_rank))
-        out[:active_tokens].copy_(active_out)
+        if num_tokens < padded_num_tokens:
+            out = torch.nn.functional.pad(
+                out, (0, 0, 0, 0, 0, padded_num_tokens - num_tokens)
+            )
         return out, None
 
     def _run_mqa_kernel(

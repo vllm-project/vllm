@@ -266,11 +266,11 @@ def test_flashinfer_mla_sparse_sm90_slices_padded_mqa_rows_to_planned_width(
         )
 
     state = SimpleNamespace(
+        num_tokens=active_rows,
         pack_indices=lambda slots: packed.append(slots.shape[0]),
         wrapper=SimpleNamespace(run=fake_run),
     )
     metadata = SimpleNamespace(
-        num_mqa_rows=active_rows,
         topk_start=0,
         block_size=4,
         req_id_per_token=torch.zeros(num_tokens, dtype=torch.int32, device=device),
