@@ -19,18 +19,24 @@ from typing import ClassVar
 import torch
 from torch import nn
 
-from vllm.config import CacheConfig, VllmConfig
+from vllm.config import (
+    CacheConfig,
+    VllmConfig,
+    get_current_vllm_config_or_none,
+    get_layers_from_vllm_config,
+)
 from vllm.config.cache import CacheDType
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON, tl, triton
-from vllm.utils.math_utils import cdiv, round_up
+from vllm.utils.math_utils import cdiv, next_power_of_2, round_up
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
     AttentionMetadata,
     AttentionMetadataBuilder,
     CommonAttentionMetadata,
+    MultipleOf,
 )
 from vllm.v1.attention.backends.utils import (
     PAD_SLOT_ID,
@@ -44,6 +50,7 @@ from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheLayerConfig,
     KVCacheLayout,
+    KVCacheSpec,
     MLAAttentionSpec,
     SparseCacheRole,
 )
@@ -819,6 +826,24 @@ class QSAIndexerBackend(AttentionBackend):
         return QSAIndexerMetadataBuilder
 
     @classmethod
+    def get_supported_kernel_block_sizes(
+        cls, kv_cache_spec: KVCacheSpec | None = None
+    ) -> list[int | MultipleOf]:
+        """Align the shared attention block to every ring and compression group."""
+        config = get_current_vllm_config_or_none()
+        if kv_cache_spec is not None or config is None:
+            # Per-cache kernels consume the already planned pages directly.
+            return super().get_supported_kernel_block_sizes(kv_cache_spec)
+        caches = get_layers_from_vllm_config(
+            config,
+            _QSAIndexerCache,  # type: ignore[type-abstract]
+        )
+        alignment = math.lcm(
+            *(cache.get_block_size_alignment(config) for cache in caches.values())
+        )
+        return [MultipleOf(alignment)]
+
+    @classmethod
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
         # QSA pages are packed beside the main KV pages within each block.
         return (KVCacheLayout.BLNHC, KVCacheLayout.BLHNC)
@@ -875,6 +900,10 @@ class _QSAIndexerCache(nn.Module, AttentionLayerBase):
     def get_attn_backend(self) -> type[AttentionBackend]:
         return QSAIndexerBackend
 
+    def get_block_size_alignment(self, vllm_config: VllmConfig) -> int:
+        """Keep whole compression groups in each compressed-key page."""
+        return self.compress_ratio
+
 
 class QSARawKeyCache(_QSAIndexerCache):
     """Raw BF16 key, optionally followed by exact int64 MRoPE positions."""
@@ -907,14 +936,17 @@ class QSARawKeyCache(_QSAIndexerCache):
             return None
         return self.kv_cache[..., self.rope_position_offset :].view(torch.int64)
 
+    def get_block_size_alignment(self, vllm_config: VllmConfig) -> int:
+        """Round the span up to a power of two for the attention block-size LCM."""
+        return next_power_of_2(self.compress_ratio + vllm_config.num_speculative_tokens)
+
     def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
         # Hold the open group's committed keys plus every row a speculative
-        # step stores before acceptance is known, rounded up to whole groups so
+        # step stores before acceptance is known, rounded up to a power of two so
         # the ring divides the attention block size (it joins the LCM that sets
-        # the scheduler block size). Anything narrower lets a rejected draft row
+        # the attention block size). Anything narrower lets a rejected draft row
         # overwrite a committed key the next step needs to close the group.
-        span = self.compress_ratio + vllm_config.num_speculative_tokens
-        capacity = round_up(span, self.compress_ratio)
+        capacity = self.get_block_size_alignment(vllm_config)
         assert self.cache_config.block_size % capacity == 0, (
             f"QSA ring capacity {capacity} must divide the attention block "
             f"size {self.cache_config.block_size}"
