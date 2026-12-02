@@ -381,7 +381,14 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
     )
   endif()
 
-  if(VLLM_OCTAVE_KV)
+  set(VLLM_OCTAVE_RDNA4_ARCHES)
+  foreach(_arch IN LISTS VLLM_GPU_ARCHES)
+    if(_arch STREQUAL "gfx1200" OR _arch STREQUAL "gfx1201")
+      list(APPEND VLLM_OCTAVE_RDNA4_ARCHES ${_arch})
+    endif()
+  endforeach()
+
+  if(VLLM_OCTAVE_KV OR VLLM_OCTAVE_RDNA4_ARCHES)
     message(STATUS "Enabling C extension.")
     define_extension_target(
       _C
@@ -392,23 +399,19 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
       ARCHITECTURES ${VLLM_GPU_ARCHES}
       USE_SABI 3
       WITH_SOABI)
-    # MFMA accumulators in VGPRs: in AGPRs every online-softmax rescale of the
-    # output copies it through 64 extra VGPRs and halves the occupancy.
-    set_source_files_properties(
-      "${CMAKE_CURRENT_BINARY_DIR}/csrc/attention/octave_decode_mfma_cdna.hip"
-      PROPERTIES COMPILE_FLAGS "-mllvm -amdgpu-mfma-vgpr-form")
+    if(VLLM_OCTAVE_KV)
+      # MFMA accumulators in VGPRs: in AGPRs every online-softmax rescale of
+      # the output copies it through 64 extra VGPRs and halves the occupancy.
+      set_source_files_properties(
+        "${CMAKE_CURRENT_BINARY_DIR}/csrc/attention/octave_decode_mfma_cdna.hip"
+        PROPERTIES COMPILE_FLAGS "-mllvm -amdgpu-mfma-vgpr-form")
+    endif()
   else()
-    # The Octave KV cache is all that is left in _C. setup.py still requests
-    # the target on ROCm, so keep an empty one when no Octave arch is built.
+    # _C holds only the Octave KV and RDNA4 Octave ops. setup.py still requests
+    # the target on ROCm, so keep an empty one when neither is built.
     add_custom_target(_C)
   endif()
 
-  set(VLLM_OCTAVE_RDNA4_ARCHES)
-  foreach(_arch IN LISTS VLLM_GPU_ARCHES)
-    if(_arch STREQUAL "gfx1200" OR _arch STREQUAL "gfx1201")
-      list(APPEND VLLM_OCTAVE_RDNA4_ARCHES ${_arch})
-    endif()
-  endforeach()
   if(VLLM_OCTAVE_RDNA4_ARCHES)
     # Compile the native HIP kernels only for RDNA4 in multi-arch builds.
     add_library(octave_rdna4 OBJECT
@@ -422,6 +425,13 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
       HIP_ARCHITECTURES "${VLLM_OCTAVE_RDNA4_ARCHES}"
       POSITION_INDEPENDENT_CODE ON)
     target_sources(_C PRIVATE "csrc/attention/octave_rdna4/torch_bindings.cpp")
+    if(NOT VLLM_OCTAVE_KV)
+      # octave_torch_bindings.cpp defines PyInit__C when it is built, and a
+      # second definition fails to link.
+      set_source_files_properties(
+        "csrc/attention/octave_rdna4/torch_bindings.cpp"
+        PROPERTIES COMPILE_DEFINITIONS VLLM_OCTAVE_RDNA4_REGISTER_EXTENSION)
+    endif()
     target_link_libraries(_C PRIVATE octave_rdna4)
     message(STATUS
       "Building RDNA4 Octave ops for ${VLLM_OCTAVE_RDNA4_ARCHES}")
