@@ -80,8 +80,12 @@ struct Ring {
     memset(&p, 0, sizeof p);
     fd = static_cast<int>(syscall(__NR_io_uring_setup, depth, &p));
     if (fd < 0) return -errno;
-    const size_t sq_size = p.sq_off.array + p.sq_entries * sizeof(unsigned);
-    const size_t cq_size = p.cq_off.cqes + p.cq_entries * sizeof(io_uring_cqe);
+    size_t sq_size = p.sq_off.array + p.sq_entries * sizeof(unsigned);
+    size_t cq_size = p.cq_off.cqes + p.cq_entries * sizeof(io_uring_cqe);
+    // With SINGLE_MMAP the CQ ring lives in the SQ mapping, so map both.
+    if (p.features & IORING_FEAT_SINGLE_MMAP) {
+      sq_size = cq_size = std::max(sq_size, cq_size);
+    }
     auto* sq = static_cast<char*>(mmap(nullptr, sq_size, PROT_READ | PROT_WRITE,
                                        MAP_SHARED | MAP_POPULATE, fd,
                                        IORING_OFF_SQ_RING));
