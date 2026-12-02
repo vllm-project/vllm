@@ -11,7 +11,11 @@
 use std::future::Future;
 use std::sync::Arc;
 
-use llm_multimodal::tracker::{MAX_SAMPLE_FPS, MIN_SAMPLE_FPS};
+use llm_multimodal::media::MAX_LONG_SIDE_PIXEL_FACTOR;
+use llm_multimodal::tracker::{
+    MAX_SAMPLE_FPS, MAX_VIDEO_LONG_SIDE, MIN_SAMPLE_FPS, MIN_VIDEO_LONG_SIDE,
+    VIDEO_LONG_SIDE_FACTOR,
+};
 use llm_multimodal::{
     AudioSource, FetchSourceKind, FrameSampling, ImageDetail, ImageFetchConfig, ImageSource,
     MediaConnector, MediaConnectorError, MediaContentPart, MediaSource, Modality, MultiModalError,
@@ -159,11 +163,23 @@ impl AsyncMultiModalTracker {
             Audio,
         }
 
-        let img_cfg = |detail: Option<ImageDetail>, max_long_side_pixel| ImageFetchConfig {
-            detail: detail.unwrap_or_default(),
-            max_long_side_pixel,
-            transparency: self.image_transparency,
-        };
+        let img_cfg =
+            |detail: Option<ImageDetail>, max_long_side_pixel: Option<u32>| -> Result<_> {
+                if let Some(value) = max_long_side_pixel
+                    && (value == 0 || !value.is_multiple_of(MAX_LONG_SIDE_PIXEL_FACTOR))
+                {
+                    return Err(MediaConnectorError::InvalidMaxLongSidePixel {
+                        value,
+                        factor: MAX_LONG_SIDE_PIXEL_FACTOR,
+                    }
+                    .into());
+                }
+                Ok(ImageFetchConfig {
+                    detail: detail.unwrap_or_default(),
+                    max_long_side_pixel,
+                    transparency: self.image_transparency,
+                })
+            };
         let (mut image_plans, mut video_plans, mut audio_plans) =
             (Vec::new(), Vec::new(), Vec::new());
         let (mut image_count, mut video_count, mut audio_count) = (0usize, 0usize, 0usize);
@@ -183,7 +199,7 @@ impl AsyncMultiModalTracker {
                 } => (
                     url_source(url),
                     uuid,
-                    PartCfg::Image(img_cfg(detail, max_long_side_pixel)),
+                    PartCfg::Image(img_cfg(detail, max_long_side_pixel)?),
                 ),
                 MediaContentPart::ImageBase64 {
                     media_type,
@@ -194,14 +210,14 @@ impl AsyncMultiModalTracker {
                 } => (
                     MediaSource::Base64 { media_type, data },
                     uuid,
-                    PartCfg::Image(img_cfg(detail, max_long_side_pixel)),
+                    PartCfg::Image(img_cfg(detail, max_long_side_pixel)?),
                 ),
                 MediaContentPart::ImageData {
                     data, detail, uuid, ..
                 } => (
                     MediaSource::InlineBytes(data),
                     uuid,
-                    PartCfg::Image(img_cfg(detail, None)),
+                    PartCfg::Image(img_cfg(detail, None)?),
                 ),
                 MediaContentPart::VideoUrl {
                     url,
@@ -345,6 +361,18 @@ fn video_fetch_config(
     sample_fps: Option<f64>,
     max_long_side_pixel: Option<u32>,
 ) -> Result<VideoFetchConfig> {
+    if let Some(value) = max_long_side_pixel
+        && (!(MIN_VIDEO_LONG_SIDE..=MAX_VIDEO_LONG_SIDE).contains(&value)
+            || !value.is_multiple_of(VIDEO_LONG_SIDE_FACTOR))
+    {
+        return Err(MediaConnectorError::InvalidVideoLongSideCap {
+            value,
+            factor: VIDEO_LONG_SIDE_FACTOR,
+            min: MIN_VIDEO_LONG_SIDE,
+            max: MAX_VIDEO_LONG_SIDE,
+        }
+        .into());
+    }
     let mut cfg = VideoFetchConfig {
         sampling,
         max_long_side_pixel,
@@ -368,5 +396,77 @@ fn url_source(url: Arc<String>) -> MediaSource {
     match FetchSourceKind::of_url(&url) {
         FetchSourceKind::DataUrl => MediaSource::DataUrl(url),
         _ => MediaSource::Url(url),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use llm_multimodal::MediaConnectorConfig;
+
+    use super::*;
+
+    fn test_tracker() -> AsyncMultiModalTracker {
+        let connector = MediaConnector::new(
+            reqwest_0_13::Client::builder(),
+            MediaConnectorConfig::default(),
+        )
+        .unwrap();
+        AsyncMultiModalTracker::new(Arc::new(connector))
+    }
+
+    #[tokio::test]
+    async fn max_long_side_pixel_bounds_enforced_even_on_warm_uuid_hits() {
+        let video_part = |cap| MediaContentPart::VideoUrl {
+            url: Arc::new(String::new()),
+            uuid: Some("vid-1".into()),
+            fps: None,
+            max_long_side_pixel: cap,
+        };
+        let image_part = |cap| MediaContentPart::ImageUrl {
+            url: Arc::new(String::new()),
+            detail: None,
+            uuid: Some("img-1".into()),
+            max_long_side_pixel: cap,
+        };
+
+        for bad in [28, 28_000, 151] {
+            let err = test_tracker()
+                .fetch_all(vec![video_part(Some(bad))], |_, _| true)
+                .await
+                .err()
+                .expect("invalid video max_long_side_pixel must be rejected");
+            assert!(err.kind().is_invalid_request());
+            assert!(matches!(
+                err,
+                crate::error::Error::Media(MultiModalError::Media(
+                    MediaConnectorError::InvalidVideoLongSideCap { value, .. }
+                )) if value == bad
+            ));
+        }
+
+        for bad in [0, 29] {
+            let err = test_tracker()
+                .fetch_all(vec![image_part(Some(bad))], |_, _| true)
+                .await
+                .err()
+                .expect("invalid image max_long_side_pixel must be rejected");
+            assert!(err.kind().is_invalid_request());
+            assert!(matches!(
+                err,
+                crate::error::Error::Media(MultiModalError::Media(
+                    MediaConnectorError::InvalidMaxLongSidePixel { value, .. }
+                )) if value == bad
+            ));
+        }
+
+        let tracked = test_tracker()
+            .fetch_all(
+                vec![video_part(Some(280)), image_part(Some(280))],
+                |_, _| true,
+            )
+            .await
+            .expect("valid max_long_side_pixel should succeed on warm UUID hit");
+        assert_eq!(tracked.videos.len(), 1);
+        assert_eq!(tracked.images.len(), 1);
     }
 }
