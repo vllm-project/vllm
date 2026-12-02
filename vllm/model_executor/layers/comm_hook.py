@@ -84,6 +84,11 @@ class CommHook:
     ) -> None:
         if self._configured and not self._using_default:
             raise RuntimeError("SP communication hooks are already configured")
+        if self._using_default:
+            if pre_hook is None:
+                pre_hook = self._pre_hook
+            if post_hook is None:
+                post_hook = self._post_hook
         self._pre_hook = pre_hook
         self._post_hook = post_hook
         self._sp_num_tokens = sp_num_tokens

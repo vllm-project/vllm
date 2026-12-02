@@ -74,6 +74,22 @@ class SPRuntime:
             raise TypeError("O and down projections must be row-parallel")
         self.register_projection(projection, hook)
 
+    def register_module(
+        self,
+        module: nn.Module,
+        *,
+        pre_hook: PreCommHook | None = None,
+        post_hook: PostCommHook | None = None,
+    ) -> None:
+        """Attach model-defined pre/post hooks to any module instance."""
+        if pre_hook is None and post_hook is None:
+            raise ValueError("register_module requires a pre_hook or post_hook")
+        self._check_not_registered(module)
+        comm_hook = getattr(module, "comm_hook", None)
+        if not isinstance(comm_hook, CommHook):
+            comm_hook = CommHook.install(module)
+        comm_hook.configure(pre_hook, post_hook, self.sp_num_tokens)
+
     def register_moe(
         self,
         module: nn.Module,
@@ -81,13 +97,7 @@ class SPRuntime:
         pre_hook: PreCommHook | None = None,
         post_hook: PostCommHook | None = None,
     ) -> None:
-        if pre_hook is None and post_hook is None:
-            raise ValueError("register_moe requires a pre_hook or post_hook")
-        self._check_not_registered(module)
-        comm_hook = getattr(module, "comm_hook", None)
-        if not isinstance(comm_hook, CommHook):
-            comm_hook = CommHook.install(module)
-        comm_hook.configure(pre_hook, post_hook, self.sp_num_tokens)
+        self.register_module(module, pre_hook=pre_hook, post_hook=post_hook)
 
 
 class ModelSPAdapter(PluggableLayer, ABC):
@@ -95,7 +105,7 @@ class ModelSPAdapter(PluggableLayer, ABC):
 
     @abstractmethod
     def configure(self, model: nn.Module, runtime: SPRuntime) -> None:
-        """Register the model's projection and MoE hooks with `runtime`."""
+        """Register projection and custom module hooks with `runtime`."""
 
     def apply(self, model: nn.Module, runtime: SPRuntime) -> SPRuntime:
         self.configure(model, runtime)

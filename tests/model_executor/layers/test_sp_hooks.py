@@ -186,7 +186,7 @@ class _ReentrantModule(nn.Module):
         return x + 1
 
 
-def test_moe_callbacks_use_reentrant_per_forward_contexts(dist_init):
+def test_custom_module_callbacks_use_reentrant_per_forward_contexts(dist_init):
     module = _ReentrantModule()
     contexts = []
 
@@ -198,7 +198,7 @@ def test_moe_callbacks_use_reentrant_per_forward_contexts(dist_init):
         contexts.append(context)
         return output + context.metadata["offset"]
 
-    SPRuntime(lambda: None).register_moe(
+    SPRuntime(lambda: None).register_module(
         module, pre_hook=pre_hook, post_hook=post_hook
     )
     x = torch.arange(16, dtype=torch.float32).reshape(4, 4)
