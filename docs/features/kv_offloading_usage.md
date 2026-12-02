@@ -395,12 +395,12 @@ PYTHONHASHSEED=<shared-value> vllm serve ...
 
 ### Object Store
 
-Set `type: "obj"` to use the object-storage tier. The `client` field selects the storage client: `nixl-obj` (the default) for S3-compatible storage or `nixl-azure-blob` for Azure Blob Storage.
+Set `type: "obj"` to use the object-storage tier. The `client` field selects the storage client: `nixl-obj` (the default) for S3-compatible storage, `nixl-azure-blob` for Azure Blob Storage, or `nixl-infinia` for Infinia storage.
 
 | Key | Required | Default | Notes |
 | --- | --- | --- | --- |
 | `type` | yes | — | Must be `obj`. |
-| `client` | no | `"nixl-obj"` | Storage client: `nixl-obj` for S3-compatible storage or `nixl-azure-blob` for Azure Blob Storage. |
+| `client` | no | `"nixl-obj"` | Storage client: `nixl-obj` for S3-compatible storage, `nixl-azure-blob` for Azure Blob Storage, or `nixl-infinia` for Infinia storage. |
 | `store_config` | yes | — | Object store connection parameters (see below). |
 | `prefix` | no | `""` | Key prefix prepended to all object keys. |
 | `io_threads` | no | `4` | Number of storage backend I/O threads. |
@@ -462,6 +462,22 @@ For example, add this entry to `secondary_tiers`:
 ```
 
 For more details, see the [NIXL Azure Blob documentation](https://github.com/ai-dynamo/nixl/blob/main/src/plugins/azure_blob/README.md).
+
+#### Infinia Storage
+
+Set `client: "nixl-infinia"`. The NIXL installation must include the
+`INFINIA` plugin. Infinia identifies storage by cluster / tenant /
+subtenant / dataset instead of bucket / endpoint. Its `store_config` fields
+are:
+
+| Key | Required | Example | Notes |
+| --- | --- | --- | --- |
+| `cluster` | no | `"cluster1"` | Infinia cluster identifier. |
+| `tenant` | no | `"red"` | Infinia tenant identifier. |
+| `subtenant` | no | `"red"` | Infinia subtenant identifier. |
+| `dataset` | no | `"red"` | Infinia dataset identifier. |
+
+The NIXL INFINIA plugin also accepts additional tuning parameters (thread counts, buffer/ring sizing, core masks, DMA-BUF, retries, batching, etc.) via `store_config`, a TOML config file, or environment variables. See the [NIXL INFINIA plugin README](https://github.com/ai-dynamo/nixl/blob/main/src/plugins/infinia/README.md) for the full, up-to-date parameter list and precedence rules across the three configuration methods.
 
 ### P2P (Including P/D)
 

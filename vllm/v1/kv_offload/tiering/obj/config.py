@@ -127,3 +127,53 @@ class AzureBlobStoreConfig:
             if value:
                 params[key] = value
         return params
+
+
+@dataclass(slots=True)
+class InfiniaStoreConfig:
+    """Connection parameters for the NIXL "INFINIA" object-store backend.
+
+    The Infinia plugin identifies storage by cluster / tenant / subtenant /
+    dataset instead of bucket / endpoint pairs. Optional tuning parameters
+    fall back to backend defaults when omitted.
+    """
+
+    nixl_backend: ClassVar[str] = "INFINIA"
+    connectivity_hint: ClassVar[str] = "check cluster, tenant, subtenant, and dataset."
+
+    cluster: str = ""
+    tenant: str = ""
+    subtenant: str = ""
+    dataset: str = ""
+    sthreads: str = ""
+    num_buffers: str = ""
+    num_ring_entries: str = ""
+    coremasks: str = ""
+    use_dmabuf: str = ""
+    max_retries: str = ""
+    batch_size: str = ""
+
+    def to_nixl_params(self) -> dict[str, str]:
+        """Build the NIXL backend params dict for the INFINIA plugin.
+
+        Tuning parameters are only included when non-empty so the INFINIA
+        backend can use its built-in defaults.
+        """
+        params: dict[str, str] = {}
+        for key in (
+            "cluster",
+            "tenant",
+            "subtenant",
+            "dataset",
+            "sthreads",
+            "num_buffers",
+            "num_ring_entries",
+            "coremasks",
+            "use_dmabuf",
+            "max_retries",
+            "batch_size",
+        ):
+            value = getattr(self, key)
+            if value:
+                params[key] = value
+        return params
