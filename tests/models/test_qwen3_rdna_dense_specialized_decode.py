@@ -39,6 +39,7 @@ def _make_vllm_config(
     qk_norm: bool = True,
     hidden_act: str = "silu",
     tp: int = 1,
+    enforce_eager: bool = True,
 ):
     text_config = SimpleNamespace(
         qk_norm=qk_norm,
@@ -57,6 +58,7 @@ def _make_vllm_config(
         dtype=dtype,
         enable_sleep_mode=is_sleep,
         hf_config=hf_config,
+        enforce_eager=enforce_eager,
     )
     parallel = SimpleNamespace(
         tensor_parallel_size=tp,
@@ -107,6 +109,14 @@ def test_specialized_decode_config_rejects_quantized_weights(monkeypatch):
     monkeypatch.setattr("vllm.platforms.rocm.on_gfx1151", lambda: True)
     cfg = _make_vllm_config(quant_config=object())
     with pytest.raises(ValueError, match="does not support quantized weights"):
+        specialized_decode_config(cfg)
+
+
+def test_specialized_decode_config_rejects_non_eager_mode(monkeypatch):
+    monkeypatch.setattr("vllm.platforms.current_platform.is_rocm", lambda: True)
+    monkeypatch.setattr("vllm.platforms.rocm.on_gfx1151", lambda: True)
+    cfg = _make_vllm_config(enforce_eager=False)
+    with pytest.raises(ValueError, match="currently supports eager-only execution"):
         specialized_decode_config(cfg)
 
 

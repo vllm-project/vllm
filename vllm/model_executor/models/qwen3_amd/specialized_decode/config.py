@@ -78,6 +78,8 @@ def specialized_decode_config(vllm_config: VllmConfig) -> DecodeConfig | None:
 
     if model.dtype != torch.bfloat16:
         reasons.append("requires BF16 weights and activations")
+    if not getattr(model, "enforce_eager", False):
+        reasons.append("currently supports eager-only execution")
     if vllm_config.quant_config is not None:
         reasons.append("does not support quantized weights")
     if cache.cache_dtype not in ("auto", "bfloat16"):
