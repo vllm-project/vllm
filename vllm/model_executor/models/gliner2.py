@@ -2,8 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """GLiNER2.5 Decide's classification head over the DeBERTa-v2 backbone."""
 
-from functools import cached_property
-
 from torch import nn
 from transformers import DebertaV2Config
 
@@ -25,12 +23,9 @@ class Gliner2ForSchemaExtraction(DebertaEncoderMixin, VllmModelForPooling):
         classifier = nn.Sequential(
             nn.Linear(width, 2 * width), nn.ReLU(), nn.Linear(2 * width, 1)
         )
-        self.pooler = SelectedTokenScorePooler(
-            classifier, positions_key="label_positions"
-        )
+        self.pooler = SelectedTokenScorePooler(classifier, "label_positions")
 
-    @cached_property
-    def _from_config_kwargs(self) -> dict:
+    def _patch_config(self) -> None:
         config = self.config
         if config.architecture != "span" or config.counting_layer != "count_lstm":
             raise ValueError("Only the GLiNER2.5 Decide span checkpoint is supported")
@@ -39,7 +34,10 @@ class Gliner2ForSchemaExtraction(DebertaEncoderMixin, VllmModelForPooling):
             raise ValueError("Only GLiNER2 checkpoints with DeBERTa-v2 are supported")
         if getattr(config, "token_pooling", "first") != "first":
             raise ValueError("GLiNER2 requires first-subtoken pooling")
-        return {"config": DebertaV2Config(**encoder), "dtype": self.model_config.dtype}
+        self._from_config_kwargs.update(
+            config=DebertaV2Config(**encoder), trust_remote_code=False
+        )
+        super()._patch_config()
 
     def _create_hf_to_vllm_mapper(self) -> None:
         self.hf_to_vllm_mapper = WeightsMapper(
