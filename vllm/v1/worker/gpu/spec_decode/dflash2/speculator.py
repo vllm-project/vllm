@@ -5,8 +5,10 @@ from typing import Any
 
 import torch
 
+import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
+from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_noised_argmax, spec_step_seed
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
@@ -14,6 +16,52 @@ from vllm.v1.worker.gpu.spec_decode.draft_logits import (
     DraftLogitsCache,
     draft_logits_row,
 )
+
+logger = init_logger(__name__)
+
+
+def _draft_top_p_setting() -> tuple[str | None, float]:
+    """Parse VLLM_DFLASH2_DRAFT_TOP_P: (None, 0) off, ("req", 1) or ("const", v)."""
+    raw = envs.VLLM_DFLASH2_DRAFT_TOP_P.strip().lower()
+    if raw in ("", "0", "off", "false", "none"):
+        return None, 0.0
+    if raw == "req":
+        return "req", 1.0
+    try:
+        value = float(raw)
+    except ValueError:
+        value = -1.0
+    if 0.0 < value < 1.0:
+        return "const", value
+    logger.warning(
+        "VLLM_DFLASH2_DRAFT_TOP_P=%r is neither 'req' nor a float in (0, 1); "
+        "draft top-p stays off",
+        raw,
+    )
+    return None, 0.0
+
+
+@triton.jit
+def _nucleus_keep(scores, valid, temperature, top_p, BLOCK_K: tl.constexpr):
+    """Keep mask of the top_p nucleus of softmax(scores / temperature).
+
+    A candidate is kept iff the probability mass strictly ahead of it, in
+    descending order with ties broken by the lower index, is below top_p. So the
+    top candidate is always kept and the kept set is the smallest prefix whose
+    mass reaches top_p.
+    """
+    t = tl.where(temperature > 0.0, temperature, 1.0)
+    x = tl.where(valid, scores / t, float("-inf"))
+    m = tl.max(x, axis=0)
+    e = tl.where(valid, tl.exp(x - m), 0.0)
+    s = tl.sum(e, axis=0)
+    prob = e / tl.where(s > 0.0, s, 1.0)
+    idx = tl.arange(0, BLOCK_K)
+    pi = prob[:, None]
+    pj = prob[None, :]
+    ahead = (pj > pi) | ((pj == pi) & (idx[None, :] < idx[:, None]))
+    mass_ahead = tl.sum(tl.where(ahead, pj, 0.0), axis=1)
+    return valid & (mass_ahead < top_p)
 
 
 @triton.jit
@@ -23,6 +71,7 @@ def _selector_walk_kernel(
     sample_pos_ptr,
     req_state_ptr,
     temperature_ptr,
+    top_p_ptr,
     seeds_ptr,
     tokens_ptr,
     realized_scores_ptr,
@@ -31,6 +80,7 @@ def _selector_walk_kernel(
     BLOCK_K: tl.constexpr,
     SAMPLE_PROBABILISTIC: tl.constexpr,
     USE_FP64: tl.constexpr,
+    APPLY_TOP_P: tl.constexpr,
 ):
     row = tl.program_id(0)
     offsets = tl.arange(0, BLOCK_K)
@@ -39,6 +89,8 @@ def _selector_walk_kernel(
     valid = req_state >= 0
     temperature = tl.load(temperature_ptr + req_state, mask=valid, other=0.0)
     seed = tl.load(seeds_ptr + req_state, mask=valid, other=0)
+    if APPLY_TOP_P:
+        top_p = tl.load(top_p_ptr + req_state, mask=valid, other=1.0)
     previous = 0
     for step in range(num_steps):
         flat = row * num_steps + step
@@ -48,6 +100,12 @@ def _selector_walk_kernel(
             mask=mask & valid,
             other=float("-inf"),
         ).to(tl.float64 if USE_FP64 else tl.float32)
+        if APPLY_TOP_P:
+            # Draft nucleus matching: the sampled and the cached distribution are
+            # the masked scores, so rejection sampling stays exact.
+            keep = _nucleus_keep(scores, mask & valid, temperature, top_p, BLOCK_K)
+            use_top_p = (temperature != 0.0) & (top_p > 0.0) & (top_p < 1.0)
+            scores = tl.where(use_top_p, tl.where(keep, scores, float("-inf")), scores)
         candidate_base = flat * top_k
         candidates = tl.load(
             candidate_ptr + candidate_base + offsets,
@@ -139,17 +197,21 @@ class CandidateSampler:
         draft_tokens: torch.Tensor,
         draft_logits: DraftLogitsCache | None,
         use_fp64: bool,
+        top_p: torch.Tensor | None = None,
     ) -> None:
         candidate_ids = candidate_ids.contiguous()
         sample_pos = sample_pos.contiguous()
         idx_mapping = idx_mapping.contiguous()
         block_k = triton.next_power_of_2(self.top_k)
+        # Nucleus matching needs a probabilistic draft (q is cached) and a top_p.
+        apply_top_p = top_p is not None and draft_logits is not None
         _selector_walk_kernel[(num_reqs,)](
             scores.contiguous(),
             candidate_ids.contiguous(),
             sample_pos,
             idx_mapping,
             temperature,
+            top_p if apply_top_p else temperature,
             seeds,
             draft_tokens,
             self.scores,
@@ -158,6 +220,7 @@ class CandidateSampler:
             BLOCK_K=block_k,
             SAMPLE_PROBABILISTIC=draft_logits is not None,
             USE_FP64=use_fp64,
+            APPLY_TOP_P=apply_top_p,
             num_warps=1,
         )
 
@@ -204,6 +267,26 @@ class DFlash2Speculator(DFlashSpeculator):
         self.candidate_sampler = CandidateSampler(
             self.max_num_reqs, self.num_speculative_steps, self.top_k, device
         )
+        # Draft nucleus matching (default off). Static buffer: the drafter's CUDA
+        # graph reads it.
+        self._top_p_mode, top_p_value = _draft_top_p_setting()
+        self._top_p: torch.Tensor | None = None
+        if self._top_p_mode is not None:
+            self._top_p = torch.full(
+                (self.max_num_reqs,),
+                top_p_value,
+                dtype=torch.float32,
+                device=device,
+            )
+            logger.info(
+                "%s draft top-p: mode=%s", self._speculator_name, self._top_p_mode
+            )
+
+    def prepare_propose(self, input_batch, num_sampled, num_rejected, sampler) -> None:
+        super().prepare_propose(input_batch, num_sampled, num_rejected, sampler)
+        if self._top_p is not None and self._top_p_mode == "req":
+            # Request-state indexed, like the temperature the walk reads.
+            self._top_p.copy_(sampler.sampling_states.top_p.gpu)
 
     def draft_logits_spec(self, vllm_config: VllmConfig) -> tuple[torch.dtype, float]:
         # fp32 so the walk and the rejection that checks it read the same
@@ -239,6 +322,7 @@ class DFlash2Speculator(DFlashSpeculator):
             self.draft_tokens,
             self.draft_logits,
             self.use_fp64_gumbel,
+            self._top_p,
         )
         if self.enable_adaptive_verification:
             num_sample = num_reqs * self.num_speculative_steps

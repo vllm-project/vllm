@@ -358,6 +358,7 @@ if TYPE_CHECKING:
     VLLM_NIC_SELECTION_VARS: str = ""
     VLLM_ENABLE_HPC_OPS: bool = False
     VLLM_REQUEST_BODY_LOG_LEVEL: str = "DEBUG"
+    VLLM_DFLASH2_DRAFT_TOP_P: str = ""
     VLLM_TEST_FORCE_LOAD_FORMAT: str = "dummy"
     VLLM_MOE_ROUTING_SIMULATION_STRATEGY: str = ""
     VLLM_PROCESS_NAME_PREFIX: str = "VLLM"
@@ -2460,6 +2461,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_REQUEST_BODY_LOG_LEVEL": lambda: os.getenv(
         "VLLM_REQUEST_BODY_LOG_LEVEL", "DEBUG"
     ).upper(),
+    # Draft nucleus matching for the DFlash2 / LiLiCorr candidate walk. Unset
+    # (default) leaves the draft sampling unchanged. "req" masks the draft
+    # candidates outside the request's own top_p nucleus; a float in (0, 1) uses
+    # that top_p for every request.
+    "VLLM_DFLASH2_DRAFT_TOP_P": lambda: os.getenv("VLLM_DFLASH2_DRAFT_TOP_P", ""),
 }
 
 

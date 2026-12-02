@@ -999,3 +999,21 @@ def test_top_k_tokens_stay_in_the_processor_vocabulary(default_vllm_config):
     _, ids = processor.get_top_k_tokens(head, hidden_states, 4)
     assert (ids < vocab_size).all()
     assert (processor.get_top_tokens(head, hidden_states) < vocab_size).all()
+
+
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        ("", (None, 0.0)),
+        ("off", (None, 0.0)),
+        ("req", ("req", 1.0)),
+        ("0.95", ("const", 0.95)),
+        ("1.0", (None, 0.0)),
+        ("bogus", (None, 0.0)),
+    ],
+)
+def test_draft_top_p_setting(raw, expected):
+    from vllm.v1.worker.gpu.spec_decode.dflash2 import speculator
+
+    with mock.patch.object(speculator.envs, "VLLM_DFLASH2_DRAFT_TOP_P", raw):
+        assert speculator._draft_top_p_setting() == expected
