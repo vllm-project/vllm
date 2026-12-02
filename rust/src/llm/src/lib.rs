@@ -66,6 +66,8 @@ pub struct LlmInfo {
     pub supports_lora: bool,
     /// Whether the engine accepts placeholder metadata without embedding tensors.
     pub allow_missing_mm_embeddings: bool,
+    /// Whether the engine receives KV cache transferred from another instance.
+    pub is_kv_consumer: bool,
     /// vLLM version of the engine.
     pub vllm_version: String,
     /// Engine configuration used for `system_fingerprint`, when available.
@@ -178,6 +180,7 @@ impl EngineCoreLlm {
             model_dtype: Some(client.model_dtype()),
             supports_lora: client.ready_response().supports_lora,
             allow_missing_mm_embeddings: client.ready_response().allow_missing_mm_embeddings,
+            is_kv_consumer: client.ready_response().is_kv_consumer,
             vllm_version: client.vllm_version().to_string(),
             fingerprint: Some(LlmFingerprint::from_engines(
                 &client.ready_responses(),
