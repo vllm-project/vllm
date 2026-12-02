@@ -7809,3 +7809,90 @@ def test_mamba_deprioritize_periodic_retention():
         live = pool.get_cached_block(t3.block_hashes[live_idx], [1])
         assert live is not None
         assert free_blocks.index(live[0]) > older_idx
+
+
+def test_mamba_deprioritize_preserves_sibling_branch_fallback():
+    """Advancing a prompt branch preserves the decode branch's fallback."""
+    block_size = 16
+    manager = make_kv_cache_manager(
+        _make_hybrid_kv_cache_config(block_size, 100, ["full", "mamba", "mamba"]),
+        max_model_len=8192,
+        enable_caching=True,
+        hash_block_size=block_size,
+        retention_interval=0,
+    )
+    older = make_request("older", [9] * 40, block_size, sha256)
+    assert _run_mamba_finished_request(manager, older, [32, 40]) == 0
+    root = make_request("root", [1] * 40, block_size, sha256)
+    assert (
+        _run_mamba_finished_request_with_decode(manager, root, [32, 40], [101] * 12)
+        == 0
+    )
+    prompt_branch = make_request("prompt", [1] * 40 + [2] * 40, block_size, sha256)
+    assert _run_mamba_finished_request(manager, prompt_branch, [64, 80]) == 32
+    decode_branch = make_request(
+        "decode", [1] * 40 + [101] * 12 + [3] * 28, block_size, sha256
+    )
+    assert _run_mamba_finished_request(manager, decode_branch, [64, 80]) == 48
+    prompt_next = make_request(
+        "prompt_next", [1] * 40 + [2] * 40 + [4] * 40, block_size, sha256
+    )
+    assert _run_mamba_finished_request(manager, prompt_next, [112, 120]) == 80
+
+    pool = manager.block_pool
+    free_blocks = pool.free_block_queue.get_all_free_blocks()
+    for group_id in (1, 2):
+        older_blocks = pool.get_cached_block(older.block_hashes[1], [group_id])
+        prompt_blocks = pool.get_cached_block(root.block_hashes[1], [group_id])
+        decode_blocks = pool.get_cached_block(root.block_hashes[2], [group_id])
+        assert older_blocks and prompt_blocks and decode_blocks
+        assert (
+            free_blocks.index(prompt_blocks[0])
+            < free_blocks.index(older_blocks[0])
+            < free_blocks.index(decode_blocks[0])
+        )
+
+    decode_next = make_request(
+        "decode_next",
+        [1] * 40 + [101] * 12 + [3] * 28 + [5] * 40,
+        block_size,
+        sha256,
+    )
+    assert _run_mamba_finished_request(manager, decode_next, [112, 120]) == 80
+    free_blocks = pool.free_block_queue.get_all_free_blocks()
+    for group_id in (1, 2):
+        older_blocks = pool.get_cached_block(older.block_hashes[1], [group_id])
+        decode_blocks = pool.get_cached_block(root.block_hashes[2], [group_id])
+        assert older_blocks and decode_blocks
+        assert free_blocks.index(decode_blocks[0]) < free_blocks.index(older_blocks[0])
+
+
+@pytest.mark.parametrize("retention_interval", [None, 16])
+def test_mamba_deprioritize_checkpoint_metadata_is_linear(retention_interval):
+    """Checkpoint metadata stays linear through dense retention and eviction."""
+    block_size = 16
+    manager = make_kv_cache_manager(
+        _make_hybrid_kv_cache_config(block_size, 140, ["full", "mamba"]),
+        max_model_len=2048,
+        enable_caching=True,
+        hash_block_size=block_size,
+        retention_interval=retention_interval,
+    )
+    mamba_manager = manager.coordinator.single_type_managers[1]
+    assert isinstance(mamba_manager, MambaManager)
+    for turn in range(3):
+        request = make_request(str(turn), [turn] * 1025, block_size, sha256)
+        assert (
+            _run_mamba_finished_request(
+                manager, request, list(range(block_size, 1025, block_size)) + [1025]
+            )
+            == 0
+        )
+        groups = {id(g): g for _, g in mamba_manager._tips.values() if g is not None}
+        assert sum(len(g) for g in groups.values()) <= len(mamba_manager._tips)
+        assert {h for g in groups.values() for h in g} == {
+            h for h, (_, g) in mamba_manager._tips.items() if g is not None
+        }
+    assert len(mamba_manager._tips) <= manager.block_pool.num_gpu_blocks
+    assert manager.reset_prefix_cache()
+    assert not mamba_manager._tips
