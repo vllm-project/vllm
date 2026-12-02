@@ -1167,12 +1167,12 @@ class OffloadingConnectorScheduler:
         return sources
 
     def _num_prefix_blocks(self, group_idx: int, local_prefix_tokens: int) -> int:
-        """Return the number of shared prefix blocks in a full-attention group."""
+        """Return leading blocks covered by a local GPU hit.
+
+        The length includes leading nulls. Mamba state stays a write candidate.
+        """
         group_config = self._group_configs_by_id.get(group_idx)
-        if (
-            group_config is None
-            or group_config.sliding_window_size_in_chunks is not None
-        ):
+        if group_config is None or issubclass(group_config.manager_cls, MambaManager):
             return 0
         return local_prefix_tokens // group_config.tokens_per_block
 
