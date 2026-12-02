@@ -19,6 +19,7 @@ from vllm import _cpu_ops as ops
 from vllm import envs
 from vllm.config.cache import CacheDType
 from vllm.logger import init_logger
+from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backend import (
     AttentionLayer,
     AttentionType,
@@ -135,6 +136,28 @@ class CPUUltraQuantAttentionMetadataBuilder(CPUAttentionMetadataBuilder):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self._scratch: torch.Tensor | None = None
+        # Chunked prefill bounds both staging routes -- a chunk stages at most
+        # max_num_batched_tokens, and the dequant route is taken only when
+        # ctx < RATIO * q_len -- so the page can be sized once here. Without
+        # it the bound is max_model_len, which is worth growing into on demand
+        # rather than reserving up front.
+        sched = self.vllm_config.scheduler_config
+        if sched.enable_chunked_prefill:
+            tokens = min(
+                _CONTINUATION_DECODE_RATIO * sched.max_num_batched_tokens,
+                self.vllm_config.model_config.max_model_len,
+            )
+            self._scratch = self._alloc(cdiv(tokens, self.block_size))
+
+    def _alloc(self, blocks: int) -> torch.Tensor:
+        """Zero-filled: the kernel reads the unwritten tail of a prompt's last
+        block and masks it only in the scores, so a stale finite value there is
+        harmless but an uninitialized NaN reaches the output.
+        """
+        return torch.zeros(
+            (blocks, self.num_kv_heads, self.block_size, 2 * self.head_dim),
+            dtype=torch.bfloat16,
+        )
 
     def build(
         self,
@@ -181,11 +204,8 @@ class CPUUltraQuantAttentionMetadataBuilder(CPUAttentionMetadataBuilder):
         qsl: list[int],
         seq_lens: list[int],
     ) -> torch.Tensor | None:
-        """One bf16 paged buffer for the group's staged K/V, grown as needed.
-
-        Zero-filled rather than empty: the kernel reads the unwritten tail of a
-        prompt's last block and masks it only in the scores, so a stale finite
-        value there is harmless but an uninitialized NaN reaches the output.
+        """One bf16 paged buffer for the group's staged K/V, preallocated under
+        chunked prefill and otherwise grown as needed.
         """
         bs = self.block_size
         # A scattered prefill group is staged a request at a time, so the
@@ -198,10 +218,7 @@ class CPUUltraQuantAttentionMetadataBuilder(CPUAttentionMetadataBuilder):
             return None
         buf = self._scratch
         if buf is None or buf.size(0) < blocks:
-            buf = torch.zeros(
-                (blocks, self.num_kv_heads, bs, 2 * self.head_dim),
-                dtype=torch.bfloat16,
-            )
+            buf = self._alloc(blocks)
             self._scratch = buf
         return buf[:blocks]
 
@@ -211,6 +228,15 @@ class CPUUltraQuantAttentionImpl(CPUAttentionBackendImpl):
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
+        # The decode kernel applies neither, so accepting them would bias a
+        # prompt against its own continuation: _attend honours both on the
+        # prefill and dequant routes while decode silently drops them.
+        if self.alibi_slopes is not None:
+            raise NotImplementedError("CPU_ULTRAQUANT does not support ALiBi.")
+        if self.logits_soft_cap:
+            raise NotImplementedError(
+                "CPU_ULTRAQUANT does not support logits soft-capping."
+            )
         cpu = torch.device("cpu")
         self.rotation = hadamard_matrix(self.head_size, cpu, torch.float32)
         # The decode query wants the transpose, but the Sylvester Hadamard is

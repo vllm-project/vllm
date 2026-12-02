@@ -197,6 +197,8 @@ def _ultraquant_layers(
     num_kv_heads: int,
     head_size: int,
     sinks: torch.Tensor | None = None,
+    enable_chunked_prefill: bool = True,
+    max_num_batched_tokens: int = 8192,
 ) -> Iterator[tuple[list[Attention], CPUUltraQuantAttentionMetadataBuilder]]:
     """Real `Attention` layers on the UltraQuant backend, plus their builder.
 
@@ -204,7 +206,11 @@ def _ultraquant_layers(
     onto them and reads the group's sliding window back off them.
     """
     vllm_config = create_vllm_config(
-        dtype=torch.bfloat16, block_size=BLOCK_SIZE, max_model_len=4096
+        dtype=torch.bfloat16,
+        block_size=BLOCK_SIZE,
+        max_model_len=4096,
+        enable_chunked_prefill=enable_chunked_prefill,
+        max_num_batched_tokens=max_num_batched_tokens,
     )
     vllm_config.cache_config.cache_dtype = "ultraquant_4bit"
     vllm_config.cache_config.kv_cache_layout = "LBHNC"
@@ -429,3 +435,56 @@ def test_forward_applies_sinks() -> None:
         BatchSpec(seq_lens=[64, 128, 96, 512], query_lens=[64, 1, 32, 8]),
         with_sinks=True,
     )
+
+
+def _make_impl(
+    *, alibi_slopes: list[float] | None = None, logits_soft_cap: float | None = None
+) -> CPUUltraQuantAttentionImpl:
+    vllm_config = create_vllm_config(
+        dtype=torch.bfloat16, block_size=BLOCK_SIZE, max_model_len=4096
+    )
+    with set_current_vllm_config(vllm_config), set_default_torch_dtype(torch.bfloat16):
+        return CPUUltraQuantAttentionImpl(
+            num_heads=8,
+            head_size=128,
+            scale=128**-0.5,
+            num_kv_heads=2,
+            alibi_slopes=alibi_slopes,
+            sliding_window=None,
+            kv_cache_dtype="ultraquant_4bit",
+            logits_soft_cap=logits_soft_cap,
+        )
+
+
+# Both are applied by _attend and dropped by the decode kernel, so a model that
+# used either would have its prompt scored differently from its continuation.
+def test_rejects_alibi() -> None:
+    with pytest.raises(NotImplementedError, match="ALiBi"):
+        _make_impl(alibi_slopes=[0.1] * 8)
+
+
+def test_rejects_logits_soft_cap() -> None:
+    with pytest.raises(NotImplementedError, match="soft-capping"):
+        _make_impl(logits_soft_cap=30.0)
+
+
+def test_staging_page_preallocated_only_under_chunked_prefill() -> None:
+    """Growing the page re-zeroes the whole buffer, which lands on the hot path
+    once per chunk of a long prompt. Chunked prefill bounds both staging routes
+    at RATIO * max_num_batched_tokens, so there the page is sized once.
+    """
+    common = dict(num_heads=8, num_kv_heads=2, head_size=128)
+    budget = 256
+    with _ultraquant_layers(["l0"], max_num_batched_tokens=budget, **common) as (
+        _,
+        builder,
+    ):
+        assert builder._scratch is not None
+        want = cdiv(min(_CONTINUATION_DECODE_RATIO * budget, 4096), BLOCK_SIZE)
+        assert builder._scratch.size(0) == want
+
+    with _ultraquant_layers(["l0"], enable_chunked_prefill=False, **common) as (
+        _,
+        builder,
+    ):
+        assert builder._scratch is None
