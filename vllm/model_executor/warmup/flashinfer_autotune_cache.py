@@ -39,15 +39,9 @@ def _normalize_cache_config_for_hash(cache_config: CacheConfig) -> CacheConfig:
 def _normalize_parallel_config_for_hash(
     parallel_config: ParallelConfig,
 ) -> ParallelConfig:
-    """Normalize EPLB runtime/logging knobs that do not affect autotuned shapes.
+    """Reset EPLB knobs that do not affect the autotuned kernels.
 
-    Keep `enable_eplb` in the key because toggling it can change which MoE
-    experts class is selected (for example, monolithic vs modular TRT-LLM MoE
-    kernels). Within `eplb_config`, only `num_redundant_experts` and
-    `draft_num_redundant_experts` can change local physical expert counts;
-    knobs such as `window_size`, `step_interval`, `log_balancedness*`,
-    `use_async`, `policy`, `communicator`, and `enable_migration_batching`
-    have no effect on FlashInfer GEMM/MoE tactics.
+    Keep `enable_eplb` since it can change the selected MoE experts class.
     """
     eplb_config = parallel_config.eplb_config
     # Elastic EP + use_async=True requires NIXL; use_async=False is always valid.
