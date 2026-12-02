@@ -1141,7 +1141,6 @@ def _m2n_trainer_send(
         client=NoopClient(),
         source=source,
     )
-    engine.send_weights()
     torch.accelerator.synchronize()
     engine.shutdown()
     return True
@@ -1746,7 +1745,7 @@ def _plan_worker(master_port, trainers, workers, rank, all_direct):
         fused_direct = all(dst.direct for dst in engine._parameter_destinations[:2])
         destinations = engine._parameter_destinations
         names = [meta.name for meta in source.metadata]
-        for version in range(1, 4):
+        for version in range(4):
             engine.start_weight_update()
             engine.update_weights({"names": names})
             engine.finish_weight_update()
@@ -1768,7 +1767,7 @@ def _plan_worker(master_port, trainers, workers, rank, all_direct):
     assert {dst.kind for dst in destinations} == (
         {"direct"} if all_direct else {"direct", "staged", "fallback"}
     )
-    assert len(set(observed)) == 3
+    assert len(set(observed)) == 4
     return observed
 
 
@@ -1805,7 +1804,7 @@ def test_m2n_repeated_updates_replay_the_same_cuda_graph(trainers, workers, all_
     ]
     results = ray.get(senders + receivers, timeout=300)
     assert results[:trainers] == [True] * trainers
-    assert all(len(set(outputs)) == 3 for outputs in results[trainers:])
+    assert all(len(set(outputs)) == 4 for outputs in results[trainers:])
 
 
 def _llm_graphs(worker):
@@ -1816,7 +1815,7 @@ def _llm_graphs(worker):
 
 @ray.remote(num_gpus=1)
 class _LLMTrainer:
-    def __init__(self, receiver, port):
+    def __init__(self, receiver, port, failure=None):
         from transformers import AutoModelForCausalLM
 
         from vllm.distributed.weight_transfer import RayVLLMWeightSyncClient
@@ -1825,6 +1824,23 @@ class _LLMTrainer:
         self.model = AutoModelForCausalLM.from_pretrained(
             "facebook/opt-125m", torch_dtype=torch.float16
         ).to(device)
+        self._set_weights(10)
+
+        class Client(RayVLLMWeightSyncClient):
+            def init_weight_transfer_engine(self, init_info):
+                if failure == "init":
+                    # A valid but mismatched UID fails after load-plan preparation.
+                    init_info = dict(
+                        init_info,
+                        nccl_unique_id_b64=base64.b64encode(bytes(128)).decode(),
+                    )
+                super().init_weight_transfer_engine(init_info)
+
+            def start_weight_update(self):
+                if failure == "sync":
+                    raise RuntimeError("initial sync rejected")
+                super().start_weight_update()
+
         self.engine = M2NTrainerWeightTransferEngine.trainer_init(
             M2NTrainerInitInfo(
                 master_address="127.0.0.1",
@@ -1832,17 +1848,23 @@ class _LLMTrainer:
                 world_size=2,
                 rank=0,
             ),
-            client=RayVLLMWeightSyncClient(receiver),
+            client=Client(receiver),
             source=ModuleSource(self.model),
         )
 
-    def send(self, token):
+    def ready(self):
+        return True
+
+    def _set_weights(self, token):
         # OPT's final norm bias makes the chosen embedding row the unique argmax.
         with torch.no_grad():
             for param in self.model.parameters():
                 param.zero_()
             self.model.model.decoder.final_layer_norm.bias.fill_(1)
             self.model.model.decoder.embed_tokens.weight[token].fill_(1)
+
+    def send(self, token):
+        self._set_weights(token)
         self.engine.send_weights()
 
     def close(self):
@@ -1893,12 +1915,27 @@ def test_m2n_llm_repeated_updates_keep_captured_graphs():
             assert graphs, "LLM did not capture a CUDA graph"
             return graphs
 
+        def incomplete(self):
+            return any(self.collective_rpc("has_incomplete_weight_update"))
+
     receiver = cast(Any, ray.remote(num_gpus=1)(Receiver)).remote()
     trainer = None
     try:
         graphs = ray.get(receiver.check.remote(), timeout=300)
+        for failure in ("init", "sync"):
+            trainer = cast(Any, _LLMTrainer).remote(receiver, get_open_port(), failure)
+            match = "data-plane" if failure == "init" else "initial sync rejected"
+            with pytest.raises(ray.exceptions.RayActorError, match=match):
+                ray.get(trainer.ready.remote(), timeout=300)
+            assert ray.get(receiver.incomplete.remote(), timeout=60)
+            ray.kill(trainer)
+            trainer = None
+            ray.get(receiver.shutdown_weight_transfer_engine.remote(), timeout=60)
         trainer = cast(Any, _LLMTrainer).remote(receiver, get_open_port())
-        for token in (10, 11):
+        ray.get(trainer.ready.remote(), timeout=300)
+        assert not ray.get(receiver.incomplete.remote(), timeout=60)
+        assert ray.get(receiver.check.remote(10), timeout=300) == graphs
+        for token in (11, 12):
             ray.get(trainer.send.remote(token), timeout=300)
             assert ray.get(receiver.check.remote(token), timeout=300) == graphs
         ray.get(trainer.close.remote(), timeout=60)

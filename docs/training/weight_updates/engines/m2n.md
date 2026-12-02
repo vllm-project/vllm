@@ -18,9 +18,9 @@ The backend imports the runtime lazily, so vLLM is unaffected unless you select 
 
 1. During init, trainers declare their generic source metadata. Workers call `start_reload` and bake a shared load plan from the model's own loaders.
 2. Workers advertise which placements on the trainer's declared destination mesh cover their planned regions. All participants agree each parameter's placement, validate source/destination geometry and M2N capacity, and check a complete-plan digest before constructing the single transfer communicator.
-3. Each update calls `start_reload`, streams weights in metadata order, and calls `finish_reload` after transfer/loading completion. This includes all-direct updates. Direct and staged writes report runtime targets through the existing completeness bookkeeping.
+3. Trainer initialization sends a complete update from its `WeightSource` before returning. Each update calls `start_reload`, streams weights in metadata order, and calls `finish_reload` after transfer/loading completion. This includes all-direct updates. Direct and staged writes report runtime targets through the existing completeness bookkeeping.
 
-**Pause generation before initializing the transfer engine.** Init restores checkpoint-layout views and may zero padding; the model must not serve again until its first complete successful weight sync. Init planning is not a completed update. After a loader/finalizer failure, start a new update and resend every parameter; retrying finish alone is not supported. M2N transport failures require transport cleanup before another update.
+**Pause generation before initializing the transfer engine.** Init restores checkpoint-layout views and may zero padding; resume only after trainer initialization completes its initial weight sync. Worker init marks pending weights incomplete even if initialization fails. Callers using worker APIs directly must complete a full update before the model is ready. After a loader/finalizer failure, start a new update and resend every parameter; retrying finish alone is not supported. M2N transport failures require transport cleanup before another update.
 
 ### Receiver loading
 

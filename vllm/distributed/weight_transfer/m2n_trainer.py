@@ -194,7 +194,7 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
         client: VLLMWeightSyncClient,
         source: WeightSource | None = None,
     ) -> Self:
-        """Build the engine and rendezvous with the inference side.
+        """Build the engine and install the source weights on the inference side.
 
         Runs on *every* trainer rank. Rank 0 additionally ships the transfer
         plan to the workers and drives the control plane; the other ranks only
@@ -216,6 +216,14 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
             rank=init_info.rank,
         )
         engine._initialize(init_info, source)
+        try:
+            engine.send_weights()
+        except BaseException:
+            try:
+                engine.shutdown()
+            except BaseException:
+                logger.exception("failed to clean up nccl_m2n after initial sync")
+            raise
         return engine
 
     def _initialize(
