@@ -237,6 +237,10 @@ class LiLiCorrHead(nn.Module):
             quant_config=None,
             prefix=maybe_prefix(prefix, "in_head"),
         )
+        # Read raw by materialize_inference_buffers after post-load processing,
+        # so the CPU backend must not repack them away.
+        for proj in (self.factor_input_proj, self.out_head, self.in_head):
+            proj._cpu_skip_gemm_dispatch = True
         self.anchor_out_head = ReplicatedLinear(
             hidden_size,
             self.factor_dim,
