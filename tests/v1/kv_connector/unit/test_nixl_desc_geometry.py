@@ -235,7 +235,7 @@ def _make_packed_mla_view_worker(
         worker = worker_cls(
             config,
             "producer" if pp_size > 1 else "consumer",
-            KVCacheConfig(num_blocks, tensors, groups),
+            as_single_stage(KVCacheConfig(num_blocks, tensors, groups)),
         )
         worker.use_mla = True
         worker.register_kv_caches(caches)
@@ -739,7 +739,7 @@ def _make_mla_hybrid_worker(
         set_current_vllm_config(vllm_config),
     ):
         worker = (worker_cls or NixlConnectorWorker)(
-            vllm_config, "local-engine", kv_cache_config
+            vllm_config, "local-engine", as_single_stage(kv_cache_config)
         )
         worker.use_mla = True
 
@@ -950,8 +950,10 @@ def _register_kernel_rows_worker(layer, layout, transfer_block_size):
         worker = NixlPullConnectorWorker(
             vllm_config,
             "local-engine",
-            KVCacheConfig(
-                num_blocks, [tensor], [make_kv_cache_group(layer_names, layer)]
+            as_single_stage(
+                KVCacheConfig(
+                    num_blocks, [tensor], [make_kv_cache_group(layer_names, layer)]
+                )
             ),
         )
         worker.use_mla = isinstance(spec, MLAAttentionSpec)

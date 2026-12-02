@@ -475,7 +475,7 @@ def make_scheduler(
 
     sched = SimpleCPUOffloadScheduler(
         vllm_config=vllm_config,
-        kv_cache_config=kv_cache_config,
+        kv_cache_config=as_single_stage(kv_cache_config),
         cpu_capacity_bytes=cpu_capacity_bytes,
         scheduler_block_size=BLOCK_SIZE,
         hash_block_size=BLOCK_SIZE,
@@ -2596,7 +2596,7 @@ def _make_cp_scheduler(
 
     sched = SimpleCPUOffloadScheduler(
         vllm_config=vllm_config,
-        kv_cache_config=kv_cache_config,
+        kv_cache_config=as_single_stage(kv_cache_config),
         cpu_capacity_bytes=cpu_capacity_bytes,
         scheduler_block_size=virtual_block_size,
         hash_block_size=virtual_block_size,
@@ -2888,7 +2888,7 @@ def test_scheduler_sizes_by_the_largest_pipeline_stage() -> None:
 
     sched = SimpleCPUOffloadScheduler(
         vllm_config=_make_vllm_config(),
-        kv_cache_config=light,
+        kv_cache_config=as_single_stage(light),
         cpu_capacity_bytes=cpu_capacity,
         scheduler_block_size=BLOCK_SIZE,
         hash_block_size=BLOCK_SIZE,
@@ -2986,7 +2986,7 @@ def _make_two_group_scheduler(
     cpu_capacity_bytes = tensors[0].size // num_gpu_blocks * num_cpu_blocks
     sched = SimpleCPUOffloadScheduler(
         vllm_config=vllm_config,
-        kv_cache_config=kv_cache_config,
+        kv_cache_config=as_single_stage(kv_cache_config),
         cpu_capacity_bytes=cpu_capacity_bytes,
         scheduler_block_size=scheduler_block_size,
         hash_block_size=hash_block_size,
@@ -3822,7 +3822,7 @@ def _make_qsa_scheduler(
     kv_cache_config = _make_qsa_hybrid_kv_cache_config(num_blocks=16)
     sched = SimpleCPUOffloadScheduler(
         vllm_config=_make_vllm_config(),
-        kv_cache_config=kv_cache_config,
+        kv_cache_config=as_single_stage(kv_cache_config),
         cpu_capacity_bytes=_BYTES_PER_BLOCK * 8 * 2,
         scheduler_block_size=BLOCK_SIZE,
         hash_block_size=BLOCK_SIZE,

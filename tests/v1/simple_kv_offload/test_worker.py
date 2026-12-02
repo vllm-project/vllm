@@ -16,6 +16,7 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
+from tests.v1.kv_connector.unit.utils import as_single_stage
 from vllm.platforms import current_platform
 
 if not current_platform.is_cuda_alike():
@@ -696,7 +697,7 @@ def test_register_mixed_page_sizes_in_one_cache_group(monkeypatch):
 
     kv_caches = allocate_kv_cache(kv_cache_config, torch.device("cuda"), layout)
     worker = _make_worker(
-        kv_cache_config=kv_cache_config,
+        kv_cache_config=as_single_stage(kv_cache_config),
         cpu_capacity_bytes=sum(pages) * num_blocks,
     )
     worker._backend = MagicMock()
@@ -748,7 +749,7 @@ def test_register_mixed_page_sizes_odd_block_counts(monkeypatch, rank_blocks):
 
     kv_caches = allocate_kv_cache(kv_cache_config, torch.device("cuda"), layout)
     worker = _make_worker(
-        kv_cache_config=kv_cache_config,
+        kv_cache_config=as_single_stage(kv_cache_config),
         cpu_capacity_bytes=sum(pages) * rank_blocks,
     )
     worker._backend = MagicMock()

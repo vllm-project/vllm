@@ -181,7 +181,7 @@ def make_events_scheduler(
 
     sched = SimpleCPUOffloadScheduler(
         vllm_config=vllm_config,
-        kv_cache_config=kv_cache_config,
+        kv_cache_config=as_single_stage(kv_cache_config),
         cpu_capacity_bytes=cpu_capacity_bytes,
         scheduler_block_size=virtual_block_size,
         hash_block_size=virtual_block_size,

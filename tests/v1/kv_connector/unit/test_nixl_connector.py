@@ -5486,7 +5486,7 @@ def test_pp_rejects_mamba_with_shared_error(
         connector_cls(
             config,
             KVConnectorRole.WORKER,
-            cache,
+            as_single_stage(cache),
         )
 
 
