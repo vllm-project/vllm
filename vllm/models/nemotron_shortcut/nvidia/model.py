@@ -749,6 +749,10 @@ class NemotronShortcutTextModel(nn.Module):
 
 
 class NemotronShortcutForCausalLM(nn.Module, SupportsPP, IsHybrid, SdsaKVCacheGrouping):
+    # The GDP layers export the prefix-cache prefill checkpoint from inside the
+    # prompt's final chunk, so a model state that passes each row's prefill
+    # length may keep the prefill checkpoints to that chunk.
+    single_pass_prefill_checkpoint = True
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_prefix={
             "model.language_model.mtp.": None,  # consumed by NemotronShortcutMTP
@@ -845,9 +849,14 @@ class NemotronShortcutForCausalLM(nn.Module, SupportsPP, IsHybrid, SdsaKVCacheGr
         return MambaStateCopyFuncCalculator.gated_delta_net_state_copy_func()
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        return load_nemotron_shortcut_weights(
+        loaded = load_nemotron_shortcut_weights(
             self,
             weights,
             self.hf_to_vllm_mapper,
             check_indexer=self.check_sdsa_indexer_on_load,
         )
+        # New weights (also on a reload or weight sync): drop the per-layer
+        # values derived from them (the GDP prefill's -exp(A_log)).
+        for module in self.modules():
+            module.__dict__.pop("_gdp_neg_exp_a", None)
+        return loaded
