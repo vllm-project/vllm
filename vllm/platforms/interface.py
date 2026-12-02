@@ -683,8 +683,7 @@ class Platform:
 
         The config is passed by reference, so it can be modified in place.
         """
-        if vllm_config.attention_config.sparse_mla_shard_q_min_tokens is None:
-            vllm_config.attention_config.sparse_mla_shard_q_min_tokens = 1024
+        pass
 
     @classmethod
     def check_and_update_config(cls, vllm_config: "VllmConfig") -> None:

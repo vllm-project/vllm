@@ -174,18 +174,17 @@ class AttentionConfig:
     `sparse_mla_shard_q=True`; unsupported configurations and ineligible
     steps retain the default path."""
 
-    sparse_mla_shard_q_min_tokens: int | None = Field(default=None, ge=1)
+    sparse_mla_shard_q_min_tokens: int = Field(default=1024, ge=1)
     """Minimum number of tokens after a step's decodes (requests of at most
     1 + num_speculative_tokens tokens) for `sparse_mla_shard_q` to apply. Below
-    it the all-to-all exchanges can cost more than they save. Defaults to 8192
-    on ROCm and 1024 elsewhere."""
+    it the all-to-all exchanges can cost more than they save."""
 
     sparse_mla_shard_q_min_avg_context: int | None = Field(default=None, ge=1)
-    """Threshold over which the mean context length (sequence length, weighted by 
-    query tokens) must be to enable ShardQ. This avoids running ShardQ on 
-    large batches of short prefills. Short requests save too little attention work 
-    to amortize communication overhead. None skips the check. Defaults to 4096 on ROCm 
-    and None elsewhere."""
+    """Threshold the mean context length of a step's tokens after its decodes
+    (sequence length, weighted by query tokens) must exceed for
+    `sparse_mla_shard_q` to apply. Batches of short prefills save too little
+    attention work to amortize the all-to-all exchanges. None skips the check.
+    Defaults to 4096 on ROCm and None elsewhere."""
 
     minimax_m3_indexer_cp: bool = False
     """MiniMax M3 on ROCm with tensor_parallel_size > 1: score the sparse
