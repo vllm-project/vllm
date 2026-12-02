@@ -253,9 +253,6 @@ In addition to the OpenAI request fields, the Responses API forwards vLLM
 [sampling parameters](../../api/README.md#inference-parameters) such as `top_k`,
 `min_p`, `min_tokens`, `repetition_penalty`, `seed`, `stop`, and `ignore_eos` to the engine.
 
-For example, pass `extra_body={"min_tokens": 32}` to `client.responses.create()`
-to set a minimum output length. The default is `0`.
-
 #### Extra parameters
 
 The following extra parameters in the request object are supported:
