@@ -305,7 +305,9 @@ class HYV4FlashConfig(HYV4Config):
             raise ValueError("Flash DP requires linear expert placement")
         if self.n_routed_experts % ep:
             raise ValueError("Flash DP requires experts evenly divisible by DP * TP")
-        if parallel.all2all_backend not in ("allgather_reducescatter", "passthrough"):
+        from vllm.config.parallel import AG_RS_ALL2ALL_BACKENDS
+
+        if parallel.all2all_backend not in (*AG_RS_ALL2ALL_BACKENDS, "passthrough"):
             raise ValueError("Flash DP requires allgather_reducescatter or passthrough")
 
     def rope_for_layer(self, layer_idx: int) -> dict[str, Any]:

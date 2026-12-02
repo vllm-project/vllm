@@ -53,7 +53,7 @@ from .mamba import MambaBackendEnum, MambaConfig
 from .model import ModelConfig
 from .observability import ObservabilityConfig
 from .offload import OffloadConfig
-from .parallel import ParallelConfig
+from .parallel import AG_RS_ALL2ALL_BACKENDS, ParallelConfig
 from .profiler import ProfilerConfig
 from .reasoning import ReasoningConfig
 from .scheduler import SchedulerConfig
@@ -2334,7 +2334,7 @@ class VllmConfig:
                     "nixl_ep",
                     # The naive DP/EP prepare/finalize runs its all-gather /
                     # reduce-scatter on the comm stream under DBO.
-                    "allgather_reducescatter",
+                    *AG_RS_ALL2ALL_BACKENDS,
                 ]
             else:
                 # CUDA and other platforms.

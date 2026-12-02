@@ -63,6 +63,7 @@ All2AllBackend = Literal[
     "nixl_ep",
     "mooncake_ep",
     "allgather_reducescatter",
+    "allgather_reducescatter_oneshot",
     "alltoall_batched",
     "flashinfer_all2allv",  # temporary alias for flashinfer_nvlink_two_sided
     "flashinfer_nvlink_two_sided",
@@ -70,6 +71,13 @@ All2AllBackend = Literal[
     "passthrough",
     "auto",
 ]
+# The all-gather / reduce-scatter all2all. The one-shot variant only swaps in
+# one-shot NVLink collectives where they apply, so every other check treats
+# the two alike.
+AG_RS_ALL2ALL_BACKENDS: tuple[All2AllBackend, ...] = (
+    "allgather_reducescatter",
+    "allgather_reducescatter_oneshot",
+)
 
 
 @cache
@@ -346,6 +354,10 @@ class ParallelConfig:
       MoE-EP backend; "allgather_reducescatter" otherwise
 
     - "allgather_reducescatter": All2all based on allgather and reducescatter
+    - "allgather_reducescatter_oneshot": "allgather_reducescatter" with
+      one-shot NVLink all-gather / reduce-scatter kernels, bit-identical to
+      NCCL, for groups of 4 ranks on one node (compute capability 9.0+);
+      other calls use NCCL
     - "alltoall_batched": All2all based on all_to_all_single, routing each
       token only to the ranks owning its experts, in batched activation format
     - "deepep_high_throughput": Use deepep high-throughput kernels
@@ -989,7 +1001,7 @@ class ParallelConfig:
         return (
             self.all2all_backend
             in (
-                "allgather_reducescatter",
+                *AG_RS_ALL2ALL_BACKENDS,
                 "deepep_high_throughput",
                 "deepep_low_latency",
                 "deepep_v2",
