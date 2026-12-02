@@ -218,20 +218,15 @@ def _sm86_or_sm89() -> bool:
 
 
 @functools.cache
-def _supported() -> bool:
-    """Whether every call site of `use_sm12x_bf16_ll_gemm`, the short conv
-    projection included, takes these kernels: SM12x, and SM80 (measured on
-    an A100)."""
+def _supported(short_conv: bool = False) -> bool:
+    """Whether this GPU runs these kernels: SM12x, and SM80 (measured on an
+    A100), at every call site; SM86 (measured on an RTX 3080) at every call
+    site but the short conv projection, which nobody measured there. SM87
+    and SM89 are untested."""
     sm120 = current_platform.is_device_capability_family(120)
-    return sm120 or current_platform.is_device_capability(80)
-
-
-@functools.cache
-def _projections_supported() -> bool:
-    """Whether the attention projections, the LM head and the loop blend's
-    controllers take these kernels: `_supported`, and SM86 (measured on an
-    RTX 3080; SM87 and SM89 are untested)."""
-    return _supported() or current_platform.is_device_capability(86)
+    if sm120 or current_platform.is_device_capability(80):
+        return True
+    return not short_conv and current_platform.is_device_capability(86)
 
 
 @functools.cache
@@ -297,7 +292,7 @@ def use_qkv_bmm(
         and x_q.shape == x_k.shape == x_v.shape
         and x_q.dtype == x_k.dtype == x_v.dtype == w.dtype == torch.bfloat16
         and x_q.stride(1) == x_k.stride(1) == x_v.stride(1) == w.stride(1) == 1
-        and _projections_supported()
+        and _supported()
     )
 
 
@@ -379,24 +374,13 @@ def sm12x_bf16_ll_gemm(
 
 
 def use_sm12x_bf16_ll_gemm(
-    x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    short_conv: bool = False,
 ) -> bool:
-    """Whether `sm12x_bf16_ll_gemm` serves these operands (`_supported`)."""
-    return _ll_gemm_operands_ok(x, weight, bias) and _supported()
-
-
-def use_low_m_projection(
-    x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None
-) -> bool:
-    """Whether `sm12x_bf16_ll_gemm` serves an attention projection, the LM
-    head or a loop blend controller with these operands
-    (`_projections_supported`)."""
-    return _projections_supported() and _ll_gemm_operands_ok(x, weight, bias)
-
-
-def _ll_gemm_operands_ok(
-    x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None
-) -> bool:
+    """Whether `sm12x_bf16_ll_gemm` serves these operands on this GPU
+    (`_supported`; `short_conv` for the short conv projection)."""
     if weight.ndim == 2:
         shapes_ok = x.ndim >= 2
         m = x.numel() // max(x.shape[-1], 1)
@@ -419,4 +403,5 @@ def _ll_gemm_operands_ok(
                 and bias.stride(0) == 1
             )
         )
+        and _supported(short_conv)
     )
