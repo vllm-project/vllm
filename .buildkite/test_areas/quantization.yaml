@@ -116,6 +116,7 @@ steps:
   - vllm/model_executor/models/llama4.py
   - vllm/model_executor/layers/fused_moe
   - vllm/model_executor/layers/quantization/compressed_tensors
+  - vllm/model_executor/layers/quantization/inc
   - vllm/model_executor/layers/quantization/modelopt.py
   - vllm/model_executor/layers/quantization/mxfp4.py
   - vllm/model_executor/layers/quantization/fp8.py
@@ -132,7 +133,7 @@ steps:
       pytest -v -s
       tests/quantization/test_blackwell_moe.py
       tests/quantization/test_auto_round.py::test_mxfp4_moe_rejects_incompatible_activation_in_llm
-      tests/quantization/test_auto_round.py::test_mxfp4_moe_retains_bf16_override_after_model_loading
+      tests/quantization/test_auto_round.py::test_mxfp4_moe_retains_bf16_activation_after_model_loading
       tests/quantization/test_keep_param_objects.py
       'tests/quantization/test_online.py::test_online_moe_stages_quantized_weights_for_humming[False-mxfp4-True]'
       'tests/quantization/test_online.py::test_online_moe_stages_quantized_weights_for_humming[True-mxfp4-True]'

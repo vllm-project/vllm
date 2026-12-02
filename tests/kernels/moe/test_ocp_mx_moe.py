@@ -24,6 +24,7 @@ from vllm.model_executor.layers.fused_moe.experts.ocp_mx_emulation_moe import (
 )
 from vllm.model_executor.layers.fused_moe.utils import moe_kernel_quantize_input
 from vllm.model_executor.layers.quantization.utils.ocp_mx_utils import OCP_MX_Scheme
+from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp4Dynamic
 from vllm.platforms import current_platform
 from vllm.utils.flashinfer import has_flashinfer
 from vllm.utils.import_utils import has_humming, has_quark
@@ -2692,9 +2693,6 @@ def test_select_mxfp4_moe_backend_respects_checkpoint_activation(
     """Packed checkpoints prefer native BF16 to emulation outside strict mode."""
     import vllm.model_executor.layers.fused_moe.oracle.mxfp4 as mxfp4_oracle
     from vllm.model_executor.layers.quantization.mxfp4 import PackedMxfp4MoEMethod
-    from vllm.model_executor.layers.quantization.utils.quant_utils import (
-        kMxfp4Dynamic,
-    )
 
     def backend_to_kernel_cls(backend):
         class Experts:
@@ -3197,19 +3195,19 @@ def packed_mxfp4_quant_config(request):
 
     if request.param == "native":
         return Mxfp4Config()
-    if request.param == "inc":
-        quant_config = INCConfig.from_config(
-            {
-                "bits": 4,
-                "group_size": 32,
-                "sym": True,
-                "packing_format": "auto_round:llm_compressor",
-                "data_type": "mx_fp",
-                "act_bits": 4,
-                "act_group_size": 32,
-                "act_data_type": "mx_fp",
-            }
-        )
+    if request.param in ("inc", "inc_w4a16", "inc_w4a16_explicit"):
+        config = {
+            "bits": 4,
+            "group_size": 32,
+            "sym": True,
+            "packing_format": "auto_round:llm_compressor",
+            "data_type": "mx_fp",
+        }
+        if request.param == "inc":
+            config.update(act_bits=4, act_group_size=32, act_data_type="mx_fp")
+        elif request.param == "inc_w4a16_explicit":
+            config["act_bits"] = 16
+        quant_config = INCConfig.from_config(config)
     else:
         weights = {
             "num_bits": 4,
@@ -3237,6 +3235,24 @@ def packed_mxfp4_quant_config(request):
             }
         )
     return quant_config
+
+
+@pytest.mark.parametrize(
+    "packed_mxfp4_quant_config,expected",
+    [("inc", kMxfp4Dynamic), ("inc_w4a16", None), ("inc_w4a16_explicit", None)],
+    indirect=["packed_mxfp4_quant_config"],
+)
+def test_inc_mxfp4_moe_uses_checkpoint_activation(
+    packed_mxfp4_quant_config, default_vllm_config, expected
+):
+    """AutoRound can omit activation metadata when it quantizes only weights."""
+    from vllm.model_executor.layers.quantization.online.requantization import (
+        skip_checkpoint_backend_selection,
+    )
+
+    with skip_checkpoint_backend_selection():
+        layer = _make_packed_mxfp4_layer(packed_mxfp4_quant_config, "auto")
+    assert layer.quant_method.activation_key == expected
 
 
 @pytest.mark.parametrize(
@@ -3273,6 +3289,8 @@ def test_packed_mxfp4_rejects_incompatible_activation(
     [
         ("compressed_tensors", "CUTLASS_MXFP4_MXFP4"),
         ("compressed_tensors_w4a16", "FLASHINFER_TRTLLM_MXFP4_BF16"),
+        ("inc", "CUTLASS_MXFP4_MXFP4"),
+        ("inc_w4a16", "FLASHINFER_TRTLLM_MXFP4_BF16"),
     ],
     indirect=["packed_mxfp4_quant_config"],
 )

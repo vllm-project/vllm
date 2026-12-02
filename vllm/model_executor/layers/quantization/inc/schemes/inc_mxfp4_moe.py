@@ -10,10 +10,11 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp4Dyna
 class INCMxfp4MoEMethod(PackedMxfp4MoEMethod):
     """Packed MXFP4 MoE for AutoRound checkpoints."""
 
-    def __init__(self, moe: FusedMoEConfig):
+    def __init__(self, moe: FusedMoEConfig, *, act_bits: int):
         if moe.moe_backend in FLASHINFER_MOE_EP_BACKENDS:
             raise ValueError(
                 f"moe_backend={moe.moe_backend!r} is not supported "
                 "for AutoRound (INC) MXFP4 MoE checkpoints"
             )
-        super().__init__(moe, activation_key=kMxfp4Dynamic)
+        activation_key = kMxfp4Dynamic if act_bits < 16 else None
+        super().__init__(moe, activation_key=activation_key)

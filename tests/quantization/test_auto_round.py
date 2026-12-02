@@ -14,6 +14,7 @@ from typing import Any, cast
 import pytest
 import torch
 
+from vllm.config.model import HfOverrides
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
 from vllm.model_executor.layers.quantization.auto_gptq import AutoGPTQConfig
@@ -980,7 +981,7 @@ def test_qwen3_30b_a3b_mxfp4_autoround_routes_to_mxfp4_moe(
         pass
 
     class DummyMxfp4MoEMethod:
-        def __init__(self, moe_config) -> None:
+        def __init__(self, moe_config, *, act_bits) -> None:
             self.moe_config = moe_config
 
     monkeypatch.setattr(
@@ -1250,22 +1251,36 @@ def test_mxfp4_moe_rejects_incompatible_activation_in_llm(
     not current_platform.is_cuda() or not has_humming(),
     reason="Requires CUDA Humming kernels",
 )
-@pytest.mark.parametrize("scope", ["global", "layer", "humming_env"])
-def test_mxfp4_moe_retains_bf16_override_after_model_loading(
+@pytest.mark.parametrize("scope", ["global", "layer", "humming_env", "checkpoint"])
+def test_mxfp4_moe_retains_bf16_activation_after_model_loading(
     vllm_runner, monkeypatch, caplog_vllm, disable_log_dedup, scope
 ):
-    """Humming must use the resolved activation and report real fallbacks."""
+    """Humming must retain BF16 from checkpoint metadata or an override."""
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
     monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", "0")
+    monkeypatch.delenv("VLLM_HUMMING_INPUT_QUANT_CONFIG", raising=False)
     target = "model.layers.0.mlp.experts"
+    hf_overrides: HfOverrides = {}
+    args = None
     if scope == "humming_env":
         monkeypatch.setenv(
             "VLLM_HUMMING_INPUT_QUANT_CONFIG", '{"input_quant_mode": "none"}'
         )
-        args = None
+    elif scope == "checkpoint":
+
+        def weight_only_metadata(config):
+            if hasattr(config, "quantization_config"):
+                # W4A16 exports use the same packed weights and omit act fields.
+                config.quantization_config = {
+                    key: value
+                    for key, value in config.quantization_config.items()
+                    if not key.startswith("act_")
+                }
+            return config
+
+        hf_overrides = weight_only_metadata
     else:
-        monkeypatch.delenv("VLLM_HUMMING_INPUT_QUANT_CONFIG", raising=False)
         args = (
             {"moe": {"activation": None}}
             if scope == "global"
@@ -1293,6 +1308,7 @@ def test_mxfp4_moe_retains_bf16_override_after_model_loading(
         "INCModel/Qwen3-30B-A3B-12L-MXFP4-test",
         moe_backend="humming",
         quantization_config=args,
+        hf_overrides=hf_overrides,
         enforce_eager=True,
         max_model_len=128,
         max_num_seqs=1,
