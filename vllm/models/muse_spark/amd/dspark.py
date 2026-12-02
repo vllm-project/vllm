@@ -12,7 +12,11 @@ from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.logger import init_logger
-from vllm.model_executor.layers.linear import LinearBase, ReplicatedLinear
+from vllm.model_executor.layers.linear import (
+    ColumnParallelLinear,
+    LinearBase,
+    ReplicatedLinear,
+)
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization.online.lm_head import (
     lm_head_padding_size,
@@ -157,7 +161,9 @@ class MuseSparkDSparkModel(DFlashQwen3Model):
             persistent=False,
         )
         self.has_separate_mask_embedding = False
-        self.fc = ReplicatedLinear(
+        # --monokernel: a column block of fc a rank, its output all-gathered
+        fc_tp = vllm_config.kernel_config.monokernel
+        self.fc = (ColumnParallelLinear if fc_tp else ReplicatedLinear)(
             input_size=config.target_hidden_size * len(self.target_layer_ids),
             output_size=config.hidden_size,
             bias=False,
@@ -165,6 +171,7 @@ class MuseSparkDSparkModel(DFlashQwen3Model):
             quant_config=self.quant_config,
             prefix=maybe_prefix(prefix, "fc"),
             return_bias=False,
+            **({"gather_output": True} if fc_tp else {}),
         )
         self.hidden_norm = MuseSparkRMSNorm(
             config.hidden_size,
