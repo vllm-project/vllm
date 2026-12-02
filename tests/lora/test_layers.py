@@ -1336,6 +1336,38 @@ def test_fully_sharded_variable_slice_skips_replicated_layer(
     assert from_layer(linear, 1, lora_config, ["a", "b", "c"]) is linear
 
 
+def test_fully_sharded_inkling2_qkvr_keeps_full_rank_lora(
+    default_vllm_config, dist_init, monkeypatch
+) -> None:
+    """Inkling2 adds `qkvr` deltas with `add_linear_lora`, which bypasses the
+    all-gather of the generic fully-sharded wrapper, so `qkvr` keeps its own
+    full-rank wrapper."""
+    import vllm.lora.utils as lora_utils
+    from vllm.models.inkling2.nvidia.lora import (
+        PACKED_MODULES_MAPPING,
+        Inkling2QKVRWithLoRA,
+    )
+
+    monkeypatch.setattr(
+        lora_utils,
+        "_all_lora_classes",
+        (Inkling2QKVRWithLoRA, *lora_utils._all_lora_classes),
+    )
+    linear = MergedColumnParallelLinear(
+        64, [16] * 6, bias=False, params_dtype=torch.float16
+    )
+    lora_config = LoRAConfig(
+        max_loras=1, max_lora_rank=8, fully_sharded_loras=True, lora_dtype=torch.float16
+    )
+
+    lora_linear = from_layer(linear, 1, lora_config, PACKED_MODULES_MAPPING["qkvr"])
+    assert type(lora_linear) is Inkling2QKVRWithLoRA
+
+    lora_linear.tp_size = 2
+    lora_linear.create_lora_weights(1, lora_config)
+    assert lora_linear.lora_a_stacked[0].shape[2] == 8
+
+
 @pytest.mark.parametrize("tp_size", [1, 2, 4])
 @pytest.mark.parametrize("replicated", [False, True])
 @pytest.mark.parametrize("partial_adapter", [False, True])
