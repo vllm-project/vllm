@@ -23,7 +23,11 @@ pub(crate) struct StartProfileRequest {
     profiler_kwargs: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
-fn valid_profile_prefix(prefix: &str) -> bool {
+/// Why a `profile_prefix` was rejected; it names part of the trace file path.
+pub(crate) const INVALID_PROFILE_PREFIX: &str = "profile_prefix must be 1-128 ASCII characters, \
+     start with a letter or number, and contain only letters, numbers, '.', '_', or '-'";
+
+pub(crate) fn valid_profile_prefix(prefix: &str) -> bool {
     let bytes = prefix.as_bytes();
     (1..=128).contains(&bytes.len())
         && bytes[0].is_ascii_alphanumeric()
@@ -48,9 +52,7 @@ pub async fn start_profile(
         .is_some_and(|prefix| !valid_profile_prefix(prefix))
     {
         return Err(ApiError::invalid_request(
-            "profile_prefix must be 1-128 ASCII characters, start with a letter or \
-             number, and contain only letters, numbers, '.', '_', or '-'"
-                .to_string(),
+            INVALID_PROFILE_PREFIX.to_string(),
             Some("profile_prefix"),
         ));
     }

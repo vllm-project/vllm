@@ -339,6 +339,17 @@ impl AppState {
         (self.engine_core_llm().expect("route requires an `EngineCoreLlm`")).engine_core_client()
     }
 
+    /// Reset the engines' multi-modal cache.
+    pub(crate) async fn reset_mm_cache(&self) -> Result<(), vllm_engine_core_client::Error> {
+        self.engine_core_client().reset_mm_cache().await?;
+
+        // Also clear the frontend-side (P0) shm cache so both sides stay in sync.
+        if let Some(cache) = self.chat.mm_processor_cache() {
+            cache.clear();
+        }
+        Ok(())
+    }
+
     /// Runtime used by middleware to isolate heavyweight request handlers from
     /// the HTTP reactor.
     pub(crate) fn request_runtime(&self) -> &Runtime {
