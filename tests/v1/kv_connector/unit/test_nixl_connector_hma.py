@@ -473,6 +473,7 @@ def test_region_pull_completion_report_waits_for_post_processing(
 
     monkeypatch.setattr(torch.cuda, "Event", FakeEvent)
     worker = region_pull_worker
+    worker._expired_send_reqs = set()
     worker.deferred_recv_report = bw.DeferredBlockRelease()
     backing = torch.full((4, 3, 8), 7, dtype=torch.uint8)
     caches = {"host": backing[:, 1], "indexer": backing[:, 2]}
