@@ -267,7 +267,8 @@ class Qwen3DSparkModel(DFlashQwen3Model):
             logger.info_once(
                 "DSpark draft attends to its first KV page plus the last %d "
                 "tokens, and its cache keeps only that span. The UltraQuant "
-                "target cache is not padded up to a full draft page.",
+                "target cache is not padded up to a full draft page. The draft "
+                "group is not prefix cached; the target still is.",
                 window,
             )
         elif _uses_windowed_backend(vllm_config):
