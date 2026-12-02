@@ -243,6 +243,11 @@ class SdsaFixture:
         assert torch.equal(selected >= 0, valid)
         ordered = selected.sort(1).values
         assert not ((ordered[:, 1:] == ordered[:, :-1]) & (ordered[:, 1:] >= 0)).any()
+        index_query = inputs[0][:rows].float()
+        if self.sdsa.indexer_dtype == "fp8":
+            largest = index_query.abs().amax(-1, keepdim=True)
+            scale = 448.0 / largest.clamp(min=1e-12)
+            index_query = (index_query * scale).clamp(-448.0, 448.0).to(E4M3).float()
         keys = self.history[..., :128].flatten(0, 1).float()
         keys_values = self.history[..., 128:].flatten(0, 1).float()
         query = inputs[2][:rows].float()
@@ -258,7 +263,7 @@ class SdsaFixture:
         for start in range(0, rows, 512):
             chunk = slice(start, start + 512)
             request, end = self.request[chunk, None], self.position[chunk, None] + 1
-            scores = inputs[0][chunk].float() @ keys.T
+            scores = index_query[chunk] @ keys.T
             scores.masked_fill_((owner != request) | (key_position >= end), -torch.inf)
             columns = request * self.length + selected[chunk].clamp(min=0)
             chosen = scores.gather(1, columns).masked_fill(~valid[chunk], -torch.inf)
@@ -548,9 +553,8 @@ def test_nvfp4_writer_and_conversion_roundtrip() -> None:
 
 @torch.inference_mode()
 def test_write_index_qk_fp8_scaling_and_edge_cases() -> None:
-    """FP8 write saturates keys to +-448, scales each query row by the largest
-    power of two <= 448 / max(|row|), and emits no NaN on zero, tiny or inf
-    rows."""
+    """FP8 write saturates keys to +-448, scales each query row by 448 / amax,
+    and emits no NaN on zero, tiny or inf rows."""
     key = torch.tensor(
         [[600.0, -500.0, 1.5] + [0.0] * 125, [10.0] * 128],
         dtype=torch.bfloat16,
@@ -559,9 +563,9 @@ def test_write_index_qk_fp8_scaling_and_edge_cases() -> None:
     slots = torch.tensor([1, -1], dtype=torch.int64, device="cuda")
     keys = torch.zeros(4, 128, dtype=E4M3, device="cuda")
     query = torch.zeros(5, 128, dtype=torch.bfloat16, device="cuda")
-    query[0, :2] = torch.tensor([2.0, -0.5], dtype=torch.bfloat16)  # scale 128
-    query[1, :2] = torch.tensor([1024.0, -256.0], dtype=torch.bfloat16)  # scale 0.25
-    query[2, 0] = 2.0**-120  # 448 / largest overflows float32 without cap
+    query[0, :2] = torch.tensor([2.0, -0.5], dtype=torch.bfloat16)  # scale 224
+    query[1, :2] = torch.tensor([896.0, -224.0], dtype=torch.bfloat16)  # scale 0.5
+    query[2, 0] = 2.0**-120  # below 1e-12 floor; must stay finite
     query[3, 0] = float("inf")  # 448 / inf is 0; must not produce NaN
     # query[4] stays all zeros
     query_slots = torch.arange(len(query), dtype=torch.int64, device="cuda")
@@ -569,9 +573,9 @@ def test_write_index_qk_fp8_scaling_and_edge_cases() -> None:
     prefill.write_index_qk(key, slots, keys, query, query_slots, packed_query)
     assert keys[1, :3].float().tolist() == [448.0, -448.0, 1.5]
     assert bool((keys[0].float() == 0).all())  # slot -1 skipped
-    assert packed_query[0, :2].float().tolist() == [256.0, -64.0]
-    assert packed_query[1, :2].float().tolist() == [256.0, -64.0]
+    assert packed_query[0, :2].float().tolist() == [448.0, -112.0]
+    assert packed_query[1, :2].float().tolist() == [448.0, -112.0]
     assert not bool(packed_query.isnan().any())
-    assert packed_query[2, 0].float().item() == 128.0
+    assert packed_query[2, 0].float().item() == 0.0
     assert packed_query[3, 0].float().item() == 448.0
     assert bool((packed_query[4].float() == 0).all())

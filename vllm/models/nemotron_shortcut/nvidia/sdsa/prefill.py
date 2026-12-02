@@ -391,16 +391,13 @@ def _write_index_qk_kernel(
         item -= num_keys
         slot = tl.load(query_slots + item).to(tl.int64)
         row = tl.load(query + item.to(tl.int64) * query_stride + columns)
-        if FP8:  # times the power of two that brings its largest value nearest 448
+        if FP8:  # per-row absmax to +-448 (positive scale keeps key ranking)
             row = row.to(tl.float32)
             largest = tl.max(tl.abs(row))
-            # Exponent bits of 448 / largest (capped at 2**127 so tiny rows do not
-            # overflow scale to inf and turn zeros into NaN).
-            ratio = tl.minimum(448.0 / largest, 2.0**127)
-            exponent = ratio.to(tl.int32, bitcast=True) >> 23
-            scale = (exponent << 23).to(tl.float32, bitcast=True)
-            row *= tl.where((largest > 0.0) & (largest < float("inf")), scale, 1.0)
-            row = tl.clamp(row, -448.0, 448.0).to(tl.float8e4nv)
+            scale = tl.where(
+                largest < float("inf"), 448.0 / tl.maximum(largest, 1e-12), 1.0
+            )
+            row = tl.clamp(row * scale, -448.0, 448.0).to(tl.float8e4nv)
         tl.store(packed_query + slot * DIM + columns, row)
 
 
@@ -414,9 +411,9 @@ def write_index_qk(
 ) -> None:
     """BF16 or FP8 indexer: write key i to cache row slots[i] of `keys` (none
     for -1) and query token j to row query_slots[j] of `packed_query`, in one
-    launch. FP8 keys are saturated to +-448. Each FP8 query row is scaled by a
-    power of two of its own, which no score undoes: a query row's scores only
-    rank its keys."""
+    launch. FP8 keys are saturated to +-448. Each FP8 query row is scaled by
+    448 / amax, which no score undoes: a query row's scores only rank its
+    keys."""
     items = len(key) + len(query)
     if items:
         _write_index_qk_kernel[(items,)](
