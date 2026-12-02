@@ -76,6 +76,7 @@ from vllm.entrypoints.generate.base.protocol import (
     resolve_return_mm_kwargs_alias,
     validate_cache_salt,
 )
+from vllm.entrypoints.openai.utils import validate_integer_input
 from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
@@ -545,7 +546,7 @@ class ResponsesRequest(OpenAIBaseModel):
     tools: list[Tool] = Field(default_factory=list)
     top_logprobs: TopLogprobsParam = 0
     top_p: float | None = None
-    top_k: int | None = None
+    top_k: int | None = Field(None, le=_INT64_MAX)
     min_p: float | None = None
     truncation: Literal["auto", "disabled"] | None = "disabled"
     user: str | None = None
@@ -699,6 +700,7 @@ class ResponsesRequest(OpenAIBaseModel):
     stop: StopParam = []
     stop_token_ids: list[int] | None = []
     ignore_eos: bool = False
+    min_tokens: int = 0
     thinking_token_budget: ThinkingTokenBudget = None
     vllm_xargs: dict[str, str | int | float | list[str | int | float]] | None = Field(
         default=None,
@@ -730,6 +732,11 @@ class ResponsesRequest(OpenAIBaseModel):
     @classmethod
     def _normalize_prompt_cache_retention(cls, value: object) -> object:
         return "in_memory" if value == "in-memory" else value
+
+    @field_validator("top_logprobs", mode="before")
+    @classmethod
+    def _validate_top_logprobs(cls, value: object) -> object:
+        return validate_integer_input(value, "top_logprobs")
 
     def build_chat_params(
         self,
@@ -901,6 +908,7 @@ class ResponsesRequest(OpenAIBaseModel):
             top_k=top_k,
             min_p=min_p,
             max_tokens=max_tokens,
+            min_tokens=self.min_tokens,
             logprobs=self.top_logprobs if self.is_include_output_logprobs() else None,
             stop=stop,
             stop_token_ids=self.stop_token_ids,

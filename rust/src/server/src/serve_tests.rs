@@ -42,15 +42,16 @@ impl TestLlm {
                 model_dtype: None,
                 supports_lora: false,
                 allow_missing_mm_embeddings: false,
+                is_kv_consumer: false,
                 vllm_version: "test".to_string(),
-                fingerprint: LlmFingerprint {
+                fingerprint: Some(LlmFingerprint {
                     vllm_version: "test".to_string(),
                     config_hash: None,
                     tensor_parallel_size: 1,
                     pipeline_parallel_size: 1,
                     data_parallel_size: 1,
                     enable_expert_parallel: false,
-                },
+                }),
             },
             health: watch::channel(true).0,
             readiness: watch::channel(true).0,
@@ -72,6 +73,13 @@ impl Llm for TestLlm {
 
     fn subscribe_readiness(&self) -> watch::Receiver<bool> {
         self.readiness.subscribe()
+    }
+
+    async fn check_health_generate(
+        &self,
+        _timeout: std::time::Duration,
+    ) -> Result<(), vllm_llm::NotReady> {
+        Ok(())
     }
 
     async fn generate_n(

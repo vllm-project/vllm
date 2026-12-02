@@ -106,6 +106,11 @@ denial of service:
 The request-wide media download and decode limits cover the entire batch in
 online pooling, scoring, reranking, embedding, and batched chat requests.
 
+Per-modality compressed file size limits can also be configured via
+`--media-io-kwargs` (e.g. `{"image": {"max_filesize_mb": 256}}` — default `256`
+MiB for images, or `{"audio": {"max_filesize_mb": ...}}` to override
+`VLLM_MAX_AUDIO_CLIP_FILESIZE_MB`).
+
 Setting any of these to `0` disables the corresponding limit. This is **not
 recommended** for deployments exposed to untrusted users, as it removes the
 protection against resource-exhaustion attacks.
