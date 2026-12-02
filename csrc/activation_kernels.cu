@@ -243,6 +243,8 @@ packed_gelu_tanh_kernel(const packed_t& val, const float /*alpha*/) {
 // activation function is applied.
 #define LAUNCH_ACTIVATION_GATE_KERNEL(KERNEL, PACKED_KERNEL, ACT_FIRST,        \
                                       HAS_CLAMP, LIMIT, ALPHA, BETA)           \
+  STD_TORCH_CHECK(input.is_contiguous(), "input must be contiguous");          \
+  STD_TORCH_CHECK(out.is_contiguous(), "out must be contiguous");              \
   auto dtype = input.scalar_type();                                            \
   int d = input.size(-1) / 2;                                                  \
   int64_t num_tokens = input.numel() / input.size(-1);                         \
@@ -949,6 +951,8 @@ __global__ void masked_activation_kernel(
 }  // namespace vllm
 
 #define LAUNCH_ACTIVATION_GATE_KERNEL_WITH_PARAM(KERNEL, PACKED_KERNEL, PARAM) \
+  STD_TORCH_CHECK(input.is_contiguous(), "input must be contiguous");          \
+  STD_TORCH_CHECK(out.is_contiguous(), "out must be contiguous");              \
   auto dtype = input.scalar_type();                                            \
   int d = input.size(-1) / 2;                                                  \
   int64_t num_tokens = input.numel() / input.size(-1);                         \
@@ -1009,6 +1013,8 @@ __global__ void masked_activation_kernel(
   }
 
 #define LAUNCH_SIGLUOAI_AND_MUL(KERNEL, ALPHA, LIMIT)                         \
+  STD_TORCH_CHECK(input.is_contiguous(), "input must be contiguous");         \
+  STD_TORCH_CHECK(out.is_contiguous(), "out must be contiguous");             \
   int d = input.size(-1) / 2;                                                 \
   int64_t num_tokens = input.numel() / input.size(-1);                        \
   dim3 grid(num_tokens);                                                      \
@@ -1041,6 +1047,8 @@ void swigluoai_and_mul(torch::stable::Tensor& out,    // [..., d]
 void situ_and_mul(torch::stable::Tensor& out,    // [..., d]
                   torch::stable::Tensor& input,  // [..., 2 * d]
                   double beta, double linear_beta) {
+  STD_TORCH_CHECK(input.is_contiguous(), "input must be contiguous");
+  STD_TORCH_CHECK(out.is_contiguous(), "out must be contiguous");
   int d = input.size(-1) / 2;
   int64_t num_tokens = input.numel() / input.size(-1);
   if (num_tokens == 0) {
@@ -1080,6 +1088,10 @@ void masked_moe_activation(
     const torch::stable::Tensor& valid_token_counts,
     const std::string& activation, double clamp_limit, double alpha,
     double beta, double situ_beta, double situ_linear_beta) {
+  STD_TORCH_CHECK(input.is_contiguous(), "input must be contiguous");
+  STD_TORCH_CHECK(out.is_contiguous(), "out must be contiguous");
+  STD_TORCH_CHECK(valid_token_counts.is_contiguous(),
+                  "valid_token_counts must be contiguous");
   const bool batched_experts = input.dim() == 3;
   const int num_experts = batched_experts ? input.size(0) : 1;
   const int max_num_tokens = batched_experts ? input.size(1) : input.size(0);
@@ -1188,6 +1200,9 @@ void situ_and_mul_quant(torch::stable::Tensor& out,    // [..., d]  (fp8)
                       scale.get_device_index() == input.get_device_index(),
                   "situ_and_mul_quant: input, out and scale must be CUDA "
                   "tensors on the same device");
+  STD_TORCH_CHECK(input.is_contiguous(), "input must be contiguous");
+  STD_TORCH_CHECK(out.is_contiguous(), "out must be contiguous");
+  STD_TORCH_CHECK(scale.is_contiguous(), "scale must be contiguous");
   int d = input.size(-1) / 2;
   int64_t num_tokens = input.numel() / input.size(-1);
   if (num_tokens == 0) {
@@ -1325,6 +1340,8 @@ __global__ void activation_kernel(
 
 // Launch element-wise activation kernel.
 #define LAUNCH_ACTIVATION_KERNEL(KERNEL)                                       \
+  STD_TORCH_CHECK(input.is_contiguous(), "input must be contiguous");          \
+  STD_TORCH_CHECK(out.is_contiguous(), "out must be contiguous");              \
   auto dtype = input.scalar_type();                                            \
   int d = input.size(-1);                                                      \
   int64_t num_tokens = input.numel() / input.size(-1);                         \

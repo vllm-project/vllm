@@ -94,6 +94,34 @@ def test_silu_and_mul(
     opcheck(torch.ops._C.silu_and_mul_quant, (ops_out, x, scale))
 
 
+@torch.inference_mode()
+def test_silu_and_mul_quant_rejects_non_contiguous() -> None:
+    """silu_and_mul_quant must reject non-contiguous inputs and strided
+    outputs without mutating the output parent buffer."""
+    device = CUDA_DEVICES[0]
+    num_tokens, d = 8, 64
+    quant_dtype = current_platform.fp8_dtype()
+    scale = torch.tensor([1.0], dtype=torch.float32, device=device)
+
+    x_non_contig = torch.randn(num_tokens, 4 * d, dtype=torch.bfloat16, device=device)[
+        :, ::2
+    ]
+    assert not x_non_contig.is_contiguous()
+    out = torch.empty(num_tokens, d, dtype=quant_dtype, device=device)
+    with pytest.raises(RuntimeError, match="input must be contiguous"):
+        torch.ops._C.silu_and_mul_quant(out, x_non_contig, scale)
+
+    x_contig = x_non_contig.contiguous()
+    parent = torch.full(
+        (num_tokens, 2 * d), 2.0, dtype=torch.float32, device=device
+    ).to(quant_dtype)
+    out_strided = parent[:, ::2]
+    assert not out_strided.is_contiguous()
+    with pytest.raises(RuntimeError, match="out must be contiguous"):
+        torch.ops._C.silu_and_mul_quant(out_strided, x_contig, scale)
+    assert torch.all(parent.float() == 2.0)
+
+
 # ---------------------------------------------------------------------------
 # Tests for maybe_fused_act_quant interface
 # ---------------------------------------------------------------------------

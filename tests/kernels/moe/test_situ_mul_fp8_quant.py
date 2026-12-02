@@ -223,3 +223,54 @@ def test_situ_and_mul_quant_pipelined_deterministic(dtype: torch.dtype) -> None:
     out2, s2 = run()
     assert torch.equal(out1.view(torch.uint8), out2.view(torch.uint8))
     assert torch.equal(s1, s2)
+
+
+@torch.inference_mode()
+def test_situ_and_mul_quant_rejects_non_contiguous() -> None:
+    """situ_and_mul_quant must reject non-contiguous input, output, or scale
+    without mutating parent buffers."""
+    num_tokens, d = 8, 256
+    x_non_contig = torch.randn(num_tokens, 4 * d, dtype=torch.bfloat16, device=DEVICE)[
+        :, ::2
+    ]
+    out = torch.empty(num_tokens, d, dtype=fp8_dtype, device=DEVICE)
+    scale = torch.empty(num_tokens, d // GROUP_SIZE, dtype=torch.float32, device=DEVICE)
+
+    with pytest.raises(RuntimeError, match="input must be contiguous"):
+        situ_and_mul_quant(
+            out,
+            scale,
+            x_non_contig,
+            beta=SITU_BETA,
+            linear_beta=SITU_LINEAR_BETA,
+            group_size=GROUP_SIZE,
+        )
+
+    x_contig = x_non_contig.contiguous()
+    parent_out = torch.full(
+        (num_tokens, 2 * d), 2.0, dtype=torch.float32, device=DEVICE
+    ).to(fp8_dtype)
+    with pytest.raises(RuntimeError, match="out must be contiguous"):
+        situ_and_mul_quant(
+            parent_out[:, ::2],
+            scale,
+            x_contig,
+            beta=SITU_BETA,
+            linear_beta=SITU_LINEAR_BETA,
+            group_size=GROUP_SIZE,
+        )
+    assert torch.all(parent_out.float() == 2.0)
+
+    parent_scale = torch.full(
+        (num_tokens, 2 * (d // GROUP_SIZE)), -1.0, dtype=torch.float32, device=DEVICE
+    )
+    with pytest.raises(RuntimeError, match="scale must be contiguous"):
+        situ_and_mul_quant(
+            out,
+            parent_scale[:, ::2],
+            x_contig,
+            beta=SITU_BETA,
+            linear_beta=SITU_LINEAR_BETA,
+            group_size=GROUP_SIZE,
+        )
+    assert torch.all(parent_scale == -1.0)
