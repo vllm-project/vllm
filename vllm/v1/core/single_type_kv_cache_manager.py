@@ -824,6 +824,7 @@ class SingleTypeKVCacheManager(ABC):
         request_id: str,
         processed_computed_tokens: int,
         num_prompt_tokens: int | None = None,
+        prefill_end: int | None = None,
     ) -> None:
         """Remove and free blocks no longer needed for attention computation.
 
@@ -839,9 +840,12 @@ class SingleTypeKVCacheManager(ABC):
             num_prompt_tokens: Optional prompt length for attention types (e.g.
                 R-SWA) that evict a middle gap rather than a head prefix. Ignored
                 by the default implementation.
+            prefill_end: Optional (re-)prefill end, as the scheduler splits
+                chunks against. Sliding window holds its decode-resume tail
+                only past it. Ignored by the default implementation.
 
         """
-        del num_prompt_tokens
+        del num_prompt_tokens, prefill_end
         # Remove the blocks that will be skipped during attention computation.
         num_skipped_tokens = self.get_num_skipped_tokens(processed_computed_tokens)
         if num_skipped_tokens <= 0:
@@ -1041,6 +1045,7 @@ class RSWAManager(FullAttentionManager):
         request_id: str,
         processed_computed_tokens: int,
         num_prompt_tokens: int | None = None,
+        prefill_end: int | None = None,
     ) -> None:
         """Free gap blocks that are no longer needed for attention.
 
@@ -1348,6 +1353,81 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         """
         return max(0, num_computed_tokens - self.num_retained_tokens)
 
+    def _decode_resume_tail(self, processed_tokens: int) -> tuple[int, int] | None:
+        """Blocks `[start, end)` a hit at the latest boundary within
+        `processed_tokens` needs, or `None` when there is nothing to hold
+        (dense retention, no caching, or no whole-block boundary yet).
+
+        Like `MambaManager`'s decode-resume state, this tail is held in decode
+        and cached on free so a next turn replaying the output can hit there.
+        """
+        step, rem = divmod(self.cache_hit_alignment_tokens, self.block_size)
+        if (
+            not self.enable_caching
+            or not self.prefix_cacheable(self.manager_config)
+            or self.retention_interval is None
+            or rem
+        ):
+            return None
+        # Same boundary and tail as `reachable_block_mask`.
+        end = processed_tokens // self.block_size // step * step
+        if end <= 0:
+            return None
+        params = self.manager_config.params
+        assert isinstance(params, SlidingWindowManager.Params)
+        need = cdiv(params.sliding_window - 1, self.block_size)
+        return max(0, end - need), end
+
+    def remove_skipped_blocks(
+        self,
+        request_id: str,
+        processed_computed_tokens: int,
+        num_prompt_tokens: int | None = None,
+        prefill_end: int | None = None,
+    ) -> None:
+        # Hold the decode-resume tail `cache_blocks_on_free` caches. Only once
+        # the (re-)prefill is done, and only while the row plus the one block a
+        # decode step may add stays within the admission cap.
+        if prefill_end is not None and processed_computed_tokens >= prefill_end:
+            tail = self._decode_resume_tail(processed_computed_tokens)
+            cap = self.max_admission_blocks_per_request
+            num_blocks = len(self.req_to_blocks.get(request_id, ()))
+            if tail is not None and (cap is None or num_blocks + 1 - tail[0] <= cap):
+                processed_computed_tokens = min(
+                    processed_computed_tokens,
+                    tail[0] * self.block_size + self.num_retained_tokens,
+                )
+        super().remove_skipped_blocks(
+            request_id, processed_computed_tokens, num_prompt_tokens
+        )
+
+    def cache_blocks_on_free(self, request: Request) -> None:
+        """Cache the held decode-resume tail so a next turn hits there."""
+        # Only within the blocks `cache_blocks` already cached:
+        # `num_computed_tokens` also counts external tokens whose async load
+        # may never have run (e.g. an abort while the load is in flight).
+        tail = self._decode_resume_tail(
+            min(
+                request.num_computed_tokens - request.num_in_flight_tokens,
+                self.num_cached_block.get(request.request_id, 0) * self.block_size,
+            )
+        )
+        if tail is None:
+            return
+        start, end = tail
+        blocks = self.req_to_blocks.get(request.request_id, [])
+        if any(block.is_null for block in blocks[start:end]):
+            return
+        self.block_pool.cache_full_blocks(
+            request=request,
+            blocks=blocks,
+            num_cached_blocks=start,
+            num_full_blocks=end,
+            block_size=self.block_size,
+            kv_cache_group_id=self.kv_cache_group_id,
+            block_mask=[block.block_hash is None for block in blocks[start:end]],
+        )
+
 
 class DFlashSlidingWindowManager(SlidingWindowManager):
     """Regular-attention sliding-window drafter KV read only near the end.
@@ -1449,6 +1529,11 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
     def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
         self._num_null_prefix_blocks.pop(request_id, None)
         return super().pop_blocks_for_free(request_id)
+
+    def _decode_resume_tail(self, processed_tokens: int) -> tuple[int, int] | None:
+        # A drafter hit reads blocks relative to the next request's end, not a
+        # fixed tail before the boundary (see `reachable_block_mask`).
+        return None
 
     def _num_unbacked_leading_blocks(self, num_tokens_main_model: int) -> int:
         # Draft steps read only from the tail below the target tokens.
@@ -1674,6 +1759,7 @@ class CircularBufferManager(SingleTypeKVCacheManager):
         request_id: str,
         processed_computed_tokens: int,
         num_prompt_tokens: int | None = None,
+        prefill_end: int | None = None,
     ) -> None:
         return
 
@@ -2146,6 +2232,7 @@ class MambaManager(SingleTypeKVCacheManager):
         request_id: str,
         processed_computed_tokens: int,
         num_prompt_tokens: int | None = None,
+        prefill_end: int | None = None,
     ) -> None:
         if self.keep_decode_resume_state and num_prompt_tokens is not None:
             resume_idx = self._decode_resume_block_idx(
@@ -2791,7 +2878,7 @@ class MambaManager(SingleTypeKVCacheManager):
         - block 1 (ends at 256) keeps the resumed state at 192;
         - block 2 (ends at 384) gets the checkpoint at 448.
         """
-        prefill_end = max(request.num_prompt_tokens, request.num_tokens - 1)
+        prefill_end = request.prefill_end
         if query_start + 1 >= prefill_end:
             # A decode row (or a one-token prompt tail, padded as one) exports
             # no checkpoint.

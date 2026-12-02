@@ -339,6 +339,12 @@ class Request:
         return len(self._all_token_ids)
 
     @property
+    def prefill_end(self) -> int:
+        """Token index the (re-)prefill ends at: `num_tokens - 1` extends it to
+        resumed requests replaying their output tokens."""
+        return max(self.num_prompt_tokens, self.num_tokens - 1)
+
+    @property
     def num_tokens_with_spec(self) -> int:
         return len(self._all_token_ids) + len(self.spec_token_ids)
 

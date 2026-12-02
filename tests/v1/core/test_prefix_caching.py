@@ -6774,6 +6774,132 @@ def test_mamba_sparse_retention_caches_decode_resume_state_on_free(lookahead):
     assert [len(blocks) for blocks in computed_blocks.blocks] == [6, 6]
 
 
+def _make_full_and_swa_manager(
+    scheduler_block_size: int, max_in_flight_tokens: int | None = None
+) -> KVCacheManager:
+    """Full attention + a 64-token sliding window, 16-token blocks, retention 0."""
+    return make_kv_cache_manager(
+        _make_hybrid_kv_cache_config(16, 200, ["full", "sliding_window_large"]),
+        max_model_len=1024,
+        scheduler_block_size=scheduler_block_size,
+        enable_caching=True,
+        hash_block_size=16,
+        retention_interval=0,
+        max_in_flight_tokens=max_in_flight_tokens,
+    )
+
+
+@pytest.mark.parametrize("scheduler_block_size", [16, 32])
+def test_swa_sparse_retention_next_turn_hits_through_previous_output(
+    scheduler_block_size: int,
+):
+    """Sparse retention caches the sliding-window tail of the latest boundary
+    crossed in decode once the request is freed, so the next turn replaying
+    prompt + output hits there rather than at the prompt's boundary."""
+    block_size = 16
+    manager = _make_full_and_swa_manager(scheduler_block_size)
+
+    prompt = list(range(100))
+    req0 = make_request(
+        "0", prompt, block_size, sha256, sampling_params=SamplingParams(max_tokens=200)
+    )
+    computed, num_computed, _ = manager.get_computed_blocks(req0)
+    assert manager.allocate_slots(req0, len(prompt), num_computed, computed)
+    req0.num_computed_tokens = len(prompt)
+    # Decode to 207 computed tokens: mid-block, where the window has already
+    # slid past the first block of the tail a hit at 192 needs.
+    for token in range(1000, 1107):
+        req0.append_output_token_ids(token)
+        assert manager.allocate_slots(req0, 1)
+        req0.num_computed_tokens += 1
+    req0.append_output_token_ids(1107)  # sampled, never computed
+    manager.free(req0)
+
+    req1 = make_request(
+        "1", [*req0.all_token_ids, *range(2000, 2020)], block_size, sha256
+    )
+    _, num_computed_tokens, _ = manager.get_computed_blocks(req1)
+    assert num_computed_tokens == 192
+
+
+def test_swa_sparse_retention_aborted_async_load_caches_no_unloaded_tail():
+    """A request aborted before its async KV load ran must not cache its
+    sliding-window tail on free: the external tokens count as computed before
+    the load, so a next turn would be served blocks never written."""
+    block_size = 16
+    manager = _make_full_and_swa_manager(16)
+    swa = manager.coordinator.single_type_managers[1]
+    prompt = list(range(200))
+
+    loading = make_request("loading", prompt, block_size, sha256)
+    computed, num_computed, _ = manager.get_computed_blocks(loading)
+    assert num_computed == 0
+    assert manager.allocate_slots(
+        loading,
+        0,
+        num_computed,
+        computed,
+        num_external_computed_tokens=192,
+        delay_cache_blocks=True,
+    )
+    loading.num_computed_tokens = 192
+    unloaded = {b.block_id for b in swa.req_to_blocks["loading"] if not b.is_null}
+    manager.free(loading)
+
+    # The same prompt computed locally, then a next turn on it.
+    local = make_request("local", prompt, block_size, sha256)
+    computed, num_computed, _ = manager.get_computed_blocks(local)
+    assert manager.allocate_slots(
+        local, len(prompt) - num_computed, num_computed, computed
+    )
+    local.num_computed_tokens = len(prompt)
+    local.append_output_token_ids(7)
+    manager.free(local)
+
+    req1 = make_request("1", [*prompt, *range(300, 340)], block_size, sha256)
+    computed, num_computed, _ = manager.get_computed_blocks(req1)
+    assert num_computed == 192
+    assert not {b.block_id for b in computed.blocks[1]} & unloaded
+
+
+@pytest.mark.parametrize("chunk", [1, 40, 64])
+def test_swa_sparse_retention_resumed_request_stays_within_admission_cap(
+    chunk: int,
+):
+    """A resumed request holds no decode-resume tail while it re-prefills its
+    output, and in decode only while the cap has room, so its real-held
+    sliding-window blocks stay within the admission cap."""
+    block_size = 16
+    manager = _make_full_and_swa_manager(32, max_in_flight_tokens=chunk)
+    swa = manager.coordinator.single_type_managers[1]
+    cap = swa.max_admission_blocks_per_request
+    assert cap is not None
+
+    request = make_request(
+        "resumed",
+        list(range(100)),
+        block_size,
+        sha256,
+        sampling_params=SamplingParams(max_tokens=400),
+    )
+
+    def step(num_new: int) -> None:
+        assert manager.allocate_slots(request, num_new)
+        held = swa.req_to_blocks[request.request_id]
+        assert sum(not block.is_null for block in held) <= cap
+        request.num_computed_tokens += num_new
+
+    # Preempted after 200 output tokens with nothing cached: replays them all.
+    for token in range(1000, 1200):
+        request.append_output_token_ids(token)
+    while request.num_computed_tokens < request.num_tokens - 1:
+        step(min(chunk, request.num_tokens - 1 - request.num_computed_tokens))
+    # Then decodes on, past several replay boundaries.
+    for token in range(1200, 1264):
+        step(1)
+        request.append_output_token_ids(token)
+
+
 @pytest.mark.parametrize("async_scheduling", [False, True])
 def test_mamba_decode_resume_skips_off_boundary_checkpoint_block(async_scheduling):
     """A resumed prefill over [0, 95) runs in one pass and exports its checkpoint

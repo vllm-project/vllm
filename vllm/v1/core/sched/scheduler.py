@@ -603,9 +603,8 @@ class Scheduler(SchedulerInterface):
             + num_new_local_computed_tokens
             + num_external_computed_tokens
         )
-        # Split only during prefill: `request.num_tokens - 1` extends this to
-        # resumed requests replaying their output tokens.
-        prefill_end = max(request.num_prompt_tokens, request.num_tokens - 1)
+        # Split only during prefill.
+        prefill_end = request.prefill_end
         if start >= prefill_end:
             return num_new_tokens
 
@@ -3690,6 +3689,7 @@ class Scheduler(SchedulerInterface):
                 0, request.num_computed_tokens - request.num_in_flight_tokens
             ),
             num_prompt_tokens=request.num_prompt_tokens,
+            prefill_end=request.prefill_end,
         )
 
         block_ids = self.kv_cache_manager.get_block_ids_for_computed_tokens(
@@ -3739,7 +3739,7 @@ class Scheduler(SchedulerInterface):
             num_local_computed_tokens=request.num_computed_tokens,
             num_tokens_main_model=full_num_tokens,
             apply_admission_cap=True,
-            prefill_end=max(request.num_prompt_tokens, request.num_tokens - 1),
+            prefill_end=request.prefill_end,
         )
 
     def _set_kv_fetch_stage(self, request: Request, stage: str | None) -> None:

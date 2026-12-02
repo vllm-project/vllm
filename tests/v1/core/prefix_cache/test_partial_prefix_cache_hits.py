@@ -1272,6 +1272,7 @@ def test_connector_finish_registers_partial_tail_before_cleanup():
         num_computed_tokens=12,
         num_in_flight_tokens=0,
         num_prompt_tokens=12,
+        prefill_end=12,
     )
 
     delay_free, kv_xfer_params = scheduler._connector_finished(request)
