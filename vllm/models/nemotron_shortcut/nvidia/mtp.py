@@ -56,7 +56,6 @@ from vllm.model_executor.models.utils import (
 )
 
 from .model import (
-    NemotronShortcutForCausalLM,
     NemotronShortcutMoEAttentionLayer,
     ShortcutMoEAttentionLayer,
     load_nemotron_shortcut_weights,
@@ -202,8 +201,6 @@ class NemotronShortcutMTP(
     """The draft head is trained on the target's input stream, so on image and
     video prompts the placeholder positions carry the target's vision
     embeddings, not the text embedding of the placeholder token."""
-
-    supported_all2all_backends = NemotronShortcutForCausalLM.supported_all2all_backends
 
     # The draft head consumes only the `mtp.*` subtree plus the shared embedding
     # and head; everything else in the checkpoint belongs to the target.

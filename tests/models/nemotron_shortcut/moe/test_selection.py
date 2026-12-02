@@ -29,10 +29,13 @@ from ..utils import make_config, save_checkpoint_config
 
 @pytest.mark.parametrize("quantization", [None, "modelopt_fp4"])
 @pytest.mark.parametrize("backend", ["auto", "flashinfer_nvlink_one_sided"])
-def test_model_communication_restriction(tmp_path, quantization, backend):
+@pytest.mark.parametrize(
+    "architecture", ["Nemotron4ForConditionalGeneration", "NemotronShortcutMTPModel"]
+)
+def test_model_communication_restriction(tmp_path, quantization, backend, architecture):
     """BF16 and NVFP4 experts need AG/RS; explicit choices are not rewritten."""
     save_checkpoint_config(tmp_path, make_config(), image_token_id=127)
-    overrides = {}
+    overrides = {"architectures": [architecture]}
     if quantization is not None:
         overrides["quantization_config"] = {
             "quant_method": "modelopt",

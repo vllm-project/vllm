@@ -1038,8 +1038,6 @@ class NemotronShortcutMultiModalProjector(Mistral3MultiModalProjector):
 class NemotronShortcutForConditionalGeneration(
     nn.Module, SupportsMultiModal, SupportsPP, IsHybrid, SdsaKVCacheGrouping
 ):
-    supported_all2all_backends = NemotronShortcutForCausalLM.supported_all2all_backends
-
     packed_modules_mapping = {
         "qkv_proj": ["q_proj", "k_proj", "v_proj"],
         "gate_up_proj": ["gate_proj", "up_proj"],

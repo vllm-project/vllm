@@ -15,6 +15,7 @@ steps:
   - vllm/envs.py
   - vllm/logger.py
   - vllm/logging_utils/
+  - vllm/model_executor/models/config.py
   - vllm/platforms/
   - vllm/sequence.py
   - vllm/triton_utils/

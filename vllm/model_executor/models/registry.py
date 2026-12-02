@@ -1012,7 +1012,6 @@ class _ModelInfo:
     supports_pp: bool
     supports_lora: bool
     supports_hc_sp: bool
-    supported_all2all_backends: tuple[str, ...] | None
     has_inner_state: bool
     is_attention_free: bool
     is_hybrid: bool
@@ -1049,9 +1048,6 @@ class _ModelInfo:
             supports_pp=supports_pp(model),
             supports_lora=supports_lora(model),
             supports_hc_sp=supports_hc_sp(model),
-            supported_all2all_backends=getattr(
-                model, "supported_all2all_backends", None
-            ),
             has_inner_state=has_inner_state(model),
             is_attention_free=is_attention_free(model),
             is_hybrid=is_hybrid(model),

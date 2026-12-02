@@ -336,8 +336,8 @@ class ParallelConfig:
     - "auto": "flashinfer_nvlink_one_sided" for expert parallelism without
       elastic EP, with any data-parallel size on GB200/GB300/VR200 or on a
       single HGX B200/B300 node launched by vLLM (any parallel layout), for
-      BF16/FP16, ModelOpt NVFP4 or 128x128 block FP8 models that support it,
-      without LoRA or a MoE-EP backend; "allgather_reducescatter" otherwise
+      BF16/FP16, ModelOpt NVFP4 or 128x128 block FP8 models without LoRA or a
+      MoE-EP backend; "allgather_reducescatter" otherwise
 
     - "allgather_reducescatter": All2all based on allgather and reducescatter
     - "alltoall_batched": All2all based on all_to_all_single, routing each

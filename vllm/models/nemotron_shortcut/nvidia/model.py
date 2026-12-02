@@ -738,9 +738,6 @@ class NemotronShortcutTextModel(nn.Module):
 
 
 class NemotronShortcutForCausalLM(nn.Module, SupportsPP, IsHybrid, SdsaKVCacheGrouping):
-    # Every EP rank must see every token, including with quantized experts.
-    supported_all2all_backends = ("allgather_reducescatter",)
-
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_prefix={
             "model.language_model.mtp.": None,  # consumed by NemotronShortcutMTP
