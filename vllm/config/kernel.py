@@ -323,6 +323,24 @@ LinearBackend = Literal[
 
 RDNAHybridW4A16PrefillDequantMode = Literal["enable", "disable"]
 
+GemmCommFusion = Literal["auto", "off", "rs", "ar", "rs_ar"]
+
+
+def gemm_comm_fusion_enabled(
+    mode: GemmCommFusion, *, all_reduce: bool, model_default: bool
+) -> bool:
+    """Whether `KernelConfig.gemm_comm_fusion` asks for the fused GEMM +
+    all-reduce (`all_reduce=True`) or GEMM + reduce-scatter on this worker.
+
+    `"auto"` returns `model_default`, the model's own stock choice; every other
+    value decides for all models alike.
+    """
+    if mode == "auto":
+        return model_default
+    if mode == "off":
+        return False
+    return ("ar" if all_reduce else "rs") in mode.split("_")
+
 
 @config
 class AmdKernelsConfig:
@@ -605,6 +623,31 @@ class KernelConfig:
       the budget
     """
 
+    gemm_comm_fusion: GemmCommFusion = "auto"
+    """Fuse a row-parallel projection with its tensor-parallel reduction into
+    the SM100 CuTe-DSL GEMM-RS/AR kernel
+    (`model_executor/kernels/linear/cute_dsl/gemm_rs_ar.py`). The fused kernel
+    reduces over NVLink multicast, so every TP rank must share one NVLink
+    domain; a worker that cannot run it (not SM100-family, not BF16, TP outside
+    2-16, no multicast) keeps the unfused path. Kimi K3 binds the kernel through
+    this field (attention o_proj, MLP / shared-expert down_proj); DeepSeek-V4.1
+    (`wo_b`) and MiniMax-M3 still bind GEMM-RS only from `VLLM_ENABLE_GEMM_RS`.
+    Available options:
+
+    - "auto": each model's stock choice. Kimi K3 binds GEMM-AR on its plain-TP
+      layout, and GEMM-RS under sequence parallelism only with
+      `VLLM_ENABLE_GEMM_RS=1` or with the Kimi K3 `sm107_specialized` prefill
+      backend
+    - "off": never fuse
+    - "rs": GEMM + reduce-scatter on sequence-parallel layouts only
+    - "ar": GEMM + all-reduce on plain-TP layouts only
+    - "rs_ar": both; the worker's layout picks one
+
+    The reduce-scatter sums the ranks' BF16 partials in FP32 in a fixed rank
+    order, so results can differ from the unfused NCCL reduction in summation
+    order only.
+    """
+
     b12x_moe_uncompressed_scales: bool = False
     """Decode `csf`-compressed NVFP4 MoE block scales at load. By default the
     B12X MoE backend keeps them compressed on the GPU and expands the routed
@@ -634,6 +677,13 @@ class KernelConfig:
     @field_validator("sparse_indexer_topk_backend", mode="before")
     @classmethod
     def _normalize_sparse_indexer_topk_backend(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return value.lower().replace("-", "_")
+        return value
+
+    @field_validator("gemm_comm_fusion", mode="before")
+    @classmethod
+    def _normalize_gemm_comm_fusion(cls, value: Any) -> Any:
         if isinstance(value, str):
             return value.lower().replace("-", "_")
         return value

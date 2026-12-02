@@ -114,6 +114,7 @@ def unsupported(vllm_config) -> str | None:
 
     from vllm import envs
     from vllm.config import CompilationMode, CUDAGraphMode
+    from vllm.config.kernel import gemm_comm_fusion_enabled
     from vllm.platforms import current_platform
 
     parallel, spec = vllm_config.parallel_config, vllm_config.speculative_config
@@ -165,7 +166,13 @@ def unsupported(vllm_config) -> str | None:
         # The hybrid step all-reduces o_proj's full-row partial; the fused GEMM +
         # reduce-scatter o_proj returns a row shard instead.
         (
-            ep and not tp1 and envs.VLLM_ENABLE_GEMM_RS,
+            ep
+            and not tp1
+            and gemm_comm_fusion_enabled(
+                vllm_config.kernel_config.gemm_comm_fusion,
+                all_reduce=False,
+                model_default=envs.VLLM_ENABLE_GEMM_RS,
+            ),
             "expert parallelism with TP > 1 under the GEMM + reduce-scatter o_proj",
         ),
         (

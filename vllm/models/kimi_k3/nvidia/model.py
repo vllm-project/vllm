@@ -11,6 +11,7 @@ from torch import nn
 
 import vllm.envs as envs
 from vllm.config import ParallelConfig, VllmConfig
+from vllm.config.kernel import gemm_comm_fusion_enabled
 from vllm.distributed import (
     get_ep_group,
     get_pp_group,
@@ -200,16 +201,46 @@ def can_shard_sequence_parallel_shared_expert(vllm_config: VllmConfig) -> bool:
     )
 
 
+def _selects_sm107_specialized_prefill(vllm_config: VllmConfig) -> bool:
+    """Whether this deployment selects the Kimi K3 `sm107_specialized` prefill
+    backend (`--additional-config '{"prefill_backend": "sm107_specialized"}'`)
+    without a specialized decode on the same instance."""
+    extra = vllm_config.additional_config
+    if not isinstance(extra, dict) or vllm_config.kernel_config.monokernel:
+        return False
+    return extra.get("prefill_backend") == "sm107_specialized" and extra.get(
+        "decode_backend", "auto"
+    ) in (None, "auto")
+
+
+def gemm_rs_ar_model_default(vllm_config: VllmConfig, all_reduce: bool) -> bool:
+    """Kimi K3's choice for `kernel_config.gemm_comm_fusion="auto"`.
+
+    GEMM-AR is the stock default on the plain-TP layout. GEMM-RS (sequence
+    parallelism) is opt-in through `VLLM_ENABLE_GEMM_RS`, and the
+    `sm107_specialized` prefill backend turns it on: on the 40-layer TP4 SP
+    prefill step it replaced the separate GEMM + NCCL ring reduce-scatter at
+    -4.4 % (17.4K tokens) and -3.5 % (8.2K tokens). A specialized decode
+    instance keeps the unfused reduce-scatter its SP step reproduces.
+    """
+    if all_reduce:
+        return True
+    return envs.VLLM_ENABLE_GEMM_RS or _selects_sm107_specialized_prefill(vllm_config)
+
+
 def maybe_init_gemm_rs_ar(vllm_config: VllmConfig, use_sequence_parallel: bool) -> bool:
-    # Both feature flags may be enabled; the worker's static SP topology binds
-    # its singleton to exactly one mode.
+    # The worker's static SP topology binds the singleton to exactly one mode:
+    # GEMM-RS under sequence parallelism, GEMM-AR otherwise.
     all_reduce = not use_sequence_parallel
     mode = "GEMM-AR" if all_reduce else "GEMM-RS"
-    enabled = envs.VLLM_KIMI_K3_GEMM_AR if all_reduce else envs.VLLM_ENABLE_GEMM_RS
-    if not enabled:
+    if not gemm_comm_fusion_enabled(
+        vllm_config.kernel_config.gemm_comm_fusion,
+        all_reduce=all_reduce,
+        model_default=gemm_rs_ar_model_default(vllm_config, all_reduce),
+    ):
         return False
 
-    # The kernel module pulls in cute_dsl, so import it only once the flag
+    # The kernel module pulls in cute_dsl, so import it only once the config
     # asks for it.
     from vllm.model_executor.kernels.linear.cute_dsl.gemm_rs_ar import (
         maybe_init_gemm_rs_ar as maybe_init_shared_gemm_rs_ar,
@@ -220,8 +251,10 @@ def maybe_init_gemm_rs_ar(vllm_config: VllmConfig, use_sequence_parallel: bool) 
         vllm_config, N=config.hidden_size, all_reduce=all_reduce
     ):
         return False
-    flag = "VLLM_KIMI_K3_GEMM_AR" if all_reduce else "VLLM_ENABLE_GEMM_RS"
-    logger.info_once("To disable %s, set %s=0.", mode, flag)
+    logger.info_once(
+        "To disable %s, set --kernel-config '{\"gemm_comm_fusion\": \"off\"}'.",
+        mode,
+    )
     return True
 
 
