@@ -1446,7 +1446,9 @@ def test_ple_pool_checkpoint_shards_and_cuda_graph(
     )
 
 
-@pytest.mark.skipif(not current_platform.is_cuda(), reason="host staging is CUDA-only")
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="host staging needs a GPU"
+)
 @pytest.mark.parametrize(
     "source,fmt",
     [
@@ -3387,7 +3389,7 @@ def test_amd_disk_offload_matches_resident_table_under_graph_replay(
     monkeypatch.setattr(gpu_sync_debug, "_SYNC_CHECK_MODE", "error")
     monkeypatch.setattr(gpu_sync_debug, "_sync_check_enabled", False)
     gpu_sync_debug.enable_gpu_sync_check()
-    stage = with_gpu_sync_check(stage_checkpoint_rows)
+    stage = with_gpu_sync_check(stage_host_rows)
 
     def read_staged_rows() -> torch.Tensor:
         rows = disk(input_ids, query_start_loc, ngram_context)

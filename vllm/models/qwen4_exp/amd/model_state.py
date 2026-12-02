@@ -15,7 +15,7 @@ from vllm.v1.worker.gpu.states import RequestState
 
 from ..nvidia.ngram_embedding import (
     Qwen4ExpPLEDiskOffloadEmbedding,
-    stage_checkpoint_rows,
+    stage_host_rows,
 )
 from .ple_layer import Qwen4ExpNGramEmbedding
 
@@ -117,7 +117,7 @@ class Qwen4ExpModelState(MambaHybridModelState):
             ngram_context=self._prepare_ngram_context(input_batch, req_states),
         )
         if self.disk_offload_modules:
-            stage_checkpoint_rows(
+            stage_host_rows(
                 self.disk_offload_modules,
                 input_batch.input_ids,
                 query_start_loc,
