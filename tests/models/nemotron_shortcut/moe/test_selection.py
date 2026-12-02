@@ -35,7 +35,7 @@ from ..utils import make_config, save_checkpoint_config
     "architecture", ["Nemotron4ForConditionalGeneration", "NemotronShortcutMTPModel"]
 )
 def test_model_communication_restriction(tmp_path, quantization, backend, architecture):
-    """BF16 and NVFP4 experts use AG/RS for automatic and explicit backends."""
+    """BF16 and NVFP4 default to AG/RS without rewriting explicit choices."""
     save_checkpoint_config(tmp_path, make_config(), image_token_id=127)
     overrides = {"architectures": [architecture]}
     if quantization is not None:
@@ -60,7 +60,8 @@ def test_model_communication_restriction(tmp_path, quantization, backend, archit
         ),
     )
     assert config.model_config.quantization == quantization
-    assert config.parallel_config.all2all_backend == "allgather_reducescatter"
+    expected = "allgather_reducescatter" if backend == "auto" else backend
+    assert config.parallel_config.all2all_backend == expected
 
 
 def _moe_config(**overrides) -> NemotronShortcutMoEConfig:
