@@ -824,6 +824,9 @@ class EngineArgs:
     mamba_backend: MambaBackendEnum = MambaBackendEnum.TRITON
     mamba_ssu_algorithm: MambaSSUAlgorithm | None = None
     mamba_prefill_backend: MambaBackendEnum = MambaConfig.prefill_backend
+    gdp_prefill_backend: Literal["auto", "cudnn", "cake"] = (
+        MambaConfig.gdp_prefill_backend
+    )
     enable_mamba_cache_stochastic_rounding: bool = (
         MambaConfig.enable_stochastic_rounding
     )
@@ -1131,6 +1134,9 @@ class EngineArgs:
         )
         mamba_group.add_argument(
             "--mamba-prefill-backend", **mamba_kwargs["prefill_backend"]
+        )
+        mamba_group.add_argument(
+            "--gdp-prefill-backend", **mamba_kwargs["gdp_prefill_backend"]
         )
         mamba_group.add_argument(
             "--enable-mamba-cache-stochastic-rounding",
@@ -2840,6 +2846,7 @@ class EngineArgs:
             ]
         else:
             mamba_config.prefill_backend = self.mamba_prefill_backend
+        mamba_config.gdp_prefill_backend = self.gdp_prefill_backend
         if self.enable_mamba_cache_stochastic_rounding:
             mamba_config.enable_stochastic_rounding = (
                 self.enable_mamba_cache_stochastic_rounding

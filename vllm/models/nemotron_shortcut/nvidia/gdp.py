@@ -10,6 +10,7 @@ GDP kernels: `gdp_prefill.chunk_gated_delta_product` for prefill and
 
 import functools
 import importlib
+from typing import Literal
 
 import torch
 from torch import nn
@@ -120,11 +121,13 @@ def gdp_prefill(
     initial_state: torch.Tensor,
     cu_seqlens: torch.Tensor,
     out: torch.Tensor | None = None,
+    backend: Literal["auto", "cudnn", "cake"] = "auto",
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Chunked GDP prefill over packed sequences: the outputs and each
     sequence's final state. `key`, `value` and `beta` hold each token's
     Householder steps on dim 1 ([tokens, steps, heads, ...]); q/k are already
-    L2-normalized; `decay` is the log-space decay."""
+    L2-normalized; `decay` is the log-space decay. `backend` is FlashInfer's
+    (`--gdp-prefill-backend`)."""
     from flashinfer.gdp_prefill import chunk_gated_delta_product
 
     # FlashInfer takes a token's steps as consecutive sub-token rows and the
@@ -141,6 +144,7 @@ def gdp_prefill(
         cu_seqlens=cu_seqlens,
         use_qk_l2norm_in_kernel=False,
         output=out,
+        backend=backend,
     )
 
 
@@ -330,6 +334,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         compilation_config.static_forward_context[prefix] = self
         self.kv_cache = (torch.tensor([]), torch.tensor([]))
         self.num_spec = vllm_config.num_speculative_tokens
+        self.prefill_backend = vllm_config.mamba_config.gdp_prefill_backend
 
     @property
     def mamba_type(self) -> MambaAttentionBackendEnum:
@@ -716,6 +721,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
                 initial_state,
                 query_start_loc,
                 out,
+                backend=self.prefill_backend,
             )
             ssm_state[state_indices] = last_state.to(ssm_state.dtype)
             return core_out

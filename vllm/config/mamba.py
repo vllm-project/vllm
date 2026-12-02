@@ -61,6 +61,12 @@ class MambaConfig:
     FlashInfer's fused SSD scan (SM100/SM103 only); prefills that store Mamba
     checkpoints always use "triton"."""
 
+    gdp_prefill_backend: Literal["auto", "cudnn", "cake"] = "auto"
+    """FlashInfer backend of the Gated DeltaProduct (GDP) prefill
+    (`chunk_gated_delta_product`). "auto" lets FlashInfer choose (currently
+    cuDNN); "cake" runs FlashInfer's Cake kernels, on SM90 and, for 3
+    Householder steps per token, on SM100/SM103 (FlashInfer newer than 0.7.6)."""
+
     @field_validator("backend", "prefill_backend", mode="before")
     @classmethod
     def validate_backend_before(cls, value: Any) -> Any:
