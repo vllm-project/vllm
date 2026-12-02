@@ -95,6 +95,8 @@ class FileMapper:
         if config.canonical_layout:
             assert config.kv_cache_layout is not None
             canonical_format = canonical_format_id(config.kv_cache_layout)
+            if config.mamba2_format is not None:
+                canonical_format += "/" + config.mamba2_format
         return cls(
             root_dir=root_dir,
             model_name=config.model.name,

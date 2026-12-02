@@ -655,6 +655,7 @@ steps:
   num_devices: 2
   commands:
     - pytest -v -s tests/distributed/test_context_parallel.py
+    - pytest -v -s tests/v1/kv_connector/unit/test_offloading_connector.py::test_mamba2_canonical_fs_cross_tp
     - pytest -v -s tests/distributed/test_dcp_direct_a2a_lse_reduce.py -k direct_a2a_matches_reference
     - pytest -v -s tests/v1/attention/test_shardq.py
     - pytest -v -s tests/distributed/test_dcp_a2a.py -k v_up_proj
