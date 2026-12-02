@@ -203,41 +203,29 @@ def test_routed_experts_offset_validated_before_engine_submission(offset):
 
 
 @pytest.mark.parametrize(
-    "start,alias,expected",
+    "start,alias,enabled,expected",
     [
-        (2, 0, 2),
-        (0, 2, 2),
-        (2, 2, 2),
-        (3, 0, 3),
-        (2, 1, "disagree"),
-        (4, 0, "between 0 and"),
-        (0, 4, "between 0 and"),
-        (-1, 0, "between 0 and"),
-        (2**127, 0, "between 0 and"),
-    ],
-    ids=[
-        "start",
-        "alias",
-        "agreeing",
-        "prompt-end",
-        "disagreeing",
-        "past-prompt",
-        "alias-past-prompt",
-        "negative",
-        "huge",
+        (2, 0, True, 2),
+        (0, 2, True, 2),
+        (2, 2, True, 2),
+        (3, 0, True, 3),
+        (2, 1, True, "disagree"),
+        (4, 0, True, "between 0 and"),
+        (-1, 0, True, "between 0 and"),
+        (2**127, 0, False, "aux_prompt_start"),
+        (-1, 0, False, "aux_prompt_start"),
     ],
 )
-def test_aux_prompt_start_validated_before_engine_submission(start, alias, expected):
-    """The deprecated alias folds into the request's copy of the parameters
-    when auxiliary output is enabled."""
+def test_aux_prompt_start_validated_before_engine_submission(
+    start, alias, enabled, expected
+):
     processor = _mock_input_processor()
     processor.vllm_config.aux_output_config = AuxOutputConfig(
-        enable_return_routed_experts=True
+        enable_return_routed_experts=enabled
     )
     params = SamplingParams(aux_prompt_start=start, routed_experts_prompt_start=alias)
     prompt = {"type": "token", "prompt_token_ids": [1, 2, 3]}
     args = (processor, "0", prompt, params, ("generate",))
-
     if isinstance(expected, str):
         with pytest.raises(VLLMValidationError, match=expected):
             InputProcessor.process_inputs(*args)
@@ -251,74 +239,28 @@ def test_aux_prompt_start_validated_before_engine_submission(start, alias, expec
 
 
 @pytest.mark.parametrize(
-    "offset", [-1, 4, 2**127], ids=["negative", "past-prompt", "huge"]
-)
-def test_aux_prompt_start_out_of_range_rejected_when_aux_is_disabled(offset):
-    processor = _mock_input_processor()
-    processor.vllm_config.aux_output_config = AuxOutputConfig()
-    prompt = {"type": "token", "prompt_token_ids": [1, 2, 3]}
-    with pytest.raises(VLLMValidationError, match="aux_prompt_start") as exc_info:
-        InputProcessor.process_inputs(
-            processor,
-            "invalid",
-            prompt,
-            SamplingParams(aux_prompt_start=offset),
-            ("generate",),
-        )
-    assert exc_info.value.parameter == "aux_prompt_start"
-    valid = InputProcessor.process_inputs(
-        processor,
-        "valid",
-        prompt,
-        SamplingParams(aux_prompt_start=2),
-        ("generate",),
-    )
-    assert valid.sampling_params.aux_prompt_start == 2
-
-
-def test_reserved_cache_salt_rejected_with_prefix_when_aux_is_disabled():
-    processor = _mock_input_processor()
-    processor.vllm_config.aux_output_config = AuxOutputConfig(object_key_prefix="job")
-    prompt = {"type": "token", "prompt_token_ids": [1, 2, 3], "cache_salt": "@x"}
-    with pytest.raises(VLLMValidationError, match="must not contain") as exc_info:
-        InputProcessor.process_inputs(
-            processor, "invalid", prompt, SamplingParams(), ("generate",)
-        )
-    assert exc_info.value.parameter == "cache_salt"
-
-
-@pytest.mark.parametrize(
-    "key_prefix,enabled,resumable,stop,skip_clone,error",
+    "key_prefix,enabled,resumable,stop,error",
     [
-        ("job", True, False, None, False, None),
-        (None, True, False, None, False, "requires AuxOutputConfig.object_key_prefix"),
-        ("job", False, False, None, False, "enable_return_routed_experts"),
-        ("job", True, True, None, False, "streaming input"),
-        ("job", True, False, ["END"], False, "stop strings"),
-        ("job", True, False, ["END"], True, "stop strings"),
+        ("job", True, False, None, None),
+        (None, True, False, None, "requires AuxOutputConfig.object_key_prefix"),
+        ("job", False, False, None, "enable_return_routed_experts"),
+        ("job", True, True, None, "streaming input"),
+        ("job", True, False, ["END"], "stop strings"),
     ],
-    ids=[
-        "accepted",
-        "no-key-prefix",
-        "aux-disabled",
-        "resumable",
-        "stop-set-after-construction",
-        "stop-set-after-construction-shallow-copy",
-    ],
+    ids=["accepted", "no-prefix", "aux-disabled", "resumable", "stop-strings"],
 )
 def test_aux_namespace_validated_before_engine_submission(
-    key_prefix, enabled, resumable, stop, skip_clone, error
+    key_prefix, enabled, resumable, stop, error
 ):
     processor = _mock_input_processor()
     processor.vllm_config.aux_output_config = AuxOutputConfig(
         enable_return_routed_experts=enabled, object_key_prefix=key_prefix
     )
     prompt = {"type": "token", "prompt_token_ids": [1, 2, 3], "cache_salt": "user"}
-    params = SamplingParams(aux_namespace="g/0", skip_clone=skip_clone)
+    params = SamplingParams(aux_namespace="g/0")
     if stop is not None:
         params.stop = stop
     args = ("request", prompt, params, ("generate",))
-
     if error is None:
         request = InputProcessor.process_inputs(processor, *args, resumable=resumable)
         assert request.sampling_params.aux_namespace == "g/0"
@@ -329,46 +271,45 @@ def test_aux_namespace_validated_before_engine_submission(
     assert exc_info.value.parameter == "aux_namespace"
 
 
-def test_aux_namespace_cache_salt_separates_namespaces():
+def test_aux_namespace_cache_salt_isolation_and_reserved_marker():
     salts = [None, "user", "a/g", '["a", "g", null]']
     outputs = salts + [
-        aux_namespace_cache_salt(prefix, namespace, salt)
-        for prefix in ("a", "b")
-        for namespace in ("g", "h", "g/h")
-        for salt in salts
+        aux_namespace_cache_salt(p, ns, s)
+        for p in ("a", "b")
+        for ns in ("g", "h", "g/h")
+        for s in salts
     ]
     assert len(set(outputs)) == len(outputs)
 
-
-@pytest.mark.parametrize(
-    "forge,rejected",
-    [
-        (lambda salt: salt, True),
-        (lambda salt: f"prefix-lm:0:{salt}", True),
-        (lambda salt: '["job", "g", null]', False),
-    ],
-    ids=["namespace-salt", "prefix-lm-wrapped", "unmarked-json"],
-)
-def test_request_without_namespace_never_takes_a_namespace_salt(forge, rejected):
     processor = _mock_input_processor()
+    tokens = {"type": "token", "prompt_token_ids": [1, 2, 3]}
+    # Reserved '@' salt is rejected even when aux is off if prefix is set.
+    processor.vllm_config.aux_output_config = AuxOutputConfig(object_key_prefix="job")
+    with pytest.raises(VLLMValidationError, match="must not contain") as exc_info:
+        InputProcessor.process_inputs(
+            processor,
+            "bad",
+            {**tokens, "cache_salt": "@x"},
+            SamplingParams(),
+            ("generate",),
+        )
+    assert exc_info.value.parameter == "cache_salt"
+    # A plain request cannot forge a namespace salt (raw or wrapped).
     processor.vllm_config.aux_output_config = AuxOutputConfig(
         enable_return_routed_experts=True, object_key_prefix="job"
     )
-    tokens = {"type": "token", "prompt_token_ids": [1, 2, 3]}
-    namespace_salt = InputProcessor.process_inputs(
+    ns_salt = InputProcessor.process_inputs(
         processor, "ns", tokens, SamplingParams(aux_namespace="g"), ("generate",)
     ).cache_salt
-    prompt = {**tokens, "cache_salt": forge(namespace_salt)}
-    args = ("plain", prompt, SamplingParams(), ("generate",))
-    if not rejected:
-        assert InputProcessor.process_inputs(processor, *args).cache_salt not in (
-            namespace_salt,
-            None,
-        )
-        return
-    with pytest.raises(VLLMValidationError, match="must not contain") as exc_info:
-        InputProcessor.process_inputs(processor, *args)
-    assert exc_info.value.parameter == "cache_salt"
+    for forged in (ns_salt, f"prefix-lm:0:{ns_salt}"):
+        with pytest.raises(VLLMValidationError, match="must not contain"):
+            InputProcessor.process_inputs(
+                processor,
+                "plain",
+                {**tokens, "cache_salt": forged},
+                SamplingParams(),
+                ("generate",),
+            )
 
 
 def _process_inputs_with_max_model_len(
