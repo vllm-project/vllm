@@ -6,7 +6,7 @@ from typing import Any, cast
 import torch
 
 from vllm.logger import init_logger
-from vllm.model_executor.layers.mamba.abstract import MambaBase
+from vllm.model_executor.layers.mamba.abstract import MambaBase, TwoSlotStateCopy
 from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateCopyFuncs,
     MambaStateCopyFuncsByType,
@@ -405,10 +405,11 @@ def postprocess_mamba_fused_kernel(
     # PRECOMPUTED_NEW_COMPUTED: when True, num_computed_tokens_ptr already holds
     # the post-step new_num_computed value (V2 supplies the advanced count).
     PRECOMPUTED_NEW_COMPUTED: tl.constexpr = False,
-    # ReplaySSM trackers migrate temporal state through their ring materializer.
-    # Skip the generic temporal copy in that case so it cannot overwrite the
-    # ReplaySSM-owned transition; canonical convolution state still needs the
-    # generic snapshot at the same block boundary.
+    # ReplaySSM trackers migrate temporal state through their ring materializer,
+    # and two-slot layers through their `TwoSlotStateCopy`. Skip the generic
+    # temporal copy for them so it cannot overwrite the layer-owned
+    # transition; canonical convolution state still needs the generic snapshot
+    # at the same block boundary.
     SKIP_TEMPORAL_STATE_COPY: tl.constexpr = False,
     # TEMPORAL_TILES: when > 1, the temporal copy body is partitioned across
     # TEMPORAL_TILES CTAs along the u64 inner range. Callers must launch a
@@ -478,7 +479,7 @@ def postprocess_mamba_fused_kernel(
     if SKIP_TEMPORAL_STATE_COPY:
         # The flattened metadata interleaves convolution and temporal states.
         # state_conv_widths doubles as the state-kind tag: a positive width is
-        # canonical convolution state, while zero marks ReplaySSM-owned temporal
+        # canonical convolution state, while zero marks layer-owned temporal
         # state and must bypass _copy_mamba_state_block.
         conv_width = tl.load(state_conv_widths_ptr + state_idx)
         if conv_width == 0:
@@ -587,6 +588,10 @@ def precopy_mamba_align_fused_kernel(
     # TEMPORAL_TILES: see postprocess_mamba_fused_kernel. Default 1 preserves
     # the 2D-grid contract; > 1 requires a 3D grid.
     TEMPORAL_TILES: tl.constexpr = 1,
+    # Two-slot layers move their temporal state through their
+    # `TwoSlotStateCopy` (see postprocess_mamba_fused_kernel). ReplaySSM
+    # layers leave it off: this copy moves their rings and ring trackers.
+    SKIP_TEMPORAL_STATE_COPY: tl.constexpr = False,
 ):
     """Pre-copy mamba state across block boundaries.
 
@@ -621,6 +626,10 @@ def precopy_mamba_align_fused_kernel(
     if src_col < 0 or src_col == dst_col:
         return
 
+    if SKIP_TEMPORAL_STATE_COPY:
+        conv_width = tl.load(state_conv_widths_ptr + state_idx)
+        if conv_width == 0:
+            return
     token_bias = tl.load(token_bias_ptr + req_idx)
     if ZERO_TEMPORAL_TOKEN_BIAS:
         conv_width = tl.load(state_conv_widths_ptr + state_idx)
@@ -787,6 +796,8 @@ class MambaSpecDecodeGPUContext:
     # Persistent all-layer ReplaySSM descriptors, populated with the cache
     # addresses on first real forward. None without ReplaySSM trackers.
     replayssm: ReplaySSMModelContext | None = None
+    # Copies of two-slot layers' temporal states. None without such layers.
+    two_slot_state_copy: TwoSlotStateCopy | None = None
 
     @classmethod
     def create(
@@ -942,6 +953,8 @@ class MambaSpecDecodeGPUContext:
         )
         replayssm_groups: list[tuple[list[Any], MambaSpec, torch.Tensor]] = []
         has_baseline_layer = False
+        two_slot_layers: list[tuple[MambaBase, int]] = []
+        has_other_temporal_state = False
         for group_local_idx, mamba_group_id in enumerate(self.mamba_group_ids):
             kv_cache_group = kv_cache_config.kv_cache_groups[mamba_group_id]
             mixers: list[Any] = []
@@ -964,6 +977,12 @@ class MambaSpecDecodeGPUContext:
                             "ReplaySSM trackers require six bound Mamba2 states"
                         )
                     mixers.append(attention)
+                two_slot = (
+                    isinstance(attention, MambaBase)
+                    and attention.use_two_slot_spec_state
+                )
+                if two_slot:
+                    two_slot_layers.append((attention, group_local_idx))
                 if len(kv_caches) < len(state_copy_funcs):
                     raise ValueError(
                         f"Expected at least {len(state_copy_funcs)} Mamba state "
@@ -1019,6 +1038,7 @@ class MambaSpecDecodeGPUContext:
                         # state tensor is as_strided with padded page strides
                         # (state_block_stride would be the page size, too big).
                         self.state_conv_widths[idx] = 0
+                        has_other_temporal_state |= not two_slot
                         self.state_inner_sizes[idx] = (
                             state[0].numel() if state.dim() > 1 else 1
                         )
@@ -1062,6 +1082,10 @@ class MambaSpecDecodeGPUContext:
             raise ValueError(
                 "mixed ReplaySSM tracker and baseline Mamba layers are unsupported"
             )
+        if two_slot_layers and has_other_temporal_state:
+            raise ValueError(
+                "mixed two-slot and other temporal Mamba states are unsupported"
+            )
 
         # Cache per-group block-table base addresses and per-request stride.
         # `block_tables[i]` is the persistent 2D int32 block-table tensor for
@@ -1088,6 +1112,10 @@ class MambaSpecDecodeGPUContext:
                 materialize_prefixes=is_mamba_prefix_caching_group(
                     kv_cache_config.kv_cache_groups[self.mamba_group_ids[0]]
                 ),
+            )
+        if two_slot_layers:
+            self.two_slot_state_copy = two_slot_layers[0][0].make_two_slot_state_copy(
+                two_slot_layers, block_tables, self.block_size
             )
 
         self.is_initialized = True
@@ -1174,7 +1202,12 @@ class MambaSpecDecodeGPUContext:
             HAS_IDX_MAPPING=idx_mapping is not None,
             ZERO_TEMPORAL_TOKEN_BIAS=self.replayssm is not None,
             TEMPORAL_TILES=_TEMPORAL_TILES,
+            SKIP_TEMPORAL_STATE_COPY=self.two_slot_state_copy is not None,
         )
+        if self.two_slot_state_copy is not None:
+            self.two_slot_state_copy.precopy(
+                num_reqs, state_idx_gpu, src_col_gpu, token_bias_gpu, idx_mapping
+            )
 
     def run_fused_postprocess_align(
         self,
@@ -1228,6 +1261,15 @@ class MambaSpecDecodeGPUContext:
             CONV_STATE_DIM_FIRST=is_conv_state_dim_first(),
             HAS_IDX_MAPPING=True,
             PRECOMPUTED_NEW_COMPUTED=True,
-            SKIP_TEMPORAL_STATE_COPY=self.replayssm is not None,
+            SKIP_TEMPORAL_STATE_COPY=self.replayssm is not None
+            or self.two_slot_state_copy is not None,
             TEMPORAL_TILES=_TEMPORAL_TILES,
         )
+        if self.two_slot_state_copy is not None:
+            self.two_slot_state_copy.postprocess(
+                num_reqs,
+                accepted_snapshot,
+                state_idx_gpu,
+                new_num_computed_tokens_gpu,
+                idx_mapping,
+            )

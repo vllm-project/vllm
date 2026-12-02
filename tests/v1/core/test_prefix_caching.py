@@ -5868,6 +5868,108 @@ def test_hybrid_mamba_retention_mtp_resend_of_aligned_prompt():
     assert num_computed_tokens == 3 * block_size
 
 
+@pytest.mark.parametrize("retention_interval", [None, 0])
+@pytest.mark.parametrize("seed", range(3))
+def test_hybrid_mamba_two_slot_spec_state_keeps_verify_blocks(
+    seed: int, retention_interval: int | None
+):
+    """A two-slot verify reserves one draft-state block: it writes the running
+    block and a record block after it. Under MTP decode across block
+    boundaries both stay live, the record block private and unhashed. After a
+    boundary the previous running block is still live and the previous record
+    block is the new running block, where the boundary copy rebuilds the
+    state. Each step holds `num_spec - 1` blocks fewer than with one block per
+    draft token, and the next turn hits the same prefix."""
+    block_size, num_spec = 32, 5
+
+    def run(num_speculative_blocks: int) -> tuple[list[tuple[int, int]], int]:
+        config = _make_hybrid_kv_cache_config(block_size, 600, ["full", "mamba"])
+        _replace_group(
+            config,
+            1,
+            num_speculative_blocks=num_speculative_blocks,
+            num_prefill_checkpoint_blocks=1,
+            prefill_checkpoint_alignment=block_size,
+        )
+        manager = make_kv_cache_manager(
+            kv_cache_config=config,
+            max_model_len=8192,
+            enable_caching=True,
+            hash_block_size=block_size,
+            retention_interval=retention_interval,
+            num_hash_lookahead_tokens=1,
+        )
+        mamba = manager.coordinator.single_type_managers[1]
+        assert isinstance(mamba, MambaManager)
+
+        def end_step() -> None:
+            manager.new_step_starts()
+            _, retained = manager.take_kv_cache_block_copies()
+            manager.block_pool.free_blocks(retained)
+
+        prompt_len = block_size + 3 + 29 * seed
+        req = make_request(
+            "r",
+            list(range(1, prompt_len + 1)),
+            block_size,
+            sha256,
+            num_hash_lookahead_tokens=1,
+            sampling_params=SamplingParams(max_tokens=4096),
+        )
+        computed_blocks, num_computed_tokens, _ = manager.get_computed_blocks(req)
+        assert num_computed_tokens == 0
+        assert manager.allocate_slots(
+            req,
+            prompt_len,
+            num_computed_tokens,
+            computed_blocks,
+            num_lookahead_tokens=num_spec,
+        )
+        req.num_computed_tokens = prompt_len
+        end_step()
+        trace = []
+        previous = None
+        for step in range(40):
+            assert manager.allocate_slots(
+                req, 1 + num_spec, num_lookahead_tokens=num_spec
+            )
+            blocks = mamba.req_to_blocks[req.request_id]
+            # The worker's running column, (seq_len - 1) // block_size.
+            column = (req.num_computed_tokens + num_spec) // block_size
+            running, record = blocks[column], blocks[column + 1]
+            assert not running.is_null and not record.is_null
+            assert record.block_hash is None and record.ref_cnt == 1
+            if previous is not None and previous[0] != column:
+                previous_column, previous_running, previous_record = previous
+                assert column == previous_column + 1
+                assert blocks[previous_column] is previous_running
+                assert not previous_running.is_null and running is previous_record
+            trace.append((column, sum(not block.is_null for block in blocks)))
+            previous = (column, running, record)
+            num_accepted = 1 + (3 * step + seed) % (num_spec + 1)
+            req.append_output_token_ids([7] * num_accepted)
+            req.num_computed_tokens += num_accepted
+            end_step()
+        manager.free(req)
+        follow = make_request(
+            "next",
+            [*req.all_token_ids, *[9] * 40],
+            block_size,
+            sha256,
+            num_hash_lookahead_tokens=1,
+        )
+        _, num_hit_tokens, _ = manager.get_computed_blocks(follow)
+        return trace, num_hit_tokens
+
+    (two_slot, two_slot_hit), (per_token, per_token_hit) = run(1), run(num_spec)
+    assert [c for c, _ in two_slot] == [c for c, _ in per_token]
+    assert len({c for c, _ in two_slot}) > 2, "no block boundary crossed"
+    assert [p - t for (_, t), (_, p) in zip(two_slot, per_token)] == [
+        num_spec - 1
+    ] * len(two_slot)
+    assert two_slot_hit == per_token_hit
+
+
 def test_hybrid_mamba_retention_lookahead_keeps_last_prompt_boundary():
     """Sparse retention keeps the last boundary covered by lookahead hashes."""
     block_size = 32
