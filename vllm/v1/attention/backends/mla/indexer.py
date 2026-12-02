@@ -95,6 +95,8 @@ def dsa_indexer_uses_int8(vllm_config: VllmConfig) -> bool:
 def dsa_indexer_uses_fp4(vllm_config: VllmConfig) -> bool:
     """Whether the DeepSeek sparse indexer should use the MXFP4 K cache."""
     kv_dtype = vllm_config.attention_config.resolve_indexer_kv_dtype("fp8")
+    if kv_dtype == "int8" and dsa_indexer_uses_int8(vllm_config):
+        return False
     if kv_dtype not in DSA_INDEXER_KV_DTYPES:
         raise ValueError(
             f"indexer_kv_dtype={kv_dtype!r} is not supported by the DeepSeek "
@@ -1105,6 +1107,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             and self.vllm_config.speculative_config.enable_adaptive_verification
         )
         self.indexer_uses_fp4 = dsa_indexer_uses_fp4(self.vllm_config)
+        self.indexer_uses_int8 = dsa_indexer_uses_int8(self.vllm_config)
         # Plan prefill chunks for the fused MQA+top-k kernel (not bounded by
         # the logits budget). v4.1 candidate selection is not excluded: its
         # pre-candidate indexers take fused_mqa_topk and the others row-split
@@ -1119,7 +1122,8 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             ),
             topk=getattr(cfg, "index_topk", 0)
             // (getattr(cfg, "index_kpool", None) or 1),
-            fp4_cache=self.indexer_uses_fp4,
+            # The int8 cache, like MXFP4, keeps the dense-logits path.
+            fp4_cache=self.indexer_uses_fp4 or self.indexer_uses_int8,
             full_context=self.use_pcp or self.dcp_world_size == 1,
         )
 
