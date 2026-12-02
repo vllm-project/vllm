@@ -39,6 +39,15 @@ register_backend(
     AttentionBackendEnum.FLASH_ATTN_MLA,
     "vllm.v1.attention.backends.mla.flashattn_mla.XPUFlashAttnMLABackend",
 )
+_TRITON_XPU_KERNEL_HEURISTICS = {
+    # A large BLOCK_SIZE loses precision in the single-pass pivot
+    # approximation on XPU; smaller tiles give accurate top-p results.
+    "vllm.v1.sample.ops.topk_topp_triton._topk_topp_kernel": {
+        "BLOCK_SIZE": 4096,
+        "BLOCK_SIZE_TRUNC": 2048,
+        "num_warps": 4,
+    },
+}
 
 
 def get_mem_info_wrapper(
@@ -149,6 +158,14 @@ class XPUPlatform(Platform):
         # Do not import vllm._C
         with contextlib.suppress(ImportError):
             import vllm._moe_C  # noqa: F401
+
+    @classmethod
+    def register_triton_kernel_overrides(cls) -> None:
+        from vllm.triton_utils import HAS_TRITON
+        from vllm.triton_utils.dispatcher import override_kernel_heuristics
+
+        if HAS_TRITON:
+            override_kernel_heuristics(_TRITON_XPU_KERNEL_HEURISTICS)
 
     @classmethod
     def check_runner_kv_caches_multi_layer(cls) -> None:
@@ -363,7 +380,9 @@ class XPUPlatform(Platform):
 
     @classmethod
     def get_punica_wrapper(cls) -> str:
-        xpu_use_triton_kernel = os.getenv("XPU_USE_TRITON_KERNEL", "0") == "1"
+        xpu_use_triton_kernel = (
+            envs.VLLM_BATCH_INVARIANT or os.getenv("XPU_USE_TRITON_KERNEL", "0") == "1"
+        )
         if not xpu_use_triton_kernel:
             return "vllm.lora.punica_wrapper.punica_xpu.PunicaWrapperXPU"
         else:
@@ -383,6 +402,10 @@ class XPUPlatform(Platform):
         return "vllm.compilation.cuda_graph.CUDAGraphWrapper"
 
     @classmethod
+    def is_current_stream_capturing(cls) -> bool:
+        return torch.xpu.is_current_stream_capturing()
+
+    @classmethod
     def check_and_update_config(cls, vllm_config: VllmConfig) -> None:
         # lazy import to avoid circular import
         from vllm.config import CUDAGraphMode
@@ -393,11 +416,24 @@ class XPUPlatform(Platform):
                 model_config.quantization is not None
                 or vllm_config.quant_config is not None
             ):
-                raise ValueError(
-                    "XPU batch invariance currently supports only unquantized "
-                    f"models; got quantization={model_config.quantization!r}. "
-                    "Use an unquantized model or disable VLLM_BATCH_INVARIANT."
+                from vllm.model_executor.layers.quantization.fp8 import Fp8Config
+
+                quant_config = vllm_config.quant_config
+                # Without online overrides, block FP8 uses the W8A8 BI path.
+                # Overrides can change the activation scheme or execution kernel.
+                supported_fp8 = (
+                    isinstance(quant_config, Fp8Config)
+                    and quant_config.weight_block_size is not None
+                    and quant_config.online_quantization_config is None
                 )
+                if not supported_fp8:
+                    raise ValueError(
+                        "XPU batch invariance currently supports only unquantized "
+                        "models or block-wise FP8 models without online overrides; "
+                        f"got quantization={model_config.quantization!r}. "
+                        "Use a supported configuration or disable "
+                        "VLLM_BATCH_INVARIANT."
+                    )
 
             cache_dtype = vllm_config.cache_config.cache_dtype
             if cache_dtype not in ("auto", "float16", "bfloat16"):
@@ -434,6 +470,12 @@ class XPUPlatform(Platform):
             "fuse_rope_kvcache_cat_mla": "RoPE + KV cache + MLA fusion",
         }
         if compilation_config.mode != CompilationMode.NONE:
+            if envs.VLLM_BATCH_INVARIANT and pass_config.fuse_norm_quant:
+                logger.warning_once(
+                    "Disabling RMSNorm + quant fusion on XPU because its "
+                    "token-count-dependent reductions are not batch invariant."
+                )
+                pass_config.fuse_norm_quant = False
             for flag, feature_name in fusion_passes_to_disable.items():
                 if getattr(pass_config, flag):
                     logger.warning_once(
