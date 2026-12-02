@@ -57,7 +57,7 @@ from .mamba import (
     decode_backend_ssm_dtypes,
     prefill_backend_ssm_dtypes,
 )
-from .model import ModelConfig
+from .model import PROCESSED_LOGPROBS_MODES, ModelConfig
 from .model_share import ModelShareConfig
 from .observability import ObservabilityConfig
 from .offload import OffloadConfig
@@ -1706,13 +1706,28 @@ class VllmConfig:
         from vllm.sampling_params import BeamSearchParams, SamplingParams
 
         if isinstance(config, BeamSearchParams):
-            logger.warning_once(
-                "Watermarking is enabled, but beam search cannot be watermarked. "
-                "This and subsequent beam search requests will run without "
-                "watermarking.",
-                scope="global",
-            )
-            return False
+            if not watermark_config.supports_greedy:
+                logger.warning_once(
+                    "Watermarking is enabled, but beam search cannot be watermarked. "
+                    "This and subsequent beam search requests will run without "
+                    "watermarking.",
+                    scope="global",
+                )
+                return False
+            if self.model_config.logprobs_mode not in PROCESSED_LOGPROBS_MODES:
+                logger.warning_once(
+                    "Watermarking is enabled, but beam search cannot be "
+                    "watermarked unless the engine runs a processed logprobs "
+                    "mode (logprobs_mode='processed_logprobs'): beam expansion "
+                    "ranks candidates by the returned logprobs, which otherwise "
+                    "do not carry the watermark bias. This and subsequent beam "
+                    "search requests will run without watermarking.",
+                    scope="global",
+                )
+                return False
+            if config.watermarking is False:
+                warn_watermarking_override()
+            return True
         if not isinstance(config, SamplingParams):
             raise TypeError(f"Unsupported watermarking config: {type(config).__name__}")
         if config.trace_decode_token_ids is not None:
