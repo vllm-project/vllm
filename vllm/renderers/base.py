@@ -71,6 +71,7 @@ from .params import ChatParams, TokenizeParams, merge_kwargs
 from .types import ChatTemplateConfig, MultiModalRequestPolicy
 
 if TYPE_CHECKING:
+
     from vllm.config import VllmConfig
     from vllm.renderers.chat_utils import (
         ChatCompletionMessageParam,
@@ -123,6 +124,8 @@ class _SwappableExecutor(Executor):
 
 class BaseRenderer(ABC, Generic[_T]):
     _server_owned_chat_template_kwargs: ClassVar[frozenset[str]] = frozenset()
+    # Keys this renderer accepts in `--renderer-kwargs`; others are rejected.
+    _renderer_kwarg_names: ClassVar[frozenset[str]] = frozenset()
 
     def __init__(self, config: "VllmConfig", tokenizer: _T | None) -> None:
         super().__init__()
@@ -130,6 +133,7 @@ class BaseRenderer(ABC, Generic[_T]):
         self.config = config
         self.model_config = config.model_config
         self.api_process_rank = config.parallel_config._api_process_rank
+        self._check_renderer_kwargs(getattr(self.model_config, "renderer_kwargs", None))
 
         self._resources = ExitStack()
         self._resources.callback(logger.debug, f"[shutdown] {self.__class__.__name__}")
@@ -255,6 +259,17 @@ class BaseRenderer(ABC, Generic[_T]):
 
     def set_mm_request_policy(self, policy: MultiModalRequestPolicy) -> None:
         self.mm_request_policy = policy
+
+    @classmethod
+    def _check_renderer_kwargs(cls, renderer_kwargs: Mapping[str, Any] | None) -> None:
+        if not isinstance(renderer_kwargs, Mapping) or not renderer_kwargs:
+            return
+        if unknown := renderer_kwargs.keys() - cls._renderer_kwarg_names:
+            supported = sorted(cls._renderer_kwarg_names) or "none"
+            raise ValueError(
+                f"{cls.__name__} does not accept renderer_kwargs "
+                f"{sorted(unknown)} (supported: {supported})."
+            )
 
     def _prepare_tokenizer(self, tokenizer: HfTokenizer) -> None:
         """Modify the renderer's copy of an HF tokenizer before it is pooled.

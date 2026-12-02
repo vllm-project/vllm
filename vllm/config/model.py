@@ -463,6 +463,10 @@ class ModelConfig:
     The offline `LLM` entrypoint uses the synchronous renderer path and
     processes prompts (including multimodal preprocessing) serially, so
     this setting has no effect there (the offline default is 1)."""
+    renderer_kwargs: dict[str, Any] = field(default_factory=dict)
+    """Options for the renderer selected by `tokenizer_mode`, e.g.
+    `{"fast_split": true}` for `kimi_k3`. A renderer rejects keys it does not
+    know; the default (empty) keeps every renderer's stock behaviour."""
 
     # Pooler config
     pooler_config: PoolerConfig | None = None
@@ -515,6 +519,7 @@ class ModelConfig:
             "tokenizer",
             "tokenizer_mode",
             "renderer_num_workers",
+            "renderer_kwargs",
             "seed",
             "hf_config_path",
             "allowed_local_media_path",

@@ -14,6 +14,7 @@ from tests.utils import RemoteLaunchRenderServer
 from vllm.config import DeviceConfig, ModelConfig, VllmConfig
 from vllm.exceptions import VLLMValidationError
 from vllm.renderers import ChatParams
+from vllm.renderers.base import SERVER_TOKENIZED_KEY
 from vllm.renderers.kimi_k3 import KimiK3Renderer, _merge_k3_media_io_kwargs
 from vllm.renderers.registry import RENDERER_REGISTRY, renderer_from_config
 from vllm.tokenizers.registry import TokenizerRegistry
@@ -54,6 +55,7 @@ class MockModelConfig:
     allowed_media_domains: Any = None
     enable_prompt_embeds: bool = False
     renderer_num_workers: int = 1
+    renderer_kwargs: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -68,9 +70,14 @@ class MockVllmConfig:
 
 
 def _make_renderer(
-    tokenizer: StubTokenizer, model_type: str = "kimi_k3"
+    tokenizer: Any,
+    model_type: str = "kimi_k3",
+    renderer_kwargs: dict[str, Any] | None = None,
 ) -> KimiK3Renderer:
-    model_config = MockModelConfig(hf_config=MockHFConfig(model_type=model_type))
+    model_config = MockModelConfig(
+        hf_config=MockHFConfig(model_type=model_type),
+        renderer_kwargs=dict(renderer_kwargs or {}),
+    )
     config = MockVllmConfig(model_config, MockParallelConfig())
     return KimiK3Renderer(config, tokenizer)
 
@@ -356,6 +363,38 @@ def test_render_messages_returns_token_prompt():
     assert prompt == {"prompt_token_ids": [1, 2, 3]}
     assert "multi_modal_data" not in prompt
     assert conversation[0]["role"] == "user"
+
+
+def test_renderer_options_default_to_stock():
+    renderer = _make_renderer(StubTokenizer([1, 2, 3]))
+
+    _, prompt = renderer.render_messages(
+        [{"role": "user", "content": "hi"}], ChatParams()
+    )
+
+    assert SERVER_TOKENIZED_KEY not in prompt
+    assert renderer._chat_encoder is None
+
+
+@pytest.mark.asyncio
+async def test_skip_id_validation_marks_chat_prompts():
+    renderer = _make_renderer(
+        StubTokenizer([1, 2, 3]), renderer_kwargs={"skip_id_validation": True}
+    )
+    messages = [{"role": "user", "content": "hi"}]
+
+    _, prompt = renderer.render_messages(messages, ChatParams())
+    assert prompt[SERVER_TOKENIZED_KEY] is True
+    _, prompt = await renderer.render_messages_async(messages, ChatParams())
+    assert prompt[SERVER_TOKENIZED_KEY] is True
+    # The mark reaches the engine input.
+    engine_input = renderer._process_tokens(prompt)
+    assert engine_input.get("server_tokenized") is True
+
+
+def test_renderer_rejects_unknown_renderer_kwargs():
+    with pytest.raises(ValueError, match="renderer_kwargs"):
+        _make_renderer(StubTokenizer([1]), renderer_kwargs={"fast_splitt": True})
 
 
 @pytest.mark.asyncio

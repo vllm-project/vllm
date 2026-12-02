@@ -7,6 +7,7 @@ from transformers import PreTrainedTokenizerBase
 from vllm.config import VllmConfig
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs import TextPrompt, TokensPrompt
+from vllm.logger import init_logger
 from vllm.multimodal.media.connector import merge_media_io_kwargs
 from vllm.renderers.chat_utils import (
     ChatCompletionMessageParam,
@@ -22,11 +23,18 @@ from vllm.tokenizers.hf import HfTokenizer, ThreadSafeHFTokenizerMixin
 from vllm.transformers_utils.processors.kimi_k3 import encode_k3_text_prompt
 from vllm.utils.async_utils import make_async
 
-from .base import HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS
+from .base import HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS, SERVER_TOKENIZED_KEY
 from .hf import BaseHfRenderer
 from .inputs import DictPrompt
 from .inputs.preprocess import parse_dec_only_prompt
+from .kimi_k3_frontend import (
+    K3ChatEncoder,
+    KimiK3RendererOptions,
+    build_chat_encoder,
+)
 from .params import ChatParams, TokenizeParams
+
+logger = init_logger(__name__)
 
 # Keep the original image mode (including the alpha channel) for K3 instead of
 # flattening images onto a background color. Server-level (--media-io-kwargs)
@@ -210,6 +218,15 @@ def _order_k3_tool_messages(
     return ordered, tool_attrs
 
 
+def _k3_tokenizer_cls(tokenizer: HfTokenizer) -> type[PreTrainedTokenizerBase]:
+    """The tokenizer's class; for a pooled tokenizer, the class it wraps (the
+    pool overrides apply_chat_template to route calls to its copies)."""
+    tokenizer_cls: type[PreTrainedTokenizerBase] = type(tokenizer)
+    if issubclass(tokenizer_cls, ThreadSafeHFTokenizerMixin):
+        tokenizer_cls = cast(type[PreTrainedTokenizerBase], tokenizer_cls.__bases__[0])
+    return tokenizer_cls
+
+
 class KimiK3Renderer(BaseHfRenderer[HfTokenizer]):
     """Render chat prompts with Kimi K3's Python XTML encoding.
 
@@ -219,9 +236,29 @@ class KimiK3Renderer(BaseHfRenderer[HfTokenizer]):
     """
 
     _server_owned_chat_template_kwargs = HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS
+    _renderer_kwarg_names = KimiK3RendererOptions.names()
 
     def __init__(self, config: VllmConfig, tokenizer: HfTokenizer | None) -> None:
         super().__init__(config, tokenizer)
+
+        # Frontend options from --renderer-kwargs (see kimi_k3_frontend).
+        self.options = KimiK3RendererOptions.from_kwargs(
+            getattr(self.model_config, "renderer_kwargs", None)
+        )
+        # The renderer's own chat encoder (fast_split / token_cache_bytes);
+        # None keeps the tokenizer's encoding (the stock path).
+        self._chat_encoder: K3ChatEncoder | None = None
+        if self.options.wants_chat_encoder and self.tokenizer is not None:
+            if isinstance(self.tokenizer, ThreadSafeHFTokenizerMixin):
+                # Pooled tokenizers route calls through copies; keep that path.
+                logger.warning(
+                    "Kimi K3 fast_split/token_cache_bytes ignored for a pooled "
+                    "tokenizer"
+                )
+            else:
+                self._chat_encoder = build_chat_encoder(
+                    self.tokenizer, _k3_tokenizer_cls(self.tokenizer), self.options
+                )
 
         self._thinking_efforts = (
             _K31_THINKING_EFFORTS
@@ -238,13 +275,7 @@ class KimiK3Renderer(BaseHfRenderer[HfTokenizer]):
         params: ChatParams,
     ) -> list[int]:
         tokenizer = self.get_tokenizer()
-        tokenizer_cls: type[PreTrainedTokenizerBase] = type(tokenizer)
-        if issubclass(tokenizer_cls, ThreadSafeHFTokenizerMixin):
-            # The pool overrides apply_chat_template to route calls to its
-            # copies; check the class it wraps.
-            tokenizer_cls = cast(
-                type[PreTrainedTokenizerBase], tokenizer_cls.__bases__[0]
-            )
+        tokenizer_cls = _k3_tokenizer_cls(tokenizer)
         if (
             tokenizer_cls.apply_chat_template
             is PreTrainedTokenizerBase.apply_chat_template
@@ -265,10 +296,16 @@ class KimiK3Renderer(BaseHfRenderer[HfTokenizer]):
             kwargs["response_format"] = _dump_k3_template_value(params.response_format)
         kwargs["tokenize"] = True
         try:
+            if (encoder := self._chat_encoder) is not None:
+                return encoder.apply_chat_template(conversation, **kwargs)
             return tokenizer.apply_chat_template(conversation, **kwargs)
         except AssertionError as e:
             # The checkpoint's encoder asserts on request values it rejects.
             raise VLLMValidationError(str(e)) from e
+
+    def _mark_server_tokenized(self, prompt: DictPrompt) -> None:
+        if self.options.skip_id_validation:
+            cast(dict, prompt)[SERVER_TOKENIZED_KEY] = True
 
     def _tokenize_prompt(
         self,
@@ -303,6 +340,7 @@ class KimiK3Renderer(BaseHfRenderer[HfTokenizer]):
 
         _prepare_k3_conversation(messages, conversation, tool_attrs)
         prompt = parse_dec_only_prompt(self._apply_chat_template(conversation, params))
+        self._mark_server_tokenized(prompt)
         if mm_data is not None:
             prompt["multi_modal_data"] = mm_data
         if mm_uuids is not None:
@@ -327,6 +365,7 @@ class KimiK3Renderer(BaseHfRenderer[HfTokenizer]):
         _prepare_k3_conversation(messages, conversation, tool_attrs)
         token_ids = await self._apply_chat_template_async(conversation, params)
         prompt = parse_dec_only_prompt(token_ids)
+        self._mark_server_tokenized(prompt)
         if mm_data is not None:
             prompt["multi_modal_data"] = mm_data
         if mm_uuids is not None:
