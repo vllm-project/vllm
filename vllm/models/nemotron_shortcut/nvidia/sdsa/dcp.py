@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""SDSA under decode context parallelism (DCP), for BF16 K/V.
+"""SDSA under decode context parallelism (DCP), for BF16 and NVFP4 K/V.
 
 With `--decode-context-parallel-size W` and W equal to the TP size, the DCP
 ranks are the TP ranks and each rank's SDSA caches (core K/V and indexer keys)
@@ -23,8 +23,10 @@ Decode rows. On every rank, a query row:
    as they allow (lower ranks first for the remainder), which keeps the
    ranks' attention work balanced when many keys tie. Which tied keys TP's
    selector keeps is unspecified too (its Top-K is exact up to ties);
-3. attends with all query heads (gathered from the ranks, BF16) over its kept
-   keys and returns each row's LSE (base 2, FP32) with its BF16 partial output;
+3. attends with all query heads (gathered from the ranks in the query's
+   dtype: BF16, or with NVFP4 K/V the FP8 query TP attends with) over its kept
+   keys (NVFP4 K/V: decoded to FP8 as TP's decode does) and returns each
+   row's LSE (base 2, FP32) with its BF16 partial output;
 4. merges the ranks' partial outputs in FP32 by their LSEs and keeps its own
    heads (an all-to-all of partial outputs and LSEs, vLLM's DCP combine).
 
@@ -37,7 +39,7 @@ for the same selections. The fused prefill selector draws its thresholds'
 samples at random per step, so where the K-th score ties its selections can
 differ run to run, under DCP as with TP alone.
 
-Nothing here runs unless DCP is on. It serves BF16 K/V only (quantized K/V
+Nothing here runs unless DCP is on. It serves BF16 and NVFP4 K/V (FP8 K/V
 keep TP).
 """
 
@@ -357,7 +359,8 @@ class SdsaDcpComm:
 
             # The rows' bytes as FP32 words (the custom all-gather takes float
             # dtypes). Its one-shot kernel delivers the word 0x80000000 as 0:
-            # for BF16 pairs that is (+0, -0) -> (+0, +0), the same products.
+            # for BF16 pairs that is (+0, -0) -> (+0, +0), for FP8 quadruples
+            # (0, 0, 0, -0) -> (0, 0, 0, 0), the same products.
             words = sp_all_gather(query.view(num_tokens, -1).view(torch.float32))
             # [W, T] blocks of this rank's heads -> [T, W], as 8-byte words.
             blocks = words.view(torch.int64).view(self.world, num_tokens, -1)
@@ -493,20 +496,35 @@ def select_dcp(
 # selector's sampled thresholds can break ties differently run to run, as in
 # TP). Per SDSA layer and cache (indexer keys in `select`, core K/V in the
 # core): pack the requests' local pages, all-gather them, interleave them into
-# TP's pages, a block of per-token rows at a time (a K/V or BF16 indexer page
-# is one block; an NVFP4 indexer page is its keys, then their scales).
+# TP's pages, a block of per-token rows at a time (a BF16 K/V or BF16 indexer
+# page is one block; an NVFP4 indexer page is its keys, then their scales; an
+# NVFP4 K/V page is K's packed values and block scales, then V's).
 # Workspace page g of a request holds its positions PAGE g ..
 # PAGE g + PAGE - 1: position p is local position p // W of rank p % W, so the
 # page takes slots (PAGE / W) (g % W) .. + PAGE / W - 1 of local page g // W
 # from every rank. The gather's buffer:
 # W M workspace pages, W M received and M packed local pages, M local pages of
-# the largest SDSA page (the BF16 core's), enough for one request of the
+# the largest SDSA page (the core's), enough for one request of the
 # longest context up to _PREFILL_GATHER_BYTES. A step whose prefill requests
 # need more gathers them in rounds of consecutive requests, one plan each,
 # reusing the buffer (`prefill_gather_rounds`); only a request the buffer
 # cannot hold alone sends its step to the decode-row path (every token a
 # one-row group: exact, slower).
 _PREFILL_GATHER_BYTES = 9 << 28  # 2.25 GiB
+# NVFP4 V scales are stored in TRT-LLM's HND swizzle, which transposes the
+# token and scale-group axes within each run of 4 tokens and 4 scale groups
+# (FlashInfer's NVFP4 conversion reads them so).
+_V_SCALE_SWIZZLE_TOKENS = 4
+_V_SCALE_SWIZZLE_GROUPS = 4
+
+
+def nvfp4_core_token_bytes(head_size: int) -> tuple[int, ...]:
+    """An NVFP4 core cache page's blocks (`gather_prefill_pages`'s
+    `token_bytes`): K's packed values and block scales, then V's (vLLM's NVFP4
+    cache layout, nvfp4_split_data_scale). V's block scales, the last block,
+    are in TRT-LLM's swizzle (`swizzled_last`)."""
+    data, scales = head_size // 2, head_size // 16
+    return data, scales, data, scales
 
 
 def prefill_gather_capacity(max_model_len: int, page_bytes: int, world: int) -> int:
@@ -673,6 +691,49 @@ def _dcp_interleave_kernel(
     tl.store(dst + words[None, :], x, mask=mask)
 
 
+@triton.jit
+def _swizzled(
+    token, byte, ROW_BYTES: tl.constexpr, TOKENS: tl.constexpr, GROUPS: tl.constexpr
+):
+    """Where byte `byte` of token `token`'s V scales sits in their swizzle."""
+    per_group: tl.constexpr = ROW_BYTES // GROUPS
+    return (
+        (token // TOKENS * GROUPS + byte // per_group) * ROW_BYTES
+        + byte % per_group * TOKENS
+        + token % TOKENS
+    )
+
+
+@triton.jit
+def _dcp_interleave_swizzled_kernel(
+    received,
+    out,
+    sources,
+    num_local,
+    PAGE_BYTES: tl.constexpr,
+    PAGE_TOKENS: tl.constexpr,
+    FIRST_BYTE: tl.constexpr,
+    ROW_BYTES: tl.constexpr,
+    TOKENS: tl.constexpr,
+    GROUPS: tl.constexpr,
+    W: tl.constexpr,
+):
+    """_dcp_interleave_kernel's moves of whole tokens, for swizzled V scales
+    (byte by byte: a run of tokens comes from several ranks)."""
+    g = tl.program_id(0).to(tl.int64)
+    code = tl.load(sources + g)
+    local = (code // W).to(tl.int64)
+    run = code % W
+    token = tl.arange(0, PAGE_TOKENS)[:, None]
+    slot = run * (PAGE_TOKENS // W) + token // W
+    source = (token % W).to(tl.int64) * num_local + local
+    byte = tl.arange(0, ROW_BYTES)[None, :]
+    src = received + source * PAGE_BYTES + FIRST_BYTE
+    x = tl.load(src + _swizzled(slot, byte, ROW_BYTES, TOKENS, GROUPS))
+    dst = out + g * PAGE_BYTES + FIRST_BYTE
+    tl.store(dst + _swizzled(token, byte, ROW_BYTES, TOKENS, GROUPS), x)
+
+
 _INTERLEAVE_BLOCK_WORDS = 64
 
 
@@ -682,15 +743,18 @@ def gather_prefill_pages(
     plan: DcpPrefillGather,
     buffer: torch.Tensor,
     token_bytes: tuple[int, ...] | None = None,
+    swizzled_last: bool = False,
 ) -> torch.Tensor:
     """The workspace pages (uint8 `[capacity pages, page_bytes]`, the plan's
     first `num_pages` filled) from this rank's cache pages (uint8
     `[num_pages, page_bytes]`): pack, all-gather (`comm`, SdsaDcpComm),
     interleave. A page is blocks of PAGE token rows, `token_bytes` bytes per
-    row in each block (default: one block, as K/V and BF16 indexer pages are;
-    an NVFP4 indexer page is (64, 8): its keys, then their scales). The buffer
-    is `[W M: workspace][W M: received][M: packed]`, M local pages of the
-    largest page."""
+    row in each block (default: one block, as BF16 K/V and BF16 indexer pages
+    are; an NVFP4 indexer page is (64, 8): its keys, then their scales; an
+    NVFP4 K/V page is `nvfp4_core_token_bytes`). With `swizzled_last` the last
+    block holds NVFP4 V block scales in TRT-LLM's swizzle. The buffer is
+    `[W M: workspace][W M: received][M: packed]`, M local pages of the largest
+    page."""
     from vllm.models.nemotron_shortcut.nvidia.sdsa.prefill import PAGE
 
     world = comm.world
@@ -708,7 +772,7 @@ def gather_prefill_pages(
     blocks = token_bytes or (page_bytes // PAGE,)
     assert PAGE * sum(blocks) == page_bytes and all(b % 4 == 0 for b in blocks)
     offset_words = 0
-    for row_bytes in blocks:
+    for row_bytes in blocks[:-1] if swizzled_last else blocks:
         row_words = row_bytes // 4
         grid = (num_pages, cdiv(row_words, _INTERLEAVE_BLOCK_WORDS))
         _dcp_interleave_kernel[grid](
@@ -725,4 +789,19 @@ def gather_prefill_pages(
             num_warps=4,
         )
         offset_words += PAGE * row_words
+    if swizzled_last:
+        _dcp_interleave_swizzled_kernel[(num_pages,)](
+            received,
+            out,
+            plan.sources,
+            num_local,
+            PAGE_BYTES=page_bytes,
+            PAGE_TOKENS=PAGE,
+            FIRST_BYTE=4 * offset_words,
+            ROW_BYTES=blocks[-1],
+            TOKENS=_V_SCALE_SWIZZLE_TOKENS,
+            GROUPS=_V_SCALE_SWIZZLE_GROUPS,
+            W=world,
+            num_warps=4,
+        )
     return out

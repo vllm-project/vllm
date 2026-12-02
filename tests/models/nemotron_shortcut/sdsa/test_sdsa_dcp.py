@@ -138,8 +138,10 @@ class Comm:
         self.ranks.collective(self.rank, x, lambda xs: out.copy_(torch.cat(xs)))
 
     def gather_query(self, query: torch.Tensor) -> torch.Tensor:
-        query = query.contiguous()
-        return self.ranks.collective(self.rank, query, lambda q: torch.cat(q, 1))
+        dtype = query.dtype  # BF16, or FP8: gathered as bytes
+        query = query.contiguous().view(torch.uint8)
+        gathered = self.ranks.collective(self.rank, query, lambda q: torch.cat(q, 1))
+        return gathered.view(dtype)
 
     def combine(self, partial: torch.Tensor, lse: torch.Tensor) -> torch.Tensor:
         heads = partial.shape[1] // self.world
@@ -314,6 +316,71 @@ def test_gather_prefill_pages_byte_exact(world, token_bytes) -> None:
                 assert torch.equal(rows, d[i, :n]), f"request {i}, {b}-byte rows"
 
 
+def page_offsets(token_bytes, swizzled_last) -> list[torch.Tensor]:
+    """Each block's [PAGE, row_bytes] byte offsets in a page: token rows in
+    order, or (the last block, `swizzled_last`) NVFP4 V scales in TRT-LLM's
+    swizzle, as FlashInfer's NVFP4 conversion reads them (4 x 4 tiles of
+    tokens and scale groups)."""
+    token = torch.arange(PAGE, device="cuda")[:, None]
+    offsets, offset = [], 0
+    for i, row_bytes in enumerate(token_bytes):
+        byte = torch.arange(row_bytes, device="cuda")[None, :]
+        if swizzled_last and i == len(token_bytes) - 1:
+            group = row_bytes // 4
+            at = (token // 4 * 4 + byte // group) * row_bytes + byte % group * 4
+            offsets.append(offset + at + token % 4)
+        else:
+            offsets.append(offset + token * row_bytes + byte)
+        offset += PAGE * row_bytes
+    return offsets
+
+
+@pytest.mark.parametrize("world", [2, 4])
+@torch.inference_mode()
+def test_gather_prefill_pages_nvfp4_kv_byte_exact(world) -> None:
+    """An NVFP4 K/V page (K's and V's packed values and block scales, V's
+    swizzled) gathers byte for byte: every block of each position lands where
+    TP's page holds it (test_gather_prefill_pages_byte_exact covers the
+    indexer pages)."""
+    torch.manual_seed(world)
+    contexts = [130, 64, 1000, 1, 2051]
+    requests, longest = len(contexts), max(contexts)
+    blocks = dcp.nvfp4_core_token_bytes(HEAD)
+    offsets = page_offsets(blocks, swizzled_last=True)
+    page_bytes = max(int(at.max()) for at in offsets) + 1
+    assert page_bytes == PAGE * sum(blocks)
+    data = torch.randint(0, 256, (requests, longest, sum(blocks)), dtype=torch.uint8)
+    data = data.cuda()
+    width = cdiv(longest, PAGE * world) + 1
+    table = torch.randperm(requests * width, dtype=torch.int32, device="cuda")
+    table = table.view(requests, width)
+    capacity = dcp.prefill_gather_capacity(longest * requests, page_bytes, world)
+    ranks = Ranks(world)
+
+    def rank_fn(rank: int):
+        rows = paged(data, table, rank, world)  # [pages, PAGE, token bytes]
+        cache = rows.new_zeros(len(rows), page_bytes)
+        for at, block in zip(offsets, rows.split(blocks, -1)):
+            cache[:, at.flatten()] = block.flatten(1)
+        plan = dcp.build_prefill_gather(contexts, table, world, capacity, "cuda")
+        assert plan is not None
+        buffer = torch.empty(
+            (2 * world + 1) * capacity * page_bytes, dtype=torch.uint8, device="cuda"
+        )
+        comm = Comm(ranks, rank)
+        pages = dcp.gather_prefill_pages(
+            comm, cache, plan, buffer, blocks, swizzled_last=True
+        )
+        return torch.cat([pages[:, at] for at in offsets], -1), plan.table
+
+    for rows, table_of_pages in ranks.run(rank_fn):
+        for i, n in enumerate(contexts):
+            position = torch.arange(n, device="cuda")
+            page = table_of_pages[i, position // PAGE].long()
+            gathered = rows[page, position % PAGE]
+            assert torch.equal(gathered, data[i, :n]), f"request {i}"
+
+
 @torch.inference_mode()
 def test_dcp_union_warm_up_covers_its_keys(monkeypatch) -> None:
     """Under DCP a rank's block table covers its own positions, a W-th of the
@@ -393,8 +460,10 @@ class DcpRankFixture(SdsaFixture):
             chosen = columns < sizes[batch, None]
             if plan.core == "union":
                 chosen &= (plan.mask[query][:, columns // 32] >> columns % 32 & 1) > 0
-            slots = plan.unions[batch].long().clamp(0, len(position_of_slot) - 1)
-            positions = position_of_slot[slots].masked_fill(~chosen, 2**40)
+            positions = plan.unions[batch].long().clamp(0, len(position_of_slot) - 1)
+            if not plan.keep_positions:  # workspace slots, not key positions
+                positions = position_of_slot[positions]
+            positions = positions.masked_fill(~chosen, 2**40)
             positions = positions.sort(1).values[:, : self.sdsa.top_k]
             rows = torch.empty_like(positions)
             rows[query] = positions.masked_fill(positions == 2**40, -1)
@@ -451,18 +520,25 @@ def dcp_ranks(request, monkeypatch):
 
 
 def run_layer(
-    ranks: Ranks, heads: int, drafts: int, steps: list, indexer: str = "bf16"
+    ranks: Ranks,
+    heads: int,
+    drafts: int,
+    steps: list,
+    indexer: str = "bf16",
+    kv_cache_dtype: str = "auto",
 ) -> tuple:
-    """A whole SDSA layer per rank (BF16 or NVFP4 indexer keys, BF16 K/V,
-    heads split over the ranks) through `steps`, each rank checked against
-    the reference: each step's gather rounds, and the steps that took the
-    one-row path. The workspace locks once every rank has profiled, so a
-    buffer not requested then fails."""
+    """A whole SDSA layer per rank (BF16 or NVFP4 indexer keys; BF16 K/V, or
+    NVFP4 K/V with `kv_cache_dtype` "nvfp4"; heads split over the ranks)
+    through `steps`, each rank checked against the reference: each step's
+    gather rounds, and the steps that took the one-row path. The workspace
+    locks once every rank has profiled, so a buffer not requested then
+    fails."""
     world, mine = ranks.world, heads // ranks.world
     config = SdsaConfig(indexer_dtype=indexer, decode_fused=False)
 
     def setup(rank: int) -> DcpRankFixture:
-        worker = worker_config(mine, 20480, 3 * (1 + drafts) + 600, drafts=drafts)
+        tokens = 3 * (1 + drafts) + 600
+        worker = worker_config(mine, 20480, tokens, kv_cache_dtype, drafts=drafts)
         worker.parallel_config.decode_context_parallel_size = world
         return DcpRankFixture(worker, config, world, rank)
 
@@ -519,6 +595,32 @@ def test_dcp_layer_matches_reference(dcp_ranks, heads, drafts, indexer) -> None:
         [0, 1, 1, 0, 0, 3],
         0,
     )
+
+
+@pytest.mark.parametrize(
+    ("heads", "drafts"), [(16, 3), (128, 3)], ids=["from_cache", "converted"]
+)
+@pytest.mark.parametrize("dcp_ranks", [2, 4], indirect=True, ids=["w2", "w4"])
+@torch.inference_mode()
+def test_dcp_layer_nvfp4_matches_reference(dcp_ranks, heads, drafts) -> None:
+    """NVFP4 indexer keys and K/V: the steps above match the reference over the
+    values the cache holds. Decode rows attend over their kept keys straight
+    from the cache (16 heads in all), or over them converted to FP8 (128: two
+    attention requests a row); prefill rows over their context's NVFP4 pages
+    (V's block scales swizzled) gathered into TP's paging."""
+    rows = 1 + drafts
+    steps = [
+        BatchSpec([4097, 8193, 20000], [rows, rows, rows]),
+        BatchSpec([4097, 8193, 20000], [rows, rows, 129]),
+        BatchSpec([16384, 7, 9000], [rows, 7, 300]),
+        BatchSpec([9000, 5000, 20000], [rows, 1, rows]),
+        BatchSpec([2 * 5120, 3, 0], [rows, rows, rows]),
+        BatchSpec([20000, 20000, 9000], [129, 300, 5]),
+    ]
+    rounds = run_layer(
+        dcp_ranks, heads, drafts, steps, indexer="nvfp4", kv_cache_dtype="nvfp4"
+    )
+    assert rounds == ([0, 1, 1, 0, 0, 3], 0)
 
 
 @pytest.mark.parametrize(
