@@ -370,7 +370,7 @@ def build_pcp_global_chunk_plan(
         f"PCP+DCP prefill got an empty context: {region_padded.tolist()}"
     )
 
-    # Pinned host buffers, filled in place so the copies below are async.
+    # Pinned sources support the explicit-copy fallback.
     cu = torch.zeros((3, num_rows + 1), dtype=torch.int32, pin_memory=PIN_MEMORY)
     row_start_cu, global_cu, padded_cu = cu
     # Only a region's first row carries its extent.
