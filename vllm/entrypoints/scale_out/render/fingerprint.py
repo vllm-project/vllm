@@ -49,8 +49,12 @@ def _resolve_snapshot(
     For a Hub repo this is the snapshot the tokenizer and processor loaders
     use, so it costs no further download.
     """
-    if Path(source).exists():
-        return Path(source), "local"
+    local = Path(source)
+    if local.is_dir():
+        return local, "local"
+    if local.exists():
+        # A single tokenizer file: the fixed file list would hash none of it.
+        raise OSError(f"{source} is a file, not a directory of model files")
 
     # Returns the repo ID when the files cannot be fetched.
     path = Path(get_non_weight_snapshot_path(source, revision=revision, token=token))
