@@ -130,16 +130,10 @@ class AttentionFuser(BaseFuser):
             setattr(module, self.s_aux_expr.attr, sinks_param)
         return module
 
-    def layer_index(self, module: nn.Module, prefix: str) -> int | None:
-        """The layer `module` computes attention for.
-
-        Encoders often don't declare `layer_idx`, so fall back to the module's
-        position in the layer stack if `prefix` has exactly one index.
-        """
-        if isinstance(layer_idx := getattr(module, "layer_idx", None), int):
-            return layer_idx
-        indices = [int(part) for part in prefix.split(".") if part.isdigit()]
-        return indices[0] if len(indices) == 1 else None
+    def layer_index(self, module: nn.Module) -> int | None:
+        """The layer `module` computes attention for, if it declares one."""
+        layer_idx = getattr(module, "layer_idx", None)
+        return layer_idx if isinstance(layer_idx, int) else None
 
     def scale(self, module: nn.Module) -> float | None:
         """The softmax scale `module` passes to the interface, or `None`."""
