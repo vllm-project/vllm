@@ -389,7 +389,7 @@ th {
 | `BailingMoeV2ForCausalLM` | Ling | `inclusionAI/Ling-mini-2.0`, etc. | ✅︎ | ✅︎ |
 | `BailingMoeV2_5ForCausalLM` | Ling | `inclusionAI/Ling-2.5-1T`, `inclusionAI/Ring-2.5-1T` | | ✅︎ |
 | `BailingMoeV3ForCausalLM` | Ling | `inclusionAI/Ling-3.0-flash` | | ✅︎ |
-| `BeamForCausalLM` | Beam | `reflection/Beam-1.0-501B-A23B-NVFP4`, etc. | | ✅︎ |
+| `BeamForCausalLM` | Beam | `reflection/Beam-1.0-501B-A23B-NVFP4`, etc. | ✅︎ | ✅︎ |
 | `BloomForCausalLM` | BLOOM, BLOOMZ, BLOOMChat | `bigscience/bloom`, `bigscience/bloomz`, etc. | | ✅︎ |
 | `ChatGLMModel`, `ChatGLMForConditionalGeneration` | ChatGLM | `zai-org/chatglm2-6b`, `zai-org/chatglm3-6b`, `thu-coai/ShieldLM-6B-chatglm3`, etc. | ✅︎ | ✅︎ |
 | `CohereForCausalLM`, `Cohere2ForCausalLM` | Command-R, Command-A | `CohereLabs/c4ai-command-r-v01`, `CohereLabs/c4ai-command-r7b-12-2024`, `CohereLabs/c4ai-command-a-03-2025`, `CohereLabs/command-a-reasoning-08-2025`, etc. | ✅︎ | ✅︎ |
@@ -518,6 +518,9 @@ Some models are supported only via the [Transformers modeling backend](#transfor
 
 !!! note
     Nemotron Labs Diffusion runs masked block diffusion by default. `--diffusion-config` sets `canvas_length` (default: the checkpoint's `block_size`) and `model_options` such as `selection_policy` and `confidence_threshold`; request temperatures are applied as usual. Pass `--hf-overrides '{"ar_mode": true}'` (or select `NemotronLabsDiffusionForCausalLM`) for ordinary autoregressive generation with the same checkpoint.
+
+!!! note
+    LoRA on `BeamForCausalLM` has been validated with BF16 checkpoints only.
 
 ## List of Multimodal Language Models
 
@@ -782,6 +785,22 @@ Some models are supported only via the [Transformers modeling backend](#transfor
     vision-less checkpoints run as a text-only model. Speculative decoding uses the
     `meta-models/Muse-Glimmer-30B-assistant` checkpoint, which vLLM serves through
     its [DFlash](../features/speculative_decoding/README.md) path.
+
+!!! note
+    On ROCm gfx950 (MI355X) with AITER and tensor parallelism,
+    `MuseSparkForConditionalGeneration` can run large eager prefill steps with Ulysses
+    sequence parallelism on top of the token-sharded residual stream
+    (`VLLM_ROCM_MUSE_SP_MIN_TOKENS`): attention exchanges tokens for heads with two
+    all-to-all exchanges instead of gathering and reduce-scattering the hidden
+    states, and the MoE input is gathered as MXFP4. It is off by default; enable it
+    with `--additional-config '{"ulysses_prefill": "full"}'`. Every token-sharded eager
+    step then uses it, large decode batches included. On these steps the QKV and
+    output projections run in FP8 (per-channel weights, per-token activations) from
+    FP8 copies of the full BF16/FP16 weights kept on every rank, which leaves less
+    memory for the KV cache. It cannot be combined with LoRA. With
+    `"ulysses_prefill": "output_only"` only the O copy is kept: the attention input
+    is then all-gathered as FP8 rows and projected by each rank's own QKV shard, and
+    only the attention output takes the Ulysses all-to-all.
 
 !!! note
     Both Nemotron Nano architecture names and `NemotronH_Omni_Reasoning_V3` map to
