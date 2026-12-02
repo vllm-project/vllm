@@ -58,6 +58,7 @@ from .model import (
     Qwen4ExpMixtureOfExperts,
     Qwen4ExpSparseMoeBlock,
 )
+from .qsa import topk_indices_buffer
 
 
 def _remap_ignored_layers(
@@ -278,7 +279,7 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         """Keep each request's target-aligned step-0 sparse-index row."""
         num_rows = row_indices.numel()
         for attention in self._iter_qsa_attentions():
-            buffer = attention.topk_indices_buffer
+            buffer = topk_indices_buffer(attention)
             selected = buffer.index_select(0, row_indices)
             buffer[:num_rows].copy_(selected)
 
