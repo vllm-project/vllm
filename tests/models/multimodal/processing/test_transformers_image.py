@@ -176,6 +176,26 @@ def test_tokens_structuring_an_image_are_masked_not_dropped():
     assert 0 < int(placeholder.is_embed.sum()) < placeholder.length
 
 
+def test_prefix_lm_image_attends_bidirectionally_over_its_block():
+    """Molmo2 attends bidirectionally over each image's whole block, the tokens
+    structuring its crops and rows included. vLLM attends bidirectionally over runs
+    of embeddings, so the whole block must hold them."""
+    mm_processor = MULTIMODAL_REGISTRY.create_processor(
+        ModelConfig(model="allenai/Molmo2-8B", model_impl="transformers")
+    )
+    result = mm_processor(
+        prompt="<|image|>",
+        mm_items=mm_processor.info.parse_mm_data(
+            {"image": ImageAsset("cherry_blossom").pil_image}
+        ),
+        hf_processor_mm_kwargs={},
+    )
+
+    (placeholder,) = result["mm_placeholders"]["image"]
+    end = placeholder.offset + placeholder.length - 1
+    assert placeholder.extract_embeds_range() == [(placeholder.offset, end)]
+
+
 def test_missing_replacement_offsets_names_the_processor():
     """A processor that reports no replacement offsets cannot be served, which must
     be said plainly rather than surfacing later as a field config mismatch."""
