@@ -10,7 +10,7 @@ struct MetricDef {
     lower_is_better: bool,
 }
 
-const METRICS: &[MetricDef] = &[
+const THROUGHPUT_METRICS: &[MetricDef] = &[
     MetricDef {
         label: "Request throughput (req/s)",
         key: "request_throughput",
@@ -41,66 +41,16 @@ const METRICS: &[MetricDef] = &[
         key: "max_concurrent_requests",
         lower_is_better: false,
     },
-    MetricDef {
-        label: "Mean TTFT (ms)",
-        key: "mean_ttft_ms",
-        lower_is_better: true,
-    },
-    MetricDef {
-        label: "Median TTFT (ms)",
-        key: "median_ttft_ms",
-        lower_is_better: true,
-    },
-    MetricDef {
-        label: "P99 TTFT (ms)",
-        key: "p99_ttft_ms",
-        lower_is_better: true,
-    },
-    MetricDef {
-        label: "Mean TPOT (ms)",
-        key: "mean_tpot_ms",
-        lower_is_better: true,
-    },
-    MetricDef {
-        label: "Median TPOT (ms)",
-        key: "median_tpot_ms",
-        lower_is_better: true,
-    },
-    MetricDef {
-        label: "P99 TPOT (ms)",
-        key: "p99_tpot_ms",
-        lower_is_better: true,
-    },
-    MetricDef {
-        label: "Mean ITL (ms)",
-        key: "mean_itl_ms",
-        lower_is_better: true,
-    },
-    MetricDef {
-        label: "Median ITL (ms)",
-        key: "median_itl_ms",
-        lower_is_better: true,
-    },
-    MetricDef {
-        label: "P99 ITL (ms)",
-        key: "p99_itl_ms",
-        lower_is_better: true,
-    },
-    MetricDef {
-        label: "Mean E2EL (ms)",
-        key: "mean_e2el_ms",
-        lower_is_better: true,
-    },
-    MetricDef {
-        label: "Median E2EL (ms)",
-        key: "median_e2el_ms",
-        lower_is_better: true,
-    },
-    MetricDef {
-        label: "P99 E2EL (ms)",
-        key: "p99_e2el_ms",
-        lower_is_better: true,
-    },
+];
+
+const LATENCY_METRICS: &[(&str, &str)] = &[
+    ("ttft", "TTFT"),
+    ("tpot", "TPOT"),
+    ("itl", "ITL"),
+    ("e2el", "E2EL"),
+];
+
+const RUN_METRICS: &[MetricDef] = &[
     MetricDef {
         label: "Completed requests",
         key: "completed",
@@ -194,16 +144,44 @@ pub fn compare_results(file_a: &str, file_b: &str) -> Result<()> {
     );
     println!("{:-<35} {:->12} {:->12} {:->10} {:->8}", "", "", "", "", "");
 
-    for metric in METRICS {
-        let val_a = get_f64(&json_a, metric.key);
-        let val_b = get_f64(&json_b, metric.key);
-
-        match (val_a, val_b) {
-            (Some(a), Some(b)) => print_diff_row(metric, a, b),
-            _ => {
-                // One or both values missing — skip
-            }
+    let print_metric = |key: &str, label: &str, lower_is_better| {
+        if let Some((a, b)) = get_f64(&json_a, key).zip(get_f64(&json_b, key)) {
+            print_diff_row(label, lower_is_better, a, b);
         }
+    };
+    for metric in THROUGHPUT_METRICS {
+        print_metric(metric.key, metric.label, metric.lower_is_better);
+    }
+    for &(metric, label) in LATENCY_METRICS {
+        let suffix = format!("_{metric}_ms");
+        print_metric(
+            &format!("mean{suffix}"),
+            &format!("Mean {label} (ms)"),
+            true,
+        );
+        print_metric(
+            &format!("median{suffix}"),
+            &format!("Median {label} (ms)"),
+            true,
+        );
+
+        let mut percentiles: Vec<_> = json_a
+            .as_object()
+            .into_iter()
+            .flat_map(|fields| fields.keys())
+            .filter_map(|key| {
+                let percentile = key.strip_prefix('p')?.strip_suffix(suffix.as_str())?;
+                let rank = percentile.parse::<f64>().ok()?;
+                (0.0..=100.0).contains(&rank).then_some((rank, percentile, key))
+            })
+            .collect();
+        percentiles.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (_, percentile, key) in percentiles {
+            print_metric(key, &format!("P{percentile} {label} (ms)"), true);
+        }
+    }
+    for metric in RUN_METRICS {
+        print_metric(metric.key, metric.label, metric.lower_is_better);
     }
 
     // Steady-state section — both sides must have the block; otherwise render N/A.
@@ -223,7 +201,7 @@ pub fn compare_results(file_a: &str, file_b: &str) -> Result<()> {
             let a = ss_a.get(m.key).and_then(|v| v.as_f64());
             let b = ss_b.get(m.key).and_then(|v| v.as_f64());
             match (a, b) {
-                (Some(a), Some(b)) => print_diff_row(m, a, b),
+                (Some(a), Some(b)) => print_diff_row(m.label, m.lower_is_better, a, b),
                 _ => println!("{:<35} N/A", m.label),
             }
         }
@@ -236,7 +214,7 @@ pub fn compare_results(file_a: &str, file_b: &str) -> Result<()> {
     Ok(())
 }
 
-fn print_diff_row(metric: &MetricDef, a: f64, b: f64) {
+fn print_diff_row(label: &str, lower_is_better: bool, a: f64, b: f64) {
     let delta = b - a;
     let pct = if a.abs() > 1e-10 {
         (delta / a) * 100.0
@@ -249,7 +227,7 @@ fn print_diff_row(metric: &MetricDef, a: f64, b: f64) {
     // Determine if change is good/bad/neutral
     let marker = if delta.abs() < 1e-10 {
         " "
-    } else if metric.lower_is_better {
+    } else if lower_is_better {
         if delta < 0.0 { "+" } else { "-" }
     } else if delta > 0.0 {
         "+"
@@ -266,7 +244,7 @@ fn print_diff_row(metric: &MetricDef, a: f64, b: f64) {
 
     println!(
         "{:<35} {:>12} {:>12} {:>10} {:>7}{}",
-        metric.label,
+        label,
         format_value(a),
         format_value(b),
         delta_str,

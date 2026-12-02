@@ -236,6 +236,16 @@ In this example, the benchmark observes two 40 ms ITL samples. The three tokens
 in the second streamed output do not create additional ITL samples, so mean ITL
 is 40 ms. TPOT is `(180 ms - 100 ms) / (5 - 1) = 20 ms/token`.
 
+#### Comparing Saved Rust Benchmark Results
+
+```bash
+vllm-bench --compare baseline.json candidate.json
+```
+
+For TTFT, TPOT, ITL, and E2EL, the main comparison table includes each
+percentile saved as a number in both result files, including custom percentiles
+selected with `--metric-percentiles`.
+
 #### Saving Server-Side Per-Request Metrics
 
 When the server is started with
