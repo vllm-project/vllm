@@ -754,6 +754,92 @@ async fn unary_generate_returns_collected_text() {
     server_task.abort();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn weight_versions_cover_the_whole_output_for_unary_and_streaming() {
+    let (inference, control, health, engine_task) = setup_grpc_service_with_engine_script(
+        b"engine-grpc-weight-versions",
+        default_ready_response(),
+        Arc::new(FakeTextBackend::default()),
+        None,
+        |dealer, push| {
+            boxed_test_future(async move {
+                for finish in [
+                    EngineCoreFinishReason::Length,
+                    EngineCoreFinishReason::Abort,
+                ] {
+                    let request = decode_add_request(&recv_engine_message(dealer).await);
+                    for (label, tokens, reason) in
+                        [("v7", vec![65, 66], None), ("v8", vec![67], Some(finish))]
+                    {
+                        let batch = RequestBatchOutputs {
+                            outputs: vec![request_output(&request.request_id, tokens, reason)],
+                            weight_version: Some(label.into()),
+                            ..Default::default()
+                        };
+                        send_outputs(push, batch.into()).await;
+                    }
+                }
+            })
+        },
+    )
+    .await;
+    let (channel, server_task) =
+        start_grpc_test_server(inference, control, health, Default::default()).await;
+    let mut client = InferenceClient::new(channel);
+    let request = pb::GenerateRequest {
+        prompt: Some(pb::generate_request::Prompt::Text("hello".into())),
+        ..Default::default()
+    };
+    let unary = client.generate(request.clone()).await.unwrap().into_inner();
+    let mut stream = client.generate_stream(request).await.unwrap().into_inner();
+    let mut streamed = Vec::new();
+    while let Some(response) = stream.message().await.unwrap() {
+        streamed.extend(response.outputs);
+    }
+    let last = streamed.pop().expect("terminal output");
+    assert!(!streamed.is_empty());
+    assert!(streamed.iter().all(|delta| delta.finish_info.is_none()));
+    for output in [unary.outputs.unwrap(), last] {
+        let versions = output.finish_info.unwrap().weight_versions.expect("weight versions");
+        let spans: Vec<_> = versions
+            .spans
+            .iter()
+            .map(|span| (span.version.as_str(), span.start, span.end))
+            .collect();
+        assert_eq!(spans, [("v7", 0, 2), ("v8", 2, 3)]);
+    }
+    engine_task.await.unwrap();
+    server_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn weight_versions_distinguish_zero_tokens_from_unlabelled_tokens() {
+    for (tokens, expected) in [(vec![], Some(vec![])), (vec![65], None)] {
+        let (mut client, server_task, engine_task) = grpc_test_server(
+            b"engine-grpc-unlabelled",
+            vec![(tokens, Some(EngineCoreFinishReason::Abort))],
+        )
+        .await;
+        let response = client
+            .generate(pb::GenerateRequest {
+                prompt: Some(pb::generate_request::Prompt::Text("hello".into())),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let finish = response.outputs.unwrap().finish_info.unwrap();
+        assert_eq!(
+            finish.weight_versions.map(|versions| versions.spans),
+            expected
+        );
+        engine_task.await.unwrap();
+        server_task.abort();
+    }
+}
+
 /// `vllm:request_render_duration_seconds` observations of `completion`
 /// renders for the test model.
 fn render_duration_count() -> f64 {
@@ -1737,6 +1823,48 @@ async fn streaming_generate_yields_incremental_responses() {
 
     engine_task.await.expect("mock engine task");
     server_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn streaming_generate_batches_tokens_by_request_stream_interval() {
+    for (stream_interval, expected) in [
+        (None, vec![1; 10]),
+        (Some(1), vec![1; 10]),
+        (Some(4), vec![1, 4, 4, 1]),
+        (Some(65_536), vec![1, 9]),
+    ] {
+        let output_specs = (0..10)
+            .map(|i| {
+                (
+                    vec![u32::from(b'a') + i],
+                    (i == 9).then_some(EngineCoreFinishReason::Length),
+                )
+            })
+            .collect();
+        let (mut client, server_task, engine_task) =
+            grpc_test_server(b"engine-grpc-stream-interval", output_specs).await;
+
+        let mut stream = client
+            .generate_stream(pb::GenerateRequest {
+                prompt: Some(pb::generate_request::Prompt::Text("hi".into())),
+                stream_interval,
+                ..Default::default()
+            })
+            .await
+            .expect("start stream")
+            .into_inner();
+        let mut sizes = Vec::new();
+        while let Some(reply) = stream.message().await.expect("stream message") {
+            if let Some(output) = reply.outputs {
+                sizes.push(output.num_tokens);
+            }
+        }
+        assert_eq!(sizes, expected);
+
+        engine_task.await.expect("mock engine task");
+        server_task.abort();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
