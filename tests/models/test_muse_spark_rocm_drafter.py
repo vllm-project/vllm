@@ -386,13 +386,13 @@ class _StockDraftKernel:
         self.tiny = tiny
         self.calls: list[dict] = []
 
-    def peer_layout(self, S, world=8):
+    def peer_layout(self, S, world=8, pro=False):
         return {}, 4096
 
-    def scratch_layout(self, S, world=8):
+    def scratch_layout(self, S, world=8, pro=False):
         return {}, 4096
 
-    def build_vllm(self, S, W, bs=16, kvfp8=False):
+    def build_vllm(self, S, W, pro=False, bs=16, kvfp8=False):
         return S
 
     def build(self, S):
