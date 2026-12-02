@@ -170,6 +170,40 @@ def test_transport_failure_is_reported_not_raised():
     assert r["stage"] == "transport" and not r["ok"] and r["wall"] >= 0
 
 
+def test_every_failing_path_carries_a_reason(server):
+    c = client(server)
+    for kind, stage in (("wrong", "wrong"), ("500", "http_500"), ("garbage", "unparsable")):
+        scripted(kind, "extract", 3)
+        r = c.send(("extract", 3))
+        assert r["stage"] == stage and r["detail"].strip(), kind
+    scripted("empty", "extract", 3)
+    r = c.send(("extract", 3))
+    assert r["stage"] == "reasoning-only" and r["detail"].strip()
+
+
+def test_failures_keep_the_reason_in_the_summary(server):
+    c = client(server)
+    scripted("500", "extract", 3)
+    r = c.send(("extract", 3))
+    scripted("wrong", "extract", 3)
+    w = c.send(("extract", 3))
+    assert r["detail"] and r["detail"] not in w["detail"]
+    s = ob.summarize([r, w], 1.0)
+    assert s["failures"]["http_500"][r["detail"]]["n"] == 1
+    entry = s["failures"]["wrong"][w["detail"]]
+    assert entry["n"] == 1 and entry["contracts"] == {"extract": 1}
+
+
+def test_failures_cap_distinct_texts_without_losing_counts():
+    rows = [{"contract": "extract", "wall": 0.1, "ok": False, "stage": "transport",
+             "detail": f"raison-{i}"} for i in range(5)]
+    rows.append({"contract": "extract", "wall": 0.1, "ok": True, "stage": "ok", "detail": ""})
+    f = ob.failure_details(rows, limit=2)["transport"]
+    assert sum(e["n"] for e in f.values()) == 5 and len(f) == 3
+    assert f["<more>"]["n"] == 3
+    assert ob.failure_details(rows[:0]) == {}
+
+
 def test_summarize_counts_stages_and_served_models():
     rows = [{"contract": "extract", "wall": 0.2, "ok": True, "stage": "ok", "served": "m",
              "completion_tokens": 4},

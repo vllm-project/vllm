@@ -22,7 +22,10 @@ came back", never as "the answer is correct".
 The key is read from ``--key-env`` (default OPENAI_API_KEY) or, if absent, by
 regex from ``--env-file``; no Authorization header is sent when there is none.
 It is never printed: only its sha256[:12]. Results go to ``--out`` as JSON
-(never inside the repository: they carry the seat's measurements).
+(never inside the repository: they carry the seat's measurements). Each run
+keeps ``stages`` and ``failures`` (per-stage reasons, capped at 200 distinct
+texts, no answers or prompts), so a failing report still says why. The printed
+banner and the report carry ``--base``: keep them out of public issues.
 """
 import argparse
 import hashlib
@@ -168,11 +171,37 @@ class Client:
         out["completion_tokens"] = usage.get("completion_tokens")
         if text is None or stage != "answer":
             out["stage"] = stage
+            out["detail"] = "no usable answer: " + stage
             return out
         ok, missing = judge(contract, i, text)
         out["ok"], out["stage"] = ok, "ok" if ok else "wrong"
         out["detail"] = "missing: " + ", ".join(missing)[:160]
         return out
+
+
+def failure_details(results, limit=200):
+    """Per-stage failure reasons, so the report says WHY a run failed.
+
+    ``Client.send`` fills ``detail`` on every failing path (transport, HTTP
+    status, unparsable body, empty/reasoning-only answer, missing values);
+    ``summarize`` only counts the stages. Keep the reasons themselves, without
+    answers or prompts, grouped by stage so a report stays small.
+    """
+    by_stage = {}
+    for r in results:
+        if r["ok"]:
+            continue
+        stage = r.get("stage") or "?"
+        text = (r.get("detail") or "").strip()
+        key = text or "-"
+        bucket = by_stage.setdefault(stage, {})
+        if key not in bucket and len(bucket) >= limit:
+            key = "<more>"
+        entry = bucket.setdefault(key, {"n": 0, "contracts": {}})
+        entry["n"] += 1
+        contract = r.get("contract") or "?"
+        entry["contracts"][contract] = entry["contracts"].get(contract, 0) + 1
+    return by_stage
 
 
 def summarize(results, wall):
@@ -195,6 +224,7 @@ def summarize(results, wall):
         "p50_s": q(walls, 0.50), "p95_s": q(walls, 0.95),
         "p50_ok_s": q(ok_walls, 0.50), "p95_ok_s": q(ok_walls, 0.95),
         "stages": dict(sorted(stages.items(), key=lambda kv: -kv[1])),
+        "failures": failure_details(results),
         "served": served,
         "completion_tokens_mean": round(sum(tokens) / len(tokens), 1) if tokens else None,
     }
