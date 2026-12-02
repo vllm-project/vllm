@@ -480,7 +480,7 @@ def lmhead_skinny_guard_permits(weight: torch.Tensor, n: int) -> bool:
 def rocm_unquantized_gemm_impl(
     x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None
 ) -> torch.Tensor:
-    return _rocm_unquantized_gemm(x, weight, bias)
+    return rocm_unquantized_gemm_dispatch(x, weight, bias)
 
 
 def _aiter_tuned_gemm_libtype(
@@ -499,7 +499,7 @@ def _aiter_tuned_gemm_libtype(
     )["libtype"]
 
 
-def _rocm_unquantized_gemm(
+def rocm_unquantized_gemm_dispatch(
     x: torch.Tensor,
     weight: torch.Tensor,
     bias: torch.Tensor | None = None,
