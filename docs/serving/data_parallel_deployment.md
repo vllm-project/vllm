@@ -22,7 +22,9 @@ There are two distinct modes supported for online deployments - self-contained w
 
 ## Coordinator startup timeout
 
-At startup, the frontend waits up to 120 seconds for the DP coordinator to report its ZMQ socket addresses. To change this limit, set `--data-parallel-coordinator-startup-timeout-seconds` on the rank 0 node, or `data-parallel-coordinator-startup-timeout-seconds` in the [serve YAML config](../configuration/serve_args.md). It applies to every online DP deployment that starts a coordinator, including non-MoE models with internal or hybrid load balancing.
+When the DP coordinator binds a ZMQ socket to TCP port 0, the frontend waits up to 120 seconds for the coordinator to report the assigned addresses. To change this limit, set `--data-parallel-coordinator-startup-timeout-seconds` on the rank 0 node, or `data-parallel-coordinator-startup-timeout-seconds` in the [serve YAML config](../configuration/serve_args.md).
+
+When all coordinator sockets use IPC, the frontend can launch the engines with the known socket paths while the coordinator starts. This address timeout applies only to the TCP case.
 
 !!! note
     With multi-node DP and the multiprocessing backend, each engine on a remote node waits at most 5 minutes for rank 0 to reply, and rank 0 can only reply after its coordinator has started. Raising the coordinator timeout does not extend this limit. If rank 0 needs longer, start the remote nodes later.

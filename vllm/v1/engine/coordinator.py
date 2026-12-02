@@ -106,7 +106,8 @@ class DPCoordinator:
         back_output_address = get_engine_client_zmq_addr(local_only_eng, host=host)
 
         context = get_mp_context()
-        parent_zmq_addr_pipe, child_zmq_addr_pipe = context.Pipe(duplex=False)
+        # The parent already knows the IPC paths. TCP port 0 is assigned at bind.
+        pipes = None if local_only and local_only_eng else context.Pipe(duplex=False)
         self.proc: multiprocessing.Process = context.Process(
             target=DPCoordinatorProc.run_coordinator,
             name="VLLM_DP_Coordinator",
@@ -115,22 +116,20 @@ class DPCoordinator:
                 "front_publish_address": front_publish_address,
                 "back_output_address": back_output_address,
                 "back_publish_address": back_publish_address,
-                "zmq_addr_pipe": child_zmq_addr_pipe,
+                "zmq_addr_pipe": pipes[1] if pipes else None,
                 "enable_wave_coordination": enable_wave_coordination,
                 "logging_config": logging_config,
             },
             daemon=True,
         )
         self.proc.start()
-        child_zmq_addr_pipe.close()
-        (
-            front_publish_address,
-            back_output_address,
-            back_publish_address,
-        ) = self._wait_for_zmq_addrs(
-            parent_zmq_addr_pipe,
-            timeout=parallel_config.data_parallel_coordinator_startup_timeout_seconds,
-        )
+        if pipes is not None:
+            parent_pipe, child_pipe = pipes
+            child_pipe.close()
+            timeout = parallel_config.data_parallel_coordinator_startup_timeout_seconds
+            front_publish_address, back_output_address, back_publish_address = (
+                self._wait_for_zmq_addrs(parent_pipe, timeout=timeout)
+            )
 
         self.stats_publish_address = front_publish_address
         self.coord_in_address = back_publish_address

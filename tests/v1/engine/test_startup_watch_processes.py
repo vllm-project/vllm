@@ -3,7 +3,7 @@
 
 import os
 from contextlib import nullcontext
-from multiprocessing import connection
+from multiprocessing import connection, get_context
 from multiprocessing.process import BaseProcess
 from threading import Event
 from types import SimpleNamespace
@@ -35,8 +35,20 @@ from vllm.v1.executor import UniProcExecutor, multiproc_executor
 pytestmark = pytest.mark.skip_global_cleanup
 
 
-def test_dp_coordinator_startup_timeout(monkeypatch: pytest.MonkeyPatch):
-    """The configured timeout bounds the wait, and expiry stops the child."""
+@pytest.mark.parametrize(
+    "tcp_config",
+    [
+        pytest.param({"data_parallel_size_local": 1}, id="tcp-engines"),
+        pytest.param(
+            {"data_parallel_size_local": 2, "data_parallel_hybrid_lb": True},
+            id="tcp-frontend",
+        ),
+    ],
+)
+def test_dp_coordinator_startup_timeout(
+    monkeypatch: pytest.MonkeyPatch, tcp_config: dict
+):
+    """The configured timeout bounds the TCP address wait."""
     context = MagicMock()
     context.Pipe.return_value = (MagicMock(), MagicMock())
     monkeypatch.setattr(coordinator_module, "get_mp_context", lambda: context)
@@ -47,8 +59,8 @@ def test_dp_coordinator_startup_timeout(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(coordinator_module, "shutdown", shutdown)
     parallel_config = ParallelConfig(
         data_parallel_size=2,
-        data_parallel_size_local=2,
         data_parallel_coordinator_startup_timeout_seconds=300,
+        **tcp_config,
     )
 
     with pytest.raises(RuntimeError, match="timeout=300 seconds"):
@@ -56,6 +68,60 @@ def test_dp_coordinator_startup_timeout(monkeypatch: pytest.MonkeyPatch):
 
     assert wait.call_args.kwargs["timeout"] == 300
     shutdown.assert_called_once_with([context.Process.return_value])
+
+
+def _run_coordinator_after_release(release_bind, target, kwargs):
+    if release_bind.wait(timeout=30):
+        target(**kwargs)
+
+
+def test_dp_coordinator_ipc_connect_before_bind(monkeypatch: pytest.MonkeyPatch):
+    """IPC peers can subscribe before the coordinator binds and receive READY."""
+    context = get_context("spawn")
+    release_bind = context.Event()
+    spawn_process = context.Process
+
+    def create_process(*, target, kwargs, **options):
+        return spawn_process(
+            target=_run_coordinator_after_release,
+            args=(release_bind, target, kwargs),
+            **options,
+        )
+
+    monkeypatch.setattr(context, "Process", create_process)
+    monkeypatch.setattr(coordinator_module, "get_mp_context", lambda: context)
+    coordinator = coordinator_module.DPCoordinator(
+        ParallelConfig(
+            data_parallel_size=2,
+            data_parallel_size_local=2,
+            data_parallel_coordinator_startup_timeout_seconds=1,
+        )
+    )
+    try:
+        engine_input, engine_output = coordinator.get_engine_socket_addresses()
+        assert all(
+            address.startswith("ipc://")
+            for address in (
+                coordinator.get_stats_publish_address(),
+                engine_input,
+                engine_output,
+            )
+        )
+        with (
+            zmq.Context() as zmq_context,
+            zmq_context.socket(zmq.XSUB) as rank0,
+            zmq_context.socket(zmq.XSUB) as rank1,
+        ):
+            for rank in (rank0, rank1):
+                rank.linger = 0
+                rank.rcvtimeo = 30_000
+                rank.connect(engine_input)
+                rank.send(b"\x01")
+            release_bind.set()
+            assert rank0.recv() == b"READY"
+            assert rank1.recv() == b"READY"
+    finally:
+        coordinator.shutdown()
 
 
 @pytest.mark.parametrize(
