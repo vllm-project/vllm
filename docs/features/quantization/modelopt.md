@@ -48,7 +48,7 @@ module prefix and decoder layer indices before constructing quantized layers.
     time from the backends available on the current platform (CUTLASS,
     FlashInfer, Marlin, and others). On GPUs without a supported native FP4
     GEMM kernel, vLLM falls back to weight-only (W4A16) execution via Marlin
-    and logs the selected backend at info level. This may reduce throughput
+    and logs a warning. This may reduce throughput
     for compute-heavy workloads. Use `--linear-backend` to override the automatic selection
     (this replaces the deprecated `VLLM_NVFP4_GEMM_BACKEND` environment
     variable). Values relevant to NVFP4 include `cutlass`,
