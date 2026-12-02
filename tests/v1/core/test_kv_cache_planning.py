@@ -12,7 +12,7 @@ import vllm.v1.core.kv_cache_utils as kv_cache_utils
 from tests.v1.core.utils import (
     chunked_local_layer,
     full_layer,
-    get_kv_cache_config,
+    get_scheduler_kv_cache_config,
     get_kv_cache_configs,
     mamba_layer,
     new_kv_cache_group,
@@ -801,7 +801,7 @@ def test_pipeline_stages_describe_every_stage():
     vllm_config.cache_config.kv_cache_layout = "LBNHC"
     vllm_config.parallel_config.pipeline_parallel_size = 2
 
-    stages = get_kv_cache_config(
+    stages = get_scheduler_kv_cache_config(
         vllm_config, layer_configs, [2**30] * 4
     ).pipeline_stages
 
@@ -825,7 +825,9 @@ def test_workers_share_the_whole_model_stages():
     vllm_config = VllmConfig(model_config=ModelConfig(max_model_len=512))
     vllm_config.cache_config.kv_cache_layout = "LBNHC"
 
-    kv_cache_config = get_kv_cache_config(vllm_config, layer_configs, [2**30] * 4)
+    kv_cache_config = get_scheduler_kv_cache_config(
+        vllm_config, layer_configs, [2**30] * 4
+    )
 
     assert sorted(
         name for group in kv_cache_config.kv_cache_groups for name in group.layer_names
@@ -2318,7 +2320,9 @@ def test_dflash_drafter_sliding_window_layers_back_only_their_tail(
     }
     manager_config_by_layer = {
         name: group.manager_config
-        for group in get_kv_cache_config(config, [layers], [2**30]).kv_cache_groups
+        for group in get_scheduler_kv_cache_config(
+            config, [layers], [2**30]
+        ).kv_cache_groups
         for name in group.layer_names
     }
 
@@ -2389,7 +2393,7 @@ def test_kv_tp_replicas(monkeypatch, specs, expected):
     )
     vllm_config.cache_config.kv_cache_layout = "LBNHC"
     mem = sum(lc.spec.page_size_bytes for lc in specs.values()) * 10
-    kv_cache_config = get_kv_cache_config(vllm_config, [specs], [mem])
+    kv_cache_config = get_scheduler_kv_cache_config(vllm_config, [specs], [mem])
     assert kv_cache_config.kv_tp_replicas == expected
     assert kv_cache_config.for_workers([specs])[0].kv_tp_replicas == expected
 

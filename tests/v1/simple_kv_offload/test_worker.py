@@ -24,7 +24,7 @@ if not current_platform.is_cuda_alike():
 
 from tests.v1.attention.utils import dense_kv_cache_tensor, dense_kv_cache_views
 from tests.v1.core.utils import (
-    get_kv_cache_config,
+    get_scheduler_kv_cache_config,
     new_kv_cache_layer,
     new_mamba_layer,
     new_sliding_window_layer,
@@ -606,7 +606,9 @@ def test_cpu_blocks_follow_the_planned_pipeline_stages(
     vllm_config = VllmConfig(model_config=ModelConfig(max_model_len=512))
     vllm_config.cache_config.kv_cache_layout = layout.name
     vllm_config.parallel_config.pipeline_parallel_size = 2
-    kv_cache_config = get_kv_cache_config(vllm_config, layer_configs, [2**22] * 2)
+    kv_cache_config = get_scheduler_kv_cache_config(
+        vllm_config, layer_configs, [2**22] * 2
+    )
     stages = kv_cache_config.pipeline_stages
     page = full.spec.page_size_bytes
     assert [stage.bytes_per_block for stage in stages] == [page, 2 * page]

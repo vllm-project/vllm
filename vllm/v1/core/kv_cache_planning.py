@@ -1357,7 +1357,7 @@ def _combine_kv_cache_configs(
     )
 
 
-def get_kv_cache_config(
+def get_scheduler_kv_cache_config(
     vllm_config: VllmConfig,
     layer_configs: list[dict[str, KVCacheLayerConfig]],
     available_memory: list[int],
@@ -1572,7 +1572,7 @@ class DefaultKVCacheConfigBuilder(KVCacheConfigBuilder):
     Subclasses override only the hooks they need. The planning flow and its
     invariants (`num_gpu_blocks_override`, null-block reservation, auto-fit,
     admission checks, cross-rank convergence) stay in the Core-owned
-    `get_kv_cache_config`.
+    `get_scheduler_kv_cache_config`.
     """
 
     def get_kv_cache_groups(
@@ -1622,7 +1622,7 @@ def shrink_kv_cache_config(
         groups = kv_cache_config.stage_groups(stage)
         if groups:
             # The null block is held back by the BlockPool, as in the capacity
-            # check of `get_kv_cache_config`.
+            # check of `get_scheduler_kv_cache_config`.
             _check_enough_kv_cache_memory(
                 builder,
                 vllm_config,

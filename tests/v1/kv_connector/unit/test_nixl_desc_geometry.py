@@ -2746,7 +2746,7 @@ def _real_model_side(model, layout):
     from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
     from vllm.v1.core.kv_cache_planning import (
         get_global_kv_cache_groups,
-        get_kv_cache_config,
+        get_scheduler_kv_cache_config,
     )
     from vllm.v1.worker.utils import allocate_kv_cache
 
@@ -2777,7 +2777,7 @@ def _real_model_side(model, layout):
     vllm_config.cache_config.num_gpu_blocks_override = 2 + sum(
         _blocks_per_request(g) for g in groups
     )
-    kv_cache_config = get_kv_cache_config(
+    kv_cache_config = get_scheduler_kv_cache_config(
         vllm_config, [layer_configs], [1 << 40], groups
     ).for_workers([layer_configs])[0]
     kv_cache_config.kv_cache_layout = vllm_config.cache_config.kv_cache_layout

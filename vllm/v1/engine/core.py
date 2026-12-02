@@ -60,7 +60,7 @@ from vllm.v1.core import kv_cache_utils
 from vllm.v1.core.kv_cache_planning import (
     finalize_extensible_kv_cache,
     get_global_kv_cache_groups,
-    get_kv_cache_config,
+    get_scheduler_kv_cache_config,
     resolve_mamba_block_size,
 )
 from vllm.v1.core.kv_cache_utils import (
@@ -348,7 +348,7 @@ class EngineCore:
         # Track max_model_len before KV cache config to detect auto-fit changes
         max_model_len_before = vllm_config.model_config.max_model_len
 
-        scheduler_kv_cache_config = get_kv_cache_config(
+        scheduler_kv_cache_config = get_scheduler_kv_cache_config(
             vllm_config, layer_configs, available_gpu_memory, global_kv_cache_groups
         )
         scheduler_kv_cache_config.kv_cache_layout = (

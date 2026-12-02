@@ -489,13 +489,13 @@ def new_mla_spec(cache_dtype_str=None, block_size: int = 16):
     )
 
 
-def get_kv_cache_config(
+def get_scheduler_kv_cache_config(
     vllm_config: VllmConfig,
     layer_configs: list[dict[str, KVCacheLayerConfig]],
     available_memory: list[int],
 ) -> KVCacheConfig:
     """The scheduler's config."""
-    return kv_cache_planning.get_kv_cache_config(
+    return kv_cache_planning.get_scheduler_kv_cache_config(
         vllm_config,
         layer_configs,
         available_memory,
@@ -509,5 +509,7 @@ def get_kv_cache_configs(
     available_memory: list[int],
 ) -> list[KVCacheConfig]:
     """Each worker's config."""
-    kv_cache_config = get_kv_cache_config(vllm_config, layer_configs, available_memory)
+    kv_cache_config = get_scheduler_kv_cache_config(
+        vllm_config, layer_configs, available_memory
+    )
     return kv_cache_config.for_workers(layer_configs)

@@ -15,7 +15,7 @@ import vllm.v1.core.kv_cache_planning as kv_cache_planning
 import vllm.v1.core.kv_cache_utils as kv_cache_utils
 from tests.v1.core.utils import (
     full_layer,
-    get_kv_cache_config,
+    get_scheduler_kv_cache_config,
     mamba_layer,
     new_kv_cache_group,
     new_kv_cache_spec,
@@ -1962,7 +1962,9 @@ def test_pp_stages_share_the_zeroing_contract(first_dtype, second_dtype, needs_z
             "layer_3": full_layer(new_kv_cache_spec(dtype=second_dtype)),
         },
     ]
-    kv_cache_config = get_kv_cache_config(config, layer_configs, [2**20, 2**20])
+    kv_cache_config = get_scheduler_kv_cache_config(
+        config, layer_configs, [2**20, 2**20]
+    )
     assert kv_cache_config.needs_kv_cache_zeroing is needs_zeroing
     for worker_config in kv_cache_config.for_workers(layer_configs):
         assert worker_config.needs_kv_cache_zeroing is needs_zeroing
