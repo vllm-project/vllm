@@ -5,10 +5,12 @@ and final state must stay bit-identical to the stock autotune space."""
 
 from __future__ import annotations
 
-import contextlib
+from dataclasses import dataclass
+from typing import Any, NamedTuple
 
 import pytest
 import torch
+import torch.nn.functional as F
 
 from vllm.third_party.flash_linear_attention.ops import (
     cdna3,
@@ -19,300 +21,292 @@ from vllm.third_party.flash_linear_attention.ops import (
     wy_fast,
 )
 from vllm.third_party.flash_linear_attention.ops.chunk import chunk_gated_delta_rule
+from vllm.third_party.flash_linear_attention.ops.kda import chunk_kda
 from vllm.third_party.flash_linear_attention.ops.utils import is_cdna3
 from vllm.triton_utils import triton
 from vllm.utils.platform_utils import num_compute_units
 from vllm.utils.torch_utils import set_random_seed
 
-# kernel label -> (kernel, CDNA3 configs, stock configs)
-KERNELS = {
-    "chunk_o": (
-        lambda: chunk_o.chunk_fwd_kernel_o,
-        lambda: list(cdna3._FWD_O_CDNA3),
-        lambda: _autotuner(chunk_o.chunk_fwd_kernel_o).configs,
-    ),
-    "chunk_delta_h": (
-        lambda: chunk_delta_h.chunk_gated_delta_rule_fwd_kernel_h_blockdim64,
-        lambda: [cdna3._FWD_H_CDNA3],
-        lambda: (
-            _autotuner(
-                chunk_delta_h.chunk_gated_delta_rule_fwd_kernel_h_blockdim64
-            ).configs
-        ),
-    ),
-    "chunk_scaled_dot_kkt": (
-        lambda: chunk_scaled_dot_kkt.chunk_scaled_dot_kkt_fwd_kernel,
-        lambda: list(cdna3._KKT_CDNA3),
-        lambda: (
-            _autotuner(chunk_scaled_dot_kkt.chunk_scaled_dot_kkt_fwd_kernel).configs
-        ),
-    ),
-    "wy_fast": (
-        lambda: wy_fast.recompute_w_u_fwd_kernel,
-        lambda: list(cdna3._WU_CDNA3),
-        lambda: _autotuner(wy_fast.recompute_w_u_fwd_kernel).configs,
-    ),
-    "solve_tril_merge64": (
-        lambda: solve_tril.merge_16x16_to_64x64_inverse_kernel,
-        lambda: solve_tril._MERGE_64_CONFIGS,
-        lambda: solve_tril._MERGE_64_STOCK,
-    ),
-}
-# The CDNA3 picker for each kernel that chooses its config per launch.
-PICKERS = {
-    "chunk_o": "_fwd_o_cdna3_config",
-    "chunk_delta_h": "_fwd_h_cdna3_config",
-    "chunk_scaled_dot_kkt": "_kkt_cdna3_config",
-    "wy_fast": "_wu_cdna3_config",
-}
-
-# Ragged and not a multiple of the 64-token chunk, so masked tails run.
-SEQ_LENS = [137, 64, 391, 432]
-SHAPES = {
-    "16x48": (16, 48, 128, 128),
-    "2x8": (2, 8, 128, 128),
-    "30x30_k96_v192": (30, 30, 96, 192),
-}
-HEAD_DIM = 128
+pytestmark = pytest.mark.skipif(not is_cdna3, reason="CDNA3-specific configs")
 
 
-def _autotuner(kernel):
-    seen = kernel
-    while not hasattr(kernel, "configs"):
-        kernel = getattr(kernel, "fn", None)
-        if kernel is None:
+def autotuner_of(jit_fn: Any) -> Any:
+    seen = jit_fn
+    while not hasattr(jit_fn, "configs"):
+        jit_fn = getattr(jit_fn, "fn", None)
+        if jit_fn is None:
             raise AssertionError(f"no triton.Autotuner under {seen!r}")
-    return kernel
+    return jit_fn
 
 
-@contextlib.contextmanager
-def _pinned(name, configs):
-    if name in PICKERS:
-        # Picked at launch on CDNA3: pin one config, or keep the real choice.
-        attr = PICKERS[name]
-        pick = getattr(cdna3, attr)
-        if len(configs) == 1:
-            setattr(cdna3, attr, lambda *_: configs[0])
-        try:
-            yield
-        finally:
-            setattr(cdna3, attr, pick)
-        return
-    tuner = _autotuner(KERNELS[name][0]())
-    saved_configs, saved_cache = tuner.configs, dict(tuner.cache)
-    tuner.configs = list(configs)
-    tuner.cache.clear()
-    try:
-        yield
-    finally:
-        tuner.configs = saved_configs
-        tuner.cache.clear()
-        tuner.cache.update(saved_cache)
+@dataclass(frozen=True)
+class TunedKernel:
+    name: str
+    jit_fn: Any
+    cdna3_configs: tuple[triton.Config, ...]
+    stock_configs: tuple[triton.Config, ...]
+    # Function in ops.cdna3 that picks the config per launch; None if autotuned.
+    picker: str | None = None
 
 
-def _inputs(hg, h, dk, dv, dtype, device="cuda"):
-    set_random_seed(0)
-    total = sum(SEQ_LENS)
-    cu = torch.zeros(len(SEQ_LENS) + 1, dtype=torch.int32)
-    cu[1:] = torch.tensor(SEQ_LENS, dtype=torch.int32).cumsum(0)
-    return dict(
-        q=torch.randn(1, total, hg, dk, dtype=dtype, device=device),
-        k=torch.nn.functional.normalize(
-            torch.randn(1, total, hg, dk, dtype=dtype, device=device),
-            p=2,
-            dim=-1,
-        ),
-        v=torch.randn(1, total, h, dv, dtype=dtype, device=device),
-        g=torch.nn.functional.logsigmoid(
-            torch.rand(1, total, h, dtype=torch.float32, device=device)
-        ),
-        beta=torch.rand(1, total, h, dtype=dtype, device=device).sigmoid(),
-        initial_state=torch.randn(
-            len(SEQ_LENS), h, dv, dk, dtype=torch.float32, device=device
-        )
-        * 0.05,
-        output_final_state=True,
-        cu_seqlens=cu.to(device),
-        use_qk_l2norm_in_kernel=True,
-    )
+CHUNK_O = TunedKernel(
+    name="chunk_o",
+    jit_fn=chunk_o.chunk_fwd_kernel_o,
+    cdna3_configs=tuple(cdna3._FWD_O_CDNA3),
+    stock_configs=tuple(autotuner_of(chunk_o.chunk_fwd_kernel_o).configs),
+    picker="_fwd_o_cdna3_config",
+)
+FWD_H = TunedKernel(
+    name="chunk_delta_h",
+    jit_fn=chunk_delta_h.chunk_gated_delta_rule_fwd_kernel_h_blockdim64,
+    cdna3_configs=(cdna3._FWD_H_CDNA3,),
+    stock_configs=tuple(
+        autotuner_of(
+            chunk_delta_h.chunk_gated_delta_rule_fwd_kernel_h_blockdim64
+        ).configs
+    ),
+    picker="_fwd_h_cdna3_config",
+)
+KKT = TunedKernel(
+    name="chunk_scaled_dot_kkt",
+    jit_fn=chunk_scaled_dot_kkt.chunk_scaled_dot_kkt_fwd_kernel,
+    cdna3_configs=tuple(cdna3._KKT_CDNA3),
+    stock_configs=tuple(
+        autotuner_of(chunk_scaled_dot_kkt.chunk_scaled_dot_kkt_fwd_kernel).configs
+    ),
+    picker="_kkt_cdna3_config",
+)
+WU = TunedKernel(
+    name="wy_fast",
+    jit_fn=wy_fast.recompute_w_u_fwd_kernel,
+    cdna3_configs=tuple(cdna3._WU_CDNA3),
+    stock_configs=tuple(autotuner_of(wy_fast.recompute_w_u_fwd_kernel).configs),
+    picker="_wu_cdna3_config",
+)
+MERGE64 = TunedKernel(
+    name="solve_tril_merge64",
+    jit_fn=solve_tril.merge_16x16_to_64x64_inverse_kernel,
+    cdna3_configs=tuple(solve_tril._MERGE_64_CONFIGS),
+    stock_configs=tuple(solve_tril._MERGE_64_STOCK),
+)
+GDN_KERNELS = (CHUNK_O, FWD_H, KKT, WU, MERGE64)
+KDA_KERNELS = (FWD_H, MERGE64)
 
 
-def _run(inputs, pins, op=chunk_gated_delta_rule):
+def config_id(cfg: triton.Config) -> str:
+    tiles = [f"{k}{v}" for k, v in cfg.kwargs.items() if k.isupper()]
+    return "_".join([*tiles, f"w{cfg.num_warps}s{cfg.num_stages}"])
+
+
+def each_cdna3_config(kernels):
+    return [
+        pytest.param(kernel, cfg, id=f"{kernel.name}-{config_id(cfg)}")
+        for kernel in kernels
+        for cfg in kernel.cdna3_configs
+    ]
+
+
+def force_config(monkeypatch, kernel: TunedKernel, cfg: triton.Config) -> None:
+    """Make every launch of `kernel` use `cfg`."""
+    if kernel.picker is not None:
+        monkeypatch.setattr(cdna3, kernel.picker, lambda *_: cfg)
+    else:
+        monkeypatch.setattr(autotuner_of(kernel.jit_fn), "configs", [cfg])
+
+
+def force_stock(monkeypatch, kernels) -> None:
+    """Run each kernel on the first config of its stock autotune list."""
+    for kernel in kernels:
+        force_config(monkeypatch, kernel, kernel.stock_configs[0])
+
+
+@pytest.fixture(autouse=True)
+def nan_filled_empty():
+    """NaN-fill torch.empty so an unwritten tile cannot pass on stale memory."""
     was_on = torch.are_deterministic_algorithms_enabled()
     warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
-    # NaN-fills torch.empty so an unwritten tile cannot pass on stale memory.
     torch.use_deterministic_algorithms(True, warn_only=True)
-    try:
-        with contextlib.ExitStack() as stack:
-            for name, configs in pins:
-                stack.enter_context(_pinned(name, configs))
-            out, state = op(**inputs)
-    finally:
-        torch.use_deterministic_algorithms(was_on, warn_only=warn_only)
-    return out.clone(), state.clone()
-
-
-def _stock_pins(names):
-    return [(n, KERNELS[n][2]()[:1]) for n in names]
-
-
-def _gfx_pin_sets(names, kernel_name):
-    """kernel_name's CDNA3 configs one at a time, or for "all" every launch choice."""
-    if kernel_name == "all":
-        return [[(n, KERNELS[n][1]()) for n in names]]
-    stock = dict(_stock_pins(names))
-    return [
-        [(n, [cfg] if n == kernel_name else stock[n]) for n in names]
-        for cfg in KERNELS[kernel_name][1]()
-    ]
+    yield
+    torch.use_deterministic_algorithms(was_on, warn_only=warn_only)
 
 
 DTYPES = {"bf16": torch.bfloat16, "fp16": torch.float16}
 
-
-@pytest.mark.skipif(not is_cdna3, reason="CDNA3-specific configs")
-@pytest.mark.parametrize("dtype", list(DTYPES))
-@pytest.mark.parametrize("shape", list(SHAPES))
-@pytest.mark.parametrize("kernel_name", [*KERNELS, "all"])
-@torch.inference_mode()
-def test_cdna3_config_matches_stock(kernel_name, shape, dtype):
-    """Each CDNA3 config, and every launch-time choice, reproduces stock output."""
-    hg, h, dk, dv = SHAPES[shape]
-    inputs = _inputs(hg, h, dk, dv, DTYPES[dtype])
-    ref_out, ref_state = _run(inputs, _stock_pins(KERNELS))
-    for i, pins in enumerate(_gfx_pin_sets(list(KERNELS), kernel_name)):
-        out, state = _run(inputs, pins)
-        tag = f"{kernel_name}[{i}]/{shape}/{dtype}"
-        assert torch.equal(ref_out, out), f"{tag}: output changed"
-        assert torch.equal(ref_state, state), f"{tag}: final state changed"
+# Ragged and not a multiple of the 64-token chunk, so masked tails run.
+SEQ_LENS = [137, 64, 391, 432]
 
 
-_KDA_SHARED = ["chunk_delta_h", "solve_tril_merge64"]
+class GdnShape(NamedTuple):
+    num_k_heads: int
+    num_v_heads: int
+    head_k_dim: int
+    head_v_dim: int
 
 
-def _kda_inputs(h, dtype, device="cuda"):
-    set_random_seed(0)
-    total = sum(SEQ_LENS)
+GDN_SHAPES = {
+    "16x48": GdnShape(16, 48, 128, 128),
+    "2x8": GdnShape(2, 8, 128, 128),
+    "30x30_k96_v192": GdnShape(30, 30, 96, 192),
+}
+KDA_HEADS = [8, 32]
+KDA_HEAD_DIM = 128
+
+
+def cu_seqlens(device: str) -> torch.Tensor:
     cu = torch.zeros(len(SEQ_LENS) + 1, dtype=torch.int32)
     cu[1:] = torch.tensor(SEQ_LENS, dtype=torch.int32).cumsum(0)
+    return cu.to(device)
+
+
+def gdn_inputs(shape: GdnShape, dtype: torch.dtype, device: str = "cuda") -> dict:
+    set_random_seed(0)
+    tokens = sum(SEQ_LENS)
+    hk, hv, dk, dv = shape
     return dict(
-        q=torch.randn(1, total, h, HEAD_DIM, dtype=dtype, device=device),
-        k=torch.randn(1, total, h, HEAD_DIM, dtype=dtype, device=device),
-        v=torch.randn(1, total, h, HEAD_DIM, dtype=dtype, device=device),
-        # Per-key-dim gate; this is what drives the kernel's USE_GK branch.
-        g=torch.nn.functional.logsigmoid(
-            torch.rand(1, total, h, HEAD_DIM, dtype=torch.float32, device=device)
+        q=torch.randn(1, tokens, hk, dk, dtype=dtype, device=device),
+        k=F.normalize(
+            torch.randn(1, tokens, hk, dk, dtype=dtype, device=device), p=2, dim=-1
         ),
-        beta=torch.rand(1, total, h, dtype=dtype, device=device).sigmoid(),
+        v=torch.randn(1, tokens, hv, dv, dtype=dtype, device=device),
+        g=F.logsigmoid(torch.rand(1, tokens, hv, dtype=torch.float32, device=device)),
+        beta=torch.rand(1, tokens, hv, dtype=dtype, device=device).sigmoid(),
         initial_state=torch.randn(
-            len(SEQ_LENS), h, HEAD_DIM, HEAD_DIM, dtype=torch.float32, device=device
+            len(SEQ_LENS), hv, dv, dk, dtype=torch.float32, device=device
         )
         * 0.05,
         output_final_state=True,
-        cu_seqlens=cu.to(device),
+        cu_seqlens=cu_seqlens(device),
         use_qk_l2norm_in_kernel=True,
     )
 
 
-@pytest.mark.skipif(not is_cdna3, reason="CDNA3-specific configs")
-@pytest.mark.parametrize("dtype", list(DTYPES))
-@pytest.mark.parametrize("h", [8, 32])
-@pytest.mark.parametrize("kernel_name", [*_KDA_SHARED, "all"])
+def kda_inputs(num_heads: int, dtype: torch.dtype, device: str = "cuda") -> dict:
+    """Fresh inputs for every call: chunk_kda overwrites v in place."""
+    set_random_seed(0)
+    tokens, d = sum(SEQ_LENS), KDA_HEAD_DIM
+    return dict(
+        q=torch.randn(1, tokens, num_heads, d, dtype=dtype, device=device),
+        k=torch.randn(1, tokens, num_heads, d, dtype=dtype, device=device),
+        v=torch.randn(1, tokens, num_heads, d, dtype=dtype, device=device),
+        # Per-key-dim gate; this is what drives the kernel's USE_GK branch.
+        g=F.logsigmoid(
+            torch.rand(1, tokens, num_heads, d, dtype=torch.float32, device=device)
+        ),
+        beta=torch.rand(1, tokens, num_heads, dtype=dtype, device=device).sigmoid(),
+        initial_state=torch.randn(
+            len(SEQ_LENS), num_heads, d, d, dtype=torch.float32, device=device
+        )
+        * 0.05,
+        output_final_state=True,
+        cu_seqlens=cu_seqlens(device),
+        use_qk_l2norm_in_kernel=True,
+    )
+
+
+def run(op, inputs: dict) -> tuple[torch.Tensor, torch.Tensor]:
+    out, final_state = op(**inputs)
+    return out.clone(), final_state.clone()
+
+
+def assert_same(actual, expected) -> None:
+    assert torch.equal(actual[0], expected[0]), "output changed"
+    assert torch.equal(actual[1], expected[1]), "final state changed"
+
+
+@pytest.mark.parametrize("dtype", list(DTYPES.values()), ids=list(DTYPES))
+@pytest.mark.parametrize("shape", list(GDN_SHAPES.values()), ids=list(GDN_SHAPES))
+@pytest.mark.parametrize("kernel,cfg", each_cdna3_config(GDN_KERNELS))
 @torch.inference_mode()
-def test_cdna3_config_matches_stock_on_kda(kernel_name, h, dtype):
-    """The two configs shared with KDA reproduce stock output on its path too."""
-    from vllm.third_party.flash_linear_attention.ops.kda import chunk_kda
-
-    td = DTYPES[dtype]
-    # chunk_kda consumes v in place, so every call needs fresh inputs.
-    ref_out, ref_state = _run(_kda_inputs(h, td), _stock_pins(_KDA_SHARED), chunk_kda)
-    for i, pins in enumerate(_gfx_pin_sets(_KDA_SHARED, kernel_name)):
-        out, state = _run(_kda_inputs(h, td), pins, chunk_kda)
-        tag = f"kda/{kernel_name}[{i}]/h{h}/{dtype}"
-        assert torch.equal(ref_out, out), f"{tag}: output changed"
-        assert torch.equal(ref_state, state), f"{tag}: final state changed"
+def test_each_cdna3_config_matches_stock(kernel, cfg, shape, dtype, monkeypatch):
+    """One CDNA3 config forced on one kernel leaves the GDN output bit-identical."""
+    inputs = gdn_inputs(shape, dtype)
+    force_stock(monkeypatch, GDN_KERNELS)
+    expected = run(chunk_gated_delta_rule, inputs)
+    force_config(monkeypatch, kernel, cfg)
+    assert_same(run(chunk_gated_delta_rule, inputs), expected)
 
 
-TUNED_BV = cdna3._FWD_H_CDNA3.kwargs["BV"]
-PICK_KEY = ("test",)
-FWD_H_STOCK = KERNELS["chunk_delta_h"][2]()
-STOCK_BV64 = [c for c in FWD_H_STOCK if c.kwargs["BV"] == 64]
-STOCK_BV32 = [c for c in FWD_H_STOCK if c.kwargs["BV"] == TUNED_BV]
+@pytest.mark.parametrize("dtype", list(DTYPES.values()), ids=list(DTYPES))
+@pytest.mark.parametrize("shape", list(GDN_SHAPES.values()), ids=list(GDN_SHAPES))
+@torch.inference_mode()
+def test_launch_time_choices_match_stock(shape, dtype, monkeypatch):
+    """The configs the launchers pick by input size keep GDN bit-identical."""
+    inputs = gdn_inputs(shape, dtype)
+    with monkeypatch.context() as stock:
+        force_stock(stock, GDN_KERNELS)
+        expected = run(chunk_gated_delta_rule, inputs)
+    # chunk_delta_h's first call per key would run the timed stock autotuner.
+    force_config(monkeypatch, FWD_H, cdna3._FWD_H_CDNA3)
+    assert_same(run(chunk_gated_delta_rule, inputs), expected)
 
 
-def _config_id(c):
-    return f"w{c.num_warps}s{c.num_stages}"
+@pytest.mark.parametrize("dtype", list(DTYPES.values()), ids=list(DTYPES))
+@pytest.mark.parametrize("num_heads", KDA_HEADS)
+@pytest.mark.parametrize("kernel,cfg", each_cdna3_config(KDA_KERNELS))
+@torch.inference_mode()
+def test_each_cdna3_config_matches_stock_on_kda(
+    kernel, cfg, num_heads, dtype, monkeypatch
+):
+    """CDNA3 configs of the two kernels KDA shares with GDN keep KDA bit-identical."""
+    force_stock(monkeypatch, KDA_KERNELS)
+    expected = run(chunk_kda, kda_inputs(num_heads, dtype))
+    force_config(monkeypatch, kernel, cfg)
+    assert_same(run(chunk_kda, kda_inputs(num_heads, dtype)), expected)
 
 
-@contextlib.contextmanager
-def _fwd_h_pick(cfg):
-    saved = dict(cdna3._FWD_H_PICK)
-    cdna3._FWD_H_PICK.clear()
-    if cfg is not None:
-        cdna3._FWD_H_PICK[PICK_KEY] = cfg
-    try:
-        yield
-    finally:
-        cdna3._FWD_H_PICK.clear()
-        cdna3._FWD_H_PICK.update(saved)
+TUNED_FWD_H = cdna3._FWD_H_CDNA3
+TUNED_BV = TUNED_FWD_H.kwargs["BV"]
+# The gate reads only BV, so one stock config per BV stands for all of them.
+STOCK_BV32_PICK = next(c for c in FWD_H.stock_configs if c.kwargs["BV"] == TUNED_BV)
+STOCK_BV64_PICK = next(c for c in FWD_H.stock_configs if c.kwargs["BV"] == 64)
+V_DIMS = [32, 64, 96, 128, 192]
 
 
-def _gate(V, num_seq_heads):
-    return cdna3._fwd_h_cdna3_config(V, num_seq_heads, 0, PICK_KEY)
+def fwd_h_choice(monkeypatch, stock_pick, V: int, num_seq_heads: int):
+    """Config chunk_delta_h launches once the stock autotuner picked `stock_pick`."""
+    key = ("test",)
+    picks = {} if stock_pick is None else {key: stock_pick}
+    monkeypatch.setattr(cdna3, "_FWD_H_PICK", picks)
+    return cdna3._fwd_h_cdna3_config(V, num_seq_heads, 0, key)
 
 
-@pytest.mark.skipif(not is_cdna3, reason="CDNA3-specific configs")
-@pytest.mark.parametrize("V", [32, 64, 96, 128, 192])
-def test_fwd_h_gate_defers_before_the_key_is_tuned(V):
-    """With no cached pick the gate returns None, so the stock autotuner runs."""
+def max_seq_heads_on_tuned(V: int) -> int:
+    """Most sequences x heads whose tuned BV=32 grid still fits on the CUs."""
+    return num_compute_units(0) // triton.cdiv(V, TUNED_BV)
+
+
+@pytest.mark.parametrize("V", V_DIMS)
+def test_fwd_h_first_call_defers_to_stock_autotuner(V, monkeypatch):
+    """Until the stock autotuner has picked for a key, the gate returns None."""
     cu = num_compute_units(0)
-    with _fwd_h_pick(None):
-        for num_seq_heads in (1, 8, cu, 4 * cu):
-            assert _gate(V, num_seq_heads) is None
+    for num_seq_heads in (1, 8, cu, 4 * cu):
+        assert fwd_h_choice(monkeypatch, None, V, num_seq_heads) is None
 
 
-@pytest.mark.skipif(not is_cdna3, reason="CDNA3-specific configs")
-@pytest.mark.parametrize("V", [32, 64, 96, 128, 192])
-@pytest.mark.parametrize("stock", STOCK_BV32, ids=_config_id)
-def test_fwd_h_gate_keeps_tuned_config_for_a_bv32_pick(V, stock):
-    """A stock BV=32 pick takes the tuned config at every grid size."""
+@pytest.mark.parametrize("V", V_DIMS)
+def test_fwd_h_bv32_pick_always_takes_tuned(V, monkeypatch):
+    """A stock BV=32 pick is replaced by the tuned config at every grid size."""
     cu = num_compute_units(0)
-    with _fwd_h_pick(stock):
-        for num_seq_heads in (1, 8, cu - 1, cu, cu + 1, 4 * cu):
-            cfg = _gate(V, num_seq_heads)
-            assert cfg is cdna3._FWD_H_CDNA3, (V, num_seq_heads, cfg)
+    for num_seq_heads in (1, 8, cu - 1, cu, cu + 1, 4 * cu):
+        cfg = fwd_h_choice(monkeypatch, STOCK_BV32_PICK, V, num_seq_heads)
+        assert cfg is TUNED_FWD_H
 
 
-@pytest.mark.skipif(not is_cdna3, reason="CDNA3-specific configs")
-@pytest.mark.parametrize("V", [32, 64, 96, 128, 192])
-@pytest.mark.parametrize("stock", STOCK_BV64, ids=_config_id)
-def test_fwd_h_gate_falls_back_to_stock_above_the_cu_count(V, stock):
-    """A stock BV=64 pick is kept once the tuned BV=32 grid exceeds the CUs."""
-    cu = num_compute_units(0)
-    per_seq_head = triton.cdiv(V, TUNED_BV)
-    boundary = cu // per_seq_head
-    probes = {1, boundary - 1, boundary, boundary + 1, 4 * cu}
-    with _fwd_h_pick(stock):
-        for num_seq_heads in sorted(n for n in probes if n >= 1):
-            cfg = _gate(V, num_seq_heads)
-            fits = per_seq_head * num_seq_heads <= cu
-            assert cfg is (cdna3._FWD_H_CDNA3 if fits else stock), (
-                V,
-                num_seq_heads,
-                cu,
-                cfg,
-            )
+@pytest.mark.parametrize("V", V_DIMS)
+def test_fwd_h_bv64_pick_switches_at_the_cu_limit(V, monkeypatch):
+    """A stock BV=64 pick is kept once the tuned grid would exceed the CUs."""
+    limit = max_seq_heads_on_tuned(V)
+    for num_seq_heads in (1, limit - 1, limit):
+        cfg = fwd_h_choice(monkeypatch, STOCK_BV64_PICK, V, num_seq_heads)
+        assert cfg is TUNED_FWD_H
+    for num_seq_heads in (limit + 1, 4 * num_compute_units(0)):
+        cfg = fwd_h_choice(monkeypatch, STOCK_BV64_PICK, V, num_seq_heads)
+        assert cfg is STOCK_BV64_PICK
 
 
-@pytest.mark.skipif(not is_cdna3, reason="CDNA3-specific configs")
 @pytest.mark.parametrize("V", [33, 65, 97, 129])
-def test_fwd_h_gate_counts_a_partial_tile_as_a_program(V):
-    """V not divisible by BV rounds the grid up, so the switch happens earlier."""
-    cu = num_compute_units(0)
-    per_seq_head = triton.cdiv(V, TUNED_BV)
-    assert per_seq_head == -(-V // TUNED_BV)
-    stock = STOCK_BV64[0]
-    with _fwd_h_pick(stock):
-        fits = cu // per_seq_head
-        assert _gate(V, fits) is cdna3._FWD_H_CDNA3
-        assert _gate(V, fits + 1) is stock
+def test_fwd_h_counts_a_partial_v_tile(V, monkeypatch):
+    """V=129 needs five BV=32 tiles, so the switch comes earlier than at V=128."""
+    limit = max_seq_heads_on_tuned(V)
+    assert fwd_h_choice(monkeypatch, STOCK_BV64_PICK, V, limit) is TUNED_FWD_H
+    assert fwd_h_choice(monkeypatch, STOCK_BV64_PICK, V, limit + 1) is STOCK_BV64_PICK
