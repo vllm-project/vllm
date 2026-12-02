@@ -102,59 +102,12 @@ def _make_kv_cache_config() -> KVCacheConfig:
         layer_stride=spec.page_size_bytes * num_blocks,
         block_stride=spec.page_size_bytes,
     )
-    return KVCacheConfig(
+    kv_cache_config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=[kv_tensor],
         kv_cache_groups=[make_kv_cache_group(["layer"], spec)],
     )
-
-
-def _make_sizing_kv_cache_config(packed: bool) -> KVCacheConfig:
-    """One 16 byte-per-block allocation, described two ways.
-
-    Packed: both layers are one dense run. Unpacked: the same bytes as two runs, the
-    second starting after the first layer's region. Either way the connector accounts
-    for 16 KV bytes per block.
-    """
-    num_blocks = 4
-    page = 8
-    size = 2 * page * num_blocks
-    if packed:
-        kv_cache_tensors = [
-            KVCacheTensor(
-                size=size,
-                layers=["layer0", "layer1"],
-                layer_stride=page * num_blocks,
-                block_stride=page,
-            )
-        ]
-    else:
-        kv_cache_tensors = [
-            KVCacheTensor(
-                size=size,
-                layers=[layer],
-                layer_stride=page * num_blocks,
-                block_stride=page,
-                offset=i * page * num_blocks,
-            )
-            for i, layer in enumerate(("layer0", "layer1"))
-        ]
-
-    return KVCacheConfig(
-        num_blocks=num_blocks,
-        kv_cache_tensors=kv_cache_tensors,
-        kv_cache_groups=[
-            make_kv_cache_group(
-                ["layer0", "layer1"],
-                AttentionSpec(
-                    block_size=16,
-                    num_kv_heads=1,
-                    head_size=1,
-                    dtype=torch.float32,
-                ),
-            )
-        ],
-    )
+    return as_single_stage(kv_cache_config)
 
 
 def _full_attention_spec(block_size: int = 16) -> AttentionSpec:
@@ -233,7 +186,7 @@ def _make_hybrid_kv_cache_config() -> KVCacheConfig:
     # Mixed page sizes across overlaying groups: a block is a window of the largest
     # group's packing, so the layer dim sits inside the block dim.
     window = max(full_spec.page_size_bytes, mla_spec.page_size_bytes)
-    return KVCacheConfig(
+    kv_cache_config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=[
             KVCacheTensor(
@@ -254,6 +207,7 @@ def _make_hybrid_kv_cache_config() -> KVCacheConfig:
             make_kv_cache_group(["mla_layer"], mla_spec),
         ],
     )
+    return as_single_stage(kv_cache_config)
 
 
 _MAMBA_ALIGN = MambaManager.config(enable_prefix_caching=True)
@@ -582,12 +536,10 @@ def test_hisparse_partial_group_size_survives_scheduler_flattening():
 
 
 def test_zero_blocks_skips_tensor_layout_validation():
-    kv_cache_config = _make_sizing_kv_cache_config(packed=False)
+    kv_cache_config = _make_kv_cache_config()
     kv_cache_config.num_blocks = 0
 
-    offloading_config = build_offloading_config(
-        _make_vllm_config(), as_single_stage(kv_cache_config)
-    )
+    offloading_config = build_offloading_config(_make_vllm_config(), kv_cache_config)
 
     assert offloading_config.worker_kv_bytes_per_block == 0
 
@@ -598,9 +550,7 @@ def test_prefill_context_parallelism_does_not_scale_group_blocks():
         prefill_context_parallel_size=2,
     )
 
-    offloading_config = build_offloading_config(
-        config, as_single_stage(_make_kv_cache_config())
-    )
+    offloading_config = build_offloading_config(config, _make_kv_cache_config())
 
     assert tuple(group.tokens_per_block for group in offloading_config.groups) == (16,)
     assert offloading_config.cache.tokens_per_hash == 16
@@ -771,9 +721,7 @@ def test_preserves_data_parallel_config():
     config.parallel_config.data_parallel_size = 4
     config.parallel_config.data_parallel_rank_local = 1
 
-    offloading_config = build_offloading_config(
-        config, as_single_stage(_make_kv_cache_config())
-    )
+    offloading_config = build_offloading_config(config, _make_kv_cache_config())
 
     assert offloading_config.parallel.data_parallel_index == 2
     assert offloading_config.parallel.data_parallel_size == 4
@@ -784,9 +732,7 @@ def test_resolves_heterogeneous_hybrid_block_sizes():
     config = _make_vllm_config()
     config.cache_config.block_size = 4
 
-    offloading_config = build_offloading_config(
-        config, as_single_stage(_make_hybrid_kv_cache_config())
-    )
+    offloading_config = build_offloading_config(config, _make_hybrid_kv_cache_config())
 
     assert tuple(group.tokens_per_block for group in offloading_config.groups) == (
         12,
@@ -1336,9 +1282,7 @@ def test_parallelism_agnostic_disabled_on_v2_model_runner():
 def test_accepts_blocks_per_chunk_for_heterogeneous_groups():
     config = _make_vllm_config(extra_config={"blocks_per_chunk": 2})
 
-    offloading_config = build_offloading_config(
-        config, as_single_stage(_make_hybrid_kv_cache_config())
-    )
+    offloading_config = build_offloading_config(config, _make_hybrid_kv_cache_config())
 
     assert tuple(group.tokens_per_block for group in offloading_config.groups) == (
         12,
@@ -1351,11 +1295,11 @@ def test_block_size_and_blocks_per_chunk_are_mutually_exclusive():
     config = _make_vllm_config(extra_config={"block_size": 64, "blocks_per_chunk": 2})
 
     with pytest.raises(ValueError, match="Specify only one"):
-        build_offloading_config(config, as_single_stage(_make_kv_cache_config()))
+        build_offloading_config(config, _make_kv_cache_config())
 
 
 def test_blocks_per_chunk_must_be_positive():
     config = _make_vllm_config(extra_config={"blocks_per_chunk": 0})
 
     with pytest.raises(ValueError, match="greater than 0"):
-        build_offloading_config(config, as_single_stage(_make_kv_cache_config()))
+        build_offloading_config(config, _make_kv_cache_config())

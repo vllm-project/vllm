@@ -1158,9 +1158,7 @@ def _whole_row_draft_worker(
         patch("threading.Thread"),
         set_current_vllm_config(vllm_config),
     ):
-        worker = NixlConnectorWorker(
-            vllm_config, engine_id, as_single_stage(kv_cache_config)
-        )
+        worker = NixlConnectorWorker(vllm_config, engine_id, kv_cache_config)
         worker.use_mla = True
         worker.register_kv_caches(caches)
     return worker, raw
