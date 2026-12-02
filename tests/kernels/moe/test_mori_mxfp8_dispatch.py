@@ -116,8 +116,8 @@ class _RecordingAll2AllManager:
         return SimpleNamespace()
 
 
-def _mori_moe():
-    """The w4a16 config above, deployed over two EP ranks on MoRI."""
+def _ep_moe(all2all_backend, **parallel):
+    """The w4a16 config above, deployed over two EP ranks on `all2all_backend`."""
     return dataclasses.replace(
         _w4a16_moe(),
         moe_parallel_config=dataclasses.replace(
@@ -125,9 +125,15 @@ def _mori_moe():
             dp_size=2,
             ep_size=2,
             use_ep=True,
-            all2all_backend="mori_high_throughput",
+            all2all_backend=all2all_backend,
+            **parallel,
         ),
     )
+
+
+def _mori_moe():
+    """The w4a16 config above, deployed over two EP ranks on MoRI EPv1."""
+    return _ep_moe("mori_high_throughput")
 
 
 requires_mori = pytest.mark.skipif(not has_mori(), reason="mori is not installed")
@@ -158,10 +164,11 @@ DSV41_FLASH_QUANT_CONFIG = {
 }
 
 
-def _dsv41_flash_experts_quant_config(monkeypatch, moe_spec, a4w4=False):
+def _dsv41_flash_experts_quant_config(monkeypatch, moe_spec, a4w4=False, moe=None):
     """The quant config DeepSeek-V4.1-Flash's routed experts build, with
     quantization_config.moe set to `moe_spec` (or unset), and with
-    VLLM_ROCM_USE_AITER_MOE_A4W4_DSV4 in effect if `a4w4`."""
+    VLLM_ROCM_USE_AITER_MOE_A4W4_DSV4 in effect if `a4w4`. The experts are
+    deployed as `moe` describes, on MoRI EPv1 by default."""
     from vllm.config.quantization import QuantizationConfigArgs
     from vllm.model_executor.layers.fused_moe import RoutedExperts
     from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
@@ -203,7 +210,7 @@ def _dsv41_flash_experts_quant_config(monkeypatch, moe_spec, a4w4=False):
     )
     # get_quant_method() reads nothing from the layer but its moe_config.
     layer = RoutedExperts.__new__(RoutedExperts)
-    layer.__dict__["moe_config"] = _mori_moe()
+    layer.__dict__["moe_config"] = _mori_moe() if moe is None else moe
     layer.moe_config.use_mxfp4_w4a4_dsv4 = a4w4
     method = quant_config.get_quant_method(layer, prefix="model.layers.3.ffn.experts")
     assert isinstance(method, mxfp4_quant.Mxfp4MoEMethod)
@@ -236,6 +243,41 @@ def test_dsv41_flash_dispatch_dtype(
 
     assert args["quant_dtype"] == dispatch_dtype
     assert prepare_finalize.use_mxfp8_dispatch is (dispatch_dtype != torch.bfloat16)
+
+
+@requires_aiter_on_gfx950
+@pytest.mark.parametrize(
+    "make_moe",
+    [
+        pytest.param(_w4a16_moe, id="no-all2all"),
+        pytest.param(lambda: _ep_moe("allgather_reducescatter"), id="allgather"),
+        # Not every MoRI: EPv2 dispatches BF16.
+        pytest.param(lambda: _ep_moe("mori", mori_ep_v2=True), id="mori-epv2"),
+    ],
+)
+@pytest.mark.parametrize(
+    "moe_spec",
+    [
+        pytest.param(None, id="checkpoint-default"),
+        pytest.param({"activation": "mxfp8"}, id="user-mxfp8"),
+    ],
+)
+def test_dsv41_flash_keeps_aiter_activation_choice_without_mori_epv1(
+    aiter_moe_env, monkeypatch, make_moe, moe_spec
+):
+    """Without a MoRI EPv1 MXFP8 dispatch the experts get BF16, and AITER keeps
+    choosing their activation dtype by token count (BF16 for small batches)
+    rather than being forced to MXFP8."""
+    from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
+        mxfp4_w4a16_extra_kwargs,
+    )
+
+    moe = make_moe()
+    assert not moe.use_mori_epv1_kernels
+    quant_config = _dsv41_flash_experts_quant_config(monkeypatch, moe_spec, moe=moe)
+
+    assert quant_config.deferred_activation_key is None
+    assert "q_dtype_a" not in mxfp4_w4a16_extra_kwargs(quant_config, moe)
 
 
 @requires_aiter_on_gfx950

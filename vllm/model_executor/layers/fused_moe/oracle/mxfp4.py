@@ -561,8 +561,12 @@ def _aiter_deferred_activation_key(
 
     Only MXFP8 on the interleaved (non-SiTU, non-a4w4) path can be: SiTU takes
     its activation dtype from VLLM_ROCM_USE_AITER_MOE_SITUV2, and the
-    DeepSeek-V4.1 a4w4 opt-in from VLLM_ROCM_USE_AITER_MOE_A4W4_DSV4. A user
-    request for an activation the experts do not compute with raises.
+    DeepSeek-V4.1 a4w4 opt-in from VLLM_ROCM_USE_AITER_MOE_A4W4_DSV4. And only
+    behind MoRI EPv1, the one all-to-all that quantizes to MXFP8 before its
+    dispatch: elsewhere the experts get BF16 and AITER picks the activation
+    dtype by token count (BF16 below AITER_BF16_FP8_MOE_BOUND), which forcing
+    MXFP8 would override. A user request for an activation the experts do not
+    compute with raises.
     """
     if activation_key is None:
         return None
@@ -579,6 +583,7 @@ def _aiter_deferred_activation_key(
         computed_key = kMxfp8Dynamic
         if (
             activation_key == kMxfp8Dynamic
+            and config.use_mori_epv1_kernels
             and rocm_aiter_ops.fused_moe_supports_quant_dtype_a()
         ):
             return kMxfp8Dynamic
