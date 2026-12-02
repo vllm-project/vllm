@@ -241,10 +241,9 @@ dimension; an explicit `dtype` overrides the runner's requested dtype.
 | `PPTransportField.HIDDEN_STATES` | `hidden_states` |
 | `PPTransportField.RESIDUAL` | `residual` |
 | `PPTransportField.POSITIONS` | `pp_positions` |
-| `PPTransportField.aux_hidden_state(i)` | `aux_hidden_states_i` |
 
-Choose fields by using enum members as schema keys. Indexed aux fields use
-the naming helper; custom model and downstream fields can use string keys.
+Choose fields by using enum members as schema keys. Custom model and downstream
+fields can use string keys.
 Enum keys are normalized to plain strings when registered, preserving existing
 tensor-dict wire names.
 
@@ -280,13 +279,6 @@ if unavailable, tensor-dict communication uses the device process group
 configurations from that backend. SP bindings with ubatching/DBO are unsupported.
 Undeclared fields, including all fields of models without a schema, use the
 full-tensor layout.
-
-EAGLE aux hidden states are registered during auxiliary-layer setup, before
-receive buffers or graphs are allocated. Each stage receives earlier stages'
-aux fields; non-last stages send both received and locally collected fields.
-These fields use full layouts even when hidden states use SP. Models without
-a schema receive an aux-only schema and retain their existing buffer factory.
-Layer selection and final aux assembly remain in the EAGLE model and PP handler.
 
 Downstream workers that override PP communication must forward the schema's
 `send_all_gather_tensors` and `recv_all_gather_tensors` to the corresponding
