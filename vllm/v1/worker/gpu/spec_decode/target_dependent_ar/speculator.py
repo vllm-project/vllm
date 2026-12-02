@@ -5,6 +5,7 @@ from typing import Any
 import torch
 import torch.nn as nn
 
+import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import BatchDescriptor, set_forward_context
@@ -48,7 +49,9 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
                 self.num_speculative_steps + 1
             ),
             # Draft prefill shares the target's padded attention metadata.
-            varlen_decode=self.enable_adaptive_verification,
+            varlen_decode=(
+                self.enable_adaptive_verification or envs.VLLM_BUBBLE_PREFILL_MAX_Q > 0
+            ),
         )
         super().init_cudagraph_manager(cudagraph_mode)
 
@@ -185,13 +188,17 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
 
         # When all requests are decoding (no true prefills), each has
         # num_speculative_steps + 1 tokens, enabling FULL graph replay.
-        uniform_token_count = get_uniform_decode_token_count(
-            num_reqs,
-            # Use the actual number of tokens without padding added by
-            # the target model during FULL cudagraph.
-            num_tokens,
-            max_query_len,
-            input_batch.decode_graph_eligible,
+        uniform_token_count = (
+            dp_sync_state.uniform_token_count
+            if (dummy_run and dp_sync_state is not None)
+            else get_uniform_decode_token_count(
+                num_reqs,
+                # Use the actual number of tokens without padding added by
+                # the target model during FULL cudagraph.
+                num_tokens,
+                max_query_len,
+                input_batch.decode_graph_eligible,
+            )
         )
         prefill_batch_desc, prefill_batch_sync = dispatch_cg_and_sync_dp(
             self.prefill_cudagraph_manager,

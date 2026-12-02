@@ -46,6 +46,17 @@ class DPSyncState:
     skip_drafts: bool = False
 
 
+_LAST_DP_SYNC_STATE: dict[str, int | bool] = {"padded_tokens": 0, "is_full": False}
+
+
+def get_last_dp_sync_state() -> tuple[int, bool]:
+    """Return `(padded_tokens, is_full)` from the latest DP graph sync."""
+    return (
+        int(_LAST_DP_SYNC_STATE["padded_tokens"]),
+        bool(_LAST_DP_SYNC_STATE["is_full"]),
+    )
+
+
 def sync_cudagraph_and_dp_padding(
     cudagraph_manager: CudaGraphManager | None,
     desired_batch_desc: BatchExecutionDescriptor,
@@ -218,6 +229,8 @@ def sync_cudagraph_and_dp_padding(
 
     # Update num_tokens_across_dp to reflect padded size.
     num_tokens_across_dp_full[:] = synced_desc.num_tokens
+    _LAST_DP_SYNC_STATE["padded_tokens"] = int(synced_desc.num_tokens)
+    _LAST_DP_SYNC_STATE["is_full"] = synced_desc.cg_mode == CUDAGraphMode.FULL
 
     return synced_desc, DPSyncState(
         num_tokens_across_dp=num_tokens_across_dp_full,
