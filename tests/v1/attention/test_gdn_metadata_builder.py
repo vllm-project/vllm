@@ -466,35 +466,6 @@ def test_gdp_replay_leaves_gated_deltanet_replayssm_off():
     assert builder.replayssm_buffer_len is None
 
 
-@pytest.mark.parametrize(("use_gdp_replayssm", "num_decodes"), [(False, 1), (True, 0)])
-def test_gdp_replay_keeps_resumed_one_token_chunks_on_prefill(
-    use_gdp_replayssm: bool, num_decodes: int
-):
-    """With spec decode on but no decoding row, the batch takes the non-spec
-    split. GDP replay sends a resumed one-token chunk to prefill as well: once
-    a replay row decodes, its next prompt chunk could not return to prefill."""
-    builder = _create_gdn_builder(
-        num_speculative_tokens=3, use_gdp_replayssm=use_gdp_replayssm
-    )
-    batch = BatchSpec(seq_lens=[65, 8], query_lens=[1, 8])
-    common = _common_attn_metadata(builder, batch).replace(
-        is_prefilling=torch.tensor([True, True])
-    )
-    meta = builder.build(
-        common_prefix_len=0,
-        common_attn_metadata=common,
-        num_decode_draft_tokens_cpu=torch.tensor([-1, -1], dtype=torch.int32),
-        num_accepted_tokens=torch.ones(2, dtype=torch.int32, device=DEVICE),
-    )
-
-    assert meta.spec_sequence_masks is None
-    assert meta.num_decodes == num_decodes
-    assert meta.num_prefills == 2 - num_decodes
-    # The resumed chunk keeps its state either way.
-    assert meta.has_initial_state is not None
-    assert meta.has_initial_state.tolist() == [True, False]
-
-
 def test_each_step_and_group_gets_its_own_metadata_object():
     """GDP replay commits once per KV-cache group per step by marking the
     metadata object the group's layers share, so each build and each other

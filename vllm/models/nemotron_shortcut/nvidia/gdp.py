@@ -646,10 +646,11 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         Decode rows take the op on whole in_proj rows (it slices the conv
         channels, gate logits and norm gate itself); prefill rows take the
         regular prefill and FlashInfer's `gated_rmsnorm`, and reset their
-        trackers. A row with replay history never reaches the
-        prefill path: GDP replay requires spec decode, so every decoding row is
-        a spec row, and the metadata builder sends every prefilling row to
-        prefill. Plain decode rows appear only in warmup batches.
+        trackers. A row with replay history must not reach the prefill path,
+        which starts from the checkpoint alone: GDP replay requires spec
+        decode, so every decoding row is a spec row, and a prompt row may run
+        as a decode only on its last token (vLLM's ReplaySSM routing). Plain
+        decode rows appear only in warmup batches.
 
         The model plans the step for every KV-cache group before its first
         in_proj (`plan_replay_step`), else the forward's first GDP layer does
