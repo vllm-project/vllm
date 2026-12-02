@@ -182,7 +182,7 @@ steps:
       - vllm/platforms/rocm.py
       commands:
       - pytest -v -s tests/kernels/test_fused_deepseek_v4_qnorm_rope_kv_insert.py
-      - pytest -v -s tests/kernels/test_top_k_per_row.py -k "persistent or sparse_indexer"
+      - pytest -v -s tests/kernels/test_top_k_per_row.py -k "persistent or sparse_indexer or gfx950 or aiter"
 
 - label: ":nvidia: (H100) BF16x3 Router GEMM Kernels"
   key: kernels-bf16x3-router-gemm-h100
