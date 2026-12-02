@@ -136,12 +136,16 @@ class QuantizationConfig(ABC):
     def get_draft_lm_head_quantization_method(
         cls, quantization: str
     ) -> QuantizeMethodBase:
-        """Create the online method for a drafter's copy of a shared LM head."""
+        """Create the online method for a drafter's copy of a shared LM head.
+
+        A subclass may replace the format table. None disables a format, and
+        an empty table inherits the defaults.
+        """
         from vllm.utils.import_utils import resolve_obj_by_qualname
 
-        methods = cls._draft_lm_head_methods() or QuantizationConfig._LM_HEAD_METHODS
-        factory = methods.get(quantization)
-        if factory is None:
+        methods = cls._LM_HEAD_METHODS or QuantizationConfig._LM_HEAD_METHODS
+        method_qualname = methods.get(quantization)
+        if method_qualname is None:
             available = sorted(
                 name for name, method in methods.items() if method is not None
             )
@@ -150,15 +154,7 @@ class QuantizationConfig(ABC):
                 f"Unsupported draft_lm_head_quantization {quantization!r}; "
                 f"supported formats on this platform: {formats}"
             )
-        return resolve_obj_by_qualname(factory)()
-
-    @classmethod
-    def _draft_lm_head_methods(cls) -> dict[str, str | None]:
-        """Map formats to zero-argument factory names, with None for unavailable
-        formats. A non-empty mapping defines all supported formats. An empty
-        mapping inherits the default formats.
-        """
-        return cls._LM_HEAD_METHODS
+        return resolve_obj_by_qualname(method_qualname)()
 
     _ignore_unexpected_suffixes = (
         ".q_scale",

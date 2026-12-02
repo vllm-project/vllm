@@ -8,7 +8,7 @@ drafters (`draft_lm_head_quantization`)."""
 from abc import abstractmethod
 from itertools import chain
 from math import lcm
-from typing import ClassVar, Literal, cast
+from typing import ClassVar, Literal
 from weakref import WeakKeyDictionary
 
 import torch
@@ -22,6 +22,7 @@ from vllm.model_executor.kernels.linear import (
     choose_mp_linear_kernel,
 )
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+from vllm.model_executor.layers.quantization import get_quantization_config
 from vllm.model_executor.layers.quantization.base_config import (
     QuantizationConfig,
     QuantizeMethodBase,
@@ -36,7 +37,6 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 from vllm.model_executor.model_loader.reload.layerwise import get_layerwise_info
 from vllm.model_executor.utils import replace_parameter, set_weight_attrs
 from vllm.scalar_type import ScalarType
-from vllm.utils.import_utils import resolve_obj_by_qualname
 from vllm.utils.torch_utils import set_default_torch_dtype
 
 logger = init_logger(__name__)
@@ -283,21 +283,18 @@ def quantized_lm_head_copy(
 
     "fp8" uses per-row weight and per-token activation scales on the platform's
     FP8 linear kernel; "nvfp4" is weight-only on the
-    platform's W4A16 kernel. The draft copy's quantization config can
-    override these defaults. `lm_head` is left
+    platform's W4A16 kernel. The checkpoint quantization config can override
+    these defaults. Without a checkpoint quantization config, the registered
+    online quantization config supplies the formats. `lm_head` is left
     unchanged and no bf16 copy of its weight is made. The copy is derived state:
     `refresh_quantized_lm_heads` re-derives it after `lm_head` changes.
     """
     config = get_current_vllm_config_or_none()
-    # The base config supplies default methods through its class API.
-    quant_config = cast(type[QuantizationConfig], QuantizationConfig)
-    if config is not None:
-        if config.draft_lm_head_quantization_config is not None:
-            quant_config = resolve_obj_by_qualname(
-                config.draft_lm_head_quantization_config
-            )
-        elif config.quant_config is not None:
-            quant_config = type(config.quant_config)
+    quant_config = (
+        type(config.quant_config)
+        if config is not None and config.quant_config is not None
+        else get_quantization_config("online")
+    )
     head = _quantize_copy(lm_head, quantization, quant_config)
     # Keep it out of layerwise reload, which would re-run
     # process_weights_after_loading on the already-quantized weight.

@@ -8,6 +8,11 @@ import pytest
 import torch
 
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
+from vllm.model_executor.layers.quantization import (
+    _CUSTOMIZED_METHOD_TO_QUANT_CONFIG,
+    get_quantization_config,
+    register_quantization_config,
+)
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 from vllm.model_executor.layers.quantization.online.lm_head import (
     quantized_lm_head_copy,
@@ -97,16 +102,21 @@ def test_quantized_lm_head_copy_uses_quantization_config(
     """An added or overridden format uses the selected config, including refresh."""
     head = _target_head(monkeypatch)
     expected = _tensors(quantized_lm_head_copy(head, "fp8"))
-    default_vllm_config.draft_lm_head_quantization_config = (
-        f"{__name__}.{_DraftFP8Config.__name__}"
-    )
-    draft_head = quantized_lm_head_copy(head, format_name)
+    assert default_vllm_config.quant_config is None
+    with monkeypatch.context() as registry:
+        registry.setitem(
+            _CUSTOMIZED_METHOD_TO_QUANT_CONFIG,
+            "online",
+            get_quantization_config("online"),
+        )
+        register_quantization_config("online")(_DraftFP8Config)
+        draft_head = quantized_lm_head_copy(head, format_name)
+        assert default_vllm_config.quant_config is None
     actual = _tensors(draft_head)
     assert actual.keys() == expected.keys()
     for name in actual.keys() - {"workspace"}:
         assert torch.equal(actual[name], expected[name]), name
 
-    default_vllm_config.draft_lm_head_quantization_config = None
     refresh_quantized_lm_heads(draft_head)
     for name in actual.keys() - {"workspace"}:
         assert torch.equal(_tensors(draft_head)[name], expected[name]), name
