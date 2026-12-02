@@ -156,11 +156,14 @@ def _cached_load_v2_logitsprocs(
 
 def build_custom_logits_processors(
     vllm_config: "VllmConfig",
-    req_states: "RequestState",
+    req_states: "RequestState | LogitsProcRequestState",
     is_pooling_model: bool,
     custom_logitsprocs: Sequence[str | type] = (),
 ) -> list[LogitsProcessor]:
     """Load and instantiate custom logits processors, entrypoint plugins first.
+
+    `req_states` may be a prebuilt `LogitsProcRequestState` for model runners
+    that do not keep their buffers in a `RequestState`.
 
     Raises:
         ValueError: if a pooling model specifies custom processors, or a
@@ -178,7 +181,11 @@ def build_custom_logits_processors(
         return []
 
     custom_logitsprocs_classes = _load_v2_logitsprocs(custom_logitsprocs)
-    lp_req_state = LogitsProcRequestState.from_request_state(req_states)
+    lp_req_state = (
+        req_states
+        if isinstance(req_states, LogitsProcRequestState)
+        else LogitsProcRequestState.from_request_state(req_states)
+    )
     return [ctor(vllm_config, lp_req_state) for ctor in custom_logitsprocs_classes]
 
 
