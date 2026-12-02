@@ -79,7 +79,17 @@ def _load_fp8_kv(ptr, offsets, mask, dtype: tl.constexpr, D: tl.constexpr):
     return tl.interleave(lo, hi).to(dtype)
 
 
-@triton.jit(do_not_specialize_on_alignment=["SeqLens", "num_tokens", "stride_lse_h"])
+# `BlockTable` and `CuSeqlensQ`: a prefill launch after decoding requests
+# passes views past them, whose pointers are not 16-byte aligned.
+@triton.jit(
+    do_not_specialize_on_alignment=[
+        "BlockTable",
+        "SeqLens",
+        "CuSeqlensQ",
+        "num_tokens",
+        "stride_lse_h",
+    ]
+)
 def _rel_attention_kernel(
     Q,
     K,
