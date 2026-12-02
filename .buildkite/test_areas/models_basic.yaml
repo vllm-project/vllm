@@ -660,6 +660,8 @@ steps:
   - tests/models/transformers/fusers/
   - tests/models/transformers/test_dynamic_rope.py
   - tests/model_executor/layers/test_activation.py
+  - tests/model_executor/layers/test_moe_sp_hooks.py
+  - tests/model_executor/layers/test_sp_hooks.py
   - tests/models/test_language_model_cache_is_weak.py
   - tests/models/deepseek_v32/test_sequence_parallel.py
   - tests/models/deepseek_v32/test_pp_topk.py
@@ -680,6 +682,8 @@ steps:
       models/transformers/fusers/
       models/transformers/test_dynamic_rope.py
       model_executor/layers/test_activation.py
+      model_executor/layers/test_moe_sp_hooks.py
+      model_executor/layers/test_sp_hooks.py
       models/test_language_model_cache_is_weak.py
       models/deepseek_v32/test_sequence_parallel.py
       models/deepseek_v32/test_pp_topk.py

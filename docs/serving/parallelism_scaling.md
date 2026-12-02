@@ -19,6 +19,14 @@ INFO 07-23 13:56:04 [kv_cache_utils.py:779] Maximum concurrency for 40,960 token
 
 The `GPU KV cache size` line reports the total number of tokens that can be stored in the GPU KV cache at once. The `Maximum concurrency` line provides an estimate of how many requests can be served concurrently if each request requires the specified number of tokens (40,960 in the example above). The tokens-per-request number is taken from the model configuration's maximum sequence length, `ModelConfig.max_model_len`. If these numbers are lower than your throughput requirements, add more GPUs or nodes to your cluster.
 
+## Residual Sequence Parallelism
+
+Models with eager residual sequence parallelism support can enable it with
+`--enable-residual-sp` and tensor parallelism. The model runner activates SP
+when the scheduled token count reaches `VLLM_RESIDUAL_SP_MIN_TOKENS` (default:
+1024; `0` disables SP) and pads the batch to a multiple of the TP size while
+creating its batch descriptor. Models do not need to pad their inputs.
+
 !!! note "Edge case: uneven GPU splits"
     If the model fits within a single node but the GPU count doesn't evenly divide the model size, enable pipeline parallelism, which splits the model along layers and supports uneven splits. In this scenario, set `tensor_parallel_size=1` and `pipeline_parallel_size` to the number of GPUs. Furthermore, if the GPUs on the node do not have NVLINK interconnect (e.g. L40S), leverage pipeline parallelism instead of tensor parallelism for higher throughput and lower communication overhead.
 

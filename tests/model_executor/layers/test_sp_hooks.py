@@ -1,0 +1,216 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+from collections.abc import Callable
+
+import pytest
+import torch
+from torch import nn
+
+from vllm.model_executor.layers import sp_hooks
+from vllm.model_executor.layers.linear import ColumnParallelLinear, RowParallelLinear
+from vllm.model_executor.layers.sp_hooks import (
+    FusedSPHook,
+    PlainSPHook,
+    SPProjectionHook,
+    TPOnlyHook,
+)
+from vllm.models.common.ops.model_sp_adapter import ModelSPAdapter, SPRuntime
+from vllm.models.common.ops.sp_linear import AGMM, MMRS
+
+
+def _linear(column: bool) -> ColumnParallelLinear | RowParallelLinear:
+    cls = ColumnParallelLinear if column else RowParallelLinear
+    layer = cls(4, 4, bias=False, params_dtype=torch.float32, return_bias=False)
+    with torch.no_grad():
+        layer.weight.copy_(torch.arange(16, dtype=torch.float32).reshape(4, 4) / 16)
+    return layer
+
+
+def _input() -> torch.Tensor:
+    return torch.arange(8, dtype=torch.float32).reshape(2, 4) / 8
+
+
+def _gemm(layer: ColumnParallelLinear | RowParallelLinear, x: torch.Tensor):
+    return x @ layer.weight.t()
+
+
+class _FusionMixin:
+    def __init__(self, layer, can_fuse: bool) -> None:
+        super().__init__(layer)
+        self.can_fuse_result = can_fuse
+
+    def can_fuse(self, x: torch.Tensor) -> bool:
+        return self.can_fuse_result
+
+    def fused(self, x: torch.Tensor, num_tokens: int) -> torch.Tensor:
+        return _gemm(self.layer, x) + 5
+
+
+class _AGBoundary(_FusionMixin, AGMM):
+    pass
+
+
+class _MMRSBoundary(_FusionMixin, MMRS):
+    pass
+
+
+class _Capture:
+    def post(self, layer, context, output):
+        self.flags = (
+            context.sp_active,
+            context.skip_gemm,
+            context.skip_tp_reduce,
+            context.skip_reduce_scatter,
+        )
+        return super().post(layer, context, output)
+
+
+class _PlainHook(_Capture, PlainSPHook):
+    pass
+
+
+class _TPOnlyHook(_Capture, TPOnlyHook):
+    pass
+
+
+class _FusedHook(_Capture, FusedSPHook):
+    def __init__(self, can_fuse: bool = True) -> None:
+        super().__init__()
+        self.can_fuse = can_fuse
+
+    def create_boundary(self, layer):
+        cls = _AGBoundary if isinstance(layer, ColumnParallelLinear) else _MMRSBoundary
+        return cls(layer, self.can_fuse)
+
+
+def test_unregistered_linears_default_to_tp_only(dist_init, monkeypatch):
+    def unexpected_collective(x):
+        raise AssertionError("Unregistered linears must not run SP collectives")
+
+    monkeypatch.setattr(sp_hooks, "sp_all_gather", unexpected_collective)
+    monkeypatch.setattr(sp_hooks, "sp_reduce_scatter", unexpected_collective)
+    x = _input()
+
+    for column in (True, False):
+        layer = _linear(column)
+        torch.testing.assert_close(layer(x), _gemm(layer, x))
+
+
+def test_adapter_applies_tp_only_policy_to_each_projection(dist_init, monkeypatch):
+    class Model(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.qkv = _linear(True)
+            self.o = _linear(False)
+            self.gate_up = _linear(True)
+            self.down = _linear(False)
+
+    class Adapter(ModelSPAdapter):
+        def configure(self, model: nn.Module, runtime: SPRuntime) -> None:
+            runtime.register_qkv_projection(model.qkv, TPOnlyHook())
+            runtime.register_o_projection(model.o, TPOnlyHook())
+            runtime.register_gate_up_projection(model.gate_up, TPOnlyHook())
+            runtime.register_down_projection(model.down, TPOnlyHook())
+
+    def unexpected_collective(x):
+        raise AssertionError("TPOnlyHook must not run SP collectives")
+
+    monkeypatch.setattr(sp_hooks, "sp_all_gather", unexpected_collective)
+    monkeypatch.setattr(sp_hooks, "sp_reduce_scatter", unexpected_collective)
+    model = Model()
+    Adapter().apply(model, SPRuntime(lambda: 4))
+
+    for projection in (model.qkv, model.o, model.gate_up, model.down):
+        x = _input()
+        torch.testing.assert_close(projection(x), _gemm(projection, x))
+
+
+@pytest.mark.parametrize(
+    ("hook_factory", "fused"),
+    [
+        (lambda: PlainSPHook(), False),
+        (lambda: _FusedHook(can_fuse=False), False),
+        (lambda: _FusedHook(can_fuse=True), True),
+    ],
+)
+def test_column_sp_hook_selects_plain_fallback_or_fused(
+    dist_init, monkeypatch, hook_factory: Callable[[], SPProjectionHook], fused: bool
+):
+    layer = _linear(True)
+    x = _input()
+    gathered = torch.cat((x, x + 1))
+    monkeypatch.setattr(sp_hooks, "sp_all_gather", lambda _: gathered)
+    SPRuntime(lambda: 4).register_qkv_projection(layer, hook_factory())
+
+    expected = _gemm(layer, x) + 5 if fused else _gemm(layer, gathered)
+    torch.testing.assert_close(layer(x), expected)
+
+
+def test_row_hooks_set_independent_reduction_and_scatter_controls(
+    dist_init, monkeypatch
+):
+    monkeypatch.setattr(sp_hooks, "sp_reduce_scatter", lambda output: output + 1)
+    x = _input()
+    cases = (
+        (_PlainHook(), 1, (True, False, True, False)),
+        (_FusedHook(), 5, (True, True, True, True)),
+        (_TPOnlyHook(), 0, (False, False, False, False)),
+    )
+    for hook, offset, expected_flags in cases:
+        layer = _linear(False)
+        SPRuntime(lambda: 4).register_down_projection(layer, hook)
+        torch.testing.assert_close(layer(x), _gemm(layer, x) + offset)
+        assert hook.flags == expected_flags
+
+
+def test_sp_inactive_uses_original_linear_path(dist_init, monkeypatch):
+    def unexpected_collective(x):
+        raise AssertionError("inactive SP must not run SP collectives")
+
+    monkeypatch.setattr(sp_hooks, "sp_all_gather", unexpected_collective)
+    monkeypatch.setattr(sp_hooks, "sp_reduce_scatter", unexpected_collective)
+    runtime = SPRuntime(lambda: None)
+    x = _input()
+
+    for column in (True, False):
+        layer = _linear(column)
+        runtime.register_projection(layer, PlainSPHook())
+        torch.testing.assert_close(layer(x), _gemm(layer, x))
+
+
+class _ReentrantModule(nn.Module):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.shape[0] == 4:
+            return x + self(x[:2]).mean()
+        return x + 1
+
+
+@pytest.mark.parametrize("registration_method", ["register_module", "register_model"])
+def test_custom_module_callbacks_use_reentrant_per_forward_contexts(
+    dist_init, registration_method
+):
+    module = _ReentrantModule()
+    contexts = []
+
+    def pre_hook(module, context, args, kwargs):
+        contexts.append(context)
+        context.metadata["offset"] = 10 if args[0].shape[0] == 4 else 2
+
+    def post_hook(module, context, output):
+        contexts.append(context)
+        return output + context.metadata["offset"]
+
+    runtime = SPRuntime(lambda: None)
+    getattr(runtime, registration_method)(
+        module, pre_hook=pre_hook, post_hook=post_hook
+    )
+    x = torch.arange(16, dtype=torch.float32).reshape(4, 4)
+    inner = x[:2] + 3
+    expected = x + inner.mean() + 10
+
+    torch.testing.assert_close(module(x), expected)
+    assert len(contexts) == 4
+    assert len({id(context) for context in contexts}) == 2
+    assert contexts[0] is contexts[-1]
+    assert contexts[1] is contexts[2]

@@ -16,20 +16,20 @@ from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
     split_tensor_along_last_dim,
-    tensor_model_parallel_all_gather,
-    tensor_model_parallel_all_reduce,
 )
 from vllm.logger import init_logger
 from vllm.model_executor.custom_op import PluggableLayer
 from vllm.model_executor.determinism.batch_invariant import (
     linear_batch_invariant,
 )
+from vllm.model_executor.layers.comm_hook import CommHook, SPExecutionContext
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.quantization import resolve_quant_method
 from vllm.model_executor.layers.quantization.base_config import (
     QuantizationConfig,
     QuantizeMethodBase,
 )
+from vllm.model_executor.layers.sp_hooks import TPOnlyHook
 from vllm.model_executor.layers.utils import (
     cuda_unquantized_gemm,
     dispatch_unquantized_gemm,
@@ -270,6 +270,45 @@ class LinearBase(PluggableLayer):
 
     requires_unquantized_input = False
 
+    def __new__(cls, *args, **kwargs):
+        # OOT replacements may not call the in-tree Linear __init__, so install
+        # the wrapper before either initializer runs.
+        module = super().__new__(cls)
+        comm_hook = CommHook.install(module)
+        comm_hook.configure_default(TPOnlyHook())
+        return module
+
+    def configure_sp(
+        self,
+        hook: Any,
+        sp_num_tokens: Callable[[], int | None],
+    ) -> None:
+        self.comm_hook.configure(hook.pre, hook.post, sp_num_tokens)
+        self.requires_unquantized_input = hook.requires_unquantized_input
+
+    def supports_sp_fusion(self) -> bool:
+        """Whether the communication hook may bypass this layer's GEMM."""
+        return True
+
+    def execute_gemm(
+        self,
+        input_: torch.Tensor | QuantizedActivation,
+        bias: Parameter | None,
+        context: SPExecutionContext | None = None,
+    ) -> torch.Tensor:
+        """Execute the GEMM selected by this layer's communication hook."""
+        if context is not None and context.skip_gemm:
+            fused_output = context.consume_fused_gemm_output()
+            if fused_output is not None:
+                return fused_output
+            assert isinstance(input_, torch.Tensor)
+            assert context.fused_input is not None, (
+                "skip_gemm requires fused input or output"
+            )
+            return input_
+        apply = partial(self.quant_method.apply, self, bias=bias)
+        return apply_flattened(apply, input_)
+
     def __init__(
         self,
         input_size: int,
@@ -425,10 +464,12 @@ class ReplicatedLinear(LinearBase):
     def forward(
         self,
         x: torch.Tensor,
+        *,
+        _sp_execution_context: SPExecutionContext | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, Parameter | None]:
         bias = self.bias if not self.skip_bias_add else None
 
-        output = apply_flattened(partial(self.quant_method.apply, self, bias=bias), x)
+        output = self.execute_gemm(x, bias, _sp_execution_context)
 
         if not self.return_bias:
             return output
@@ -627,18 +668,11 @@ class ColumnParallelLinear(LinearBase):
     def forward(
         self,
         input_,
+        *,
+        _sp_execution_context: SPExecutionContext | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, Parameter | None]:
         bias = self.bias if not self.skip_bias_add else None
-
-        # Matrix multiply.
-        apply = partial(self.quant_method.apply, self, bias=bias)
-        output_parallel = apply_flattened(apply, input_)
-
-        if self.gather_output and self.tp_size > 1:
-            # All-gather across the partitions.
-            output = tensor_model_parallel_all_gather(output_parallel)
-        else:
-            output = output_parallel
+        output = self.execute_gemm(input_, bias, _sp_execution_context)
 
         if not self.return_bias:
             return output
@@ -1868,6 +1902,8 @@ class RowParallelLinear(LinearBase):
     def forward(
         self,
         input_,
+        *,
+        _sp_execution_context: SPExecutionContext | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, Parameter | None]:
         if self.input_is_parallel:
             input_parallel = input_
@@ -1881,13 +1917,7 @@ class RowParallelLinear(LinearBase):
         # Only fuse bias add into GEMM for rank 0 (this ensures that
         # bias will not get added more than once in TP>1 case)
         bias_ = None if (self.tp_rank > 0 or self.skip_bias_add) else self.bias
-        apply = partial(self.quant_method.apply, self, bias=bias_)
-        output_parallel = apply_flattened(apply, input_parallel)
-
-        if self.reduce_results and self.tp_size > 1:
-            output = tensor_model_parallel_all_reduce(output_parallel)
-        else:
-            output = output_parallel
+        output = self.execute_gemm(input_parallel, bias_, _sp_execution_context)
 
         if not self.return_bias:
             return output

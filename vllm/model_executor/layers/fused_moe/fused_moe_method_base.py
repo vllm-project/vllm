@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from __future__ import annotations
+
 from abc import abstractmethod
 from typing import TYPE_CHECKING
 
@@ -19,7 +21,13 @@ from vllm.model_executor.layers.quantization.base_config import (
 )
 
 if TYPE_CHECKING:
+    from vllm.model_executor.layers.comm_hook import SPExecutionContext
     from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
+    from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
+    from vllm.model_executor.layers.fused_moe.runner.moe_sp_hook import (
+        MoECombineResult,
+        MoESPHook,
+    )
     from vllm.model_executor.layers.fused_moe.runner.shared_experts import SharedExperts
 
 logger = init_logger(__name__)
@@ -39,6 +47,11 @@ class FusedMoEMethodBase(QuantizeMethodBase):
         # NOTE(rob): temporary attribute to indicate support for
         # completed migration to the new internal MK interface.
         return self.moe_kernel is not None
+
+    @property
+    def supports_internal_sp_hooks(self) -> bool:
+        """Whether an internal-MK backend implements hook-aware execution."""
+        return False
 
     @property
     def mk_can_overlap_shared_experts(self) -> bool:
@@ -141,6 +154,29 @@ class FusedMoEMethodBase(QuantizeMethodBase):
             else:
                 return False
         return self.moe_kernel.is_monolithic
+
+    def apply_with_sp_hooks(
+        self,
+        runner: MoERunner,
+        context: SPExecutionContext,
+        sp_hook: MoESPHook,
+        hidden_states: torch.Tensor,
+        router_logits: torch.Tensor,
+        shared_experts_input: torch.Tensor | None,
+        input_ids: torch.Tensor | None,
+        shared_experts_overlapping: bool,
+        hidden_states_scale: torch.Tensor | None,
+    ) -> MoECombineResult:
+        """Run an internal-MK backend with hooks at its real comm boundaries.
+
+        Backends overriding `supports_internal_sp_hooks` must also override this
+        method and invoke all four hooks around their internal dispatch/combine.
+        The result must preserve the runner's normal shared/deferred output
+        contract.
+        """
+        raise NotImplementedError(
+            f"{self.method_name} does not implement internal MoE SP hooks"
+        )
 
     def apply(
         self,
