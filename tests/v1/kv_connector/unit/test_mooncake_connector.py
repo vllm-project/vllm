@@ -2027,7 +2027,8 @@ async def test_late_pull_of_expired_transfer_is_refused(monkeypatch):
             )
 
             # The delayed-free timeout fires before the decode side pulls.
-            assert await producer.fetch_finished_sending_reqs() == {"p-req-expired"}
+            producer._expire_sends()
+            assert producer.get_finished()[0] == {"p-req-expired"}
             assert transfer_id not in producer.reqs_need_send
             assert transfer_id in producer._expired_transfer_ids
 
