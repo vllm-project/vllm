@@ -203,34 +203,32 @@ For further details on derenderer APIs, please refer to [this page](derenderer.m
 
 ### External scaling operation status
 
-With external DP load balancing, `POST /scale_elastic_ep` accepts optional
-`operation_id` and `expected_instance_id` fields:
+With external DP load balancing, read `POST /is_scaling_elastic_ep` on each
+existing client. To correlate a resize, send `operation_id` and that client's
+`topology_token` as `base_topology_token` to `POST /scale_elastic_ep`.
 
 ```json
 {
   "new_data_parallel_size": 4,
   "drain_timeout": 120,
   "operation_id": "resize-42",
-  "expected_instance_id": "<instance_id from this rank's status>"
+  "base_topology_token": "<this client's topology_token>"
 }
 ```
 
-Send the same operation ID and target to every existing rank, using each rank's
-own instance ID. The orchestrator still launches joiners and controls routing.
-`POST /is_scaling_elastic_ep` reports the latest operation's ID, epoch, phase,
-requested and effective DP sizes, topology certainty, and error.
+Send the same operation ID and target to every existing client, using each
+client's own token. The orchestrator launches joiners and controls routing.
+Status reports the most recent operation's ID, epoch, phase, requested and
+effective DP sizes, topology certainty, and error. It also reports the
+client's `instance_id` for identifying the runtime.
 
-The instance ID identifies one client's runtime lifetime. Even at the same URL,
-the server can restart or an endpoint can be replaced between a status read and
-submission, or before a delayed retry arrives. The precondition rejects work
-intended for the previous runtime; it is not authentication or proof of readiness.
-
-Replaying the latest operation with the same target returns its active or terminal
-status without repeating the resize. A conflicting target or operation, or a stale
-instance precondition, returns HTTP 409. A target already equal to the current DP
-size remains a no-op; status describes the last actual resize. This API retains
-only the latest operation, so controllers must finish reconciling it before
-starting another.
+The token binds a new request to the observed runtime and topology. A restart
+behind the same Service URL or an intervening resize makes the old token stale.
+Retry the identical request with its original token and drain timeout. A retry
+can observe the retained operation after the token advances. A stale new
+request or changed parameters for the same operation ID return HTTP 409.
+A target equal to the current DP size is a no-op. Status describes the last
+actual resize. Reconcile each operation before submitting a successor.
 
 When `topology_known` is false, the effective size is the last known size. This
 is normal while a commit is active: continue observing or replaying that
@@ -246,19 +244,13 @@ Set `"blocking": false` on `POST /scale_elastic_ep` when your orchestrator must
 return before joining engines start or a collective finishes. `blocking`
 defaults to true. Nonblocking submission requires externally managed Elastic EP
 and the Python frontend; existing synchronous and Ray callers keep their behavior.
-Nonblocking requests require `operation_id`, `expected_instance_id`,
-`base_topology_token`, and `new_data_parallel_size`. The HTTP `drain_timeout`
-defaults to 120 seconds in both modes.
-
-Read `POST /is_scaling_elastic_ep` on each existing client and retain its
-`instance_id` and opaque `topology_token`. Send the same operation and target to
-every existing client, with that client's original instance and token:
+Both correlated modes require `operation_id` and `base_topology_token` together.
+The HTTP `drain_timeout` defaults to 120 seconds in both modes.
 
 ```json
 {
   "blocking": false,
   "operation_id": "resize-42",
-  "expected_instance_id": "<this client's instance_id>",
   "base_topology_token": "<this client's topology_token>",
   "new_data_parallel_size": 4,
   "drain_timeout": 120
@@ -275,8 +267,8 @@ An active replay does not finish local participation. Successful local execution
 records its finished receipt before any later status read, so a failed poll does
 not turn a completed resize into an unresolved local submission.
 
-After a timeout or lost response, replay the identical body with its original
-instance and token. A terminal replay returns HTTP 200; conflicting reuse or a
+After a timeout or lost response, replay the identical request with its original
+token. A terminal replay returns HTTP 200; conflicting reuse or a
 stale new request returns HTTP 409. One client's refusal does not establish that
 the collective was rejected. Pending or uncertain participation cannot be
 superseded. The latest receipt remains observable for the API process lifetime

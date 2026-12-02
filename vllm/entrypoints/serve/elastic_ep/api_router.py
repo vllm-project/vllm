@@ -77,7 +77,14 @@ async def scale_elastic_ep(raw_request: Request):
     new_data_parallel_size = body.get("new_data_parallel_size")
     drain_timeout = body.get("drain_timeout", 120)  # Default 2 minutes
     operation_id = _optional_identifier(body, "operation_id")
-    expected_instance_id = _optional_identifier(body, "expected_instance_id")
+    base_topology_token = _optional_identifier(body, "base_topology_token")
+    if (operation_id is None) != (base_topology_token is None) or (
+        not blocking and operation_id is None
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="operation_id and base_topology_token are required together",
+        )
     if (
         get_scaling_elastic_ep() or get_elastic_ep_rank_retired()
     ) and operation_id is None:
@@ -102,10 +109,12 @@ async def scale_elastic_ep(raw_request: Request):
     client = engine_client(raw_request)
     try:
         if not blocking:
-            target = msgspec.convert(
-                {"drain_timeout": drain_timeout, **body},
-                type=ExternalElasticEPResizeRequest,
-                strict=True,
+            assert operation_id is not None and base_topology_token is not None
+            target = ExternalElasticEPResizeRequest(
+                operation_id=operation_id,
+                base_topology_token=base_topology_token,
+                new_data_parallel_size=new_data_parallel_size,
+                drain_timeout=drain_timeout,
             )
             receipt = await client.submit_elastic_ep(target)
             return JSONResponse(
@@ -116,7 +125,7 @@ async def scale_elastic_ep(raw_request: Request):
             new_data_parallel_size,
             drain_timeout,
             operation_id,
-            expected_instance_id,
+            base_topology_token,
         )
         if status is None:
             return JSONResponse(
@@ -148,7 +157,7 @@ async def scale_elastic_ep(raw_request: Request):
             detail="Scale failed due to request drain timeout "
             f"after {drain_timeout} seconds",
         ) from e
-    except (ValueError, msgspec.ValidationError) as e:
+    except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     except Exception as e:
         logger.error("Scale failed: %s", e)

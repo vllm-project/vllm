@@ -289,7 +289,7 @@ class EngineClient(ABC):
         new_data_parallel_size: int,
         drain_timeout: int = 300,
         operation_id: str | None = None,
-        expected_instance_id: str | None = None,
+        base_topology_token: str | None = None,
     ) -> "ExternalElasticEPScaleStatus | None":
         """Scale the engine."""
         raise NotImplementedError

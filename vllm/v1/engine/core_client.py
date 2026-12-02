@@ -325,8 +325,6 @@ class EngineCoreClient(ABC):
     async def validate_external_elastic_ep_request(
         self,
         new_data_parallel_size: int,
-        operation_id: str | None,
-        expected_instance_id: str | None,
     ) -> ExternalElasticEPScaleStatus | None:
         return None
 
@@ -1843,8 +1841,6 @@ class DPAsyncMPClient(AsyncMPClient):
     async def validate_external_elastic_ep_request(
         self,
         new_data_parallel_size: int,
-        operation_id: str | None,
-        expected_instance_id: str | None,
     ) -> ExternalElasticEPScaleStatus | None:
         coordinator = self.external_eep_coordinator
         if coordinator is None:
@@ -1852,8 +1848,7 @@ class DPAsyncMPClient(AsyncMPClient):
         return await asyncio.to_thread(
             coordinator.validate_request,
             new_data_parallel_size,
-            operation_id,
-            expected_instance_id,
+            None,
         )
 
 
