@@ -598,3 +598,58 @@ steps:
       'export VLLM_WORKER_MULTIPROC_METHOD=spawn &&
       uv pip install --no-deps tensorizer &&
       pytest -v -s tests/examples/test_offline_examples.py -k "not llama2-13b"'
+
+- label: ":intel: (BMG) Extract Hidden States Integration (2 GPUs)"
+  key: extract-hidden-states-integration-2-gpus
+  timeout_in_minutes: 30
+  num_devices: 2
+  device: intel_gpu
+  agent_tags:
+    label: production
+    gpu: 2+
+    mem: 16+
+  no_plugin: true
+  working_dir: "."
+  env:
+    REGISTRY: "public.ecr.aws/q9t5s3a7"
+    REPO: "vllm-ci-test-repo"
+    VLLM_TEST_DEVICE: "xpu"
+  source_file_dependencies:
+    - vllm/model_executor/models/extract_hidden_states.py
+    - vllm/transformers_utils/configs/extract_hidden_states.py
+    - vllm/distributed/kv_transfer/kv_connector/v1/example_hidden_states_connector.py
+    - tests/v1/kv_connector/extract_hidden_states_integration
+  commands:
+    - >-
+      bash .buildkite/scripts/hardware_ci/run-intel-test.sh
+      'export VLLM_WORKER_MULTIPROC_METHOD=spawn &&
+      pytest -v -s tests/v1/kv_connector/extract_hidden_states_integration'
+
+- label: ":intel: (BMG) EC Filesystem Tiering"
+  key: ec-filesystem-tiering-xpu
+  timeout_in_minutes: 45
+  num_devices: 1
+  device: intel_gpu
+  agent_tags:
+    label: production
+    gpu: 1+
+    mem: 16+
+  no_plugin: true
+  working_dir: "."
+  env:
+    REGISTRY: "public.ecr.aws/q9t5s3a7"
+    REPO: "vllm-ci-test-repo"
+    VLLM_TEST_DEVICE: "xpu"
+  source_file_dependencies:
+    - vllm/config/
+    - vllm/distributed/ec_transfer/
+    - vllm/multimodal/
+    - vllm/platforms/xpu.py
+    - vllm/v1/
+    - tests/v1/ec_connector/integration/test_filesystem_tiering.py
+  commands:
+    - >-
+      bash .buildkite/scripts/hardware_ci/run-intel-test.sh
+      'export VLLM_WORKER_MULTIPROC_METHOD=spawn &&
+      export MODEL=Qwen/Qwen3-VL-4B-Instruct &&
+      pytest -v -s tests/v1/ec_connector/integration/test_filesystem_tiering.py'
