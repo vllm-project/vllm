@@ -487,6 +487,16 @@ class Scheduler(SchedulerInterface):
             enable_mamba_shared_prefix_checkpoint=(
                 self.cache_config.enable_mamba_shared_prefix_checkpoint
             ),
+            prefix_cache_policy=self.cache_config.prefix_cache_policy,
+            mamba_low_priority_snapshot_prompt_len=(
+                self.cache_config.mamba_low_priority_snapshot_prompt_len
+            ),
+            mamba_conversation_max_turns=(
+                self.cache_config.mamba_conversation_max_turns
+            ),
+            mamba_conversation_max_turns_mode=(
+                self.cache_config.mamba_conversation_max_turns_mode
+            ),
         )
         # Mamba managers already account for their speculative state blocks.
         num_spec_decode_tokens = (
@@ -4211,6 +4221,7 @@ class Scheduler(SchedulerInterface):
                 self.connector.on_new_request(request)
             self._enqueue_waiting_request(request)
             self.requests[request.request_id] = request
+            self.kv_cache_manager.prepare_conversation_turn(request)
             if self.spec_decode_metrics_level != "none":
                 request.spec_decode_metrics = RequestSpecDecodeMetrics.new(
                     self.num_spec_tokens
@@ -4330,6 +4341,7 @@ class Scheduler(SchedulerInterface):
             self.aux_output_connector.request_finished(request)
         self._inflight_prefills.discard(request)
         self._unreserve_parked(request)
+        self.kv_cache_manager.finish_conversation_turn(request)
         self._set_kv_fetch_stage(request, None)
         self._connector_lookup_pending_since.pop(request.request_id, None)
         self._connector_lookup_timed_out.discard(request.request_id)

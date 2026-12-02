@@ -4,17 +4,25 @@
 import itertools
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Literal, overload
+from typing import Literal, cast, overload
 
+from vllm.config.cache import PrefixCachePolicyName, TurnRetireMode
 from vllm.distributed.kv_events import BlockStored, KVCacheEvent
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
+from vllm.v1.core.conversation_state import ConversationStateTracker
 from vllm.v1.core.kv_cache_coordinator import (
     HybridKVCacheCoordinator,
     get_kv_cache_coordinator,
 )
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
-from vllm.v1.core.kv_cache_utils import KVCacheBlock, KVCacheBlockCopy, trim_null_head
+from vllm.v1.core.kv_cache_utils import (
+    BlockHashWithGroupId,
+    KVCacheBlock,
+    KVCacheBlockCopy,
+    trim_null_head,
+)
+from vllm.v1.core.prefix_cache_policy import resolve_prefix_cache_policy
 from vllm.v1.core.single_type_kv_cache_manager import (
     CrossAttentionManager,
     FullAttentionManager,
@@ -145,6 +153,10 @@ class KVCacheManager:
         metrics_collector: KVCacheMetricsCollector | None = None,
         watermark: float = 0.0,
         enable_mamba_shared_prefix_checkpoint: bool = False,
+        prefix_cache_policy: PrefixCachePolicyName = "stock",
+        mamba_low_priority_snapshot_prompt_len: int = 0,
+        mamba_conversation_max_turns: int = 0,
+        mamba_conversation_max_turns_mode: TurnRetireMode | None = None,
     ) -> None:
         self.max_model_len = max_model_len
         # When unset, fall back to `max_model_len` so the recycling-aware cap
@@ -185,6 +197,32 @@ class KVCacheManager:
             for manager in self.coordinator.single_type_managers:
                 if isinstance(manager, MambaManager):
                     manager.shared_prefix_checkpoint = True
+        # CacheConfig.prefix_cache_policy and its retention options. The stock
+        # policy arms nothing, so no policy bookkeeping runs.
+        self.prefix_cache_policy = resolve_prefix_cache_policy(
+            prefix_cache_policy,
+            low_priority_snapshot_prompt_len=mamba_low_priority_snapshot_prompt_len,
+            conversation_max_turns=mamba_conversation_max_turns,
+            conversation_max_turns_mode=mamba_conversation_max_turns_mode,
+        )
+        if not self.prefix_cache_policy.is_stock:
+            self.prefix_cache_policy.apply(self)
+        self.mamba_state_managers = [
+            manager
+            for manager in self.coordinator.single_type_managers
+            if isinstance(manager, MambaManager) and manager.prefix_caching
+        ]
+        # CacheConfig.mamba_conversation_max_turns: per-conversation retention
+        # of Mamba states.
+        self.conversation_tracker: ConversationStateTracker | None = None
+        if (
+            self.prefix_cache_policy.conversation_max_turns
+            and enable_caching
+            and self.mamba_state_managers
+        ):
+            self.conversation_tracker = ConversationStateTracker(
+                self.prefix_cache_policy.conversation_max_turns
+            )
         self.num_kv_cache_groups = len(kv_cache_config.kv_cache_groups)
         self.block_pool = self.coordinator.block_pool
         # Called when an allocation is short; returns True only if it can now proceed.
@@ -731,6 +769,40 @@ class KVCacheManager:
 
         return self.create_kv_cache_blocks(new_blocks)
 
+    def prepare_conversation_turn(self, request: Request) -> None:
+        """Track ``request`` as its conversation's current turn
+        (``CacheConfig.mamba_conversation_max_turns``)."""
+        if self.conversation_tracker is not None:
+            self.conversation_tracker.prepare(request)
+
+    def finish_conversation_turn(self, request: Request) -> int:
+        """Record a finished request's Mamba states as a turn of its
+        conversation and retire the states of turns past the retained ones.
+        Returns the number of blocks dropped or deprioritized."""
+        if self.conversation_tracker is None:
+            return 0
+        states: set[BlockHashWithGroupId] = set()
+        for manager in self.mamba_state_managers:
+            states |= manager.take_state_hashes(request.request_id)
+        completed = request.num_computed_tokens >= request.num_prompt_tokens
+        dropped = cast(
+            set[BlockHashWithGroupId],
+            self.conversation_tracker.finish(request, set(states), completed),
+        )
+        if not dropped:
+            return 0
+        # Groups may share a pool: exclude the pending connector hand-offs of
+        # every group in that pool (block ids are pool-local), and retire the
+        # keys once per pool.
+        by_pool: dict[int, tuple[MambaManager, set[int]]] = {}
+        for manager in self.mamba_state_managers:
+            entry = by_pool.setdefault(id(manager.block_pool), (manager, set()))
+            entry[1].update(manager._pending_handoff_block_ids())
+        num_dropped = 0
+        for manager, exclude in by_pool.values():
+            num_dropped += manager.drop_states(dropped, exclude)
+        return num_dropped
+
     def free(self, request: Request) -> None:
         """Free the blocks allocated for the request.
         We free the blocks in reverse order so that the tail blocks are evicted
@@ -797,6 +869,9 @@ class KVCacheManager:
         """
         if not self.coordinator.reset_prefix_cache():
             return False
+        if self.conversation_tracker is not None:
+            # The recorded states no longer exist.
+            self.conversation_tracker.clear()
         if self.collect_stats:
             assert self.prefix_cache_stats is not None
             self.prefix_cache_stats.reset = True

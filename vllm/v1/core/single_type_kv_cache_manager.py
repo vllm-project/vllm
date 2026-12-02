@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import itertools
 from abc import ABC, abstractmethod
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, Final
@@ -249,6 +249,10 @@ class SingleTypeKVCacheManager(ABC):
         # ``CacheConfig.enable_mamba_shared_prefix_checkpoint``, narrowed and set
         # by ``KVCacheManager``; only a prefix-caching Mamba group ever gets it.
         self.shared_prefix_checkpoint = False
+        # ``CacheConfig.prefix_cache_policy`` "v2" (set by
+        # ``PrefixCachePolicy.apply``): deprioritize the source of a partial
+        # hit's copy-on-write once the request continues in its private copy.
+        self.deprioritize_cow_sources = False
         # Partial-hit copy-on-write bookkeeping. Populated only by fine-grained
         # managers (full attention, mamba); harmlessly empty elsewhere.
         self._partial_hit_reqs: dict[str, tuple[int, KVCacheBlock]] = {}
@@ -547,6 +551,10 @@ class SingleTypeKVCacheManager(ABC):
                 cow_block,
                 num_tokens=self._partial_hit_tokens.pop(request_id, 0),
             )
+            if self.deprioritize_cow_sources:
+                # The request continues in its private copy, so the shared
+                # tail it resumed from is superseded.
+                self.block_pool.deprioritize_blocks([source_block], on_last_free=True)
             self.new_block_ids.append(cow_block.block_id)
             cow_blocks.append(cow_block)
 
@@ -920,6 +928,82 @@ class SingleTypeKVCacheManager(ABC):
 class FullAttentionManager(SingleTypeKVCacheManager):
     supports_fine_grained_hash_lookup: ClassVar[bool] = True
 
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        # ``CacheConfig.prefix_cache_policy`` "v2" divergence tracking (plain
+        # full attention only; set by ``PrefixCachePolicy.apply``). A finished
+        # request's cached blocks from its last prompt block on, keyed by each
+        # block, map to the cached blocks after it. A later hit that ends on
+        # such a block diverged there, so the parent's later (generated-token)
+        # blocks are stale and get deprioritized.
+        self.track_divergence = False
+        self._prompt_end_block: dict[str, int] = {}
+        self._gen_chains: OrderedDict[
+            int,
+            tuple[
+                BlockHashWithGroupId | None,
+                list[tuple[KVCacheBlock, BlockHashWithGroupId | None]],
+            ],
+        ] = OrderedDict()
+
+    def add_local_computed_blocks(
+        self,
+        request_id: str,
+        new_computed_blocks: Sequence[KVCacheBlock],
+        num_local_computed_tokens: int,
+        num_external_computed_tokens: int,
+    ) -> None:
+        super().add_local_computed_blocks(
+            request_id,
+            new_computed_blocks,
+            num_local_computed_tokens,
+            num_external_computed_tokens,
+        )
+        if not (self._gen_chains and new_computed_blocks):
+            return
+        last = new_computed_blocks[-1]
+        chain = self._gen_chains.pop(last.block_id, None)
+        if chain is not None and last.block_hash == chain[0]:
+            # Still the same cached blocks (ids are reused after eviction).
+            self.block_pool.deprioritize_blocks(
+                [
+                    block
+                    for block, block_hash in chain[1]
+                    if block.block_hash == block_hash
+                ],
+                on_last_free=True,
+            )
+
+    def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
+        if self.track_divergence:
+            self._record_generated_chain(request_id)
+        return super().pop_blocks_for_free(request_id)
+
+    def _record_generated_chain(self, request_id: str) -> None:
+        prompt_end = self._prompt_end_block.pop(request_id, None)
+        if prompt_end is None:
+            return
+        blocks = self.req_to_blocks.get(request_id, [])
+        num_cached = self.num_cached_block.get(request_id, 0)
+        chain = [
+            block
+            for block in blocks[prompt_end:num_cached]
+            if not block.is_null and block.block_hash is not None
+        ]
+        for i, block in enumerate(chain[:-1]):
+            self._gen_chains[block.block_id] = (
+                block.block_hash,
+                [(later, later.block_hash) for later in chain[i + 1 :]],
+            )
+            self._gen_chains.move_to_end(block.block_id)
+        # Bounded: one entry per pool block at most.
+        while len(self._gen_chains) > self.block_pool.num_gpu_blocks:
+            self._gen_chains.popitem(last=False)
+
+    def reset_prefix_cache(self) -> None:
+        super().reset_prefix_cache()
+        self._gen_chains.clear()
+
     @classmethod
     def find_longest_cache_hit(
         cls,
@@ -1016,6 +1100,10 @@ class FullAttentionManager(SingleTypeKVCacheManager):
             retention_interval=retention_interval,
             replay_boundaries=replay_boundaries,
         )
+        if self.track_divergence and num_tokens > request.num_prompt_tokens:
+            self._prompt_end_block[request.request_id] = (
+                request.num_prompt_tokens - 1
+            ) // self.block_size
         hash_block_size = self.block_pool.hash_block_size
         if self.block_size == hash_block_size:
             return
@@ -2077,6 +2165,14 @@ class MambaManager(SingleTypeKVCacheManager):
             self.enable_caching and self.retention_interval == 0
         )
         self._pending_prefill_checkpoints: dict[str, tuple[int, KVCacheBlock]] = {}
+        # Prefix-cache policy options, set by ``PrefixCachePolicy.apply``:
+        # ``CacheConfig.mamba_low_priority_snapshot_prompt_len`` (0 = off),
+        # ``mamba_conversation_max_turns`` (record the state keys each request
+        # registers, request id -> keys) and its retire mode.
+        self.low_priority_prompt_len = 0
+        self.record_state_hashes = False
+        self.turn_retire_mode = "drop"
+        self._state_hashes: dict[str, set[BlockHashWithGroupId]] = {}
         if self.prefix_caching:
             # Mapping from request ID to the index of the block
             # allocated in the previous step
@@ -2728,6 +2824,10 @@ class MambaManager(SingleTypeKVCacheManager):
 
     def _record_cached_boundary(self, request_id: str, block: KVCacheBlock) -> None:
         assert block.block_hash is not None and block.block_hash_num_tokens is not None
+        if self.record_state_hashes:
+            # Every state key the request registers, detached prefill
+            # checkpoints included (CacheConfig.mamba_conversation_max_turns).
+            self._state_hashes.setdefault(request_id, set()).add(block.block_hash)
         self._record_tip(request_id, block)
         self._pending_boundary_state_offloads.append(
             (request_id, self.kv_cache_group_id, block, block.block_hash_num_tokens)
@@ -2755,18 +2855,64 @@ class MambaManager(SingleTypeKVCacheManager):
         )
         num_cached_blocks_after = self.num_cached_block.get(request.request_id, 0)
         if self.prefix_caching:
-            self._cache_partial_tail_block(request, num_tokens)
-            if num_cached_blocks_after > num_cached_blocks_before:
-                blocks = self.req_to_blocks[request.request_id]
-                for idx in range(num_cached_blocks_before, num_cached_blocks_after):
-                    block = blocks[idx]
-                    # Skip null blocks (skipped mamba states) and blocks that
-                    # were not cached this step — with sparse retention
-                    # (reachable_block_mask) the intermediate state snapshots
-                    # carry no hash.
-                    if block.is_null or block.block_hash is None:
-                        continue
+            partial_hash = self._cache_partial_tail_block(request, num_tokens)
+            if partial_hash is not None and self.record_state_hashes:
+                self._state_hashes.setdefault(request.request_id, set()).add(
+                    partial_hash
+                )
+        if num_cached_blocks_after > num_cached_blocks_before:
+            blocks = self.req_to_blocks[request.request_id]
+            for idx in range(num_cached_blocks_before, num_cached_blocks_after):
+                block = blocks[idx]
+                # Skip null blocks (skipped mamba states) and blocks that
+                # were not cached this step — with sparse retention
+                # (reachable_block_mask) the intermediate state snapshots carry
+                # no hash.
+                if block.is_null or block.block_hash is None:
+                    continue
+                if self.prefix_caching:
                     self._record_cached_boundary(request.request_id, block)
+                elif self.record_state_hashes:
+                    self._state_hashes.setdefault(request.request_id, set()).add(
+                        block.block_hash
+                    )
+        if request.num_prompt_tokens < self.low_priority_prompt_len:
+            # A short prompt's states (live state and checkpoints) are reusable
+            # only at their exact boundary, take a full state slot each, and are
+            # cheap to recompute: evict them before every other cached block.
+            self.block_pool.mark_low_priority(self.req_to_blocks[request.request_id])
+
+    def take_state_hashes(self, request_id: str) -> set[BlockHashWithGroupId]:
+        """The state keys ``request_id`` registered (recording stops)."""
+        return self._state_hashes.pop(request_id, set())
+
+    def drop_states(
+        self,
+        keys: set[BlockHashWithGroupId],
+        exclude_block_ids: set[int] | None = None,
+    ) -> int:
+        """Retire these states (``CacheConfig.mamba_conversation_max_turns``):
+        evict ("drop") or deprioritize ("demote") the blocks of this manager's
+        pool that hold them, now or at their last free, except blocks a
+        connector has yet to read (this manager's pending hand-offs, plus
+        ``exclude_block_ids``). Returns the number of blocks affected."""
+        if not keys:
+            return 0
+        exclude = self._pending_handoff_block_ids()
+        if exclude_block_ids:
+            exclude |= exclude_block_ids
+        if self.turn_retire_mode == "demote":
+            return self.block_pool.deprioritize_cached_hashes(keys, exclude)
+        return self.block_pool.evict_cached_hashes(keys, exclude)
+
+    def _pending_handoff_block_ids(self) -> set[int]:
+        """Blocks a connector has yet to read: boundary-state offloads not
+        yet drained, and producer partial tails awaiting their hand-off."""
+        ids = {entry[2].block_id for entry in self._pending_boundary_state_offloads}
+        if self.prefix_caching:
+            for block, _ in self._producer_partial_tail_reqs.values():
+                ids.add(block.block_id)
+        return ids
 
     def _decode_resume_block_idx(
         self, request_id: str, processed_tokens: int, num_prompt_tokens: int
@@ -2885,6 +3031,8 @@ class MambaManager(SingleTypeKVCacheManager):
             self._tips.clear()
             self._req_hit.clear()
             self._req_tip.clear()
+        # The recorded states no longer exist.
+        self._state_hashes.clear()
 
     def new_step_starts(self) -> None:
         super().new_step_starts()

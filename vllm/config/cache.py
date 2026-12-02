@@ -179,6 +179,8 @@ QUANTIZED_MAMBA_SSM_DTYPES: tuple[str, ...] = ("int8", "fp8")
 """SSM state dtypes stored with an FP32 scale per state row."""
 PrefixCachingHashAlgo = Literal["sha256", "sha256_cbor", "xxhash", "xxhash_cbor"]
 KVOffloadingBackend = Literal["native", "lmcache"]
+PrefixCachePolicyName = Literal["stock", "v2"]
+TurnRetireMode = Literal["drop", "demote"]
 
 
 @config
@@ -342,6 +344,39 @@ class CacheConfig:
     """Apply `mamba_extra_tail_checkpoint_tokens` only to prefills that compute
     at least this many tokens past their prefix-cache hit, where the extra step
     is a small share of the prefill and a re-prefill would cost the most."""
+    prefix_cache_policy: PrefixCachePolicyName = "stock"
+    """Prefix-cache eviction policy. It only changes which cached blocks are
+    evicted first, never what is cached or hit.
+
+    - "stock" (default): LRU, unchanged.
+    - "v2": one eviction order for multi-turn traffic. The copy-on-write source
+      of a partial-tail hit and a finished request's generated blocks past a
+      later prompt's divergence are deprioritized (evicted after the uncached
+      free blocks, before every other cached block; a later hit cancels it).
+      Short-prompt Mamba states are low priority
+      (`mamba_low_priority_snapshot_prompt_len`, 16384 unless set), and
+      `mamba_conversation_max_turns` defaults to "demote" mode."""
+    mamba_low_priority_snapshot_prompt_len: int = Field(default=0, ge=0)
+    """Mamba states (live state and checkpoints) cached by requests whose
+    prompt is shorter than this many tokens are evicted before every other
+    cached block once freed (TensorRT-LLM
+    `TLLM_V2_LOW_PRIORITY_SNAPSHOT_PROMPT_LEN`): a state is reusable only at
+    its exact boundary and takes a full state slot whatever the prompt length,
+    while a short prompt is cheap to recompute. Attention blocks keep the
+    default order. 0 disables it (default, unless `prefix_cache_policy` is
+    "v2")."""
+    mamba_conversation_max_turns: int = Field(default=0, ge=0)
+    """Keep the Mamba prefix-cache states of only the last N completed turns
+    of a conversation; older turns' states are retired when a newer turn
+    finishes (TensorRT-LLM `block_reuse_config.policy: per_conversation`,
+    `max_num_turns`). The conversation id is the request's `session_id`, else
+    `SamplingParams.extra_args["conversation_id"]`; requests without one are
+    unaffected. Attention blocks are not affected. 0 (default) disables it."""
+    mamba_conversation_max_turns_mode: TurnRetireMode | None = None
+    """How `mamba_conversation_max_turns` retires old turns' states: "drop"
+    evicts them from the prefix cache; "demote" deprioritizes them (still
+    hit-able until reused; a hit cancels it). None: "demote" under
+    `prefix_cache_policy` "v2", else "drop"."""
     replayssm_buffer_len: int = Field(default=16, gt=0)
     """ReplaySSM logical history length B. Mamba2 Triton standard decode and
     Gated DeltaNet (Qwen3.5, Qwen4Exp) use B physical rows, at most 32 for Gated
@@ -460,6 +495,10 @@ class CacheConfig:
             "enable_mamba_shared_prefix_checkpoint",
             "mamba_extra_tail_checkpoint_tokens",
             "mamba_extra_tail_checkpoint_min_span",
+            "prefix_cache_policy",
+            "mamba_low_priority_snapshot_prompt_len",
+            "mamba_conversation_max_turns",
+            "mamba_conversation_max_turns_mode",
             "mamba_page_size_padded",
             "skip_page_size_padded",
             "user_specified_block_size",

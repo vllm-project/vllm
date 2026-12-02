@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import weakref
 from collections import deque
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Container, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from typing import Any
 
@@ -35,6 +35,18 @@ from vllm.v1.core.kv_cache_utils import (
 from vllm.v1.request import Request
 
 logger = init_logger(__name__)
+
+# Eviction marks on referenced cached blocks, applied when their last
+# reference is freed (``BlockPool._free_marks``; bit flags).
+# Deprioritized (``deprioritize_blocks(..., on_last_free=True)``); a hit
+# cancels it.
+_MARK_DEPRIORITIZE = 1
+# Low priority (``mark_low_priority``): deprioritized whatever happens in
+# between; consumed by the free.
+_MARK_LOW_PRIORITY = 2
+# Evicted from the prefix cache (``evict_cached_blocks``); a hit does not
+# cancel it.
+_MARK_EVICT = 4
 
 
 class BlockFreeClock:
@@ -270,6 +282,11 @@ class BlockPool:
         # Installed by the scheduler when its KV connector asks for settled
         # allocation (see BlockFreeClock); None keeps the stock free order.
         self.free_clock: BlockFreeClock | None = None
+        # Eviction marks of referenced cached blocks, applied at their last
+        # free (block id -> ``_MARK_*`` flags). Only a prefix-cache policy
+        # other than "stock" (``CacheConfig.prefix_cache_policy``) or its
+        # retention options set any, so it stays empty on the stock path.
+        self._free_marks: dict[int, int] = {}
 
     def get_cached_block(
         self, block_hash: BlockHash, kv_cache_group_ids: list[int]
@@ -793,6 +810,13 @@ class BlockPool:
             self._insert_block_hash(block_hash, dst_block, num_tokens=num_tokens)
         if moved_hashes:
             self._unmaterialized_block_ids.add(dst_block.block_id)
+        marks = self._free_marks
+        if marks and marks.get(src_block.block_id, 0) & _MARK_LOW_PRIORITY:
+            # The eviction priority belongs to the cached content.
+            self._clear_mark(src_block.block_id, _MARK_LOW_PRIORITY)
+            marks[dst_block.block_id] = (
+                marks.get(dst_block.block_id, 0) | _MARK_LOW_PRIORITY
+            )
 
     def get_new_blocks(self, num_blocks: int) -> list[KVCacheBlock]:
         """Get new blocks from the free block pool.
@@ -818,6 +842,11 @@ class BlockPool:
 
         if self._reuse_watchers:
             self._notify_reuse(ret)
+        if self._free_marks:
+            # A mark from a block's previous life (e.g. released by
+            # `unpin_blocks`) must not follow it into its next one.
+            for block in ret:
+                self._free_marks.pop(block.block_id, None)
 
         # In order to only iterate the list once, we duplicated code a bit
         if self.enable_caching:
@@ -901,19 +930,156 @@ class BlockPool:
                 released.append(block)
         self.free_block_queue.append_n(released)
 
-    def deprioritize_blocks(self, blocks: Iterable[KVCacheBlock]) -> None:
+    def deprioritize_blocks(
+        self, blocks: Iterable[KVCacheBlock], on_last_free: bool = False
+    ) -> None:
         """Deprioritize free blocks so they are evicted after uncached blocks
         but before normal LRU-cached blocks, in FIFO order.
 
-        Blocks still referenced (`ref_cnt > 0`) or not in the free queue are
-        left unchanged.
+        Only the eviction order changes: the blocks stay cached and can be hit
+        until the pool reuses them.
+
+        Args:
+            blocks: The blocks to deprioritize.
+            on_last_free: Also mark referenced cached blocks, which are then
+                deprioritized when their last reference is freed. A hit
+                (`touch`) before that cancels the mark. Without it, blocks
+                still referenced (`ref_cnt > 0`) or not in the free queue are
+                left unchanged.
+
         """
         moved: list[KVCacheBlock] = []
         for block in blocks:
-            if block.ref_cnt == 0 and block.prev_free_block is not None:
-                self.free_block_queue.remove(block)
-                moved.append(block)
+            if block.ref_cnt == 0:
+                if block.prev_free_block is not None:
+                    self.free_block_queue.remove(block)
+                    moved.append(block)
+            elif (
+                on_last_free
+                and self.enable_caching
+                and not block.is_null
+                and block.block_hash is not None
+                and self._owns(block)
+            ):
+                self._add_mark(block.block_id, _MARK_DEPRIORITIZE)
         self.free_block_queue.insert_before_cached(moved)
+
+    def mark_low_priority(self, blocks: Iterable[KVCacheBlock]) -> None:
+        """Deprioritize referenced cached blocks when their last reference is
+        freed (the lowest eviction priority, TensorRT-LLM `PAGE_PRIORITY_MIN`).
+
+        Unlike `deprioritize_blocks(..., on_last_free=True)`, a later hit does
+        not cancel the mark; the free consumes it. Free and uncached blocks are
+        not marked.
+        """
+        if not self.enable_caching:
+            return
+        for block in blocks:
+            if (
+                not block.is_null
+                and block.block_hash is not None
+                and block.ref_cnt > 0
+                and self._owns(block)
+            ):
+                self._add_mark(block.block_id, _MARK_LOW_PRIORITY)
+
+    def evict_cached_blocks(
+        self,
+        blocks: Iterable[KVCacheBlock],
+        exclude_block_ids: Container[int] = (),
+    ) -> int:
+        """Drop cached blocks from the prefix cache.
+
+        A free block loses its hashes now and joins the uncached blocks at the
+        evict-first end of the free queue; a referenced one does when its last
+        reference is freed (a later hit does not cancel that). Blocks in
+        `exclude_block_ids` (e.g. a pending connector hand-off) and blocks with
+        a reuse watcher (their contents are still being read) are left alone.
+        Unlike `evict_blocks`, a referenced block stays hit-able until then.
+
+        Returns:
+            The number of blocks evicted or marked.
+
+        """
+        if not self.enable_caching:
+            return 0
+        to_front: list[KVCacheBlock] = []
+        seen: set[int] = set()
+        for block in blocks:
+            block_id = block.block_id
+            if (
+                block.is_null
+                or block.block_hash is None
+                or block_id in seen
+                or block_id in exclude_block_ids
+                or block_id in self._reuse_watchers
+                or not self._owns(block)
+            ):
+                continue
+            seen.add(block_id)
+            if block.ref_cnt > 0:
+                self._add_mark(block_id, _MARK_EVICT)
+                continue
+            self._free_marks.pop(block_id, None)
+            self._maybe_evict_cached_block(block)
+            if block.prev_free_block is not None:
+                self.free_block_queue.remove(block)
+                to_front.append(block)
+        self.free_block_queue.prepend_n(to_front)
+        return len(seen)
+
+    def _cached_blocks_of(
+        self,
+        keys: Iterable[BlockHashWithGroupId],
+        exclude_block_ids: Container[int],
+    ) -> list[KVCacheBlock]:
+        """The blocks that currently hold `keys` (a copy-on-write may have
+        moved a key since it was recorded), except excluded blocks and blocks
+        with a reuse watcher."""
+        blocks: list[KVCacheBlock] = []
+        for key in keys:
+            block = self.cached_block_hash_to_block.get_one_block(key)
+            if (
+                block is not None
+                and block.block_id not in exclude_block_ids
+                and block.block_id not in self._reuse_watchers
+            ):
+                blocks.append(block)
+        return blocks
+
+    def deprioritize_cached_hashes(
+        self,
+        keys: Iterable[BlockHashWithGroupId],
+        exclude_block_ids: Container[int] = (),
+    ) -> int:
+        """`deprioritize_blocks(..., on_last_free=True)` for the blocks that
+        currently hold `keys`. Returns how many blocks that resolved to."""
+        blocks = self._cached_blocks_of(keys, exclude_block_ids)
+        self.deprioritize_blocks(blocks, on_last_free=True)
+        return len(blocks)
+
+    def evict_cached_hashes(
+        self,
+        keys: Iterable[BlockHashWithGroupId],
+        exclude_block_ids: Container[int] = (),
+    ) -> int:
+        """`evict_cached_blocks` for the blocks that currently hold `keys`."""
+        return self.evict_cached_blocks(
+            self._cached_blocks_of(keys, exclude_block_ids), exclude_block_ids
+        )
+
+    def _owns(self, block: KVCacheBlock) -> bool:
+        return block.pool is None or block.pool is self._weak_self
+
+    def _add_mark(self, block_id: int, mark: int) -> None:
+        self._free_marks[block_id] = self._free_marks.get(block_id, 0) | mark
+
+    def _clear_mark(self, block_id: int, mark: int) -> None:
+        remaining = self._free_marks.get(block_id, 0) & ~mark
+        if remaining:
+            self._free_marks[block_id] = remaining
+        else:
+            self._free_marks.pop(block_id, None)
 
     def _maybe_evict_cached_block(self, block: KVCacheBlock) -> bool:
         """If a block is cached in `cached_block_hash_to_block`, we reset its hash
@@ -947,6 +1113,11 @@ class BlockPool:
             blocks: A list of blocks to touch.
 
         """
+        if self._free_marks:
+            # A new hit means a deprioritized block is not stale after all.
+            for block in blocks:
+                if self._free_marks.get(block.block_id, 0) & _MARK_DEPRIORITIZE:
+                    self._clear_mark(block.block_id, _MARK_DEPRIORITIZE)
         for block in blocks:
             if block.is_null:
                 continue
@@ -979,8 +1150,12 @@ class BlockPool:
         # Identify blocks with hash (LRU cache) and without it (never match APC)
         blocks_to_evict_last = []
         blocks_to_evict_first = []
+        # Marked by a prefix-cache policy: low priority, then deprioritized.
+        low_priority: list[KVCacheBlock] = []
+        deprioritized: list[KVCacheBlock] = []
         other_pools: dict[BlockPool, list[KVCacheBlock]] = {}
         clock = self.free_clock
+        marks = self._free_marks
         for block in ordered_blocks:
             if block.is_null:  # never pooled; its ref_cnt is not maintained
                 continue
@@ -993,16 +1168,29 @@ class BlockPool:
             if block.ref_cnt == 0:
                 if clock is not None:
                     block.free_epoch = clock.stamp()
+                mark = marks.pop(block.block_id, 0) if marks else 0
+                if mark & _MARK_EVICT:
+                    self._maybe_evict_cached_block(block)
                 if block.block_hash is None or not self.enable_caching or evict_first:
                     # LIFO reuse of non-cached blocks for better GPU locality,
                     # and of cached ones when asked to evict them first.
                     blocks_to_evict_first.append(block)
+                elif mark & _MARK_LOW_PRIORITY:
+                    low_priority.append(block)
+                elif mark & _MARK_DEPRIORITIZE:
+                    deprioritized.append(block)
                 else:
                     # FIFO reuse of cached blocks for LRU eviction behavior.
                     blocks_to_evict_last.append(block)
 
         # Blocks to reuse first are prepended to the front of the free queue.
         self.free_block_queue.prepend_n(blocks_to_evict_first)
+        # Marked cached blocks go behind the uncached ones and ahead of every
+        # LRU-cached block.
+        if low_priority:
+            self.free_block_queue.insert_before_cached(low_priority)
+        if deprioritized:
+            self.free_block_queue.insert_before_cached(deprioritized)
         # Blocks to reuse last are appended to the end of the free queue.
         self.free_block_queue.append_n(blocks_to_evict_last)
         for pool, blocks in other_pools.items():
@@ -1052,6 +1240,7 @@ class BlockPool:
         self.cached_block_hash_to_block.clear()
         self.cached_block_hashes_by_block.clear()
         self._unmaterialized_block_ids.clear()
+        self._free_marks.clear()
         if self._reuse_watchers:
             self._notify_reuse(
                 [self.blocks[block_id] for block_id in list(self._reuse_watchers)]
