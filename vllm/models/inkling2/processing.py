@@ -184,15 +184,21 @@ class Inkling2DummyInputsBuilder(BaseDummyInputsBuilder[Inkling2ProcessingInfo])
         width = height = side
         overrides = mm_options.get("image")
         if overrides and (overrides.width or overrides.height):
-            # The requested size, which may exceed the default, shrunk to fit
-            # seq_len with its aspect ratio kept.
+            # The requested size, which may exceed the default. If its tokens
+            # do not fit in seq_len, the largest grid within it that does: it
+            # covers every smaller image that fits.
             width = min(MAX_IMAGE_SIDE, overrides.width or side)
             height = min(MAX_IMAGE_SIDE, overrides.height or side)
-            tokens = math.prod(Inkling2ImageProcessor.get_grid(width, height))
-            if tokens > seq_len:
-                scale = math.sqrt(seq_len / tokens)
-                width = max(1, int(width * scale) // PATCH_SIZE) * PATCH_SIZE
-                height = max(1, int(height * scale) // PATCH_SIZE) * PATCH_SIZE
+            rows, cols = Inkling2ImageProcessor.get_grid(width, height)
+            if rows * cols > seq_len:
+                rows, cols = max(
+                    (
+                        (r, min(cols, seq_len // r))
+                        for r in range(1, min(rows, seq_len) + 1)
+                    ),
+                    key=math.prod,
+                )
+                width, height = cols * PATCH_SIZE, rows * PATCH_SIZE
             if max(overrides.width or 0, overrides.height or 0) > MAX_IMAGE_SIDE:
                 logger.warning_once(
                     "Inkling 2 profiles images of at most %d px per side.",
