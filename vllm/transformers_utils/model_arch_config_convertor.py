@@ -265,6 +265,7 @@ class ModelArchConfigConvertorBase:
                         "FP8",
                         "FP8_PER_CHANNEL_PER_TOKEN",
                         "FP8_PB_WO",
+                        "FP8_WO",
                     }:
                         quant_cfg["quant_method"] = "modelopt"
                     elif quant_algo_upper == "NVFP4":
