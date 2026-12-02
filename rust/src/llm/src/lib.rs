@@ -21,6 +21,7 @@ use vllm_metrics::METRICS;
 mod admission;
 mod aux_output;
 mod error;
+mod fingerprint;
 mod inflight;
 mod log_stats;
 mod output;
@@ -31,12 +32,14 @@ mod weight_versions;
 pub use admission::AdmissionLimits;
 pub use aux_output::AuxOutputRows;
 pub use error::{Error, Result};
+pub use fingerprint::LlmFingerprint;
 pub use output::{
     CollectedGenerateOutput, FinishReason, GenerateOutput, GenerateOutputStream,
     GenerateOutputStreamExt, GeneratePromptInfo, PromptCacheUsage, TokenUsage,
 };
 pub use request::GenerateRequest;
 pub use request_metrics::{RequestTimestamps, current_unix_timestamp_secs};
+pub use vllm_engine_core_client::NotReady;
 pub use vllm_engine_core_client::protocol::logprobs::{Logprobs, PositionLogprobs, TokenLogprob};
 pub use weight_versions::{WeightVersionSpan, WeightVersions};
 
@@ -65,6 +68,8 @@ pub struct LlmInfo {
     pub allow_missing_mm_embeddings: bool,
     /// vLLM version of the engine.
     pub vllm_version: String,
+    /// Engine configuration used for `system_fingerprint`, when available.
+    pub fingerprint: Option<LlmFingerprint>,
 }
 
 /// Token-level generation: a [`GenerateRequest`] in, a [`GenerateOutput`]
@@ -97,6 +102,12 @@ pub trait Llm: Any + Send + Sync {
     fn is_healthy(&self) -> bool {
         *self.subscribe_health().borrow()
     }
+
+    /// Check that this `Llm` can run the model now, for a generation
+    /// readiness probe, waiting at most `timeout` for an answer.
+    // TODO: unify with `subscribe_readiness`: both report whether this `Llm`
+    // can serve now, one pushed without a reason, one pulled from a fresh probe.
+    async fn check_health_generate(&self, timeout: Duration) -> std::result::Result<(), NotReady>;
 
     /// Submit one tokenized request and stream its outputs. Dropping the
     /// stream before the terminal output aborts the request.
@@ -168,7 +179,12 @@ impl EngineCoreLlm {
             supports_lora: client.ready_response().supports_lora,
             allow_missing_mm_embeddings: client.ready_response().allow_missing_mm_embeddings,
             vllm_version: client.vllm_version().to_string(),
+            fingerprint: Some(LlmFingerprint::from_engines(
+                &client.ready_responses(),
+                client.data_parallel_size(),
+            )),
         };
+        let admission = Admission::new(client.model_name(), AdmissionLimits::default());
         Self {
             client,
             info,
@@ -176,7 +192,7 @@ impl EngineCoreLlm {
             stream_interval: NonZeroU32::MIN,
             stats_logger: None,
             inflight: InflightRequests::new(),
-            admission: Admission::default(),
+            admission,
             request_metric_handles,
         }
     }
@@ -211,7 +227,7 @@ impl EngineCoreLlm {
 
     /// Set the queue limits that reject new requests with a retryable error.
     pub fn with_admission_limits(mut self, limits: AdmissionLimits) -> Self {
-        self.admission = Admission::new(limits);
+        self.admission = Admission::new(self.client.model_name(), limits);
         self
     }
 
@@ -437,6 +453,10 @@ impl Llm for EngineCoreLlm {
 
     fn subscribe_readiness(&self) -> watch::Receiver<bool> {
         self.client.subscribe_readiness()
+    }
+
+    async fn check_health_generate(&self, timeout: Duration) -> std::result::Result<(), NotReady> {
+        self.client.check_health_generate(timeout).await
     }
 
     async fn generate_n(
