@@ -8,7 +8,7 @@ import shutil
 import pytest
 
 from vllm.config.lora import LoRAConfig
-from vllm.lora.peft_helper import PEFTHelper
+from vllm.lora.peft_helper import PEFTHelper, get_repo_max_lora_rank
 
 ERROR_CASES = [
     (
@@ -258,3 +258,14 @@ def test_peft_helper_invalid_rank_pattern(bad_rank):
             target_modules=["q_proj"],
             rank_pattern={"q_proj": bad_rank},
         )
+
+
+@pytest.mark.parametrize(("ranks", "expected"), [([], 16), ([8], 16), ([8, 20], 32)])
+def test_get_repo_max_lora_rank(tmp_path, ranks, expected):
+    """The rank is rounded up to a supported value and never below the default."""
+    for rank in ranks:
+        (adapter := tmp_path / "adapters" / f"r{rank}").mkdir(parents=True)
+        config = {"r": rank, "lora_alpha": 16, "target_modules": ["q_proj"]}
+        (adapter / "adapter_config.json").write_text(json.dumps(config))
+
+    assert get_repo_max_lora_rank(str(tmp_path)) == expected

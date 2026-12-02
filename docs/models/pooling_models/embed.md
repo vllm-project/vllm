@@ -81,7 +81,7 @@ You can compute pairwise similarity scores to build a similarity matrix using th
     `model` field:
 
     ```bash
-    vllm serve jinaai/jina-embeddings-v5-text-small --enable-lora --max-lora-rank 32
+    vllm serve jinaai/jina-embeddings-v5-text-small --enable-lora
     ```
 
     For `-nano`, also pass `--pooler-config '{"seq_pooling_type": "LAST"}'`.

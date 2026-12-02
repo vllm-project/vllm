@@ -26,14 +26,16 @@ logger = init_logger(__name__)
 
 LoRADType = Literal["auto", "float16", "bfloat16"]
 MaxLoRARanks = Literal[1, 8, 16, 32, 64, 128, 256, 320, 512]
+DEFAULT_MAX_LORA_RANK = 16
 
 
 @config(config=ConfigDict(arbitrary_types_allowed=True))
 class LoRAConfig:
     """Configuration for LoRA."""
 
-    max_lora_rank: MaxLoRARanks = 16
-    """Max LoRA rank."""
+    max_lora_rank: MaxLoRARanks = Field(default=None)  # type: ignore[arg-type]
+    """Max LoRA rank. Defaults to 16, or to the smallest supported rank that
+    fits the adapters in the model's repository if they need more."""
     max_expert_lora_rank: int | None = Field(default=None, ge=1)
     """Max LoRA slot rank for routed MoE experts. Defaults to `max_lora_rank`.
     Must be at most `max_lora_rank`. Dense and attention layers use
@@ -145,6 +147,8 @@ class LoRAConfig:
 
     @model_validator(mode="after")
     def _validate_lora_config(self) -> Self:
+        if self.max_lora_rank is None:
+            self.max_lora_rank = DEFAULT_MAX_LORA_RANK
         if (
             self.max_expert_lora_rank is not None
             and self.max_expert_lora_rank > self.max_lora_rank

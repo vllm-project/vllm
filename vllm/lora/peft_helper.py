@@ -7,12 +7,13 @@ import json
 import math
 import os
 from dataclasses import MISSING, dataclass, field, fields
-from typing import Literal
+from typing import Literal, get_args
 
 import regex as re
 
-from vllm.config.lora import LoRAConfig
+from vllm.config.lora import DEFAULT_MAX_LORA_RANK, LoRAConfig, MaxLoRARanks
 from vllm.logger import init_logger
+from vllm.transformers_utils.repo_utils import get_adapter_paths
 
 logger = init_logger(__name__)
 
@@ -192,18 +193,31 @@ class PEFTHelper:
         config["vllm_max_position_embeddings"] = max_position_embeddings
         return cls.from_dict(config)
 
+    @property
+    def max_rank(self) -> int:
+        return max([self.r, *self.rank_pattern.values()])
+
     def validate_legal(self, lora_config: LoRAConfig) -> None:
         """Validates the LoRA configuration settings against application
         constraints and requirements.
         """
         error_msg = self._validate_features()
-        max_rank = max([self.r, *self.rank_pattern.values()])
-        if max_rank > lora_config.max_lora_rank:
+        if self.max_rank > lora_config.max_lora_rank:
             error_msg.append(
-                f"LoRA rank {max_rank} is greater than max_lora_rank"
+                f"LoRA rank {self.max_rank} is greater than max_lora_rank"
                 f" {lora_config.max_lora_rank}."
             )
         if self.bias != "none":
             error_msg.append("Adapter bias is not supported.")
         if error_msg:
             raise ValueError(f"{' '.join(error_msg)}")
+
+
+def get_repo_max_lora_rank(model: str, revision: str | None = None) -> int | None:
+    """Return the smallest supported max LoRA rank, of at least the default, that
+    fits the adapters in a model's repository."""
+    paths = get_adapter_paths(model, revision).values()
+    ranks = [PEFTHelper.from_local_dir(path, None).max_rank for path in paths]
+    needed = max(ranks, default=DEFAULT_MAX_LORA_RANK)
+    fitting = (r for r in get_args(MaxLoRARanks) if r >= needed)
+    return max(next(fitting, DEFAULT_MAX_LORA_RANK), DEFAULT_MAX_LORA_RANK)

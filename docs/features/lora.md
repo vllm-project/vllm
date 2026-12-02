@@ -61,8 +61,8 @@ vllm serve meta-llama/Llama-3.2-3B-Instruct \
 ```
 
 If `--lora-modules` is omitted, the server looks for adapters in the base model's repository instead: every
-folder that contains an `adapter_config.json` is served under its folder name. The other LoRA parameters still
-apply, so `--max-lora-rank` must cover the largest adapter found.
+folder that contains an `adapter_config.json` is served under its folder name. Unless `--max-lora-rank` is set, it
+is raised from its default of 16 as far as needed to fit the adapters in the repository.
 
 The server entrypoint accepts all other LoRA configuration parameters (`max_loras`, `max_lora_rank`, `max_cpu_loras`,
 etc.), which will apply to all forthcoming requests. Upon querying the `/models` endpoint, we should see our LoRA along

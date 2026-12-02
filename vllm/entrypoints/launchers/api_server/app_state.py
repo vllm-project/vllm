@@ -9,19 +9,17 @@ from starlette.datastructures import State
 from vllm.engine.protocol import EngineClient
 from vllm.entrypoints.common.cli_args import resolve_default_chat_template_kwargs
 from vllm.entrypoints.mcp.tool_server import init_tool_server
-from vllm.entrypoints.openai.models.protocol import BaseModelPath
+from vllm.entrypoints.openai.models.protocol import BaseModelPath, LoRAModulePath
 from vllm.entrypoints.openai.models.serving import OpenAIServingModels
 from vllm.entrypoints.serve.tokenize.serving import ServingTokenization
-from vllm.entrypoints.serve.utils.api_utils import (
-    discover_lora_modules,
-    process_lora_modules,
-)
+from vllm.entrypoints.serve.utils.api_utils import process_lora_modules
 from vllm.entrypoints.serve.utils.request_logger import RequestLogger
 from vllm.plugins.endpoint_plugins.interface import init_endpoint_plugins_state
 from vllm.renderers.chat_utils import load_chat_template
 from vllm.renderers.online_derenderer import OnlineDerenderer
 from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.tasks import FALLBACK_SUPPORTED_TASKS, POOLING_TASKS, SupportedTask
+from vllm.transformers_utils.repo_utils import get_adapter_paths
 
 
 async def init_app_state(
@@ -79,7 +77,8 @@ async def init_app_state(
     lora_modules = args.lora_modules
     if lora_modules is None and lora_config is not None:
         model_config = vllm_config.model_config
-        lora_modules = discover_lora_modules(model_config.model, model_config.revision)
+        paths = get_adapter_paths(model_config.model, model_config.revision)
+        lora_modules = [LoRAModulePath(name, path) for name, path in paths.items()]
 
     # Merge default_mm_loras into the static lora_modules
     default_mm_loras = lora_config.default_mm_loras if lora_config is not None else {}

@@ -328,6 +328,16 @@ def get_subfolder_path(
     return os.path.join(snapshot, subfolder)
 
 
+def get_adapter_paths(model: str, revision: str | None = None) -> dict[str, str]:
+    """Return the local path of each adapter folder in a local or Hub checkpoint,
+    keyed by folder name."""
+    files = map(Path, list_repo_files(model, revision=revision))
+    configs = (f for f in files if f.name == "adapter_config.json")
+    # An adapter at the repo root has no folder name to be served under
+    folders = sorted(f.parent for f in configs if f.parent.name)
+    return {f.name: get_subfolder_path(model, f.as_posix(), revision) for f in folders}
+
+
 _WEIGHT_FILE_PATTERNS = [
     "*.safetensors",
     "*.bin",

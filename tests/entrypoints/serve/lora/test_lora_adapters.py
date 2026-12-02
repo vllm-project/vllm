@@ -69,7 +69,8 @@ def server_with_lora_modules_json(request, qwen3_lora_files):
 
 
 def test_discovered_lora_modules(tmp_path, qwen3_lora_files, qwen3_meowing_lora_files):
-    """`--enable-lora` alone serves the adapter folders of the model repo."""
+    """`--enable-lora` alone serves the adapter folders of the model repo,
+    with a max LoRA rank that fits them."""
     from vllm.transformers_utils.repo_utils import hf_api
 
     for file in Path(hf_api().snapshot_download(MODEL_NAME)).iterdir():
@@ -77,8 +78,7 @@ def test_discovered_lora_modules(tmp_path, qwen3_lora_files, qwen3_meowing_lora_
     shutil.copytree(qwen3_lora_files, tmp_path / "adapters" / "alice")
     shutil.copytree(qwen3_meowing_lora_files, tmp_path / "adapters" / "meow")
 
-    args = ["--max-model-len", "2048", "--enforce-eager"]
-    args += ["--enable-lora", "--max-lora-rank", "64"]
+    args = ["--max-model-len", "2048", "--enforce-eager", "--enable-lora"]
     with RemoteOpenAIServer(str(tmp_path), args) as remote_server:
         models = remote_server.get_client().models.list().data
 

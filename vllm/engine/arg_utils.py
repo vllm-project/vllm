@@ -681,7 +681,7 @@ class EngineArgs:
     # LoRA fields
     enable_lora: bool = False
     max_loras: int = LoRAConfig.max_loras
-    max_lora_rank: MaxLoRARanks = LoRAConfig.max_lora_rank
+    max_lora_rank: MaxLoRARanks | None = get_field(LoRAConfig, "max_lora_rank")
     max_expert_lora_rank: int | None = get_field(LoRAConfig, "max_expert_lora_rank")
     default_mm_loras: dict[str, str] | None = LoRAConfig.default_mm_loras
     fully_sharded_loras: bool = LoRAConfig.fully_sharded_loras
@@ -2744,9 +2744,16 @@ class EngineArgs:
                 "non multimodal model"
             )
 
+        max_lora_rank: int | None = self.max_lora_rank
+        if self.enable_lora and max_lora_rank is None:
+            from vllm.lora.peft_helper import get_repo_max_lora_rank
+
+            model, revision = model_config.model, model_config.revision
+            max_lora_rank = get_repo_max_lora_rank(model, revision)
+
         lora_config = (
             LoRAConfig(
-                max_lora_rank=self.max_lora_rank,
+                max_lora_rank=max_lora_rank,  # type: ignore[arg-type]
                 max_expert_lora_rank=self.max_expert_lora_rank,
                 max_loras=self.max_loras,
                 default_mm_loras=self.default_mm_loras,
