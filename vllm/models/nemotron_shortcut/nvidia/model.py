@@ -56,6 +56,8 @@ from vllm.model_executor.models.utils import (
 )
 from vllm.sequence import IntermediateTensors
 
+from . import resid_fast as _resid_fast
+from . import resid_quant as _resid_quant
 from .gdp import NemotronShortcutGDPMixer, gdp_state_dtype, gdp_state_shape
 from .mixed_fast import maybe_install_triton_fast_launch
 from .mlp import NemotronShortcutMLP
@@ -698,6 +700,39 @@ class NemotronShortcutTextModel(nn.Module):
         self._make_empty_streams = make_empty_intermediate_tensors_factory(
             ["hidden_states"], config.hidden_size * config.wide_residual_num_streams
         )
+        # Fused wide-residual boundary kernels (resid_fast.py) where the model
+        # and the config allow them, and on top of them the residual / norm /
+        # quant folds (resid_quant.py); both bit-identical to the compiled
+        # blocks. The choice depends on the config alone, so it is part of the
+        # compile-cache key.
+        self.resid_fast = False
+        self.resid_quant = False
+        why_not = _resid_fast.model_supported(self, vllm_config)
+        if why_not is not None:
+            logger.info_once("fused residual off: %s", why_not, scope="global")
+            return
+        _resid_fast.register_ops()
+        self.resid_fast = True
+        logger.info_once(
+            "fused residual: fused wide-residual kernels enabled (small-T kernel "
+            "for T <= %d, with PDL for T <= %d)",
+            _resid_fast.SMALLT_MAX,
+            min(_resid_fast.SMALLT_PDL_MAX, _resid_fast.SMALLT_MAX),
+            scope="global",
+        )
+        max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+        if max_tokens > _resid_fast.SMALLT_MAX:
+            # The fold kernels are small-T kernels.
+            logger.info_once(
+                "residual / quant folds off: max_num_batched_tokens %d > %d",
+                max_tokens,
+                _resid_fast.SMALLT_MAX,
+                scope="global",
+            )
+            return
+        _resid_quant.prepare(self, vllm_config)
+        self.resid_quant = True
+        logger.info_once("residual / quant folds enabled", scope="global")
 
     def make_empty_intermediate_tensors(
         self, batch_size: int, dtype: torch.dtype, device: torch.device
@@ -724,6 +759,11 @@ class NemotronShortcutTextModel(nn.Module):
             streams = inputs_embeds.repeat(1, self.config.wide_residual_num_streams)
             if self.config.residual_in_fp32:
                 streams = streams.float()
+            # Single-stage only: all blocks plus the final readout norm.
+            if self.resid_quant:
+                return _resid_quant.forward_backbone(self, streams)
+            if self.resid_fast:
+                return _resid_fast.forward_backbone(self, streams)
         else:
             assert intermediate_tensors is not None
             streams = intermediate_tensors["hidden_states"]

@@ -76,11 +76,21 @@ class NemotronShortcutMoEOutput(nn.Module):
         # Not the projection's weight dtype: a quantized (e.g. MXFP8)
         # projection's weight dtype is not an activation dtype.
         self.activation_dtype = torch.get_default_dtype()
+        # Set by resid_quant.prepare where the projection takes a static FP8
+        # input: the norm and that quant then run as one kernel (bit-identical).
+        self.norm_quant_fp8 = False
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         # The runner reduces the FP32 latent partials before this nonlinear
         # transform; round them once, here.
         hidden_states = hidden_states.to(self.activation_dtype)
+        if self.norm_quant_fp8 and not torch.compiler.is_compiling():
+            from vllm.models.nemotron_shortcut.nvidia import resid_quant
+
+            if resid_quant.fc2_q8_input_ok(self.norm, hidden_states):
+                return resid_quant.fc2_norm_quant_project(
+                    self.norm, self.projection, hidden_states
+                )
         # Inside the opaque staged-MoE op inductor can't fuse the native norm.
         with ir.ops.rms_norm.set_priority(["vllm_c", "native"]):
             hidden_states = self.norm(hidden_states)
@@ -237,9 +247,15 @@ class NemotronShortcutMoE(nn.Module):
             topk_ids = topk_ids.masked_fill(pad.unsqueeze(1), -1)
         return topk_weights, topk_ids
 
-    def begin_staged(self, routed_hidden_states: torch.Tensor) -> StagedDispatch:
+    def begin_staged(
+        self,
+        routed_hidden_states: torch.Tensor,
+        fc1_input_fp8: torch.Tensor | None = None,
+    ) -> StagedDispatch:
+        """`fc1_input_fp8`: the routed input already quantized for the latent
+        fc1's static FP8 input (resid_quant.py), else the fc1 quantizes it."""
         logits, _ = self.gate(routed_hidden_states)
-        return self.experts.begin_staged(routed_hidden_states, logits)
+        return self.experts.begin_staged(routed_hidden_states, logits, fc1_input_fp8)
 
     def receive_staged(
         self, dispatch: StagedDispatch, projections: Sequence[torch.Tensor]
@@ -252,14 +268,34 @@ class NemotronShortcutMoE(nn.Module):
         return self.experts.run_staged_experts(dispatch, current_path_output)
 
     def finish_staged(
-        self, combine: torch.Tensor, shared_hidden_states: torch.Tensor
+        self,
+        combine: torch.Tensor,
+        shared_hidden_states: torch.Tensor,
+        output_template: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        """`output_template` gives the output's shape and dtype when the shared
+        input is a pre-quantized activation (resid_quant.py)."""
         shared = (
             self.shared_experts(shared_hidden_states)
             if self.shared_experts is not None
             else None
         )
-        return self.experts.finish_staged(combine, shared_hidden_states, shared)
+        if output_template is None:
+            output_template = shared_hidden_states
+        return self.experts.finish_staged(combine, output_template, shared)
+
+    def finish_staged_split(
+        self,
+        combine: torch.Tensor,
+        shared_hidden_states: torch.Tensor,
+        output_template: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """`finish_staged` without the final shared + routed add (resid_quant.py
+        folds it into the next boundary kernel): returns (shared output, routed
+        output), whose bf16 sum is the MoE output."""
+        assert self.shared_experts is not None
+        shared = self.shared_experts(shared_hidden_states)
+        return self.experts.finish_staged_split(combine, output_template, shared)
 
     def forward(
         self,
