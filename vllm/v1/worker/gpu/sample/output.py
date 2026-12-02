@@ -235,7 +235,7 @@ class SamplingMaskTensors(NamedTuple):
 
             packed = packed_mask[row]
             # Skip full-vocab unpacking when the lookup's temporary arrays are small.
-            if self.vocab_size >= 1024 and int(count) * 8 <= packed.size:
+            if self.vocab_size >= 8192 and int(count) * 8 <= packed.size:
                 nonzero_bytes = np.flatnonzero(packed)
                 bit_offsets = _BYTE_SET_BITS[packed[nonzero_bytes]]
                 ids = nonzero_bytes.astype(np.int32)[:, None] * 8 + bit_offsets

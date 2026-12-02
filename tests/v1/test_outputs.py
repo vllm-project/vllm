@@ -93,10 +93,10 @@ def test_sampling_mask_lists_slices_multiple_positions_by_request():
 
 @pytest.mark.parametrize("compact_width", [0, 2])
 def test_sampling_mask_tensors_decode_sparse_bitmask(compact_width):
-    vocab_size = 4099
+    vocab_size = 8195
     sparse_ids = [0, 7, 9, vocab_size - 1]
     compact_ids = [8, 1024]
-    bits = np.zeros((4, 4104), dtype=np.uint8)
+    bits = np.zeros((4, vocab_size + 1), dtype=np.uint8)
     bits[0, sparse_ids + [vocab_size]] = 1  # Ignore the trailing padding bit.
     bits[1, 3] = 1  # Ignore the inactive speculative slot.
     bits[2, compact_ids] = 1
