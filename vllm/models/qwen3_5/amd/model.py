@@ -45,6 +45,7 @@ from transformers import (
     Qwen3_5TextConfig,
 )
 
+import vllm.envs as envs
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import MultiModalConfig, VllmConfig
 from vllm.distributed import (
@@ -442,6 +443,30 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
             self.norm = PPMissingLayer()
 
         self.aux_hidden_state_layers: tuple[int, ...] = ()
+        self.dense_mono = None
+        if envs.VLLM_ROCM_MONO_DECODE:
+            from vllm.models.qwen3_5.amd.dense_mono import install
+
+            self.dense_mono = install(self, vllm_config)
+
+    def maybe_whole_forward(
+        self,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        intermediate_tensors: IntermediateTensors | None,
+        inputs_embeds: torch.Tensor | None,
+    ):
+        """Called from the uncompiled outer forward.
+
+        Eligible widths enter the separately compiled mono graph. None leaves
+        prefill and wider decode on the stock path.
+        """
+        mono = self.dense_mono
+        if mono is None or mono.graph is None:
+            return None
+        return mono.try_whole_forward(
+            input_ids, positions, intermediate_tensors, inputs_embeds
+        )
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
@@ -551,7 +576,10 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
                 ckpt_prefix="mlp.shared_expert",
             )
         loader = AutoWeightsLoader(self)
-        return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
+        loaded = loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
+        if self.dense_mono is not None:
+            self.dense_mono.prepare()
+        return loaded
 
 
 class Qwen3_5ForCausalLMBase(
@@ -639,6 +667,11 @@ class Qwen3_5ForCausalLMBase(
         inputs_embeds: torch.Tensor | None = None,
         **kwargs: object,
     ):
+        taken = self.model.maybe_whole_forward(
+            input_ids, positions, intermediate_tensors, inputs_embeds
+        )
+        if taken is not None:
+            return taken
         hidden_states = self.model(
             input_ids, positions, intermediate_tensors, inputs_embeds
         )
@@ -834,6 +867,12 @@ class Qwen3_5ForConditionalGeneration(
         """
         if intermediate_tensors is not None:
             inputs_embeds = None
+
+        taken = self.language_model.model.maybe_whole_forward(
+            input_ids, positions, intermediate_tensors, inputs_embeds
+        )
+        if taken is not None:
+            return taken
 
         hidden_states = self.language_model.model(
             input_ids=input_ids,

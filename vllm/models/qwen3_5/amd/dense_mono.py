@@ -111,7 +111,8 @@ def _unsupported(model, vllm_config) -> str | None:
     except ImportError as exc:
         return f"FlyDSL is not available ({exc})"
 
-    from vllm.model_executor.models.qwen2_moe import Qwen2MoeMLP
+    # The Qwen3.5 dense MLP is Qwen3MoeMLP (qwen2_moe.py no longer exists upstream).
+    from vllm.model_executor.models.qwen3_moe import Qwen3MoeMLP
 
     c = model.config
     if get_tp_group().world_size not in (1, 2):
@@ -137,7 +138,7 @@ def _unsupported(model, vllm_config) -> str | None:
         or c.hidden_act != "silu"
     ):
         return "not the Qwen3.8-27B shape"
-    if any(not isinstance(layer.mlp, Qwen2MoeMLP) for layer in model.layers):
+    if any(not isinstance(layer.mlp, Qwen3MoeMLP) for layer in model.layers):
         return "not a dense MLP"
     if any(getattr(layer, "layer_scale", False) for layer in model.layers):
         return "layer scale"
