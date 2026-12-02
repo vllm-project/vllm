@@ -191,6 +191,7 @@ def test_handler_shutdown_skips_transfers_after_event_sync_failure() -> None:
     handler._transfer_events = {1: failed_event, 2: skipped_event}
     handler._stream_pool = [MagicMock()]
     handler._event_pool = [MagicMock()]
+    handler._timestamp_pool = [MagicMock()]
     handler._buffer_pool = [(MagicMock(), MagicMock(), MagicMock())]
     handler.cpu_tensors = [MagicMock()]
 
@@ -202,6 +203,7 @@ def test_handler_shutdown_skips_transfers_after_event_sync_failure() -> None:
     assert not handler._transfer_events
     assert not handler._stream_pool
     assert not handler._event_pool
+    assert not handler._timestamp_pool
     assert not handler._buffer_pool
     assert not handler.cpu_tensors
 
@@ -217,6 +219,8 @@ def _bare_handler(gpu_to_cpu: bool = True):
     handler._stream_pool = []
     handler._event_pool = []
     handler._buffer_pool = []
+    handler._use_globaltimer = False
+    handler._timestamp_pool = []
     return handler
 
 
@@ -350,6 +354,7 @@ def test_get_finished_reports_failure_when_event_query_raises() -> None:
     ready = MagicMock()
     ready.job_id = 4
     ready.failed = False
+    ready.timestamps = None
     ready.end_event.query.return_value = True
     ready.start_event.elapsed_time.return_value = 2.0
     ready.num_bytes = 512
@@ -365,6 +370,116 @@ def test_get_finished_reports_failure_when_event_query_raises() -> None:
     assert handler._buffer_pool == [
         (ready.batch_src, ready.batch_dst, ready.batch_sizes)
     ]
+
+
+def test_get_finished_succeeds_when_event_timing_is_unavailable() -> None:
+    """A completed transfer stays successful when only its timing fails.
+
+    The elapsed time only feeds metrics. Under NVIDIA Confidential Computing,
+    vLLM replaces torch.Event (conf_compute_utils.install) and elapsed_time
+    raises, which used to mark every completed transfer as failed and drop the
+    offloaded blocks.
+    """
+    handler = _bare_handler()
+    ready = MagicMock()
+    ready.job_id = 4
+    ready.failed = False
+    ready.timestamps = None
+    ready.end_event.query.return_value = True
+    ready.start_event.elapsed_time.side_effect = RuntimeError(
+        "expected other to be a torch.Event object"
+    )
+    ready.num_bytes = 512
+    handler._transfers.append(ready)
+    handler._transfer_events = {4: ready.end_event}
+
+    results = handler.get_finished()
+
+    assert [(r.job_id, r.success, r.transfer_time) for r in results] == [
+        (4, True, None)
+    ]
+    assert not handler._transfers
+    assert not handler._transfer_events
+    assert handler._stream_pool == [ready.stream]
+
+
+def test_transfer_async_stamps_globaltimer_around_the_copy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Under CC, a transfer is bracketed by %globaltimer stamps on its stream,
+    the end stamp before end_event so a completed end_event covers it."""
+    handler = _submittable_handler(monkeypatch)
+    handler._use_globaltimer = True
+    timestamps = torch.zeros(2, dtype=torch.int64)
+    handler._timestamp_pool = [timestamps]
+    stream, start_event, end_event = MagicMock(), MagicMock(), MagicMock()
+    handler._stream_pool = [stream]
+    handler._event_pool = [end_event, start_event]
+    calls: list[str] = []
+    start_event.record.side_effect = lambda s: calls.append("start_event")
+    end_event.record.side_effect = lambda s: calls.append("end_event")
+    handler._swap_blocks_batch.side_effect = lambda *a, **k: calls.append("copy")
+
+    def stamp(out: torch.Tensor) -> None:
+        calls.append(f"stamp[{out.data_ptr() - timestamps.data_ptr()}]")
+
+    monkeypatch.setattr(gpu_worker, "record_globaltimer", stamp)
+
+    assert _submit(handler, 3) is True
+
+    assert calls == ["start_event", "stamp[0]", "copy", "stamp[8]", "end_event"]
+    (transfer,) = handler._transfers
+    assert transfer.timestamps is timestamps
+    assert not transfer.failed
+
+
+def test_get_finished_reports_globaltimer_transfer_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The transfer time comes from the %globaltimer stamps (ns), read on the
+    transfer's own stream, and the stamp buffer is recycled."""
+    platform = MagicMock()
+    platform.stream.return_value = contextlib.nullcontext()
+    monkeypatch.setattr(gpu_worker, "current_platform", platform)
+    handler = _bare_handler()
+    ready = MagicMock()
+    ready.job_id = 6
+    ready.failed = False
+    ready.end_event.query.return_value = True
+    ready.timestamps = torch.tensor([1_000, 2_501_000], dtype=torch.int64)
+    handler._transfers.append(ready)
+    handler._transfer_events = {6: ready.end_event}
+
+    (result,) = handler.get_finished()
+
+    assert (result.job_id, result.success) == (6, True)
+    assert result.transfer_time == pytest.approx(2.5e-3)
+    platform.stream.assert_called_once_with(ready.stream)
+    ready.start_event.elapsed_time.assert_not_called()
+    assert handler._timestamp_pool == [ready.timestamps]
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda(), reason="%globaltimer is an NVIDIA GPU register"
+)
+def test_record_globaltimer_measures_gpu_time() -> None:
+    """Stamps around a fixed GPU sleep increase by about the sleep time."""
+    from vllm.v1.kv_offload.cpu.globaltimer import record_globaltimer
+
+    stamps = torch.zeros(2, dtype=torch.int64, device="cuda")
+    start = torch.cuda.Event(enable_timing=True)
+    end = torch.cuda.Event(enable_timing=True)
+    record_globaltimer(stamps[0:1])
+    start.record()
+    torch.cuda._sleep(10_000_000)
+    end.record()
+    record_globaltimer(stamps[1:2])
+    torch.cuda.synchronize()
+
+    start_ns, end_ns = stamps.tolist()
+    globaltimer_ms = (end_ns - start_ns) / 1e6
+    assert globaltimer_ms > 0
+    assert globaltimer_ms >= 0.9 * start.elapsed_time(end)
 
 
 def test_get_finished_propagates_non_runtime_errors() -> None:
