@@ -41,14 +41,48 @@ else:
 
 def num_prompt_embeds_to_send(request: Request, num_computed_tokens: int) -> int:
     """Rows of `request.prompt_embeds` at prompt positions not computed yet,
-    the only ones workers need. The scheduler budgets the rows sent, so both
-    use this count.
+    the only ones workers need.
+
+    Previously the whole `prompt_embeds` tensor was sent, including rows of
+    positions already computed (e.g. prefix-cache hits) that workers never
+    read. Sending only the rest saves the IPC bytes and the worker memory of
+    those rows. The scheduler budgets the rows sent, so both use this count.
 
     Counts up to `num_prompt_tokens`: KV connectors that shorten a P/D prefill
-    trim only the token ids of a mixed prompt."""
+    trim only the token ids of a mixed prompt.
+
+    Args:
+        request: The request whose prompt embeddings are sent.
+        num_computed_tokens: Prompt positions already computed; rows below it
+            are not sent.
+
+    Returns:
+        The number of rows to send, from `num_computed_tokens` to
+        `num_prompt_tokens`; 0 for a request without prompt embeddings.
+
+    """
     if request.prompt_embeds is None:
         return 0
     return max(request.num_prompt_tokens - num_computed_tokens, 0)
+
+
+def strip_computed_prompt_embeds(
+    request: Request,
+) -> tuple["torch.Tensor | None", list[bool] | None, int]:
+    """`request.prompt_embeds` and `prompt_is_token_ids` from the first prompt
+    position not computed yet, and that position."""
+    prompt_embeds = request.prompt_embeds
+    if prompt_embeds is None:
+        return None, request.prompt_is_token_ids, 0
+    end = request.num_prompt_tokens
+    offset = end - num_prompt_embeds_to_send(request, request.num_computed_tokens)
+    is_token_ids = request.prompt_is_token_ids
+    # Views: the worker transport sends only these rows' bytes.
+    return (
+        prompt_embeds[offset:end],
+        None if is_token_ids is None else is_token_ids[offset:end],
+        offset,
+    )
 
 
 @dataclass
@@ -81,18 +115,9 @@ class NewRequestData:
         prefill_token_ids: list[int],
         uses_mrope: bool = False,
     ) -> "NewRequestData":
-        prompt_embeds = request.prompt_embeds
-        prompt_is_token_ids = request.prompt_is_token_ids
-        offset = 0
-        if prompt_embeds is not None:
-            end = request.num_prompt_tokens
-            offset = end - num_prompt_embeds_to_send(
-                request, request.num_computed_tokens
-            )
-            # A view: the worker transport sends only these rows' bytes.
-            prompt_embeds = prompt_embeds[offset:end]
-            if prompt_is_token_ids is not None:
-                prompt_is_token_ids = prompt_is_token_ids[offset:end]
+        prompt_embeds, prompt_is_token_ids, offset = strip_computed_prompt_embeds(
+            request
+        )
         return cls(
             req_id=request.request_id,
             prompt_token_ids=request.prompt_token_ids,
