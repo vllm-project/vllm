@@ -19,9 +19,11 @@ group. They are kept once, at the request's block in the first group (the
 group of the model's first GDP layer); block ids are unique across groups, so
 that column belongs to the request alone.
 
-Each step, the forward's first GDP layer commits the previous step and plans
-this step's op inputs for every group in one kernel (`GdpReplayStep`); every
-other GDP layer reads its group's plan. The same launch draws the step's
+Each step, one kernel commits the previous step and plans this step's op
+inputs for every group (`GdpReplayStep`). The model launches it at the start
+of its forward, before any in_proj, so no layer's in_proj -> replay op PDL
+chain has it in between; a GDP layer that runs without that plan makes it
+itself. Every GDP layer reads its group's plan. The same launch draws the step's
 stochastic-rounding seeds, one per GDP layer. The commit sits in the forward,
 where the attention metadata carries the previous step's accepted counts, so
 the bookkeeping stays inside a captured CUDA graph.
@@ -42,7 +44,7 @@ from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 FLUSH_MIN = 9
 
 # Set on a step's attention metadata by the first GDP layer of its group to
-# run, and the plan the forward's first GDP layer computed for the group.
+# run, and the step's plan for the group.
 _CLAIMED = "_gdp_replay_claimed"
 _STEP = "_gdp_replay_step"
 
@@ -361,8 +363,9 @@ class GdpReplayTrackers:
         """Commit the previous step and plan this step's op inputs for every
         KV-cache group, `padded` rows of `tokens`-wide windows over `num_rows`
         scheduled tokens; group g's slots are `slots[g]` (the first group's
-        hold the cursors). Called by the forward's first GDP layer; each
-        group's plan is kept on its metadata for its layers."""
+        hold the cursors). Called once per step, by the model's planning op or
+        else the forward's first GDP layer; each group's plan is kept on its
+        metadata for its layers."""
         num_groups = len(slots)
         batch = slots[0].size(0)
         loc = query_start_loc[: batch + 1].contiguous()
@@ -460,8 +463,8 @@ class GdpReplayTrackers:
 
     @staticmethod
     def step_of(metadata: object) -> GdpReplayStep | None:
-        """The plan of `metadata`'s group this step, if the forward's first
-        GDP layer has made it."""
+        """The plan of `metadata`'s group this step, if the model's planning
+        op or the forward's first GDP layer has made it."""
         return getattr(metadata, _STEP, None)
 
 

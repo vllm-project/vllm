@@ -730,6 +730,31 @@ def test_flashinfers_norm_matches_the_layers_norm(forward_context, monkeypatch):
         assert differing <= 0.01, name
 
 
+@pytest.mark.parametrize("compiled", [False, True])
+def test_the_model_plans_the_step_before_any_layer(forward_context, compiled):
+    """The model's planning op commits the previous step and plans this one
+    before any layer runs, also inside a compiled graph, where it returns
+    nothing and mutates no argument: the graph must keep it."""
+    weights = _shared_weights(HEADS)
+    mixer = _replay_mixer(HEADS, f"plan_first_{compiled}", weights, BATCH)
+    blocks = (1 + torch.arange(BATCH, dtype=torch.int32, device="cuda")).unsqueeze(1)
+    accepted = torch.ones(BATCH, dtype=torch.int32, device="cuda")
+    md = _metadata(blocks.repeat(1, TOKENS), accepted)
+    mixer._gdn_metadata = _returning(md)
+    trackers = mixer.gdp_replay_trackers
+    assert trackers is not None and trackers.step_of(md) is None
+
+    def forward(x: torch.Tensor) -> torch.Tensor:
+        torch.ops.vllm.nemotron_shortcut_gdp_plan(x, mixer.prefix)
+        return x + 1
+
+    if compiled:
+        forward = torch.compile(forward, backend="inductor", fullgraph=True)
+    forward(torch.zeros(4, device="cuda"))
+    step = trackers.step_of(md)
+    assert step is not None and step.tokens == TOKENS and step.batch == BATCH
+
+
 def _compiled_variants(kernel) -> int | None:
     """Triton's compiled variants of `kernel` on every device, or None where
     this Triton does not expose them."""

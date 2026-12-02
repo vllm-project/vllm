@@ -557,6 +557,8 @@ def test_spec_rows_take_whole_in_proj_rows(forward_context, fake_op):
         # The op applies the layer's gated norm; this config has no clamp.
         assert kwargs["gated_norm"][1] is mixer.norm.weight
         assert kwargs["g_clamp"] is None
+        # out_proj may start its prologue while the op finishes.
+        assert kwargs["launch_dependents"] and kwargs.get("pdl", True)
     # The second layer read the committed trackers without committing again.
     assert trackers.hist_len[[5, 7]].tolist() == [5, 3]
     assert torch.equal(core_out.flatten(), torch.arange(8 * HEADS * 64).to(core_out))
@@ -826,7 +828,8 @@ class _SeedRecordingOp(_FakeOp):
 
 def test_one_plan_per_step_serves_every_group_and_layer(forward_context, monkeypatch):
     """GDP layers in KV-cache groups as vLLM lays them out (layer i in group
-    i % G): the forward's first GDP layer plans the step once for every group,
+    i % G): the step is planned once for every group, by the model ahead of
+    the first in_proj or else by the forward's first GDP layer,
     each layer gets its group's blocks and the request's cursors, and every
     layer rounds with its own seed, fresh each step."""
     op = _install(_SeedRecordingOp(), monkeypatch)
@@ -861,6 +864,12 @@ def test_one_plan_per_step_serves_every_group_and_layer(forward_context, monkeyp
         with set_forward_context(context, get_current_vllm_config()):
             for i, m in enumerate(mixers):
                 m._gdn_metadata = lambda md=metadatas[i % num_groups]: md
+            if step % 2 == 0:
+                # The model plans ahead of the first in_proj; on odd steps the
+                # first layer plans when it gets there, with the same result.
+                mixers[0].plan_replay_step()
+                assert len(plans) == step + 1 and not op.inputs
+            for m in mixers:
                 projected = _projected(2 * tokens)
                 out = torch.zeros(2 * tokens, HEADS, 64, dtype=projected.dtype)
                 m._forward_replay(projected, out)

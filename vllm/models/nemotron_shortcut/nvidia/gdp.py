@@ -20,6 +20,7 @@ from collections.abc import Callable
 
 import torch
 from torch import nn
+from torch.fx.node import has_side_effect
 from transformers import PreTrainedConfig
 
 from vllm.config import CacheConfig, ModelConfig, get_current_vllm_config
@@ -650,7 +651,8 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         a spec row, and the metadata builder sends every prefilling row to
         prefill. Plain decode rows appear only in warmup batches.
 
-        The forward's first GDP layer plans the step for every KV-cache group
+        The model plans the step for every KV-cache group before its first
+        in_proj (`plan_replay_step`), else the forward's first GDP layer does
         (`_replay_step`); the first layer of each group resets that group's
         prefilled blocks.
         """
@@ -678,25 +680,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
 
         num_decode_tokens = md.num_decode_tokens
         if md.num_decodes > 0:
-            # One token per row. With spec decode on, decoding rows are spec
-            # rows, so only warmup batches get here; still commit what each
-            # row's previous step accepted, not an assumed single token.
-            assert md.non_spec_state_indices_tensor is not None
-            batch = md.num_decodes
-            device = projected.device
-            num_accepted = (
-                md.num_accepted_tokens[:batch]
-                if md.num_accepted_tokens is not None
-                else torch.ones(batch, dtype=torch.int32, device=device)
-            )
-            step = self._replay_step(
-                md,
-                lambda m: m.non_spec_state_indices_tensor[:batch],
-                torch.arange(batch + 1, dtype=torch.int32, device=device),
-                num_accepted,
-                tokens=1,
-                num_rows=num_decode_tokens,
-            )
+            step = self._decode_step(md)
             self._replay(
                 projected[:num_decode_tokens], step, core_out[:num_decode_tokens]
             )
@@ -795,18 +779,8 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         windows write their output there (rows of padding requests get +0);
         `rows` and `out` past `num_rows` may serve as the padding requests'
         rows, which the op does not read."""
-        assert md.spec_state_indices_tensor is not None
-        assert md.spec_query_start_loc is not None
-        assert md.num_accepted_tokens is not None
         batch = md.num_spec_decodes
-        step = self._replay_step(
-            md,
-            lambda m: m.spec_state_indices_tensor[:batch, 0],
-            md.spec_query_start_loc,
-            md.num_accepted_tokens[:batch],
-            tokens=self.num_spec + 1,
-            num_rows=num_rows,
-        )
+        step = self._spec_step(md)
         if step.dst is None:
             return self._replay(rows, step, out)
         rows = _pad_spec_window(rows[:num_rows], step.dst, batch * step.tokens)
@@ -814,6 +788,61 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         if out is not None:
             out[:num_rows].copy_(result)
         return result
+
+    def plan_replay_step(self) -> None:
+        """Commit the previous step and plan this one for every KV-cache group.
+
+        The model calls this at the start of its forward, ahead of the first
+        GDP layer's in_proj (`nemotron_shortcut_gdp_plan`), so the bookkeeping
+        kernel never sits between an in_proj GEMM and the replay op: the op
+        overlaps in_proj's tail with PDL, and the step's inputs it reads before
+        its PDL wait are written long before it starts. A layer that finds no
+        plan for its step makes one itself (`_replay_step`)."""
+        md = self._gdn_metadata()
+        if md is None:
+            return
+        if md.spec_sequence_masks is not None:
+            self._spec_step(md)
+        elif md.num_decodes > 0:
+            self._decode_step(md)
+
+    def _spec_step(self, md: GDNAttentionMetadata) -> GdpReplayStep:
+        """The step's op inputs for spec-verify windows of up to 1 + num_spec
+        tokens per request."""
+        assert md.spec_state_indices_tensor is not None
+        assert md.spec_query_start_loc is not None
+        assert md.num_accepted_tokens is not None
+        batch = md.num_spec_decodes
+        return self._replay_step(
+            md,
+            lambda m: m.spec_state_indices_tensor[:batch, 0],
+            md.spec_query_start_loc,
+            md.num_accepted_tokens[:batch],
+            tokens=self.num_spec + 1,
+            num_rows=md.num_spec_decode_tokens,
+        )
+
+    def _decode_step(self, md: GDNAttentionMetadata) -> GdpReplayStep:
+        """The step's op inputs for plain decode rows, one token each. With
+        spec decode on, decoding rows are spec rows, so only warmup batches
+        get here; still commit what each row's previous step accepted, not an
+        assumed single token."""
+        assert md.non_spec_state_indices_tensor is not None
+        batch = md.num_decodes
+        device = md.non_spec_state_indices_tensor.device
+        num_accepted = (
+            md.num_accepted_tokens[:batch]
+            if md.num_accepted_tokens is not None
+            else torch.ones(batch, dtype=torch.int32, device=device)
+        )
+        return self._replay_step(
+            md,
+            lambda m: m.non_spec_state_indices_tensor[:batch],
+            torch.arange(batch + 1, dtype=torch.int32, device=device),
+            num_accepted,
+            tokens=1,
+            num_rows=md.num_decode_tokens,
+        )
 
     def _replay_step(
         self,
@@ -929,6 +958,11 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             gated_norm=(rows[:, : self.value_dim], self.norm.weight, self.norm.eps),
             # g = max(g, -c) in FP32, the model's clamp as it defines it.
             g_clamp=self.g_clamp_value,
+            # The op's last kernel triggers its PDL dependents early, so out_proj
+            # (cuBLAS launches with PDL) runs its prologue while the op finishes;
+            # out_proj still waits for the op's output. No effect on a kernel
+            # launched without PDL.
+            launch_dependents=True,
         )
         result = result.view(-1, self.num_heads, self.head_dim)[:live]
         if out is not None and op_out is None:
@@ -1377,3 +1411,23 @@ direct_register_custom_op(
     op_func=nemotron_shortcut_gdp,
     mutates_args=["core_out"],
 )
+
+
+def nemotron_shortcut_gdp_plan(x: torch.Tensor, layer_name: str) -> None:
+    """The step's GDP replay bookkeeping for every KV-cache group, at the start
+    of the forward (`NemotronShortcutGDPMixer.plan_replay_step`); `layer_name`
+    is the forward's first GDP layer. `x` only places the op in the graph."""
+    get_forward_context().no_compile_layers[layer_name].plan_replay_step()
+
+
+def nemotron_shortcut_gdp_plan_fake(x: torch.Tensor, layer_name: str) -> None:
+    return None
+
+
+direct_register_custom_op(
+    op_name="nemotron_shortcut_gdp_plan",
+    op_func=nemotron_shortcut_gdp_plan,
+    fake_impl=nemotron_shortcut_gdp_plan_fake,
+)
+# It returns nothing and mutates no argument: keep the graph from dropping it.
+has_side_effect(torch.ops.vllm.nemotron_shortcut_gdp_plan.default)

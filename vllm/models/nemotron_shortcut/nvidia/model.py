@@ -708,6 +708,17 @@ class NemotronShortcutTextModel(nn.Module):
         self.start_layer, self.end_layer, self.layers = make_layers(
             config.num_hidden_layers, get_layer, prefix=f"{prefix}.layers"
         )
+        # The first GDP layer on this rank plans each replay step for all of
+        # them, at the start of the forward.
+        self.gdp_replay_planner = next(
+            (
+                layer.mixer.prefix
+                for layer in islice(self.layers, self.start_layer, self.end_layer)
+                if isinstance(getattr(layer, "mixer", None), NemotronShortcutGDPMixer)
+                and layer.mixer.use_gdp_replayssm
+            ),
+            None,
+        )
         self.residual_readout = NemotronShortcutWideResidualRead(config)
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
@@ -744,6 +755,10 @@ class NemotronShortcutTextModel(nn.Module):
             assert intermediate_tensors is not None
             streams = intermediate_tensors["hidden_states"]
 
+        if self.gdp_replay_planner is not None:
+            # The step's GDP replay bookkeeping, ahead of every in_proj, so
+            # each layer's in_proj GEMM is its replay op's PDL predecessor.
+            torch.ops.vllm.nemotron_shortcut_gdp_plan(streams, self.gdp_replay_planner)
         for layer in islice(self.layers, self.start_layer, self.end_layer):
             streams = layer(streams)
 
