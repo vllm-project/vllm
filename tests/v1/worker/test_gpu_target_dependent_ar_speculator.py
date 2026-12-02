@@ -166,6 +166,7 @@ def _make_speculator(
     )
     speculator.hidden_states = torch.zeros(4, 3)
     speculator.model = _DraftModel(output)
+    speculator.model_state = SimpleNamespace(rope_state=None)
     return speculator
 
 
@@ -872,3 +873,55 @@ def test_captured_draft_update_reads_reduced_max_model_len():
     graph.replay()
     assert input_buffers.positions.tolist() == [6, 7]
     assert input_buffers.seq_lens.tolist() == [7, 8]
+
+
+def test_run_model_uses_rope_state_positions_for_mrope(monkeypatch):
+    hidden = torch.full((4, 3), 1.0)
+    speculator = _make_speculator(monkeypatch, hidden)
+
+    rope_positions = torch.arange(100, 104, dtype=torch.int64)
+    speculator.model_state = SimpleNamespace(
+        rope_state=SimpleNamespace(get_positions=lambda n: rope_positions[:n])
+    )
+
+    seen = {}
+
+    def _forward(**kwargs):
+        seen.update(kwargs)
+        return hidden
+
+    speculator.model = Mock(side_effect=_forward)
+    speculator._run_model(
+        4,
+        attn_metadata=None,
+        slot_mappings=None,
+        num_tokens_across_dp=None,
+        cudagraph_runtime_mode=CUDAGraphMode.NONE,
+    )
+
+    # mRoPE draft must use the same grid-aware positions as the target.
+    assert torch.equal(seen["positions"], rope_positions)
+    assert not torch.equal(seen["positions"], speculator.input_buffers.positions)
+
+
+def test_run_model_uses_input_positions_without_rope_state(monkeypatch):
+    hidden = torch.full((4, 3), 1.0)
+    speculator = _make_speculator(monkeypatch, hidden)  # model_state.rope_state is None
+
+    seen = {}
+
+    def _forward(**kwargs):
+        seen.update(kwargs)
+        return hidden
+
+    speculator.model = Mock(side_effect=_forward)
+    speculator._run_model(
+        4,
+        attn_metadata=None,
+        slot_mappings=None,
+        num_tokens_across_dp=None,
+        cudagraph_runtime_mode=CUDAGraphMode.NONE,
+    )
+
+    # Non-mRoPE models keep using the plain input positions (behavior unchanged).
+    assert torch.equal(seen["positions"], speculator.input_buffers.positions[:4])
