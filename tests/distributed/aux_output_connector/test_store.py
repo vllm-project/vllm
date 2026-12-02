@@ -2437,3 +2437,80 @@ def test_request_started_mid_block_never_retains_that_block_with_rows(chunk):
         assert connector.max_cache_hit(query) == 8
     finally:
         worker.close()
+
+
+@pytest.mark.parametrize(
+    "pressure", ["cpu-evicts-complete-block", "gpu-evicts-uncopied-block"]
+)
+def test_cpu_partial_tail_holds_rows_of_its_kv_block(pressure):
+    """The CPU tier stores a partial tail under its own last hash (the 12-token
+    tail of KV block [8, 16) under `_TAIL_HASHES[2]`). That block's rows stay
+    while the tail is resident, also once the block's complete copy has left
+    the CPU tier or was never stored there."""
+    cached = {_TAIL_HASHES[1]: [Mock()], _TAIL_HASHES[3]: [Mock()]}
+    connector = AuxOutputSchedulerConnector(
+        _kv_cache_manager(cached, 2, 0), 0, cpu_offload=True
+    )
+    producer = _SchedulerRequest(
+        "producer", _TAIL_HASHES[:4], 17, num_computed_tokens=16
+    )
+    connector.request_finished(producer)
+    assert _kv_cache_metadata(connector) == (_TAIL_HASHES[:4], [])
+    stored = [_TAIL_HASHES[1], _TAIL_HASHES[2]]
+    if pressure == "cpu-evicts-complete-block":
+        stored.append(_TAIL_HASHES[3])
+    connector.update_kv_cache_events(
+        [_event(BlockStored, MEDIUM_CPU, h) for h in stored]
+    )
+    cached.clear()
+    connector.update_kv_cache_events(
+        [
+            _event(BlockRemoved, MEDIUM_GPU, h)
+            for h in (_TAIL_HASHES[1], _TAIL_HASHES[3])
+        ]
+    )
+    if pressure == "cpu-evicts-complete-block":
+        connector.update_kv_cache_events(
+            [_event(BlockRemoved, MEDIUM_CPU, _TAIL_HASHES[3])]
+        )
+    assert _kv_cache_metadata(connector) == ([], [])
+    request = _SchedulerRequest("request", _TAIL_HASHES[:5], 22, num_output_tokens=0)
+    assert connector.max_cache_hit(request) == 16
+
+    # Once the tail leaves the CPU tier, nothing holds the block's rows.
+    connector.update_kv_cache_events(
+        [_event(BlockRemoved, MEDIUM_CPU, _TAIL_HASHES[2])]
+    )
+    assert _kv_cache_metadata(connector) == ([], _TAIL_HASHES[2:4])
+    assert connector.max_cache_hit(request) == 8
+
+
+def test_cpu_partial_tail_holds_then_releases_sibling_kv_blocks():
+    """Two retained KV blocks that differ only past a CPU partial tail both
+    stay while the tail is resident, and both go when it leaves."""
+    sibling = bytes([64]) * 32
+    cached = {_TAIL_HASHES[1]: [Mock()], _TAIL_HASHES[3]: [Mock()], sibling: [Mock()]}
+    connector = AuxOutputSchedulerConnector(
+        _kv_cache_manager(cached, 2, 0), 0, cpu_offload=True
+    )
+    for name, last in (("first", _TAIL_HASHES[3]), ("second", sibling)):
+        connector.request_finished(
+            _SchedulerRequest(
+                name, [*_TAIL_HASHES[:3], last], 17, num_computed_tokens=16
+            )
+        )
+    _kv_cache_metadata(connector)
+    connector.update_kv_cache_events(
+        [_event(BlockStored, MEDIUM_CPU, h) for h in _TAIL_HASHES[1:3]]
+    )
+    del cached[_TAIL_HASHES[3]], cached[sibling]
+    connector.update_kv_cache_events(
+        [_event(BlockRemoved, MEDIUM_GPU, h) for h in (_TAIL_HASHES[3], sibling)]
+    )
+    assert _kv_cache_metadata(connector) == ([], [])
+
+    connector.update_kv_cache_events(
+        [_event(BlockRemoved, MEDIUM_CPU, _TAIL_HASHES[2])]
+    )
+    _, released = _kv_cache_metadata(connector)
+    assert sorted(released) == sorted([*_TAIL_HASHES[2:4], _TAIL_HASHES[2], sibling])

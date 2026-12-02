@@ -153,6 +153,9 @@ class AuxOutputSchedulerConnector:
         self._loading_blocks: Counter[ExternalBlockHash] = Counter()
         self._unheld: OrderedDict[ExternalBlockHash, None] = OrderedDict()
         self._max_unheld = kv_cache_manager.kv_cache_config.num_blocks
+        # Retained blocks by the hash of a partial tail inside them, which the
+        # CPU tier stores under that inner hash.
+        self._tail_blocks: dict[ExternalBlockHash, set[ExternalBlockHash]] = {}
 
     def build_connector_meta(
         self,
@@ -307,6 +310,8 @@ class AuxOutputSchedulerConnector:
                     if self._cpu_cached[block] <= 0:
                         del self._cpu_cached[block]
                         self._release_uncached(block, now=True)
+                        for owner in list(self._tail_blocks.get(block, ())):
+                            self._release_uncached(owner)
                 self._release_uncached(block)
 
     def reset_connector_cache(self) -> None:
@@ -325,7 +330,7 @@ class AuxOutputSchedulerConnector:
             self._unheld.pop(block, None)
         elif now:
             self._unheld.pop(block, None)
-            self._released_hashes.extend(self._kv_cached.pop(block))
+            self._release(block)
         else:
             # A CPU store may still be in flight after a GPU eviction.
             self._unheld[block] = None
@@ -335,14 +340,34 @@ class AuxOutputSchedulerConnector:
                 # the GPU before its event arrives; its rows then stay.
                 victim_keys = self._kv_cached.get(victim)
                 if victim_keys and not self._held(victim, victim_keys):
-                    self._released_hashes.extend(self._kv_cached.pop(victim))
+                    self._release(victim)
+
+    def _retain(self, block: ExternalBlockHash, keys: Sequence[BlockHash]) -> None:
+        self._kv_cached[block] = keys
+        self._retained_hashes.extend(keys)
+        if self._cpu_offload:
+            for key in keys[:-1]:
+                tail = maybe_convert_block_hash(key)
+                self._tail_blocks.setdefault(tail, set()).add(block)
+
+    def _release(self, block: ExternalBlockHash) -> None:
+        keys = self._kv_cached.pop(block)
+        self._released_hashes.extend(keys)
+        for key in keys[:-1] if self._cpu_offload else ():
+            tail = maybe_convert_block_hash(key)
+            if owners := self._tail_blocks.get(tail):
+                owners.discard(block)
+                if not owners:
+                    del self._tail_blocks[tail]
 
     def _held(self, block: ExternalBlockHash, keys: Sequence[BlockHash]) -> bool:
-        """Whether the GPU, the CPU tier or a pending load holds the block."""
+        """Whether the GPU, a pending load or the CPU tier (the block, or a
+        partial tail inside it) holds the block."""
         return (
             block in self._cpu_cached
             or bool(self._gpu_cached(keys[-1]))
             or block in self._loading_blocks
+            or any(maybe_convert_block_hash(k) in self._cpu_cached for k in keys[:-1])
         )
 
     def _mark_mid_block_start(self, request: Request) -> None:
@@ -396,7 +421,7 @@ class AuxOutputSchedulerConnector:
                 if len(victims) == excess:
                     break
         for block in victims:
-            self._released_hashes.extend(self._kv_cached.pop(block))
+            self._release(block)
 
     def _gpu_cached(self, block_hash: BlockHash) -> list[KVCacheBlock] | None:
         return self._manager.block_pool.get_cached_block(block_hash, [self._group_id])
@@ -461,8 +486,7 @@ class AuxOutputSchedulerConnector:
                 and block not in self._rowless
                 and (self._gpu_cached(keys[-1]) or block in self._cpu_cached)
             ):
-                self._kv_cached[block] = keys
-                self._retained_hashes.extend(keys)
+                self._retain(block, keys)
         if not self._cpu_offload:
             self._release_unheld()
 
@@ -499,3 +523,4 @@ class AuxOutputSchedulerConnector:
             self._loading.clear()
             self._loading_blocks.clear()
             self._unheld.clear()
+            self._tail_blocks.clear()
