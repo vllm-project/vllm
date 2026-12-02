@@ -127,6 +127,7 @@ class HYV4DecoderLayer(nn.Module):
         prefix: str = "",
         topk_indices_buffer: torch.Tensor | None = None,
         ihc_sequence_parallel: bool = False,
+        kv_sharing_target_layer_name: str | None = None,
     ) -> None:
         super().__init__()
         self.hidden_size = config.hidden_size
@@ -154,6 +155,7 @@ class HYV4DecoderLayer(nn.Module):
             layer_idx=layer_idx,
             topk_indices_buffer=topk_indices_buffer,
             reduce_results=not self.defer_reduction,
+            kv_sharing_target_layer_name=kv_sharing_target_layer_name,
         )
         self.input_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
         if config.mlp_layer_types[layer_idx] == "dense":

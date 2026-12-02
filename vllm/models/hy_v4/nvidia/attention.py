@@ -296,6 +296,7 @@ class HYV4MLAAttention(nn.Module):
         topk_indices_buffer: torch.Tensor | None = None,
         layer_idx: int = 0,
         reduce_results: bool = True,
+        kv_sharing_target_layer_name: str | None = None,
     ) -> None:
         super().__init__()
         self.config = config
@@ -520,6 +521,8 @@ class HYV4MLAAttention(nn.Module):
             indexer=self.indexer,
             topk_indices_buffer=topk_indices_buffer,
             attn_backend=sink_backend,
+            kv_sharing_target_layer_name=kv_sharing_target_layer_name,
+            writes_shared_kv_cache=True,
             **extra_impl_args,
         )
         self.post_proj_norm = (
