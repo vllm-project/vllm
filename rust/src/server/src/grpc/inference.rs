@@ -391,8 +391,11 @@ pub(super) fn text_error_to_status(error: vllm_text::Error) -> Status {
 }
 
 /// Like [`text_error_to_status`], for the chat pipeline, which wraps the text
-/// errors.
+/// errors. A media URL that cannot be fetched is the client's, as over HTTP.
 pub(super) fn chat_error_to_status(error: vllm_chat::Error) -> Status {
+    if error.is_unfetchable_media() {
+        return Status::invalid_argument(error.to_report_string());
+    }
     kind_to_status(error.kind(), error.to_report_string())
 }
 
