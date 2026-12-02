@@ -3048,7 +3048,7 @@ def test_scheduler_reset_prefix_cache():
         request.num_in_flight_tokens = 0
 
     assert scheduler.reset_prefix_cache(reset_running_requests=True)
-    scheduler.aux_output_connector.reset.assert_called_once_with()
+    scheduler.aux_output_connector.reset.assert_called_once_with(clear_dropped=True)
 
     # Verify requests moved from running to waiting
     assert len(scheduler.waiting) == len(requests)
