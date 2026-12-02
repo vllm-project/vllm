@@ -184,7 +184,7 @@ class SecondaryTierManager(ABC):
     cache_hit_source: ClassVar[CacheHitSource] = CacheHitSource.EXTERNAL_UNSPECIFIED
 
     # Opt-in tiers must defer primary-memory access until workers finish pinning.
-    supports_async_init: ClassVar[bool] = False
+    allows_deferred_primary: ClassVar[bool] = False
 
     def start_background_init(self) -> None:
         """Start deferred registration after all CPU workers finish pinning."""

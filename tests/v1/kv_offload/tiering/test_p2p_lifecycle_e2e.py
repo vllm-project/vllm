@@ -4,21 +4,17 @@ import time
 
 import pytest
 
+from tests.utils import create_new_process_for_each_test
 from vllm.platforms import current_platform
 
 
 @pytest.mark.skipif(
     not current_platform.is_cuda(), reason="Background CPU tier setup requires CUDA."
 )
-@pytest.mark.parametrize(
-    "failure",
-    [None, "fs", "p2p"],
-    ids=["all_succeed", "partial_failure", "bind_failure"],
-)
 def test_inference_continues_during_secondary_memory_registration(
-    vllm_runner, monkeypatch, reserve_ports, p2p_control_peer, tmp_path, failure
+    vllm_runner, monkeypatch, reserve_ports, p2p_control_peer
 ):
-    """Serving continues during setup; healthy tiers survive a sibling's failure."""
+    """Serving and connector resets continue while P2P registers primary memory."""
     import threading
 
     from vllm import SamplingParams, TokensPrompt
@@ -55,20 +51,6 @@ def test_inference_continues_during_secondary_memory_registration(
     handshake.set()
     reply_to_fetch.set()
     (port,) = reserve_ports(1)
-    secondary_tiers = [{"type": "p2p", "host": "127.0.0.1", "port": port}]
-    expected_tiers = {"0:primary", "1:p2p"}
-    if failure is not None:
-        invalid_root = tmp_path / "not-a-directory"
-        invalid_root.write_text("A file cannot be used as the FS tier root.")
-        secondary_tiers = [
-            {"type": "example", "custom_param": 1, "access_mode": "write"},
-            *secondary_tiers,
-            {"type": "fs", "root_dir": str(invalid_root)}
-            if failure == "fs"
-            else {"type": "p2p", "host": "127.0.0.1", "port": port},
-            {"type": "fs", "root_dir": str(tmp_path / "cache")},
-        ]
-        expected_tiers = {"0:primary", "1:example", "2:p2p", "3:fs"}
     config = KVTransferConfig(
         kv_connector="OffloadingConnector",
         kv_role="kv_both",
@@ -77,7 +59,7 @@ def test_inference_continues_during_secondary_memory_registration(
             "spec_name": "TieringOffloadingSpec",
             "cpu_bytes_to_use": 16 * 1024 * 1024,
             "async_init": True,
-            "secondary_tiers": secondary_tiers,
+            "secondary_tiers": [{"type": "p2p", "host": "127.0.0.1", "port": port}],
         },
     )
     with vllm_runner(
@@ -128,7 +110,7 @@ def test_inference_continues_during_secondary_memory_registration(
                     for metric in runner.llm.get_metrics()
                     if metric.name == "vllm:kv_offload_config_info"
                 }
-                assert configured_tiers == expected_tiers
+                assert configured_tiers == {"0:primary", "1:p2p"}
                 if not fetches.empty():
                     assert fetches.get_nowait()["kv_request_id"] == "registration"
                     break
@@ -138,6 +120,44 @@ def test_inference_continues_during_secondary_memory_registration(
         finally:
             release.set()
     assert not live_registrations
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda(), reason="async_init requires CUDA here."
+)
+@pytest.mark.parametrize("async_init", [False, True])
+@create_new_process_for_each_test("spawn")
+def test_tier_construction_error_fails_startup(
+    vllm_runner, monkeypatch, tmp_path, async_init
+):
+    from vllm.config import KVTransferConfig
+
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    invalid_root = tmp_path / "not-a-directory"
+    invalid_root.touch()
+    config = KVTransferConfig(
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "spec_name": "TieringOffloadingSpec",
+            "cpu_bytes_to_use": 16 * 1024 * 1024,
+            "async_init": async_init,
+            "secondary_tiers": [{"type": "fs", "root_dir": str(invalid_root)}],
+        },
+    )
+    with (
+        pytest.raises(NotADirectoryError, match="not-a-directory"),
+        vllm_runner(
+            "HuggingFaceTB/SmolLM2-135M",
+            skip_tokenizer_init=True,
+            dtype="float16",
+            max_model_len=256,
+            enforce_eager=True,
+            gpu_memory_utilization=0.35,
+            kv_transfer_config=config,
+        ),
+    ):
+        pass
 
 
 @pytest.fixture

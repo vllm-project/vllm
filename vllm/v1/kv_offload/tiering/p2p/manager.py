@@ -421,13 +421,8 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
         # when the corresponding FetchMsg arrives, or surfaced as failures
         # by _reap_unbound_stores after _unbound_store_timeout_s.
         self._unbound_stores: dict[str, list[_UnboundStoreBatch]] = {}
-        # kv_request_id → time its parked batches were reaped. Nothing under
-        # one of these ids can be served any more, so a FetchMsg for it is
-        # rejected on the spot by _poll_once instead of parking demand until
-        # the consumer's own load timeout, and submit_store fails rather than
-        # re-parking under it — a prefill that outran the timeout would
-        # otherwise keep pinning fresh primary-tier slots, one timeout at a
-        # time. Entries are pruned after _REAPED_ID_RETENTION_S.
+        # Time each prefill was skipped or its parked stores were reaped.
+        # Reject fetches and stores for these IDs until _REAPED_ID_RETENTION_S.
         self._reaped_stores: dict[str, float] = {}
 
         self._finished_jobs: list[JobResult] = []
@@ -507,6 +502,9 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
         """
         context = super().on_new_request(req_context)
         if not context.receives_stores:
+            dest = _parse_dest(req_context.kv_transfer_params)
+            if dest is not None and dest.kv_request_id:
+                self._reaped_stores[dest.kv_request_id] = time.monotonic()
             return context
         _annotate_req_context(req_context)
         source = req_context.get_state(P2PSourceInfo)
@@ -1217,6 +1215,8 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
         the tier-poll thread.
         """
         if not self.is_ready():
+            # Skipped prefill IDs must expire even if registration fails.
+            self._reap_unbound_stores()
             return
         new_connections = self._control.poll()
         if new_connections:

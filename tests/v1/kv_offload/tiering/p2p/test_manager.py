@@ -3671,6 +3671,31 @@ def drain_peers(monkeypatch, drain_transports, request):
 
 
 @pytest.mark.parametrize("drain_peers", [True], indirect=True)
+def test_decoder_fetch_is_rejected_for_skipped_prefill(drain_peers):
+    decoder, prefiller = drain_peers
+    prefill = ReqContext(
+        req_id="prefill", kv_transfer_params=_remote_decoder_kv_params()
+    )
+    assert not prefiller.on_new_request(prefill).receives_stores
+    prefiller.on_request_finished(prefill)
+
+    decode = ReqContext(
+        req_id="decode", kv_transfer_params=_remote_prefiller_kv_params("B", 2)
+    )
+    decoder.on_new_request(decode)
+    prefiller.start_background_init()
+    prefiller._finish_background_init()
+    for _ in range(3):
+        list(decoder.get_finished_jobs())
+        list(prefiller.get_finished_jobs())
+    decoder.submit_load(
+        TransferJob(1, [OffloadKey(b"key")], np.array([0]), False, decode)
+    )
+    list(prefiller.get_finished_jobs())
+    assert list(decoder.get_finished_jobs()) == [JobResult(1, False)]
+
+
+@pytest.mark.parametrize("drain_peers", [True], indirect=True)
 def test_p2p_registration_only_enables_new_requests(drain_peers):
     ready, warming = drain_peers
     old = ReqContext(

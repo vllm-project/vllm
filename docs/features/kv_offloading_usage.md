@@ -122,9 +122,12 @@ finishes pre-faulting and pinning, external lookups miss and no CPU stores are
 submitted. With Tiering, P2P and object storage tiers register their memory in
 the background after every worker is ready. Filesystem tiers initialize
 synchronously. A warming tier skips requests that start during its setup,
-including lookups and stores that arrive after it becomes ready. In async mode a tier initialization error is logged
-and the engine can continue using the remaining tiers. Configurations that include
-KVCR or a custom tier without `supports_async_init` use synchronous setup.
+including lookups and stores that arrive after it becomes ready. Once a P2P tier
+is ready, it rejects fetches for skipped prefills so the decoder can recompute.
+An error constructing a tier fails engine startup in either mode. If background
+memory registration fails, the engine logs the error and continues with the
+remaining tiers. Configurations that include KVCR or a custom tier without
+`allows_deferred_primary` use synchronous setup.
 
 During shutdown, a P2P or object storage tier waits up to 5 seconds for an
 active memory registration to finish. If registration is still running,
@@ -137,7 +140,6 @@ reduce its eventual RAM requirement: an insufficient container memory limit can
 cause an OOM kill after the server becomes healthy.
 
 An engine can pass `/health` while a P2P tier is still preparing for handoff.
-Shutdown waits for active registration before releasing the primary memory.
 
 ## Direct Storage Setup
 

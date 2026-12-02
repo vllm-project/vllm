@@ -52,7 +52,7 @@ Example out-of-tree tier configuration:
 }
 """
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping
 from typing import Any
 
 from typing_extensions import override
@@ -345,7 +345,7 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
 
         if self.async_init:
             for _, tier_cls in self._get_secondary_tiers(self.extra_config):
-                if not tier_cls.supports_async_init:
+                if not tier_cls.allows_deferred_primary:
                     logger.warning(
                         "%s requires synchronous primary memory setup; "
                         "disabling async_init",
@@ -447,7 +447,16 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
 
                 # Create secondary tiers
                 primary_kv_view = primary_tier.get_kv_memoryview()
-                secondary_tiers.extend(self._create_secondary_tiers(primary_kv_view))
+                for i, tier_config in enumerate(self.secondary_tier_configs):
+                    tier = SecondaryTierFactory.create_secondary_tier(
+                        tier_config, primary_kv_view, self
+                    )
+                    secondary_tiers.append(tier)
+                    logger.info(
+                        "Created secondary tier #%d (%s)",
+                        i,
+                        tier.tier_type,
+                    )
 
                 # Create TieringOffloadingManager. GPU↔CPU transfers use the inherited
                 # get_worker(). Secondary tier transfers are handled by the
@@ -524,22 +533,6 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
             )
             keys.update(dict.fromkeys(tier_keys))
         return tuple(keys)
-
-    def _create_secondary_tiers(
-        self, primary_kv_view: memoryview
-    ) -> Iterable[SecondaryTierManager]:
-        for i, tier_config in enumerate(self.secondary_tier_configs):
-            try:
-                tier = SecondaryTierFactory.create_secondary_tier(
-                    tier_config, primary_kv_view, self
-                )
-            except Exception:
-                if not self.async_init:
-                    raise
-                logger.exception("Failed to create secondary tier #%d; skipping it", i)
-                continue
-            logger.info("Created secondary tier #%d (%s)", i, tier.tier_type)
-            yield tier
 
     @classmethod
     def _get_secondary_tiers(

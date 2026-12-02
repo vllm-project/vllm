@@ -22,7 +22,7 @@ _REGISTRATION_JOIN_TIMEOUT_S = 5.0
 class DeferredPrimaryRegionSetup(SecondaryTierManager):
     """Register primary memory after worker setup and admit requests once ready."""
 
-    supports_async_init: ClassVar[bool] = True
+    allows_deferred_primary: ClassVar[bool] = True
     _ready = True
     _init_lock: threading.Lock | None = None
     _init_thread: threading.Thread | None = None
