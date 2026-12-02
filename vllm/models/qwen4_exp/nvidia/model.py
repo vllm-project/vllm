@@ -297,6 +297,22 @@ class Qwen4ExpDecoderLayer(nn.Module):
             prefix=maybe_prefix(prefix, "mlp_hyper_connection"),
         )
 
+    def _hc_stream_mean(
+        self, hidden_states: torch.Tensor, positions: torch.Tensor
+    ) -> torch.Tensor:
+        """Average the completed multi-stream state over its HC streams.
+
+        This is the output of the previous decoder layer at native width,
+        which is what EAGLE3/DFlash drafters trained on HC targets consume.
+        """
+        attn_hc = self.attn_hyper_connection
+        state = hidden_states.unflatten(-1, (attn_hc.hc_count, attn_hc.hidden_size))
+        state = state.mean(dim=-2)
+        if self.use_hc_sequence_parallel:
+            # Positions retain the full token axis for both text and MRoPE inputs.
+            state = sp_all_gather(state)[: positions.shape[-1]]
+        return state
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -314,6 +330,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         if prev_block_output is None:
             assert prev_injection is None
         attn_hc = self.attn_hyper_connection
+        aux_hidden_state = None
         if self.ple is not None:
             # PLE adds directly to the multi-stream state, so pending HC state
             # must be materialized before the addition.
@@ -322,6 +339,9 @@ class Qwen4ExpDecoderLayer(nn.Module):
                     hidden_states, prev_block_output, prev_injection
                 )
                 prev_block_output = prev_injection = None
+            if self.capture_aux_hidden_state:
+                # Capture the previous layer's output, before this layer's PLE.
+                aux_hidden_state = self._hc_stream_mean(hidden_states, positions)
 
             if input_ids is None or query_start_loc is None or ngram_context is None:
                 raise RuntimeError("PLE inputs were not prepared")
@@ -339,11 +359,12 @@ class Qwen4ExpDecoderLayer(nn.Module):
             )
         else:
             hidden_states, block_input, injection = attn_hc.mix(hidden_states)
+        if self.capture_aux_hidden_state and aux_hidden_state is None:
+            aux_hidden_state = self._hc_stream_mean(hidden_states, positions)
 
         if self.use_hc_sequence_parallel:
             # Positions retain the full token axis for both text and MRoPE inputs.
             block_input = sp_all_gather(block_input)[: positions.shape[-1]]
-        aux_hidden_state = block_input if self.capture_aux_hidden_state else None
         if self.layer_type == "linear_attention":
             attn_out = self.linear_attn(hidden_states=block_input)
         elif self.layer_type in _QSA_LAYER_TYPES:
@@ -541,7 +562,8 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
         pp = get_pp_group()
         if pp.world_size < 2 or pp.is_first_rank:
             return
-        # Qwen4Exp captures layer L's contracted input on the stage owning L.
+        # Qwen4Exp captures aux layer L (the output of layer L - 1) on the
+        # stage owning layer L.
         self._aux_slot_base_cached = bisect_left(
             self.aux_hidden_state_layers, self.start_layer
         )
@@ -735,10 +757,16 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
             # this tensor is needed by the final mixer regardless).
             num_tokens = multi_hidden.shape[0]
             self._mtp_hidden_buffer[:num_tokens].copy_(multi_hidden)
-        # A drafter tapping the last decoder layer reads the final HC
-        # contraction, which has no following attention layer to capture it.
+        # A drafter tapping the last decoder layer reads its completed output,
+        # averaged over the HC streams like the per-layer captures.
         if self.config.num_hidden_layers in self.aux_hidden_state_layers:
-            aux_hidden_states.append(sample_hidden_states)
+            final_state = multi_hidden.unflatten(
+                -1, (self.config.hc_count, self.config.hidden_size)
+            ).mean(dim=-2)
+            if self.use_hc_sequence_parallel and self._mtp_hidden_buffer is None:
+                # multi_hidden is gathered above only when MTP needs it.
+                final_state = sp_all_gather(final_state)[:full_num_tokens]
+            aux_hidden_states.append(final_state)
         if aux_hidden_states:
             return sample_hidden_states, aux_hidden_states
         return sample_hidden_states

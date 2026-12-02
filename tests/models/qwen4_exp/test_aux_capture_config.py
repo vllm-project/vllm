@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from dataclasses import replace
+
 import pytest
 import torch
 import torch.multiprocessing as mp
@@ -20,6 +22,7 @@ from vllm.distributed import (
     initialize_model_parallel,
 )
 from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
+from vllm.model_executor.models.config import Qwen4ExpForConditionalGenerationConfig
 from vllm.model_executor.models.utils import PPMissingLayer
 from vllm.models.qwen4_exp.nvidia.model import (
     Qwen4ExpForCausalLM,
@@ -79,10 +82,8 @@ def _make_vllm_config(
 
 
 @pytest.mark.parametrize("wrapped", [False, True])
-def test_nvidia_qwen4_exp_selects_contracted_aux_capture_layers(
-    tmp_path, wrapped: bool
-) -> None:
-    """Select the real decoder layers whose HC attention inputs feed a drafter."""
+def test_nvidia_qwen4_exp_selects_aux_capture_layers(tmp_path, wrapped: bool) -> None:
+    """Select the decoder layers whose incoming HC state feeds a drafter."""
     _write_tiny_qwen4_exp_config(tmp_path, wrapped=wrapped)
     vllm_config = _make_vllm_config(str(tmp_path), wrapped=wrapped)
 
@@ -112,6 +113,13 @@ def test_nvidia_qwen4_exp_selects_contracted_aux_capture_layers(
             ]
             with pytest.raises(ValueError, match="valid layer indices"):
                 model.set_aux_hidden_state_layers((5,))
+            # A captured state is the incoming multi-stream state averaged over
+            # its HC streams, at native width.
+            streams = torch.randn(3, 2, 128)
+            captured = decoder.layers[1]._hc_stream_mean(
+                streams.flatten(-2), torch.arange(3)
+            )
+            torch.testing.assert_close(captured, streams.mean(dim=1))
         finally:
             cleanup_dist_env_and_memory()
 
@@ -266,3 +274,35 @@ def test_nvidia_qwen4_exp_keeps_target_embedding_for_pp_dflash(
         args=(str(tmp_path), str(draft_path), get_open_port(), wrapped, use_dflash),
         nprocs=2,
     )
+
+
+@pytest.mark.parametrize("method", ["dflash", "dspark"])
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_qwen4_exp_admits_hidden_state_drafters(tmp_path, method, wrapped):
+    """The real target config admits the two trained hidden-state methods."""
+    _write_tiny_qwen4_exp_config(tmp_path, wrapped=wrapped)
+    target = _make_vllm_config(str(tmp_path), wrapped=wrapped)
+    draft_path = tmp_path / "draft"
+    Qwen3Config(
+        architectures=[
+            "DFlash2DraftModel" if method == "dflash" else "Qwen3DSparkModel"
+        ],
+        vocab_size=64,
+        hidden_size=128,
+        intermediate_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        dflash_config={"target_layer_ids": [0], "block_size": 2},
+    ).save_pretrained(draft_path)
+    speculative = SpeculativeConfig(
+        method=method,
+        model=str(draft_path),
+        num_speculative_tokens=2,
+        target_model_config=target.model_config,
+        target_parallel_config=target.parallel_config,
+    )
+    configured = replace(target, speculative_config=speculative)
+    Qwen4ExpForConditionalGenerationConfig.verify_and_update_config(configured)
+    assert configured.speculative_config.method == method
+    assert configured.speculative_config.target_model_config is target.model_config
