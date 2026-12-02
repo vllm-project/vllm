@@ -99,6 +99,303 @@ def inkling_fa4_num_splits(
     )
 
 
+_PREFILL_BQ16_MIN_Q = 2048
+
+
+def prefill_attn_bq16_mode(max_query_len: int) -> int:
+    """Launch mode of the 16-query prefill kernel (gfx90a only).
+
+    0: BLOCK_Q 4 kernels. 1: _inkling_rel_attention_prefill_kernel for
+    every request of the step. 2 (default): only for requests with
+    q_len > 4; the rest stay on the BLOCK_Q 4 flat kernel. Steps whose
+    longest query is shorter than _PREFILL_BQ16_MIN_Q stay on BLOCK_Q 4:
+    too few 16-query programs to fill the GPU.
+    """
+    if max_query_len <= 4:
+        return 0
+    if max_query_len < _PREFILL_BQ16_MIN_Q:
+        return 0
+    # The row-sum order below is the BLOCK_Q 4 kernel's on gfx90a only.
+    from vllm.platforms.rocm import on_gfx90a
+
+    if not on_gfx90a():
+        return 0
+    return int(os.getenv("INKLING_PREFILL_ATTN_BQ16", "2"))
+
+
+@triton.jit
+def _inkling_rel_attention_prefill_units(
+    cu_seqlens_q,
+    cu_units,  # [batch + 1] int32 out: prefix sums of the units per request
+    batch,
+    BLOCK_Q: tl.constexpr,
+    SELECT: tl.constexpr,  # 0 every request, 1 q_len > 4 only, 2 q_len <= 4 only
+    BLOCK: tl.constexpr,
+):
+    i = tl.arange(0, BLOCK)
+    m = i < batch
+    q_len = tl.load(cu_seqlens_q + i + 1, mask=m, other=0) - tl.load(
+        cu_seqlens_q + i, mask=m, other=0
+    )
+    if SELECT == 1:
+        m &= q_len > 4
+    if SELECT == 2:
+        m &= q_len <= 4
+    units = tl.where(m, (q_len + BLOCK_Q - 1) // BLOCK_Q, 0)
+    tl.store(cu_units + 1 + i, tl.cumsum(units, 0), mask=i < batch)
+    tl.store(cu_units + i, units * 0, mask=i == 0)
+
+
+@triton.jit
+def _inkling_rel_rowsum(p, R: tl.constexpr):
+    # Row sums of p [R, 64] in the BLOCK_Q 4 kernel's order on gfx90a. Column
+    # bits b1 b0 c3 c2 c1 c0: per column c, ((x[b=0] + x[b=1]) + x[b=2]) +
+    # x[b=3], then lanes c1, c0, then c3, c2. Each tl.sum is one add.
+    x = tl.reshape(p, (R, 2, 2, 2, 2, 2, 2))
+    x = tl.permute(x, (0, 3, 4, 5, 6, 1, 2))  # R c3 c2 c1 c0 b1 b0
+    xb0, xb1 = tl.split(x)  # b0 = 0 / 1
+    x00, x10 = tl.split(xb0)  # (b1, b0) = (0, 0) / (1, 0)
+    x01, x11 = tl.split(xb1)  # (0, 1) / (1, 1)
+    x = ((x00 + x01) + x10) + x11  # R c3 c2 c1 c0
+    x = tl.sum(x, axis=3)  # c1
+    x = tl.sum(x, axis=3)  # c0
+    x = tl.sum(x, axis=1)  # c3
+    x = tl.sum(x, axis=1)  # c2
+    return x
+
+
+@triton.heuristics(
+    {
+        "BLOCK_D": lambda args: triton.next_power_of_2(args["head_dim"]),
+        "BLOCK_H": lambda args: triton.next_power_of_2(args["gqa_group_size"]),
+        "BLOCK_QH": lambda args: (
+            args["BLOCK_Q"] * triton.next_power_of_2(args["gqa_group_size"])
+        ),
+    }
+)
+@triton.jit(
+    do_not_specialize_on_alignment=["cache_seqlens", "cu_seqlens_q", "cu_units"]
+)
+def _inkling_rel_attention_prefill_kernel(
+    q_ptr,  # [total_q, Hq, D]
+    k_ptr,  # [blocks, page, Hkv, D]
+    v_ptr,  # [blocks, page, Hkv, D]
+    rel_ptr,  # [total_q, Hq, rel_extent]
+    out_ptr,  # [total_q, Hq, D]
+    block_table_ptr,  # [batch, max_pages]
+    cache_seqlens,
+    cu_seqlens_q,
+    cu_units,  # [batch + 1] from _inkling_rel_attention_prefill_units
+    batch,
+    gqa_group_size,
+    head_dim,
+    softmax_scale,
+    stride_q_t,
+    stride_q_h,
+    stride_q_d,
+    stride_k_b,
+    stride_k_p,
+    stride_k_h,
+    stride_k_d,
+    stride_v_b,
+    stride_v_p,
+    stride_v_h,
+    stride_v_d,
+    stride_r_t,
+    stride_r_h,
+    stride_r_e,
+    stride_o_t,
+    stride_o_h,
+    stride_o_d,
+    stride_bt_b,
+    page_size: tl.constexpr,
+    rel_extent: tl.constexpr,
+    window_left: tl.constexpr,
+    SEARCH: tl.constexpr,  # binary-search steps, >= log2(batch)
+    BLOCK_Q: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    BLOCK_QH: tl.constexpr,
+):
+    # Program (unit, KV head), units taken last first: the request b with
+    # cu_units[b] <= unit < cu_units[b + 1] and its query block
+    # unit - cu_units[b]. Output rounding is _inkling_rel_attention_kernel's
+    # at BLOCK_Q 4 (see _inkling_rel_rowsum).
+    num_units = tl.load(cu_units + batch)
+    pid_f = tl.program_id(0)
+    pid_kh = tl.program_id(1)
+    if pid_f >= num_units:
+        return
+    unit = num_units - 1 - pid_f
+    lo = pid_f * 0
+    hi = lo + batch
+    for _ in tl.static_range(SEARCH):
+        mid = (lo + hi) // 2
+        go = tl.load(cu_units + mid) <= unit
+        lo = tl.where(go, mid, lo)
+        hi = tl.where(go, hi, mid)
+    pid_b = lo
+
+    q_start = tl.load(cu_seqlens_q + pid_b)
+    q_len = tl.load(cu_seqlens_q + pid_b + 1) - q_start
+    q_block = (unit - tl.load(cu_units + pid_b)) * BLOCK_Q
+    kv_len = tl.load(cache_seqlens + pid_b)
+    prefix_len = kv_len - q_len
+    q_head_start = pid_kh * gqa_group_size
+    bt_row = block_table_ptr + pid_b * stride_bt_b
+    off_d = tl.arange(0, BLOCK_D)
+    d_valid = off_d < head_dim
+    off_h = tl.arange(0, BLOCK_H)
+    log2e: tl.constexpr = 1.4426950408889634
+
+    q = tl.load(
+        tl.make_block_ptr(
+            base=q_ptr + q_start * stride_q_t + q_head_start * stride_q_h,
+            shape=(q_len, gqa_group_size, head_dim),
+            strides=(stride_q_t, stride_q_h, stride_q_d),
+            offsets=(q_block, 0, 0),
+            block_shape=(BLOCK_Q, BLOCK_H, BLOCK_D),
+            order=(2, 1, 0),
+        ),
+        boundary_check=(0, 1, 2),
+        padding_option="zero",
+    )
+    q = tl.reshape(q, (BLOCK_QH, BLOCK_D))
+    q_rows = q_block + tl.arange(0, BLOCK_Q)
+    q_abs = prefix_len + q_rows
+    q_valid = q_rows < q_len
+    m_i = tl.full((BLOCK_QH,), float("-inf"), dtype=tl.float32)
+    l_i = tl.zeros((BLOCK_QH,), dtype=tl.float32)
+    acc = tl.zeros((BLOCK_QH, BLOCK_D), dtype=tl.float32)
+
+    # Tiles some query of the block can see: [k_lo, k_hi). On global layers
+    # the tiles below k_mid are past rel_extent and causal-valid for every
+    # query of the block, so they need neither mask nor bias.
+    k_lo = 0
+    if window_left >= 0:
+        k_lo = tl.maximum(prefix_len + q_block - window_left, 0) // BLOCK_K * BLOCK_K
+    k_hi = tl.minimum(kv_len, prefix_len + tl.minimum(q_block + BLOCK_Q, q_len))
+    k_mid = k_lo
+    if window_left < 0:
+        k_mid = tl.minimum(
+            tl.maximum(prefix_len + q_block - rel_extent + 1, 0) // BLOCK_K * BLOCK_K,
+            k_hi,
+        )
+    for k_start in range(k_lo, k_mid, BLOCK_K):
+        k_pos = k_start + tl.arange(0, BLOCK_K)
+        page = tl.load(bt_row + k_pos // page_size).to(tl.int64)
+        page_off = k_pos % page_size
+        k = tl.load(
+            k_ptr
+            + page[None, :] * stride_k_b
+            + page_off[None, :] * stride_k_p
+            + pid_kh * stride_k_h
+            + off_d[:, None] * stride_k_d
+        )
+        v = tl.load(
+            v_ptr
+            + page[:, None] * stride_v_b
+            + page_off[:, None] * stride_v_p
+            + pid_kh * stride_v_h
+            + off_d[None, :] * stride_v_d
+        )
+        scores = tl.dot(q, k) * (softmax_scale * log2e)
+        # Opaque copy: keeps scores * c - m from contracting into one fma.
+        scores = tl.inline_asm_elementwise(
+            "v_mov_b32 $0, $1",
+            "=v,v",
+            [scores],
+            dtype=tl.float32,
+            is_pure=True,
+            pack=1,
+        )
+        m_ij = tl.maximum(m_i, tl.max(scores, axis=1))
+        alpha = tl.exp2(m_i - m_ij)
+        p = tl.exp2(scores - m_ij[:, None])
+        l_i = l_i * alpha + _inkling_rel_rowsum(p, BLOCK_QH)
+        acc *= alpha[:, None]
+        acc += tl.dot(p.to(v.dtype), v)
+        m_i = m_ij
+
+    for k_start in range(k_mid, k_hi, BLOCK_K):
+        k_pos = k_start + tl.arange(0, BLOCK_K)
+        k_valid = k_pos < kv_len
+        # Masked lanes still need an in-range page-table load.
+        safe_pos = tl.minimum(k_pos, tl.maximum(kv_len - 1, 0))
+        page = tl.load(bt_row + safe_pos // page_size).to(tl.int64)
+        page_off = safe_pos % page_size
+        k = tl.load(
+            k_ptr
+            + page[None, :] * stride_k_b
+            + page_off[None, :] * stride_k_p
+            + pid_kh * stride_k_h
+            + off_d[:, None] * stride_k_d,
+            mask=d_valid[:, None] & k_valid[None, :],
+            other=0.0,
+        )
+        v = tl.load(
+            v_ptr
+            + page[:, None] * stride_v_b
+            + page_off[:, None] * stride_v_p
+            + pid_kh * stride_v_h
+            + off_d[None, :] * stride_v_d,
+            mask=k_valid[:, None] & d_valid[None, :],
+            other=0.0,
+        )
+        scores = tl.dot(q, k) * (softmax_scale * log2e)
+        dist = q_abs[:, None] - k_pos[None, :]
+        score_valid = q_valid[:, None] & k_valid[None, :] & (dist >= 0)
+        if window_left >= 0:
+            score_valid &= dist <= window_left
+        rel_dist = dist[:, None, :]
+        rel_valid = (
+            q_valid[:, None, None]
+            & (off_h[None, :, None] < gqa_group_size)
+            & (rel_dist >= 0)
+            & (rel_dist < rel_extent)
+        )
+        safe_dist = tl.maximum(0, tl.minimum(rel_dist, rel_extent - 1))
+        bias = tl.load(
+            rel_ptr
+            + (q_start + q_rows[:, None, None]) * stride_r_t
+            + (q_head_start + off_h[None, :, None]) * stride_r_h
+            + safe_dist * stride_r_e,
+            mask=rel_valid,
+            other=0.0,
+        )
+        bias = tl.reshape(bias, (BLOCK_QH, BLOCK_K))
+        scores += bias.to(tl.float32) * log2e
+        score_valid = tl.reshape(
+            score_valid[:, None, :] & (off_h[None, :, None] < gqa_group_size),
+            (BLOCK_QH, BLOCK_K),
+        )
+        scores = tl.where(score_valid, scores, float("-inf"))
+        m_ij = tl.maximum(m_i, tl.max(scores, axis=1))
+        has_scores = tl.sum(score_valid.to(tl.int32), axis=1) > 0
+        alpha = tl.where(has_scores, tl.exp2(m_i - m_ij), 1.0)
+        p = tl.where(score_valid, tl.exp2(scores - m_ij[:, None]), 0.0)
+        l_i = l_i * alpha + _inkling_rel_rowsum(p, BLOCK_QH)
+        acc *= alpha[:, None]
+        acc += tl.dot(p.to(v.dtype), v)
+        m_i = m_ij
+
+    acc /= l_i[:, None]
+    acc = tl.reshape(acc, (BLOCK_Q, BLOCK_H, BLOCK_D))
+    tl.store(
+        tl.make_block_ptr(
+            base=out_ptr + q_start * stride_o_t + q_head_start * stride_o_h,
+            shape=(q_len, gqa_group_size, head_dim),
+            strides=(stride_o_t, stride_o_h, stride_o_d),
+            offsets=(q_block, 0, 0),
+            block_shape=(BLOCK_Q, BLOCK_H, BLOCK_D),
+            order=(2, 1, 0),
+        ),
+        acc.to(out_ptr.dtype.element_ty),
+        boundary_check=(0, 1, 2),
+    )
+
+
 # Mixed prefill + decode steps: _inkling_rel_attention_kernel on a flat grid
 # of the (request, query block) pairs that exist.
 @triton.jit
@@ -983,6 +1280,103 @@ def inkling_fa4_rel_attention(
         return out
     block_q = 1 if max_seqlen_q == 1 else 4
     grid = (triton.cdiv(max_seqlen_q, block_q), num_kv_heads, batch)
+    bq16 = prefill_attn_bq16_mode(max_seqlen_q)
+    if bq16:
+        # Prefill (max_query_len > 4): 16-query programs on a flat grid,
+        # bit-identical to the BLOCK_Q 4 launch below. With bq16 == 2 the
+        # requests with q_len <= 4 (decode rows of a mixed step) stay on the
+        # BLOCK_Q 4 flat kernel.
+        args = (
+            q,
+            key_cache,
+            value_cache,
+            rel_logits,
+            out,
+            block_table,
+            cache_seqlens,
+            cu_seqlens_q,
+        )
+        strides = (
+            q.stride(0),
+            q.stride(1),
+            q.stride(2),
+            key_cache.stride(0),
+            key_cache.stride(1),
+            key_cache.stride(2),
+            key_cache.stride(3),
+            value_cache.stride(0),
+            value_cache.stride(1),
+            value_cache.stride(2),
+            value_cache.stride(3),
+            rel_logits.stride(0),
+            rel_logits.stride(1),
+            rel_logits.stride(2),
+            out.stride(0),
+            out.stride(1),
+            out.stride(2),
+            block_table.stride(0),
+        )
+        consts = dict(
+            page_size=key_cache.shape[1],
+            rel_extent=rel_extent,
+            window_left=window_size[0],
+            SEARCH=max(11, batch.bit_length()),
+        )
+        units_block = triton.next_power_of_2(batch + 1)
+        cu_units = torch.empty(batch + 1, dtype=torch.int32, device=q.device)
+        _inkling_rel_attention_prefill_units[(1,)](
+            cu_seqlens_q,
+            cu_units,
+            batch,
+            BLOCK_Q=16,
+            SELECT=1 if bq16 == 2 else 0,
+            BLOCK=units_block,
+            num_warps=4,
+        )
+        # sum_b cdiv(q_len_b, 16) <= (total_q + 15 * batch) // 16
+        _inkling_rel_attention_prefill_kernel[
+            ((q.shape[0] + 15 * batch) // 16, num_kv_heads)
+        ](
+            *args,
+            cu_units,
+            batch,
+            gqa_group_size,
+            q.shape[2],
+            softmax_scale,
+            *strides,
+            **consts,
+            BLOCK_Q=16,
+            BLOCK_K=64,
+            num_warps=4,
+            num_stages=1,
+            matrix_instr_nonkdim=16,
+        )
+        if bq16 == 2 and batch > 1:
+            cu_units_dec = torch.empty_like(cu_units)
+            _inkling_rel_attention_prefill_units[(1,)](
+                cu_seqlens_q,
+                cu_units_dec,
+                batch,
+                BLOCK_Q=4,
+                SELECT=2,
+                BLOCK=units_block,
+                num_warps=4,
+            )
+            _inkling_rel_attention_flat_kernel[(batch, num_kv_heads)](
+                *args,
+                cu_units_dec,
+                batch,
+                gqa_group_size,
+                q.shape[2],
+                softmax_scale,
+                *strides,
+                **consts,
+                BLOCK_Q=4,
+                BLOCK_K=64,
+                num_warps=4,
+                num_stages=1,
+            )
+        return out
     if max_seqlen_q > 4 and batch > 1:
         # Mixed prefill + decode step: one program per (request, query block)
         # that exists instead of cdiv(max_seqlen_q, 4) per request, almost
