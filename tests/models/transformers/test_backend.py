@@ -409,6 +409,9 @@ def test_quantization(
         "Qwen/Qwen3-Embedding-0.6B",
         # Layers live in `model.layers`
         "meta-llama/Llama-3.2-1B-Instruct",
+        # Attention modules declare no `layer_idx`
+        "nomic-ai/nomic-embed-text-v1",
+        "Snowflake/snowflake-arctic-embed-m-v2.0",
     ],
 )
 def test_embed_loading(vllm_runner, model):
@@ -840,9 +843,10 @@ def test_attention_layer_index_is_the_modules_own():
     assert all(f.validate(a, None) for f, a in zip(fusers, attentions))
 
 
-def test_attention_layer_index_falls_back_to_position():
-    """Encoders like Jina v3 don't declare `layer_idx` on their attention."""
-    model = build_model("jina_embeddings_v3")
+@pytest.mark.parametrize("model_type", ["gte", "jina_embeddings_v3", "nomic_bert"])
+def test_attention_layer_index_falls_back_to_position(model_type):
+    """These encoders don't declare `layer_idx` on their attention."""
+    model = build_model(model_type)
     for i in range(NUM_LAYERS):
         attention = model.get_submodule(f"layers.{i}.self_attn")
         assert not hasattr(attention, "layer_idx")
