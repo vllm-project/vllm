@@ -8,7 +8,7 @@ tier. The second server starts with an empty CPU tier, recovers the filesystem
 index, and must promote the same encoding through the existing CPU-to-GPU load
 path, including concurrent requests for the same image.
 
-Run on one CUDA GPU with::
+Run on one CUDA or XPU GPU with::
 
     .venv/bin/python -m pytest -q -s \
       tests/v1/ec_connector/integration/test_filesystem_tiering.py
@@ -138,8 +138,10 @@ def test_filesystem_entry_survives_restart_and_is_promoted(
     capfd: pytest.CaptureFixture[str],
     request_count: int,
 ) -> None:
-    if not current_platform.is_cuda() or current_platform.device_count() < 1:
-        pytest.skip("Requires one CUDA GPU")
+    if not (current_platform.is_cuda() or current_platform.is_xpu()):
+        pytest.skip("Requires one CUDA or XPU GPU")
+    if current_platform.device_count() < 1:
+        pytest.skip("Requires one GPU")
 
     cache_root = tmp_path / "encoder-cache"
     common = _server_args(cache_root)
