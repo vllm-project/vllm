@@ -8,6 +8,7 @@ import time
 import types
 from types import SimpleNamespace
 from unittest.mock import Mock
+from urllib.parse import quote
 
 import numpy as np
 import pytest
@@ -229,6 +230,15 @@ def test_salt_prefix_removes_only_its_own_salt():
         store.put_batch(keys, [b"r"] * len(keys))
         store.remove_prefix(aux_salt_prefix("p", salt))
         assert [k for k in keys if k not in store.objects] == [key]
+
+
+def test_encoded_salt_prefix_removes_the_salts_that_start_with_it():
+    salts = ["g1/s0", "g1/s1", "g1", "g10/s0", "g1%2Fs0", None]
+    keys = [f"p/{aux_salt_dir(salt)}/ab" for salt in salts]
+    store = DictObjectStore()
+    store.put_batch(keys, [b"r"] * len(keys))
+    store.remove_prefix(f"p/{quote('g1/', safe='')}")
+    assert [k for k in keys if k not in store.objects] == keys[:2]
 
 
 def test_object_cache_salt_separates_scopes():

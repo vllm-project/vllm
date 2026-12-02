@@ -724,11 +724,8 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         request.aux_objects = None if aborted and not listing else listing
 
     def reset(self, *, clear_dropped: bool = True) -> None:
-        """Start a new auxiliary output namespace after a prefix-cache reset.
-
-        The worker drops its runs: a preempted request starts a new one when
-        it runs again.
-        """
+        """After a prefix-cache reset the worker drops its runs: a preempted
+        request starts a new one when it runs again."""
         super().reset(clear_dropped=clear_dropped)
         for state in self._requests.values():
             state.in_worker = False
