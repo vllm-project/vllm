@@ -130,10 +130,12 @@ class AttentionFuser(BaseFuser):
             setattr(module, self.s_aux_expr.attr, sinks_param)
         return module
 
-    def layer_index(self, module: nn.Module) -> int | None:
-        """The layer `module` computes attention for, if it declares one."""
-        layer_idx = getattr(module, "layer_idx", None)
-        return layer_idx if isinstance(layer_idx, int) else None
+    def layer_index(self, module: nn.Module, prefix: str) -> int | None:
+        """The module's `layer_idx`, else the only index in `prefix`."""
+        if isinstance(layer_idx := getattr(module, "layer_idx", None), int):
+            return layer_idx
+        indices = [int(part) for part in prefix.split(".") if part.isdigit()]
+        return indices[0] if len(indices) == 1 else None
 
     def scale(self, module: nn.Module) -> float | None:
         """The softmax scale `module` passes to the interface, or `None`."""
