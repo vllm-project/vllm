@@ -15,26 +15,51 @@ from vllm.platforms import current_platform
 @dataclass(frozen=True, slots=True)
 class DecodeConfig:
     lib_name: str = "qwen3_1_7b"
+    hidden_size: int = 2048
+    intermediate_size: int = 6144
+    num_hidden_layers: int = 28
+    num_attention_heads: int = 16
+    num_key_value_heads: int = 8
+    head_dim: int = 128
     rms_norm_eps: float = 1e-6
     qk_norm: bool = True
+    supported_batch_sizes: tuple[int, ...] = (1,)
 
 
 def specialized_decode_config(vllm_config: VllmConfig) -> DecodeConfig | None:
     if not vllm_config.kernel_config.monokernel:
         return None
 
-    from vllm.platforms.rocm import on_rdna
+    from vllm.platforms.rocm import on_gfx1151
 
     model = vllm_config.model_config
     parallel = vllm_config.parallel_config
     cache = vllm_config.cache_config
     config = model.hf_config.get_text_config()
+    decode_config = DecodeConfig()
     reasons: list[str] = []
 
     if not current_platform.is_rocm():
         reasons.append("requires ROCm")
-    elif not on_rdna():
-        reasons.append("requires RDNA")
+    elif not on_gfx1151():
+        reasons.append("requires gfx1151")
+
+    exact_model_requirements = {
+        "hidden_size": decode_config.hidden_size,
+        "intermediate_size": decode_config.intermediate_size,
+        "num_hidden_layers": decode_config.num_hidden_layers,
+        "num_attention_heads": decode_config.num_attention_heads,
+        "num_key_value_heads": decode_config.num_key_value_heads,
+    }
+    for name, expected in exact_model_requirements.items():
+        if getattr(config, name, None) != expected:
+            reasons.append(f"requires {name}={expected}")
+
+    head_dim = getattr(config, "head_dim", None) or (
+        config.hidden_size // config.num_attention_heads
+    )
+    if head_dim != decode_config.head_dim:
+        reasons.append(f"requires head_dim={decode_config.head_dim}")
 
     if parallel.tensor_parallel_size != 1:
         reasons.append("requires tensor parallel size 1")
@@ -64,13 +89,17 @@ def specialized_decode_config(vllm_config: VllmConfig) -> DecodeConfig | None:
     if model.enable_sleep_mode:
         reasons.append("does not support sleep mode")
 
-    if getattr(config, "qk_norm", True) is not True:
+    if getattr(config, "qk_norm", True) is not decode_config.qk_norm:
         reasons.append("requires qk_norm=True")
     if getattr(config, "hidden_act", None) != "silu":
         reasons.append("requires SiLU activation")
+    if getattr(config, "is_causal", True) is not True:
+        reasons.append("requires causal attention")
+    if getattr(config, "use_sliding_window", False):
+        reasons.append("does not support sliding-window attention")
 
     if reasons:
         raise ValueError(
             "Qwen3 RDNA dense specialized decode unsupported: " + "; ".join(reasons)
         )
-    return DecodeConfig()
+    return decode_config

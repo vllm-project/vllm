@@ -163,6 +163,7 @@ class Qwen3DenseSpecializedDecode:
         layer_name = self.owner.model.layers[0].self_attn.attn.layer_name
         decision = decide_step(
             input_ids=input_ids,
+            positions=positions,
             intermediate_tensors=intermediate_tensors,
             inputs_embeds=inputs_embeds,
             metadata=metadata,

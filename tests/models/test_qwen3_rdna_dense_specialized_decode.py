@@ -31,7 +31,18 @@ def _make_vllm_config(
     hidden_act: str = "silu",
     tp: int = 1,
 ):
-    text_config = SimpleNamespace(qk_norm=qk_norm, hidden_act=hidden_act)
+    text_config = SimpleNamespace(
+        qk_norm=qk_norm,
+        hidden_act=hidden_act,
+        hidden_size=2048,
+        intermediate_size=6144,
+        num_hidden_layers=28,
+        num_attention_heads=16,
+        num_key_value_heads=8,
+        head_dim=128,
+        is_causal=True,
+        use_sliding_window=False,
+    )
     hf_config = SimpleNamespace(get_text_config=lambda: text_config)
     model_config = SimpleNamespace(
         dtype=dtype,
@@ -69,24 +80,44 @@ def test_specialized_decode_config_disabled_when_monokernel_off():
 
 def test_specialized_decode_config_accepts_qualified_rdna(monkeypatch):
     monkeypatch.setattr("vllm.platforms.current_platform.is_rocm", lambda: True)
-    monkeypatch.setattr("vllm.platforms.rocm.on_rdna", lambda: True)
+    monkeypatch.setattr("vllm.platforms.rocm.on_gfx1151", lambda: True)
     cfg = _make_vllm_config()
     assert specialized_decode_config(cfg) == DecodeConfig()
 
 
 def test_specialized_decode_config_rejects_non_rdna(monkeypatch):
     monkeypatch.setattr("vllm.platforms.current_platform.is_rocm", lambda: True)
-    monkeypatch.setattr("vllm.platforms.rocm.on_rdna", lambda: False)
+    monkeypatch.setattr("vllm.platforms.rocm.on_gfx1151", lambda: False)
     cfg = _make_vllm_config()
-    with pytest.raises(ValueError, match="requires RDNA"):
+    with pytest.raises(ValueError, match="requires gfx1151"):
         specialized_decode_config(cfg)
 
 
 def test_specialized_decode_config_rejects_quantized_weights(monkeypatch):
     monkeypatch.setattr("vllm.platforms.current_platform.is_rocm", lambda: True)
-    monkeypatch.setattr("vllm.platforms.rocm.on_rdna", lambda: True)
+    monkeypatch.setattr("vllm.platforms.rocm.on_gfx1151", lambda: True)
     cfg = _make_vllm_config(quant_config=object())
     with pytest.raises(ValueError, match="does not support quantized weights"):
+        specialized_decode_config(cfg)
+
+
+def test_specialized_decode_config_rejects_wrong_model_shape(monkeypatch):
+    monkeypatch.setattr("vllm.platforms.current_platform.is_rocm", lambda: True)
+    monkeypatch.setattr("vllm.platforms.rocm.on_gfx1151", lambda: True)
+    cfg = _make_vllm_config()
+    cfg.model_config.hf_config.get_text_config = lambda: SimpleNamespace(
+        qk_norm=True,
+        hidden_act="silu",
+        hidden_size=4096,
+        intermediate_size=6144,
+        num_hidden_layers=28,
+        num_attention_heads=16,
+        num_key_value_heads=8,
+        head_dim=128,
+        is_causal=True,
+        use_sliding_window=False,
+    )
+    with pytest.raises(ValueError, match="requires hidden_size=2048"):
         specialized_decode_config(cfg)
 
 
@@ -94,10 +125,15 @@ def test_decide_step_accepts_one_token_decode():
     metadata = SimpleNamespace(
         num_decodes=1,
         num_prefills=0,
+        num_actual_tokens=1,
+        max_query_len=1,
         block_table=torch.zeros((1, 8), dtype=torch.int32),
+        slot_mapping=torch.zeros((1,), dtype=torch.int64),
+        seq_lens=torch.ones((1,), dtype=torch.int32),
     )
     decision = decide_step(
         input_ids=torch.zeros((1,), dtype=torch.int32),
+        positions=torch.zeros((1,), dtype=torch.int64),
         intermediate_tensors=None,
         inputs_embeds=None,
         metadata=metadata,
@@ -105,16 +141,23 @@ def test_decide_step_accepts_one_token_decode():
     )
     assert decision.use_specialized
     assert decision.block_table is metadata.block_table
+    assert decision.slot_mapping is metadata.slot_mapping
+    assert decision.seq_lens is metadata.seq_lens
 
 
 def test_decide_step_rejects_bad_block_table():
     metadata = SimpleNamespace(
         num_decodes=1,
         num_prefills=0,
+        num_actual_tokens=1,
+        max_query_len=1,
         block_table=torch.zeros((1, 8), dtype=torch.int64),
+        slot_mapping=torch.zeros((1,), dtype=torch.int64),
+        seq_lens=torch.ones((1,), dtype=torch.int32),
     )
     decision = decide_step(
         input_ids=torch.zeros((1,), dtype=torch.int32),
+        positions=torch.zeros((1,), dtype=torch.int64),
         intermediate_tensors=None,
         inputs_embeds=None,
         metadata=metadata,
@@ -126,6 +169,8 @@ def test_decide_step_rejects_bad_block_table():
 
 def test_decide_step_accepts_runtime_line_rocm_metadata():
     metadata = SimpleNamespace(
+        num_decodes=1,
+        num_prefills=0,
         num_actual_tokens=1,
         max_query_len=1,
         block_table=torch.zeros((1, 8), dtype=torch.int32),
@@ -135,6 +180,7 @@ def test_decide_step_accepts_runtime_line_rocm_metadata():
     )
     decision = decide_step(
         input_ids=torch.zeros((1,), dtype=torch.int32),
+        positions=torch.zeros((1,), dtype=torch.int64),
         intermediate_tensors=None,
         inputs_embeds=None,
         metadata=metadata,
@@ -146,13 +192,18 @@ def test_decide_step_accepts_runtime_line_rocm_metadata():
 
 def test_decide_step_rejects_runtime_line_prefill_metadata():
     metadata = SimpleNamespace(
+        num_decodes=0,
+        num_prefills=1,
         num_actual_tokens=8,
         max_query_len=8,
         block_table=torch.zeros((1, 8), dtype=torch.int32),
         query_start_loc=torch.tensor([0, 8], dtype=torch.int32),
+        slot_mapping=torch.zeros((8,), dtype=torch.int64),
+        seq_lens=torch.ones((1,), dtype=torch.int32),
     )
     decision = decide_step(
         input_ids=torch.zeros((1,), dtype=torch.int32),
+        positions=torch.zeros((1,), dtype=torch.int64),
         intermediate_tensors=None,
         inputs_embeds=None,
         metadata=metadata,
@@ -160,6 +211,50 @@ def test_decide_step_rejects_runtime_line_prefill_metadata():
     )
     assert not decision.use_specialized
     assert decision.reason == "num_decodes=0"
+
+
+def test_decide_step_rejects_missing_positions():
+    metadata = SimpleNamespace(
+        num_decodes=1,
+        num_prefills=0,
+        num_actual_tokens=1,
+        max_query_len=1,
+        block_table=torch.zeros((1, 8), dtype=torch.int32),
+        slot_mapping=torch.zeros((1,), dtype=torch.int64),
+        seq_lens=torch.ones((1,), dtype=torch.int32),
+    )
+    decision = decide_step(
+        input_ids=torch.zeros((1,), dtype=torch.int32),
+        positions=None,
+        intermediate_tensors=None,
+        inputs_embeds=None,
+        metadata=metadata,
+        layer_name=None,
+    )
+    assert not decision.use_specialized
+    assert decision.reason == "positions_missing"
+
+
+def test_decide_step_rejects_batch2_decode():
+    metadata = SimpleNamespace(
+        num_decodes=2,
+        num_prefills=0,
+        num_actual_tokens=2,
+        max_query_len=1,
+        block_table=torch.zeros((2, 8), dtype=torch.int32),
+        slot_mapping=torch.zeros((2,), dtype=torch.int64),
+        seq_lens=torch.ones((2,), dtype=torch.int32),
+    )
+    decision = decide_step(
+        input_ids=torch.zeros((2,), dtype=torch.int32),
+        positions=torch.zeros((2,), dtype=torch.int64),
+        intermediate_tensors=None,
+        inputs_embeds=None,
+        metadata=metadata,
+        layer_name=None,
+    )
+    assert not decision.use_specialized
+    assert decision.reason == "num_decodes=2"
 
 
 def test_row_major_bf16_packs_padded_weight():

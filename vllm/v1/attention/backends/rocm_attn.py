@@ -27,6 +27,7 @@ from vllm.v1.attention.backend import (
     CommonAttentionMetadata,
     MultipleOf,
 )
+from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 from vllm.v1.attention.ops.chunked_prefill_paged_decode import (
     chunked_prefill_paged_decode,
     has_native_kv_cache_layout,
@@ -53,6 +54,8 @@ class RocmAttentionMetadata:
     #                                   |-- query_len ---|
 
     num_actual_tokens: int  # Number of tokens excluding padding.
+    num_decodes: int
+    num_prefills: int
     max_query_len: int
     query_start_loc: torch.Tensor
     max_seq_len: int
@@ -109,6 +112,9 @@ class RocmAttentionMetadataBuilder(AttentionMetadataBuilder[RocmAttentionMetadat
         common_attn_metadata: CommonAttentionMetadata,
         fast_build: bool = False,
     ) -> RocmAttentionMetadata:
+        num_decodes, _, num_prefills, _, _, _ = split_decodes_and_prefills(
+            common_attn_metadata
+        )
         num_actual_tokens = common_attn_metadata.num_actual_tokens
         max_query_len = common_attn_metadata.max_query_len
 
@@ -120,6 +126,8 @@ class RocmAttentionMetadataBuilder(AttentionMetadataBuilder[RocmAttentionMetadat
 
         attn_metadata = RocmAttentionMetadata(
             num_actual_tokens=num_actual_tokens,
+            num_decodes=num_decodes,
+            num_prefills=num_prefills,
             max_query_len=max_query_len,
             query_start_loc=query_start_loc,
             max_seq_len=max_seq_len,
