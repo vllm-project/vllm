@@ -311,9 +311,13 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
                 )
                 inputs_embeds = self.inputs_embeds[:num_tokens]
 
+            positions = input_buffers.positions[:num_tokens]
+            # MRoPE models must feed the draft the same grid-aware positions as the target.
+            if self.model_state.rope_state is not None:
+                positions = self.model_state.rope_state.get_positions(num_tokens)
             model_inputs = dict(
                 input_ids=input_buffers.input_ids[:num_tokens],
-                positions=input_buffers.positions[:num_tokens],
+                positions=positions,
                 hidden_states=self.hidden_states[:num_tokens],
                 inputs_embeds=inputs_embeds,
             )
