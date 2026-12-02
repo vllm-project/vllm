@@ -33,6 +33,8 @@ class StepTimingSample:
     num_target_tokens: int
     num_reqs: int
     full_cudagraph: bool
+    cudagraph_mode: str = ""
+    """Name of the step's CUDAGraphMode: FULL, PIECEWISE or NONE."""
 
 
 def _timing_event() -> torch.Event:
@@ -57,8 +59,8 @@ class StepTimingCollector:
     def __init__(self):
         self._collecting = False
         self._step: StepTimingEvents | None = None
-        self._batch = (False, 0, 0)
-        self._timed: list[tuple[StepTimingEvents, tuple[bool, int, int]]] = []
+        self._batch: tuple[bool, int, int, str] = (False, 0, 0, "")
+        self._timed: list[tuple[StepTimingEvents, tuple[bool, int, int, str]]] = []
 
     @contextlib.contextmanager
     def collect(self) -> Generator[list[StepTimingSample]]:
@@ -85,13 +87,29 @@ class StepTimingCollector:
                 num_target_tokens,
                 num_reqs,
                 full_cudagraph,
+                cudagraph_mode,
             )
-            for events, (full_cudagraph, num_target_tokens, num_reqs) in timed
+            for events, (
+                full_cudagraph,
+                num_target_tokens,
+                num_reqs,
+                cudagraph_mode,
+            ) in timed
         )
 
-    def record_batch(self, input_batch: "InputBatch", full_cudagraph: bool) -> None:
+    def record_batch(
+        self,
+        input_batch: "InputBatch",
+        full_cudagraph: bool,
+        cudagraph_mode: str = "",
+    ) -> None:
         """Costs from different execution modes must not share a cost curve."""
-        self._batch = (full_cudagraph, input_batch.num_tokens, input_batch.num_reqs)
+        self._batch = (
+            full_cudagraph,
+            input_batch.num_tokens,
+            input_batch.num_reqs,
+            cudagraph_mode,
+        )
 
     def forward_start(self) -> None:
         if self._collecting:
@@ -112,6 +130,11 @@ class StepTimingCollector:
             self._step.drafter_end.record()
             self._timed.append((self._step, self._batch))
             self._step = None
+
+    def end_without_drafter(self) -> None:
+        """Ends a step that runs no drafter, with a zero draft cost."""
+        self.drafter_start()
+        self.drafter_end()
 
 
 class AsyncOutput(AsyncModelRunnerOutput):

@@ -1071,6 +1071,13 @@ class Worker(WorkerBase):
             # Capture profiled step costs with only a block or two committed,
             # so their KV reads hit L2; profile again against the final cache.
             self.model_runner.profile_adaptive_verification()
+        if hasattr(self.model_runner, "maybe_profile_step_costs"):
+            # Skipped at capture for the same reason.
+            self.model_runner.maybe_profile_step_costs()
+
+    def get_step_cost_table(self) -> dict[str, Any] | None:
+        """Decode and prefill step times timed at startup, if any."""
+        return getattr(self.model_runner, "step_cost_table", None)
 
     @instrument(span_name="Warmup (GPU)")
     def compile_or_warm_up_model(self) -> CompilationTimes:
