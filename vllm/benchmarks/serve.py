@@ -1427,7 +1427,16 @@ async def benchmark(
     e2els_including_queue: list[float] | None = None
     if max_concurrency is not None:
         queue_times = [output.client_queue_time for output in outputs if output.success]
-        if not math.isinf(request_rate):
+        # Fixed-rate runs use a finite request_rate, but ramp-up runs and
+        # self-timed trace replays leave it at inf while still scheduling
+        # arrivals, so queue times are recorded and the queue-inclusive
+        # E2E latency should be reported for them too. All-at-once runs
+        # (inf rate, no ramp-up, not self-timed) stay excluded.
+        if (
+            not math.isinf(request_rate)
+            or ramp_up_strategy is not None
+            or self_timed
+        ):
             e2els_including_queue = [
                 output.latency + output.client_queue_time
                 for output in outputs
