@@ -263,7 +263,7 @@ def test_quant_config_wrapper_retypes_only_modelopt_mixed_precision():
     assert nvfp4.mistral_nvfp4_quant_config(None) is None
 
 
-@pytest.mark.usefixtures("default_vllm_config")
+@pytest.mark.usefixtures("default_vllm_config", "dist_init")
 def test_auto_backend_gives_ml4_nvfp4_experts_the_xpu_method():
     """Under `--moe-backend auto`, the mapped ML4 NVFP4 experts get
     `MistralXpuModelOptNvFp4FusedMoE`: the NVFP4 sub-config, the emulation
@@ -281,14 +281,14 @@ def test_auto_backend_gives_ml4_nvfp4_experts_the_xpu_method():
     assert method.moe.moe_backend == "auto"
 
 
-@pytest.mark.usefixtures("default_vllm_config")
+@pytest.mark.usefixtures("default_vllm_config", "dist_init")
 def test_ml4_experts_not_in_the_config_stay_unquantized():
     quant = nvfp4.mistral_nvfp4_quant_config(_ml4_quant())
     layer = _routed_experts(quant, "model.layers.2.mlp.experts")
     assert type(layer.quant_method) is UnquantizedFusedMoEMethod
 
 
-@pytest.mark.usefixtures("default_vllm_config")
+@pytest.mark.usefixtures("default_vllm_config", "dist_init")
 def test_explicit_moe_backend_overrides_the_ml4_method():
     """An explicit `--moe-backend` is respected in the ML4 package too: the
     shared method with the chosen backend, not the ML4 experts."""
@@ -299,7 +299,7 @@ def test_explicit_moe_backend_overrides_the_ml4_method():
 
 
 @pytest.mark.parametrize("make_quant", [_ml4_quant, _fp8_and_nvfp4_quant])
-@pytest.mark.usefixtures("default_vllm_config")
+@pytest.mark.usefixtures("default_vllm_config", "dist_init")
 def test_shared_config_has_no_auto_nvfp4_moe_backend_on_xpu(make_quant):
     """Outside the ML4 package, `auto` rejects NVFP4 experts on XPU, naming the
     opt-in and that checkpoints with FP8 experts too are unsupported."""
@@ -311,7 +311,7 @@ def test_shared_config_has_no_auto_nvfp4_moe_backend_on_xpu(make_quant):
 
 
 @pytest.mark.parametrize("make_quant", [_ml4_quant, _fp8_and_nvfp4_quant])
-@pytest.mark.usefixtures("default_vllm_config")
+@pytest.mark.usefixtures("default_vllm_config", "dist_init")
 def test_shared_config_builds_nvfp4_experts_under_emulation(make_quant):
     method = _routed_experts(make_quant(), NVFP4_EXPERTS, "emulation").quant_method
     assert type(method) is ModelOptNvFp4FusedMoE
@@ -320,7 +320,7 @@ def test_shared_config_builds_nvfp4_experts_under_emulation(make_quant):
 @pytest.mark.parametrize(
     "prefix", ["model.layers.2.mlp.experts", "model.layers.3.mlp.experts"]
 )
-@pytest.mark.usefixtures("default_vllm_config")
+@pytest.mark.usefixtures("default_vllm_config", "dist_init")
 def test_fp8_experts_reject_the_emulation_backend(prefix):
     """`--moe-backend` applies to every MoE layer and FP8 MoE has no
     `emulation`, so a checkpoint with FP8 and NVFP4 experts has no working
