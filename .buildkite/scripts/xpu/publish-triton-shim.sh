@@ -9,7 +9,6 @@ readonly PREFIX="xpu"
 readonly WHEEL_URL="https://github.com/intel/intel-xpu-backend-for-triton/releases/download/v3.9.0/triton-3.9.0+xpu-py3-none-any.whl"
 readonly WHEEL_SHA256="52ac246a9ba8ec94efbbd632e95df9016c97e527ed5a260b37daa4285f9611f0"
 readonly WHEEL_FILENAME="${WHEEL_URL##*/}"
-readonly ENCODED_WHEEL_FILENAME="${WHEEL_FILENAME/+/%2B}"
 readonly S3_PREFIX="s3://${BUCKET}/${PREFIX}/"
 readonly COMMIT="${BUILDKITE_COMMIT:-}"
 readonly DRY_RUN="${DRY_RUN:-0}"
@@ -23,18 +22,10 @@ if [[ "$DRY_RUN" == "0" && ! "$COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
     exit 2
 fi
 
-cd "$(dirname "${BASH_SOURCE[0]}")/../../.."
-
-# Keep temporary files under the repository so the Docker Python fallback,
-# which mounts the repository at /app, can access them.
-work_dir=$(mktemp -d "$PWD/.xpu-triton-index.XXXXXX")
-work_dir=${work_dir#"$PWD"/}
+work_dir=$(mktemp -d)
 trap 'rm -rf "$work_dir"' EXIT
 
 wheel_path="$work_dir/$WHEEL_FILENAME"
-objects_path="$work_dir/objects.json"
-index_output_dir="$work_dir/$PREFIX"
-index_generator="$work_dir/generate-nightly-index.py"
 
 curl --fail --location --retry 3 --output "$wheel_path" "$WHEEL_URL"
 
@@ -52,46 +43,9 @@ if [[ "$actual_sha" != "$WHEEL_SHA256" ]]; then
 fi
 
 if [[ "$DRY_RUN" == "1" ]]; then
-    printf '{"Contents":[{"Key":"%s/%s"}]}' \
-        "$PREFIX" "$WHEEL_FILENAME" > "$objects_path"
+    echo "Dry run succeeded; verified $WHEEL_FILENAME"
 else
     aws s3 cp "$wheel_path" "$S3_PREFIX"
-    aws s3api list-objects-v2 \
-        --bucket "$BUCKET" \
-        --prefix "$PREFIX/" \
-        --delimiter / \
-        --output json > "$objects_path"
-fi
-
-# Pick Python >= 3.12 locally or use the container fallback.
-# shellcheck source=../lib/select-python.sh
-source .buildkite/scripts/lib/select-python.sh
-select_python
-
-# The index generator only needs stdlib re here. Keep the tracked source intact.
-sed 's/import regex as re/import re/' \
-    .buildkite/scripts/generate-nightly-index.py > "$index_generator"
-
-# shellcheck disable=SC2086
-$PYTHON "$index_generator" \
-    --version "$PREFIX" \
-    --wheel-dir "$work_dir/$PREFIX" \
-    --current-objects "$objects_path" \
-    --output-dir "$work_dir" \
-    --comment "XPU Triton shim"
-
-grep -Fq 'href="triton/"' "$index_output_dir/index.html"
-grep -Fq "href=\"../$ENCODED_WHEEL_FILENAME\"" \
-    "$index_output_dir/triton/index.html"
-grep -Fq "\"filename\": \"$WHEEL_FILENAME\"" \
-    "$index_output_dir/triton/metadata.json"
-
-if [[ "$DRY_RUN" == "1" ]]; then
-    echo "Dry run succeeded; generated files:"
-    find "$index_output_dir" -type f -print | sort
-else
-    aws s3 cp --recursive "$index_output_dir/" "$S3_PREFIX"
-    echo "Published XPU Triton shim index to https://wheels.vllm.ai/$PREFIX/"
     aws s3 cp "$S3_PREFIX$WHEEL_FILENAME" \
         "s3://$BUCKET/$COMMIT/$WHEEL_FILENAME"
     echo "Staged XPU Triton shim for https://wheels.vllm.ai/$COMMIT/xpu/"

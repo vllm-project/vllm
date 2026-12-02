@@ -100,6 +100,9 @@ def parse_from_filename(file: str) -> WheelFileInfo:
                 version = version_part
             # Otherwise keep the full version string (variant stays None)
 
+    if normalize_package_name(package_name) == "vllm-xpu-kernels":
+        variant = "xpu"
+
     return WheelFileInfo(
         package_name=package_name,
         version=version,
@@ -473,6 +476,7 @@ if __name__ == "__main__":
                 lambda x: (
                     (version in x and "dev" not in x)
                     or (x.startswith("triton-") and "+xpu-" in x)
+                    or x.startswith("vllm_xpu_kernels-")
                 ),
                 wheel_files,
             )
