@@ -15,6 +15,8 @@ from vllm.distributed.device_communicators.base_device_communicator import (
     All2AllManagerBase,
 )
 from vllm.distributed.utils import StatelessProcessGroup
+from vllm.platforms import current_platform
+from vllm.utils.import_utils import has_mooncake_ep
 
 
 @dataclass
@@ -36,6 +38,16 @@ class MooncakeEPAll2AllManager(All2AllManagerBase):
     _last_mask: torch.Tensor | None = None
 
     def __init__(self, cpu_group, tcp_store_group=None):
+        if not has_mooncake_ep():
+            if current_platform.is_rocm():
+                raise RuntimeError(
+                    "The mooncake_ep all2all backend is not supported on ROCm: "
+                    "Mooncake EP has no ROCm build. Use --all2all-backend mori."
+                )
+            raise RuntimeError(
+                "Mooncake EP is not available. Install a CUDA-enabled Mooncake "
+                "wheel (mooncake-transfer-engine) built with WITH_EP=ON."
+            )
         if tcp_store_group is None:
             tcp_store_group = StatelessProcessGroup(
                 rank=cpu_group.rank(),
