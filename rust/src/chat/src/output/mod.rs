@@ -9,7 +9,7 @@ use trait_set::trait_set;
 use uuid::Uuid;
 use vllm_engine_core_client::protocol::output::RequestSpecDecodeMetrics;
 use vllm_engine_core_client::protocol::tensor::WireNdArray;
-use vllm_llm::{RequestTimestamps, WeightVersionSpan};
+use vllm_llm::{PromptCacheUsage, RequestTimestamps, WeightVersionSpan};
 use vllm_parser::output_grammar::BuiltOutputGrammar;
 use vllm_text::output::{DecodedLogprobs, DecodedPromptLogprobs, DecodedTextEvent};
 
@@ -32,6 +32,7 @@ pub(crate) use structural_tag::apply_output_grammar;
 pub(crate) enum AssistantEvent {
     Start {
         prompt_token_ids: Arc<[u32]>,
+        prompt_cache_usage: PromptCacheUsage,
         prompt_logprobs: Option<DecodedPromptLogprobs>,
     },
     TextDelta {

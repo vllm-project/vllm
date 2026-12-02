@@ -80,6 +80,7 @@ use crate::model_names::ServedModelNames;
 use crate::render::RenderState;
 use crate::state::AppState;
 
+mod anthropic;
 mod decisions;
 mod responses;
 
@@ -1149,8 +1150,6 @@ async fn unimplemented_python_routes_return_not_implemented() {
     let (app, _engine_task) = test_app().await;
 
     for (method, uri) in [
-        ("POST", "/v1/messages"),
-        ("POST", "/v1/messages/count_tokens"),
         ("POST", "/v1/chat/completions/batch"),
         ("POST", "/scale_elastic_ep"),
         ("POST", "/is_scaling_elastic_ep"),
@@ -2155,33 +2154,32 @@ async fn static_lora_module_loads_and_lists_with_parent() {
     assert_eq!(json["data"][1]["parent"], "base-model");
 }
 
-/// Like Python, a chat request that names no adapter takes the
-/// `--default-mm-loras` adapter of the modality it carries and reports it as
-/// the response `model`; a text-only request stays on the base model.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
-async fn chat_with_media_uses_default_mm_lora() {
+async fn test_app_with_default_image_lora<const N: usize>(
+    expected_loras: [Option<&'static str>; N],
+    check_request: impl Fn(&EngineCoreRequest) + Send + 'static,
+) -> (axum::Router, MockEngineTask) {
     let mut ready = default_ready_response();
     ready.supports_lora = true;
     ready.max_loras = 4;
-    let (state, _engine_task) = test_admin_state_with_backend_and_engine_script(
+    let (state, engine_task) = test_admin_state_with_backend_and_engine_script(
         ready,
         Arc::new(FakeChatBackend::with_multimodal_model_info(
             qwen_multimodal_model_info(),
         )),
         |state| state.with_default_mm_lora_modalities(vec![MmModality::Image]),
-        |dealer, push| {
+        move |dealer, push| {
             boxed_test_future(async move {
                 add_lora_script(true, |lora| assert_eq!(lora[0], Value::from("image")))(
                     dealer, push,
                 )
                 .await;
-                for expected_lora in [Some("image"), None] {
+                for expected_lora in expected_loras {
                     let add = recv_engine_message(dealer).await;
                     assert_eq!(add[0].as_ref(), &[0x00]);
                     let request = decode_add_request(&add);
                     let lora = request.lora_request.as_ref().map(|lora| lora.lora_name.as_str());
                     assert_eq!(lora, expected_lora);
+                    check_request(&request);
                     send_outputs(
                         push,
                         engine_outputs_for_request(
@@ -2202,7 +2200,20 @@ async fn chat_with_media_uses_default_mm_lora() {
         is_3d_lora_weight: false,
     };
     state.load_static_lora(&module).await.expect("load default mm lora");
-    let mut app = build_router_with_gates(state, RouteGates::default());
+    (
+        build_router_with_gates(state, RouteGates::default()),
+        engine_task,
+    )
+}
+
+/// Like Python, a chat request that names no adapter takes the
+/// `--default-mm-loras` adapter of the modality it carries and reports it as
+/// the response `model`; a text-only request stays on the base model.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn chat_with_media_uses_default_mm_lora() {
+    let (mut app, engine_task) =
+        test_app_with_default_image_lora([Some("image"), None], |_| {}).await;
 
     let image_content = json!([
         {"type": "text", "text": "describe "},
@@ -2235,6 +2246,7 @@ async fn chat_with_media_uses_default_mm_lora() {
         let json: serde_json::Value = serde_json::from_slice(&body).expect("decode json");
         assert_eq!(json["model"], expected_model);
     }
+    engine_task.finish().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -8252,15 +8264,26 @@ async fn engine_request_errors_map_to_http_status() {
         message: "Invalid structured outputs: Grammar error: bad".to_string(),
         retryable: false,
     };
-    for (error, status, error_type) in [
+    for (error, status, openai_error_type, anthropic_error_type) in [
         (
             paused,
             StatusCode::SERVICE_UNAVAILABLE,
             "ServiceUnavailableError",
+            "overloaded_error",
         ),
-        (invalid, StatusCode::BAD_REQUEST, "BadRequestError"),
+        (
+            invalid,
+            StatusCode::BAD_REQUEST,
+            "BadRequestError",
+            "invalid_request_error",
+        ),
     ] {
         let cases = [
+            (
+                "/v1/messages",
+                json!({"model": model, "messages": messages, "max_tokens": 10}),
+                status,
+            ),
             (
                 "/v1/completions",
                 json!({"model": model, "prompt": "hello"}),
@@ -8360,12 +8383,20 @@ async fn engine_request_errors_map_to_http_status() {
             let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
             engine_task.await.expect("mock engine task");
             let text = String::from_utf8(body.to_vec()).expect("utf8 body");
-            assert!(
-                text.contains(&format!("\"type\":\"{error_type}\""))
-                    && text.contains(&format!("\"code\":{}", status.as_u16()))
-                    && text.contains(&error.message),
-                "{uri} {request}: {text}"
-            );
+            if uri == "/v1/messages" {
+                let body: serde_json::Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(
+                    body,
+                    json!({"type": "error", "error": {"type": anthropic_error_type, "message": error.message}})
+                );
+            } else {
+                assert!(
+                    text.contains(&format!("\"type\":\"{openai_error_type}\""))
+                        && text.contains(&format!("\"code\":{}", status.as_u16()))
+                        && text.contains(&error.message),
+                    "{uri} {request}: {text}"
+                );
+            }
             // Like Python, an echoed prompt does not precede the error of the
             // update it belongs to.
             if uri == "/v1/completions" && request["stream"] == true {
@@ -15387,7 +15418,7 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for ErrorLogCapture {
     }
 }
 
-/// Send one good and two bad requests, and return what got logged.
+/// Send successful and failed requests and return what got logged.
 async fn error_log_lines(log_error_stack: bool) -> Vec<String> {
     use tracing_subscriber::layer::SubscriberExt as _;
 
@@ -15420,6 +15451,10 @@ async fn error_log_lines(log_error_stack: bool) -> Vec<String> {
             .expect("build request"),
         chat(r#"{"model":"missing","messages":[{"role":"user","content":"hi"}]}"#),
         chat("{not json"),
+        Request::post("/v1/messages")
+            .header("content-type", "application/json")
+            .body(Body::from("{not json"))
+            .expect("build request"),
     ];
     for request in requests {
         let response = app.clone().oneshot(request).await.expect("call app");
@@ -15438,6 +15473,7 @@ async fn log_error_stack_logs_error_responses() {
         [
             "ERROR message=Error response method=POST path=\"/v1/chat/completions\" status=404 error_type=\"NotFoundError\" error=\"The model `missing` does not exist. Valid aliases: test-model.\"",
             "ERROR message=Error response method=POST path=\"/v1/chat/completions\" status=400 error_type=\"Bad Request\" error=\"Failed to parse the request body as JSON: key must be a string at line 1 column 2\"",
+            "ERROR message=Error response method=POST path=\"/v1/messages\" status=400 error_type=\"Bad Request\" error=\"Failed to parse the request body as JSON: key must be a string at line 1 column 2\"",
         ]
     "#]].assert_debug_eq(&error_log_lines(true).await);
 }
