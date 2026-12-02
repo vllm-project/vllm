@@ -94,7 +94,7 @@ def init_otel_tracer(
 def get_span_exporter(endpoint):
     protocol = os.environ.get(OTEL_EXPORTER_OTLP_TRACES_PROTOCOL, "grpc")
     if protocol == "grpc":
-        exporter = OTLPGrpcExporter(endpoint=endpoint, insecure=True)
+        exporter = OTLPGrpcExporter(endpoint=endpoint)
     elif protocol == "http/protobuf":
         exporter = OTLPHttpExporter(endpoint=endpoint)
     else:
