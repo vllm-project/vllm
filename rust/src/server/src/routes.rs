@@ -49,7 +49,6 @@ const SCALE_OUT_DISABLED_MESSAGE: &str =
 const UNIMPLEMENTED_SCALE_OUT_ROUTES: &[&str] = &[
     "/v1/messages/render",
     "/v1/responses/render",
-    "/v1/chat/completions/derender",
     "/v1/completions/derender",
 ];
 
@@ -189,7 +188,7 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
         );
     }
 
-    let scale_out_routes: [(&str, MethodRouter<Arc<AppState>>); 4] = [
+    let scale_out_routes: [(&str, MethodRouter<Arc<AppState>>); 5] = [
         ("/inference/v1/generate", post(inference::generate)),
         (
             "/inference/v1/abort_requests",
@@ -202,6 +201,10 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
         (
             "/v1/completions/render",
             post(render::render_completion::<AppState>),
+        ),
+        (
+            "/v1/chat/completions/derender",
+            post(openai::derender_chat::<AppState>),
         ),
     ];
     if gates.scale_out {

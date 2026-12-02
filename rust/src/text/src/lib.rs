@@ -103,9 +103,32 @@ impl TextRequestProcessor {
         self.backend.has_tokenizer()
     }
 
+    /// Return the generation config's `skip_special_tokens` default, which
+    /// applies when a request leaves it unset.
+    pub fn default_skip_special_tokens(&self) -> Result<Option<bool>> {
+        Ok(self.backend.sampling_hints()?.default_skip_special_tokens)
+    }
+
     /// Return the effective model context length.
     pub fn max_model_len(&self) -> u32 {
         self.max_model_len
+    }
+
+    /// Return the model vocabulary size, which bounds generated token IDs.
+    pub fn model_vocab_size(&self) -> usize {
+        self.backend.model_vocab_size()
+    }
+
+    /// Return the maximum accepted logprobs count; negative means no limit.
+    pub fn max_logprobs(&self) -> i32 {
+        self.max_logprobs
+    }
+
+    /// Return the primary EOS token ID and the generation config's other EOS
+    /// token IDs, on which generation stops unless `ignore_eos` is set.
+    pub fn eos_token_ids(&self) -> Result<(Option<u32>, std::collections::BTreeSet<u32>)> {
+        let hints = self.backend.sampling_hints()?;
+        Ok((hints.primary_eos_token_id, hints.extra_eos_token_ids))
     }
 
     fn prepare_prompt_tokens(

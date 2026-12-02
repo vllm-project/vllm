@@ -81,6 +81,7 @@ use crate::render::RenderState;
 use crate::state::AppState;
 
 mod decisions;
+mod derender;
 mod responses;
 
 fn request_output(
@@ -471,6 +472,7 @@ struct FakeChatBackend {
     parsers: ResolvedParsers,
     /// A tokenizer replacing [`fake_chat_tokenizer`].
     tokenizer: Option<Arc<TestTokenizer>>,
+    model_vocab_size: usize,
 }
 
 /// Synthetic BOS id used when `add_special_tokens` is true in tests.
@@ -529,6 +531,7 @@ impl FakeChatBackend {
             chat_renderer: None,
             parsers,
             tokenizer: None,
+            model_vocab_size: usize::MAX,
         }
     }
 
@@ -586,6 +589,10 @@ impl TextBackend for FakeChatBackend {
 
     fn model_id(&self) -> &str {
         &self.model_id
+    }
+
+    fn model_vocab_size(&self) -> usize {
+        self.model_vocab_size
     }
 }
 
@@ -864,6 +871,8 @@ fn test_render_state(max_model_len: Option<u32>) -> RenderState {
         text: TextRequestProcessor::new(backend.clone(), max_model_len.unwrap_or(u32::MAX)),
         chat: ChatRequestProcessor::new(backend, None, None),
         lora_modules: Vec::new(),
+        api_server_options: Default::default(),
+        system_fingerprint: None,
     }
 }
 
@@ -1689,10 +1698,9 @@ async fn scale_out_abort_requests_finishes_generate_stream() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn unimplemented_scale_out_routes_follow_scale_out_gate() {
-    const ROUTES: [&str; 4] = [
+    const ROUTES: [&str; 3] = [
         "/v1/messages/render",
         "/v1/responses/render",
-        "/v1/chat/completions/derender",
         "/v1/completions/derender",
     ];
     let (chat, _engine_task) = test_models_with_engine_outputs_and_backend(
@@ -2050,7 +2058,11 @@ async fn scale_out_render_routes_follow_scale_out_gate() {
     assert_eq!(json["error"]["param"], "max_tokens");
 
     let disabled = build_router_with_gates(state, RouteGates::default());
-    for uri in ["/v1/chat/completions/render", "/v1/completions/render"] {
+    for uri in [
+        "/v1/chat/completions/render",
+        "/v1/completions/render",
+        "/v1/chat/completions/derender",
+    ] {
         let response = disabled
             .clone()
             .call(
@@ -2868,6 +2880,8 @@ fn completion_suffix_render_app(chat_renderer: DynChatRenderer) -> axum::Router 
         text: TextRequestProcessor::new(backend.clone(), 128),
         chat: ChatRequestProcessor::new(backend, None, None),
         lora_modules: Vec::new(),
+        api_server_options: Default::default(),
+        system_fingerprint: None,
     }))
 }
 
@@ -3170,6 +3184,8 @@ async fn render_glm_tools_for_none_follow_server_exclusion_setting() {
             chat: ChatRequestProcessor::new(backend.clone(), None, None)
                 .with_exclude_tools_when_tool_choice_none(exclude),
             lora_modules: Vec::new(),
+            api_server_options: Default::default(),
+            system_fingerprint: None,
         }));
         let (status, json) = post_json(
             &mut app,

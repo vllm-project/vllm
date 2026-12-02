@@ -12,7 +12,6 @@ use axum::extract::{DefaultBodyLimit, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use serde_json::Value;
-use vllm_chat::ChatRequest;
 use vllm_engine_core_client::protocol::request::ReasoningParserKwargs;
 use vllm_text::TextRequest;
 
@@ -24,10 +23,11 @@ use crate::routes::inference::generate::{
     GenerateRequest, GenerateSamplingParams, MmPayload, MultiModalFeatures,
     validate_request as validate_generate_request,
 };
+use crate::routes::openai::chat_completions::convert::{PreparedRequest, prepare_chat_request};
 use crate::routes::openai::utils::types::{ListModelsResponse, ModelObject, StreamOptions};
 use crate::routes::openai::utils::validate_max_output_tokens;
 use crate::routes::openai::{
-    ChatCompletionRequest, CompletionRequest, lower_chat_request, lower_completion_request,
+    ChatCompletionRequest, CompletionRequest, derender_chat, lower_completion_request,
 };
 use crate::utils::{resolve_request_context, unix_timestamp};
 
@@ -44,6 +44,10 @@ pub(crate) fn build_router(state: Arc<RenderState>) -> Router {
         .route(
             "/v1/completions/render",
             post(render_completion::<RenderState>),
+        )
+        .route(
+            "/v1/chat/completions/derender",
+            post(derender_chat::<RenderState>),
         )
         .with_state(state)
         .layer(DefaultBodyLimit::max(DEFAULT_REQUEST_BODY_LIMIT_BYTES))
@@ -175,7 +179,7 @@ fn hoist_transfer_params(
 }
 
 pub(crate) struct LoweredChatRender {
-    pub(crate) chat_request: ChatRequest,
+    pub(crate) prepared: PreparedRequest,
     pub(crate) model: String,
 }
 
@@ -191,17 +195,19 @@ pub(crate) async fn lower_chat_render_request<S: RenderContext>(
     let request_context =
         resolve_request_context(headers, "chatcmpl-", body.request_id.as_deref())?;
 
-    let chat_request = lower_chat_request(body, &lora_resolution, request_context)?;
+    let mut prepared = prepare_chat_request(body, &lora_resolution, request_context)?;
+    // The render server accepts adapter names without resolving the adapter,
+    // so report the adapter as the engine-backed server does.
+    if lora_resolution.lora_request.is_none() && lora_resolution.model_names.is_adapter(&model) {
+        prepared.response_model = model.clone();
+    }
     validate_max_output_tokens(
         "max_completion_tokens",
-        chat_request.sampling_params.max_tokens,
+        prepared.chat_request.sampling_params.max_tokens,
         state.text_processor().max_model_len(),
     )?;
 
-    Ok(LoweredChatRender {
-        chat_request,
-        model,
-    })
+    Ok(LoweredChatRender { prepared, model })
 }
 
 /// `/v1/chat/completions/render` on both the render-only server and, with
@@ -220,15 +226,17 @@ pub(crate) async fn render_chat<S: RenderContext>(
         Some(false) => MmPayload::None,
         _ => MmPayload::Tensors,
     });
-    let LoweredChatRender {
-        chat_request,
-        model,
-    } = lower_chat_render_request(state.as_ref(), body, &headers).await?;
+    let LoweredChatRender { prepared, model } =
+        lower_chat_render_request(state.as_ref(), body, &headers).await?;
     let text_request = state
         .chat_processor()
         // The parallel samples of `n` are the generate request's to fan out;
         // its output grammar is the same for every sample.
-        .prepare_for_render(chat_request, NonZeroU32::MIN, state.text_processor())
+        .prepare_for_render(
+            prepared.chat_request,
+            NonZeroU32::MIN,
+            state.text_processor(),
+        )
         .await
         .map_err(|error| chat_request_error("failed to prepare render chat request", error))?
         .text_request;

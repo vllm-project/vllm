@@ -43,6 +43,11 @@ impl ServedModelNames {
         self
     }
 
+    /// Whether `model` names a LoRA adapter.
+    pub fn is_adapter(&self, model: &str) -> bool {
+        self.adapter_names.iter().any(|name| name == model)
+    }
+
     /// The name reported as `model` in responses that select no LoRA adapter.
     pub fn primary(&self) -> &str {
         &self.base_names[0]

@@ -141,7 +141,8 @@ cargo run --manifest-path rust/Cargo.toml -p vllm-cmd --release -- \
   --host 127.0.0.1 --max-model-len 32768
 ```
 
-It exposes `/v1/chat/completions/render` and `/v1/completions/render`. Only
+It exposes `/v1/chat/completions/render`, `/v1/completions/render` and
+`/v1/chat/completions/derender`. Only
 tokenizer, model and processor configuration files are loaded; model weights,
 PyTorch, and vLLM kernels are not required.
 
@@ -198,6 +199,14 @@ the Rust `/inference/v1/generate` endpoint. A chat render response, or one item
 from a completion render response, can be submitted to that endpoint without
 changing its fields.
 
+`/v1/chat/completions/derender` turns a non-streaming `tokens` response of
+`/inference/v1/generate` back into the chat completion, parsing reasoning and
+tool calls as `/v1/chat/completions` does. Send the rendered request as
+`chat_request`, and the rendered `token_ids` as `prompt_token_ids` unless the
+generate response carries `prompt_token_ids`. Streaming derender, prompt
+logprobs and `/v1/completions/derender` are not supported yet. Non-streaming
+`echo` requests prompt logprobs, so derender returns a 400 for them.
+
 The render and inference paths use the same `vllm-chat` and `vllm-text`
 request-preparation logic; render mode stops before engine submission.
 Tool-call and reasoning parsers use model-based auto-detection by default. Use
@@ -223,6 +232,11 @@ output: unspecified and `MM_PAYLOAD_TENSORS` include inline tensors;
 
 The response includes prompt token IDs, the structured-output constraint,
 reasoning gate, and preprocessed media.
+
+`Render.DerenderStream` turns the `Inference.GenerateStream` output of a
+request rendered with `Render.Render` back into the client response (SSE events
+or the JSON body). It supports `API_CHAT` with `n = 1`.
+
 See [the renderer documentation](../docs/serving/online_serving/renderer.md#rust-raw-json-grpc-rendering)
 and [`render.proto`](proto/render.proto) for the contract.
 
