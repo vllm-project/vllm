@@ -691,17 +691,6 @@ class DeepseekV41ROCMAiterSparseSWABackend(DeepseekSparseSWABackend):
         return DeepseekV41ROCMAiterSparseSWAMetadataBuilder
 
 
-def _refuse_requantized_wo_a(wo_a: torch.nn.Module) -> None:
-    # Only CDNA3 keeps wo_a on the checkpoint's method; the other wo_a paths
-    # read its MXFP8 block scales.
-    if getattr(wo_a.quant_method, "requantization_source", None) is not None:
-        raise ValueError(
-            f"Online quantization of {wo_a.prefix} is only supported on CDNA3; "
-            "it is slower on CDNA4 and untested on other GPUs. "
-            "Drop --quantization-config."
-        )
-
-
 class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
     """ROCm sparse MLA attention layer for DeepSeek V4.1."""
 
@@ -737,7 +726,14 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
     def __init__(self, *args, **kwargs):
         vllm_config = args[0] if args else kwargs["vllm_config"]
         super().__init__(*args, **kwargs)
-        _refuse_requantized_wo_a(self.wo_a)
+        # Only CDNA3 keeps wo_a on the checkpoint's method; the other wo_a paths
+        # read its MXFP8 block scales.
+        if getattr(self.wo_a.quant_method, "requantization_source", None) is not None:
+            raise ValueError(
+                f"Online quantization of {self.wo_a.prefix} is only supported on "
+                "CDNA3; it is slower on CDNA4 and untested on other GPUs. "
+                "Drop --quantization-config."
+            )
         # CUDA executes WO_A with a quantized grouped-BMM kernel.  ROCm's
         # correctness path below dequantizes WO_A once and uses torch.einsum,
         # so retain the ordinary MXFP8 linear kernel for post-load processing
