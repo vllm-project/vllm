@@ -194,7 +194,8 @@ __launch_bounds__(TPB) __global__ void moeTopK(
     for (int k_idx = 0; k_idx < k; ++k_idx)
     {
         thread_kvp.key = 0;
-        thread_kvp.value = -1.f; // This is OK because inputs are probabilities
+        // A correction bias can push scores below -1, so start below any score.
+        thread_kvp.value = -FLT_MAX;
 
         cub_kvp inp_kvp;
         for (int expert = threadIdx.x; expert < num_experts; expert += TPB)
@@ -708,8 +709,8 @@ __launch_bounds__(WARPS_PER_CTA* WARP_SIZE_PARAM) __global__
             if (thread_group_idx == thread_to_clear_in_group)
             {
                 const int offset_for_expert = expert % ELTS_PER_LDG;
-                // Safe to set to any negative value since row_chunk values must be between 0 and 1.
-                row_chunk_for_choice[ldg_group_for_expert * ELTS_PER_LDG + offset_for_expert] = -10000.f;
+                // A correction bias can push scores below -10000, so clear below any score.
+                row_chunk_for_choice[ldg_group_for_expert * ELTS_PER_LDG + offset_for_expert] = -FLT_MAX;
             }
         }
     }
