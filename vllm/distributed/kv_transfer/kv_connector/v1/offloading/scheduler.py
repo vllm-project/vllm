@@ -733,8 +733,12 @@ class OffloadingConnectorScheduler:
             req_status, max_num_new_tokens
         )
         num_hit_tokens = self._lookup_partial_tail_hit(
-            req_status, complete_hit, full_attention_hit_boundary, max_num_new_tokens
+            req_status,
+            complete_hit,
+            full_attention_hit_boundary,
+            max_num_new_tokens,
         )
+        req_status.junction_boundary = full_attention_hit_boundary
         if num_hit_tokens is not None and full_attention_hit_boundary is not None:
             self._maybe_register_shared_prefix_junction(
                 req_status, full_attention_hit_boundary, num_hit_tokens
@@ -895,6 +899,14 @@ class OffloadingConnectorScheduler:
         if boundary > request.shared_prefix_boundary:
             request.shared_prefix_boundary = boundary
 
+    def _pin_junction_for_recompute(self, req_status: RequestOffloadState) -> None:
+        """A refused commit recomputes the hit, so pin the junction the load
+        would have covered."""
+        if req_status.junction_boundary is not None:
+            self._maybe_register_shared_prefix_junction(
+                req_status, req_status.junction_boundary, 0
+            )
+
     def on_new_request(self, request: Request) -> None:
         """Called when a new request is added to the scheduler."""
         req_context = _create_req_context(request, self)
@@ -973,13 +985,17 @@ class OffloadingConnectorScheduler:
             or not self._offloading_enabled
             or not self.access_mode.can_read
         ):
-            # A manager that cannot read is never queried, so it serves no
-            # external hits; nor does an engine still waiting for its workers
+            # A manager that cannot read is never asked for hits, so it serves
+            # no external hits; nor does an engine still waiting for its workers
             # (async_init).
             num_hit_tokens = 0
         else:
             lookup_start = time.monotonic()
             num_hit_tokens = self._lookup(req_status, max_num_new_tokens)
+            # A HIT_PENDING key defers the lookup, so a hit reaching the
+            # commit has every key HIT.
+            if num_hit_tokens:
+                num_hit_tokens = self._commit_load(req_status, num_hit_tokens)
             self._connector_stats.observe_histogram(
                 _ConnectorMetricName.LOOKUP_SYNC_DELAY,
                 time.monotonic() - lookup_start,
@@ -995,6 +1011,87 @@ class OffloadingConnectorScheduler:
             req_status, num_computed_tokens, num_hit_tokens
         )
         return num_hit_tokens, bool(num_hit_tokens) and not sync_load
+
+    def _commit_load(self, req_status: RequestOffloadState, num_hit_tokens: int) -> int:
+        """Commit the keys the load will read.
+
+        Returns the hit count, or 0 if the set cannot be committed.
+        """
+        num_cached_tokens = req_status.num_locally_computed_tokens + num_hit_tokens
+        keys = self._keys_to_commit(req_status, num_cached_tokens)
+        if not keys:
+            # Nothing to read from offloaded memory; prefill instead.
+            return 0
+
+        # Commit to the keys this load reads; None means they cannot all be served.
+        sources = self.manager.commit_hits(keys, req_status.req_context)
+        if sources is None:
+            logger.debug(
+                "Offloading manager refused to commit %d keys for %s; "
+                "recomputing instead of waiting",
+                len(keys),
+                req_status.req.request_id,
+            )
+            req_status.partial_tail_boundary = None
+            req_status.load_sources = {}
+            self._pin_junction_for_recompute(req_status)
+            return 0
+        req_status.load_sources = dict(sources)
+        return num_hit_tokens
+
+    def _keys_to_commit(
+        self, req_status: RequestOffloadState, num_cached_tokens: int
+    ) -> list[OffloadKey]:
+        """Return the offload keys a load to `num_cached_tokens` reads."""
+        local_tokens = req_status.num_locally_computed_tokens
+        keys: list[OffloadKey] = []
+        for group_config, group_state in zip(
+            self.config.kv_group_configs, req_status.group_states
+        ):
+            start_chunk_idx = local_tokens // group_config.tokens_per_chunk
+            # Device blocks are not allocated yet: sparse groups load only
+            # their window.
+            window = group_config.load_window_size_in_chunks(num_cached_tokens)
+            if window is not None:
+                num_chunks = cdiv(num_cached_tokens, group_config.tokens_per_chunk)
+                start_chunk_idx = max(start_chunk_idx, num_chunks - window)
+            keys.extend(
+                self._group_load_keys(
+                    req_status,
+                    group_config,
+                    group_state,
+                    num_cached_tokens,
+                    start_chunk_idx,
+                )
+            )
+        return keys
+
+    def _group_load_keys(
+        self,
+        req_status: RequestOffloadState,
+        group_config: GroupOffloadConfig,
+        group_state: RequestGroupState,
+        num_cached_tokens: int,
+        start_chunk_idx: int,
+    ) -> list[OffloadKey]:
+        """Return one group's keys for a load from `start_chunk_idx` up to
+        `num_cached_tokens`, ending with the partial tail's key if there is one."""
+        partial_tail_boundary = req_status.partial_tail_boundary
+        num_chunks = cdiv(num_cached_tokens, group_config.tokens_per_chunk)
+        end_chunk_idx = num_chunks - (partial_tail_boundary is not None)
+        offload_keys = group_state.offload_keys
+        assert len(offload_keys) >= end_chunk_idx, (
+            f"request {req_status.req.request_id} has "
+            f"{len(offload_keys)} offload keys, needs {end_chunk_idx}"
+        )
+        keys = list(offload_keys[start_chunk_idx:end_chunk_idx])
+        if partial_tail_boundary is not None:
+            keys.append(
+                req_status.register_boundary_key(
+                    group_config.group_idx, partial_tail_boundary
+                )
+            )
+        return keys
 
     def _reserve_sync_load(
         self,
@@ -1043,12 +1140,13 @@ class OffloadingConnectorScheduler:
         events: list[tuple[int, int, CacheHitSource]] = [
             (end, 0, CacheHitSource.EXTERNAL_UNSPECIFIED)
         ]
+        load_sources = req_status.load_sources
         for lo, hi, key in req_status.load_key_ranges:
             lo, hi = max(start, lo), min(end, hi)
             if lo >= hi:
                 continue
             source = CacheHitSource(
-                self.manager.get_load_source(key, req_status.req_context)
+                load_sources.get(key, CacheHitSource.EXTERNAL_UNSPECIFIED)
             )
             events.extend(((lo, 1, source), (hi, -1, source)))
 
@@ -1069,12 +1167,12 @@ class OffloadingConnectorScheduler:
         return sources
 
     def _num_prefix_blocks(self, group_idx: int, local_prefix_tokens: int) -> int:
-        """Return the number of shared prefix blocks in a full-attention group."""
+        """Return leading blocks covered by a local GPU hit.
+
+        The length includes leading nulls. Mamba state stays a write candidate.
+        """
         group_config = self._group_configs_by_id.get(group_idx)
-        if (
-            group_config is None
-            or group_config.sliding_window_size_in_chunks is not None
-        ):
+        if group_config is None or issubclass(group_config.manager_cls, MambaManager):
             return 0
         return local_prefix_tokens // group_config.tokens_per_block
 
@@ -1096,6 +1194,11 @@ class OffloadingConnectorScheduler:
                     for block in group_blocks[num_prefix_blocks:]
                     if block.block_id != 0
                 )
+            # Core dropped the external hit after the connector committed it.
+            # Release whatever the commit took; a no-op if nothing was.
+            self._acquire_step()
+            self.manager.commit_hits((), req_status.req_context)
+            req_status.load_sources = {}
             return
 
         # prepare_load() below pins keys that get_num_new_matched_tokens()
@@ -1121,7 +1224,6 @@ class OffloadingConnectorScheduler:
             group_blocks = blocks.blocks[group_config.group_idx]
             tokens_per_block = group_config.tokens_per_block
             tokens_per_chunk = group_config.tokens_per_chunk
-            offload_keys = group_state.offload_keys
             num_gpu_blocks = cdiv(num_cached_tokens, tokens_per_block)
 
             assert len(group_blocks) >= num_gpu_blocks
@@ -1152,20 +1254,17 @@ class OffloadingConnectorScheduler:
                     + 1
                 )
 
-            num_chunks = cdiv(num_cached_tokens, tokens_per_chunk)
             if num_pending_gpu_blocks:
                 start_chunk_idx = (
                     load_start_gpu_block_idx // self.config.blocks_per_chunk
                 )
-                end_chunk_idx = num_chunks - (partial_tail_boundary is not None)
-                assert len(offload_keys) >= end_chunk_idx
-                group_keys_to_load = offload_keys[start_chunk_idx:end_chunk_idx]
-                if partial_tail_boundary is not None:
-                    group_keys_to_load.append(
-                        req_status.register_boundary_key(
-                            group_config.group_idx, partial_tail_boundary
-                        )
-                    )
+                group_keys_to_load = self._group_load_keys(
+                    req_status,
+                    group_config,
+                    group_state,
+                    num_cached_tokens,
+                    start_chunk_idx,
+                )
                 keys_to_load.extend(group_keys_to_load)
                 if issubclass(group_config.manager_cls, MambaManager):
                     req_status.load_key_ranges.extend(
