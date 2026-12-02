@@ -1137,25 +1137,27 @@ def test_discarding_the_kv_cache_releases_an_extensible_one(
 
 def test_shutdown_frees_a_model_whose_loader_references_it():
     """A loader such as ModelExpress keeps a reference to the model it loaded.
-    Shutdown must drop the model-to-loader binding, or that model and its
-    memory outlive an engine that ran in-process."""
+    Shutdown must drop the runner's reference to the loader, or that model and
+    its memory outlive an engine that ran in-process."""
     import weakref
 
     from torch import nn
 
-    from vllm.model_executor.model_loader.base_loader import bind_model_loader
     from vllm.v1.worker.gpu_worker import Worker
 
     model = nn.Module()
-    bind_model_loader(model, SimpleNamespace(model=model))
     worker = object.__new__(Worker)
     worker.profiler = None
     worker.elastic_ep_executor = SimpleNamespace(shutdown=lambda: None)
     worker.model_runner = SimpleNamespace(
-        model=model, eplb_state=None, shutdown=lambda: None
+        model=model,
+        model_loader=SimpleNamespace(model=model),
+        eplb_state=None,
+        shutdown=lambda: None,
     )
 
     worker.shutdown()
+    assert worker.model_runner.model_loader is None
     model_ref = weakref.ref(model)
     del model, worker
     gc.collect()

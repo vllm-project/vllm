@@ -4,7 +4,6 @@ import gc
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Generator
-from weakref import WeakKeyDictionary
 
 import torch
 import torch.nn as nn
@@ -187,29 +186,7 @@ class BaseModelLoader(ABC):
             gc.collect()
             torch.accelerator.empty_cache()
 
-        model = model.eval()
-        bind_model_loader(model, self)
-        return model
-
-
-_MODEL_LOADERS: WeakKeyDictionary[nn.Module, BaseModelLoader] = WeakKeyDictionary()
-
-
-def bind_model_loader(model: nn.Module, loader: BaseModelLoader) -> None:
-    """Record `loader` as the loader that loaded `model`."""
-    _MODEL_LOADERS[model] = loader
-
-
-def get_bound_model_loader(model: nn.Module | None) -> BaseModelLoader | None:
-    """Return the loader that loaded `model`, if it was recorded."""
-    return None if model is None else _MODEL_LOADERS.get(model)
-
-
-def unbind_model_loader(model: nn.Module | None) -> None:
-    """Forget the loader recorded for `model`. A loader that references its
-    model keeps the entry, and so the model, alive until this is called."""
-    if model is not None:
-        _MODEL_LOADERS.pop(model, None)
+        return model.eval()
 
 
 def log_model_inspection(model: nn.Module) -> None:
