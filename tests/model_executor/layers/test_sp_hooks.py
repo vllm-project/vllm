@@ -10,13 +10,12 @@ from torch import nn
 from vllm.model_executor.layers import sp_hooks
 from vllm.model_executor.layers.linear import ColumnParallelLinear, RowParallelLinear
 from vllm.model_executor.layers.sp_hooks import (
-    FusedSPHook,
     PlainSPHook,
     SPProjectionHook,
     TPOnlyHook,
 )
 from vllm.models.common.ops.model_sp_adapter import ModelSPAdapter, SPRuntime
-from vllm.models.common.ops.sp_linear import SPLinearBoundary
+from vllm.models.common.ops.sp_linear import AGMM, FusedSPHook, MMRS
 
 
 def _linear(column: bool) -> ColumnParallelLinear | RowParallelLinear:
@@ -35,20 +34,24 @@ def _gemm(layer: ColumnParallelLinear | RowParallelLinear, x: torch.Tensor):
     return x @ layer.weight.t()
 
 
-class _Boundary(SPLinearBoundary):
+class _FusionMixin:
     def __init__(self, layer, can_fuse: bool) -> None:
         super().__init__(layer)
         self.can_fuse_result = can_fuse
-
-    @classmethod
-    def create(cls, layer, min_tokens=128, max_tokens=None):
-        return cls(layer, True)
 
     def can_fuse(self, x: torch.Tensor) -> bool:
         return self.can_fuse_result
 
     def fused(self, x: torch.Tensor, num_tokens: int) -> torch.Tensor:
         return _gemm(self.layer, x) + 5
+
+
+class _AGBoundary(_FusionMixin, AGMM):
+    pass
+
+
+class _MMRSBoundary(_FusionMixin, MMRS):
+    pass
 
 
 class _Capture:
@@ -76,7 +79,8 @@ class _FusedHook(_Capture, FusedSPHook):
         self.can_fuse = can_fuse
 
     def create_boundary(self, layer):
-        return _Boundary(layer, self.can_fuse)
+        cls = _AGBoundary if isinstance(layer, ColumnParallelLinear) else _MMRSBoundary
+        return cls(layer, self.can_fuse)
 
 
 def test_unregistered_linears_default_to_tp_only(dist_init, monkeypatch):

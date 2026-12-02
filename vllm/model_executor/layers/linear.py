@@ -299,8 +299,13 @@ class LinearBase(PluggableLayer):
         """Execute the GEMM selected by this layer's communication hook."""
         if context is not None and context.skip_gemm:
             fused_output = context.consume_fused_gemm_output()
-            assert fused_output is not None, "skip_gemm requires fused_output"
-            return fused_output
+            if fused_output is not None:
+                return fused_output
+            assert isinstance(input_, torch.Tensor)
+            assert context.fused_input is not None, (
+                "skip_gemm requires fused input or output"
+            )
+            return input_
         apply = partial(self.quant_method.apply, self, bias=bias)
         return apply_flattened(apply, input_)
 

@@ -148,37 +148,3 @@ class PlainSPHook(SPProjectionHook):
         if context.sp_active and not context.skip_reduce_scatter:
             output = _map_output(output, sp_reduce_scatter)
         return output
-
-
-class FusedSPHook(PlainSPHook):
-    """Prefer fused SP operators and fall back to regular SP collectives."""
-
-    def create_boundary(self, layer: LinearBase) -> SPLinearBoundary:
-        from vllm.models.common.ops.sp_linear import _create_sp_linear_boundary
-
-        return _create_sp_linear_boundary(layer)
-
-    def pre(
-        self,
-        layer: LinearBase,
-        context: SPExecutionContext,
-        args: tuple[Any, ...],
-        kwargs: dict[str, Any],
-    ) -> tuple[tuple[Any, ...], dict[str, Any]] | None:
-        x = _get_forward_input(args, kwargs)
-        sp_active = context.num_tokens is not None and x.shape[0] < context.num_tokens
-        if (
-            sp_active
-            and layer.supports_sp_fusion()
-            and self.boundary is not None
-            and self.boundary.can_fuse(x)
-        ):
-            assert context.num_tokens is not None
-            context.sp_active = True
-            context.fused_input = x
-            if not self._is_column:
-                context.skip_tp_reduce = True
-                context.skip_reduce_scatter = True
-            context.set_fused_gemm_output(self.boundary.fused(x, context.num_tokens))
-            return args, kwargs
-        return super().pre(layer, context, args, kwargs)
