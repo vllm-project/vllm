@@ -20,16 +20,25 @@ task runs a pass under `ExecutionTimeLimit = PT10M`; a pass killed there
 survives as a detached orphan. The wall-clock budget of one pass is locked in
 `PassBudgetTests`, on a faked clock.
 
+Context (2026-12-02, cycle 211, issue #655): a pass of 30-45 s with the verdict
+OK and no action could not be attributed, because `duration_s` summed the
+Docker CLI, the POST and the whisper pair. Each line now carries `timings_ms`,
+locked in `StepTimingsTests`: the values, and the fact that the line keeps
+every field it had.
+
 Every probe and every subprocess is replaced: nothing here touches Docker, the
 network or a GPU.
 
     python -m unittest discover -s myia_vllm/scripts/monitoring -p "test_embedding_liveness_guard.py"
 """
 import argparse
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -417,6 +426,228 @@ class PassBudgetTests(unittest.TestCase):
             age = guard.age_seconds("x")
         self.assertGreater(age, guard.BOOT_RAIL)
         self.assertEqual(run.call_args[0][0][-1], "{{.State.StartedAt}}")
+
+
+class StepTimingsTests(unittest.TestCase):
+    """Issue #655: a slow pass must say which instrument spent the time.
+
+    `timings_ms` is additive and diagnostic. Two things are locked here: the
+    values are right, and the log line keeps every field it had. One faked
+    clock is read by `time.time` and `time.perf_counter` alike, so the
+    categories can be compared with the elapsed time of the pass.
+    """
+
+    T0 = 1000.0
+
+    def run_pass(self, *, costs, probe, version="29.9.3",
+                 states=lambda name: "running|healthy", whisper_cost=None):
+        """Drive one_pass on one faked clock.
+
+        `probe(tag, restarted)` returns the probe result. `costs` gives the
+        seconds of each fake `docker` call, of one embeddings probe and (unless
+        `whisper_cost` says otherwise) of one whisper probe.
+        Returns (result, elapsed_s, cmds).
+        """
+        clock = {"t": self.T0}
+        whisper_cost = costs["probe"] if whisper_cost is None else whisper_cost
+        cmds = []
+
+        def fake_run(cmd, **kwargs):
+            cmds.append(list(cmd))
+            if cmd[:2] == ["docker", "version"]:
+                clock["t"] += costs["version"]
+                if version is None:
+                    raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout"))
+                return subprocess.CompletedProcess(cmd, 0, stdout=version + "\n", stderr="")
+            if cmd[:2] == ["docker", "inspect"]:
+                clock["t"] += costs["inspect"]
+                out = ("2026-11-26T12:00:00.000000000Z" if "StartedAt" in cmd[-1]
+                       else states(cmd[2]))
+                return subprocess.CompletedProcess(cmd, 0, stdout=out + "\n", stderr="")
+            if cmd[:2] == ["docker", "restart"]:
+                clock["t"] += costs["restart"]
+                return subprocess.CompletedProcess(cmd, 0, stdout=cmd[2] + "\n", stderr="")
+            if cmd[:3] == ["docker", "desktop", "restart"]:
+                clock["t"] += costs["desktop"]
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            raise AssertionError("unexpected command %r" % (cmd,))
+
+        def restarted():
+            return [c[2] for c in cmds if c[:2] == ["docker", "restart"]]
+
+        def fake_probe(url, key, tag):
+            clock["t"] += costs["probe"]
+            return probe(tag, restarted())
+
+        def fake_whisper(deep, key=None):
+            clock["t"] += whisper_cost
+            return whisper_ok()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = os.path.join(tmp, "state.json")
+            args = argparse.Namespace(
+                env=os.path.join(tmp, "absent.env"),
+                log=os.path.join(tmp, "log.jsonl"),
+                state=state,
+                dry_run=False,
+                deep_whisper=False,
+                budget=guard.RestartBudget(state),
+            )
+            with mock.patch.object(guard, "read_key", return_value="test-key"), \
+                 mock.patch.object(guard, "probe_embeddings", side_effect=fake_probe), \
+                 mock.patch.object(guard, "probe_whisper", side_effect=fake_whisper), \
+                 mock.patch.object(guard, "docker_desktop_running", return_value=True), \
+                 mock.patch.object(guard.time, "time", lambda: clock["t"]), \
+                 mock.patch.object(guard.time, "perf_counter", lambda: clock["t"]), \
+                 mock.patch.object(guard.time, "sleep",
+                                   lambda s: clock.__setitem__("t", clock["t"] + s)), \
+                 mock.patch.object(guard.subprocess, "run", side_effect=fake_run):
+                result = guard.one_pass(args)
+        return result, round(clock["t"] - self.T0, 3), cmds
+
+    # -- the values ----------------------------------------------------------
+    def test_healthy_pass_names_its_three_instruments(self):
+        result, elapsed, cmds = self.run_pass(
+            costs={"version": 0.5, "inspect": 1, "restart": 1, "probe": 0.2, "desktop": 1},
+            probe=lambda tag, restarted: emb_ok(tag))
+        self.assertEqual(result["verdict"], "OK")
+        self.assertEqual([c[:2] for c in cmds], [["docker", "version"]])
+        self.assertEqual(result["timings_ms"], {
+            "docker_version_ms": 500.0, "embeddings_ms": 200.0, "whisper_ms": 200.0})
+        self.assertAlmostEqual(sum(result["timings_ms"].values()) / 1000.0, elapsed)
+
+    def test_a_slow_instrument_changes_nothing_but_the_breakdown(self):
+        # 40 s of `docker version`: the pass is still OK and gesture-free, as
+        # before; only the breakdown now says where the time went.
+        result, elapsed, cmds = self.run_pass(
+            costs={"version": 40, "inspect": 1, "restart": 1, "probe": 0.2, "desktop": 1},
+            probe=lambda tag, restarted: emb_ok(tag))
+        self.assertEqual(result["verdict"], "OK")
+        self.assertEqual([c[:2] for c in cmds], [["docker", "version"]])
+        self.assertEqual(result["actions"], [])
+        self.assertEqual(result["timings_ms"]["docker_version_ms"], 40000.0)
+        self.assertAlmostEqual(elapsed, 40.4)
+
+    def test_retry_adds_its_sleep_and_its_second_probe(self):
+        seq = [emb_fail(), emb_ok()]
+        result, elapsed, _ = self.run_pass(
+            costs={"version": 1, "inspect": 1, "restart": 1, "probe": 2, "desktop": 1},
+            probe=lambda tag, restarted: seq.pop(0))
+        self.assertEqual(result["verdict"], "OK")
+        self.assertEqual(result["timings_ms"]["embeddings_ms"], 4000.0)
+        self.assertEqual(result["timings_ms"]["sleep_ms"], 3000.0)
+        self.assertAlmostEqual(elapsed, 1 + 2 + 3 + 2 + 2)
+
+    def test_restart_category_covers_inspects_cli_and_health_wait(self):
+        # The ladder of PassBudgetTests, timed. One restart is the age and
+        # state inspects, the CLI and the health wait.
+        def probe(tag, restarted):
+            return emb_ok(tag) if guard.ENGINE_CONTAINER in restarted else emb_fail(tag, None)
+
+        result, elapsed, cmds = self.run_pass(
+            costs={"version": 1, "inspect": 1, "restart": 10, "probe": 1}, probe=probe,
+            states=lambda name: "running|none" if name == guard.SIDECAR_CONTAINER
+            else "running|healthy", whisper_cost=30)
+        self.assertEqual(result["verdict"], "OK")
+        self.assertEqual([c[2] for c in cmds if c[:2] == ["docker", "restart"]],
+                         [guard.ENGINE_CONTAINER, guard.SIDECAR_CONTAINER])
+        self.assertEqual(result["timings_ms"], {
+            "docker_version_ms": 1000.0, "embeddings_ms": 4000.0, "restart_ms": 26000.0,
+            "sleep_ms": 8000.0, "whisper_ms": 30000.0})
+        self.assertAlmostEqual(sum(result["timings_ms"].values()) / 1000.0, elapsed)
+        self.assertAlmostEqual(elapsed, 69)
+
+    def test_engine_mute_path_times_the_cli_the_posts_and_the_restart(self):
+        # The CLI times out: its 45 s are still counted.
+        result, elapsed, cmds = self.run_pass(
+            costs={"version": 45, "inspect": 25, "restart": 170, "probe": 30, "desktop": 120},
+            version=None, probe=lambda tag, restarted: emb_fail(tag, None),
+            states=lambda name: "running|none")
+        self.assertEqual(result["verdict"], "ENGINE_DOWN")
+        self.assertEqual(result["timings_ms"], {
+            "docker_version_ms": 45000.0, "embeddings_ms": 60000.0, "sleep_ms": 3000.0,
+            "tasklist_ms": 0.0, "desktop_restart_ms": 120000.0})
+        self.assertAlmostEqual(elapsed, 45 + 30 + 3 + 30 + 120)
+
+    # -- the field is additive ------------------------------------------------
+    def test_log_line_keeps_every_field_it_had(self):
+        clock = {"t": self.T0}
+
+        def fake_status():
+            clock["t"] += 0.5
+            return "29.9.3", None
+
+        def fake_probe(url, key, tag):
+            clock["t"] += 0.2
+            return emb_ok(tag)
+
+        def fake_whisper(deep, key=None):
+            clock["t"] += 0.1
+            return whisper_ok()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log = os.path.join(tmp, "log.jsonl")
+            argv = ["embedding_liveness_guard.py", "--env", os.path.join(tmp, "absent.env"),
+                    "--log", log, "--state", os.path.join(tmp, "state.json")]
+            out = io.StringIO()
+            with mock.patch.object(sys, "argv", argv), \
+                 mock.patch.object(guard, "read_key", return_value="test-key"), \
+                 mock.patch.object(guard, "engine_status", side_effect=fake_status), \
+                 mock.patch.object(guard, "probe_embeddings", side_effect=fake_probe), \
+                 mock.patch.object(guard, "probe_whisper", side_effect=fake_whisper), \
+                 mock.patch.object(guard.time, "time", lambda: clock["t"]), \
+                 mock.patch.object(guard.time, "perf_counter", lambda: clock["t"]), \
+                 contextlib.redirect_stdout(out):
+                rc = guard.main()
+            with open(log, encoding="utf-8") as fh:
+                lines = fh.readlines()
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(lines), 1)
+        line = json.loads(lines[0])
+        had = {"ts", "actions", "checks", "verdict", "engine_version", "failures", "duration_s"}
+        self.assertEqual(set(line), had | {"timings_ms"})
+        # the named instruments covered the whole pass: nothing left over
+        self.assertEqual(line["timings_ms"], {
+            "docker_version_ms": 500.0, "embeddings_ms": 200.0, "whisper_ms": 100.0,
+            "other_ms": 0.0})
+        self.assertEqual(line["duration_s"], 0.8)
+        self.assertIn("timings docker_version=500ms embeddings=200ms whisper=100ms other=0ms",
+                      out.getvalue())
+
+    def test_every_exit_of_the_pass_carries_the_field(self):
+        # dry-run: the ladders are walked, nothing is restarted.
+        cases = [((None, "rc=1"), emb_fail(), True, "ENGINE_DOWN"),
+                 ((None, "rc=1"), emb_fail(), False, "SKIP_ENGINE_STOPPED"),
+                 (("29.9.3", None), emb_fail(), True, "DEGRADED")]
+        for engine, service, desktop_running, verdict in cases:
+            with tempfile.TemporaryDirectory() as tmp:
+                state = os.path.join(tmp, "state.json")
+                args = argparse.Namespace(
+                    env=os.path.join(tmp, "absent.env"), log=os.path.join(tmp, "log.jsonl"),
+                    state=state, dry_run=True, deep_whisper=False,
+                    budget=guard.RestartBudget(state))
+                with mock.patch.object(guard, "read_key", return_value="test-key"), \
+                     mock.patch.object(guard, "engine_status", return_value=engine), \
+                     mock.patch.object(guard, "probe_embeddings",
+                                       side_effect=lambda url, key, tag: dict(service, path=tag)), \
+                     mock.patch.object(guard, "probe_whisper", return_value=whisper_ok()), \
+                     mock.patch.object(guard, "docker_desktop_running", return_value=desktop_running), \
+                     mock.patch.object(guard.time, "sleep", lambda _s: None):
+                    result = guard.one_pass(args)
+            self.assertEqual(result["verdict"], verdict)
+            self.assertIn("timings_ms", result, verdict)
+            self.assertIsInstance(result["timings_ms"], dict)
+
+    def test_no_key_exit_carries_an_empty_breakdown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = os.path.join(tmp, "state.json")
+            args = argparse.Namespace(
+                env=os.path.join(tmp, "absent.env"), log=os.path.join(tmp, "log.jsonl"),
+                state=state, dry_run=True, deep_whisper=False,
+                budget=guard.RestartBudget(state))
+            result = guard.one_pass(args)
+        self.assertEqual(result["verdict"], "NO_KEY")
+        self.assertEqual(result["timings_ms"], {})
 
 
 if __name__ == "__main__":

@@ -104,6 +104,38 @@ seulement** — il est épinglé GPU 1, qui est le GPU d'une autre lane : jamais
 Docker Desktop est arrêté délibérément ; cap 2 restarts/conteneur/h ; **401/403 = alerte, pas
 de restart** (un restart ne répare pas une clé fausse).
 
+### Schéma du journal (une ligne JSON par passe)
+
+| champ | sens |
+| --- | --- |
+| `ts` | début de passe, UTC |
+| `verdict` | `OK`, `DEGRADED`, `ENGINE_DOWN`, `SKIP_ENGINE_STOPPED`, `NO_KEY` — c'est le champ à lire (il n'y a pas de champ `ok`) |
+| `checks` | une entrée par sonde : `engine` (le CLI `docker version`), `embeddings` (`path` = `sidecar` ou `engine`), `whisper` |
+| `actions` | ce que la passe a fait, ou a refusé de faire et pourquoi (`SKIP …` ; `would …` en dry-run) |
+| `failures` | les checks en échec, `check:erreur` |
+| `engine_version` | version du moteur Docker, quand le CLI a répondu |
+| `duration_s` | durée totale de la passe |
+| `timings_ms` | issue #655 : la même durée, décomposée par instrument — dans le journal dès que la copie d'exécution l'écrit |
+
+`duration_s` seul ne dit pas **quel instrument** a pris le temps d'une passe lente.
+`timings_ms` le dit. Une clé n'y figure que si l'instrument a servi : `docker_version_ms`
+(le CLI `docker version`, jusqu'à 45 s), `embeddings_ms` (tous les POST, essais compris),
+`whisper_ms`, `restart_ms` (un `docker restart` avec son attente de santé),
+`desktop_restart_ms`, `tasklist_ms`, `sleep_ms` (les pauses délibérées) et `other_ms`
+(toujours présent : le reste, pour que le total fasse `duration_s`). Diagnostic seul :
+aucune décision de la garde ne lit ces valeurs, et un lecteur qui les ignore est inchangé.
+
+```powershell
+# quel instrument a ralenti les passes de plus de 20 s (300 lignes = environ 24 h)
+Get-Content 'D:\Production\Embeddings\logs\liveness-guard.jsonl' -Tail 300 |
+  ForEach-Object { $_ | ConvertFrom-Json } |
+  Where-Object { $_.duration_s -gt 20 } |
+  Select-Object ts, verdict, duration_s,
+    @{n='docker_version_ms';e={$_.timings_ms.docker_version_ms}},
+    @{n='embeddings_ms';e={$_.timings_ms.embeddings_ms}},
+    @{n='whisper_ms';e={$_.timings_ms.whisper_ms}}
+```
+
 ### ⚠️ Une tâche planifiée ne s'exécute JAMAIS depuis le worktree git
 
 **Incident du 29/10/2026 : la garde est morte 4 h 17 sans un seul signe.** Elle pointait vers

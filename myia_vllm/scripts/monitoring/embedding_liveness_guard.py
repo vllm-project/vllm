@@ -63,6 +63,15 @@ Safety rails, because an operator window is not an outage:
     fits in what is left, the health wait is clipped to the budget, and the
     whisper check is skipped (recorded as not checked) once it is spent.
 
+TIMINGS
+-------
+Each logged line carries `timings_ms`: the wall clock that each instrument of
+the pass spent - `docker_version` (the CLI), `embeddings`, `whisper`,
+`restart` (a container restart with its health wait), `desktop_restart`,
+`tasklist`, `sleep`, and `other` for what they do not cover. Their sum is
+`duration_s`. The values are diagnostic only: no decision reads them. The
+field is additive, a reader that ignores it is unaffected (issue #655).
+
 Usage
 -----
     python embedding_liveness_guard.py              # one pass (cron / Task Scheduler)
@@ -374,7 +383,42 @@ def log_record(path, record):
         pass
 
 
+class Timings:
+    """Wall clock spent by each instrument of one pass, in milliseconds.
+
+    `duration_s` alone could not say which instrument made a pass slow
+    (issue #655): a 33 s pass with no action is either the `docker version`
+    CLI, the embeddings POST or the whisper pair. The values are written to
+    the log and never read by a decision.
+    """
+
+    def __init__(self):
+        self.spent = {}
+
+    def add(self, name, seconds):
+        self.spent[name] = self.spent.get(name, 0.0) + seconds
+
+    def call(self, name, fn, *args, **kwargs):
+        """Run `fn` and add its wall clock to `name`; the result is returned as is."""
+        started = time.perf_counter()
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            self.add(name, time.perf_counter() - started)
+
+    def as_dict(self):
+        return {name + "_ms": round(seconds * 1000.0, 1) for name, seconds in self.spent.items()}
+
+
 def one_pass(args):
+    timings = Timings()
+    result = _one_pass(args, timings)
+    # Additive (issue #655): nothing in the pass reads these values.
+    result["timings_ms"] = timings.as_dict()
+    return result
+
+
+def _one_pass(args, timings):
     key = read_key(args.env)
     result = {"ts": now(), "actions": [], "checks": [], "verdict": "UNKNOWN"}
     # Set when `docker version` stays mute while the service answers: every
@@ -390,24 +434,35 @@ def one_pass(args):
         if left < RESTART_MIN_BUDGET_S:
             return ("SKIP restart of %s: %ds left in this pass (< %ds) - the next pass decides"
                     % (name, left, RESTART_MIN_BUDGET_S))
-        return restart_container(name, args.budget, args.dry_run, deadline)
+        return timings.call("restart", restart_container, name, args.budget, args.dry_run, deadline)
+
+    # The same calls as without timings: same arguments, same results; only
+    # the time spent is added to `timings`.
+    def emb(url, tag):
+        return timings.call("embeddings", probe_embeddings, url, key, tag)
+
+    def stt():
+        return timings.call("whisper", probe_whisper, args.deep_whisper, key)
+
+    def pause(seconds):
+        timings.call("sleep", time.sleep, seconds)
 
     if not key:
         result["verdict"] = "NO_KEY"
         result["checks"].append({"check": "config", "ok": False, "error": "VLLM_API_KEY not found in %s" % args.env})
         return result
 
-    version, engine_err = engine_status()
+    version, engine_err = timings.call("docker_version", engine_status)
     if not version:
         # 2026-11-26 (cycle 182): a `docker version` timeout is NOT an engine
         # failure. Under host load the daemon answered right after six CLI
         # timeouts, and each Desktop restart issued on that reading cut the
         # service (one of them opened a 32-minute outage). The service is the
         # truth: a real POST that honours the contract means the engine is up.
-        service = probe_embeddings(SIDECAR_URL, key, "sidecar")
+        service = emb(SIDECAR_URL, "sidecar")
         if not service["ok"]:
-            time.sleep(RETRY_DELAY)
-            service = probe_embeddings(SIDECAR_URL, key, "sidecar")
+            pause(RETRY_DELAY)
+            service = emb(SIDECAR_URL, "sidecar")
         if service["ok"]:
             cli_mute = True
             result["checks"].append(
@@ -416,7 +471,7 @@ def one_pass(args):
                          % (engine_err or "no output")[:120]}
             )
         else:
-            if not docker_desktop_running():
+            if not timings.call("tasklist", docker_desktop_running):
                 result["verdict"] = "SKIP_ENGINE_STOPPED"
                 result["checks"].append(
                     {"check": "engine", "ok": False, "skipped": True,
@@ -446,8 +501,8 @@ def one_pass(args):
                 )
                 try:
                     # The backend completes the restart on its own; the CLI only waits.
-                    subprocess.run(["docker", "desktop", "restart"], capture_output=True,
-                                   timeout=DESKTOP_RESTART_CLI_TIMEOUT)
+                    timings.call("desktop_restart", subprocess.run, ["docker", "desktop", "restart"],
+                                 capture_output=True, timeout=DESKTOP_RESTART_CLI_TIMEOUT)
                 except Exception as exc:
                     result["actions"].append("docker desktop restart raised %s" % type(exc).__name__)
             result["verdict"] = "ENGINE_DOWN"
@@ -458,14 +513,14 @@ def one_pass(args):
         result["engine_version"] = version
 
     # --- embeddings, fleet path then direct engine -------------------------
-    fleet = probe_embeddings(SIDECAR_URL, key, "sidecar")
+    fleet = emb(SIDECAR_URL, "sidecar")
     if not fleet["ok"]:
-        time.sleep(RETRY_DELAY)
-        fleet = probe_embeddings(SIDECAR_URL, key, "sidecar")
+        pause(RETRY_DELAY)
+        fleet = emb(SIDECAR_URL, "sidecar")
 
     direct = None
     if not fleet["ok"]:
-        direct = probe_embeddings(ENGINE_URL, key, "engine")
+        direct = emb(ENGINE_URL, "engine")
 
     if not fleet["ok"]:
         # Localise before acting: never restart the engine for a sidecar fault.
@@ -490,8 +545,8 @@ def one_pass(args):
             for name in targets:
                 result["actions"].append(restart(name))
             if not args.dry_run:
-                time.sleep(5)
-                fleet = probe_embeddings(SIDECAR_URL, key, "sidecar")
+                pause(5)
+                fleet = emb(SIDECAR_URL, "sidecar")
 
     fleet["ok_after_escalation"] = fleet["ok"]
     result["checks"].append(fleet)
@@ -511,17 +566,17 @@ def one_pass(args):
              "note": "not checked: pass budget spent, the next pass checks it"}
         )
     else:
-        whisper = probe_whisper(args.deep_whisper, key)
+        whisper = stt()
         if not whisper["ok"]:
-            time.sleep(RETRY_DELAY)
-            whisper = probe_whisper(args.deep_whisper, key)
+            pause(RETRY_DELAY)
+            whisper = stt()
         if not whisper["ok"]:
             # Only act if the app answers nothing at all; a 502/500 means the
             # container needs a restart, a dead port means the same.
             result["actions"].append(restart(WHISPER_CONTAINER))
             if not args.dry_run:
-                time.sleep(5)
-                whisper = probe_whisper(args.deep_whisper, key)
+                pause(5)
+                whisper = stt()
         result["checks"].append(whisper)
 
     failures = [c for c in result["checks"]
@@ -547,7 +602,12 @@ def main():
     while True:
         started = time.time()
         res = one_pass(args)
-        res["duration_s"] = round(time.time() - started, 1)
+        elapsed = time.time() - started
+        res["duration_s"] = round(elapsed, 1)
+        # What the named instruments did not cover, so that the breakdown sums
+        # to the duration of the pass.
+        res["timings_ms"]["other_ms"] = round(
+            max(0.0, elapsed * 1000.0 - sum(res["timings_ms"].values())), 1)
         log_record(args.log, res)
 
         stamp = res["ts"]
@@ -568,6 +628,7 @@ def main():
                 print("  %-10s ok=%s %s" % (c["check"], c.get("ok"), c.get("error") or c.get("version") or c.get("note") or ""))
         for a in res["actions"]:
             print("  ACTION %s" % a)
+        print("  timings %s" % " ".join("%s=%.0fms" % (k[:-3], v) for k, v in res["timings_ms"].items()))
 
         if not args.loop:
             return 0 if res["verdict"] in ("OK", "SKIP_ENGINE_STOPPED") else (2 if res["verdict"] == "ENGINE_DOWN" else 1)

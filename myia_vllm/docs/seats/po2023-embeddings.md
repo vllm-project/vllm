@@ -30,6 +30,11 @@
 - Clé de test : `D:\Production\Embeddings\compose\.env` (`VLLM_API_KEY`) — jamais
   affichée ni postée. Contrat stable vérifié chaque cycle : POST réel public →
   **dims 2560**.
+- **Garde de vivacité** (tâche `Embeddings Liveness Guard`, 5 min, journal
+  `D:\Production\Embeddings\logs\liveness-guard.jsonl`) : une passe lente se lit par
+  `timings_ms` (durée par instrument, issue #655 ; dans le journal dès que la copie
+  d'exécution l'écrit), jamais par `duration_s` seul. Schéma du journal :
+  [runbook](../embeddings-po2026-runbook.md).
 
 ## Non-négociables (héritées po-2026)
 
