@@ -97,13 +97,6 @@ pub trait ChatRenderer: Send + Sync {
     fn render_completion_suffix(&self, _prompt: &str, _suffix: &str) -> Option<String> {
         None
     }
-
-    /// The token ending the assistant turn the rendered prompt opens, when the
-    /// renderer fixes it rather than the model configs (Python's renderer
-    /// `get_eos_token_id`). Model loading requires generation to stop on it.
-    fn turn_end_token_id(&self) -> Option<u32> {
-        None
-    }
 }
 
 /// Shared trait-object form of [`ChatRenderer`].

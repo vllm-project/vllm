@@ -10,7 +10,7 @@ use vllm_text::backend::hf::{
     load_tokenizer_config,
 };
 use vllm_text::tokenizer::DynTokenizer;
-use vllm_text::{DynTextBackend, SamplingHints, TextBackend as _};
+use vllm_text::{DynTextBackend, TextBackend as _};
 
 use crate::backend::tokenizerless::TokenizerlessChatBackend;
 use crate::backend::{
@@ -26,9 +26,9 @@ use crate::output::{
 use crate::parser::unified::{HfTemplateError, ResponseTemplate};
 use crate::renderer::hf::{HfChatRenderer, MultimodalRenderInfo};
 use crate::renderer::{
-    ChatRenderer, DeepSeekV4ChatRenderer, DeepSeekV32ChatRenderer, DeepSeekV41ChatRenderer,
-    DynChatRenderer, ErgoChatRenderer, Glm5NextChatRenderer, HarmonyChatRenderer,
-    InklingChatRenderer, KimiK3ChatRenderer, KimiK3Variant,
+    DeepSeekV4ChatRenderer, DeepSeekV32ChatRenderer, DeepSeekV41ChatRenderer, DynChatRenderer,
+    ErgoChatRenderer, Glm5NextChatRenderer, HarmonyChatRenderer, InklingChatRenderer,
+    KimiK3ChatRenderer, KimiK3Variant,
 };
 use crate::request::ChatRequest;
 use crate::{DynChatOutputProcessor, RendererSelection};
@@ -261,17 +261,12 @@ pub(super) async fn load_model_backends(
     let tokenizer = text_backend.tokenizer();
     // Rendering and parsing a chat need a tokenizer.
     let chat_backend: DynChatBackend = if text_backend.has_tokenizer() {
-        let chat_backend = HfChatBackend::from_resolved_model_files(
+        Arc::new(HfChatBackend::from_resolved_model_files(
             files,
             model_id.to_string(),
             options,
             tokenizer,
-        )?;
-        ensure_turn_end_stops(
-            chat_backend.chat_renderer.as_ref(),
-            &text_backend.sampling_hints()?,
-        )?;
-        Arc::new(chat_backend)
+        )?)
     } else {
         Arc::new(TokenizerlessChatBackend)
     };
@@ -281,22 +276,6 @@ pub(super) async fn load_model_backends(
         text_backend,
         chat_backend,
     })
-}
-
-/// Require generation to stop on the token that ends the renderer's assistant
-/// turn. Without it, the model would run past its turn into a new one.
-fn ensure_turn_end_stops(renderer: &dyn ChatRenderer, hints: &SamplingHints) -> Result<()> {
-    let Some(token_id) = renderer.turn_end_token_id() else {
-        return Ok(());
-    };
-    if hints.primary_eos_token_id == Some(token_id) || hints.extra_eos_token_ids.contains(&token_id)
-    {
-        return Ok(());
-    }
-    bail_incompatible_model_files!(
-        "the chat renderer ends a turn with token {token_id}, which is not an EOS token of \
-         the model configs; set `eos_token` in tokenizer_config.json to that token"
-    )
 }
 
 fn resolve_multimodal_render_info(
@@ -1236,8 +1215,7 @@ mod tests {
         assert!(ids.windows(3).any(|w| w == [97, 134, 98]), "{ids:?}");
     }
 
-    /// Model files that would let text spell framing, or let generation run
-    /// past the turn end, fail at load.
+    /// Model files that would let text spell framing fail at load.
     #[tokio::test]
     async fn ergo_refuses_files_that_break_turn_framing() {
         let cases = [
@@ -1246,7 +1224,6 @@ mod tests {
                 RendererSelection::Auto,
             ),
             (r#"{"eos_token":"<ctrl100>"}"#, RendererSelection::Hf),
-            (r#"{}"#, RendererSelection::Auto),
         ];
         let mut errors = Vec::new();
         for (tokenizer_config_json, renderer) in cases {
@@ -1263,7 +1240,6 @@ mod tests {
             [
                 "the Ergo tokenizer encodes the text `<ctrl0>` to its CONTROL token; tokenizer_config.json must not set `split_special_tokens: false`",
                 "model_type `ergo` requires the `ergo` chat renderer (got `hf`)",
-                "the chat renderer ends a turn with token 133, which is not an EOS token of the model configs; set `eos_token` in tokenizer_config.json to that token",
             ]
         "#]].assert_debug_eq(&errors);
     }

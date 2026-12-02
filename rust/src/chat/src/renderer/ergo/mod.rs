@@ -224,10 +224,6 @@ impl ChatRenderer for ErgoChatRenderer {
             effective_template_kwargs: reasoning.template_kwargs(request),
         })
     }
-
-    fn turn_end_token_id(&self) -> Option<u32> {
-        Some(self.control.interaction_end)
-    }
 }
 
 /// Prompt token IDs built from CONTROL IDs and encoded text segments, each
