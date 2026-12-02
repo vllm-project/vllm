@@ -15,6 +15,7 @@ also applies the layer's gated norm; prefill rows take the same norm from
 import bisect
 import functools
 import importlib
+import inspect
 from collections.abc import Callable
 
 import torch
@@ -227,13 +228,15 @@ def missing_gdp_kernels() -> tuple[str, ...]:
 
 @functools.cache
 def gdp_replay_kernel_missing() -> bool:
-    """Whether FlashInfer's `gdp_conv_replay` or `gated_rmsnorm` cannot be
-    imported."""
+    """Whether FlashInfer's `gdp_conv_replay` (with its `g_clamp` option) or
+    `gated_rmsnorm` cannot be imported."""
     try:
         module = importlib.import_module("flashinfer.gdp_conv_replay_decode")
-        return not all(
+        if not all(
             hasattr(module, name) for name in ("gdp_conv_replay", "gated_rmsnorm")
-        )
+        ):
+            return True
+        return "g_clamp" not in inspect.signature(module.gdp_conv_replay).parameters
     except Exception:  # ImportError, or a module failing to load
         return True
 
@@ -450,7 +453,8 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         if self.use_gdp_replayssm and gdp_replay_kernel_missing():
             raise RuntimeError(
                 "--use-replayssm on GDP layers needs FlashInfer's "
-                "gdp_conv_replay_decode.gdp_conv_replay and gated_rmsnorm"
+                "gdp_conv_replay_decode.gdp_conv_replay (with g_clamp) and "
+                "gated_rmsnorm"
             )
         self.gate_params: torch.Tensor | None = None
         if self.use_gdp_replayssm:
@@ -579,9 +583,8 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         )
         if self.use_gdp_replayssm:
             # The replay op reads the decay logits and the gate from the
-            # projection itself, and its output is already the gated norm's.
-            if self.g_clamp_value is not None:
-                a.copy_(self.clamp_decay_input(a))
+            # projection itself, clamps the decay itself, and its output is
+            # already the gated norm's.
             torch.ops.vllm.nemotron_shortcut_gdp(
                 projected, None, None, core_out, self.prefix
             )
@@ -608,11 +611,13 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         """Apply `g.clamp_min(-gdp_g_clamp_value)` through the decay logits `a`.
 
         Pretraining lower-bounds the GDP log decay `g` for numerical stability at
-        scale. Every GDP kernel (prefill, decode, spec-verify) computes
-        `g = -exp(A_log) * softplus(a + dt_bias)` from `a` itself, so the clamp is
-        applied to `a` and the kernels stay unchanged. `g` only falls as `a`
-        rises, so with `c = gdp_g_clamp_value`, `g >= -c` is exactly the per-head
-        bound `a <= softplus^-1(c * exp(-A_log)) - dt_bias
+        scale. The CAKE path's kernels (prefill, decode, spec-verify) compute
+        `g = -exp(A_log) * softplus(a + dt_bias)` from `a` itself, so that path
+        clamps `a` and the kernels stay unchanged. The replay path instead
+        clamps `g` in FP32: the replay op takes the clamp as `g_clamp`.
+
+        `g` only falls as `a` rises, so with `c = gdp_g_clamp_value`, `g >= -c`
+        is exactly the per-head bound `a <= softplus^-1(c * exp(-A_log)) - dt_bias
         = log(exp(c * exp(-A_log)) - 1) - dt_bias`, up to rounding the bound to
         the dtype of `a`. Example: c = 5, A_log = 0, dt_bias = 0 gives
         `a <= 4.993` and `g = -softplus(4.993) = -5`.
@@ -922,6 +927,8 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             out=op_out,
             # The gate is the leading columns of the rows the op reads.
             gated_norm=(rows[:, : self.value_dim], self.norm.weight, self.norm.eps),
+            # g = max(g, -c) in FP32, the model's clamp as it defines it.
+            g_clamp=self.g_clamp_value,
         )
         result = result.view(-1, self.num_heads, self.head_dim)[:live]
         if out is not None and op_out is None:
@@ -972,6 +979,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             has_initial_state,
             conv_metadata,
             out,
+            g_clamp=self.g_clamp_value,
         )
         gated_rmsnorm(out, gate, self.norm.weight, self.norm.eps, out=out)
         if resets:
@@ -992,9 +1000,12 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         has_initial_state: torch.Tensor,
         conv_metadata: GDNAttentionMetadata | None,
         out: torch.Tensor | None = None,
+        g_clamp: float | None = None,
     ) -> torch.Tensor:
         """Conv and chunked GDP over prefill rows; writes each request's last
-        three conv inputs and its post-prompt state."""
+        three conv inputs and its post-prompt state. With `g_clamp`, the decay
+        is clamped here, as the replay op clamps it; the CAKE path passes
+        logits it already clamped (`clamp_decay_input`)."""
         mixed_vkq = causal_conv1d_fn(
             mixed_vkq.transpose(0, 1),
             conv_weights,
@@ -1011,6 +1022,8 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         decay = -self.A_log.float().exp() * nn.functional.softplus(
             a.float() + self.dt_bias.float()
         )
+        if g_clamp is not None:
+            decay = decay.clamp_min(-g_clamp)
         beta = b.reshape(num_tokens, self.num_householder, self.num_heads).sigmoid()
         # The kernel accumulates in fp32; a replay checkpoint is stored narrower.
         initial_state = ssm_state[state_indices].float()

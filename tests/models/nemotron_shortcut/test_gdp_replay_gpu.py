@@ -52,7 +52,9 @@ def forward_context(dist_init):
         yield
 
 
-def _mixer(replay: bool, prefix: str, heads: int = HEADS) -> NemotronShortcutGDPMixer:
+def _mixer(
+    replay: bool, prefix: str, heads: int = HEADS, g_clamp: float | None = None
+) -> NemotronShortcutGDPMixer:
     config = make_config(
         hidden_size=64,
         layer_types=["linear_attention"],
@@ -63,6 +65,7 @@ def _mixer(replay: bool, prefix: str, heads: int = HEADS) -> NemotronShortcutGDP
         gdp_num_householder=3,
         gdp_conv_kernel=4,
         gdp_norm_eps=1e-5,
+        gdp_g_clamp_value=g_clamp,
     )
     with set_default_torch_dtype(torch.bfloat16), torch.device("cuda"):
         mixer = NemotronShortcutGDPMixer(
@@ -129,9 +132,18 @@ def _normed(
     return normed.view(num_tokens, mixer.num_heads, 64)
 
 
-def test_replay_matches_the_cake_decode_path(forward_context):
+# Decays below -2 are common in these tests' inputs, so a clamp at 2 bites.
+CLAMP = 2.0
+
+
+@pytest.mark.parametrize("g_clamp", [None, CLAMP])
+def test_replay_matches_the_cake_decode_path(forward_context, g_clamp):
+    """With the decay clamp, CAKE clamps the logits it is given (as the layer
+    does) and replay clamps g in the op."""
     torch.manual_seed(0)
-    cake, replay = _mixer(False, "gdp_cake"), _mixer(True, "model.layers.0.gdp")
+    tag = "clamp" if g_clamp else "plain"
+    cake = _mixer(False, f"gdp_cake_{tag}", g_clamp=g_clamp)
+    replay = _mixer(True, f"model.layers.0.gdp_{tag}", g_clamp=g_clamp)
     conv_weight = torch.randn_like(cake.conv1d.weight) * 0.3
     a_log = torch.log(torch.empty(HEADS, device="cuda").uniform_(1, 16))
     dt_bias = torch.randn(HEADS, device="cuda") * 0.5
@@ -178,7 +190,8 @@ def test_replay_matches_the_cake_decode_path(forward_context):
         cake._gdn_metadata = _returning(cake_md)
         # The conv update writes its output into its input, so CAKE gets its own
         # copy of the conv columns: `projected` is replay's input too.
-        cake._forward(mixed_vkq.clone(), b.clone(), a.clone(), cake_out)
+        cake_a = cake.clamp_decay_input(a) if g_clamp else a.clone()
+        cake._forward(mixed_vkq.clone(), b.clone(), cake_a, cake_out)
         cake_out = _normed(cake, cake_out, projected)
         replay_md = _metadata(replay_blocks, num_accepted)
         replay._gdn_metadata = _returning(replay_md)
@@ -283,11 +296,11 @@ def _split_row(mixer: NemotronShortcutGDPMixer, rows: torch.Tensor):
 
 
 def _reference(
-    tag: str, heads: int, weights, prompts, steps
+    tag: str, heads: int, weights, prompts, steps, g_clamp: float | None = None
 ) -> list[list[torch.Tensor]]:
     """FP32-state prefill over each request's whole sequence (prompt, then every
-    window fully accepted), then the layer's gated norm: the outputs every
-    step's window must reproduce."""
+    window fully accepted), with g clamped in FP32 if `g_clamp`, then the
+    layer's gated norm: the outputs every step's window must reproduce."""
     ref = _mixer(False, f"gdp_ref_{tag}", heads)
     _load(ref, weights)
     batch = len(prompts)
@@ -309,6 +322,7 @@ def _reference(
         1 + torch.arange(batch, dtype=torch.int32, device="cuda"),
         torch.zeros(batch, dtype=torch.bool, device="cuda"),
         None,
+        g_clamp=g_clamp,
     )
     out = _normed(ref, out.view(-1, heads, 64), seq_rows)
     loc = _loc([len(s) for s in seqs]).tolist()
@@ -328,10 +342,10 @@ def _reference(
 
 
 def _replay_mixer(
-    heads: int, prefix: str, weights, batch: int
+    heads: int, prefix: str, weights, batch: int, g_clamp: float | None = None
 ) -> NemotronShortcutGDPMixer:
     name = f"model.layers.0.{prefix}"
-    mixer = _mixer(True, name, heads)
+    mixer = _mixer(True, name, heads, g_clamp)
     _load(mixer, weights)
     mixer.kv_cache = _caches(True, 1 + batch, heads)
     assert mixer.gdp_replay_trackers is not None
@@ -367,17 +381,20 @@ def _assert_windows_match(outs, windows, heads_slice=slice(None)) -> None:
         assert error <= 3e-2 * expected.norm(), f"step {step}: {error}"
 
 
-def test_replay_continues_a_real_prefill(forward_context):
+@pytest.mark.parametrize("g_clamp", [None, CLAMP])
+def test_replay_continues_a_real_prefill(forward_context, g_clamp):
     """The regular prefill leaves the last three prompt inputs in conv rows
     0..2 and the post-prompt checkpoint; replay must continue from exactly
-    that, across several flushes."""
+    that, across several flushes. With the decay clamp, both the prefill and
+    the op clamp g."""
     torch.manual_seed(1)
     batch = len(PROMPT_LENS)
     weights = _shared_weights(HEADS)
     prompts, steps = _sequences(HEADS)
-    windows = _reference("handoff", HEADS, weights, prompts, steps)
+    tag = "clamp" if g_clamp else "plain"
+    windows = _reference(f"handoff_{tag}", HEADS, weights, prompts, steps, g_clamp)
 
-    replay = _replay_mixer(HEADS, "gdp_handoff", weights, batch)
+    replay = _replay_mixer(HEADS, f"gdp_handoff_{tag}", weights, batch, g_clamp)
     replay._replay_prefill(
         torch.cat(prompts).clone(),
         _loc(PROMPT_LENS),
@@ -394,6 +411,10 @@ def test_replay_continues_a_real_prefill(forward_context):
     _assert_windows_match(outs, windows)
     # 8 windows of 4 tokens, flushing at hist_len >= 9.
     assert flushes >= 2
+    if g_clamp:  # the clamp bites: an unclamped reference does not match
+        unclamped = _reference("handoff_unclamped", HEADS, weights, prompts, steps)
+        with pytest.raises(AssertionError):
+            _assert_windows_match(outs, unclamped)
 
 
 @pytest.mark.parametrize("naive_cut", [False, True])
@@ -660,7 +681,7 @@ def test_flashinfers_norm_matches_the_layers_norm(forward_context, monkeypatch):
     accepted = torch.full((BATCH,), TOKENS, dtype=torch.int32, device="cuda")
 
     def mixer(tag: str) -> NemotronShortcutGDPMixer:
-        m = _replay_mixer(HEADS, f"norm_{tag}", weights, BATCH + 1)
+        m = _replay_mixer(HEADS, f"norm_{tag}", weights, BATCH + 1, CLAMP)
         blocks = 1 + torch.arange(BATCH, device="cuda")
         m.kv_cache[1][blocks] = checkpoint
         m.kv_cache[0][blocks, :3] = taps
@@ -675,8 +696,11 @@ def test_flashinfers_norm_matches_the_layers_norm(forward_context, monkeypatch):
         return x, None
 
     monkeypatch.setattr(fused.out_proj, "forward", out_proj)
-    fused.forward_projected(rows.clone())
+    fused_rows = rows.clone()
+    fused.forward_projected(fused_rows)
     (normed,) = out_proj_inputs
+    # The op clamps the decay itself: the decay logits stay as projected.
+    assert torch.equal(fused_rows[:, -HEADS:], rows[:, -HEADS:])
 
     plain = mixer("plain")
     op = fi.gdp_conv_replay

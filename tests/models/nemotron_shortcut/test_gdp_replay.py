@@ -198,6 +198,7 @@ def _mixer(
     prefix: str,
     trackers: GdpReplayTrackers | None = None,
     bind: bool = True,
+    g_clamp: float | None = None,
 ) -> NemotronShortcutGDPMixer:
     """A GDP layer with its state pages. Layers sharing `trackers` bind after
     the last one is built (`bind=False`, then `_bind`), as the model binds its
@@ -212,6 +213,7 @@ def _mixer(
         gdp_num_householder=3,
         gdp_conv_kernel=4,
         gdp_norm_eps=1e-5,
+        gdp_g_clamp_value=g_clamp,
     )
     mixer = NemotronShortcutGDPMixer(
         config,
@@ -552,8 +554,9 @@ def test_spec_rows_take_whole_in_proj_rows(forward_context, fake_op):
         assert kwargs["null_block_id"] == 0 and kwargs["zero_inactive_out"]
         mixer = first if args[5] is first.gate_params else second
         assert args[5] is mixer.gate_params
-        # The op applies the layer's gated norm.
+        # The op applies the layer's gated norm; this config has no clamp.
         assert kwargs["gated_norm"][1] is mixer.norm.weight
+        assert kwargs["g_clamp"] is None
     # The second layer read the committed trackers without committing again.
     assert trackers.hist_len[[5, 7]].tolist() == [5, 3]
     assert torch.equal(core_out.flatten(), torch.arange(8 * HEADS * 64).to(core_out))
@@ -585,7 +588,7 @@ def test_decode_and_prefill_rows_without_spec(
     trackers.hist_len[7], trackers.prev_query_len[7] = 4, 1
     prefill_calls = []
 
-    def fake_prefill(*args):
+    def fake_prefill(*args, g_clamp=None):
         prefill_calls.append(args)
         out = args[10]
         assert out is not None and out.shape == (3, HEADS, 64)
@@ -712,8 +715,8 @@ def _mixed_metadata(spec_first: bool):
 def _fake_prefill(mixer, monkeypatch):
     calls = []
 
-    def fake_prefill(*args):
-        calls.append(args)
+    def fake_prefill(*args, g_clamp=None):
+        calls.append((*args, g_clamp))
         out = args[10]
         return (out if out is not None else args[0].new_empty(3, HEADS, 64)).fill_(7)
 
@@ -751,6 +754,22 @@ def test_mixed_steps_place_spec_and_prefill_rows(
     assert not core_out[11:].any()
     # The prefilled block starts over.
     assert first.gdp_replay_trackers.hist_len[9] == 0
+
+
+def test_the_decay_clamp_goes_to_the_op_and_the_prefill(
+    forward_context, fake_op, monkeypatch
+):
+    """With the model's decay clamp, the op and the prefill clamp g
+    themselves: the in_proj rows they read are left as they are."""
+    mixer = _mixer(3, "model.layers.0.g_clamp", g_clamp=20.0)
+    prefill_calls = _fake_prefill(mixer, monkeypatch)
+    projected = _projected(12)
+    before = projected.clone()
+    _run(mixer, _mixed_metadata(True), projected)
+
+    (_, kwargs), (prefill_args,) = fake_op.calls[0], prefill_calls
+    assert kwargs["g_clamp"] == 20.0 and prefill_args[-1] == 20.0
+    assert torch.equal(projected, before)
 
 
 def test_padding_requests_take_the_rows_that_follow(
