@@ -40,11 +40,6 @@ from vllm.v1.kv_cache_interface import (
 
 logger = init_logger(__name__)
 
-# The draft block for the current UltraQuant target is derived from its page
-# (see ``customize_spec``): 3136 / 4 = 784 tokens for a bf16 draft. This is
-# the one derived size the kernels are listed for.
-_DENSE_DRAFT_BLOCK = 784
-
 
 def _window_decode_metadata(
     attn_metadata: AiterFlashAttentionMetadata,
@@ -209,19 +204,13 @@ class AiterFlashAttentionDSparkBackend(AiterFlashAttentionBackend):
         del default_block_size
         return 64
 
-    @classmethod
-    def supports_block_size(cls, block_size: int | None) -> bool:
-        if block_size is None:
-            return True
-        return block_size in (16, 32, _DENSE_DRAFT_BLOCK) or block_size % 64 == 0
-
     @staticmethod
     def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int | MultipleOf]:
+        # Any multiple of 16 is a block this backend reads whole. The draft
+        # block is derived from the target page in ``customize_spec``, and it
+        # depends on the model and the TP size, so no fixed size is listed.
         del kv_cache_spec
-        # 16 and 32 match an FP8 target. 64 matches an UltraQuant page. 784 is
-        # the dense draft page: it divides a 3136-token UltraQuant block, and
-        # a bf16 page at that size does not pad the 4-bit pages.
-        return [16, 32, 64, _DENSE_DRAFT_BLOCK]
+        return [MultipleOf(16)]
 
     @classmethod
     def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
@@ -235,23 +224,21 @@ class AiterFlashAttentionDSparkBackend(AiterFlashAttentionBackend):
         target_page = (
             config.cache_config.mamba_page_size_padded if config is not None else None
         )
-        if not target_page:
+        # block_size 1 is the planner's per-token page probe, not a layer's block.
+        if not target_page or spec.block_size == 1:
             return spec
         block = dense_draft_block(
             spec.block_size, spec.page_size_bytes // spec.block_size, target_page
         )
-        if block is None or block == spec.block_size:
-            return spec
-        if not cls.supports_block_size(block):
+        if block is None:
             logger.warning_once(
-                "DSpark draft block %d, derived from the %d-byte target page, "
-                "is not a supported draft block size. The draft keeps the "
-                "manager block %d, so draft pages are padded to the target "
-                "page.",
-                block,
+                "No DSpark draft block fits the %d-byte target page. The draft "
+                "keeps the manager block %d, so the target pages are padded.",
                 target_page,
                 spec.block_size,
             )
+            return spec
+        if block == spec.block_size:
             return spec
         logger.info_once(
             "DSpark draft block %d (manager block %d, target page %d bytes).",

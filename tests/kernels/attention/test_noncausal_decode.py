@@ -102,7 +102,9 @@ def _run_unified(q, k, v, table, seqused, cu, query_len, scale):
     return out
 
 
-@pytest.mark.parametrize("block_size", [16, 64])
+# 16-aligned divisors of the 3136-token manager block, as a derived draft block
+# can be, and a block that is not a multiple of the 64-token tile.
+@pytest.mark.parametrize("block_size", [16, 64, 112, 224, 448, 784, 1568])
 @pytest.mark.parametrize(
     ("seq_lens", "query_len"),
     [
