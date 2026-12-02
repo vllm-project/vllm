@@ -59,8 +59,10 @@ from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.fused_moe import MoERunner, UnquantizedFusedMoEMethod
 from vllm.model_executor.layers.linear import (
     LinearBase,
+    MergedColumnParallelLinear,
     QKVParallelLinear,
     UnquantizedLinearMethod,
+    adjust_block_scale_shard,
 )
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     UnquantizedEmbeddingMethod,
@@ -109,6 +111,10 @@ from vllm.model_executor.models.utils import (
     spec_decode_needs_target_embed,
 )
 from vllm.model_executor.offloader import BaseOffloader, NoopOffloader, get_offloader
+from vllm.model_executor.parameter import (
+    BlockQuantScaleParameter,
+    PerTensorScaleParameter,
+)
 from vllm.sequence import IntermediateTensors
 
 if TYPE_CHECKING:
@@ -676,7 +682,7 @@ class Base(
 
             if (
                 isinstance(fuser, AttentionFuser)
-                and (index := fuser.layer_index(module)) is not None
+                and (index := fuser.layer_index(module, prefix)) is not None
             ):
                 if index in self.attention_fusers:
                     other, _ = self.attention_fusers[index]
@@ -686,6 +692,15 @@ class Base(
                         "layer cannot serve."
                     )
                 self.attention_fusers[index] = (prefix, fuser)
+                arch_config = self.model_config.model_arch_config
+                layer_types = getattr(self.text_config, "layer_types", None)
+                layers_differ = arch_config.per_layer_overrides or layer_types
+                if layers_differ and not hasattr(module, "layer_idx"):
+                    logger.warning_once(
+                        "%s does not declare `layer_idx`, so the layer each one "
+                        "is configured as is inferred from its name.",
+                        type(module).__name__,
+                    )
 
             orig_to_new_stacked.update(fuser.orig_to_new_stacked(prefix))
 
@@ -1095,15 +1110,61 @@ class Base(
                     "k": kv_heads * module.head_size,
                     "v": kv_heads * module.v_head_size,
                 }[shard_id]
+            elif isinstance(module, MergedColumnParallelLinear) and isinstance(
+                shard_id, int
+            ):
+                size = module.output_sizes[shard_id]
             else:
                 raise ValueError(f"Cannot size {name!r} for `Split` from {module}")
             return torch.empty(size, device="meta")
+
+        def split_like_weight(
+            name: str, tensor: torch.Tensor
+        ) -> dict[str, torch.Tensor] | None:
+            """Split another tensor of a module whose weight a converter splits (e.g. a
+            quantized checkpoint's `weight_scale`) like the weight, as the vLLM
+            parameter it loads into lays it out, or copy it to every piece if that
+            parameter has no output dim (e.g. a per-tensor scale). `None` if `name` is
+            no such tensor."""
+            module, _, param_name = name.rpartition(".")
+            if param_name == "weight":
+                return None
+            weight, pattern = rename_source_key(
+                f"{module}.weight", renamings, converters
+            )
+            if pattern is None or (loader := loaded_by(weight)) is None:
+                return None
+            targets = pattern_to_converter[pattern].target_patterns
+            if len(targets) < 2:
+                return None
+            if (param := getattr(loader[0], param_name, None)) is None:
+                return None
+            weight_names = [weight.replace(targets[0], t) for t in targets]
+            names = [w.removesuffix("weight") + param_name for w in weight_names]
+            dim = getattr(param, "output_dim", None)
+            if dim is None or isinstance(param, PerTensorScaleParameter):
+                return dict.fromkeys(names, tensor)
+            sizes = [get_parameter(w).shape[0] for w in weight_names]
+            if isinstance(param, BlockQuantScaleParameter):
+                block_size = loader[0].weight_block_size
+                sizes = [adjust_block_scale_shard(block_size, s, 0)[0] for s in sizes]
+            elif getattr(param, "packed_dim", None) == dim:
+                sizes = [param.adjust_shard_indexes_for_packing(s, 0)[0] for s in sizes]
+            if sum(sizes) != tensor.shape[dim]:
+                raise ValueError(
+                    f"Cannot split {name!r} of shape {tuple(tensor.shape)} like its "
+                    f"weight, into {sizes} along dim {dim}."
+                )
+            return dict(zip(names, tensor.split(sizes, dim)))
 
         # Stands in for the model whose parameters `Split` reads the sizes of
         unfused = SimpleNamespace(get_parameter=get_parameter)
         # Each target collects its sources in its own converter copy, as in Transformers
         pending: dict[str, WeightConverter] = {}
         for name, tensor in weights:
+            if (split := split_like_weight(name, tensor)) is not None:
+                yield from split.items()
+                continue
             renamed, converter_pattern = rename_source_key(name, renamings, converters)
             # Left for the loader to drop or report if no module here loads it
             if converter_pattern is None or (loader := loaded_by(renamed)) is None:
@@ -1114,10 +1175,22 @@ class Base(
             # Online quantization loads unquantized weights and quantizes them after
             online = getattr(quant_method, "uses_meta_device", False)
             if not isinstance(quant_method, UNQUANTIZED_METHODS) and not online:
-                raise ValueError(
-                    f"Cannot convert {name!r} into {converter.target_patterns}: "
-                    "converting quantized tensors is not supported."
-                )
+                # Unlike a split's (above), a join's other tensors aren't converted
+                if len(converter.target_patterns) < 2:
+                    raise ValueError(
+                        f"Cannot convert {name!r} into {converter.target_patterns}: "
+                        "converting quantized tensors is not supported."
+                    )
+                # A tensor in another dtype isn't quantized like the module (e.g. one
+                # the quantization config ignores by its checkpoint name)
+                dtype = getattr(getattr(loader[0], "weight", None), "dtype", None)
+                if tensor.dtype != dtype:
+                    raise ValueError(
+                        f"Cannot convert {name!r} ({tensor.dtype}) into "
+                        f"{converter.target_patterns}: a quantized module only takes "
+                        "a split of a tensor stored like its weight "
+                        f"({dtype or 'packed'})."
+                    )
             target = pending.setdefault(renamed, deepcopy(converter))
             target.add_tensor(renamed, name, converter_pattern, tensor)
             if len(target.collected_tensors) == len(converter.source_patterns):
