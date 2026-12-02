@@ -128,6 +128,16 @@ def validate_remote_agent_handshake(
         f"DCP sizes must divide one another: local={worker.dcp_size}, "
         f"remote={remote_dcp_size} (engine {remote_engine_id})."
     )
+    remote_physical_per_logical = max(
+        nixl_agent_meta.physical_blocks_per_group, default=1
+    )
+    # DCP shares out a request's logical blocks among ranks, and they are only
+    # paired with blocks of the same size.
+    if (worker.dcp_size > 1 or remote_dcp_size > 1) and (
+        worker.block_size * worker._physical_blocks_per_logical_kv_block
+        != nixl_agent_meta.block_size * remote_physical_per_logical
+    ):
+        raise NotImplementedError("DCP requires matching P/D logical block sizes")
     if worker._has_mamba and worker.dcp_size != remote_dcp_size:
         raise RuntimeError(
             "Hybrid MLA+Mamba NIXL transfers require matching DCP sizes, "
@@ -144,9 +154,6 @@ def validate_remote_agent_handshake(
         )
 
     block_size_ratio = worker.transfer_topo.block_size_ratio(nixl_agent_meta.block_size)
-    remote_physical_per_logical = max(
-        nixl_agent_meta.physical_blocks_per_group, default=1
-    )
     groups_match = worker._groups_match(remote_engine_id)
     if not groups_match and worker._TRANSFER_MODE == "pull":
         # Blocks pair by group pair; these were never validated with a
@@ -248,14 +255,6 @@ def validate_remote_agent_handshake(
     if nixl_agent_meta.region_num_blocks is not None:
         assert len(nixl_agent_meta.region_num_blocks) == num_remote_regions
     assert len(nixl_agent_meta.block_strides) == num_remote_regions
-    assert all(
-        stride >= block_len
-        for stride, block_len in zip(
-            nixl_agent_meta.block_strides,
-            nixl_agent_meta.block_lens,
-            strict=True,
-        )
-    )
     if nixl_agent_meta.region_group_ids is not None:
         assert len(nixl_agent_meta.region_group_ids) == num_remote_regions
     if nixl_agent_meta.region_mem_types is not None:

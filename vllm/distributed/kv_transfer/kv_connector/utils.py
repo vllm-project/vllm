@@ -540,8 +540,9 @@ def byte_view(cache: torch.Tensor) -> torch.Tensor:
 
 
 # Dims of a `KVCacheSpec.slice_for_tp_transfer` view: its blocks, what TP
-# shards (a rank holds a run of it, or a copy of all of it) and its states.
-_VIEW_DIM_B, _VIEW_DIM_TP, _VIEW_DIM_N = 0, 1, 2
+# shards (a rank holds a run of it, or a copy of all of it) and its states,
+# from the end as head slots add a dim before them.
+_VIEW_DIM_B, _VIEW_DIM_TP, _VIEW_DIM_N = 0, 1, -2
 
 
 def view_block_size_ratio(
