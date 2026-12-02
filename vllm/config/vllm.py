@@ -441,6 +441,47 @@ def _one_sided_model_unsupported_reason(model_config: "ModelConfig") -> str | No
     return f"quantization={quantization!r}"
 
 
+def _trim_spec_decode_capture_sizes(
+    shared_sizes: list[int],
+    shared_max: int | None,
+    target_query_lens: dict[int, int],
+    max_num_seqs: int,
+    legacy_max_tokens: int,
+) -> tuple[list[int], list[int]] | tuple[None, None]:
+    """Trim the shared grid for one verify width `q` once it covers a verify
+    batch of `max_num_seqs` requests:
+
+    - decode graphs: the request-count grid up to `max_num_seqs`, plus the
+      shared grid's counts up to 8 (padding costs `q` tokens per request);
+    - token-keyed graphs: the shared sizes up to the non-speculative ceiling,
+      plus `n * q` for each decode graph above it, which verify batches use
+      when one routine runs all batches (PIECEWISE or FULL, also after a
+      downgrade to PIECEWISE).
+
+    Returns (token-keyed sizes, decode request counts), or (None, None) to keep
+    the shared grid.
+    """
+    # Dynamic speculative decoding has several verify widths.
+    if len(target_query_lens) != 1:
+        return None, None
+    q = next(iter(target_query_lens))
+    # No speculation, or the shared grid stops short of a full verify batch.
+    if q <= 1 or shared_max is None or q * max_num_seqs > shared_max:
+        return None, None
+
+    shared_request_counts = {min(cdiv(s, q), max_num_seqs) for s in shared_sizes}
+    decode_sizes = sorted(
+        {
+            *current_platform.get_decode_cudagraph_capture_grid(max_num_seqs),
+            *(n for n in shared_request_counts if n <= 8),
+        }
+    )
+    non_spec_ceiling = min(2 * max_num_seqs, legacy_max_tokens)
+    token_sizes = [s for s in shared_sizes if s <= non_spec_ceiling]
+    token_sizes += [n * q for n in decode_sizes if n * q > non_spec_ceiling]
+    return token_sizes, decode_sizes
+
+
 @config(config=ConfigDict(arbitrary_types_allowed=True))
 class VllmConfig:
     """Dataclass which contains all vllm-related configuration. This
@@ -2797,35 +2838,27 @@ class VllmConfig:
             compilation_config.max_decode_cudagraph_capture_tokens = (
                 defaults.max_decode_tokens
             )
-        # When the shared grid already covers every uniform verify batch, it
-        # gives about one decode graph per request count and a mixed graph for
-        # every token size up to max_num_seqs * q * 2. Each graph costs device
-        # memory, so trim both: decode graphs on the request grid (keeping the
-        # shared grid's counts up to 8, where a padded request costs a whole
-        # verify width), and token-keyed graphs up to the non-speculative
-        # ceiling plus every decode graph's token count, which a uniform verify
-        # batch takes when one routine runs all batches (PIECEWISE or FULL,
-        # also after a later downgrade for the attention backend).
-        verify_query_len = next(iter(target_query_lens), 1)
+        # Speculative decoding may capture fewer graphs than the shared grid
+        # gives (_trim_spec_decode_capture_sizes), but only with default sizes:
+        # none set by the user, no platform split defaults (all but CUDA SM100),
+        # and a performance mode other than interactivity.
+        user_set_sizes = legacy_sizes or uses_split_sizes
+        platform_keeps_shared_grid = defaults.max_prefill_tokens is None
+        trimmed_prefill_sizes: list[int] | None = None
         trimmed_decode_sizes: list[int] | None = None
         if (
-            not legacy_sizes
-            and not uses_split_sizes
-            and defaults.max_prefill_tokens is None
+            not user_set_sizes
+            and platform_keeps_shared_grid
             and self.performance_mode != "interactivity"
-            and len(target_query_lens) == 1
-            and verify_query_len > 1
-            and shared_max is not None
-            and verify_query_len * max_num_seqs <= shared_max
         ):
-            shared_decode_sizes = {
-                min(cdiv(s, verify_query_len), max_num_seqs) for s in shared_sizes
-            }
-            trimmed_decode_sizes = sorted(
-                {
-                    *current_platform.get_decode_cudagraph_capture_grid(max_num_seqs),
-                    *(n for n in shared_decode_sizes if n <= 8),
-                }
+            trimmed_prefill_sizes, trimmed_decode_sizes = (
+                _trim_spec_decode_capture_sizes(
+                    shared_sizes,
+                    shared_max,
+                    target_query_lens,
+                    max_num_seqs,
+                    defaults.legacy_max_tokens,
+                )
             )
 
         def explicit(
@@ -2862,11 +2895,8 @@ class VllmConfig:
                 ),
                 prefill_limit,
             )
-        elif trimmed_decode_sizes is not None:
-            prefill_max = min(2 * max_num_seqs, defaults.legacy_max_tokens)
-            decode_tokens = (n * verify_query_len for n in trimmed_decode_sizes)
-            prefill_sizes = [s for s in shared_sizes if s <= prefill_max]
-            prefill_sizes += [t for t in decode_tokens if t > prefill_max]
+        elif trimmed_prefill_sizes is not None:
+            prefill_sizes = trimmed_prefill_sizes
         else:
             prefill_sizes = list(shared_sizes)
 
