@@ -544,7 +544,10 @@ def async_scheduler(scheduler_resources, tcp_members, monkeypatch):
 
             def remote_ready():
                 snapshot = resolver.snapshot()
-                return snapshot is not None and snapshot.replica.query(keys).all()
+                return (
+                    snapshot is not None
+                    and snapshot.instances[0].replica.query(keys).all()
+                )
 
             wait_until(remote_ready)
             scheduler.add_request(request)

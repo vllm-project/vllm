@@ -24,6 +24,7 @@ class Replica {
     Frame frame{};
     size_t sent = 0, header = 0, body = 0;
     bool has_snapshot = false;
+    size_t entries = 0;
     std::vector<Event> events;
     Clock::time_point retry{}, progress = Clock::now();
   };
@@ -38,35 +39,38 @@ class Replica {
   std::atomic<bool> stop_{false};
   std::thread thread_;
 
-  void set(uint64_t key, size_t peer, bool present) {
+  bool set(uint64_t key, size_t peer, bool present) {
     auto& shard = shards_[mix(key) % shards_.size()];
     std::unique_lock<std::shared_mutex> lock(shard.mutex);
     if (peers_.size() <= 64) {
       auto* owners = shard.bitmap.find(key);
       uint64_t bit = uint64_t{1} << peer;
+      if ((owners && (*owners & bit)) == present) return false;
       if (present) {
         if (owners)
           *owners |= bit;
         else
           shard.bitmap.insert(key, bit);
-      } else if (owners) {
+      } else {
         *owners &= ~bit;
         if (!*owners) shard.bitmap.erase(key);
       }
-      return;
+      return true;
     }
     auto* owners = shard.table.find(key);
-    if (!owners && present) {
-      shard.table.insert(key, {peer});
-      return;
+    if (!owners) {
+      if (present) shard.table.insert(key, {peer});
+      return present;
     }
-    if (!owners) return;
     auto found = std::find(owners->begin(), owners->end(), peer);
-    if (present && found == owners->end()) owners->push_back(peer);
-    if (!present && found != owners->end()) {
+    if ((found != owners->end()) == present) return false;
+    if (present) {
+      owners->push_back(peer);
+    } else {
       owners->erase(found);
       if (owners->empty()) shard.table.erase(key);
     }
+    return true;
   }
   void clear(size_t peer) {
     for (auto& shard : shards_) {
@@ -94,40 +98,54 @@ class Replica {
     auto& frame = peer.frame;
     if (frame.epoch != peer.epoch) {
       std::unique_lock<std::shared_mutex> lock(snapshot_mutex_);
-      clear(id);
+      ready_[id].store(false, std::memory_order_release);
+      peer.has_snapshot = false;
+      peer.sequence = 0;
+      if (peer.entries) clear(id);
+      peer.entries = 0;
       generations_[id].store(0, std::memory_order_release);
       windows_[id].store(0, std::memory_order_release);
-      ready_[id].store(false, std::memory_order_release);
       capacities_[id].store(0, std::memory_order_release);
       return false;
     }
-    if (!frame.snapshot &&
-        (!peer.has_snapshot || frame.seq != peer.sequence + peer.events.size()))
+    if (!frame.snapshot && (!peer.has_snapshot || frame.seq < peer.sequence ||
+                            frame.seq - peer.sequence != peer.events.size()))
       return false;
-    // The old same-epoch snapshot stays queryable until this replacement.
-    // Deltas only add or remove hints, so they update shards under the shared
-    // lock and never stall queries.
+    uint64_t seq = peer.sequence;
+    for (const auto& event : peer.events) {
+      if (frame.snapshot ? event.seq != frame.seq || event.present != 1
+                         : event.seq != ++seq || event.present > 1)
+        return false;
+    }
+    // Initial insertion only locks shards. Queries mask this peer until its
+    // first frame is complete; replacing a published base needs exclusion.
     std::unique_lock<std::shared_mutex> replace(snapshot_mutex_,
                                                 std::defer_lock);
     std::shared_lock<std::shared_mutex> update(snapshot_mutex_,
                                                std::defer_lock);
-    if (frame.snapshot) {
+    if (frame.snapshot && (peer.has_snapshot || peer.entries)) {
       replace.lock();
-      clear(id);
+      ready_[id].store(false, std::memory_order_release);
+      peer.has_snapshot = false;
+      if (peer.entries) clear(id);
+      peer.entries = 0;
     } else {
       update.lock();
     }
-    uint64_t seq = peer.sequence;
-    for (auto& event : peer.events) {
-      if (!frame.snapshot && event.seq != ++seq) return false;
-      set(event.key, id, event.present);
+    for (const auto& event : peer.events) {
+      if (set(event.key, id, event.present)) {
+        if (event.present)
+          ++peer.entries;
+        else
+          --peer.entries;
+      }
     }
     peer.sequence = frame.seq;
     peer.has_snapshot = true;
-    ready_[id].store(true, std::memory_order_release);
     capacities_[id].store(frame.capacity, std::memory_order_release);
     windows_[id].store(frame.window, std::memory_order_release);
     generations_[id].store(frame.generation, std::memory_order_release);
+    ready_[id].store(true, std::memory_order_release);
     return true;
   }
   void disconnect(Peer& peer) {
@@ -135,6 +153,8 @@ class Replica {
     peer.fd = -1;
     peer.retry = Clock::now() + std::chrono::milliseconds(50);
     peer.sent = peer.header = peer.body = 0;
+    peer.request.reader = peer.has_snapshot;
+    peer.request.seq = peer.has_snapshot ? peer.sequence : 0;
     peer.events.clear();
   }
   bool receive(Peer& peer, size_t id) {
@@ -271,12 +291,17 @@ class Replica {
   void query(const uint64_t* keys, size_t n, uint8_t* out) {
     std::shared_lock<std::shared_mutex> snapshot(snapshot_mutex_);
     std::fill(out, out + n * peers_.size(), 0);
+    uint64_t ready = 0;
+    if (peers_.size() <= 64)
+      for (size_t peer = 0; peer < peers_.size(); ++peer)
+        if (ready_[peer].load(std::memory_order_acquire))
+          ready |= uint64_t{1} << peer;
     for (size_t i = 0; i < n; ++i) {
       auto& shard = shards_[mix(keys[i]) % shards_.size()];
       std::shared_lock<std::shared_mutex> lock(shard.mutex);
       if (peers_.size() <= 64) {
         auto* owners = shard.bitmap.find(keys[i]);
-        uint64_t bits = owners ? *owners : 0;
+        uint64_t bits = owners ? *owners & ready : 0;
         while (bits) {
           auto peer = __builtin_ctzll(bits);
           out[i * peers_.size() + peer] = 1;
@@ -286,7 +311,9 @@ class Replica {
       }
       auto* owners = shard.table.find(keys[i]);
       if (owners)
-        for (auto peer : *owners) out[i * peers_.size() + peer] = 1;
+        for (auto peer : *owners)
+          if (ready_[peer].load(std::memory_order_acquire))
+            out[i * peers_.size() + peer] = 1;
     }
   }
   bool try_query_any(const uint64_t* keys, size_t n, uint8_t* out) {

@@ -1383,8 +1383,8 @@ def test_members_snapshot_hello_authentication_and_tcp_subscription(tcp_members)
         snapshot = resolver.snapshot()
         assert snapshot is not None
         assert snapshot.members == (a, b)
-        wait_until(lambda: snapshot.replica.query([key])[0, 0])
-        assert not snapshot.replica.query([key])[0, 1]
+        wait_until(lambda: snapshot.instances[0].replica.query([key])[0, 0])
+        assert not snapshot.instances[0].replica.query([key])[0, 1]
         assert (
             msgspec.json.decode(description(a.endpoint, a.epoch, credential=auth))[
                 "epoch"
@@ -2151,7 +2151,7 @@ def control_header(op, epoch, reader=0, sequence=0, n=0, credential=b"", magic=N
 
     return struct.pack(
         "<6Q32s",
-        0x4C314F574E455232 if magic is None else magic,
+        0x4C314F574E455233 if magic is None else magic,
         op,
         epoch,
         reader,
@@ -2282,14 +2282,14 @@ def test_native_replica_rejects_frame_above_peer_bound(snapshot):
         while len(request) < 80:
             request.extend(peer.recv(80 - len(request)))
         if not snapshot:
-            peer.sendall(struct.pack("<8Q", 0x4C31535542534336, 37, 0, 0, 1, 1, 10, 64))
+            peer.sendall(struct.pack("<8Q", 0x4C31535542534337, 37, 0, 0, 1, 1, 10, 64))
             wait_until(lambda: replica.generation(0) == 1)
         # One above the advertised key cap, or one above the native delta bound
         # (kMaxDeltaEvents); the replica rejects at the header, before the events.
         n = 129 if snapshot else (1 << 20) + 1
         frame = struct.pack(
             "<8Q",
-            0x4C31535542534336,
+            0x4C31535542534337,
             37,
             0 if snapshot else n,
             n,
@@ -2314,7 +2314,7 @@ def test_native_replica_rejects_frame_above_peer_bound(snapshot):
         while len(request) < 80:
             request.extend(peer.recv(80 - len(request)))
         peer.sendall(
-            struct.pack("<8Q", 0x4C31535542534336, 37, 0, 128, 1, 3, 10, 64)
+            struct.pack("<8Q", 0x4C31535542534337, 37, 0, 128, 1, 3, 10, 64)
             + struct.pack("<3Q", 0, short_key, 1) * 128
         )
         wait_until(lambda: replica.generation(0) == 3)
@@ -2353,6 +2353,36 @@ def native_allocation_probe(tmp_path_factory):
         'extern "C" size_t largest_allocation() { return largest.load(); }\n'
         'extern "C" void fail_connection(int mode) { failure.store(mode); }\n'
     )
+    with probe.open("a") as f:
+        f.write(
+            """
+#include <thread>
+
+static std::atomic<int> scan_permits{-1}, scan_timeout{-1};
+
+extern "C" void snapshot_poll_step(int permits) {
+  scan_timeout.store(-1);
+  scan_permits.store(permits);
+}
+extern "C" int snapshot_poll_timeout() { return scan_timeout.load(); }
+extern "C" int __real_poll(pollfd*, nfds_t, int);
+extern "C" int __wrap_poll(pollfd* fds, nfds_t n, int timeout) {
+  auto result = __real_poll(fds, n, timeout);
+  if (scan_permits.load() < 0 || n != 2 || fds[1].events ||
+      fds[1].revents) return result;
+  sockaddr_un addr{};
+  socklen_t length = sizeof(addr);
+  if (getsockname(fds[0].fd, reinterpret_cast<sockaddr*>(&addr), &length) ||
+      addr.sun_family != AF_UNIX || length < offsetof(sockaddr_un, sun_path) + 5 ||
+      memcmp(reinterpret_cast<char*>(&addr) + length - 4, ".sub", 4))
+    return result;
+  scan_timeout.store(timeout);
+  while (scan_permits.load() == 0) std::this_thread::yield();
+  if (scan_permits.load() > 0) scan_permits.fetch_sub(1);
+  return result;
+}
+"""
+        )
     target = directory / "probe.so"
     source = Path(native.__file__).with_suffix("") / "owner.cpp"
     subprocess.run(
@@ -2363,7 +2393,8 @@ def native_allocation_probe(tmp_path_factory):
             "-fPIC",
             "-pthread",
             "-O1",
-            "-Wl,-Bsymbolic",
+            "-U_FORTIFY_SOURCE",
+            "-Wl,-Bsymbolic,--wrap=poll",
             "-I",
             str(source.parent),
             str(source),
@@ -2385,6 +2416,9 @@ def native_allocation_probe(tmp_path_factory):
         function = getattr(lib, name)
         function.argtypes = getattr(native.library(), name).argtypes
         function.restype = ctypes.c_int64
+    lib.snapshot_poll_step.argtypes = [ctypes.c_int]
+    lib.snapshot_poll_step.restype = None
+    lib.snapshot_poll_timeout.restype = ctypes.c_int
     lib.largest_allocation.restype = ctypes.c_size_t
     lib.l1_owner_error.restype = ctypes.c_char_p
     return lib
@@ -2718,3 +2752,244 @@ int main() {
         check=True,
     )
     subprocess.run([str(binary)], check=True)
+
+
+@pytest.fixture
+def snapshot_poll_probe(native_allocation_probe, monkeypatch):
+    """Observe native poll and pause at chunk boundaries to interleave updates."""
+    import ctypes
+
+    lib = native_allocation_probe
+    real = native.library()
+    for name in ("publish", "retire", "absorb", "deferred_rows"):
+        function = getattr(lib, f"l1_owner_{name}")
+        function.argtypes = getattr(real, f"l1_owner_{name}").argtypes
+        function.restype = ctypes.c_int64
+    lib.l1_owner_stat_schema.restype = ctypes.c_char_p
+    monkeypatch.setattr(native, "library", lambda: lib)
+    return lib
+
+
+def test_resume_at_sequence_zero_reports_unchanged_metadata():
+    import struct
+
+    with ExitStack() as stack:
+        owner = NativeOwner(f"resume-metadata/{uuid4().hex}", 37, 4, protected_cap=0)
+        stack.callback(owner.close)
+        sock = stack.enter_context(control_socket(owner.endpoint + ".sub"))
+        sock.sendall(control_header(10, owner.epoch, reader=1, sequence=0))
+        stream = stack.enter_context(sock.makefile("rb"))
+        assert struct.unpack("<8Q", stream.read(64))[1:] == (37, 0, 0, 0, 0, 0, 0)
+
+
+def test_subscription_resumes_and_shares_reconciled_snapshot_after_gap(
+    snapshot_poll_probe,
+):
+    import struct
+
+    count = 65536
+    with ExitStack() as stack:
+        owner = NativeOwner(
+            f"resume/{uuid4().hex}", 37, count + 4, window=10, log_capacity=16
+        )
+        stack.callback(owner.close)
+        stack.callback(snapshot_poll_probe.snapshot_poll_step, -1)
+
+        def stats():
+            owner.absorb()
+            return owner.absorb_stats()
+
+        def connect(sequence=None):
+            sock = stack.enter_context(control_socket(owner.endpoint + ".sub"))
+            sock.sendall(
+                control_header(
+                    10,
+                    owner.epoch,
+                    reader=int(sequence is not None),
+                    sequence=sequence or 0,
+                )
+            )
+            return sock, stack.enter_context(sock.makefile("rb"))
+
+        def frame(stream):
+            magic, epoch, seq, n, snapshot, *_ = struct.unpack("<8Q", stream.read(64))
+            assert magic == 0x4C31535542534337 and epoch == owner.epoch
+            return seq, snapshot, list(struct.iter_unpack("<3Q", stream.read(n * 24)))
+
+        fresh_sock, fresh = connect()
+        assert frame(fresh) == (0, 1, [])
+        fresh.close()
+        fresh_sock.close()
+        key = lambda value: struct.pack("<4Q", value, 0, 0, 0)
+        owner.publish([key(1)], [1])
+        resume_sock, resumed = connect(0)
+        assert frame(resumed) == (1, 0, [(1, 1, 1)])
+        resumed.close()
+        resume_sock.close()
+        assert stats()["owner_snapshot_builds"] == 1
+
+        owner.publish([key(i) for i in range(2, count + 1)], list(range(2, count + 1)))
+        # Both readers' previous bases are beyond retention. Change one key
+        # already scanned and add one below the scan cursor.
+        snapshot_poll_probe.snapshot_poll_step(0)
+        _, first = connect(1)
+        wait_until(lambda: snapshot_poll_probe.snapshot_poll_timeout() >= 0)
+        assert snapshot_poll_probe.snapshot_poll_timeout() == 0
+        assert stats()["owner_snapshot_scans"] == 2
+        owner.retire(1, withhold=False)
+        owner.publish([key(1)], [1])
+        owner.retire(1, withhold=False)
+        owner.publish([key(0)], [count + 1])
+        _, second = connect(0)
+        snapshot_poll_probe.snapshot_poll_step(-1)
+        seq, snapshot, payload = frame(first)
+        assert snapshot == 1 and seq == count + 4
+        assert payload == [(seq, i, 1) for i in (0, *range(2, count + 1))]
+        assert frame(second) == (seq, snapshot, payload)
+        assert stats()["owner_snapshot_builds"] == 2
+
+
+def test_replica_resumes_only_fully_applied_delta_frames():
+    import socket
+    import struct
+
+    endpoint = f"delta/{uuid4().hex}"
+    key = peer_key(b"first key in invalid delta")
+    short = int.from_bytes(key[:8], "little")
+    with ExitStack() as stack:
+        listener = stack.enter_context(
+            socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        )
+        listener.settimeout(3)
+        listener.bind("\0" + endpoint + ".sub")
+        listener.listen()
+        replica = PlacementReplica([(endpoint, 37, 128)])
+        stack.callback(replica.close)
+
+        def accept():
+            connection = stack.enter_context(listener.accept()[0])
+            connection.settimeout(3)
+            stream = stack.enter_context(connection.makefile("rb"))
+            return connection, stream.read(80)
+
+        peer, request = accept()
+        assert request == control_header(10, 37)
+        assert replica.try_query_any([key]) is None
+        magic = 0x4C31535542534337
+        peer.sendall(struct.pack("<8Q", magic, 37, 0, 0, 1, 1, 10, 64))
+        wait_until(lambda: replica.try_query_any([key]) is not None)
+        # The first event is legal in isolation. A bad final event must leave
+        # the whole sequence-zero base available for resume.
+        peer.sendall(
+            struct.pack("<8Q", magic, 37, 2, 2, 0, 2, 10, 64)
+            + struct.pack("<6Q", 1, short, 1, 3, short, 0)
+        )
+        assert_control_closed(peer)
+        peer, request = accept()
+        assert request == control_header(10, 37, reader=1, sequence=0)
+        assert not replica.query([key]).any()
+        peer.sendall(
+            struct.pack("<8Q", magic, 37, 1, 1, 0, 3, 10, 64)
+            + struct.pack("<3Q", 1, short, 1)
+        )
+        wait_until(lambda: replica.query([key]).all())
+
+
+def test_resolver_keeps_unchanged_instance_subscribed(tcp_members):
+    import msgspec
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.registry import (
+        Domain,
+        Manifest,
+        Resolver,
+    )
+
+    create, _, _, auth, replace = tcp_members
+    first, old = create()
+    stable, member = create()
+    member = replace(member, instance_id="stable", restart_group="stable")
+    stable.describe(
+        msgspec.json.encode(member),
+        msgspec.json.encode(Manifest(1, "stable", (member,), 1)),
+    )
+    local = replace(old, instance_id="reader")
+    resolver = Resolver(
+        Domain(
+            instance_id="reader", seeds=(old.endpoint, member.endpoint), credential=auth
+        ),
+        local,
+    )
+    key = peer_key(b"unchanged placement")
+    stable.publish([key], [1])
+    try:
+        resolver.refresh()
+        before = resolver.snapshot()
+        assert before is not None and len(before.instances) == 2
+        stable_replica = before.instances[1].replica
+        wait_until(lambda: stable_replica.query([key]).all())
+        stable.absorb()
+        assert stable.absorb_stats()["owner_subscriptions"] == 1
+
+        first.close()
+        _, current = create(epoch=old.epoch + 1, endpoint=old.endpoint)
+        resolver.invalidate(old.endpoint)
+
+        def adopted():
+            resolver.refresh()
+            snapshot = resolver.snapshot()
+            return snapshot is not None and snapshot.version > before.version
+
+        wait_until(adopted)
+        after = resolver.snapshot()
+        assert after is not None and after.members == (current, member)
+        assert after.instances[0].replica is not before.instances[0].replica
+        assert after.instances[1].replica is stable_replica
+        resolver.acknowledge(after.version)
+        resolver.refresh()
+        assert stable_replica.query([key]).all()
+        stable.absorb()
+        assert stable.absorb_stats()["owner_subscriptions"] == 1
+        with pytest.raises(RuntimeError, match="closed"):
+            before.instances[0].replica.query([key])
+    finally:
+        resolver.close()
+
+
+def test_snapshot_retries_then_falls_back_when_scan_outlives_log(snapshot_poll_probe):
+    import struct
+
+    with ExitStack() as stack:
+        count = 65536
+        owner = NativeOwner(
+            f"snapshot-fallback/{uuid4().hex}",
+            37,
+            count + 1,
+            window=10,
+            log_capacity=1,
+        )
+        stack.callback(owner.close)
+        stack.callback(snapshot_poll_probe.snapshot_poll_step, -1)
+        keys = [struct.pack("<4Q", i, 0, 0, 0) for i in range(1, count + 1)]
+        owner.publish(keys, list(range(1, count + 1)))
+        client = stack.enter_context(control_socket(owner.endpoint + ".sub"))
+        snapshot_poll_probe.snapshot_poll_step(0)
+        client.sendall(control_header(10, owner.epoch))
+
+        def attempts():
+            owner.absorb()
+            return owner.absorb_stats()["owner_snapshot_scans"]
+
+        for index in range(2):
+            wait_until(lambda: snapshot_poll_probe.snapshot_poll_timeout() >= 0)
+            assert attempts() == index + 1
+            owner.retire(2 * index + 1, withhold=False)
+            owner.retire(2 * index + 2, withhold=False)
+            snapshot_poll_probe.snapshot_poll_step(1 if index == 0 else -1)
+        stream = stack.enter_context(client.makefile("rb"))
+        _, _, seq, n, snapshot, *_ = struct.unpack("<8Q", stream.read(64))
+        assert (seq, n, snapshot) == (count + 4, count - 4, 1)
+        assert list(struct.iter_unpack("<3Q", stream.read(n * 24))) == [
+            (seq, short, 1) for short in range(5, count + 1)
+        ]
+        assert attempts() == 2
+        assert owner.absorb_stats()["owner_snapshot_builds"] == 1

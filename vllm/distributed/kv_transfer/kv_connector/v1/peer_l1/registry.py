@@ -9,6 +9,7 @@ import os
 import queue
 import threading
 from dataclasses import dataclass, field
+from itertools import groupby
 from time import monotonic
 from typing import Any
 from urllib.parse import urlsplit
@@ -193,10 +194,16 @@ def compatible(local: PeerMemory, remote: PeerMemory) -> bool:
 
 
 @dataclass(frozen=True)
+class InstanceReplica:
+    members: tuple[PeerMemory, ...]
+    replica: PlacementReplica
+
+
+@dataclass(frozen=True)
 class RemoteSnapshot:
     version: int
     members: tuple[PeerMemory, ...]
-    replica: PlacementReplica
+    instances: tuple[InstanceReplica, ...]
 
 
 class Resolver:
@@ -359,24 +366,56 @@ class Resolver:
         with self._lock:
             current = self._snapshot
         if members != (() if current is None else current.members):
-            replica = PlacementReplica(
-                [
-                    (m.endpoint, m.epoch, m.num_blocks * max(1, len(m.geometry)))
-                    for m in members
-                ],
-                credential=self.domain.credential,
+            previous = (
+                {}
+                if current is None
+                else {part.members[0].instance_id: part for part in current.instances}
             )
+            instances = []
+            created = []
+            try:
+                for instance, group in groupby(members, key=lambda m: m.instance_id):
+                    group_members = tuple(group)
+                    part = previous.get(instance)
+                    if part is None or part.members != group_members:
+                        replica = PlacementReplica(
+                            [
+                                (
+                                    m.endpoint,
+                                    m.epoch,
+                                    m.num_blocks * max(1, len(m.geometry)),
+                                )
+                                for m in group_members
+                            ],
+                            credential=self.domain.credential,
+                        )
+                        created.append(replica)
+                        part = InstanceReplica(group_members, replica)
+                    instances.append(part)
+            except Exception:
+                for replica in created:
+                    replica.close()
+                raise
             with self._lock:
                 if current is not None:
                     self._retired.append(current)
                 self._snapshot = RemoteSnapshot(
-                    1 if current is None else current.version + 1, members, replica
+                    1 if current is None else current.version + 1,
+                    members,
+                    tuple(instances),
                 )
         with self._lock:
             retired = [s for s in self._retired if s.version not in self._claimed]
             self._retired = [s for s in self._retired if s.version in self._claimed]
-        for old in retired:
-            old.replica.close()
+            live = list(self._retired)
+            if self._snapshot is not None:
+                live.append(self._snapshot)
+        for replica in self._replicas(retired) - self._replicas(live):
+            replica.close()
+
+    @staticmethod
+    def _replicas(snapshots: list[RemoteSnapshot]) -> set[PlacementReplica]:
+        return {part.replica for snapshot in snapshots for part in snapshot.instances}
 
     def refresh(self) -> None:
         """Serialize discovery; may block on multiple RPCs and replica shutdown."""
@@ -393,45 +432,53 @@ class Resolver:
         self._stop.set()
         if self._thread.is_alive():
             self._thread.join()
-        for old in self._retired:
-            old.replica.close()
-        if self._snapshot is not None:
-            self._snapshot.replica.close()
+        with self._refresh_lock:
+            snapshots = self._retired.copy()
+            if self._snapshot is not None:
+                snapshots.append(self._snapshot)
+            for replica in self._replicas(snapshots):
+                replica.close()
 
 
 class CandidateReplicas:
-    """Present local and remote hints as one scheduler-thread peer index space."""
+    """Present local and per-instance hints in sorted scheduler peer order."""
 
     def __init__(
-        self, local: PlacementReplica, remote: PlacementReplica, local_count: int
+        self,
+        local: PlacementReplica,
+        local_count: int,
+        instances: tuple[InstanceReplica, ...],
     ):
-        self.local, self.remote, self.local_count = local, remote, local_count
+        parts = ((local, local_count),) + tuple(
+            (part.replica, len(part.members)) for part in instances
+        )
+        self._replicas = tuple(replica for replica, _ in parts)
+        self._peers = [
+            (replica, index) for replica, count in parts for index in range(count)
+        ]
 
     def generation(self, peer: int) -> int:
-        return (
-            self.local.generation(peer)
-            if peer < self.local_count
-            else self.remote.generation(peer - self.local_count)
-        )
+        replica, index = self._peers[peer]
+        return replica.generation(index)
 
     def window(self, peer: int) -> int:
-        return (
-            self.local.window(peer)
-            if peer < self.local_count
-            else self.remote.window(peer - self.local_count)
-        )
+        replica, index = self._peers[peer]
+        return replica.window(index)
 
     def query(self, keys: list[bytes]) -> np.ndarray:
-        return np.concatenate((self.local.query(keys), self.remote.query(keys)), axis=1)
-
-    def capacity(self, peer: int) -> int:
-        return (
-            self.local.capacity(peer)
-            if peer < self.local_count
-            else self.remote.capacity(peer - self.local_count)
+        return np.concatenate(
+            [replica.query(keys) for replica in self._replicas], axis=1
         )
 
+    def capacity(self, peer: int) -> int:
+        replica, index = self._peers[peer]
+        return replica.capacity(index)
+
     def try_query_any(self, keys: list[bytes]) -> np.ndarray | None:
-        local = self.local.try_query_any(keys)
-        remote = self.remote.try_query_any(keys)
-        return None if local is None or remote is None else local | remote
+        result = np.zeros(len(keys), dtype=np.uint8)
+        for replica in self._replicas:
+            hits = replica.try_query_any(keys)
+            if hits is None:
+                return None
+            result |= hits
+        return result

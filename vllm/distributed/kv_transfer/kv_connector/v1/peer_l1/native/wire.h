@@ -31,7 +31,7 @@ inline constexpr uint64_t kMaxAcquireKeys = 65536;
 inline constexpr uint64_t kMaxCleanupKeys = 64;
 inline constexpr uint64_t kMaxDescriptionWords = 65536;
 // A subscriber that falls further behind is dropped and resynchronized with a
-// full snapshot, which copies every key under the owner mutex. One large load
+// full snapshot. One large load
 // or eviction step can emit tens of thousands of events, so keep room for
 // bursts.
 inline constexpr uint64_t kMaxDeltaEvents = uint64_t{1} << 20;
@@ -55,8 +55,10 @@ enum Operation : uint64_t {
 // Caller/server-thread values, not shared objects. The magic versions the raw
 // host-endian ABI; Key is four uint64 words (a 32-byte hash or credential).
 struct Request {
-  uint64_t magic = 0x4c314f574e455232ULL;
+  uint64_t magic = 0x4c314f574e455233ULL;
   uint64_t op, epoch, reader, seq, n;
+  // Subscribe uses reader=1 for an applied base at (epoch, seq), or 0 when
+  // fresh.
   Key credential{};
 };
 // Server-owned until sent, then caller-owned; n counts int64 payload words.

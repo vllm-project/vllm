@@ -366,7 +366,7 @@ class PeerScheduler:
                 self._remote_channels[key] = channel
             self._channels.append(channel)
         self._replica = CandidateReplicas(
-            self._local_replica, snapshot.replica, self._local_count
+            self._local_replica, self._local_count, snapshot.instances
         )
         self._remote_version = snapshot.version
         self._resolver.acknowledge(snapshot.version)

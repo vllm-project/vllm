@@ -7,6 +7,7 @@
 #include <sys/eventfd.h>
 #include <algorithm>
 #include <deque>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <set>
@@ -19,7 +20,7 @@ struct Event {
 // Subscription-thread frame, populated from an owner-mutex snapshot.
 struct Frame {
   // The magic versions this host-endian subscription ABI.
-  uint64_t magic = 0x4c31535542534336ULL;
+  uint64_t magic = 0x4c31535542534337ULL;
   uint64_t epoch, seq, n, snapshot, generation, window, capacity;
 };
 
@@ -43,6 +44,9 @@ struct Frame {
   X(owner_deferred_reject_gate, "counter", "owner_rejections", "gate",        \
     "deferred")                                                               \
   X(owner_reserve, "internal", "", "", "")                                    \
+  X(owner_subscriptions, "internal", "", "", "")                              \
+  X(owner_snapshot_scans, "internal", "", "", "")                             \
+  X(owner_snapshot_builds, "internal", "", "", "")                            \
   X(owner_effective_window, "internal", "", "", "")                           \
   X(owner_protected_blocks, "gauge", "owner_protected_blocks", "", "")        \
   X(owner_protected_high_water, "gauge", "owner_protected_high_water", "", "")
@@ -304,36 +308,160 @@ class Owner {
 
   // Socket progress is confined to the subscription thread; owner data is
   // copied separately under mutex_ when preparing each frame.
+  using Payload = std::shared_ptr<const std::vector<Event>>;
+  using EventChunks = std::vector<std::shared_ptr<const EventChunk>>;
+  struct Snapshot {
+    uint64_t sequence = 0;
+    Payload payload;
+  };
+  struct SnapshotScan {
+    uint64_t start;
+    std::optional<uint64_t> last;
+    std::vector<Event> keys;
+  };
   struct Subscriber {
     Request request{};
+    Frame frame{};
+    Payload payload;
     size_t received = 0, sent = 0;
-    bool subscribed = false;
-    uint64_t sequence = 0;
-    uint64_t generation = 0;
-    uint64_t capacity = 0;
-    std::vector<char> buffer;
+    bool initialized = false, has_base = false, sending = false;
+    uint64_t sequence = 0, capacity = 0;
+    uint64_t generation = std::numeric_limits<uint64_t>::max();
     Clock::time_point progress = Clock::now();
   };
-  bool prepare(Subscriber& client) {
-    std::vector<Event> batch;
-    std::vector<std::shared_ptr<const EventChunk>> chunks;
-    Frame frame;
-    frame.epoch = epoch_;
-    frame.snapshot = !client.subscribed;
+  bool retains(uint64_t base) const {
+    return base <= sequence_ && sequence_ - base <= log_capacity_;
+  }
+  EventChunks chunks_after(uint64_t sequence) const {
+    if (sequence == sequence_) return {};
+    return {events_.begin() + (sequence / 64 - first_chunk_), events_.end()};
+  }
+  static const Event& event_at(const EventChunks& chunks, uint64_t after,
+                               uint64_t seq) {
+    return chunks[(seq - 1) / 64 - after / 64]->at((seq - 1) % 64);
+  }
+  Snapshot exact_snapshot() {
+    auto keys = std::make_shared<std::vector<Event>>();
+    keys->reserve(short_keys_.size());
+    for (const auto& item : short_keys_)
+      keys->push_back({sequence_, item.first, 1});
+    ++stats_[owner_snapshot_builds];
+    return {sequence_, std::move(keys)};
+  }
+  void scan_snapshot(Snapshot& snapshot, std::optional<SnapshotScan>& scan,
+                     unsigned& retries) {
+    constexpr size_t chunk_size = 2048;
+    if (scan && scan->keys.capacity() - scan->keys.size() < chunk_size)
+      scan->keys.reserve(2 * scan->keys.capacity());
+    EventChunks chunks;
+    uint64_t end;
     {
       std::lock_guard<std::mutex> lock(mutex_);
-      if (client.request.credential != credential_) return false;
-      if (!client.subscribed) {
-        for (auto [key, count] : short_keys_)
-          batch.push_back({sequence_, key, 1});
-      } else {
-        if (sequence_ - client.sequence > log_capacity_) return false;
-        if (client.sequence < sequence_) {
-          auto first = client.sequence / 64 - first_chunk_;
-          chunks.assign(events_.begin() + first, events_.end());
+      if (scan && !retains(scan->start)) {
+        scan.reset();
+        if (++retries == 2) {
+          snapshot = exact_snapshot();
+          retries = 0;
+          return;
         }
       }
+      if (!scan) {
+        scan.emplace(SnapshotScan{sequence_, std::nullopt, {}});
+        scan->keys.reserve(chunk_size);
+        ++stats_[owner_snapshot_scans];
+      }
+      auto it = scan->last ? short_keys_.upper_bound(*scan->last)
+                           : short_keys_.begin();
+      auto begin = scan->keys.size();
+      for (; it != short_keys_.end() && scan->keys.size() - begin < chunk_size;
+           ++it)
+        scan->keys.push_back({0, it->first, 1});
+      if (it != short_keys_.end()) {
+        scan->last = scan->keys.back().key;
+        return;
+      }
+      end = sequence_;
+      chunks = chunks_after(scan->start);
+    }
+    // Entries through end are immutable, even if their chunks rotate out.
+    // Reconcile the unlocked walk with the last assignment for each changed
+    // key.
+    auto keys = std::make_shared<std::vector<Event>>();
+    if (chunks.empty()) {
+      keys->swap(scan->keys);
+      for (auto& key : *keys) key.seq = end;
+    } else {
+      std::vector<Event> changes;
+      changes.reserve(end - scan->start);
+      for (auto seq = scan->start + 1; seq <= end; ++seq)
+        changes.push_back(event_at(chunks, scan->start, seq));
+      std::sort(changes.begin(), changes.end(),
+                [](const Event& a, const Event& b) {
+                  return a.key == b.key ? a.seq > b.seq : a.key < b.key;
+                });
+      changes.erase(std::unique(changes.begin(), changes.end(),
+                                [](const Event& a, const Event& b) {
+                                  return a.key == b.key;
+                                }),
+                    changes.end());
+      keys->reserve(scan->keys.size());
+      auto change = changes.begin();
+      for (const auto& item : scan->keys) {
+        while (change != changes.end() && change->key < item.key) {
+          if (change->present) keys->push_back({end, change->key, 1});
+          ++change;
+        }
+        if (change != changes.end() && change->key == item.key) {
+          if (change->present) keys->push_back({end, item.key, 1});
+          ++change;
+        } else {
+          keys->push_back({end, item.key, 1});
+        }
+      }
+      for (; change != changes.end(); ++change)
+        if (change->present) keys->push_back({end, change->key, 1});
+    }
+    keys->shrink_to_fit();
+    snapshot = {end, std::move(keys)};
+    scan.reset();
+    retries = 0;
+    std::lock_guard<std::mutex> lock(mutex_);
+    ++stats_[owner_snapshot_builds];
+  }
+  bool prepare(Subscriber& client, Snapshot& snapshot, bool& needs_snapshot) {
+    EventChunks chunks;
+    Payload payload;
+    Frame frame;
+    frame.epoch = epoch_;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (!client.initialized) {
+        if (client.request.credential != credential_) return false;
+        client.initialized = true;
+        ++stats_[owner_subscriptions];
+        if (client.request.reader && client.request.epoch == epoch_ &&
+            retains(client.request.seq)) {
+          client.has_base = true;
+          client.sequence = client.request.seq;
+        }
+      }
+      if (client.has_base && client.request.epoch != epoch_) return true;
+      if (snapshot.payload && !retains(snapshot.sequence)) snapshot = {};
       frame.seq = sequence_;
+      frame.snapshot = !client.has_base;
+      if (client.request.epoch == epoch_) {
+        if (!client.has_base) {
+          if (!snapshot.payload) {
+            needs_snapshot = true;
+            return true;
+          }
+          payload = snapshot.payload;
+          frame.seq = snapshot.sequence;
+        } else {
+          if (!retains(client.sequence)) return false;
+          chunks = chunks_after(client.sequence);
+        }
+      }
       frame.generation = generation_;
       frame.window = window_;
       frame.capacity =
@@ -343,45 +471,69 @@ class Owner {
                      : cap_)
               : 0;
     }
-    // References keep chunks alive across log rotation. Appends write only
-    // entries beyond frame.seq, so the selected entries are immutable.
     if (!chunks.empty()) {
-      batch.reserve(frame.seq - client.sequence);
-      auto first = client.sequence / 64;
+      auto batch = std::make_shared<std::vector<Event>>();
+      batch->reserve(frame.seq - client.sequence);
       for (auto seq = client.sequence + 1; seq <= frame.seq; ++seq)
-        batch.push_back(chunks[(seq - 1) / 64 - first]->at((seq - 1) % 64));
+        batch->push_back(event_at(chunks, client.sequence, seq));
+      payload = std::move(batch);
     }
-    if (client.subscribed && batch.empty() &&
-        client.generation == frame.generation &&
+    if (!frame.snapshot && !payload && client.generation == frame.generation &&
         client.capacity == frame.capacity)
       return true;
-    frame.n = batch.size();
+    frame.n = payload ? payload->size() : 0;
     client.sequence = frame.seq;
     client.generation = frame.generation;
     client.capacity = frame.capacity;
-    client.subscribed = true;
-    client.buffer.resize(sizeof(frame) + sizeof(Event) * batch.size());
-    memcpy(client.buffer.data(), &frame, sizeof(frame));
-    if (!batch.empty())
-      memcpy(client.buffer.data() + sizeof(frame), batch.data(),
-             sizeof(Event) * batch.size());
+    client.has_base = client.sending = true;
+    client.frame = frame;
+    client.payload = std::move(payload);
     client.sent = 0;
     client.progress = Clock::now();
     return true;
   }
+  bool send_frame(int fd, Subscriber& client) {
+    size_t budget = 256 * 1024;
+    auto total = sizeof(Frame) + client.frame.n * sizeof(Event);
+    while (client.sent < total && budget) {
+      bool header = client.sent < sizeof(Frame);
+      auto* bytes =
+          header ? reinterpret_cast<const char*>(&client.frame) + client.sent
+                 : reinterpret_cast<const char*>(client.payload->data()) +
+                       (client.sent - sizeof(Frame));
+      auto remaining = (header ? sizeof(Frame) : total) - client.sent;
+      auto n = send(fd, bytes, std::min(budget, remaining),
+                    MSG_NOSIGNAL | MSG_DONTWAIT);
+      if (n < 0 && (errno == EAGAIN || errno == EINTR)) break;
+      if (n <= 0) return false;
+      client.sent += n;
+      budget -= n;
+      client.progress = Clock::now();
+    }
+    if (client.sent == total) {
+      client.sending = false;
+      client.payload.reset();
+    }
+    return true;
+  }
   void subscriptions() noexcept {
     std::map<int, Subscriber> clients;
+    Snapshot snapshot;
+    std::optional<SnapshotScan> scan;
+    unsigned retries = 0;
     try {
       while (!stop_.load()) {
+        bool needs_snapshot = false;
         std::vector<pollfd> ready{{sub_fd_, POLLIN, 0}};
         for (auto& [fd, client] : clients)
           ready.push_back(
               {fd,
                static_cast<short>(client.received < sizeof(Request)
                                       ? POLLIN
-                                      : (client.buffer.empty() ? 0 : POLLOUT)),
+                                      : (client.sending ? POLLOUT : 0)),
                0});
-        poll(ready.data(), ready.size(), 2);
+        // Serve every socket between scan chunks without waiting for traffic.
+        poll(ready.data(), ready.size(), scan ? 0 : 2);
         if (ready[0].revents & POLLIN) {
           for (int i = 0; i < 16; ++i) {
             int fd = accept4(sub_fd_, nullptr, nullptr,
@@ -416,28 +568,16 @@ class Owner {
                 keep = false;
               if (client.received == sizeof(Request))
                 keep = client.request.magic == Request{}.magic &&
-                       client.request.op == Subscribe && !client.request.n;
+                       client.request.op == Subscribe && !client.request.n &&
+                       client.request.reader <= 1 &&
+                       (client.request.reader || !client.request.seq);
             }
             if (keep && client.received == sizeof(Request)) {
-              if (client.buffer.empty()) keep = prepare(client);
-              size_t budget = 256 * 1024;
-              while (keep && client.sent < client.buffer.size() && budget) {
-                auto n =
-                    send(fd, client.buffer.data() + client.sent,
-                         std::min(budget, client.buffer.size() - client.sent),
-                         MSG_NOSIGNAL | MSG_DONTWAIT);
-                if (n < 0 && (errno == EAGAIN || errno == EINTR)) break;
-                if (n <= 0) {
-                  keep = false;
-                  break;
-                }
-                client.sent += n;
-                budget -= n;
-                client.progress = Clock::now();
-              }
-              if (client.sent == client.buffer.size()) client.buffer.clear();
+              if (!client.sending)
+                keep = prepare(client, snapshot, needs_snapshot);
+              if (keep && client.sending) keep = send_frame(fd, client);
             }
-            if ((client.received < sizeof(Request) || !client.buffer.empty()) &&
+            if ((client.received < sizeof(Request) || client.sending) &&
                 Clock::now() - client.progress > kSubscriptionStall)
               keep = false;
           } catch (...) {
@@ -448,8 +588,15 @@ class Owner {
             clients.erase(fd);
           }
         }
+        if (needs_snapshot) {
+          // Return to the poll loop between chunks to serve existing
+          // subscribers.
+          scan_snapshot(snapshot, scan, retries);
+        } else {
+          scan.reset();
+          retries = 0;
+        }
       }
-      for (auto& [fd, client] : clients) close(fd);
     } catch (...) {
       subscription_error_.capture();
     }
