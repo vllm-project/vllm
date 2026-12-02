@@ -383,7 +383,6 @@ _LINEAR_BACKEND_KERNEL_MAP: dict[str, set[type[LinearKernel]]] = {
         TorchNvFp4LinearKernel,
     },
     "aiter": {
-        AiterHipbW4A16LinearKernel,
         AiterInt8ScaledMMLinearKernel,
         AiterFp8BlockScaledMMKernel,
         AiterPerTokenFp8ScaledMMLinearKernel,

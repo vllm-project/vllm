@@ -2451,7 +2451,6 @@ class rocm_aiter_ops:
     _FP8BMM_ENABLED = envs.VLLM_ROCM_USE_AITER_FP8BMM
     _FP4BMM_ENABLED = envs.VLLM_ROCM_USE_AITER_FP4BMM
     _LINEAR_HIPBMM_ENABLED = envs.VLLM_ROCM_USE_AITER_LINEAR_HIPBMM
-    _LINEAR_HIPB_W4A16_ENABLED = envs.VLLM_ROCM_USE_AITER_LINEAR_HIPB_W4A16
     # TODO: Consolidate under VLLM_ROCM_USE_AITER_ROPE
     _TRITON_ROTARY_EMBED = envs.VLLM_ROCM_USE_AITER_TRITON_ROPE
     _TRITON_SPARSE_MLA = envs.VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA
@@ -2487,7 +2486,6 @@ class rocm_aiter_ops:
         cls._FP8BMM_ENABLED = envs.VLLM_ROCM_USE_AITER_FP8BMM
         cls._FP4BMM_ENABLED = envs.VLLM_ROCM_USE_AITER_FP4BMM
         cls._LINEAR_HIPBMM_ENABLED = envs.VLLM_ROCM_USE_AITER_LINEAR_HIPBMM
-        cls._LINEAR_HIPB_W4A16_ENABLED = envs.VLLM_ROCM_USE_AITER_LINEAR_HIPB_W4A16
         cls._TRITON_ROTARY_EMBED = envs.VLLM_ROCM_USE_AITER_TRITON_ROPE
         cls._TRITON_SPARSE_MLA = envs.VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA
         cls._FLYDSL_SPARSE_MLA = envs.VLLM_ROCM_USE_AITER_FLYDSL_SPARSE_MLA
@@ -3944,15 +3942,10 @@ class rocm_aiter_ops:
 
     @classmethod
     def is_linear_hipb_w4a16_enabled(cls) -> bool:
-        """AITER's hipBLASLt W4A16 GEMM is enabled and installed. No arch
-        check: whether it has kernels for a layer on this GPU is
-        `hipb_w4a16_is_supported`'s question."""
-        return (
-            cls._AITER_ENABLED
-            and cls._LINEAR_ENABLED
-            and cls._LINEAR_HIPB_W4A16_ENABLED
-            and cls.has_hipb_w4a16()
-        )
+        """AITER's linear ops are enabled and the installed AITER has the
+        hipBLASLt W4A16 GEMM. Whether hipBLASLt has kernels for a layer on
+        this GPU is `hipb_w4a16_is_supported`'s question."""
+        return cls._AITER_ENABLED and cls._LINEAR_ENABLED and cls.has_hipb_w4a16()
 
     @staticmethod
     @functools.cache

@@ -43,11 +43,18 @@ from vllm.scalar_type import scalar_types  # noqa: E402
 device = "cuda"
 
 
+@pytest.fixture(autouse=True)
+def _forget_probe_error():
+    """A failed AITER query is remembered per process; tests start clean."""
+    AiterHipbW4A16LinearKernel._probe_error = None
+    yield
+    AiterHipbW4A16LinearKernel._probe_error = None
+
+
 @pytest.fixture
 def aiter_hipb_w4a16_enabled(monkeypatch):
     monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
     monkeypatch.setenv("VLLM_ROCM_USE_AITER_LINEAR", "1")
-    monkeypatch.setenv("VLLM_ROCM_USE_AITER_LINEAR_HIPB_W4A16", "1")
     rocm_aiter_ops.refresh_env_variables()
     yield
     monkeypatch.undo()
@@ -200,24 +207,22 @@ def test_scale_buffer_zero_point_layout(group_size):
 
 
 @pytest.mark.parametrize(
-    "use_aiter,use_linear,use_w4a16,prefill_dequant,why",
+    "use_aiter,use_linear,prefill_dequant,why",
     [
-        ("0", "1", "1", "disable", "VLLM_ROCM_USE_AITER=1"),
-        ("1", "0", "1", "disable", "VLLM_ROCM_USE_AITER_LINEAR=1"),
-        ("1", "1", "0", "disable", "VLLM_ROCM_USE_AITER_LINEAR_HIPB_W4A16=1"),
-        ("1", "1", "1", "enable", "rdna_hybrid_w4a16_prefill_dequant"),
+        ("0", "1", "disable", "VLLM_ROCM_USE_AITER=1"),
+        ("1", "0", "disable", "VLLM_ROCM_USE_AITER_LINEAR=1"),
+        ("1", "1", "enable", "rdna_hybrid_w4a16_prefill_dequant"),
     ],
 )
 def test_can_implement_declines(
-    use_aiter, use_linear, use_w4a16, prefill_dequant, why, monkeypatch
+    use_aiter, use_linear, prefill_dequant, why, monkeypatch
 ):
-    """The kernel steps aside when AITER, its linear ops or its W4A16 GEMM is
-    disabled, and when RDNAHybrid is asked to cache a dense prefill copy."""
+    """The kernel steps aside when AITER or its linear ops are disabled, and
+    when RDNAHybrid is asked to cache a dense prefill copy."""
     from vllm.config import KernelConfig, VllmConfig, set_current_vllm_config
 
     monkeypatch.setenv("VLLM_ROCM_USE_AITER", use_aiter)
     monkeypatch.setenv("VLLM_ROCM_USE_AITER_LINEAR", use_linear)
-    monkeypatch.setenv("VLLM_ROCM_USE_AITER_LINEAR_HIPB_W4A16", use_w4a16)
     rocm_aiter_ops.refresh_env_variables()
     vllm_config = VllmConfig(
         kernel_config=KernelConfig(rdna_hybrid_w4a16_prefill_dequant=prefill_dequant)
@@ -238,36 +243,56 @@ def test_can_implement_declines_when_aiter_raises(
     aiter_hipb_w4a16_enabled, monkeypatch
 ):
     """A failing AITER support query (e.g. its JIT build) declines the layer
-    instead of failing the model load."""
+    instead of failing the model load, and is not retried for later layers."""
+    if not _on_gfx115x():
+        pytest.skip("the query only runs on gfx115x")
+    calls = []
 
     def broken(*args, **kwargs):
+        calls.append(1)
         raise RuntimeError("JIT build failed")
 
     monkeypatch.setattr(rocm_aiter_ops, "hipb_w4a16_is_supported", broken)
+    for _ in range(3):
+        ok, reason = AiterHipbW4A16LinearKernel.can_implement(
+            _config(1024, 256, 128, False)
+        )
+        assert not ok
+        assert reason is not None and "JIT build failed" in reason
+    assert len(calls) == 1
+
+
+def test_can_implement_skips_aiter_off_gfx115x(aiter_hipb_w4a16_enabled, monkeypatch):
+    """Off gfx115x the layer is declined without asking AITER, which would
+    create its hipBLASLt extension (and workspace) for nothing."""
+    import vllm.model_executor.kernels.linear.mixed_precision.aiter_hipb_w4a16 as mod
+
+    def must_not_run(*args, **kwargs):
+        raise AssertionError("AITER was asked off gfx115x")
+
+    monkeypatch.setattr(mod, "_on_gfx115x", lambda: False)
+    monkeypatch.setattr(rocm_aiter_ops, "hipb_w4a16_is_supported", must_not_run)
     ok, reason = AiterHipbW4A16LinearKernel.can_implement(
         _config(1024, 256, 128, False)
     )
     assert not ok
-    assert reason is not None and "JIT build failed" in reason
+    assert reason is not None and "gfx1150/gfx1151" in reason
 
 
-def test_linear_backend_aiter_selects_kernel(monkeypatch):
-    """`--linear-backend aiter` picks this kernel without the AITER env flags."""
+def test_linear_backend_aiter_keeps_wna16_fallback(monkeypatch):
+    """`--linear-backend aiter` has no WNA16 kernel, so WNA16 layers keep the
+    automatic list: a layer this kernel cannot run still gets a kernel."""
     from vllm.config import KernelConfig, VllmConfig, set_current_vllm_config
     from vllm.model_executor.kernels.linear import choose_mp_linear_kernel
 
     monkeypatch.setenv("VLLM_ROCM_USE_AITER", "0")
     rocm_aiter_ops.refresh_env_variables()
-    config = _config(1024, 256, 128, False)
     try:
         with set_current_vllm_config(
             VllmConfig(kernel_config=KernelConfig(linear_backend="aiter"))
         ):
-            ok, why = AiterHipbW4A16LinearKernel.can_implement(config)
-            if not ok:
-                pytest.skip(why)
-            kernel = choose_mp_linear_kernel(config)
+            kernel = choose_mp_linear_kernel(_config(1024, 256, 128, False))
     finally:
         monkeypatch.undo()
         rocm_aiter_ops.refresh_env_variables()
-    assert kernel is AiterHipbW4A16LinearKernel
+    assert kernel is not AiterHipbW4A16LinearKernel

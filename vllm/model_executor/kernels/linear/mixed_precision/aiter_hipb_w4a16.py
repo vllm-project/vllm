@@ -32,8 +32,6 @@ from .MPLinearKernel import MPLinearKernel, MPLinearLayerConfig
 
 logger = init_logger(__name__)
 
-# Batch bound for kernel selection outside an engine (no current VllmConfig).
-_DEFAULT_MAX_BATCHED_TOKENS = 8192
 # Probe at least this far: encoder towers can exceed max_num_batched_tokens.
 _MIN_PROBE_M = 1 << 16
 
@@ -43,9 +41,7 @@ def _batch_buckets() -> tuple[int, ...]:
     accepted only when AITER has a kernel for every bucket it can meet."""
     vllm_config = get_current_vllm_config_or_none()
     max_tokens = (
-        vllm_config.scheduler_config.max_num_batched_tokens
-        if vllm_config is not None
-        else _DEFAULT_MAX_BATCHED_TOKENS
+        vllm_config.scheduler_config.max_num_batched_tokens if vllm_config else 0
     )
     last = 1 << (max(max_tokens, _MIN_PROBE_M) - 1).bit_length()
     return tuple(1 << i for i in range(last.bit_length()))
@@ -112,6 +108,9 @@ class AiterHipbW4A16LinearKernel(MPLinearKernel):
         scalar_types.uint4,  # asymmetric (zero_points)
     ]
     SUPPORTED_GROUP_SIZES = (32, 64, 128)
+    # The first failure of AITER's support query (e.g. its JIT build), so the
+    # remaining layers do not retry it.
+    _probe_error: str | None = None
 
     @classmethod
     def get_min_capability(cls) -> int:
@@ -122,23 +121,19 @@ class AiterHipbW4A16LinearKernel(MPLinearKernel):
     def can_implement(cls, c: MPLinearLayerConfig) -> tuple[bool, str | None]:
         if not current_platform.is_rocm():
             return False, "AiterHipbW4A16LinearKernel only targets ROCm"
-        from vllm.model_executor.kernels.linear import _get_linear_backend
-
-        # `--linear-backend aiter` asks for AITER kernels whatever the flags.
-        requested = _get_linear_backend(quantization="mixed_precision") == "aiter"
-        if not (
-            rocm_aiter_ops.is_linear_hipb_w4a16_enabled()
-            or (requested and rocm_aiter_ops.has_hipb_w4a16())
-        ):
+        if not rocm_aiter_ops.is_linear_hipb_w4a16_enabled():
             return (
                 False,
                 (
-                    "requires an AITER with aiter.hipb_w4a16_mm and either "
-                    "`--linear-backend aiter` or `VLLM_ROCM_USE_AITER=1`, "
-                    "`VLLM_ROCM_USE_AITER_LINEAR=1` and "
-                    "`VLLM_ROCM_USE_AITER_LINEAR_HIPB_W4A16=1`"
+                    "requires `VLLM_ROCM_USE_AITER=1`, `VLLM_ROCM_USE_AITER_LINEAR=1` "
+                    "and an AITER with aiter.hipb_w4a16_mm"
                 ),
             )
+        # hipBLASLt ships W4A16 kernels for gfx115x only. Asking AITER elsewhere
+        # would create its hipBLASLt extension (a 256 MiB workspace per GPU)
+        # for a query that can only say no.
+        if not _on_gfx115x():
+            return False, "hipBLASLt has W4A16 kernels for gfx1150/gfx1151 only"
         if c.weight_type not in cls.SUPPORTED_QUANT_TYPES:
             return (
                 False,
@@ -176,6 +171,8 @@ class AiterHipbW4A16LinearKernel(MPLinearKernel):
                     "RDNAHybridW4A16LinearKernel"
                 ),
             )
+        if cls._probe_error is not None:
+            return False, f"AITER's W4A16 support query failed: {cls._probe_error}"
         try:
             supported = rocm_aiter_ops.hipb_w4a16_is_supported(
                 c.act_type,
@@ -189,6 +186,7 @@ class AiterHipbW4A16LinearKernel(MPLinearKernel):
         except Exception as e:
             # A broken AITER install (JIT build, kernel table) must not stop
             # the layer from loading on the in-tree kernels.
+            cls._probe_error = str(e)
             logger.warning_once(
                 "AITER's W4A16 support query failed, using the next W4A16 kernel: %s",
                 e,
