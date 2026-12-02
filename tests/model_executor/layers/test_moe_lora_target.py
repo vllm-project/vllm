@@ -3,6 +3,7 @@
 
 import inspect
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -156,6 +157,42 @@ def test_dynamic_expert_target_respects_3d_mapping_contract():
             is_3d_moe_weight=True,
         )
         is True
+    )
+
+
+def test_shared_outer_targets_follow_the_stacked_mapping(monkeypatch):
+    from vllm.lora.utils import process_packed_modules_mapping
+    from vllm.model_executor.layers.fused_moe.layer import _is_moe_lora_target
+
+    monkeypatch.setattr("vllm.lora.utils.is_moe_model", lambda _model: True)
+    model = SimpleNamespace(packed_modules_mapping={}, is_3d_moe_weight=True)
+    mapping = process_packed_modules_mapping(model, enable_moe_shared_loras=True)
+    assert mapping["experts"] == ["experts.w1", "experts.w2", "experts.w3"]
+
+    def target(target_modules):
+        return LoRAConfig(
+            max_lora_rank=8,
+            target_modules=target_modules,
+            enable_moe_shared_loras=True,
+        )
+
+    assert (
+        _is_moe_lora_target(
+            target(["experts.w1"]),
+            _LAYER_NAME,
+            mapping,
+            is_3d_moe_weight=True,
+        )
+        is True
+    )
+    assert (
+        _is_moe_lora_target(
+            target(["experts.0.gate_proj"]),
+            _LAYER_NAME,
+            mapping,
+            is_3d_moe_weight=True,
+        )
+        is False
     )
 
 

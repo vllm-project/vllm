@@ -399,6 +399,13 @@ def get_adapter_absolute_path(lora_path: str) -> str:
     return local_snapshot_path
 
 
+SHARED_MOE_LORA_EXPERT_TARGETS = (
+    "experts.w1",
+    "experts.w2",
+    "experts.w3",
+)
+
+
 def has_dynamic_expert_target(target_modules: list[str] | None) -> bool:
     return any(
         target.startswith("experts.") or ".experts." in target
@@ -411,7 +418,7 @@ def uses_dynamic_expert_mapping(
     force_2d_moe: bool = False,
     enable_moe_shared_loras: bool = False,
 ) -> bool:
-    return enable_moe_shared_loras or force_2d_moe or not is_3d_moe_weight
+    return not enable_moe_shared_loras and (force_2d_moe or not is_3d_moe_weight)
 
 
 def process_packed_modules_mapping(
@@ -435,11 +442,7 @@ def process_packed_modules_mapping(
             # expert-projection (experts.w1/w2/w3) rather than a per-expert
             # tensor list, so the packed mapping references the three stack
             # names directly (drives expected_lora_modules and the packing).
-            packed_modules_mapping["experts"] = [
-                "experts.w1",
-                "experts.w2",
-                "experts.w3",
-            ]
+            packed_modules_mapping["experts"] = list(SHARED_MOE_LORA_EXPERT_TARGETS)
         elif uses_dynamic_expert_mapping(
             model.is_3d_moe_weight, force_2d_moe, enable_moe_shared_loras
         ):
