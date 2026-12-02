@@ -214,7 +214,8 @@ class Request:
 
         # True if this request is scheduled as a non-final prefill chunk.
         self.is_prefill_chunk = False
-        # Stamped on joining the running queue or starting an async KV load.
+        # Stamped on joining the running queue, or first deferring or starting
+        # an external KV load.
         self.admission_seq = 0
 
         # Block-aligned token position of a proven shared prefix worth pinning

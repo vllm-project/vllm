@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 import torch
 
-from tests.v1.kv_connector.unit.utils import MockKVConnectorMetadata
+from tests.v1.kv_connector.unit.utils import MockKVConfig, MockKVConnectorMetadata
 from vllm.config import (
     CacheConfig,
     ECTransferConfig,
@@ -6914,15 +6914,11 @@ def test_fcfs_mixed_blocked_types_remote_load_drains_first():
     scheduler._update_waiting_for_remote_kv.assert_called_once_with(req_remote)
 
 
-def _remote_load_then_local_request(
-    loaded_tokens: int, matched_tokens: int, local_tokens: int, budget: int
+def _loaded_and_local_requests(
+    loaded_tokens: int, local_tokens: int, kv_config: MockKVConfig, **kwargs
 ) -> tuple[Scheduler, Request, Request]:
-    """Start an async KV load for `loaded`, then admit `local` (no external KV)
-    while it is in flight, and complete the load."""
-    scheduler = create_scheduler(
-        max_num_batched_tokens=budget,
-        use_kv_connector=mock_kv(matched_tokens=matched_tokens, is_async=True),
-    )
+    """`loaded` gets external KV from the mock connector, `local` none."""
+    scheduler = create_scheduler(use_kv_connector=kv_config, **kwargs)
     connector = scheduler.connector
     assert connector is not None
     get_matched = connector.get_num_new_matched_tokens
@@ -6933,22 +6929,42 @@ def _remote_load_then_local_request(
     (local,) = create_requests(1, num_tokens=local_tokens, req_ids=["local"])
     scheduler.add_request(loaded)
     scheduler.add_request(local)
+    return scheduler, loaded, local
 
-    output = scheduler.schedule()
-    assert loaded.status == RequestStatus.WAITING_FOR_REMOTE_KVS
-    assert set(output.num_scheduled_tokens) == {"local"}
-    done = output.num_scheduled_tokens["local"] == local_tokens
+
+def _update_local(
+    scheduler: Scheduler, output: SchedulerOutput, sampled: bool, **kv_output
+) -> None:
     scheduler.update_from_output(
         output,
         ModelRunnerOutput(
             req_ids=["local"],
-            sampled_token_ids=[[0] if done else []],
+            sampled_token_ids=[[0] if sampled else []],
             logprobs=None,
             prompt_logprobs_dict={},
             pooler_output=[],
-            kv_connector_output=KVConnectorOutput(finished_recving={"loaded"}),
+            kv_connector_output=KVConnectorOutput(**kv_output),
         ),
     )
+
+
+def _remote_load_then_local_request(
+    loaded_tokens: int, matched_tokens: int, local_tokens: int, budget: int, **kwargs
+) -> tuple[Scheduler, Request, Request]:
+    """Start an async KV load for `loaded`, then admit `local` (no external KV)
+    while it is in flight, and complete the load."""
+    scheduler, loaded, local = _loaded_and_local_requests(
+        loaded_tokens,
+        local_tokens,
+        mock_kv(matched_tokens=matched_tokens, is_async=True),
+        max_num_batched_tokens=budget,
+        **kwargs,
+    )
+    output = scheduler.schedule()
+    assert loaded.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert set(output.num_scheduled_tokens) == {"local"}
+    done = output.num_scheduled_tokens["local"] == local_tokens
+    _update_local(scheduler, output, done, finished_recving={"loaded"})
     return scheduler, loaded, local
 
 
@@ -6982,19 +6998,69 @@ def test_unscheduled_kv_load_stays_waiting():
     assert list(scheduler.kv_holding_waiting) == [loaded]
     assert loaded.status == RequestStatus.WAITING
 
-    scheduler.update_from_output(
-        output,
-        ModelRunnerOutput(
-            req_ids=["local"],
-            sampled_token_ids=[[0]],
-            logprobs=None,
-            prompt_logprobs_dict={},
-            pooler_output=[],
-        ),
-    )
+    _update_local(scheduler, output, sampled=True)
     output = scheduler.schedule()
     assert output.num_scheduled_tokens == {"loaded": 32, "local": 1}
     assert [r.req_id for r in output.scheduled_new_reqs] == ["loaded"]
+    assert scheduler.running == [loaded, local]
+
+
+@pytest.mark.parametrize("aligned_tokens", [2, 3])
+def test_rejoining_kv_load_drops_padding_when_alignment_clips(aligned_tokens: int):
+    """Like a new request, a completed KV load whose padded spec decode span is
+    clipped by block alignment drops the padding rather than shortening it."""
+    scheduler, loaded, local = _remote_load_then_local_request(
+        loaded_tokens=64,
+        matched_tokens=64,
+        local_tokens=200,
+        budget=32,
+        num_speculative_tokens=3,
+    )
+    scheduler.need_mamba_block_aligned_split = True
+    original_split = scheduler._mamba_block_aligned_split
+
+    def align(request, num_new_tokens, *args):
+        if request is loaded:
+            return aligned_tokens
+        return original_split(request, num_new_tokens, *args)
+
+    scheduler._mamba_block_aligned_split = align  # type: ignore[method-assign]
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens["loaded"] == 1
+    assert "loaded" not in output.scheduled_spec_decode_tokens
+
+
+@pytest.mark.parametrize("retry", ["deferred_lookup", "failed_load"])
+def test_kv_load_keeps_first_admission_position(retry: str):
+    """A load started after a deferred lookup or a failed load keeps the
+    running-queue position it was first given, ahead of requests admitted
+    meanwhile."""
+    scheduler, loaded, local = _loaded_and_local_requests(
+        loaded_tokens=64,
+        local_tokens=32,
+        kv_config=mock_kv(
+            matched_tokens=64,
+            is_async=True,
+            num_defers_before_matching=int(retry == "deferred_lookup"),
+        ),
+    )
+    scheduler.recompute_kv_load_failures = True
+    output = scheduler.schedule()
+    assert set(output.num_scheduled_tokens) == {"local"}
+    if retry == "failed_load":
+        assert loaded.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+        failed = {"loaded"}
+        _update_local(
+            scheduler, output, True, finished_recving=failed, failed_recving=failed
+        )
+    else:
+        _update_local(scheduler, output, True)
+
+    output = scheduler.schedule()
+    assert loaded.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    _update_local(scheduler, output, True, finished_recving={"loaded"})
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {"loaded": 1, "local": 1}
     assert scheduler.running == [loaded, local]
 
 

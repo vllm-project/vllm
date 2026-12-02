@@ -955,6 +955,9 @@ class Scheduler(SchedulerInterface):
                 num_new_tokens = self._mamba_block_aligned_split(
                     request, num_new_tokens
                 )
+            if pad_spec_decode and num_new_tokens != 1 + self.num_spec_tokens:
+                num_new_tokens = 1
+                pad_spec_decode = False
 
             # Schedule encoder inputs.
             encoder_inputs_to_schedule = None
@@ -1306,6 +1309,8 @@ class Scheduler(SchedulerInterface):
                             # The request cannot be scheduled because
                             # the KVConnector couldn't determine
                             # the number of matched tokens.
+                            if not request.admission_seq:
+                                request.admission_seq = next(self._admission_seqs)
                             skip_request(request_queue)
                             continue
 
@@ -1711,7 +1716,9 @@ class Scheduler(SchedulerInterface):
                     # _update_waiting_for_remote_kv will then cache
                     # only the successfully loaded tokens.
                     request.num_computed_tokens = num_computed_tokens
-                    request.admission_seq = next(self._admission_seqs)
+                    # Keep the stamp from a deferred lookup or failed load.
+                    if not request.admission_seq:
+                        request.admission_seq = next(self._admission_seqs)
                     if self.aux_output_connector is not None:
                         self.aux_output_connector.request_loading(
                             request, num_computed_tokens
@@ -1960,6 +1967,7 @@ class Scheduler(SchedulerInterface):
         self._inflight_prefills.discard(request)
         request.status = RequestStatus.PREEMPTED
         request.num_computed_tokens = 0
+        request.admission_seq = 0
         if request.spec_token_ids:
             request.spec_token_ids = []
         # Async scheduling: mark all in-flight output as stale. Its tokens are
