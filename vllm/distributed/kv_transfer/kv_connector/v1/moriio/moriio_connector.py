@@ -677,10 +677,14 @@ class MoRIIOConnectorScheduler:
             )
         )
         if self._is_hma_required:
-            # MoRIIO handles sliding-window and mamba/KDA groups in READ mode, and
-            # circular-buffer groups only alongside mamba/KDA in READ mode. Other
-            # hybrid cache specs still fail closed.
-            allow_circular_buffer = self._has_mamba and self.mode == MoRIIOMode.READ
+            # MoRIIO handles sliding-window and mamba/KDA groups in READ mode.
+            # Circular-buffer groups are handled alongside mamba/KDA in READ
+            # mode, and without mamba/KDA in WRITE mode, which writes each
+            # ring's single block like an attention block. Other hybrid cache
+            # specs still fail closed.
+            allow_circular_buffer = (
+                self._has_mamba if self.mode == MoRIIOMode.READ else not self._has_mamba
+            )
             unsupported = [
                 g.manager_cls.__name__
                 for g in kv_cache_config.transfer_groups
