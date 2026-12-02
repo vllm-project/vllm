@@ -42,6 +42,14 @@ A new `init_weight_transfer_engine` call, such as one from a trainer that
 restarted without calling `shutdown_weight_transfer_engine`, first destroys the
 worker's previous communicator.
 
+That teardown is an `ncclCommAbort` bounded by `VLLM_NCCL_ABORT_TIMEOUT_S`
+(default 30 s), since the previous trainer may have died mid-transfer:
+`ncclCommDestroy` then never returns, and a new communicator cannot be created
+on the device while the old one's kernels are stuck. If the abort itself does
+not return in time, the process exits with code 75 so that its supervisor can
+replace it. An update that fails once its broadcasts have started aborts the
+group the same way on both sides, so the next init starts clean.
+
 ## Trainer Side
 
 ```python

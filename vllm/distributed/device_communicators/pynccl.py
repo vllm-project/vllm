@@ -4,6 +4,7 @@
 
 # ===================== import region =====================
 import contextlib
+import os
 import threading
 
 import torch
@@ -26,6 +27,9 @@ from vllm.logger import init_logger
 from vllm.utils.torch_utils import current_stream
 
 logger = init_logger(__name__)
+
+# Exit code of a process whose ncclCommAbort did not return (see abort()).
+NCCL_ABORT_WEDGED_EXIT_CODE = 75
 
 _warmup_tls = threading.local()
 
@@ -273,6 +277,61 @@ class PyNcclCommunicator:
             abort_thread.join(timeout=5.0)
             self.available = False
             self.disabled = True
+
+    def get_async_error(self) -> int | None:
+        """Return ncclCommGetAsyncError of this comm (0 = ncclSuccess), or None
+        if the comm is disabled. Local and non-blocking, so a caller can poll it while
+        a collective is in flight to detect a failed peer."""
+        if not self.available or self.disabled:
+            return None
+        return self.nccl.ncclCommGetAsyncError(self.comm)
+
+    def abort(self, timeout: float | None = None, exit_on_timeout: bool = True) -> bool:
+        """Bounded abort for fault tolerance: free this communicator (and its
+        per-stream ones) without the peers, e.g. after a peer died mid-transfer.
+
+        ncclCommAbort runs on a daemon thread. If it has not returned within
+        `timeout` seconds (default VLLM_NCCL_ABORT_TIMEOUT_S) the process is
+        wedged on a collective that can never complete and is unsafe to reuse:
+        with `exit_on_timeout` it exits with NCCL_ABORT_WEDGED_EXIT_CODE so a
+        supervisor can replace it; otherwise this returns False. Returns True
+        if every abort returned in time. The communicator is unusable after
+        this either way; build a new one to continue.
+        """
+        if not self.available or self.disabled:
+            return True
+        if timeout is None:
+            timeout = envs.VLLM_NCCL_ABORT_TIMEOUT_S
+        comms = [sc.comm for sc in self._stream_comms.values() if not sc.disabled]
+        comms.append(self.comm)
+        for sc in self._stream_comms.values():
+            sc.available, sc.disabled = False, True
+        self.available, self.disabled = False, True
+        # Thread holds no reference to self (see destroy()).
+        nccl, device_index = self.nccl, self.device.index
+        done = threading.Event()
+
+        def _abort():
+            try:
+                with torch.accelerator.device_index(device_index):
+                    for comm in comms:
+                        nccl.ncclCommAbort(comm)
+            except Exception:
+                logger.exception("ncclCommAbort failed")
+            finally:
+                done.set()
+
+        threading.Thread(target=_abort, daemon=True).start()
+        if done.wait(timeout):
+            return True
+        logger.error(
+            "ncclCommAbort did not return within %.1f s; this process is wedged "
+            "on a collective that cannot complete.",
+            timeout,
+        )
+        if exit_on_timeout:
+            os._exit(NCCL_ABORT_WEDGED_EXIT_CODE)
+        return False
 
     def bind_stream(self, stream: torch.cuda.Stream) -> None:
         """Give the collectives issued on `stream` their own communicator, so

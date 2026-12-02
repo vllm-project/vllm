@@ -143,6 +143,7 @@ if TYPE_CHECKING:
     VLLM_ENABLE_FLA_PACKED_RECURRENT_DECODE: bool = True
     VLLM_GDN_DECODE_KERNEL: Literal["cuda", "triton"] = "cuda"
     VLLM_DISABLE_PYNCCL: bool = False
+    VLLM_NCCL_ABORT_TIMEOUT_S: float = 30.0
     VLLM_USE_OINK_OPS: bool = False
     VLLM_MXFP4_EMULATION_DEQUANT_AT_LOAD: bool = False
     VLLM_MXFP8_EMULATION_DEQUANT_AT_LOAD: bool = True
@@ -1321,6 +1322,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Disable pynccl (using torch.distributed instead)
     "VLLM_DISABLE_PYNCCL": lambda: (
         os.getenv("VLLM_DISABLE_PYNCCL", "False").lower() in ("true", "1")
+    ),
+    # Seconds PyNcclCommunicator.abort() waits for ncclCommAbort before
+    # treating the process as wedged (see abort's exit_on_timeout).
+    "VLLM_NCCL_ABORT_TIMEOUT_S": lambda: float(
+        os.getenv("VLLM_NCCL_ABORT_TIMEOUT_S", "30")
     ),
     # Optional: enable external Oink custom ops (e.g., Blackwell RMSNorm).
     # Disabled by default.
