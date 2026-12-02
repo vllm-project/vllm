@@ -2344,6 +2344,33 @@ def _remote_prefill_request(request_id: int, block_size: int):
 
 
 @pytest.mark.parametrize("kv_lease_duration", [None, 30])
+def test_unstarted_remote_prefill_queues_one_empty_handoff(kv_lease_duration):
+    scheduler, block_size = _lease_decode_scheduler(kv_lease_duration)
+    request = _remote_prefill_request(1, block_size)
+    original_prompt = list(request.prompt_token_ids)
+    scheduler.add_request(request)
+    scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
+
+    metadata = scheduler.schedule().kv_connector_metadata
+    assert metadata.reqs_to_recv == {
+        "my-engine-id": {
+            request.request_id: PullReqMeta(
+                d_req_id=request.request_id,
+                local_block_ids=[],
+                remote_engine_id="my-engine-id",
+                remote_bootstrap_addr="http://prefill:8998",
+                transfer_id="xfer-1",
+            )
+        }
+    }
+    assert not metadata.lease_heartbeats
+    assert request.prompt_token_ids == original_prompt
+    connector = scheduler.get_kv_connector()
+    assert connector.request_finished_all_groups(request, ([],)) == (False, None)
+    assert not scheduler.schedule().kv_connector_metadata.reqs_to_recv
+
+
+@pytest.mark.parametrize("kv_lease_duration", [None, 30])
 def test_decode_lease_renewal_is_opt_in_and_throttled(kv_lease_duration):
     scheduler, block_size = _lease_decode_scheduler(kv_lease_duration)
     scheduler.add_request(_remote_prefill_request(1, block_size))

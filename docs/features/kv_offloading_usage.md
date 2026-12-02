@@ -143,6 +143,10 @@ This policy disables synchronous loads, including a configured
 same step. Device errors that leave memory ownership unknown still propagate;
 the policy does not promise recovery from a lost device or a hung backend.
 
+If an I/O wait fails before completion can be established, shutdown propagates
+the error and retains its completion handles and backend resources. A later
+completion permits cleanup but does not change the failed job into a success.
+
 Set `"store_failure_policy": "preserve"` in `kv_connector_extra_config` to keep
 the previous behavior. Explicit configuration takes precedence over
 `VLLM_KV_CONNECTOR_GRACEFUL_DEGRADE`; otherwise `0` or `false` selects `preserve`,

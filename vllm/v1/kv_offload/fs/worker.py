@@ -157,20 +157,18 @@ class FSOffloadingWorker(OffloadingWorker):
                     try:
                         c.result()
                     except Exception:
+                        t.failed = True
                         if not c.done():
                             raise
-                        t.failed = True
                         logger.exception("I/O failed for job %d while waiting", job_id)
 
     def shutdown(self) -> None:
+        self.wait(set(self._transfers))
+        self._transfers.clear()
         try:
-            self.wait(set(self._transfers))
+            self.shutdown_dispatch()
         finally:
-            self._transfers.clear()
-            try:
-                self.shutdown_dispatch()
-            finally:
-                self.shutdown_backend()
+            self.shutdown_backend()
 
     def _submit_io(
         self,

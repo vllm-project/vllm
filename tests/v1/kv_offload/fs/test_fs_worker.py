@@ -138,8 +138,18 @@ def _submit_store_with_completions(monkeypatch, completions):
     monkeypatch.setattr(torch, "Event", lambda: MagicMock(record=MagicMock()))
 
     class CompletionFSWorker(RecordingFSWorker):
+        def __init__(self, blocks_per_file):
+            super().__init__(blocks_per_file)
+            self.closed_resources = []
+
         def submit_io(self, file_ops, is_store, ready_event):
             return completions
+
+        def shutdown_dispatch(self):
+            self.closed_resources.append("dispatch")
+
+        def shutdown_backend(self):
+            self.closed_resources.append("backend")
 
     worker = CompletionFSWorker(blocks_per_file=1)
     device_ptrs = _make_device_ptrs(2, 1, 64, (0,))
@@ -204,17 +214,33 @@ def test_wait_remembers_failure_after_completion_consumes_error(monkeypatch):
     worker.shutdown()
 
 
-def test_wait_does_not_swallow_error_without_io_completion(monkeypatch):
+@pytest.mark.parametrize("shutdown", [False, True], ids=["wait", "shutdown"])
+def test_wait_does_not_swallow_error_without_io_completion(monkeypatch, shutdown):
     """A device error that leaves I/O unsettled must preserve the source fence."""
 
     class UnsettledIO:
+        def __init__(self):
+            self.completed = False
+
         def done(self):
-            return False
+            return self.completed
 
         def result(self, timeout=None):
-            raise RuntimeError("cannot prove I/O completed")
+            if not self.completed:
+                raise RuntimeError("cannot prove I/O completed")
 
-    worker = _submit_store_with_completions(monkeypatch, [UnsettledIO()])
+    completion = UnsettledIO()
+    worker = _submit_store_with_completions(monkeypatch, [completion])
     with pytest.raises(RuntimeError, match="cannot prove I/O completed"):
-        worker.wait({7})
+        if shutdown:
+            worker.shutdown()
+        else:
+            worker.wait({7})
     assert worker.get_finished() == []
+    assert worker.closed_resources == []
+
+    completion.completed = True
+    results = worker.get_finished()
+    assert [(result.job_id, result.success) for result in results] == [(7, False)]
+    worker.shutdown()
+    assert worker.closed_resources == ["dispatch", "backend"]
