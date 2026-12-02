@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Ergo checkpoint loading and expert weight preparation."""
 
+import importlib
 from types import SimpleNamespace
 
 import pytest
@@ -28,8 +29,13 @@ from vllm.model_executor.layers.quantization.utils.marlin_utils_fp4 import (
     prepare_moe_mxfp4_layer_for_marlin,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
-from vllm.models.ergo.nvidia.model import ErgoForCausalLM
-from vllm.models.ergo.nvidia.moe import non_expert_linear_quant_config
+from vllm.models.ergo import ErgoForCausalLM
+from vllm.platforms import current_platform
+
+# The platform's own Ergo implementation.
+non_expert_linear_quant_config = importlib.import_module(
+    f"vllm.models.ergo.{'amd' if current_platform.is_rocm() else 'nvidia'}.moe"
+).non_expert_linear_quant_config
 
 HIDDEN, HEADS, KV_HEADS, HEAD_DIM = 128, 4, 2, 32
 # `(physical expert, local slot, logical expert)` of this rank's experts.
@@ -184,7 +190,7 @@ def test_marlin_emulates_mxfp8_activations_from_the_qat_key(
     assert marlin.emulate_mxfp8_activations is (qat_activation_key is not None)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA for Marlin")
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA for Marlin")
 def test_prepare_moe_mxfp4_layer_for_marlin_non_gated() -> None:
     """A non-gated (ReLU²) w13 of `inter` rows repacks without halving them."""
     num_experts, hidden, inter = 2, 256, 128

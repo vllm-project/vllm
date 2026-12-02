@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Ergo's Triton ops against torch references of the same math."""
 
+import importlib
+
 import pytest
 import torch
 
@@ -10,10 +12,15 @@ from vllm.model_executor.layers.fused_moe.moe_output import (
     route_major_moe_output,
 )
 from vllm.model_executor.layers.rotary_embedding import RotaryEmbedding
-from vllm.models.ergo.nvidia.ops.attention import qk_norm_rope
-from vllm.models.ergo.nvidia.ops.moe import expert_rmsnorm_weighted_sum
-from vllm.models.ergo.nvidia.ops.norm import residual_norm
 from vllm.platforms import current_platform
+
+# The ops of the platform's own Ergo implementation.
+_OPS = f"vllm.models.ergo.{'amd' if current_platform.is_rocm() else 'nvidia'}.ops"
+qk_norm_rope = importlib.import_module(f"{_OPS}.attention").qk_norm_rope
+expert_rmsnorm_weighted_sum = importlib.import_module(
+    f"{_OPS}.moe"
+).expert_rmsnorm_weighted_sum
+residual_norm = importlib.import_module(f"{_OPS}.norm").residual_norm
 
 pytestmark = pytest.mark.skipif(
     not current_platform.is_cuda_alike(), reason="Triton kernel needs a GPU"

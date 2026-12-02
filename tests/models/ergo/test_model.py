@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Ergo through `LLM` on a tiny random checkpoint in the released layout (one
-tensor per file, experts as `[first:end]` slabs), against a plain torch forward
-of the same weights."""
+tensor per file, BF16 experts as `[first:end]` slabs, MXFP4 experts whole),
+against a plain torch forward of the same weights."""
 
 import json
 from pathlib import Path
@@ -14,11 +14,23 @@ from safetensors.torch import save_file
 
 from vllm import SamplingParams
 from vllm.inputs import TokensPrompt
+from vllm.model_executor.layers.quantization.utils.mxfp4_utils import (
+    dequantize_mxfp4_e8m0,
+)
+from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+    mxfp8_e4m3_quant_dequant,
+)
 from vllm.platforms import current_platform
 
 pytestmark = pytest.mark.skipif(
     not current_platform.is_cuda_alike(), reason="Ergo needs a GPU"
 )
+
+ROCM_GFX942 = False
+if current_platform.is_rocm():
+    from vllm.platforms.rocm import on_gfx942
+
+    ROCM_GFX942 = on_gfx942()
 
 CONFIG = {
     "architectures": ["ErgoForCausalLM"],
@@ -123,7 +135,11 @@ def _write_checkpoint(path: Path, config: dict, state: dict) -> None:
     (path / "config.json").write_text(json.dumps(config))
     files = []
     for name, tensor in state.items():
-        if name.endswith(("up_proj", "down_proj")) and "shared" not in name:
+        if (
+            name.endswith(("up_proj", "down_proj"))
+            and "shared" not in name
+            and tensor.dtype != torch.uint8
+        ):
             files += [
                 (f"{name}[{i}:{i + EXPERT_SLAB}]", tensor[i : i + EXPERT_SLAB])
                 for i in range(0, tensor.shape[0], EXPERT_SLAB)
@@ -145,11 +161,37 @@ def _relu2(x):
     return F.relu(x.float()).square().to(x.dtype)
 
 
+def _mxfp4_experts(config: dict, state: dict) -> tuple[dict, dict]:
+    """Random MXFP4 routed experts: the checkpoint state, with `[E, out, in // 2]`
+    codes and `[E, out, in // 32]` UE8M0 scales, and the reference state, with
+    the dequantized `[E, in, out]` experts."""
+    g = torch.Generator().manual_seed(2)
+    checkpoint, reference = dict(state), dict(state)
+    for name, weight in state.items():
+        if not name.endswith(("feed_forward.up_proj", "feed_forward.down_proj")):
+            continue
+        num_experts, in_features, out_features = weight.shape
+        codes = torch.randint(
+            256, (num_experts, out_features, in_features // 2), generator=g
+        ).to(torch.uint8)
+        # 2^-5 to 2^-3 per block: E2M1 magnitudes up to 6 give unit-scale outputs.
+        scales = torch.randint(
+            122, 125, (num_experts, out_features, in_features // 32), generator=g
+        ).to(torch.uint8)
+        checkpoint[name], checkpoint[name + "_scale"] = codes, scales
+        reference[name] = dequantize_mxfp4_e8m0(
+            codes, scales, torch.bfloat16
+        ).transpose(1, 2)
+    return checkpoint, reference
+
+
 def _reference_logprobs(
-    config: dict, state: dict, ids: list[int]
+    config: dict, state: dict, ids: list[int], mxfp8_activations: bool = False
 ) -> tuple[torch.Tensor, int]:
     """Torch log-probabilities of `ids[1:]`, and the first position whose MoE
-    top-k is a near tie (bf16 rounding may flip it and all later tokens)."""
+    top-k is a near tie (bf16 rounding may flip it and all later tokens).
+    `mxfp8_activations` rounds both routed-expert GEMM inputs to MXFP8."""
+    round_act = mxfp8_e4m3_quant_dequant if mxfp8_activations else lambda x: x
     s = {k: v.cuda() for k, v in state.items()}
     eps, bf16 = config["rms_norm_eps"], torch.bfloat16
     heads, kv_heads, head_dim = (
@@ -242,7 +284,11 @@ def _reference_logprobs(
             for t in range(n):
                 for slot, e in enumerate(topk[t].tolist()):
                     y = (
-                        _relu2(x[t : t + 1] @ p("feed_forward.up_proj")[e])
+                        round_act(
+                            _relu2(
+                                round_act(x[t : t + 1]) @ p("feed_forward.up_proj")[e]
+                            )
+                        )
                         @ p("feed_forward.down_proj")[e]
                     )
                     y = _rms_norm(
@@ -269,16 +315,21 @@ def _reference_logprobs(
     return logprobs[:-1].gather(1, target)[:, 0].cpu(), first_near_tie
 
 
-# Compiled: the Ergo custom ops (fused q/k norm + RoPE, residual norm) inside
-# the torch.compile graph with CUDA graphs.
-@pytest.mark.parametrize("enforce_eager", [True, False])
-def test_prompt_logprobs_match_torch_reference(
-    vllm_runner, tmp_path: Path, enforce_eager: bool
-):
-    """Windowed RoPE, NoPE global, dense ReLU² and per-expert-normalized MoE
-    layers, loaded from expert slabs, match a torch forward."""
-    state = _random_state(CONFIG)
-    _write_checkpoint(tmp_path, CONFIG, state)
+def _moe_experts_classes(model: torch.nn.Module) -> set[str]:
+    return {
+        type(moe.routed_experts.quant_method.moe_kernel.fused_experts).__name__
+        for moe in model.moe_layers
+    }
+
+
+def _assert_prompt_logprobs_match(
+    vllm_runner,
+    path: Path,
+    reference_state: dict,
+    experts: str,
+    mxfp8_activations: bool = False,
+    **llm_kwargs,
+) -> None:
     g = torch.Generator().manual_seed(1)
     prompts = [
         torch.randint(2, CONFIG["vocab_size"], (n,), generator=g).tolist()
@@ -286,33 +337,85 @@ def test_prompt_logprobs_match_torch_reference(
     ]
 
     with vllm_runner(
-        str(tmp_path),
+        str(path),
         dtype="bfloat16",
         skip_tokenizer_init=True,
         max_model_len=128,
-        enforce_eager=enforce_eager,
         enable_prefix_caching=False,
-        # The BF16 experts that run the per-expert-norm hook.
-        moe_backend="triton",
+        **llm_kwargs,
     ) as llm:
+        assert llm.llm.apply_model(_moe_experts_classes) == [{experts}]
         outputs = llm.llm.generate(
             [TokensPrompt(prompt_token_ids=p) for p in prompts],
             SamplingParams(max_tokens=1, prompt_logprobs=0, detokenize=False),
         )
 
-    num_checked = 0
+    errors = []
     for prompt, output in zip(prompts, outputs):
         actual = torch.tensor(
             [lp[t].logprob for lp, t in zip(output.prompt_logprobs[1:], prompt[1:])]
         )
-        expected, first_near_tie = _reference_logprobs(CONFIG, state, prompt)
-        # Position i predicts token i + 1 from tokens up to i.
-        checked = slice(0, first_near_tie)
-        num_checked += len(expected[checked])
-        # bf16 activations: the kernels round where the reference does but
-        # accumulate in a different order. Semantic errors are of order 1.
-        torch.testing.assert_close(
-            actual[checked], expected[checked], atol=5e-2, rtol=0
+        expected, first_near_tie = _reference_logprobs(
+            CONFIG, reference_state, prompt, mxfp8_activations
         )
+        # Position i predicts token i + 1 from tokens up to i.
+        errors.append((actual - expected)[:first_near_tie].abs())
+    errors = torch.cat(errors)
     # Near ties must not hide most of the prompts.
-    assert num_checked > sum(len(p) - 1 for p in prompts) // 2
+    assert len(errors) > sum(len(p) - 1 for p in prompts) // 2
+    # bf16 activations: the kernels round where the reference does but
+    # accumulate in a different order. Semantic errors are of order 1.
+    if not mxfp8_activations:
+        torch.testing.assert_close(errors, torch.zeros_like(errors), atol=5e-2, rtol=0)
+    else:
+        # An accumulation-order ulp can flip an MXFP8 rounding step (2^-4), and
+        # the flips compound over the layers, so bound the typical position
+        # (~0.04 on MI300X); the rounding itself is checked per layer in
+        # tests/kernels/moe/test_ocp_mx_moe.py.
+        assert errors.median() < 0.1, errors
+
+
+# Compiled: the Ergo custom ops (fused q/k norm + RoPE, residual norm) inside
+# the torch.compile graph with CUDA graphs.
+@pytest.mark.parametrize("enforce_eager", [True, False])
+def test_prompt_logprobs_match_torch_reference(
+    vllm_runner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, enforce_eager: bool
+):
+    """Windowed RoPE, NoPE global, dense ReLU² and per-expert-normalized MoE
+    layers, loaded from expert slabs, match a torch forward."""
+    # apply_model ships a function to the engine.
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    state = _random_state(CONFIG)
+    _write_checkpoint(tmp_path, CONFIG, state)
+    _assert_prompt_logprobs_match(
+        vllm_runner,
+        tmp_path,
+        state,
+        "TritonExperts",
+        enforce_eager=enforce_eager,
+        # The BF16 experts that run the per-expert-norm hook.
+        moe_backend="triton",
+    )
+
+
+@pytest.mark.skipif(not ROCM_GFX942, reason="aiter W4A16 experts are gfx942-only")
+@pytest.mark.parametrize("enforce_eager", [True, False])
+def test_mxfp4_prompt_logprobs_match_torch_reference(
+    vllm_runner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, enforce_eager: bool
+):
+    """The released MXFP4 layout through the backend ROCm selects for it, the
+    aiter W4A16 experts with MXFP8-rounded activations, matches a torch forward
+    of the dequantized experts."""
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    checkpoint, reference = _mxfp4_experts(CONFIG, _random_state(CONFIG))
+    config = CONFIG | {"quantization_config": {"quant_method": "mxfp4"}}
+    _write_checkpoint(tmp_path, config, checkpoint)
+    _assert_prompt_logprobs_match(
+        vllm_runner,
+        tmp_path,
+        reference,
+        "AiterW4A16Experts",
+        mxfp8_activations=True,
+        enforce_eager=enforce_eager,
+    )
