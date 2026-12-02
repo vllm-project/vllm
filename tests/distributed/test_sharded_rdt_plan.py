@@ -1584,7 +1584,7 @@ BAKE_MODELS = [
     # Not an fp8 checkpoint: `process_weights_after_loading` swaps the vLLM
     # parameter subclasses out on those, and the plain second `load_weights`
     # this test compares against then cannot run.
-    pytest.param("vllm-project/tiny-random-DeepseekV2ForCausalLM", id="mla-moe"),
+    pytest.param("vllm/tiny-random-DeepseekV2ForCausalLM", id="mla-moe"),
 ]
 
 
@@ -2706,7 +2706,9 @@ def test_settings_reach_workers_unchanged():
         client=RecordingClient(), source=None, is_sender=True, init_info=trainer
     )
     engine._groups = [["w"]]
-    engine._meta = [SimpleNamespace(name="w", dtype=torch.bfloat16, shape=(4,))]
+    engine._meta = [
+        SimpleNamespace(name="w", dtype=torch.bfloat16, shape=(4,))  # type: ignore[list-item]
+    ]
     engine._owner_sets = [[0]]
     engine._name_owner_class = [0]
 

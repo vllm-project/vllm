@@ -285,7 +285,7 @@ steps:
   # way, but every trainer rank builds the model before sharding it, and the
   # default does not fit an L4.
   - bash /vllm-workspace/.buildkite/scripts/check-kv-connectors.sh
-  - RDT_MODEL=vllm-project/tiny-random-DeepseekV2ForCausalLM python3 examples/rl/rlhf_sharded_rdt_small_ep.py
+  - RDT_MODEL=vllm/tiny-random-DeepseekV2ForCausalLM python3 examples/rl/rlhf_sharded_rdt_small_ep.py
   mirror:
     amd:
       # Run on PRs even when the L4 step is optional (nightly only).
@@ -322,7 +322,7 @@ steps:
       - VLLM_ALLOW_INSECURE_SERIALIZATION=1 python3 examples/rl/rlhf_http_nccl.py
       - VLLM_ALLOW_INSECURE_SERIALIZATION=1 python3 examples/rl/rlhf_http_ipc.py
       - bash /vllm-workspace/.buildkite/scripts/check-kv-connectors.sh
-      - RDT_MODEL=vllm-project/tiny-random-DeepseekV2ForCausalLM python3 examples/rl/rlhf_sharded_rdt_small_ep.py
+      - RDT_MODEL=vllm/tiny-random-DeepseekV2ForCausalLM python3 examples/rl/rlhf_sharded_rdt_small_ep.py
 
 - label: ":nvidia: (L4) [Nightly] Distributed DP Extended"
   key: distributed-dp-tests-4-gpus
@@ -685,6 +685,7 @@ steps:
       - vllm/models/muse_spark/amd/model.py
       - vllm/models/muse_spark/amd/
       - tests/models/test_muse_spark_rocm_mono.py
+      - tests/models/test_muse_spark_rocm_ulysses_sp.py
       - tests/v1/e2e/general/test_rocm_aiter_custom_ar.py
       - tests/utils.py
       - tests/distributed/test_weight_transfer.py
@@ -707,6 +708,7 @@ steps:
       - pytest -v -s tests/distributed/test_aiter_rms_fallback.py
       - pytest -v -s tests/distributed/test_muse_spark_token_shard.py
       - pytest -v -s tests/distributed/test_muse_spark_decode_moe.py
+      - pytest -v -s tests/models/test_muse_spark_rocm_ulysses_sp.py -m 'distributed(num_gpus=2)'
 
 - label: ":nvidia: (B200) [Nightly] Distributed"
   key: distributed-tests-2xb200

@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Literal, TypeVar
 
 from pydantic import Field
 
+from vllm import envs
 from vllm.config import utils as config_utils
 from vllm.config.diffusion import DiffusionConfig, DiffusionModelOptions
 from vllm.logger import init_logger
@@ -600,7 +601,11 @@ class Gemma4Config(VerifyAndUpdateConfig):
 
         max_head_dim = max(head_dims.values())
 
-        if is_fa_version_supported(4) and max_head_dim <= 512:
+        if (
+            not envs.VLLM_BATCH_INVARIANT
+            and is_fa_version_supported(4)
+            and max_head_dim <= 512
+        ):
             if (
                 vllm_config.attention_config.flash_attn_version is None
                 and vllm_config.attention_config.backend
@@ -638,7 +643,7 @@ class Gemma4Config(VerifyAndUpdateConfig):
             vllm_config.attention_config.backend = backend
             logger.info(
                 "Gemma4 model has heterogeneous head dimensions "
-                "%s. FA4 not available, forcing %s backend.",
+                "%s. FA4 is unavailable for this configuration, forcing %s backend.",
                 head_dims,
                 backend.name,
             )
@@ -904,6 +909,12 @@ class NemotronLabsDiffusionForBlockDiffusionConfig(VerifyAndUpdateConfig):
             if "max_new_tokens" not in model_config.override_generation_config:
                 model_config.override_generation_config["max_new_tokens"] = None
             return
+
+        if vllm_config.parallel_config.pipeline_parallel_size > 1:
+            raise ValueError(
+                "Nemotron Labs Diffusion supports pipeline parallelism only in "
+                "AR mode; use PP=1 for diffusion mode."
+            )
 
         attention_config = vllm_config.attention_config
         if attention_config.backend == AttentionBackendEnum.FLASHINFER:
@@ -1180,28 +1191,6 @@ class HybridAttentionMambaModelConfig(VerifyAndUpdateConfig):
         """
         # Enable FULL_AND_PIECEWISE by default
         MambaModelConfig.verify_and_update_config(vllm_config)
-
-
-class JinaEmbeddingsV5ModelConfig(VerifyAndUpdateConfig):
-    """Config handler for Jina Embeddings V5 embedding models."""
-
-    @staticmethod
-    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
-        """Enable the bidirectional encoder backbone for -nano checkpoints.
-
-        The V5 family ships more than one backbone under a single
-        `architectures` entry: the `-small` variants are Qwen3 decoders, while
-        `-nano` is a bidirectional EuroBERT encoder. Upstream ships a separate
-        `configuration_*.py` per repository, so the config carries no backbone
-        field and the encoder variants are only identifiable by
-        `is_decoder=False`. For encoder checkpoints, set `is_causal=False` so the
-        Llama backbone uses EncoderOnlyAttention; `JinaEmbeddingsV5Model` then
-        dispatches to its encoder implementation.
-        """
-        if getattr(model_config.hf_config, "is_decoder", True):
-            return
-
-        model_config.hf_config.is_causal = False
 
 
 class JinaForRankingConfig(VerifyAndUpdateConfig):
@@ -1909,7 +1898,6 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "GteForSequenceClassification": GteNewModelConfig,
     "GteNewForSequenceClassification": GteNewModelConfig,
     "GteNewModel": GteNewModelConfig,
-    "JinaEmbeddingsV5Model": JinaEmbeddingsV5ModelConfig,
     "JinaForRanking": JinaForRankingConfig,
     "JinaVLForRanking": JinaVLForSequenceClassificationConfig,
     "KimiK3ForConditionalGeneration": KimiK3ForConditionalGenerationConfig,
