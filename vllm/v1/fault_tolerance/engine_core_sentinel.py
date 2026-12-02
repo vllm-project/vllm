@@ -31,9 +31,10 @@ from vllm.v1.engine import (
     UtilityOutput,
 )
 from vllm.v1.fault_tolerance.utils import (
-    ALLOWED_FT_INSTRUCTIONS,
+    ENGINE_FT_INSTRUCTIONS,
     FaultToleranceRequest,
     FaultToleranceResult,
+    wait_for_recovery_round,
 )
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import RequestStatus
@@ -45,11 +46,6 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 FT_UTILITY_METHOD = "handle_fault_tolerance"
-
-# How long an engine waits for the other alive engines to check in for the
-# same recovery round. This covers orchestrator dispatch skew (the
-# apply POSTs are fired concurrently),.
-_ROUND_CHECKIN_TIMEOUT_SEC = 10
 
 
 class EngineCoreSentinel:
@@ -73,10 +69,7 @@ class EngineCoreSentinel:
 
     @property
     def coordinator_disabled(self) -> bool:
-        """True once any scale_down has committed dead ranks. The DP wave
-        wake-up path depends on the DP coordinator, which has no failover;
-        after a scale_down the engine never idle-pauses and keeps stepping
-        dummy batches instead."""
+        """Whether to bypass coordinator-driven idle waiting after fault recovery."""
         return bool(self._dead_dp_ranks)
 
     def activate_cpu_group_timeouts(self) -> None:
@@ -99,10 +92,17 @@ class EngineCoreSentinel:
             ),
         )
 
+    def reset_after_scale_reconfiguration(self):
+        """Start a new FT baseline after committing the replacement topology."""
+        self._initial_dp_size = self.parallel_config.data_parallel_size
+        self._dead_dp_ranks.clear()
+        self.fault_info = None
+        self._push_status()
+
     def handle_command(self, client_idx: int, call_id: int, ft_args: dict):
         """Dispatch an FT command by instruction name."""
         ft_request = FaultToleranceRequest(**ft_args)
-        if ft_request.instruction not in ALLOWED_FT_INSTRUCTIONS:
+        if ft_request.instruction not in ENGINE_FT_INSTRUCTIONS:
             reason = (
                 f"[FT] Rejecting unknown instruction "
                 f"'{ft_request.instruction}' on engine {self.engine_index}"
@@ -277,13 +277,25 @@ class EngineCoreSentinel:
             self.status_type = EngineStatusType.DEAD
             self._push_status()
 
-    def _push_status(self, mask: list[int] | None = None):
+    def _push_status(
+        self, mask: list[int] | None = None, *, recovery_store_port: int | None = None
+    ):
         """Push current health to the client so it can refresh its cache."""
         payload = {"id": self.engine_index, "status": self.status_type.name.lower()}
         if self.status_type == EngineStatusType.UNHEALTHY:
             payload["fault_info"] = self.fault_info
             if mask is not None:
                 payload["mask"] = mask
+        if (
+            self.parallel_config.enable_elastic_ep
+            and recovery_store_port
+            and self._dead_dp_ranks
+        ):
+            # The frontend can use this round's live store if rank zero was lost.
+            payload["recovered_topology"] = (
+                sorted(set(range(self._initial_dp_size)) - self._dead_dp_ranks),
+                (self.parallel_config.data_parallel_master_ip, recovery_store_port),
+            )
         outputs = EngineCoreOutputs(
             utility_output=UtilityOutput(
                 call_id=FT_STATUS_CALL_ID,
@@ -324,7 +336,12 @@ class EngineCoreSentinel:
                 "scale_down requires data_parallel_size > 1; a dp=1 "
                 "engine has no ranks to remove"
             )
-        removed_set = set(ft_request.params["removed_dp_ranks"])
+        removed = ft_request.params.get("removed_dp_ranks")
+        if not isinstance(removed, list) or any(
+            type(rank) is not int for rank in removed
+        ):
+            raise ValueError("removed_dp_ranks must be a list of integer rank IDs")
+        removed_set = set(removed)
         my_rank = self.parallel_config.data_parallel_rank
         newly_dead = removed_set - self._dead_dp_ranks
         if (
@@ -410,19 +427,13 @@ class EngineCoreSentinel:
             return
 
         store = cast("DPEngineCoreProc", self.engine).dp_store
-        member_prefix = f"ft_round_member_{recovery_round}"
-        store.set(f"{member_prefix}_{params['dp_group_rank']}", b"1")
-        try:
-            store.wait(
-                [f"{member_prefix}_{r}" for r in range(len(alive))],
-                timedelta(seconds=_ROUND_CHECKIN_TIMEOUT_SEC),
-            )
-        except Exception as e:
-            raise RuntimeError(
-                f"[FT] Not all engines joined recovery round "
-                f"'{recovery_round}' within {_ROUND_CHECKIN_TIMEOUT_SEC}s; "
-                f"the same request_id must be sent to every engine."
-            ) from e
+        wait_for_recovery_round(
+            store,
+            "ft_round_member",
+            recovery_round,
+            params["dp_group_rank"],
+            range(len(alive)),
+        )
 
     def _rebuild_dp_store(
         self,
@@ -513,8 +524,10 @@ class EngineCoreSentinel:
     def _mark_healthy(self, ft_request: FaultToleranceRequest) -> FaultToleranceResult:
         self.status_type = EngineStatusType.HEALTHY
         logger.info("[FT] Engine %d status -> HEALTHY", self.engine_index)
+        self._push_status(
+            recovery_store_port=ft_request.params.get("recovery_store_port")
+        )
         self.resumed.set()
-        self._push_status()
         return FaultToleranceResult(request_id=ft_request.request_id, success=True)
 
     def _reinit_engine_groups(

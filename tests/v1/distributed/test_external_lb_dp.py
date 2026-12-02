@@ -47,14 +47,15 @@ class DictStore:
         self.values[key] = value
 
 
-def test_external_elastic_ep_visible_epoch_has_bootstrap_and_phase(monkeypatch):
+@pytest.mark.parametrize("existing_ranks", [[0, 1], [1, 2]])
+def test_external_elastic_ep_visible_epoch(monkeypatch, existing_ranks):
     client = SimpleNamespace(
+        recovered_topology=(existing_ranks, ("127.0.0.1", 12345)),
         vllm_config=SimpleNamespace(
             parallel_config=SimpleNamespace(
-                data_parallel_master_port=12345,
-                _data_parallel_master_port_list=[12346, 12347],
+                data_parallel_master_ip="127.0.0.1",
             )
-        )
+        ),
     )
     coordinator = ExternalElasticEPScaleCoordinator(cast("DPAsyncMPClient", client))
     control_store, reconfig_store = DictStore({}), DictStore({})
@@ -62,23 +63,31 @@ def test_external_elastic_ep_visible_epoch_has_bootstrap_and_phase(monkeypatch):
     monkeypatch.setattr(
         coordinator, "_setup_reconfig_bootstrap", lambda: ("127.0.0.1", 12348)
     )
-    epoch, bootstrap = coordinator._prepare_reconfig_bootstrap(control_store, 2, 3)
+    epoch, bootstrap = coordinator._prepare_reconfig_bootstrap(
+        control_store, 3, existing_ranks
+    )
 
-    for store in (control_store, reconfig_store):
+    bootstrap_key = coordinator.key(epoch, "bootstrap")
+    has_rank_zero = 0 in existing_ranks
+    expected_bootstrap = msgspec.msgpack.encode(bootstrap) if has_rank_zero else None
+    assert control_store.values.get(bootstrap_key) == expected_bootstrap
+    assert (coordinator.reconfig_store_ref is not None) == has_rank_zero
+    assert not reconfig_store.check([bootstrap_key])
+    stores = (control_store, reconfig_store) if has_rank_zero else (control_store,)
+    for store in stores:
         # DictStore preserves insertion order: metadata must precede the epoch.
         assert list(store.values)[-1] == coordinator.key("current_epoch")
-        assert store.get(coordinator.key(epoch, "bootstrap")) == msgspec.msgpack.encode(
-            bootstrap
-        )
         assert store.get(coordinator.key(epoch, "phase")) == b"preparing"
         assert store.get(coordinator.key("current_epoch")) == epoch.encode()
         monkeypatch.setattr(
-            coordinator, "_get_reconfig_store", lambda store=store: store
+            "vllm.distributed.utils.get_cached_tcp_store_client",
+            lambda *_, store=store: store,
         )
         assert coordinator.get_status()["requested_data_parallel_size"] == 3
 
 
-def test_external_elastic_ep_calculates_target_expert_redundancy():
+@pytest.mark.parametrize("old_size,new_size,expected", [(2, 3, 64), (4, 3, None)])
+def test_external_elastic_ep_expert_capacity(old_size, new_size, expected):
     client = SimpleNamespace(
         vllm_config=SimpleNamespace(
             model_config=SimpleNamespace(get_num_experts=lambda: 128),
@@ -89,7 +98,13 @@ def test_external_elastic_ep_calculates_target_expert_redundancy():
     )
     coordinator = ExternalElasticEPScaleCoordinator(cast("DPAsyncMPClient", client))
 
-    assert coordinator._calculate_num_redundant_experts(2, 3) == 64
+    if expected is None:
+        with pytest.raises(ValueError, match="cannot retain all model experts"):
+            coordinator._calculate_num_redundant_experts(old_size, new_size)
+    else:
+        assert (
+            coordinator._calculate_num_redundant_experts(old_size, new_size) == expected
+        )
 
 
 @pytest.mark.asyncio
@@ -97,16 +112,19 @@ def test_external_elastic_ep_calculates_target_expert_redundancy():
 async def test_validate_expert_capacity_on_every_rank(dp_rank, monkeypatch):
     """Validate expert capacity on every rank before waiting for an epoch."""
     client = SimpleNamespace(
+        live_dp_ranks=list(range(4)),
+        recovered_topology=None,
         vllm_config=SimpleNamespace(
             model_config=SimpleNamespace(get_num_experts=lambda: 128),
             parallel_config=SimpleNamespace(
                 data_parallel_rank=dp_rank,
+                data_parallel_size=4,
                 elastic_ep_max_dp_size=4,
                 data_parallel_master_ip="127.0.0.1",
                 _coord_store_port=12345,
                 eplb_config=SimpleNamespace(num_redundant_experts=0),
             ),
-        )
+        ),
     )
     coordinator = ExternalElasticEPScaleCoordinator(cast("DPAsyncMPClient", client))
     store = DictStore({})
@@ -115,7 +133,7 @@ async def test_validate_expert_capacity_on_every_rank(dp_rank, monkeypatch):
     )
 
     with pytest.raises(ValueError, match="cannot retain all model experts"):
-        await asyncio.wait_for(coordinator.prepare(4, 2), timeout=1)
+        await asyncio.wait_for(coordinator.prepare(2), timeout=1)
 
     assert not store.values
     assert coordinator.prepared_scale is None

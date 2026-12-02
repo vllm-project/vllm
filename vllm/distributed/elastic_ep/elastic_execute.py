@@ -6,8 +6,10 @@ from collections.abc import Generator, Iterable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
+from itertools import repeat
 from typing import TYPE_CHECKING
 
+import msgspec
 import torch
 import torch.nn as nn
 from torch.distributed import P2POp
@@ -61,6 +63,7 @@ from vllm.v1.worker.gpu.eplb_utils import preserve_serving_state
 from vllm.v1.worker.workspace import lock_workspace, unlock_workspace
 
 logger = init_logger(__name__)
+_EXISTING_DP_RANKS_KEY = "eep_existing_dp_ranks"
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.fused_moe.fused_moe_method_base import (
@@ -75,6 +78,18 @@ def can_reuse_fused_moe_kernel(parallel_config: ParallelConfig) -> bool:
     disconnected, masked, or unmasked.
     """
     return parallel_config.all2all_backend in ("nixl_ep", "mooncake_ep")
+
+
+def _weight_senders(existing: list[int], target_size: int) -> dict[int, int]:
+    """Assign contiguous groups of joining ranks to surviving weight sources."""
+    joining = sorted(set(range(target_size)).difference(existing))
+    count, extra = divmod(len(joining), len(existing))
+    senders = (
+        rank
+        for i, source in enumerate(existing)
+        for rank in repeat(source, count + (i < extra))
+    )
+    return dict(zip(joining, senders, strict=True))
 
 
 def batch_transfer_weights(
@@ -154,6 +169,7 @@ class ElasticEPScalingExecutor:
     def __init__(self, worker):
         self.worker_ref = weakref.ref(worker)
         self.reconfig_request = None
+        self._mapping_source_rank = 0
         self._staged_moe_quant_methods: dict[nn.Module, FusedMoEMethodBase] = {}
         self._prepared_eplb_communicator: EplbCommunicator | None = None
         self._async_executor = ThreadPoolExecutor(
@@ -269,7 +285,13 @@ class ElasticEPScalingExecutor:
             self._async_executor.shutdown()
 
     def load_model(self) -> None:
-        self.worker.load_model(load_dummy_weights=True)
+        load_config = self.worker.vllm_config.load_config
+        load_format = load_config.load_format
+        try:
+            self.worker.load_model(load_dummy_weights=True)
+        finally:
+            # Later FT expert reloads must use the original checkpoint loader.
+            load_config.load_format = load_format
 
     def prepare_reconfiguration(
         self, reconfig_request: ReconfigureDistributedRequest, use_all2all: bool
@@ -277,7 +299,8 @@ class ElasticEPScalingExecutor:
         self._wait_for_group_cleanup()
         self.reconfig_request = reconfig_request
         new_dp_size = reconfig_request.new_data_parallel_size
-        old_dp_size = get_dp_group().world_size
+        active_dp_group = get_dp_group()
+        old_dp_size = active_dp_group.world_size - len(active_dp_group.dead_dp_ranks)
         parallel_config = self.worker.vllm_config.parallel_config
         world_size = parallel_config.world_size
         new_world_size_across_dp = world_size * new_dp_size
@@ -318,40 +341,21 @@ class ElasticEPScalingExecutor:
     def transfer_weights(self, old_dp_size: int, new_dp_size: int) -> None:
         standby_dp_group = get_standby_dp_group()
         assert standby_dp_group is not None
-        # Broadcast old_dp_size to all workers in standby group
-        if standby_dp_group.rank_in_group < old_dp_size:
-            old_dp_size_tensor = torch.tensor(
-                [old_dp_size], dtype=torch.int64, device="cpu"
+        assert self.reconfig_request is not None
+        existing = self.reconfig_request.existing_dp_ranks
+        if existing is None:
+            existing = list(range(old_dp_size))
+        self._mapping_source_rank = existing[0]
+        dp_rank = standby_dp_group.rank_in_group
+        if dp_rank == self._mapping_source_rank:
+            standby_dp_group.tcp_store_group.store.set(
+                _EXISTING_DP_RANKS_KEY, msgspec.msgpack.encode(existing)
             )
-        else:
-            old_dp_size_tensor = torch.empty(1, dtype=torch.int64, device="cpu")
-        old_dp_size_tensor = standby_dp_group.tcp_store_group.broadcast(
-            old_dp_size_tensor, 0
-        )
-
-        num_new_workers = new_dp_size - old_dp_size
-        dp_rank = self.worker.vllm_config.parallel_config.data_parallel_rank
-
-        # Sender-receiver pairing: the first new_workers % old_dp_size
-        # senders get (k+1) contiguous receivers, the rest get k
-        # receivers.
-        num_dst_per_sender = num_new_workers // old_dp_size
-        remainder = num_new_workers % old_dp_size
-
-        if dp_rank < remainder:
-            recv_begin = dp_rank * (num_dst_per_sender + 1)
-            recv_end = recv_begin + num_dst_per_sender + 1
-        else:
-            recv_begin = (
-                remainder * (num_dst_per_sender + 1)
-                + (dp_rank - remainder) * num_dst_per_sender
-            )
-            recv_end = recv_begin + num_dst_per_sender
-
-        ranks_to_send = list(range(old_dp_size + recv_begin, old_dp_size + recv_end))
+        senders = _weight_senders(existing, new_dp_size)
+        ranks_to_send = [rank for rank, source in senders.items() if source == dp_rank]
 
         model = self.worker.model_runner.get_model()
-        for new_worker_rank in sorted(ranks_to_send):
+        for new_worker_rank in ranks_to_send:
             batch_transfer_weights(
                 model=model,
                 is_sender=True,
@@ -382,7 +386,7 @@ class ElasticEPScalingExecutor:
         broadcast_expert_mapping(
             physical_to_logical=physical_to_logical,
             dp_group=standby_dp_group,
-            src_rank=0,
+            src_rank=self._mapping_source_rank,
             device=self.worker.device,
         )
 
@@ -633,6 +637,8 @@ class ElasticEPScalingExecutor:
         self._perform_eplb_reshuffle(async_op=True)
         if is_existing_worker:
             self._start_group_cleanup(retired_groups)
+        # FT survivors must resume the same EPLB collectives as new workers.
+        self.worker.model_runner.eep_eplb_suppressed = False
 
     def commit_scale_down(self, new_dp_size: int, removing: bool) -> None:
         self.perform_scale_down_eplb_reshuffle(new_dp_size)
@@ -664,28 +670,14 @@ class ElasticEPScalingExecutor:
     def prepare_new_worker(self) -> None:
         dp_group = get_dp_group()
         assert isinstance(dp_group, StatelessGroupCoordinator)
-        new_dp_size = dp_group.world_size
-        dp_rank = self.worker.vllm_config.parallel_config.data_parallel_rank
-
-        # Receive old_dp_size broadcasted during transfer_weights
-        old_dp_size_tensor = torch.empty(1, dtype=torch.int64, device="cpu")
-        old_dp_size_tensor = dp_group.tcp_store_group.broadcast(old_dp_size_tensor, 0)
-        old_dp_size = int(old_dp_size_tensor[0].item())
-
-        # Calculate which existing worker will send to this new worker
-        num_new_workers = new_dp_size - old_dp_size
-        new_worker_idx = dp_rank - old_dp_size
-        num_dst_per_sender = num_new_workers // old_dp_size
-        remainder = num_new_workers % old_dp_size
-
-        if new_worker_idx < remainder * (num_dst_per_sender + 1):
-            sender_rank = new_worker_idx // (num_dst_per_sender + 1)
-        else:
-            sender_rank = (
-                remainder
-                + (new_worker_idx - remainder * (num_dst_per_sender + 1))
-                // num_dst_per_sender
-            )
+        existing = msgspec.msgpack.decode(
+            dp_group.tcp_store_group.store.get(_EXISTING_DP_RANKS_KEY),
+            type=list[int],
+        )
+        self._mapping_source_rank = existing[0]
+        sender_rank = _weight_senders(existing, dp_group.world_size)[
+            dp_group.rank_in_group
+        ]
 
         model = self.worker.model_runner.get_model()
         expert_weights = [
@@ -712,7 +704,7 @@ class ElasticEPScalingExecutor:
         return broadcast_expert_mapping(
             physical_to_logical=None,
             dp_group=dp_group,
-            src_rank=0,
+            src_rank=self._mapping_source_rank,
             device=self.worker.device,
         )
 

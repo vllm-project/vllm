@@ -27,6 +27,7 @@ from vllm.config import VllmConfig
 from vllm.config.kv_events import KVEventsConfig
 from vllm.distributed.elastic_ep.external_elastic_ep import (
     ExternalElasticEPScaleCoordinator,
+    get_control_store_address,
 )
 from vllm.envs import VLLM_ENGINE_READY_TIMEOUT_S
 from vllm.logger import init_logger
@@ -71,6 +72,7 @@ from vllm.v1.fault_tolerance.engine_core_sentinel import FT_UTILITY_METHOD
 from vllm.v1.fault_tolerance.utils import (
     FaultToleranceRequest,
     FaultToleranceResult,
+    wait_for_recovery_round,
 )
 from vllm.v1.pool.late_interaction import get_late_interaction_engine_index
 from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder, bytestr
@@ -547,8 +549,6 @@ class BackgroundResources:
     coordinator: DPCoordinator | None = None
     output_socket: zmq.Socket | zmq.asyncio.Socket | None = None
     input_socket: zmq.Socket | zmq.asyncio.Socket | None = None
-    scale_send_socket: zmq.asyncio.Socket | None = None
-    scale_rcv_socket: zmq.asyncio.Socket | None = None
     stats_update_socket: zmq.asyncio.Socket | None = None
     output_queue_task: asyncio.Task | None = None
     stats_update_task: asyncio.Task | None = None
@@ -578,8 +578,6 @@ class BackgroundResources:
             sockets = (
                 self.output_socket,
                 self.input_socket,
-                self.scale_send_socket,
-                self.scale_rcv_socket,
                 self.stats_update_socket,
             )
 
@@ -1216,10 +1214,11 @@ class AsyncMPClient(MPClient):
         self.outputs_queue = asyncio.Queue[EngineCoreOutputs | Exception]()
 
         # locally-cached engine status
+        self.recovered_topology: tuple[list[int], tuple[str, int]] | None = None
         self._engine_status: dict[int, dict] = {}
         if self.vllm_config.parallel_config.enable_fault_tolerance:
             self._engine_status = {
-                rank: {"id": rank, "status": "healthy"}
+                rank: {"id": rank, "dp_rank": rank, "status": "healthy"}
                 for rank in self.engine_ranks_managed
             }
         try:
@@ -1281,9 +1280,12 @@ class AsyncMPClient(MPClient):
                             if not _self:
                                 return
                             if outputs.utility_output.result is not None:
-                                _self._engine_status[outputs.engine_index] = (
-                                    outputs.utility_output.result.result
-                                )
+                                status = outputs.utility_output.result.result
+                                if status["status"] == "healthy":
+                                    _self.recovered_topology = status.pop(
+                                        "recovered_topology", None
+                                    )
+                                _self._engine_status[outputs.engine_index] = status
                         else:
                             _process_utility_output(
                                 outputs.utility_output, utility_results
@@ -1512,34 +1514,40 @@ class AsyncMPClient(MPClient):
     async def handle_fault(
         self, ft_request: FaultToleranceRequest
     ) -> FaultToleranceResult:
-        status = self._engine_status[self.engine_ranks_managed[0]]
+        res = await self.call_utility_async(FT_UTILITY_METHOD, ft_request)
+        return msgspec.convert(res, FaultToleranceResult)
 
-        # Reject a second recovery while one is in flight
-        if status.get("ft_state") == "recovering":
-            return FaultToleranceResult(
-                request_id=ft_request.request_id,
-                success=False,
-                reason="another recovery is in progress",
+    def prepare_ft_scale_up(self, request: FaultToleranceRequest) -> int:
+        from vllm.distributed.utils import get_cached_tcp_store_client
+
+        parallel = self.vllm_config.parallel_config
+        if not parallel.enable_elastic_ep:
+            raise ValueError("scale_up requires --enable-elastic-ep.")
+        if self.engine_status.get("status") != "healthy":
+            raise ValueError("scale_up requires a healthy surviving engine.")
+        target = request.params.get("new_data_parallel_size")
+        live_ranks = self.live_dp_ranks
+        if type(target) is not int or target <= len(live_ranks):
+            raise ValueError(
+                "new_data_parallel_size must be an integer greater than the "
+                f"number of live DP ranks ({len(live_ranks)})."
             )
+        if len(live_ranks) > 1:
+            store = get_cached_tcp_store_client(*get_control_store_address(self))
+            wait_for_recovery_round(
+                store,
+                f"ft_scale_up_{target}",
+                request.request_id,
+                parallel.data_parallel_rank,
+                live_ranks,
+            )
+        return target
 
-        status["ft_state"] = "recovering"
-        status["last_ft_request_id"] = ft_request.request_id
-        status.pop("ft_error", None)
-
-        try:
-            res = await self.call_utility_async(FT_UTILITY_METHOD, ft_request)
-            result = msgspec.convert(res, FaultToleranceResult)
-        except Exception as e:
-            result = FaultToleranceResult(ft_request.request_id, False, str(e))
-
-        if not result.success:
-            # Status pushes replace the cached entry; re-read before recording.
-            status = self._engine_status[self.engine_ranks_managed[0]]
-            status["ft_state"] = "failed"
-            status["last_ft_request_id"] = result.request_id
-            status["ft_error"] = result.reason
-
-        return result
+    @property
+    def live_dp_ranks(self) -> list[int]:
+        if self.recovered_topology is not None:
+            return self.recovered_topology[0]
+        return list(range(self.vllm_config.parallel_config.data_parallel_size))
 
     @property
     def engine_status(self) -> dict:
@@ -1594,10 +1602,6 @@ class DPAsyncMPClient(AsyncMPClient):
 
         self.eep_scaling_cache: ElasticScalingCache | None = None
 
-        self.scale_sock_addr = get_open_zmq_inproc_path()
-        self.scale_send_socket = self.resources.scale_send_socket = make_zmq_socket(
-            self.ctx, self.scale_sock_addr, zmq.PAIR, bind=True
-        )
         try:
             # If we are running in an asyncio event loop, start the stats task.
             # Otherwise, it will be started lazily.
@@ -1606,72 +1610,32 @@ class DPAsyncMPClient(AsyncMPClient):
         except RuntimeError:
             pass
 
-    def _ensure_stats_update_task(self):
+    def _ensure_stats_update_task(self) -> None:
         resources = self.resources
         if resources.stats_update_task is not None:
             return
 
         assert self.stats_update_address is not None
-        stats_addr: str = self.stats_update_address
-        assert len(self.engine_ranks_managed) > 0
+        assert self.engine_ranks_managed
+        socket = make_zmq_socket(
+            self.ctx, self.stats_update_address, zmq.XSUB, linger=0
+        )
+        assert isinstance(socket, zmq.asyncio.Socket)
+        resources.stats_update_socket = socket
+        # Queue the subscription before callers can send scale notifications.
+        subscription = socket.send(b"\x01")
 
-        async def run_engine_stats_update_task():
-            with (
-                make_zmq_socket(self.ctx, stats_addr, zmq.XSUB, linger=0) as socket,
-                make_zmq_socket(
-                    self.ctx, self.scale_sock_addr, zmq.PAIR, bind=False, linger=0
-                ) as scale_rcv_socket,
-            ):
-                assert isinstance(socket, zmq.asyncio.Socket)
-                assert isinstance(scale_rcv_socket, zmq.asyncio.Socket)
-                self.resources.stats_update_socket = socket
-                self.resources.scale_rcv_socket = scale_rcv_socket
-                # Send subscription message.
-                await socket.send(b"\x01")
-
-                poller = zmq.asyncio.Poller()
-                poller.register(socket, zmq.POLLIN)
-                poller.register(scale_rcv_socket, zmq.POLLIN)
-
+        async def run_engine_stats_update_task() -> None:
+            with socket:
+                await subscription
                 while True:
-                    events = dict(await poller.poll())
-                    if scale_rcv_socket in events:
-                        buf = scale_rcv_socket.recv(flags=zmq.NOBLOCK).result()
-                        msg_type, new_engine_count = msgspec.msgpack.decode(buf)
-                        assert msg_type == "SCALE_ELASTIC_EP"
-                        # Update engine_ranks_managed and count_slice
-                        parallel_config = self.vllm_config.parallel_config
-                        dp_size = parallel_config.data_parallel_size
-                        dp_rank = parallel_config.data_parallel_rank
-                        assert dp_rank == 0
-                        assert dp_size == new_engine_count
-                        assert not parallel_config.data_parallel_hybrid_lb
-                        # External LB clients continue to manage only local ranks.
-                        if not parallel_config.data_parallel_external_lb:
-                            self.engine_ranks_managed = list(range(dp_size))
-                            if len(self.lb_engines) < new_engine_count:
-                                self.lb_engines += [
-                                    [0, 0, 0.0]
-                                    for _ in range(
-                                        new_engine_count - len(self.lb_engines)
-                                    )
-                                ]
-                            else:
-                                self.lb_engines = self.lb_engines[:new_engine_count]
-                        # Forward the scale notification to the coordinator.
-                        await socket.send(buf)
-                        continue
-
-                    buf = None
+                    buf = await socket.recv()
                     while True:
                         # Drain all stats events (we only care about latest).
                         future: asyncio.Future[bytes] = socket.recv(flags=zmq.NOBLOCK)
                         if isinstance(future.exception(), zmq.Again):
                             break
                         buf = future.result()
-                    if buf is None:
-                        continue
-
                     # Update local load-balancing state.
                     counts, wave, running = msgspec.msgpack.decode(buf)
                     self.current_wave = wave
@@ -1691,6 +1655,40 @@ class DPAsyncMPClient(AsyncMPClient):
         resources.stats_update_task = asyncio.create_task(
             run_engine_stats_update_task()
         )
+
+    async def _reconnect_stats_update_socket(self, address: str) -> None:
+        if self.stats_update_address == address:
+            return
+
+        resources = self.resources
+        task = resources.stats_update_task
+        if task is not None:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+            resources.stats_update_task = None
+        if resources.stats_update_socket is not None:
+            resources.stats_update_socket.close(linger=0)
+            resources.stats_update_socket = None
+
+        self.stats_update_address = address
+        self._ensure_stats_update_task()
+
+    async def _notify_dp_scale(self, new_size: int) -> None:
+        parallel = self.vllm_config.parallel_config
+        assert parallel.data_parallel_rank == 0
+        assert parallel.data_parallel_size == new_size
+        assert not parallel.data_parallel_hybrid_lb
+        # External LB clients continue to manage only local ranks.
+        if not parallel.data_parallel_external_lb:
+            self.engine_ranks_managed = list(range(new_size))
+            self.lb_engines = self.lb_engines[:new_size] + [
+                [0, 0, 0.0] for _ in range(new_size - len(self.lb_engines))
+            ]
+        self._ensure_stats_update_task()
+        socket = self.resources.stats_update_socket
+        assert socket is not None
+        await socket.send(msgspec.msgpack.encode(("SCALE_ELASTIC_EP", new_size)))
 
     async def add_request_async(self, request: EngineCoreRequest) -> None:
         self._ensure_stats_update_task()
@@ -1741,15 +1739,6 @@ class DPAsyncMPClient(AsyncMPClient):
         self._coord_store = store
         return ip, store.port
 
-    @staticmethod
-    async def eep_process_engine_core_notification(
-        self: "DPAsyncMPClient", notification_data: tuple[str, int]
-    ) -> None:
-        if self.external_eep_coordinator is not None:
-            await self.external_eep_coordinator.process_engine_core_notification(
-                notification_data
-            )
-
     def _get_external_eep_coordinator(self) -> ExternalElasticEPScaleCoordinator:
         parallel_config = self.vllm_config.parallel_config
         if not parallel_config.enable_elastic_ep:
@@ -1766,15 +1755,7 @@ class DPAsyncMPClient(AsyncMPClient):
         return coordinator
 
     async def prepare_elastic_ep(self, new_data_parallel_size: int) -> None:
-        cur_data_parallel_size = self.vllm_config.parallel_config.data_parallel_size
-
-        assert new_data_parallel_size != cur_data_parallel_size, (
-            f"new_data_parallel_size {new_data_parallel_size} must be "
-            f"different from cur_data_parallel_size {cur_data_parallel_size}"
-        )
-        await self._get_external_eep_coordinator().prepare(
-            cur_data_parallel_size, new_data_parallel_size
-        )
+        await self._get_external_eep_coordinator().prepare(new_data_parallel_size)
 
     async def commit_elastic_ep(self) -> None:
         await self._get_external_eep_coordinator().commit()
@@ -2176,13 +2157,7 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
             parallel_config.data_parallel_size_local = len(
                 self.resources.engine_manager.local_engine_actors
             )
-        # Notify coordinator about scale up through existing
-        # stats_update_task connection
-        self._ensure_stats_update_task()
-        scale_up_marker = msgspec.msgpack.encode(
-            ("SCALE_ELASTIC_EP", new_data_parallel_size)
-        )
-        await self.scale_send_socket.send(scale_up_marker)
+        await self._notify_dp_scale(new_data_parallel_size)
 
         logger.info(
             "[Elastic EP] Scale up completed, new data parallel size: %s",
@@ -2254,11 +2229,7 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
             await asyncio.gather(*reconfig_futures)
 
             self.vllm_config.parallel_config.data_parallel_size = new_data_parallel_size
-            self._ensure_stats_update_task()
-            scale_down_marker = msgspec.msgpack.encode(
-                ("SCALE_ELASTIC_EP", new_data_parallel_size)
-            )
-            await self.scale_send_socket.send(scale_down_marker)
+            await self._notify_dp_scale(new_data_parallel_size)
             await wait_future
             await self.resume_scheduler_async()
         except Exception:

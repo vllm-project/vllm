@@ -3,6 +3,8 @@
 import enum
 import weakref
 from concurrent.futures import Future, ThreadPoolExecutor
+from copy import copy
+from datetime import timedelta
 from typing import TYPE_CHECKING, Any, Literal, TypeAlias
 
 import torch.distributed
@@ -14,7 +16,7 @@ from vllm.distributed import (
 from vllm.distributed.elastic_ep.external_elastic_ep import (
     ExternalElasticEPScaleCoordinator,
 )
-from vllm.distributed.utils import get_cached_tcp_store_client
+from vllm.distributed.utils import get_cached_tcp_store_client, set_gloo_backend_timeout
 from vllm.logger import init_logger
 from vllm.v1.engine import (
     EEPNotificationType,
@@ -259,22 +261,12 @@ class ElasticEPScalingState:
         if state == ScaleDownRemovingEngineState.PREPARE:
             assert self.old_dp_group.rank() > 0
             self._commit_scale_down(removing=True)
-            external_lb = self.vllm_config.parallel_config.data_parallel_external_lb
-            if external_lb:
-                # Preserve completion delivery: client cleanup on exit must not
-                # cancel the receiver before it records the notification.
-                parallel_config = self.new_parallel_config
-                store = get_cached_tcp_store_client(
-                    parallel_config.data_parallel_master_ip,
-                    parallel_config._coord_store_port,
+            if self.vllm_config.parallel_config.data_parallel_external_lb:
+                self._record_external_completion()
+            else:
+                self.engine_core._eep_send_engine_core_notification(
+                    EEPNotificationType.SHUTDOWN_COMPLETE
                 )
-                key = ExternalElasticEPScaleCoordinator.key
-                epoch = store.get(key("current_epoch")).decode()
-            self.engine_core._eep_send_engine_core_notification(
-                EEPNotificationType.SHUTDOWN_COMPLETE
-            )
-            if external_lb:
-                store.wait([key(epoch, "shutdown_complete", self.engine_core.dp_rank)])
             self.state = ScaleDownRemovingEngineState.COMPLETE
             return True
 
@@ -313,7 +305,10 @@ class ElasticEPScalingState:
         )
 
     def _init_new_dp_group(self) -> tuple[Any, Any]:
-        return self.new_parallel_config.stateless_init_dp_group(return_store=True)
+        # Joining ranks may still be starting; use the default group-init timeout.
+        prepare_config = copy(self.new_parallel_config)
+        prepare_config.cpu_distributed_timeout_seconds = None
+        return prepare_config.stateless_init_dp_group(return_store=True)
 
     def _ensure_new_dp_group(self) -> bool:
         if self.new_dp_group is not None:
@@ -395,15 +390,34 @@ class ElasticEPScalingState:
         self.engine_core.engines_running = bool(data[0])
         self.engine_core.current_wave = int(data[1])
         self.engine_core.step_counter = int(data[2])
+        # Preparation may use the default long timeout. Once the replacement
+        # group is active, restore fault detection before resuming inference.
+        timeout_seconds = self.new_parallel_config.cpu_distributed_timeout_seconds
+        if timeout_seconds is not None:
+            set_gloo_backend_timeout(new_dp_group, timedelta(seconds=timeout_seconds))
         if new_dp_group.rank() == 0:
             logger.info("[Elastic EP] Switched to new setup")
 
-    def _send_reconfigure_finished(self):
+    def _record_external_completion(self) -> None:
+        request = self.reconfig_request
+        assert request is not None and request.operation_id
+        store = get_cached_tcp_store_client(
+            request.new_data_parallel_master_ip, request.coord_store_port
+        )
+        key = ExternalElasticEPScaleCoordinator.key(
+            request.operation_id,
+            "finished",
+            self.vllm_config.parallel_config.data_parallel_rank,
+        )
+        store.set(key, b"1")
+        # Retiring engines may exit as soon as this method returns.
+        store.wait([key])
+
+    def _send_reconfigure_finished(self) -> None:
         assert self.new_dp_group is not None
-        if (
-            self.new_dp_group.rank() == 0
-            or self.vllm_config.parallel_config.data_parallel_external_lb
-        ):
+        if self.vllm_config.parallel_config.data_parallel_external_lb:
+            self._record_external_completion()
+        elif self.new_dp_group.rank() == 0:
             self.engine_core._eep_send_engine_core_notification(
                 EEPNotificationType.RECONFIGURE_FINISHED
             )
@@ -448,3 +462,7 @@ class ElasticEPScalingState:
             reconfig_request.new_data_parallel_master_port_list
         )
         parallel_config._coord_store_port = reconfig_request.coord_store_port
+
+        ft_sentinel = getattr(self.engine_core, "ft_sentinel", None)
+        if ft_sentinel is not None:
+            ft_sentinel.reset_after_scale_reconfiguration()
