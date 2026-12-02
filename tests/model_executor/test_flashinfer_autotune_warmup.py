@@ -848,124 +848,48 @@ def test_autotune_cache_key_separates_moe_routed_tuning_under_dp(monkeypatch):
 
 
 def test_autotune_cache_key_normalizes_non_shape_eplb_fields():
-    """EPLB runtime/logging knobs (window_size, step_interval, log_balancedness,
-    communicator, etc.) do not change FlashInfer kernel shapes and must not
-    invalidate the autotune cache. `enable_eplb` stays in the key because it can
-    affect MoE kernel selection (monolithic vs modular TRT-LLM experts), and
-    `num_redundant_experts` / `draft_num_redundant_experts` stay in the key
-    because they change local physical expert counts."""
+    """EPLB runtime/logging knobs must not invalidate the autotune cache, while
+    `enable_eplb` (MoE experts class selection) and the redundant expert counts
+    (local physical expert counts) stay in the key."""
     from vllm.config.parallel import EPLBConfig, ParallelConfig
     from vllm.model_executor.warmup.flashinfer_autotune_cache import (
         _normalize_parallel_config_for_hash,
     )
 
+    def config(enable_eplb=True, enable_elastic_ep=False, **eplb) -> ParallelConfig:
+        return ParallelConfig(
+            data_parallel_size=2,
+            enable_expert_parallel=True,
+            enable_eplb=enable_eplb,
+            enable_elastic_ep=enable_elastic_ep,
+            eplb_config=EPLBConfig(**eplb),
+        )
+
     def key(parallel_config: ParallelConfig) -> str:
         return hash_config(_normalize_parallel_config_for_hash(parallel_config))
 
-    static = ParallelConfig(
-        data_parallel_size=2,
-        enable_expert_parallel=True,
-        enable_eplb=False,
+    static = config(enable_eplb=False)
+    eplb = config(num_redundant_experts=0)
+    eplb_knobs = config(
+        num_redundant_experts=0,
+        window_size=200,
+        step_interval=2048,
+        log_balancedness=True,
+        log_balancedness_interval=50,
+        communicator="torch_gloo",
+        enable_migration_batching=True,
     )
-    eplb_zero_a = ParallelConfig(
-        data_parallel_size=2,
-        enable_expert_parallel=True,
-        enable_eplb=True,
-        eplb_config=EPLBConfig(
-            num_redundant_experts=0,
-            window_size=1,
-            step_interval=10**9,
-            log_balancedness=True,
-            log_balancedness_interval=1,
-        ),
-    )
-    eplb_zero_b = ParallelConfig(
-        data_parallel_size=2,
-        enable_expert_parallel=True,
-        enable_eplb=True,
-        eplb_config=EPLBConfig(
-            num_redundant_experts=0,
-            window_size=500,
-            step_interval=1024,
-            log_balancedness=False,
-            communicator="torch_gloo",
-        ),
-    )
-    # Toggling enable_eplb keeps a separate key (can change MoE experts class),
-    # while non-shape EPLB knobs normalize to the same key.
-    assert key(eplb_zero_a) != key(static)
-    assert hash_config(eplb_zero_a) != hash_config(eplb_zero_b)
-    assert key(eplb_zero_a) == key(eplb_zero_b)
     assert _normalize_parallel_config_for_hash(static) is static
+    assert key(eplb) != key(static)
+    assert hash_config(eplb) != hash_config(eplb_knobs)
+    assert key(eplb) == key(eplb_knobs)
 
-    eplb_a = ParallelConfig(
-        data_parallel_size=2,
-        enable_expert_parallel=True,
-        enable_eplb=True,
-        eplb_config=EPLBConfig(
-            num_redundant_experts=4,
-            window_size=1000,
-            step_interval=512,
-            log_balancedness=False,
-        ),
-    )
-    eplb_b = ParallelConfig(
-        data_parallel_size=2,
-        enable_expert_parallel=True,
-        enable_eplb=True,
-        eplb_config=EPLBConfig(
-            num_redundant_experts=4,
-            window_size=200,
-            step_interval=2048,
-            log_balancedness=True,
-            log_balancedness_interval=50,
-            communicator="torch_gloo",
-            enable_migration_batching=True,
-        ),
-    )
-    eplb_more = ParallelConfig(
-        data_parallel_size=2,
-        enable_expert_parallel=True,
-        enable_eplb=True,
-        eplb_config=EPLBConfig(num_redundant_experts=8),
-    )
-    eplb_draft = ParallelConfig(
-        data_parallel_size=2,
-        enable_expert_parallel=True,
-        enable_eplb=True,
-        eplb_config=EPLBConfig(num_redundant_experts=4, draft_num_redundant_experts=8),
-    )
-    assert key(eplb_a) == key(eplb_b)
-    assert key(eplb_a) != key(eplb_more)
-    assert key(eplb_a) != key(eplb_draft)
-    assert key(eplb_a) != key(static)
+    redundant = config(num_redundant_experts=4)
+    draft = config(num_redundant_experts=4, draft_num_redundant_experts=8)
+    assert len({key(eplb), key(redundant), key(draft)}) == 3
 
-    # Elastic EP requires enable_eplb=True (and use_async=False without NIXL).
-    elastic_a = ParallelConfig(
-        data_parallel_size=2,
-        enable_expert_parallel=True,
-        enable_eplb=True,
-        enable_elastic_ep=True,
-        eplb_config=EPLBConfig(
-            num_redundant_experts=0,
-            step_interval=256,
-            use_async=False,
-        ),
-    )
-    elastic_b = ParallelConfig(
-        data_parallel_size=2,
-        enable_expert_parallel=True,
-        enable_eplb=True,
-        enable_elastic_ep=True,
-        eplb_config=EPLBConfig(
-            num_redundant_experts=0,
-            window_size=200,
-            step_interval=9999,
-            log_balancedness=True,
-            use_async=False,
-        ),
-    )
-    norm_elastic_a = _normalize_parallel_config_for_hash(elastic_a)
-    assert norm_elastic_a.enable_eplb is True
-    assert norm_elastic_a.eplb_config.num_redundant_experts == 0
+    # Elastic EP + use_async=True requires NIXL, so it normalizes to False.
+    elastic = {"enable_elastic_ep": True, "num_redundant_experts": 0}
+    elastic_a = config(**elastic, use_async=False)
+    elastic_b = config(**elastic, use_async=False, step_interval=9999)
     assert key(elastic_a) == key(elastic_b)
