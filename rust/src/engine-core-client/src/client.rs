@@ -28,12 +28,15 @@ use crate::protocol::utility::{CheckpointState, PauseMode, SleepLevel};
 use crate::runtime::{BackgroundShutdownRuntime, build_zmq_runtime};
 use crate::transport::{self, ConnectedEngine};
 
+mod health;
 pub(crate) mod imp;
 mod output_channel;
 mod readiness;
 mod state;
 mod stream;
 
+pub use health::NotReady;
+pub use state::RequestObserver;
 pub use stream::{EngineCoreOutputStream, EngineCoreStreamDelivery, EngineCoreStreamOutput};
 
 /// How the frontend acquires its request/response transport with Python
@@ -595,6 +598,15 @@ impl EngineCoreClient {
         (self.engines.iter()).all(|engine| engine.ready_response.supports_prompt_logprobs)
     }
 
+    /// The tightest engine-reported limit on the encoder cache tokens a
+    /// request's multimodal items may need together, if any engine has one.
+    pub fn max_mm_embeds_per_request(&self) -> Option<u64> {
+        self.engines
+            .iter()
+            .filter_map(|engine| engine.ready_response.max_mm_embeds_per_request)
+            .min()
+    }
+
     /// Return the engine-reported effective model dtype.
     pub fn model_dtype(&self) -> ModelDtype {
         self.engines
@@ -739,7 +751,26 @@ impl EngineCoreClient {
     /// tokens, and the terminal output is delivered immediately together with
     /// any held-back outputs. The stream still yields every raw output in
     /// order; batching only reduces how often the consuming task is woken.
-    pub async fn call(&self, mut req: EngineCoreRequest) -> Result<EngineCoreOutputStream> {
+    pub async fn call(&self, req: EngineCoreRequest) -> Result<EngineCoreOutputStream> {
+        self.submit(req, None).await
+    }
+
+    /// Like [`Self::call`], with an observer that sees each of the request's
+    /// outputs as the client receives it and is dropped when the request
+    /// leaves the client. See [`RequestObserver`].
+    pub async fn call_observed(
+        &self,
+        req: EngineCoreRequest,
+        observer: Box<dyn RequestObserver>,
+    ) -> Result<EngineCoreOutputStream> {
+        self.submit(req, Some(observer)).await
+    }
+
+    async fn submit(
+        &self,
+        mut req: EngineCoreRequest,
+        observer: Option<Box<dyn RequestObserver>>,
+    ) -> Result<EngineCoreOutputStream> {
         req.client_index = self.config.client_index;
         req.validate()?;
         if req.block_hashes.is_none()
@@ -766,6 +797,7 @@ impl EngineCoreClient {
             lora_name,
             data_parallel_rank,
             stream_interval,
+            observer,
         )?;
 
         // Construct the output stream first before actually sending the request to the engine.
@@ -993,6 +1025,16 @@ impl EngineCoreClient {
     /// Return the committed weight version agreed on by every connected engine.
     pub async fn get_weight_version(&self) -> Result<String> {
         self.call_utility_consensus("get_weight_version", ()).await
+    }
+
+    /// Check that every engine can run the model now, as Python's
+    /// `AsyncLLM.check_health_generate`, waiting at most `timeout` for their
+    /// answers: an idle engine runs a forward probe before it answers.
+    pub async fn check_health_generate(
+        &self,
+        timeout: Duration,
+    ) -> std::result::Result<(), NotReady> {
+        self.inner.health_probes().check(&self.inner, timeout).await
     }
 
     /// Return whether the engine is currently sleeping at any level.

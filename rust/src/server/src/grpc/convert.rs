@@ -4,6 +4,8 @@
 //! Conversion between gRPC protobuf types and internal `vllm-text`
 //! request/response types.
 
+use std::num::NonZeroU32;
+
 use tonic::Status;
 use uuid::Uuid;
 use vllm_engine_core_client::protocol::kv_hints::{KvHintAction, KvHintsEnvelope};
@@ -99,6 +101,11 @@ pub fn to_text_request(
     let mut sampling_params =
         build_sampling_params(req.temperature, sampling, decoding, stopping, response)?;
     sampling_params.watermarking = req.watermarking;
+    sampling_params.stream_interval = req
+        .stream_interval
+        .map(NonZeroU32::try_from)
+        .transpose()
+        .map_err(|_| Status::invalid_argument("stream_interval must be at least 1"))?;
 
     // Thread KVCacheParameters → SamplingParams fields.
     if let Some(kv) = kv {
@@ -120,9 +127,7 @@ pub fn to_text_request(
     }
 
     let decode_options = TextDecodeOptions {
-        skip_special_tokens: response
-            .and_then(|options| options.skip_special_tokens)
-            .unwrap_or(true),
+        skip_special_tokens: response.and_then(|options| options.skip_special_tokens),
         include_stop_str_in_output: stopping.is_some_and(|s| s.include_stop_strings),
         stop_strings: stopping.map(|s| &s.stop_strings).filter(|ss| !ss.is_empty()).cloned(),
         min_tokens: stopping.map_or(0, |s| s.min_new_tokens),
@@ -164,17 +169,12 @@ fn build_sampling_params(
     stopping: Option<&pb::StoppingCriteria>,
     response: Option<&pb::ResponseOptions>,
 ) -> Result<SamplingParams, Status> {
-    // Temperature is a top-level GenerateRequest field. Default to greedy (0.0) for
-    // the gRPC API when the caller does not specify a value. This differs from
-    // the HTTP/OpenAI API (which defaults to 1.0) and matches the convention of
-    // programmatic generation APIs.
-    let temperature = temperature.or(Some(0.0));
+    // Preserve explicit values; omitted fields inherit model defaults during lowering.
     let mut params = SamplingParams {
         temperature,
         ..SamplingParams::default()
     };
 
-    // Preserve explicit values; omitted fields inherit model defaults during lowering.
     if let Some(s) = sampling {
         // num_sequences (n > 1) is not supported yet by the TextLlm layer; the response
         // path also hardcodes SequenceOutput.index = 0, so accepting >1 would silently
@@ -464,6 +464,16 @@ fn to_finish_info(finished: &Finished, token_ids: &[u32]) -> Result<pb::FinishIn
         kv_transfer_params: finished.kv_transfer_params.as_deref().and_then(json_to_proto_struct),
         ec_transfer_params: finished.ec_transfer_params.as_deref().and_then(json_to_proto_struct),
         num_cached_tokens: Some(finished.usage.prompt_cache_usage.cached_token_count as u32),
+        weight_versions: finished.weight_versions.as_ref().map(|spans| pb::WeightVersionSpans {
+            spans: spans
+                .iter()
+                .map(|span| pb::WeightVersionSpan {
+                    version: span.version.to_string(),
+                    start: span.start as u32,
+                    end: span.end as u32,
+                })
+                .collect(),
+        }),
     })
 }
 
@@ -648,6 +658,19 @@ mod tests {
     }
 
     #[test]
+    fn grpc_rejects_zero_stream_interval() {
+        for stream in [false, true] {
+            let request = pb::GenerateRequest {
+                stream_interval: Some(0),
+                ..base_request()
+            };
+            let status = to_text_request(request, stream, &served()).unwrap_err();
+            assert_eq!(status.code(), tonic::Code::InvalidArgument);
+            assert!(status.message().contains("stream_interval"));
+        }
+    }
+
+    #[test]
     fn grpc_bad_words_token_ids_survive_protobuf_conversion_and_lowering() {
         let request = pb::GenerateRequest {
             decoding: Some(pb::DecodingParameters {
@@ -681,6 +704,42 @@ mod tests {
             let params = engine.sampling_params;
             assert_eq!(params.bad_words_token_ids, Some(vec![vec![5], vec![7, 11]]));
         }
+    }
+
+    /// An omitted `skip_special_tokens` takes the generation-config default, as
+    /// on the HTTP routes; an explicit value wins.
+    #[test]
+    fn grpc_skip_special_tokens_defaults_to_generation_config() {
+        let mut resolved = Vec::new();
+        for skip_special_tokens in [None, Some(true)] {
+            let request = pb::GenerateRequest {
+                response: Some(pb::ResponseOptions {
+                    skip_special_tokens,
+                    ..Default::default()
+                }),
+                ..base_request()
+            };
+            let text = to_text_request(request, false, &served()).unwrap();
+            let prepared = vllm_text::lower_text_request(
+                text,
+                vec![1],
+                SamplingHints {
+                    default_skip_special_tokens: Some(false),
+                    ..Default::default()
+                },
+                SamplingLimits {
+                    max_model_len: 256,
+                    max_logprobs: 20,
+                    model_vocab_size: 512,
+                    tokenizer_vocab_size: 512,
+                },
+                StructuredOutputBackend::Xgrammar,
+                &TestTokenizer::new(),
+            )
+            .unwrap();
+            resolved.push(prepared.text_request.decode_options.skip_special_tokens);
+        }
+        assert_eq!(resolved, [Some(false), Some(true)]);
     }
 
     /// Clients built before `decoding.structured_output` still set the legacy
@@ -871,13 +930,6 @@ mod tests {
             hints.actions[0].payload.get("source"),
             Some(&serde_json::json!("g2"))
         );
-    }
-
-    #[test]
-    fn unset_temperature_defaults_to_greedy() {
-        let text = to_text_request(base_request(), false, &served()).expect("convert ok");
-        // The gRPC API defaults to greedy (0.0) when temperature is not specified.
-        assert_eq!(text.sampling_params.temperature, Some(0.0));
     }
 
     #[test]
