@@ -38,6 +38,8 @@ def _impl(use_shardq: bool, dcp: int, num_heads: int = _HEADS):
     impl.__dict__.update(
         use_prims_ts=False,
         use_shardq=use_shardq,
+        # Set by __init__: this layer's planner is not ShardQ v2.
+        dcp_shardq_v2=False,
         num_heads=num_heads,
         dcp_world_size=dcp,
         kv_lora_rank=512,
@@ -65,7 +67,7 @@ def _reserve(impl, tp: int = _TP):
         patch.object(
             fi,
             "reserve_trtllm_gen_buffers",
-            side_effect=lambda cfg, dev, dcp: buffers.append(dcp),
+            side_effect=lambda cfg, dev, dcp, *_: buffers.append(dcp),
         ),
         patch.object(fi.torch.accelerator, "current_device_index", return_value=0),
         patch.object(fi.torch, "empty", side_effect=lambda n, **_: claims.append(n)),
@@ -125,6 +127,7 @@ def test_prims_ts_does_not_take_the_trtllm_gen_reservation():
         patch.object(fi.FlashInferMLASparseImpl, "_get_prims_ts_plans"),
         patch.object(fi.torch, "empty"),
         patch.object(fi, "get_current_vllm_config", return_value=_config()),
+        patch.object(fi, "get_tensor_model_parallel_world_size", return_value=_TP),
         patch.object(fi.torch.accelerator, "current_device_index", return_value=0),
     ):
         impl.use_prims_ts = True
@@ -138,6 +141,10 @@ def _buffers_config():
         scheduler_config=SimpleNamespace(max_num_batched_tokens=_MNBT),
         model_config=SimpleNamespace(get_num_attention_heads=lambda pc: _HEADS),
         parallel_config=None,
+        # Stock DCP path (no row bound, no ShardQ v2): read by dcp_path_rows_bound.
+        attention_config=SimpleNamespace(
+            dcp_path_row_bound=False, dcp_prefill_layout="stock"
+        ),
     )
 
 

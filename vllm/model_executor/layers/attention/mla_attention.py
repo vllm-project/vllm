@@ -201,6 +201,7 @@ return curr_o @ W_O
 import functools
 import itertools
 import math
+import os
 from abc import abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -515,6 +516,15 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         self.dcp_q_replicate = dcp_q_replicate
         self.W_UK_T_dcp_qrep: torch.Tensor | None = None
         self.W_UV_dcp: torch.Tensor | None = None
+        # ShardQ v2 (dcp_prefill_layout="shardq_v2"): every TP rank's heads of
+        # W_UK_T [H, P, L] and W_UV [H, L, V], when its steps exchange the
+        # 16-bit query before W_UK and the value output after W_UV
+        # (forward_mqa_shardq_proj).
+        self.W_UK_T_shardq: torch.Tensor | None = None
+        self.W_UV_shardq: torch.Tensor | None = None
+        # The slot mapping update_kv_cache left for forward_impl's fused write
+        # of a ShardQ v2 step's new MLA rows (_shardq_fused_kv_insert).
+        self._shardq_local_slots: torch.Tensor | None = None
         self.head_size = kv_lora_rank + qk_rope_head_dim
         self.layer_name = prefix
         self.kv_sharing_target_layer_name = kv_sharing_target_layer_name
@@ -938,6 +948,20 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         cache = self.hisparse_cache
         if slot_mapping is None or (cache is not None and cache.dummy_batch):
             return
+        if (
+            not torch.cuda.is_current_stream_capturing()
+            and self._shardq_fused_kv_insert(
+                kv_c_normed, k_pe, kv_cache, attn_metadata
+            )
+            is not None
+        ):
+            # forward_impl writes the local and workspace rows in one kernel,
+            # with this slot mapping. Only when this write runs eagerly: a
+            # captured graph would replay the capture batch's decision for
+            # every later step, including steps without a ShardQ context, whose
+            # rows nothing else writes.
+            self._shardq_local_slots = slot_mapping
+            return
         if self.use_pcp and in_piecewise_cudagraph():
             kv_c_normed, k_pe, slot_mapping = self._gather_pcp_cache_inputs(
                 kv_c_normed, k_pe, slot_mapping
@@ -1153,6 +1177,42 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 )
 
                 reserve_dcp_shardq(self, k_c_normed.device)
+                if self.W_UK_T_shardq is not None:
+                    from vllm.v1.attention.ops.shardq import (
+                        reserve_shard_rows_buffers,
+                    )
+
+                    scheduler_config = self._vllm_config.scheduler_config
+                    reserve_shard_rows_buffers(
+                        scheduler_config.max_num_batched_tokens,
+                        scheduler_config.max_num_seqs,
+                        self.num_heads,
+                        self.qk_nope_head_dim + self.qk_rope_head_dim,
+                        self.v_head_dim,
+                        k_c_normed.dtype,
+                        k_c_normed.device,
+                    )
+            elif (
+                self.dcp_manager is not None
+                and self.dcp_manager.use_a2a
+                and self._warm_dcp_fallback_in_profile()
+            ):
+                # Without ShardQ (e.g. a disaggregated decode instance) every
+                # step keeps the DCP path; a step beyond the direct workspaces
+                # takes the NCCL fallback. Warm the collectives and every Triton
+                # variant of the largest step the DCP path can take (its row
+                # bound, if any: a bounded pass never leaves the direct
+                # workspaces) here instead of in the serving loop.
+                from vllm.v1.attention.ops.dcp_shardq.context import (
+                    warm_up_dcp_fallback,
+                )
+
+                max_tokens = self._vllm_config.scheduler_config.max_num_batched_tokens
+                row_cap = getattr(self.impl, "dcp_path_max_rows", None)
+                warm_up_dcp_fallback(
+                    self.dcp_manager,
+                    min(max_tokens, row_cap) if row_cap else max_tokens,
+                )
 
             # The zero fill is required when used with DP + EP
             # to ensure all ranks within a DP group compute the
@@ -1207,14 +1267,57 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             # their context, which still lacks the step's new tokens; every
             # rank writes all of them.
             num_dcp_decode_tokens = gathered_context.num_decode_tokens
-            self.impl.do_kv_cache_update(  # type: ignore[attr-defined]
-                k_c_normed[num_dcp_decode_tokens:],
-                k_pe[num_dcp_decode_tokens:],
-                gathered_context.mla_view(kv_cache),
-                gathered_context.slot_mapping,
-                self.kv_cache_dtype,
-                self._k_scale,
-            )
+
+            def write_new_tokens(lo: int, hi: int) -> None:
+                # Prefill tokens [lo, hi) (relative to the first one) into the
+                # workspace, which must hold their request group.
+                first = num_dcp_decode_tokens
+                self.impl.do_kv_cache_update(  # type: ignore[attr-defined]
+                    k_c_normed[first + lo : first + hi],
+                    k_pe[first + lo : first + hi],
+                    gathered_context.mla_view(kv_cache),
+                    gathered_context.mla_slot_mapping[lo:hi],
+                    self.kv_cache_dtype,
+                    self._k_scale,
+                )
+
+            if (
+                self._shardq_fused_kv_insert(k_c_normed, k_pe, kv_cache, attn_metadata)
+                is not None
+            ):
+                # ShardQ v2: the local cache rows (update_kv_cache skipped them
+                # when it ran eagerly) and the workspace rows of the new tokens,
+                # in one kernel (the local rows again, bitwise the same, after a
+                # captured update_kv_cache).
+                from vllm.v1.attention.ops.dcp_shardq.kv_insert import (
+                    shardq_kv_insert,
+                )
+
+                local_slots = self._shardq_local_slots
+                self._shardq_local_slots = None
+                if local_slots is None:
+                    local_slots = attn_metadata.slot_mapping
+                local_slots = local_slots[: min(local_slots.numel(), num_actual_toks)]
+                shardq_kv_insert(
+                    k_c_normed[: local_slots.numel()],
+                    k_pe[: local_slots.numel()],
+                    self._k_scale,
+                    kv_cache.view(current_platform.fp8_dtype()),
+                    local_slots,
+                    gathered_context.mla_view(kv_cache).view(
+                        current_platform.fp8_dtype()
+                    ),
+                    gathered_context.mla_slot_mapping,
+                    num_dcp_decode_tokens,
+                )
+                gathered_context.write_new_tokens = None
+            elif gathered_context.num_groups == 1:
+                write_new_tokens(0, int(gathered_context.mla_slot_mapping.shape[0]))
+                gathered_context.write_new_tokens = None
+            else:
+                # ShardQ v2, several request groups: each group's tokens land
+                # while the attention holds it.
+                gathered_context.write_new_tokens = write_new_tokens
 
         mha_use_quant_output = (
             quant_key is not None
@@ -1250,7 +1353,61 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 output_scale=mha_output_scale,
             )
 
-        if num_mqa_tokens > 0:
+        shardq_proj = (
+            num_mqa_tokens > 0
+            and num_mha_tokens == 0
+            and gathered_context is not None
+            and gathered_context.split is not None
+            and self.W_UK_T_shardq is not None
+            and self.W_UV_shardq is not None
+            and mqa_q_prepared is None
+        )
+        if shardq_proj:
+            assert gathered_context is not None
+            # ShardQ v2: the prefill rows exchange the 16-bit query before W_UK
+            # and the value output after W_UV (forward_mqa_shardq_proj); the
+            # step's leading decode rows keep the DCP path.
+            nd = gathered_context.num_decode_tokens
+            value = self.impl.forward_mqa_shardq_proj(  # type: ignore[attr-defined]
+                q[nd:num_mqa_tokens],
+                self.W_UK_T_shardq,
+                self.W_UV_shardq,
+                self._q_scale,
+                kv_cache,
+                attn_metadata,
+                self,
+            )
+            output[nd:num_mqa_tokens].view(value.shape).copy_(value)
+            if nd:
+                decode_q = self._prepare_mqa_query(
+                    q[:nd], qrep_decode=False, gather_query=False
+                )
+                if isinstance(decode_q, tuple):
+                    decode_q = torch.cat(decode_q, dim=-1)
+                decode_out = self._forward_dcp_decode(
+                    decode_q, kv_cache, attn_metadata, gathered_context
+                )
+                self._v_up_proj(decode_out, out=output[:nd])
+        elif (
+            num_mqa_tokens > 0
+            and (
+                row_cap := self._dcp_mqa_row_cap(
+                    shardq, num_mqa_tokens, q_dcp_replicated, mqa_q_prepared
+                )
+            )
+            is not None
+        ):
+            # The DCP path's rows are bounded (dcp_path_row_bound / ShardQ v2):
+            # run this step's MQA in row chunks of that many rows, end to end.
+            self._dcp_mqa_in_row_chunks(
+                q[:num_mqa_tokens],
+                kv_cache,
+                attn_metadata,
+                output[:num_mqa_tokens],
+                row_cap,
+                decode_rows_only=use_mha,
+            )
+        elif num_mqa_tokens > 0:
             has_mla_lora = hasattr(self.kv_b_proj, "apply_mla_absorbed_kv_b_lora")
             use_fused_v_up_proj = (
                 self.W_UV_dcp is not None
@@ -1401,6 +1558,172 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         if self.use_pcp and output_padded.shape[0] > num_actual_toks:
             output_padded[num_actual_toks:].zero_()
         return output_padded
+
+    def _dcp_mqa_row_cap(
+        self,
+        shardq: Any,
+        num_mqa_tokens: int,
+        q_dcp_replicated: torch.Tensor | None,
+        mqa_q_prepared: torch.Tensor | None,
+    ) -> int | None:
+        """Rows per chunk when this step's DCP-path MQA runs in row chunks, else
+        None. A backend whose memory profile claims the DCP path's working set
+        (the gathered and head-padded query, the partial output and LSE, the
+        combine) for a bounded number of rows (`dcp_path_max_rows`) gets steps
+        with more MQA rows in chunks of that many rows: under ShardQ v2 the
+        dense-MHA steps' MQA rows (the MLA builder's decode rows), on a
+        bounded decode-only instance its rare larger steps."""
+        row_cap = getattr(self.impl, "dcp_path_max_rows", None)
+        if (
+            row_cap is None
+            or num_mqa_tokens <= row_cap
+            or shardq is not None
+            or self.impl.dcp_world_size <= 1
+            or self.use_pcp
+            or q_dcp_replicated is not None
+            or mqa_q_prepared is not None
+            or self.W_UV_dcp is not None
+            or self.hisparse_cache is not None
+            or self.dcp_manager is None
+            or self.dcp_manager.query_gather is None
+        ):
+            return None
+        return row_cap
+
+    def _dcp_mqa_in_row_chunks(
+        self,
+        q: torch.Tensor,
+        kv_cache: torch.Tensor,
+        attn_metadata: "MLACommonMetadata",
+        output: torch.Tensor,
+        row_cap: int,
+        *,
+        decode_rows_only: bool,
+    ) -> None:
+        """The DCP path's MQA of `output`'s rows (the step's leading rows) in
+        chunks of at most `row_cap` rows, each end to end: W_UK and the query
+        gather, the DCP-local partial and LSE, the combine and W_UV into its
+        rows of `output`. Rows are independent and each chunk runs the same
+        kernels on its rows, so the output equals the whole-step pass; the
+        working set is one chunk's."""
+        assert self.dcp_manager is not None
+        step_seq_lens = cast(torch.Tensor, getattr(attn_metadata, "seq_lens", None))
+        if decode_rows_only:
+            num_decodes = attn_metadata.num_decodes
+            decode_metadata = attn_metadata.decode
+            seq_lens = (
+                decode_metadata.seq_lens
+                if decode_metadata is not None
+                else step_seq_lens[:num_decodes]
+            )
+            query_start_loc = attn_metadata.query_start_loc[: num_decodes + 1]
+        else:
+            seq_lens = step_seq_lens
+            query_start_loc = attn_metadata.query_start_loc
+        num_rows = output.shape[0]
+        num_decode_tokens = attn_metadata.num_decode_tokens
+        topk_start = getattr(attn_metadata, "topk_start", 0)
+        req_id_per_token = getattr(attn_metadata, "req_id_per_token", None)
+        for start in range(0, num_rows, row_cap):
+            end = min(start + row_cap, num_rows)
+            # W_UK, the FP8 query and the DCP query gather of the chunk's rows.
+            mqa_q = self._prepare_mqa_query(q[start:end], qrep_decode=False)
+            chunk_metadata = attn_metadata
+            if req_id_per_token is not None:
+                # The chunk's rows: their requests and top-k rows.
+                chunk_metadata = replace(
+                    attn_metadata,  # type: ignore[type-var]
+                    req_id_per_token=req_id_per_token[start:],
+                    topk_start=topk_start + start,
+                    num_decode_tokens=max(0, num_decode_tokens - start),
+                )
+            out, lse = self.impl.forward_mqa(  # type: ignore[attr-defined]
+                mqa_q, kv_cache, chunk_metadata, self
+            )
+            assert lse is not None
+            # The chunk's rows keep their requests: request boundaries are
+            # shifted to the chunk and clamped to its rows, which keeps each
+            # row's request (and the rows past the last request) as before.
+            out = self.dcp_manager.combine(
+                out,
+                lse,
+                seq_lens=seq_lens,
+                query_start_loc=(query_start_loc - start).clamp_(0, end - start),
+            )
+            self._v_up_proj(out, out=output[start:end])
+
+    def _shardq_proj_capable(self) -> bool:
+        """Whether ShardQ v2 steps exchange the 16-bit query before W_UK and
+        the value output after W_UV (forward_mqa_shardq_proj): ShardQ v2 under
+        DCP on an impl that supports it, plain W_UK / W_UV, a per-tensor FP8
+        cache with an FP8 query, no query head padding of the layer's own, no
+        PCP, HiSparse or DCP query replication."""
+        if not self.use_shardq:
+            return False
+        attention_config = self._vllm_config.attention_config
+        return (
+            attention_config.dcp_prefill_layout == "shardq_v2"
+            and self.impl.dcp_world_size > 1
+            and get_tp_group().world_size > 1
+            and bool(getattr(self.impl, "supports_dcp_shardq_v2", False))
+            and self.kv_cache_dtype in ("fp8", "fp8_e4m3")
+            and bool(getattr(self.impl, "supports_quant_query_input", False))
+            and self.q_pad_num_heads is None
+            and not self.use_pcp
+            and self.hisparse_cache is None
+            and not self.dcp_q_replicate
+            and not self.is_aiter_triton_fp4_bmm_enabled
+            and not self.is_aiter_triton_fp8_bmm_enabled
+            and not getattr(self, "is_amx_bmm_enabled", False)
+        )
+
+    def _shardq_fused_kv_insert(
+        self,
+        kv_c_normed: torch.Tensor,
+        k_pe: torch.Tensor,
+        kv_cache: torch.Tensor,
+        attn_metadata: "MLACommonMetadata | None",
+    ) -> "DcpShardQContext | None":
+        """The gathered context of a ShardQ v2 step of one request group whose
+        new tokens' MLA rows forward_impl writes into the local cache and the
+        workspace with one kernel (shardq_kv_insert; bitwise as two
+        concat_and_cache_mla writes), else None."""
+        if (
+            not self.use_shardq
+            or attn_metadata is None
+            or self.hisparse_cache is not None
+            or self.use_pcp
+            or self.kv_cache_dtype not in ("fp8", "fp8_e4m3")
+            or kv_cache.numel() == 0
+        ):
+            return None
+        shardq = getattr(attn_metadata, "shardq", None)
+        context = getattr(shardq, "gathered_context", None)
+        if context is None or context.split is None or context.num_groups != 1:
+            return None
+        from vllm.v1.attention.ops.dcp_shardq.kv_insert import (
+            shardq_kv_insert_supported,
+        )
+
+        cache = kv_cache.view(current_platform.fp8_dtype())
+        if not shardq_kv_insert_supported(
+            kv_c_normed, k_pe.reshape(k_pe.shape[0], -1), cache
+        ):
+            return None
+        return context
+
+    def _warm_dcp_fallback_in_profile(self) -> bool:
+        """Whether the memory profile warms the DCP path's NCCL fallback and
+        its Triton variants on a layer without DCP ShardQ: with the serving
+        shape warmup (KernelConfig.serving_shape_warmup), with the DCP path's
+        rows bounded (it then warms only that bound), or under ShardQ v2."""
+        vllm_config = self._vllm_config
+        attention_config = vllm_config.attention_config
+        return (
+            vllm_config.kernel_config.serving_shape_warmup
+            or attention_config.dcp_path_row_bound
+            or attention_config.dcp_prefill_layout == "shardq_v2"
+        )
 
     def _forward_dcp_decode(
         self,
@@ -1708,6 +2031,28 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 rocm_aiter_ops.triton_fp8_bmm(
                     x, self.W_V, self.W_V_scale, group_size=128, transpose_bm=True
                 )
+        elif self._shardq_proj_capable():
+            # ShardQ v2 steps run W_UK and W_UV on token rows with every head
+            # (forward_mqa_shardq_proj): gather all TP ranks' heads, in the
+            # exchange's head order (rank-major), and keep this rank's heads as
+            # views of them.
+            tp = get_tp_group()
+            w_uk_t = tp.all_gather(W_UK.permute(1, 2, 0).contiguous(), dim=0)
+            w_uv = tp.all_gather(W_UV.transpose(0, 1).contiguous(), dim=0)
+            heads = slice(
+                tp.rank_in_group * self.num_heads,
+                (tp.rank_in_group + 1) * self.num_heads,
+            )
+            replace_parameter(self, "W_UK_T_shardq", w_uk_t)
+            replace_parameter(self, "W_UV_shardq", w_uv)
+            if os.environ.get("K31_SHARDQ_UV_LATENT") == "1":
+                # Aggregated engines also run the specialized decode, which reads
+                # the kv_b_proj.T views (latent-contiguous W_UV), as without ShardQ.
+                replace_parameter(self, "W_UV", W_UV.transpose(0, 1))
+                replace_parameter(self, "W_UK_T", W_UK.permute(1, 2, 0))
+            else:
+                replace_parameter(self, "W_UV", self.W_UV_shardq[heads])
+                replace_parameter(self, "W_UK_T", self.W_UK_T_shardq[heads])
         else:
             # Convert from (L, N, V) to (N, L, V)
             replace_parameter(self, "W_UV", W_UV.transpose(0, 1))

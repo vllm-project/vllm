@@ -287,6 +287,9 @@ class SparseMLACommonMetadata(MLACommonMetadata[MLACommonDecodeMetadata]):
     # The KV cache holds every DCP rank's KV shard (a DCP ShardQ step's
     # gathered context), so the top-k converts without the DCP filter.
     kv_gathered: bool = False
+    # The gathered context itself (ShardQ v2 attends it per request group and
+    # in its rank-major layout).
+    dcp_context: "DcpShardQContext | None" = None
 
 
 T = TypeVar("T", bound=SparseMLACommonMetadata)
@@ -320,6 +323,7 @@ def build_shardq_metadata(
             block_table=gathered_context.block_table,
             block_size=gathered_context.block_size,
             kv_gathered=True,
+            dcp_context=gathered_context,
         )
     # The indexer wrote these tokens' top-k compactly after the decodes.
     shardq.attn_metadata = replace(
@@ -578,6 +582,9 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
             gathered_context = self.dcp_shardq(common_attn_metadata, shardq_split)
             if gathered_context is None:
                 shardq_split = None
+            elif gathered_context.split is not None:
+                # ShardQ v2 may choose another token split (request-local).
+                shardq_split = gathered_context.split
         prefill_max_seq_len = 0
         prefill: SparseMLAPrefillMetadata | None = None
         if num_prefills > 0 and (
@@ -936,6 +943,10 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
     # Whether forward_mqa also runs a DCP ShardQ step's gathered context
     # (kv_gathered metadata) and is validated.
     supports_dcp_shardq: ClassVar[bool] = False
+    # Whether ShardQ v2's gathered context (request groups, rank-major MLA
+    # rows, the 16-bit query / value exchange) is validated, and
+    # _forward_mqa_kernel takes `return_lse`.
+    supports_dcp_shardq_v2: ClassVar[bool] = False
 
     def __init__(
         self,
@@ -1046,6 +1057,37 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
             and parallel_config.prefill_context_parallel_size == 1
             and cudagraph_mode.mixed_mode() != CUDAGraphMode.FULL
         )
+        if (
+            self.use_shardq
+            and self.supports_dcp_shardq_v2
+            and dcp_size > 1
+            and vllm_config.attention_config.dcp_prefill_layout == "shardq_v2"
+            and vllm_config.kernel_config.enable_jit_warmup
+        ):
+            # ShardQ v2's kernels: the 16-bit query / value row exchanges, the
+            # fused KV insert and the FP8 query quantization.
+            from vllm.v1.attention.ops.dcp_shardq.kv_insert import (
+                SHARDQ_KV_INSERT_KERNEL,
+            )
+            from vllm.v1.attention.ops.dcp_shardq.query_quant import (
+                SHARDQ_QUERY_QUANT_KERNEL,
+            )
+            from vllm.v1.attention.ops.shardq import PUSH_ROWS_KERNEL
+
+            dtype = vllm_config.model_config.dtype
+            PUSH_ROWS_KERNEL.register_warmup(
+                rows=(
+                    (dtype, num_heads * (qk_nope_head_dim + qk_rope_head_dim)),
+                    (dtype, num_heads * v_head_dim),
+                )
+            )
+            if qk_rope_head_dim > 0:
+                SHARDQ_KV_INSERT_KERNEL.register_warmup(
+                    src_dtype=dtype, nope=kv_lora_rank, rope=qk_rope_head_dim
+                )
+                SHARDQ_QUERY_QUANT_KERNEL.register_warmup(
+                    src_dtype=dtype, nope=kv_lora_rank, rope=qk_rope_head_dim
+                )
 
     def record_logical_topk_ready(self) -> None:
         if self.index_group is not None:
@@ -1088,6 +1130,16 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
         num_decode_tokens = attn_metadata.num_decode_tokens
         block_size = attn_metadata.block_size
         index_group = self.index_group
+        context = getattr(attn_metadata, "dcp_context", None)
+        if (
+            attn_metadata.kv_gathered
+            and context is not None
+            and context.split is not None
+        ):
+            # A ShardQ v2 step's token slice.
+            return self._forward_mqa_gathered_v2(
+                q, kv_c_and_k_pe_cache, attn_metadata, layer
+            ), None
         if not isinstance(index_group, HiSparseMLAIndexGroup):
             _, block_stride_rows = flat_kv_row_view(kv_c_and_k_pe_cache, block_size)
             if self.dcp_world_size > 1 and not attn_metadata.kv_gathered:
@@ -1225,6 +1277,164 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
             return out, None
         assert prefill_lse is not None
         return out, torch.cat((decode_lse, prefill_lse))
+
+    def _forward_mqa_gathered_v2(
+        self,
+        q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        kv_c_and_k_pe_cache: torch.Tensor,
+        attn_metadata: T,
+        layer: AttentionLayer,
+    ) -> torch.Tensor:
+        """The sparse MQA of this rank's ShardQ v2 token slice `q` [T_rank, H,
+        D] (all heads) over the step's gathered context (`kv_c_and_k_pe_cache`
+        is the workspace's MLA view): the latent [T_rank, H, L]. No LSE: the
+        slice's output goes straight back to the head owners.
+
+        A rank-major context (dcp_shardq.rank_major) addresses token t of
+        request q at row (t % W) * region_rows + starts[q] + t // W, the
+        top-k remap's prefill-workspace mode, once the peers' copies landed. A
+        step of several request groups attends each group's slice rows while
+        the workspace holds that group; every rank visits the groups in the same
+        order (each re-gather is a collective push), the indexer's resident last
+        group first."""
+        assert self.topk_indices_buffer is not None
+        context = attn_metadata.dcp_context
+        assert context is not None
+        if isinstance(q, tuple):
+            q = torch.cat(q, dim=-1)
+        num_tokens = q.shape[0]
+        topk_start = attn_metadata.topk_start
+        topk = self.topk_indices_buffer[topk_start : topk_start + num_tokens]
+        block_size = attn_metadata.block_size
+        _, block_stride_rows = flat_kv_row_view(kv_c_and_k_pe_cache, block_size)
+        req_ids = attn_metadata.req_id_per_token
+        plan = context.rank_major
+        remap_kwargs: dict[str, Any] = {}
+        if plan is not None:
+            context.wait_mla()
+            remap_kwargs = dict(
+                HAS_PREFILL_WORKSPACE=True,
+                prefill_workspace_starts=plan.starts_by_req,
+                prefill_workspace_rank_stride=plan.region_rows,
+                dcp_size=plan.world,
+                dcp_rank=plan.rank,
+                cp_kv_cache_interleave_size=1,
+            )
+        lse_kwargs: dict[str, Any] = (
+            {"return_lse": False} if self.supports_dcp_shardq_v2 else {}
+        )
+
+        def attend(rows: slice) -> torch.Tensor:
+            rows_req_ids = req_ids[rows]
+            if plan is not None:
+                remap_kwargs["prefill_workspace_request_ids"] = rows_req_ids
+            physical_topk, valid_counts = triton_convert_req_index_to_global_index(
+                rows_req_ids,
+                attn_metadata.block_table,
+                topk[rows],
+                BLOCK_SIZE=block_size,
+                BLOCK_STRIDE_ROWS=block_stride_rows,
+                NUM_TOPK_TOKENS=topk.shape[1],
+                return_valid_counts=True,
+                **remap_kwargs,
+            )
+            out, _ = self._forward_mqa_kernel(
+                q[rows],
+                kv_c_and_k_pe_cache,
+                physical_topk,
+                valid_counts,
+                layer=layer,
+                block_size=block_size,
+                is_decode=False,
+                **lse_kwargs,
+            )
+            return out
+
+        if context.num_groups == 1:
+            return attend(slice(0, num_tokens))
+        num_groups = context.num_groups
+        out: torch.Tensor | None = None
+        for group in [num_groups - 1, *range(num_groups - 1)]:
+            context.ensure_resident(group)
+            lo, hi = context.group_tokens(group)
+            if context.write_new_tokens is not None:
+                context.write_new_tokens(lo, hi)
+            a, b = context.group_local(group, num_tokens)
+            if b == a:
+                continue
+            part = attend(slice(a, b))
+            if out is None:
+                out = part.new_empty((num_tokens, *part.shape[1:]))
+            out[a:b] = part
+        if out is None:
+            out = attend(slice(0, num_tokens))
+        return out
+
+    def forward_mqa_shardq_proj(
+        self,
+        q: torch.Tensor,
+        w_uk_t: torch.Tensor,
+        w_uv: torch.Tensor,
+        q_scale: torch.Tensor,
+        kv_c_and_k_pe_cache: torch.Tensor,
+        attn_metadata: Any,
+        layer: AttentionLayer,
+    ) -> torch.Tensor:
+        """The prefill rows of a ShardQ v2 step, exchanged before W_UK and
+        after W_UV: `q` [T, H_local, P + R] (the 16-bit query of every prefill
+        token for this rank's heads) -> the value output [T, H_local, V] of
+        every prefill token for this rank's heads, a view of the exchange
+        buffer that the next call reuses.
+
+        This rank's token slice goes through W_UK (`w_uk_t` [H, P, L], every
+        TP rank's heads, rank-major), the FP8 query quantization and head
+        padding, the sparse MQA over the gathered context and W_UV (`w_uv`
+        [H, L, V]): the per-head math of the stock ShardQ step and the layer's
+        W_UK / W_UV, on token rows instead of head rows."""
+        from vllm.v1.attention.ops.dcp_shardq.query_quant import (
+            shardq_query_quant_pad,
+        )
+        from vllm.v1.attention.ops.shardq import shard_rows, unshard_rows
+
+        shardq = attn_metadata.shardq
+        assert shardq is not None and shardq.gathered_context is not None
+        context = shardq.gathered_context
+        nope, lora = w_uk_t.shape[1], w_uk_t.shape[2]
+        if q.stride(2) != 1 or q.stride(1) != q.shape[2]:
+            q = q.contiguous()
+        # [T_rank, H, P + R], every TP rank's heads.
+        q = shard_rows(q, shardq)
+        num_local, num_heads = q.shape[0], q.shape[1]
+        assert w_uk_t.shape[0] == num_heads and w_uv.shape[:2] == (num_heads, lora)
+        ql_nope = q.new_empty((num_local, num_heads, lora))
+        torch.bmm(q[..., :nope].transpose(0, 1), w_uk_t, out=ql_nope.transpose(0, 1))
+        q_pe = q[..., nope:]
+        padded_heads = self.shardq_query_heads(num_heads)
+        mqa_q = shardq_query_quant_pad(ql_nope, q_pe, q_scale, padded_heads)
+        if mqa_q is None:
+            query = torch.cat((ql_nope, q_pe), dim=-1)
+            quant, _ = ops.scaled_fp8_quant(
+                query.view(num_local * num_heads, -1), q_scale
+            )
+            mqa_q = quant.new_zeros((num_local, padded_heads, query.shape[-1]))
+            mqa_q[:, :num_heads] = quant.view(num_local, num_heads, -1)
+        del ql_nope
+        out = self._forward_mqa_gathered_v2(
+            mqa_q,
+            context.mla_view(kv_c_and_k_pe_cache),
+            shardq.attn_metadata,
+            layer,
+        )
+        del mqa_q
+        value = out.new_empty((num_local, num_heads, w_uv.shape[2]))
+        torch.bmm(out[:, :num_heads].transpose(0, 1), w_uv, out=value.transpose(0, 1))
+        del out
+        return unshard_rows(value, shardq)
+
+    def shardq_query_heads(self, num_heads: int) -> int:
+        """Heads the MQA kernel runs a ShardQ token slice of `num_heads` query
+        heads with (ShardQ v2's FP8 query is zero-padded to them)."""
+        return num_heads
 
     def _forward_mqa_kernel(
         self,

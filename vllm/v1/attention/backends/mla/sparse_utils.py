@@ -415,22 +415,29 @@ class ConvertReqIndexToGlobalIndexKernel(
             from vllm.v1.attention.ops.dcp_shardq import PAGE_TOKENS, TABLE_PAGES_ALIGN
 
             # DCP ShardQ steps remap onto the gathered context's pages, without
-            # DCP (vllm.v1.attention.ops.dcp_shardq).
-            keys.append(
+            # DCP (vllm.v1.attention.ops.dcp_shardq); ShardQ v2's rank-major
+            # MLA rows in the prefill-workspace mode, de-interleaved by DCP.
+            rank_major = (
+                (False, True)
+                if vllm_config.attention_config.dcp_prefill_layout == "shardq_v2"
+                else (False,)
+            )
+            keys.extend(
                 self.dispatch(
                     BLOCK_SIZE=PAGE_TOKENS,
                     BLOCK_STRIDE_ROWS=PAGE_TOKENS,
                     BLOCK_N=128,
                     NUM_TOPK_TOKENS=num_topk_tokens,
-                    HAS_PREFILL_WORKSPACE=False,
+                    HAS_PREFILL_WORKSPACE=workspace,
                     HAS_IDX_MAPPING=False,
                     COUNT_VALID=True,
                     COMPACT_TO_FRONT=True,
-                    DCP_SIZE=1,
-                    DCP_RANK=0,
+                    DCP_SIZE=dcp_size if workspace else 1,
+                    DCP_RANK=dcp_rank if workspace else 0,
                     DCP_INTERLEAVE=1,
                     max_num_blocks_per_req=TABLE_PAGES_ALIGN,
                 )
+                for workspace in rank_major
             )
         return keys
 

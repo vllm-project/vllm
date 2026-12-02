@@ -112,6 +112,9 @@ class DcpContextPushKernel(VllmCuTeDSLJitKernel["DcpContextPushKernel.CompileKey
         mla_token_bytes: int
         # Indexer cache entry: values, then a 4-byte scale.
         index_token_bytes: int
+        # False: the indexer rows only; the MLA rows move by the copy engine
+        # (ShardQ v2's rank-major layout, `rank_major`).
+        push_mla: bool = True
 
     @staticmethod
     def kernel(compile_key: CompileKey) -> Any:
@@ -120,6 +123,7 @@ class DcpContextPushKernel(VllmCuTeDSLJitKernel["DcpContextPushKernel.CompileKey
         ctas_per_page = PAGE_TOKENS // tokens_per_cta
         world = compile_key.world
         mla_bytes = compile_key.mla_token_bytes
+        push_mla = compile_key.push_mla
         index_bytes = compile_key.index_token_bytes - 4
         assert mla_bytes % 16 == 0 and index_bytes % 16 == 0
         mla_page = PAGE_TOKENS * mla_bytes
@@ -206,24 +210,25 @@ class DcpContextPushKernel(VllmCuTeDSLJitKernel["DcpContextPushKernel.CompileKey
                     Int64(dst_addrs[d]) + dst_index_offset for d in range(world)
                 ]
 
-                # MLA blocks may span several pages.
-                mla_src = (
-                    mla_base
-                    + Int64(mla_block_table[req, page // mla_pages_per_block])
-                    * mla_block_stride
-                    + Int64((page % mla_pages_per_block) * mla_page)
-                )
-                copy_tokens(
-                    mla_src,
-                    mla_dst,
-                    dst_page,
-                    rank,
-                    local0,
-                    num_mla,
-                    mla_page,
-                    0,
-                    mla_bytes,
-                )
+                if cutlass.const_expr(push_mla):
+                    # MLA blocks may span several pages.
+                    mla_src = (
+                        mla_base
+                        + Int64(mla_block_table[req, page // mla_pages_per_block])
+                        * mla_block_stride
+                        + Int64((page % mla_pages_per_block) * mla_page)
+                    )
+                    copy_tokens(
+                        mla_src,
+                        mla_dst,
+                        dst_page,
+                        rank,
+                        local0,
+                        num_mla,
+                        mla_page,
+                        0,
+                        mla_bytes,
+                    )
                 index_src = (
                     index_base
                     + Int64(index_block_table[req, page]) * index_block_stride
@@ -282,8 +287,10 @@ class DcpContextPushKernel(VllmCuTeDSLJitKernel["DcpContextPushKernel.CompileKey
 
         return host_entrypoint
 
-    def get_warmup_keys(self, **key: int) -> list[CompileKey]:  # type: ignore[override]
-        return [self.CompileKey(**key)]
+    def get_warmup_keys(  # type: ignore[override]
+        self, *, push_mla: tuple[bool, ...] = (True,), **key: int
+    ) -> list[CompileKey]:
+        return [self.CompileKey(**key, push_mla=p) for p in push_mla]
 
     def warmup_inputs(self, compile_key: CompileKey) -> tuple[Any, ...]:
         def table():
@@ -330,13 +337,14 @@ class DcpContextPushKernel(VllmCuTeDSLJitKernel["DcpContextPushKernel.CompileKey
         dst_addrs: torch.Tensor,
         dst_index_offset: int,
         rank: int,
+        push_mla: bool = True,
     ) -> CuTeDSLLaunchSpec[CompileKey]:
         """Push this rank's KV of each request's `seq_lens` tokens (MLA entries
         of its context only) to the workspace pages from `dst_block_table[:, 0]`
         on. The caches are [blocks, block_size, token_bytes] byte views (MLA
         blocks of whole pages, indexer blocks of one page). `dst_addrs` holds
         every rank's workspace: MLA pages, then indexer pages at
-        `dst_index_offset`."""
+        `dst_index_offset`. With `push_mla=False` only the indexer rows move."""
         assert mla_cache.shape[1] % PAGE_TOKENS == 0 and index_cache.shape[1] == (
             PAGE_TOKENS
         )
@@ -346,6 +354,7 @@ class DcpContextPushKernel(VllmCuTeDSLJitKernel["DcpContextPushKernel.CompileKey
             world=dst_addrs.shape[0],
             mla_token_bytes=mla_cache.shape[-1],
             index_token_bytes=index_cache.shape[-1],
+            push_mla=push_mla,
         )
         return compile_key, (
             mla_cache.data_ptr(),

@@ -537,6 +537,17 @@ def _layer_forward(layer, q, kv_c, k_pe, kv_cache, metadata, q_rep=None):
     return layer.forward_impl(*args, q_dcp_replicated=q_rep)
 
 
+def _num_groups(seq_lens, max_pages: int) -> int:
+    """ShardQ v2's greedy request groups of at most `max_pages` pages."""
+    groups, used = 1, 0
+    for n in seq_lens:
+        pages = -(-n // PAGE)
+        if used + pages > max_pages:
+            groups, used = groups + 1, 0
+        used += pages
+    return groups
+
+
 def _min_topk_recall(topk: torch.Tensor, ref: torch.Tensor) -> float:
     """The smallest share of a token's `ref` keys that `topk` selects."""
     keys = torch.sort(topk, dim=1).values.contiguous()
@@ -545,14 +556,19 @@ def _min_topk_recall(topk: torch.Tensor, ref: torch.Tensor) -> float:
     return float((found / (ref >= 0).sum(1).clamp(min=1)).min())
 
 
-def _layer_worker(rank, world, init_file, cache_dtype, kernel, comm_backend):
+def _layer_worker(
+    rank, world, init_file, cache_dtype, kernel, comm_backend, layout="stock"
+):
     """One rank of a DCP = TP group running a real K3.1 DSA layer.
 
     The profile run allocates the workspace and runs one full-size DCP-path
-    step. DCP ShardQ steps (short pieces and leading decodes included) then
-    match the DCP path, top-k included, without compiling any kernel after
-    warmup. Small steps, steps beyond the workspace, interleave-64 DCP and
-    disaggregated decode instances keep the DCP path.
+    step (ShardQ v2: one of the steps its planner leaves on the DCP path).
+    DCP ShardQ steps (short pieces and leading decodes included) then match
+    the DCP path, top-k included, without compiling any kernel after warmup.
+    Small steps, steps beyond the workspace (stock layout), interleave-64 DCP
+    and disaggregated decode instances keep the DCP path. Under ShardQ v2 a
+    workspace that holds one request at a time runs every step in request
+    groups, with the same top-k and output, bit for bit.
     """
     from tests.v1.attention.utils import create_vllm_config
     from vllm.config import CUDAGraphMode, KVTransferConfig, set_current_vllm_config
@@ -594,6 +610,8 @@ def _layer_worker(rank, world, init_file, cache_dtype, kernel, comm_backend):
     config.attention_config.sparse_mla_shard_q = True
     config.kernel_config.flashinfer_sparse_mla_kernel = kernel
     config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
+    config.attention_config.dcp_prefill_layout = layout
+    v2 = layout == "shardq_v2"
     # The profile run sizes the workspace once, for every step below.
     max_pages = max(_num_pages(lens) for lens in LAYER_STEPS.values())
     dcp.workspace_pages = lambda _: max_pages
@@ -644,6 +662,8 @@ def _layer_worker(rank, world, init_file, cache_dtype, kernel, comm_backend):
             push_key = dict(
                 world=world, mla_token_bytes=mla_bytes, index_token_bytes=INDEX_ENTRY
             )
+            # (ShardQ v2: the indexer-rows-only push of rank-major steps too.)
+            push_key["push_mla"] = (True, False) if v2 else (True,)
             assert registry._registrations[DCP_CONTEXT_PUSH_KERNEL] == [((), push_key)]
             registry.warmup()
 
@@ -663,6 +683,10 @@ def _layer_worker(rank, world, init_file, cache_dtype, kernel, comm_backend):
             manager.query_gather = recorded("gather", manager.query_gather)
             manager.combine = recorded("combine", manager.combine)
             profile_tokens = config.scheduler_config.max_num_batched_tokens
+            # ShardQ v2 leaves bounded steps on the DCP path.
+            dcp_path_tokens = (
+                dcp.dcp_fallback_max_tokens(config) if v2 else profile_tokens
+            )
             local_heads = LAYER_HEADS // world
             for _ in range(2):
                 _layer_forward(
@@ -674,8 +698,8 @@ def _layer_worker(rank, world, init_file, cache_dtype, kernel, comm_backend):
                     None,
                 )
             assert calls == [
-                ("gather", profile_tokens, local_heads),
-                ("combine", profile_tokens, LAYER_HEADS),
+                ("gather", dcp_path_tokens, local_heads),
+                ("combine", dcp_path_tokens, LAYER_HEADS),
             ], calls
             assert dcp._workspace_buffer is not None
             assert dcp._workspace_buffer.storage.numel() == (
@@ -687,7 +711,7 @@ def _layer_worker(rank, world, init_file, cache_dtype, kernel, comm_backend):
             compiled: list[str] = []
             monitoring = [False]
 
-            def record(*, backend, event, fn_name, detail=None):
+            def record(*, backend, event, fn_name, detail=None, **_):
                 if monitoring[0]:
                     compiled.append(f"{backend} {event}: {fn_name}")
 
@@ -710,9 +734,23 @@ def _layer_worker(rank, world, init_file, cache_dtype, kernel, comm_backend):
             # The DCP path on the same steps, from a builder whose workspace is
             # too small for them.
             dcp.workspace_pages = lambda _: 16
+            # (ShardQ v2 would run them in request groups.)
+            config.attention_config.dcp_prefill_layout = "stock"
             small = FlashInferMLASparseTRTLLMBackend.get_builder_cls()(
                 spec, [layer.layer_name], config, device
             )
+            config.attention_config.dcp_prefill_layout = layout
+            # ShardQ v2: a workspace of one request at a time, which runs
+            # every step of several requests in request groups.
+            grouped = None
+            group_pages = max(
+                -(-(c + n) // PAGE) for lens in LAYER_STEPS.values() for c, n in lens
+            )
+            if v2:
+                dcp.workspace_pages = lambda _: group_pages
+                grouped = FlashInferMLASparseTRTLLMBackend.get_builder_cls()(
+                    spec, [layer.layer_name], config, device
+                )
             for name, lens in LAYER_STEPS.items():
                 rep = Replicated(lens, mla_bytes, fill_random=False)
                 kv_c, k_pe, _ = _real_kv(rep, cache_dtype)
@@ -786,10 +824,49 @@ def _layer_worker(rank, world, init_file, cache_dtype, kernel, comm_backend):
                     torch.sort(decode_topk, dim=1).values,
                     torch.sort(dcp_topk[:num_decode_tokens], dim=1).values,
                 ), name
-                # The prefill tokens' MLA entries are complete in the workspace.
+                # The prefill tokens' MLA entries are complete in the workspace
+                # (token-ordered MLA pages; rank-major ones hold the same rows
+                # elsewhere, which the attention reads).
                 ws_mla = context.mla_view(mla_cache)
                 ws_index = context.index_view(index_cache)
-                check_workspace(ws_mla, ws_index, rep, num_decodes=num_decodes)
+                if context.rank_major is None:
+                    check_workspace(ws_mla, ws_index, rep, num_decodes=num_decodes)
+                if grouped is not None:
+                    # Every step again in request groups: the same top-k keys
+                    # and, over the same key order, the same output, bit for bit.
+                    grouped_metadata = grouped.build(0, step)
+                    grouped_context = grouped_metadata.shardq.gathered_context
+                    assert grouped_context.num_groups == _num_groups(
+                        [c + n for c, n in lens[num_decodes:]], group_pages
+                    ), name
+                    score(inputs, grouped_metadata, index_metadata)
+                    grouped_topk = topk_buffer[num_decode_tokens:num_scored]
+                    # FP32 indexer logits (Kimi K3's default) take the per-row
+                    # prefill top-k, which places a row's keys by shared-memory
+                    # atomics: the same keys, in no fixed order.
+                    assert torch.equal(
+                        torch.sort(grouped_topk, dim=1).values,
+                        torch.sort(local_topk, dim=1).values,
+                    ), name
+                    # The decode rows' DCP top-k merge emits its keys in a
+                    # fixed order (the sparse MLA sums in key order).
+                    assert torch.equal(
+                        topk_buffer[:num_decode_tokens], decode_topk
+                    ), name
+                    grouped_topk.copy_(local_topk)
+                    assert torch.equal(forward(grouped_metadata), out), name
+                    # The single-group step again, for the checks below, with
+                    # the keys in the order `out` attended them.
+                    score(inputs, metadata, index_metadata)
+                    assert torch.equal(
+                        topk_buffer[:num_decode_tokens], decode_topk
+                    ), name
+                    rescored = topk_buffer[num_decode_tokens:num_scored]
+                    assert torch.equal(
+                        torch.sort(rescored, dim=1).values,
+                        torch.sort(local_topk, dim=1).values,
+                    ), name
+                    rescored.copy_(local_topk)
                 # A replicated query (DCP query replication) is left aside.
                 q_rep = get_tp_group().all_gather(q, dim=1)
                 assert torch.equal(forward(metadata, q_rep), out)
@@ -814,7 +891,9 @@ def _layer_worker(rank, world, init_file, cache_dtype, kernel, comm_backend):
             ws_mla, ws_index = ws_mla.clone(), ws_index.clone()
             assert context is not None
             context.gather(*next_shard)
-            check_workspace(ws_mla, ws_index, rep, num_decodes=num_decodes)
+            context.wait_mla()
+            if context.rank_major is None:
+                check_workspace(ws_mla, ws_index, rep, num_decodes=num_decodes)
 
             # Steps that keep the DCP path (each fits the workspace): fewer
             # than sparse_mla_shard_q_min_tokens prefill tokens (after a
@@ -846,14 +925,22 @@ def _layer_worker(rank, world, init_file, cache_dtype, kernel, comm_backend):
         pytest.param("nvfp4_ds_mla", "prims_ts", "ag_rs", marks=_needs_prims_ts),
     ],
 )
+@pytest.mark.parametrize("layout", ["stock", "shardq_v2"])
 def test_dsa_layer_runs_dcp_prefill_as_shardq(
-    cache_dtype, kernel, comm_backend, tmp_path
+    cache_dtype, kernel, comm_backend, layout, tmp_path
 ):
     import torch.multiprocessing as mp
 
     world = min(torch.accelerator.device_count(), 4)
     mp.spawn(
         _layer_worker,
-        args=(world, str(tmp_path / "dist_init"), cache_dtype, kernel, comm_backend),
+        args=(
+            world,
+            str(tmp_path / "dist_init"),
+            cache_dtype,
+            kernel,
+            comm_backend,
+            layout,
+        ),
         nprocs=world,
     )

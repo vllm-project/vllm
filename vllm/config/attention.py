@@ -187,6 +187,65 @@ class AttentionConfig:
     `max_decode_query_len` tokens) for `sparse_mla_shard_q` to apply. Below
     it the all-to-all exchanges can cost more than they save."""
 
+    dcp_prefill_layout: Literal["stock", "shardq_v2"] = "stock"
+    """How DCP ShardQ prefill steps (`sparse_mla_shard_q` under DCP) lay out
+    and move their gathered context. "stock" keeps the upstream layout: one
+    token-ordered gather per layer, and a step whose prefill context does not
+    fit the workspace takes the DCP path whole. "shardq_v2"
+    (vllm.v1.attention.ops.dcp_shardq.context) holds 2M context tokens, runs
+    larger steps in request groups that each fit, plans the indexer chunks so
+    every rank scores equal row counts in the same number of calls (ranks
+    without rows of a chunk skip it), moves a single group's context MLA rows
+    rank-major on the copy engine while the indexer runs, writes the new
+    tokens' MLA rows into the local cache and the workspace with one kernel,
+    and, on a per-tensor FP8 cache, exchanges the 16-bit query before W_UK and
+    the value output after W_UV (all TP heads of W_UK / W_UV are kept on each
+    rank: about 0.5 GB per GPU for Kimi K3.1). It also bounds the DCP path's
+    MQA rows like `dcp_path_row_bound`. Requires the FlashInfer sparse MLA
+    trtllm-gen backend; elsewhere the stock layout runs."""
+
+    shard_q_own_stream: bool = False
+    """"shardq_v2" only: run the rank-major context copies on a CUDA stream of
+    their own (created with the driver API). The default side stream comes
+    from torch's stream pool, which can hand out the forward's own stream, in
+    which case the copies run in line with the forward."""
+
+    shard_q_split: Literal["fold", "request_local"] = "fold"
+    """"shardq_v2" only: how a DCP ShardQ step of several requests splits its
+    prefill tokens across ranks. "fold" is the per-request two-piece fold.
+    "request_local" gives each rank about n / world tokens of even attention
+    work in few runs of few requests (requests laid out by context length),
+    and the rank-major copies skip the ranks without rows of a request."""
+
+    shard_q_prefetch: bool = False
+    """"shardq_v2" only: a rank-major step whose rows fit half of the
+    workspace's MLA pages alternates the halves by DSA layer and copies the next
+    layer's context MLA rows into the other half while the layers in between
+    run."""
+
+    dcp_path_row_bound: bool = False
+    """Bound the rows of one DCP-path MQA pass (query gather, DCP-local sparse
+    attention with LSE, LSE combine, W_UV) and run steps with more MQA rows in
+    row chunks of that bound, end to end; rows are independent, so the output
+    is the whole step's. The memory profile then claims one chunk's working
+    set, and FlashInfer's trtllm-gen softmax-stats slab holds that many rows.
+    On a decode-only instance (P/D kv_consumer, not kv_both) the bound is the
+    DCP workspace's tokens (its rare larger steps stay on the direct
+    symmetric-memory collectives instead of their NCCL fallback, whose
+    communicator buffers stay allocated), and the slab holds the decode rows.
+    "shardq_v2" implies it (bound: the steps its planner leaves on the DCP
+    path). Off: the DCP path takes a step's rows in one pass."""
+
+    dcp_startup_guard: bool = False
+    """Start-up robustness of the direct (symmetric-memory) DCP collectives,
+    which wait for their peers on the device. While the worker starts (compile,
+    warmup, CUDA-graph capture), every eager direct collective first waits for
+    its group on a host barrier, so a rank stalled by a JIT build or a cubin
+    load cannot exhaust its peers' device wait; afterwards only the first
+    collective after an explicit arrival request does. A watcher thread per
+    device aborts the worker when its CUDA context faults (e.g. a collective's
+    timeout trap), so the engine fails instead of hanging."""
+
     minimax_m3_indexer_cp: bool = False
     """MiniMax M3 on ROCm with tensor_parallel_size > 1: score the sparse
     indexer context-parallel at decode. Each rank reads 1/TP of the index
@@ -263,6 +322,18 @@ class AttentionConfig:
                 "TORCH_SDPA is only supported for multi-modal encoder attention "
                 "and cannot be used as a decoder attention backend."
             )
+        if self.dcp_prefill_layout != "shardq_v2":
+            v2_only = {
+                "shard_q_own_stream": self.shard_q_own_stream,
+                "shard_q_split": self.shard_q_split != "fold",
+                "shard_q_prefetch": self.shard_q_prefetch,
+            }
+            set_fields = [name for name, on in v2_only.items() if on]
+            if set_fields:
+                raise ValueError(
+                    f"{', '.join(set_fields)} require(s) "
+                    "dcp_prefill_layout='shardq_v2'."
+                )
         # Checked here rather than at indexer selection, which the two CP
         # backends reach separately: bf16 goes to the Triton indexer and fp8
         # to the AITER MSA one, so neither ever sees the other's dtype and

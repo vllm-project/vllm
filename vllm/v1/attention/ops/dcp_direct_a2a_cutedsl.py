@@ -19,8 +19,9 @@ from typing import Any
 import cutlass
 import cutlass.cute as cute
 import torch
-from cutlass import Float16, Float32, Int32, Int64, Uint16, Uint32
+from cutlass import Float16, Float32, Int32, Int64, Uint16, Uint32, dsl_user_op
 from cutlass._mlir.dialects import llvm
+from cutlass._mlir.extras import types as _T
 
 from vllm.cute_utils import recast_val
 from vllm.cute_utils.cvt import bf16x2_to_fp32x2, fp32x2_to_bf16x2
@@ -31,8 +32,15 @@ from vllm.model_executor.warmup.jit_warmup_cutedsl_helper import (
     VllmCuTeDSLJitKernel,
 )
 
-# Matches kSpinLimit of the CUDA implementation.
-_SPIN_LIMIT = 100_000_000
+# The combine waits for every source by wall-clock time (%globaltimer), not by
+# a poll count: a poll count is a hardware-dependent time (it expired in well
+# under a minute on some VR200 nodes), and a peer can legitimately lag that long
+# while it compiles or loads kernels during start-up warmup and graph capture.
+# A lagging peer must not kill the engine (the trap is sticky); only a wait
+# longer than this bound is treated as a deadlock.
+_WAIT_TIMEOUT_NS = 600 * 1_000_000_000
+# Read the timer once per this many polls (a power of two, minus one).
+_TIMER_POLL_MASK = 1023
 # LSE element type, a runtime argument of the push (one compile serves all).
 _LSE_KINDS = {torch.float32: 0, torch.bfloat16: 1, torch.float16: 2}
 _HEAD_DIM = 512
@@ -62,6 +70,23 @@ def _st(addr: Int64, value, **kwargs) -> None:
 
 def _take_ticket(addr: Int64) -> Int32:
     return cute.arch.atomic_add(_ptr(Int32, addr), Int32(1), sem="relaxed", scope="gpu")
+
+
+@dsl_user_op
+def _globaltimer_ns(*, loc=None, ip=None) -> Int64:
+    return Int64(
+        llvm.inline_asm(
+            _T.i64(),
+            [],
+            "mov.u64 $0, %globaltimer;",
+            "=l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
 
 
 def _epoch_tensor() -> Any:
@@ -347,15 +372,17 @@ class DirectDCPA2ACombineKernel(VllmCuTeDSLJitKernel[_CompileKey]):
                 signal_addr = received_signal + (slot + Int64(lane)) * Int64(4)
                 expected = Int32(next_epoch)
                 spins = Int32(0)
+                start = _globaltimer_ns()
                 while _ld(Int32, signal_addr, sem="acquire", scope="sys") != expected:
                     spins += Int32(1)
-                    if spins > Int32(_SPIN_LIMIT):
-                        cute.printf(
-                            "direct DCP A2A timeout source=%d epoch=%d\n",
-                            lane,
-                            expected,
-                        )
-                        llvm.intr_trap()
+                    if (spins & Int32(_TIMER_POLL_MASK)) == Int32(0):  # noqa: SIM102
+                        if _globaltimer_ns() - start > Int64(_WAIT_TIMEOUT_NS):
+                            cute.printf(
+                                "direct DCP A2A timeout source=%d epoch=%d\n",
+                                lane,
+                                expected,
+                            )
+                            llvm.intr_trap()
             cute.arch.sync_threads()
 
             token_head = cta * Int32(warps) + warp

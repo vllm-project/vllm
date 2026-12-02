@@ -1209,6 +1209,37 @@ def get_dcp_workspace_max_num_tokens(vllm_config: VllmConfig) -> int:
     )
 
 
+def dcp_path_rows_bound(vllm_config: VllmConfig) -> int | None:
+    """Most MQA rows one DCP-path pass (query gather, DCP-local attention, LSE
+    combine) takes on this instance under `AttentionConfig.dcp_path_row_bound`
+    (implied by `dcp_prefill_layout="shardq_v2"`), or None when unbounded.
+
+    A decode-only instance (P/D kv_consumer, not kv_both) serves decode and
+    spec-verify steps, which fit the DCP workspace
+    (`get_dcp_workspace_max_num_tokens`: the direct symmetric-memory query
+    gather and combine are sized for them). Its rare larger steps (local
+    recompute after a KV load failure or a preemption, cache-hit suffixes) run
+    in row chunks of that many rows instead of taking the NCCL fallback of the
+    gather and the combine: an all-gather and an all-to-all over the DCP group,
+    whose communicator buffers (GiBs per GPU over a multi-node 16-rank group)
+    stay allocated from their first use. Rows are independent, so the chunks
+    compute the whole step's output."""
+    attention_config = vllm_config.attention_config
+    if not (
+        attention_config.dcp_path_row_bound
+        or attention_config.dcp_prefill_layout == "shardq_v2"
+    ):
+        return None
+    kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
+    if (
+        kv_transfer_config is None
+        or not kv_transfer_config.is_kv_consumer
+        or kv_transfer_config.is_kv_producer
+    ):
+        return None
+    return get_dcp_workspace_max_num_tokens(vllm_config)
+
+
 def reserve_query_head_storage(
     query: torch.Tensor, padded_num_heads: int
 ) -> torch.Tensor:
@@ -1331,6 +1362,7 @@ class DirectDCPA2AWorkspace(DirectCPWorkspace):
             self.max_num_tokens,
             is_lse_base_on_e,
         )
+        self.arrive()
         if self.cutedsl_counters is None:
             torch.ops._C.direct_dcp_a2a_lse_reduce(*args)
         else:
@@ -1487,6 +1519,7 @@ class DirectDCPQGatherWorkspace(DirectCPWorkspace):
             ),
         )
         query_multicast_ptr, signal_multicast_ptr = self.multicast_ptrs[ubatch]
+        self.arrive()
         torch.ops._C.direct_dcp_q_gather(
             local_query,
             output,
@@ -1607,6 +1640,7 @@ class DirectDCPKVGatherWorkspace(DirectCPWorkspace):
                 f"DCP kv-gather ubatch {ubatch} exceeds {self.num_ubatches} slots"
             )
         kv_multicast_ptr, signal_multicast_ptr = self.multicast_ptrs[ubatch]
+        self.arrive()
         torch.ops._C.direct_dcp_kv_gather(
             local_kv,
             self.received_kv[ubatch],

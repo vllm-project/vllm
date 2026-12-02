@@ -3,7 +3,7 @@
 """Custom Sparse Attention Indexer layers."""
 
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
@@ -980,15 +980,19 @@ def sparse_attn_indexer(
         prefill_kv_cache = kv_cache
         prefill_dcp_world_size = dcp_world_size
         indices = prefill_metadata.shardq_gather_indices
+        # (chunk, the cache it scores) of every prefill chunk, in order.
+        chunk_caches: Iterator[tuple[Any, torch.Tensor]] | None = None
         if dcp_world_size > 1 and (
             dcp_shardq := dcp_shardq_context(forward_context, k_cache_prefix)
         ):
             # A DCP ShardQ step scores its prefill tokens over a gathered copy
             # of their keys, as a non-DCP ShardQ step does: no top-k merge
-            # across ranks. Its decode tokens keep the DCP decode path.
+            # across ranks. Its decode tokens keep the DCP decode path. Each
+            # request group (ShardQ v2) is gathered right before its chunks;
+            # a step of one group gathers once.
             mla_layer_name, gathered_context = dcp_shardq
             assert num_decode_tokens == gathered_context.num_decode_tokens
-            prefill_kv_cache = gathered_context.gather(
+            chunk_caches = gathered_context.gathered_indexer_chunks(
                 forward_context.no_compile_layers[mla_layer_name].kv_cache,
                 attn_metadata[mla_layer_name].block_table,  # type: ignore[attr-defined]
                 kv_cache,
@@ -997,6 +1001,8 @@ def sparse_attn_indexer(
             prefill_chunks = gathered_context.indexer_chunks
             prefill_dcp_world_size = 1
             indices = gathered_context.gather_indices
+        if chunk_caches is None:
+            chunk_caches = iter([(chunk, prefill_kv_cache) for chunk in prefill_chunks])
 
         # Get the shared workspace buffers once, sized for this batch's largest
         # chunk rather than the profiled bound (total_seq_lens), so the scratch
@@ -1006,7 +1012,8 @@ def sparse_attn_indexer(
         # scales) based on use_fp4_cache.
         workspace_manager = current_workspace_manager()
         values_spec, scales_spec = _gather_workspace_shapes(
-            max(c.max_local_total_seq_lens for c in prefill_chunks),
+            # ShardQ v2 skips the chunks a rank scores no rows of, possibly all.
+            max((c.max_local_total_seq_lens for c in prefill_chunks), default=1),
             head_dim,
             fp8_dtype,
             use_fp4_cache,
@@ -1041,7 +1048,9 @@ def sparse_attn_indexer(
             prefill_q, prefill_weights = q_quant[indices], weights[indices]
             if q_scale is not None:
                 prefill_q_scale = q_scale[indices]
-        for chunk in prefill_chunks:
+        # Under DCP ShardQ the iteration runs the context gathers (collective):
+        # exhaust it.
+        for chunk, prefill_kv_cache in chunk_caches:
             cu_seqlen_ks = chunk.cu_seqlen_ks
             cu_seqlen_ke = chunk.cu_seqlen_ke
             assert chunk.local_cu_seq_lens is not None

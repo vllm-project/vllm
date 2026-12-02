@@ -16,20 +16,33 @@ one Triton kernel, or fall back to NCCL when the TP group has no symmetric
 memory.
 """
 
+import functools
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
 import torch
 import torch.distributed as dist
 
+from vllm.distributed.device_communicators.symm_rendezvous import peer_rendezvous
 from vllm.distributed.parallel_state import get_tp_group
 from vllm.logger import init_logger
+from vllm.model_executor.warmup.jit_warmup import kernel_launcher
+from vllm.model_executor.warmup.jit_warmup_triton_helper import (
+    LaunchSpec,
+    TritonWarmupTensor,
+    VllmTritonJitKernel,
+    triton_scalar_specialization_rep,
+)
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backend import max_decode_query_len
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
-from vllm.v1.attention.ops.cp_common import DirectCPWorkspace, direct_cp_enabled
+from vllm.v1.attention.ops.cp_common import (
+    DirectCPWorkspace,
+    direct_cp_enabled,
+    symm_mem,
+)
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
 logger = init_logger(__name__)
@@ -63,6 +76,11 @@ class ShardQMetadata:
     # Under DCP, the gathered context this rank's tokens attend instead of the
     # DCP-local caches (vllm.v1.attention.ops.dcp_shardq).
     gathered_context: "DcpShardQContext | None" = None
+    # The row exchanges' (source offsets, destination addresses), built once
+    # per step and shape (shard_rows / unshard_rows).
+    push_rows: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = field(
+        default_factory=dict, repr=False
+    )
 
     @property
     def local_token_ids(self) -> torch.Tensor:
@@ -440,3 +458,307 @@ def unshard_out(
     if decode_out is not None:
         restored[: metadata.num_decode_tokens] = decode_out
     return restored
+
+
+# Row exchanges over symmetric memory -----------------------------------------
+#
+# Generic pieces shared with other token-sharded paths: geometrically grown
+# symmetric-memory buffers keyed by (group, role, dtype) (`_symm_buffer`) and a
+# one-kernel push of rows to absolute peer addresses between two barriers
+# (`_push_rows`). DCP ShardQ v2 (`dcp_prefill_layout="shardq_v2"`) uses them to
+# exchange the 16-bit query before W_UK and the value output after W_UV
+# (`shard_rows` / `unshard_rows`), and for the rank-major context's flag words.
+
+
+@dataclass
+class _SymmBuffer:
+    storage: torch.Tensor
+    handle: Any
+    # Every rank's buffer address, [world].
+    peer_ptrs: torch.Tensor
+
+
+# Grown geometrically; outgrown buffers stay alive for queued kernels.
+_buffers: dict[tuple, _SymmBuffer] = {}
+_retired: list[_SymmBuffer] = []
+
+
+def _symm_buffer(
+    group: dist.ProcessGroup, role: str, numel: int, dtype: torch.dtype, device
+) -> _SymmBuffer:
+    """The symmetric-memory buffer `role` of `group` with at least `numel`
+    elements of `dtype`. Sizes must depend only on values every rank shares
+    (the configuration, the step's split), so every rank grows (and
+    rendezvouses) in lockstep. Roles starting with "q_pad" are zeroed once:
+    no exchange writes their padding heads."""
+    key = (group.group_name, role, dtype)
+    buf = _buffers.get(key)
+    if buf is not None and buf.storage.numel() >= numel:
+        return buf
+    if buf is not None:
+        _retired.append(buf)
+    capacity = max(numel, 2 * buf.storage.numel() if buf is not None else 0)
+    storage = symm_mem.empty(capacity, dtype=dtype, device=device)
+    if role.startswith("q_pad"):
+        storage.view(torch.uint8).zero_()
+    # Peer stores and barriers only: no multicast object (the rack's pool is
+    # shared, and outgrown buffers keep theirs alive).
+    handle = peer_rendezvous(storage, group.group_name)
+    peer_ptrs = torch.tensor(
+        [
+            handle.get_buffer(peer, [capacity], dtype, 0).data_ptr()
+            for peer in range(group.size())
+        ],
+        dtype=torch.int64,
+        device=device,
+    )
+    buf = _buffers[key] = _SymmBuffer(storage, handle, peer_ptrs)
+    return buf
+
+
+class PushRowsKernel(VllmTritonJitKernel["PushRowsKernel.CompileKey"]):
+    """Copy `width` elements of `src` from `src_offsets[row]` to the absolute
+    address `dst_addresses[row]` (a peer's symmetric memory)."""
+
+    BLOCK = 1024
+
+    @dataclass(frozen=True)
+    class CompileKey:
+        dtype: torch.dtype
+        # Triton specializes the row width (1, multiples of 16, others) and
+        # the source address (16-byte aligned or not).
+        width: int
+        src_aligned: bool
+
+    @staticmethod
+    @triton.jit
+    def shardq_push_rows_kernel(
+        src, src_offsets, dst_addresses, width, BLOCK: tl.constexpr
+    ):
+        row = tl.program_id(0)
+        col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+        mask = col < width
+        source = tl.load(src_offsets + row)
+        dst = tl.load(dst_addresses + row).to(tl.pointer_type(src.dtype.element_ty))
+        tl.store(dst + col, tl.load(src + source + col, mask=mask), mask=mask)
+
+    # A descriptive CUDA symbol for traces.
+    kernel = shardq_push_rows_kernel
+
+    def dispatch(  # type: ignore[override]
+        self, *, dtype: torch.dtype, width: int, src_aligned: bool
+    ) -> CompileKey:
+        return self.CompileKey(
+            dtype=dtype,
+            width=triton_scalar_specialization_rep(width),
+            src_aligned=src_aligned,
+        )
+
+    def get_warmup_keys(  # type: ignore[override]
+        self, *, rows: tuple[tuple[torch.dtype, int], ...]
+    ) -> list[CompileKey]:
+        """Keys of exchanges of rows of `width` elements of `dtype`, for each
+        `(dtype, width)` of `rows`. A source of whole 16-byte rows starts
+        aligned, at any row."""
+        keys = []
+        for dtype, width in rows:
+            aligned = width * dtype.itemsize % 16 == 0
+            for src_aligned in dict.fromkeys((True, aligned)):
+                keys.append(
+                    self.dispatch(dtype=dtype, width=width, src_aligned=src_aligned)
+                )
+        return keys
+
+    def warmup_inputs(self, compile_key: CompileKey) -> dict[str, Any]:
+        return dict(
+            src=TritonWarmupTensor(compile_key.dtype, aligned=compile_key.src_aligned),
+            src_offsets=TritonWarmupTensor(torch.int64),
+            dst_addresses=TritonWarmupTensor(torch.int64),
+            width=compile_key.width,
+        )
+
+    @kernel_launcher
+    def __call__(
+        self,
+        src: torch.Tensor,
+        src_offsets: torch.Tensor,
+        dst_addresses: torch.Tensor,
+        width: int,
+    ) -> LaunchSpec:
+        return (src_offsets.shape[0], triton.cdiv(width, self.BLOCK)), dict(
+            BLOCK=self.BLOCK
+        )
+
+
+PUSH_ROWS_KERNEL = PushRowsKernel()
+
+
+def _push_rows(
+    src: torch.Tensor,
+    src_offsets: torch.Tensor,
+    dst_addresses: torch.Tensor,
+    width: int,
+    handle: Any,
+) -> None:
+    """Push rows of `src` (element offsets `src_offsets`) to peer addresses
+    `dst_addresses`, between two barriers of `handle`'s group: the first lets
+    peers finish reading the previous exchange, the second publishes this
+    one."""
+    handle.barrier()
+    if src_offsets.numel():
+        PUSH_ROWS_KERNEL(src, src_offsets, dst_addresses, width)
+    handle.barrier()
+
+
+@functools.cache
+def _tp_has_symm_mem() -> bool:
+    # A collective probe; every TP rank reaches the first exchange together.
+    return direct_cp_enabled(get_tp_group(), torch.bfloat16, None)
+
+
+def _rows_use_symm_mem() -> bool:
+    return symm_mem is not None and _tp_has_symm_mem()
+
+
+def max_rank_tokens(max_tokens: int, max_reqs: int, world: int) -> int:
+    """The most tokens a rank owns in a step of `max_tokens` tokens over
+    `max_reqs` requests: two pieces of ceil(n / (2 * world)) per request."""
+    return min(max_tokens, -(-max_tokens // world) + 2 * max_reqs)
+
+
+def reserve_shard_rows_buffers(
+    max_tokens: int,
+    max_reqs: int,
+    num_local_heads: int,
+    q_dim: int,
+    out_dim: int,
+    dtype: torch.dtype,
+    device: torch.device,
+) -> None:
+    """Allocate `shard_rows` / `unshard_rows` buffers of a worst-case step in
+    the memory profile (symmetric memory lives outside the torch caching
+    allocator for good, so it counts as non-torch memory; NCCL transients are
+    reserved inside the profiled peak instead)."""
+    group = get_tp_group()
+    world = group.world_size
+    q_numel = (
+        max_rank_tokens(max_tokens, max_reqs, world) * world * num_local_heads * q_dim
+    )
+    out_numel = max_tokens * num_local_heads * out_dim
+    if _rows_use_symm_mem():
+        _symm_buffer(group.device_group, "rows_q", q_numel, dtype, device)
+        _symm_buffer(group.device_group, "rows_out", out_numel, dtype, device)
+    else:
+        _ = torch.empty(
+            2 * (q_numel + out_numel) * dtype.itemsize, dtype=torch.uint8, device=device
+        )
+
+
+def _rank_rows(metadata: ShardQMetadata, device: torch.device):
+    """(destination rank, position there) of each `token_ids` row."""
+    key = ("rank_rows",)
+    rows = metadata.push_rows.get(key)
+    if rows is None:
+        counts = metadata.num_tokens_per_rank
+        host = torch.from_numpy(
+            np.stack(
+                (
+                    np.repeat(np.arange(len(counts)), counts),
+                    np.concatenate([np.arange(n) for n in counts] or [[]]),
+                )
+            ).astype(np.int64)
+        )
+        if device.type == "cuda":
+            host = host.pin_memory()
+        rows = metadata.push_rows[key] = tuple(host.to(device, non_blocking=True))
+    return rows
+
+
+def shard_rows(q: torch.Tensor, metadata: ShardQMetadata) -> torch.Tensor:
+    """[T, H_local, D] head shards of the step's prefill tokens (those after
+    its `num_decode_tokens` decode tokens) -> this rank's token slice with
+    every rank's heads, [T_rank, world * H_local, D], in any dtype and width
+    (e.g. the 16-bit query before W_UK). The symmetric-memory result views a
+    buffer that the next call reuses."""
+    _, heads, dim = q.shape
+    assert q.stride(2) == 1 and q.stride(1) == dim
+    group = get_tp_group()
+    world, rank = group.world_size, group.rank_in_group
+    num_local = metadata.num_tokens_per_rank[rank]
+    all_heads = world * heads
+    if not _rows_use_symm_mem():
+        recv = q.new_empty((world, num_local, heads, dim))
+        dist.all_to_all_single(
+            recv.view(torch.uint8),
+            q.index_select(0, metadata.token_ids).view(torch.uint8),
+            output_split_sizes=None,
+            input_split_sizes=metadata.num_tokens_per_rank,
+            group=group.device_group,
+        )
+        return recv.transpose(0, 1).reshape(num_local, all_heads, dim)
+    buf = _symm_buffer(
+        group.device_group,
+        "rows_q",
+        max(metadata.num_tokens_per_rank) * all_heads * dim,
+        q.dtype,
+        q.device,
+    )
+    key = ("q", q.stride(0), heads, dim, buf.storage.data_ptr())
+    rows = metadata.push_rows.get(key)
+    if rows is None:
+        row_peer, row_pos = _rank_rows(metadata, q.device)
+        # Row t goes to its owner, at its position there and this rank's heads.
+        dst = (row_pos * all_heads + rank * heads) * dim
+        rows = metadata.push_rows[key] = (
+            metadata.token_ids * q.stride(0),
+            buf.peer_ptrs[row_peer] + dst * q.element_size(),
+        )
+    _push_rows(q, *rows, heads * dim, buf.handle)
+    return buf.storage[: num_local * all_heads * dim].view(num_local, all_heads, dim)
+
+
+def unshard_rows(out: torch.Tensor, metadata: ShardQMetadata) -> torch.Tensor:
+    """This rank's token slice [T_rank, world * H_local, D] -> the step's
+    prefill tokens' head shards [T, H_local, D] (e.g. the value output after
+    W_UV). The symmetric-memory result views a buffer that the next call
+    reuses."""
+    _, all_heads, dim = out.shape
+    group = get_tp_group()
+    world, rank = group.world_size, group.rank_in_group
+    heads = all_heads // world
+    num_local = metadata.num_tokens_per_rank[rank]
+    num_tokens = sum(metadata.num_tokens_per_rank)
+    assert out.shape[0] == num_local
+    assert out.stride(2) == 1 and out.stride(1) == dim
+    if not _rows_use_symm_mem():
+        send = out.view(num_local, world, heads, dim).transpose(0, 1).contiguous()
+        recv = out.new_empty((num_tokens, heads, dim))
+        dist.all_to_all_single(
+            recv,
+            send.view(world * num_local, heads, dim),
+            output_split_sizes=metadata.num_tokens_per_rank,
+            input_split_sizes=None,
+            group=group.device_group,
+        )
+        restored = recv.new_empty((num_tokens, heads, dim))
+        restored.index_copy_(0, metadata.token_ids, recv)
+        return restored
+    buf = _symm_buffer(
+        group.device_group, "rows_out", num_tokens * heads * dim, out.dtype, out.device
+    )
+    key = ("out", out.stride(0), heads, dim, buf.storage.data_ptr())
+    rows = metadata.push_rows.get(key)
+    if rows is None:
+        # Local token p's head block j goes to rank j, at the token's row.
+        local = metadata.local_token_ids
+        peers = torch.arange(world, device=out.device)
+        src = (
+            torch.arange(num_local, device=out.device)[:, None] * out.stride(0)
+            + peers[None, :] * heads * dim
+        )
+        dst = buf.peer_ptrs[None, :] + (
+            local[:, None] * heads * dim * out.element_size()
+        )
+        rows = metadata.push_rows[key] = (src.reshape(-1), dst.reshape(-1))
+    _push_rows(out, *rows, heads * dim, buf.handle)
+    return buf.storage[: num_tokens * heads * dim].view(num_tokens, heads, dim)

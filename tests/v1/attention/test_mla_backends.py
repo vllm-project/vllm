@@ -407,6 +407,7 @@ def _bare_mla_layer(
     layer.is_aiter_triton_bf16_bmm_enabled = False
     layer.is_amx_bmm_enabled = False
     layer.dcp_q_replicate = False
+    layer.use_shardq = False
     layer.dcp_manager = None
     layer.quant_config = None
     layer.layer_name = "test"

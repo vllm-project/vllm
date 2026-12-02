@@ -392,7 +392,13 @@ class FlashInferMLASparseTRTLLMMetadataBuilder(FlashInferMLASparseMetadataBuilde
             or vllm_config.cache_config.cache_dtype
         )
         if not use_prims_ts(vllm_config, kv_cache_dtype):
-            reserve_trtllm_gen_buffers(vllm_config, device, self.dcp_world_size)
+            reserve_trtllm_gen_buffers(
+                vllm_config,
+                device,
+                self.dcp_world_size,
+                dcp_shardq_v2=self.dcp_shardq is not None
+                and _shardq_v2_selected(vllm_config),
+            )
 
     def update_draft_decode_metadata(
         self, metadata: FlashInferMLASparseMetadata
@@ -720,8 +726,64 @@ def trtllm_gen_lse_launch_rows(num_rows: int, max_launch_rows: int) -> int:
     return -(-num_rows // launches)
 
 
+def _shardq_v2_selected(vllm_config: VllmConfig) -> bool:
+    return vllm_config.attention_config.dcp_prefill_layout == "shardq_v2"
+
+
+# The fewest rows the softmax-stats slab of a decode-only instance holds (see
+# trtllm_gen_lse_slab_rows): a step past the slab launches in balanced row
+# chunks of about half the slab or more (over 480 rows here). At 128 padded
+# heads that is over 960 CTAs (2-CTA tiles), past any SM count, so every chunk
+# gets the same trtllm-gen tactic as the whole step's single launch (FlashInfer's
+# sparse MLA heuristics change the KV split and 2-CTA choices only while rows x
+# CTAs per row is below the SM count), and each row's output and LSE are bit for
+# bit the single launch's.
+_TRTLLM_GEN_LSE_MIN_SLAB_ROWS = 1024
+
+
+def dcp_path_max_rows(vllm_config: VllmConfig, dcp_shardq_v2: bool) -> int | None:
+    """Most rows of one DCP-path MQA pass, or None when unbounded (the stock
+    default). Under ShardQ v2 (`dcp_shardq_v2`: its planner runs this layer
+    group's steps) the DCP path keeps a ShardQ step's leading decode rows and
+    the steps the planner leaves on it (few prefill tokens, padded steps), all
+    within `dcp_fallback_max_tokens`, plus dense-MHA steps, whose MQA rows
+    (the MLA builder's decode rows, up to max_num_seqs x 1024 at Kimi K3.1's
+    heads per rank) MLAAttention runs in row chunks of this many rows. With
+    `dcp_path_row_bound` on a decode-only instance: the DCP workspace's tokens
+    (`dcp_path_rows_bound`)."""
+    from vllm.v1.attention.ops.dcp import dcp_path_rows_bound
+
+    max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+    if dcp_shardq_v2:
+        from vllm.v1.attention.ops.dcp_shardq.context import dcp_fallback_max_tokens
+
+        return min(max_tokens, dcp_fallback_max_tokens(vllm_config))
+    bound = dcp_path_rows_bound(vllm_config)
+    return None if bound is None else min(max_tokens, bound)
+
+
+def trtllm_gen_lse_slab_rows(vllm_config: VllmConfig, dcp_shardq_v2: bool) -> int:
+    """Rows the DCP softmax-stats slab of the shared trtllm-gen workspace holds:
+    max_num_batched_tokens (stock), or, with the DCP path's rows bounded
+    (`dcp_path_max_rows`), that bound (at least `_TRTLLM_GEN_LSE_MIN_SLAB_ROWS`
+    on a decode-only instance, whose CUDA graphs and eager decode steps launch
+    at most the DCP workspace's rows). `_forward_mqa_kernel` launches the LSE
+    rows of a larger pass in balanced chunks that fit the slab; rows are
+    independent."""
+    max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+    rows = dcp_path_max_rows(vllm_config, dcp_shardq_v2)
+    if rows is None:
+        return max_tokens
+    if not dcp_shardq_v2:
+        rows = max(rows, _TRTLLM_GEN_LSE_MIN_SLAB_ROWS)
+    return min(max_tokens, rows)
+
+
 def reserve_trtllm_gen_buffers(
-    vllm_config: VllmConfig, device: torch.device, dcp_world_size: int
+    vllm_config: VllmConfig,
+    device: torch.device,
+    dcp_world_size: int,
+    dcp_shardq_v2: bool = False,
 ) -> None:
     """Allocate the shared trtllm-gen workspace and multi-CTA KV counters at
     their final size (both sized from the configuration).
@@ -731,13 +793,17 @@ def reserve_trtllm_gen_buffers(
     builders, which only exist once the KV cache does. Without the first call
     the DCP softmax-stats slab (8 B x padded heads x 256 slots per row, about
     8 GiB per rank at 128 padded heads and 32K tokens) is allocated outside
-    the KV budget."""
+    the KV budget. The slab holds `trtllm_gen_lse_slab_rows` rows."""
     num_q_heads = vllm_config.model_config.get_num_attention_heads(
         vllm_config.parallel_config
     )
     max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
     if dcp_world_size > 1:
-        required = _required_workspace_bytes(dcp_world_size, num_q_heads, max_tokens)
+        required = _required_workspace_bytes(
+            dcp_world_size,
+            num_q_heads,
+            trtllm_gen_lse_slab_rows(vllm_config, dcp_shardq_v2),
+        )
         if _fi_sparse_workspace is not None and _fi_sparse_workspace.numel() < required:
             logger.warning_once(
                 "The trtllm-gen sparse MLA workspace grows from %d to %d bytes "
@@ -1031,6 +1097,7 @@ class FlashInferMLASparseImpl(SparseMLACommonImpl[FlashInferMLASparseMetadata]):
     lse_base_on_e: bool = False
     supports_shardq: ClassVar[bool] = True
     supports_dcp_shardq: ClassVar[bool] = True
+    supports_dcp_shardq_v2: ClassVar[bool] = True
     # fp8 query quantization is required when using fp8 kv_cache,
     # as the TRTLLM-GEN sparse MLA kernel requires matching dtypes
     # for query and kv_cache (mixed bf16+fp8 is not supported).
@@ -1104,10 +1171,23 @@ class FlashInferMLASparseImpl(SparseMLACommonImpl[FlashInferMLASparseMetadata]):
             self.prims_ts_format = _PRIMS_TS_FORMATS[kv_cache_dtype]
             self.prims_ts_buckets = _prims_ts_row_buckets(vllm_config)
 
+        # The DCP path's row bound (dcp_path_row_bound, ShardQ v2): the layer
+        # runs steps with more MQA rows in row chunks of this many rows, and
+        # the memory profile claims one chunk's working set.
+        self.dcp_shardq_v2 = (
+            self.dcp_world_size > 1
+            and self.use_shardq
+            and _shardq_v2_selected(vllm_config)
+        )
+        self.dcp_path_max_rows: int | None = None
+        if self.dcp_world_size > 1 and not self.use_prims_ts:
+            self.dcp_path_max_rows = dcp_path_max_rows(vllm_config, self.dcp_shardq_v2)
+
         # DCP ShardQ (trtllm-gen): the DCP path keeps a step's leading decode
         # rows and the steps the planner leaves on it, in launches of any row
-        # count up to the step's tokens, while the dummy runs launch a few row
-        # counts only. Warm the cubin of every row count at start-up.
+        # count up to the step's tokens (the DCP path's row bound, if any),
+        # while the dummy runs launch a few row counts only. Warm the cubin of
+        # every row count at start-up.
         if (
             self.dcp_world_size > 1
             and self.use_shardq
@@ -1132,7 +1212,8 @@ class FlashInferMLASparseImpl(SparseMLACommonImpl[FlashInferMLASparseMetadata]):
                     topk_capacity=self.topk_indices_buffer.shape[1],
                     topk_lens=self.is_nope_mla,
                 ),
-                vllm_config.scheduler_config.max_num_batched_tokens,
+                self.dcp_path_max_rows
+                or vllm_config.scheduler_config.max_num_batched_tokens,
             )
 
     def _prepare_mqa_kernel(
@@ -1151,6 +1232,15 @@ class FlashInferMLASparseImpl(SparseMLACommonImpl[FlashInferMLASparseMetadata]):
             self.bmm2_scale = 1.0
             if is_quantized_kv_cache(self.kv_cache_dtype):
                 self.bmm2_scale *= layer._k_scale_float
+
+    def _decode_query_heads(self, num_heads: int) -> int:
+        """Query heads the decode kernel runs for `num_heads` real heads."""
+        if self.use_prims_ts:
+            return num_heads
+        return trtllm_gen_query_heads(num_heads)
+
+    def shardq_query_heads(self, num_heads: int) -> int:
+        return self._decode_query_heads(num_heads)
 
     def _get_prims_ts_plans(self, device: torch.device, heads: int, max_topk: int):
         return _prims_ts_plans.get(
@@ -1215,7 +1305,9 @@ class FlashInferMLASparseImpl(SparseMLACommonImpl[FlashInferMLASparseMetadata]):
         device = torch.device(
             current_platform.device_type, torch.accelerator.current_device_index()
         )
-        reserve_trtllm_gen_buffers(vllm_config, device, self.dcp_world_size)
+        reserve_trtllm_gen_buffers(
+            vllm_config, device, self.dcp_world_size, self.dcp_shardq_v2
+        )
 
         scheduler_config = vllm_config.scheduler_config
         max_tokens = scheduler_config.max_num_batched_tokens
@@ -1252,10 +1344,23 @@ class FlashInferMLASparseImpl(SparseMLACommonImpl[FlashInferMLASparseMetadata]):
             max_reqs = scheduler_config.max_num_seqs
             rows = min(max_tokens, -(-max_tokens // world) + 2 * max_reqs)
             padded = trtllm_gen_query_heads(self.num_heads * world)
-            steps.append(rows * (padded * self.kv_lora_rank * 2 + topk * 4))
+            per_row = padded * self.kv_lora_rank * 2 + topk * 4
+            if self.dcp_shardq_v2:
+                # ShardQ v2's 16-bit exchange: W_UK's latent query (bf16, every
+                # head), its FP8 head-padded quantization and W_UV's value.
+                all_heads = self.num_heads * world
+                per_row += all_heads * (self.kv_lora_rank + self.v_head_dim) * 2
+                per_row += padded * qk_dim
+            steps.append(rows * per_row)
         if self.dcp_world_size > 1:
+            # The DCP path's rows: a bounded pass runs larger steps in row
+            # chunks of that many rows (dcp_path_max_rows).
             steps.append(
-                kernel_bytes(max_tokens, self.num_heads * self.dcp_world_size, True)
+                kernel_bytes(
+                    self.dcp_path_max_rows or max_tokens,
+                    self.num_heads * self.dcp_world_size,
+                    True,
+                )
             )
         else:
             steps.append(kernel_bytes(max_tokens, self.num_heads, False))
@@ -1378,7 +1483,14 @@ class FlashInferMLASparseImpl(SparseMLACommonImpl[FlashInferMLASparseMetadata]):
         layer: AttentionLayer,
         block_size: int,
         is_decode: bool,
+        return_lse: bool | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """`return_lse` None: `need_to_return_lse_for_decode` (ShardQ v2's
+        token slices pass False: their output goes straight back to the head
+        owners, without a combine)."""
+        want_lse = (
+            self.need_to_return_lse_for_decode if return_lse is None else return_lse
+        )
         if isinstance(q, tuple):
             ql_nope, q_pe = q
             if q_pe.shape[-1] == 0 and ql_nope.is_contiguous():
@@ -1387,6 +1499,7 @@ class FlashInferMLASparseImpl(SparseMLACommonImpl[FlashInferMLASparseMetadata]):
                 q = torch.cat(q, dim=-1)
 
         if self.use_prims_ts:
+            # prims_ts plans fix whether they return LSE.
             return self._forward_prims_ts(
                 q, kv_cache, topk_indices, seq_lens, layer, block_size
             )
@@ -1428,7 +1541,7 @@ class FlashInferMLASparseImpl(SparseMLACommonImpl[FlashInferMLASparseMetadata]):
         # mismatches the page_table when index_kpool > 1.
         sparse_topk_capacity = topk_indices.shape[1]
 
-        needs_empty_query_guard = self.need_to_return_lse_for_decode or isinstance(
+        needs_empty_query_guard = want_lse or isinstance(
             self.index_group, HiSparseMLAIndexGroup
         )
         topk_lens = None
@@ -1448,7 +1561,7 @@ class FlashInferMLASparseImpl(SparseMLACommonImpl[FlashInferMLASparseMetadata]):
         # launch over more than 65535 tokens fails without raising and leaves
         # ``out`` unwritten (flashinfer-ai/flashinfer#3125). Launch row chunks.
         launch_rows = _TRTLLM_GEN_MAX_REQUESTS
-        if self.need_to_return_lse_for_decode:
+        if want_lse:
             # trtllm-gen carves each launch's softmax stats from the workspace
             # unchecked, so a launch must fit the workspace's softmax-stats
             # slab. Launches run in order on one stream, so each reuses the
