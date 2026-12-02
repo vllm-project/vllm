@@ -5,6 +5,7 @@
 import bisect
 import functools
 import math
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar
@@ -79,6 +80,12 @@ class _FlashInferMLASparseBackendBase(AttentionBackend):
     @classmethod
     def supports_hisparse(cls) -> bool:
         return True
+
+    @classmethod
+    def warmup(cls, worker: Any) -> None:
+        """Load the trtllm-gen cubins of the launch shapes this process's layers
+        registered (`flashinfer_sparse_mla_cubin_warmup`); nothing otherwise."""
+        warm_trtllm_gen_cubins(getattr(worker, "device", None))
 
     @staticmethod
     def get_name() -> str:
@@ -756,6 +763,152 @@ def _kv_counters(num_rows: int, num_heads: int) -> dict[str, torch.Tensor]:
     return {"multi_ctas_kv_counter_buffer": counters}
 
 
+def _sm107_specialized_selected(vllm_config: VllmConfig) -> bool:
+    from vllm.v1.specialized_backend.selection import (
+        SM107_SPECIALIZED,
+        selected_backends,
+    )
+
+    return SM107_SPECIALIZED in selected_backends(vllm_config).values()
+
+
+def cubin_warmup_enabled(vllm_config: VllmConfig) -> bool:
+    """`KernelConfig.flashinfer_sparse_mla_cubin_warmup`, None resolved: on only
+    with a `sm107_specialized` backend selected and max_num_seqs > 1."""
+    value = vllm_config.kernel_config.flashinfer_sparse_mla_cubin_warmup
+    if value is None:
+        return (
+            _sm107_specialized_selected(vllm_config)
+            and vllm_config.scheduler_config.max_num_seqs > 1
+        )
+    return bool(value)
+
+
+@dataclass(frozen=True)
+class TrtllmGenCubinShape:
+    """One trtllm-gen sparse MLA launch shape, all but its row count.
+
+    FlashInfer picks each `trtllm_batch_decode_with_kv_cache_mla` launch's
+    kernel on the host from the launch shape: with the heads, the top-k
+    capacity, the SM count and the workspace fixed, from its row count (a
+    multi-CTA KV split while rows x CTAs leave SMs idle, its reduction, the Q
+    tile and swap-AB form, 2-CTA MMA). It loads that kernel's cubin on first
+    use, so a row count the dummy runs never launched loads one inside a step.
+    """
+
+    # Query heads the kernel runs (trtllm_gen_query_heads of the real heads).
+    num_heads: int
+    dtype: torch.dtype
+    kv_lora_rank: int
+    qk_nope_head_dim: int
+    qk_rope_head_dim: int
+    # Width of the physical top-k rows (max_seq_len and sparse_mla_top_k).
+    topk_capacity: int
+    # Native no-rope MLA passes per-row top-k lengths.
+    topk_lens: bool
+    # With softmax stats (DCP path) or without.
+    lse: bool = True
+
+
+# Shape -> most rows to warm (every count 1..max). Filled by the layers (and by
+# a selected specialized backend through register_trtllm_gen_cubin_warmup),
+# consumed once by warm_trtllm_gen_cubins.
+_trtllm_gen_cubin_warmups: dict[TrtllmGenCubinShape, int] = {}
+_trtllm_gen_cubins_warmed: dict[TrtllmGenCubinShape, int] = {}
+
+
+def register_trtllm_gen_cubin_warmup(shape: TrtllmGenCubinShape, max_rows: int) -> None:
+    """Warm the cubins of `shape`'s launches of every row count up to
+    `max_rows` at start-up (`_FlashInferMLASparseBackendBase.warmup`)."""
+    if max_rows > 0:
+        _trtllm_gen_cubin_warmups[shape] = max(
+            max_rows, _trtllm_gen_cubin_warmups.get(shape, 0)
+        )
+
+
+def warm_trtllm_gen_cubins(device: torch.device | None = None) -> int:
+    """One launch of every registered shape at every row count not yet warmed,
+    on dummy inputs (one valid KV row per query row: the kernel choice depends
+    on the launch shape, not on the values), through the shared workspace and
+    KV counters. LSE launches stop at the workspace's softmax-stats slab:
+    `_forward_mqa_kernel` never launches more rows than it holds. Returns the
+    number of launches."""
+    if not _trtllm_gen_cubin_warmups:
+        return 0
+    from flashinfer.decode import trtllm_batch_decode_with_kv_cache_mla
+
+    if device is None:
+        device = torch.device(
+            current_platform.device_type, torch.accelerator.current_device_index()
+        )
+    workspace = _get_workspace_buffer(device)
+    launches = 0
+    start_time = time.perf_counter()
+    for shape, max_rows in list(_trtllm_gen_cubin_warmups.items()):
+        capacity = _TRTLLM_GEN_MAX_REQUESTS
+        if shape.lse:
+            slab_rows = trtllm_gen_lse_rows_capacity(workspace.numel(), shape.num_heads)
+            capacity = min(capacity, slab_rows)
+        first = _trtllm_gen_cubins_warmed.get(shape, 0) + 1
+        last = min(max_rows, capacity)
+        if last < first:
+            continue
+        head_dim = shape.kv_lora_rank + shape.qk_rope_head_dim
+        # One 64-row KV page; every query row attends its first row.
+        kv_cache = torch.zeros((1, 1, 64, head_dim), dtype=shape.dtype, device=device)
+        query = torch.zeros(
+            (last, 1, shape.num_heads, head_dim), dtype=shape.dtype, device=device
+        )
+        block_tables = torch.zeros(
+            (last, 1, shape.topk_capacity), dtype=torch.int32, device=device
+        )
+        seq_lens = torch.ones(last, dtype=torch.int32, device=device)
+        out = torch.empty(
+            (last, 1, shape.num_heads, shape.kv_lora_rank),
+            dtype=torch.bfloat16,
+            device=device,
+        )
+        lse = (
+            torch.empty((last, shape.num_heads), dtype=torch.float32, device=device)
+            if shape.lse
+            else None
+        )
+        for num_rows in range(first, last + 1):
+            extra_kwargs = _kv_counters(num_rows, shape.num_heads)
+            if shape.topk_lens:
+                extra_kwargs["sparse_mla_top_k_lens"] = seq_lens[:num_rows]
+            if lse is not None:
+                extra_kwargs["lse"] = lse[:num_rows]
+            trtllm_batch_decode_with_kv_cache_mla(
+                query=query[:num_rows],
+                kv_cache=kv_cache,
+                workspace_buffer=workspace,
+                qk_nope_head_dim=shape.qk_nope_head_dim,
+                kv_lora_rank=shape.kv_lora_rank,
+                qk_rope_head_dim=shape.qk_rope_head_dim,
+                block_tables=block_tables[:num_rows],
+                seq_lens=seq_lens[:num_rows],
+                max_seq_len=shape.topk_capacity,
+                out=out[:num_rows],
+                bmm1_scale=1.0,
+                bmm2_scale=1.0,
+                sparse_mla_top_k=shape.topk_capacity,
+                return_lse=lse is not None,
+                **extra_kwargs,
+            )
+            launches += 1
+        _trtllm_gen_cubins_warmed[shape] = last
+        torch.accelerator.synchronize()
+        del query, block_tables, seq_lens, out, lse, kv_cache
+    if launches:
+        logger.info(
+            "Warmed FlashInfer trtllm-gen sparse MLA cubins: %d launches in %.1f s",
+            launches,
+            time.perf_counter() - start_time,
+        )
+    return launches
+
+
 @triton.jit
 def _pad_query_heads_kernel(
     src_ptr,
@@ -950,6 +1103,37 @@ class FlashInferMLASparseImpl(SparseMLACommonImpl[FlashInferMLASparseMetadata]):
             self.lse_base_on_e = True
             self.prims_ts_format = _PRIMS_TS_FORMATS[kv_cache_dtype]
             self.prims_ts_buckets = _prims_ts_row_buckets(vllm_config)
+
+        # DCP ShardQ (trtllm-gen): the DCP path keeps a step's leading decode
+        # rows and the steps the planner leaves on it, in launches of any row
+        # count up to the step's tokens, while the dummy runs launch a few row
+        # counts only. Warm the cubin of every row count at start-up.
+        if (
+            self.dcp_world_size > 1
+            and self.use_shardq
+            and not self.use_prims_ts
+            and self.topk_indices_buffer is not None
+            and current_platform.is_device_capability_family(100)
+            and cubin_warmup_enabled(vllm_config)
+        ):
+            register_trtllm_gen_cubin_warmup(
+                TrtllmGenCubinShape(
+                    num_heads=trtllm_gen_query_heads(
+                        self.num_heads * self.dcp_world_size
+                    ),
+                    dtype=(
+                        current_platform.fp8_dtype()
+                        if is_quantized_kv_cache(kv_cache_dtype)
+                        else vllm_config.model_config.dtype
+                    ),
+                    kv_lora_rank=self.kv_lora_rank,
+                    qk_nope_head_dim=self.qk_nope_head_dim,
+                    qk_rope_head_dim=self.qk_rope_head_dim,
+                    topk_capacity=self.topk_indices_buffer.shape[1],
+                    topk_lens=self.is_nope_mla,
+                ),
+                vllm_config.scheduler_config.max_num_batched_tokens,
+            )
 
     def _prepare_mqa_kernel(
         self,

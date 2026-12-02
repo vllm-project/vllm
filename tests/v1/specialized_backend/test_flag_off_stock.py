@@ -154,15 +154,12 @@ def test_model_state_hooks_are_stock():
 
 def test_attention_backend_warmup_default():
     from vllm.v1.attention.backend import AttentionBackend
-    from vllm.v1.attention.backends.mla.flashinfer_mla_sparse import (
-        FlashInferMLASparseTRTLLMBackend,
-    )
+    from vllm.v1.attention.backends.mla.flashmla_sparse import FlashMLASparseBackend
 
     assert AttentionBackend.warmup(object()) is None
-    # Stock backends inherit the no-op.
-    assert FlashInferMLASparseTRTLLMBackend.warmup.__func__ is (
-        AttentionBackend.warmup.__func__
-    )
+    # Stock backends inherit the no-op. (FlashInfer sparse MLA overrides it to
+    # load the trtllm-gen cubins its layers registered, none with the flag off.)
+    assert FlashMLASparseBackend.warmup.__func__ is AttentionBackend.warmup.__func__
 
 
 def test_kernel_warmup_calls_backend_warmup_once_per_class():

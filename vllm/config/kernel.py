@@ -571,6 +571,19 @@ class KernelConfig:
       per-tensor fp8 cache
     """
 
+    flashinfer_sparse_mla_cubin_warmup: bool | None = None
+    """FLASHINFER_MLA_SPARSE trtllm-gen under DCP ShardQ: at start-up, launch
+    the DCP path's sparse MLA decode once at every row count it can run
+    (`AttentionBackend.warmup()`), so that FlashInfer loads the cubin of each
+    row count's kernel (multi-CTA KV split or not, tile and swap-AB form)
+    before serving instead of on first use inside a step.
+
+    - None (default): on only when a `sm107_specialized` backend is selected
+      and max_num_seqs > 1 (with one sequence the multi-CTA KV reduction of
+      some dummy launches faults; capture still reaches the decode launches)
+    - True / False: on / off
+    """
+
     linear_backend: LinearBackend = "auto"
     """Backend for linear layer GEMM kernels. Available options:
 
@@ -707,6 +720,7 @@ class KernelConfig:
             "enable_flashinfer_mm_encoder_autotune",
             "enable_rocm_segmented_attn_autotune",
             "enable_rocm_aiter_gemm_warmup",
+            "flashinfer_sparse_mla_cubin_warmup",
         }
         if self.linear_backend_per_quant is None:
             ignored_factors.add("linear_backend_per_quant")
