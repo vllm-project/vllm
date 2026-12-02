@@ -18,7 +18,8 @@ from fastapi.testclient import TestClient
 from PIL import Image
 from starlette.datastructures import State
 
-from vllm.config import ModelConfig, VllmConfig
+from tests.multimodal.utils import create_long_gop_video
+from vllm.config import ModelConfig, MultiModalConfig, VllmConfig
 from vllm.engine.protocol import EngineClient
 from vllm.entrypoints.generate.structured_decisions.api_router import (
     register_structured_decisions_api_router,
@@ -753,6 +754,22 @@ async def test_joint_schema_reads_media_before_the_state(
 
 
 @pytest.mark.asyncio
+async def test_joint_schema_reports_unknown_video_decoder(joint_schema):
+    serving, engine, _ = joint_schema
+    engine.model_config.multimodal_config = MultiModalConfig(
+        media_io_kwargs={"video": {"backend": "unknown"}}
+    )
+    clip = base64.b64encode(create_long_gop_video(num_frames=8, fps=4)).decode()
+    response = await serving.create_decision(
+        StructuredDecisionRequest(
+            **JOINT_SCHEMA_REQUEST, videos=[f"data:video/mp4;base64,{clip}"]
+        )
+    )
+    assert isinstance(response, ErrorResponse)
+    assert "Unknown video codec backend 'unknown'" in response.error.message
+
+
+@pytest.mark.asyncio
 async def test_joint_schema_video_audio_follows_model_modalities(
     joint_schema, monkeypatch
 ):
@@ -764,8 +781,8 @@ async def test_joint_schema_video_audio_follows_model_modalities(
     track = (np.zeros(160, np.float32), 16000)
     rendered: dict[str, Any] = {}
 
-    class FakeConnector:
-        async def fetch_image_async(self, url):
+    class FakeConnector(MediaConnector):
+        async def fetch_image_async(self, image_url, *, image_mode="RGB"):
             raise AssertionError("no images in this test")
 
         async def load_from_url_async(self, url, media_io, *, fetch_timeout=None):

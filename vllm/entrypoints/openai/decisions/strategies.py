@@ -15,7 +15,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import cached_property, partial
-from typing import Any, ClassVar, TypeVar
+from typing import Any, ClassVar
 
 import numpy as np
 import torch
@@ -33,9 +33,11 @@ from vllm.multimodal.media import (
     MEDIA_CONNECTOR_REGISTRY,
     ImageMediaIO,
     MediaConnector,
-    MediaIO,
+    MediaWithBytes,
     VideoMediaIO,
 )
+from vllm.multimodal.video import DecodedFrames
+from vllm.multimodal.video_decoders import resolve_video_backend_kwargs
 from vllm.outputs import RequestOutput
 from vllm.pooling_params import PoolingParams
 from vllm.renderers import ChatParams, TokenizeParams, merge_kwargs
@@ -56,8 +58,6 @@ from .question_types import (
     StructuredDecisionError,
     label_softmax,
 )
-
-_M = TypeVar("_M")
 
 logger = init_logger(__name__)
 
@@ -168,6 +168,27 @@ class ReadStrategy(ABC):
             media_io_kwargs=self._media_io_kwargs(),
             allowed_local_media_path=model_config.allowed_local_media_path,
             allowed_media_domains=model_config.allowed_media_domains,
+        )
+
+    async def _fetch_videos(
+        self, urls: Sequence[str], **sampling: Any
+    ) -> list[MediaWithBytes[tuple[DecodedFrames, dict[str, Any]]]]:
+        if not urls:
+            return []
+        connector = self._connector
+        config = connector.media_io_kwargs.get("video", {})
+        if "backend" in config:
+            backend = config["backend"]
+            _, decoder_kwargs = resolve_video_backend_kwargs(backend, config)
+            sampling.update(backend=backend, **decoder_kwargs)
+        reader = VideoMediaIO(ImageMediaIO(), num_frames=-1, **sampling)
+        return await asyncio.gather(
+            *(
+                connector.load_from_url_async(
+                    url, reader, fetch_timeout=envs.VLLM_VIDEO_FETCH_TIMEOUT
+                )
+                for url in urls
+            )
         )
 
     @abstractmethod
@@ -920,18 +941,6 @@ class JointSchemaStrategy(ReadStrategy):
     def _tokens(self, text: str) -> list[int]:
         return self.tokenizer.encode(text, add_special_tokens=False)
 
-    async def _fetch(
-        self, urls: Sequence[str], media_io: MediaIO[_M], timeout: int
-    ) -> list[_M]:
-        return await asyncio.gather(
-            *(
-                self._connector.load_from_url_async(
-                    url, media_io, fetch_timeout=timeout
-                )
-                for url in urls
-            )
-        )
-
     async def _soundtrack(
         self, video_url: str
     ) -> tuple[np.ndarray, int | float] | None:
@@ -949,12 +958,6 @@ class JointSchemaStrategy(ReadStrategy):
         expanded. A video's soundtrack is heard with it when every video has
         one."""
         connector = self._connector
-        video_io = VideoMediaIO(
-            ImageMediaIO(),
-            num_frames=-1,
-            fps=self.VIDEO_FPS,
-            video_backend="clef_omni",
-        )
         try:
             images, audio, videos, tracks = await asyncio.gather(
                 asyncio.gather(
@@ -963,8 +966,10 @@ class JointSchemaStrategy(ReadStrategy):
                 asyncio.gather(
                     *map(connector.fetch_audio_async, media.get("audio", ()))
                 ),
-                self._fetch(
-                    media.get("video", ()), video_io, envs.VLLM_VIDEO_FETCH_TIMEOUT
+                self._fetch_videos(
+                    media.get("video", ()),
+                    fps=self.VIDEO_FPS,
+                    video_backend="clef_omni",
                 ),
                 asyncio.gather(*map(self._soundtrack, media.get("video", ()))),
             )
@@ -1166,15 +1171,12 @@ class ClefFlashStrategy(JointSchemaStrategy):
         self, media: Mapping[str, Sequence[str]], cache_salt: str | None
     ) -> MultiModalInput:
         connector = self._connector
-        video_io = VideoMediaIO(ImageMediaIO(), num_frames=-1, fps=self.VIDEO_FPS)
         try:
             images, videos = await asyncio.gather(
                 asyncio.gather(
                     *map(connector.fetch_image_async, media.get("image", ()))
                 ),
-                self._fetch(
-                    media.get("video", ()), video_io, envs.VLLM_VIDEO_FETCH_TIMEOUT
-                ),
+                self._fetch_videos(media.get("video", ()), fps=self.VIDEO_FPS),
             )
         except ValueError as e:
             raise StructuredDecisionError(f"media: {e}") from e
@@ -1325,25 +1327,16 @@ class D3Strategy(ReadStrategy):
         """The system prompt and the media placeholders, with the media read
         once for every question of the request."""
         connector = self._connector
-        video_io = VideoMediaIO(
-            ImageMediaIO(),
-            num_frames=-1,
-            fps=self.VIDEO_FPS,
-            max_frames=self.VIDEO_MAX_FRAMES,
-            video_backend="qwen3_vl",
-        )
         try:
             images, videos = await asyncio.gather(
                 asyncio.gather(
                     *map(connector.fetch_image_async, media.get("image", ()))
                 ),
-                asyncio.gather(
-                    *(
-                        connector.load_from_url_async(
-                            url, video_io, fetch_timeout=envs.VLLM_VIDEO_FETCH_TIMEOUT
-                        )
-                        for url in media.get("video", ())
-                    )
+                self._fetch_videos(
+                    media.get("video", ()),
+                    fps=self.VIDEO_FPS,
+                    max_frames=self.VIDEO_MAX_FRAMES,
+                    video_backend="qwen3_vl",
                 ),
             )
         except ValueError as e:
