@@ -1007,6 +1007,22 @@ class DeepseekV4ForCausalLMConfig(VerifyAndUpdateConfig):
                 )
 
 
+ERGO_STRICT_THINKING = (
+    "vllm.models.ergo.strict_thinking:ErgoStrictThinkingLogitsProcessor"
+)
+
+
+class ErgoForCausalLMConfig(VerifyAndUpdateConfig):
+    @staticmethod
+    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        # Ergo is served with strict thinking; it reads the Ergo tokenizer.
+        if model_config.skip_tokenizer_init or model_config.tokenizer_mode != "ergo":
+            return
+        processors = list(model_config.logits_processors or [])
+        if ERGO_STRICT_THINKING not in processors:
+            model_config.logits_processors = [*processors, ERGO_STRICT_THINKING]
+
+
 class KimiK3ForConditionalGenerationConfig(VerifyAndUpdateConfig):
     """Route MXFP4-checkpointed Kimi-K3 MoE experts to the MXFP4 interface.
 
@@ -1883,6 +1899,7 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "DeepseekV32ForCausalLM": DeepseekV32ForCausalLM,
     "DiffusionGemmaForBlockDiffusion": DiffusionGemmaModelForBlockDiffusionConfig,  # noqa: E501
     "EmbeddingGemma2Model": EmbeddingGemma2ModelConfig,
+    "ErgoForCausalLM": ErgoForCausalLMConfig,
     "Ernie4_5_VLMoeForConditionalGeneration": Ernie4_5_VLMoeForConditionalGenerationConfig,  # noqa: E501
     "Gemma3TextModel": Gemma3TextModelConfig,
     "Gemma4ForCausalLM": Gemma4Config,

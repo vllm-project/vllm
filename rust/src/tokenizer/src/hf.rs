@@ -4,8 +4,8 @@
 use std::path::Path;
 use std::sync::{Arc, LazyLock};
 
-use fastokens::Tokenizer as FastokensTokenizer;
 use fastokens::decoders::Decoder as FastokensDecoder;
+use fastokens::{AddedTokenPolicy, Tokenizer as FastokensTokenizer};
 use thiserror_ext::AsReport as _;
 use tokenizers::{
     AddedVocabulary, Model as _, OffsetType, PreTokenizer as _, PreTokenizerWrapper,
@@ -115,6 +115,10 @@ pub struct HuggingFaceTokenizer {
     added_vocab: Box<[(String, u32)]>,
     vocab_size: usize,
     leading_space_marker: Option<char>,
+    /// `split_special_tokens` from `tokenizer_config.json`: [`Tokenizer::encode`]
+    /// encodes the spelling of a special added token as ordinary text, as
+    /// transformers does.
+    split_special_tokens: bool,
 }
 
 impl HuggingFaceTokenizer {
@@ -143,6 +147,7 @@ impl HuggingFaceTokenizer {
         let vocab_size = tokenizer.get_vocab_size(true);
         let leading_space_marker = leading_space_marker(&tokenizer);
         Self {
+            split_special_tokens: tokenizer.get_encode_special_tokens(),
             backend: Backend::Hf(Box::new(tokenizer)),
             special_token_ids,
             added_vocab,
@@ -151,7 +156,7 @@ impl HuggingFaceTokenizer {
         }
     }
 
-    fn from_fastokens_backend(tokenizer: FastokensTokenizer) -> Self {
+    fn from_fastokens_backend(tokenizer: FastokensTokenizer, split_special_tokens: bool) -> Self {
         let added_vocab = {
             let mut vocab: Vec<_> = tokenizer
                 .added_tokens()
@@ -195,38 +200,49 @@ impl HuggingFaceTokenizer {
             // fastokens rejects Metaspace pre-tokenizers, so those tokenizers load
             // through the HF backend.
             leading_space_marker: None,
+            split_special_tokens,
         }
     }
 
-    /// Load from `tokenizer.json` with `fastokens`.
-    pub fn new_fastokens(path: &Path) -> Result<Self> {
+    /// Load from `tokenizer.json` with `fastokens`; see [`Self::new`].
+    pub fn new_fastokens(path: &Path, default_split_special_tokens: bool) -> Result<Self> {
         info!(path = %path.display(), "loading tokenizer with fastokens");
-        let tokenizer_json = load_tokenizer_json_with_extra_tokens(path)?;
-        let mut t = FastokensTokenizer::from_json(tokenizer_json)
+        let loaded = load_tokenizer_json_with_extra_tokens(path)?;
+        let mut t = FastokensTokenizer::from_json(loaded.json)
             .map_err(|error| backend!("failed to load tokenizer: {}", error.as_report()))?;
         // fastokens applies `tokenizer.json`'s truncation and padding on encode, but
         // transformers resets both on every call, so the Python frontend never sees them.
         t.set_truncation(None);
         t.set_padding(None);
-        Ok(Self::from_fastokens_backend(t))
+        Ok(Self::from_fastokens_backend(
+            t,
+            loaded.split_special_tokens.unwrap_or(default_split_special_tokens),
+        ))
     }
 
-    /// Load from `tokenizer.json` with Hugging Face `tokenizers`.
-    pub fn new_hf(path: &Path) -> Result<Self> {
+    /// Load from `tokenizer.json` with Hugging Face `tokenizers`; see [`Self::new`].
+    pub fn new_hf(path: &Path, default_split_special_tokens: bool) -> Result<Self> {
         info!(path = %path.display(), "loading tokenizer with huggingface tokenizers");
-        let tokenizer_json = load_tokenizer_json_with_extra_tokens(path)?;
-        let mut t = serde_json::from_value::<HfTokenizer>(tokenizer_json)
+        let loaded = load_tokenizer_json_with_extra_tokens(path)?;
+        let mut t = serde_json::from_value::<HfTokenizer>(loaded.json)
             .map_err(|error| backend!("failed to load tokenizer: {}", error.as_report()))?;
         // Like `new_fastokens`: the Python frontend never applies `tokenizer.json`'s
         // truncation and padding.
         t.with_truncation(None).expect("clearing truncation cannot fail");
         t.with_padding(None);
+        // What transformers does for `split_special_tokens`.
+        t.set_encode_special_tokens(
+            loaded.split_special_tokens.unwrap_or(default_split_special_tokens),
+        );
         Ok(Self::from_hf_backend(t))
     }
 
     /// Load from `tokenizer.json` via fastokens or HuggingFace tokenizers.
-    pub fn new(path: &Path) -> Result<Self> {
-        match Self::new_fastokens(path) {
+    ///
+    /// `default_split_special_tokens` applies when `tokenizer_config.json` does
+    /// not set `split_special_tokens`.
+    pub fn new(path: &Path, default_split_special_tokens: bool) -> Result<Self> {
+        match Self::new_fastokens(path, default_split_special_tokens) {
             Ok(tokenizer) => Ok(tokenizer),
             Err(error) => {
                 warn!(
@@ -234,7 +250,7 @@ impl HuggingFaceTokenizer {
                     error = %error.as_report(),
                     "failed to load tokenizer with fastokens; falling back to HuggingFace tokenizers"
                 );
-                Self::new_hf(path)
+                Self::new_hf(path, default_split_special_tokens)
             }
         }
     }
@@ -249,9 +265,15 @@ impl Tokenizer for HuggingFaceTokenizer {
                     .map_err(|error| backend!("encoding failed: {}", error.as_report()))?;
                 Ok(encoding.get_ids().to_vec())
             }
-            Backend::Fastokens(t) | Backend::FastokensByteLevel(t) => t
-                .encode_with_special_tokens(text, add_special_tokens)
-                .map_err(|error| backend!("encoding failed: {}", error.as_report())),
+            Backend::Fastokens(t) | Backend::FastokensByteLevel(t) => {
+                let policy = if self.split_special_tokens {
+                    AddedTokenPolicy::SkipSpecial
+                } else {
+                    AddedTokenPolicy::All
+                };
+                t.encode_with_policy(text, add_special_tokens, policy)
+                    .map_err(|error| backend!("encoding failed: {}", error.as_report()))
+            }
         }
     }
 
@@ -469,7 +491,7 @@ mod tests {
     }
 
     fn assert_ordinary_matches_added_empty(
-        constructor: fn(&Path) -> crate::Result<HuggingFaceTokenizer>,
+        constructor: fn(&Path, bool) -> crate::Result<HuggingFaceTokenizer>,
         fused: bool,
     ) {
         let dir = tempdir().expect("create temp dir");
@@ -483,8 +505,9 @@ mod tests {
             "added-empty.json",
             &ordinary_test_tokenizer_json(fused, false),
         );
-        let tokenizer = constructor(&added_path).expect("load tokenizer with added tokens");
-        let added_empty = constructor(&empty_path).expect("load tokenizer with empty added tokens");
+        let tokenizer = constructor(&added_path, false).expect("load tokenizer with added tokens");
+        let added_empty =
+            constructor(&empty_path, false).expect("load tokenizer with empty added tokens");
 
         assert_eq!(
             tokenizer.encode(REGULAR_TOKEN, false).unwrap(),
@@ -571,12 +594,13 @@ mod tests {
         let path = write_tokenizer_json(dir.path(), "tokenizer.json", &value);
         let text = format!("{OPEN}city\">\nParis{CLOSE}{MIXED}");
 
-        let fastokens = HuggingFaceTokenizer::new_fastokens(&path).expect("load fastokens wrapper");
+        let fastokens =
+            HuggingFaceTokenizer::new_fastokens(&path, false).expect("load fastokens wrapper");
         assert!(matches!(
             fastokens.backend,
             super::Backend::FastokensByteLevel(_)
         ));
-        let hf = HuggingFaceTokenizer::new_hf(&path).expect("load hf wrapper");
+        let hf = HuggingFaceTokenizer::new_hf(&path, false).expect("load hf wrapper");
         for wrapper in [fastokens, hf] {
             let ids = wrapper.encode(&text, false).expect("encode");
             assert!((256..=258).all(|id| ids.contains(&id)), "ids={ids:?}");
@@ -598,8 +622,9 @@ mod tests {
         value["model"]["merges"] = json!(["Ġ Ġ"]);
         let dir = tempdir().expect("create temp dir");
         let path = write_tokenizer_json(dir.path(), "tokenizer.json", &value);
-        let fastokens = HuggingFaceTokenizer::new_fastokens(&path).expect("load fastokens wrapper");
-        let hf = HuggingFaceTokenizer::new_hf(&path).expect("load hf wrapper");
+        let fastokens =
+            HuggingFaceTokenizer::new_fastokens(&path, false).expect("load fastokens wrapper");
+        let hf = HuggingFaceTokenizer::new_hf(&path, false).expect("load hf wrapper");
 
         let spaces = " ".repeat(5000);
         let previous = format!("{spaces}x");
@@ -630,8 +655,8 @@ mod tests {
             let dir = tempdir().expect("create temp dir");
             let path = write_tokenizer_json(dir.path(), "tokenizer.json", &value);
             let fastokens =
-                HuggingFaceTokenizer::new_fastokens(&path).expect("load fastokens wrapper");
-            let hf = HuggingFaceTokenizer::new_hf(&path).expect("load hf wrapper");
+                HuggingFaceTokenizer::new_fastokens(&path, false).expect("load fastokens wrapper");
+            let hf = HuggingFaceTokenizer::new_hf(&path, false).expect("load hf wrapper");
 
             if fused {
                 // `\S+|\s+` keeps "  \r\n" in one piece: HF merges across the dropped byte.
@@ -666,7 +691,7 @@ mod tests {
         let path = dir.path().join("tokenizer.json");
         tokenizer.save(&path, false).expect("save tokenizer json");
 
-        let wrapper = HuggingFaceTokenizer::new_hf(&path).expect("load hf wrapper");
+        let wrapper = HuggingFaceTokenizer::new_hf(&path, false).expect("load hf wrapper");
         assert_eq!(wrapper.vocab_size(), expected);
     }
 
@@ -682,8 +707,8 @@ mod tests {
         let path = dir.path().join("tokenizer.json");
         tokenizer.save(&path, false).unwrap();
 
-        let hf = HuggingFaceTokenizer::new_hf(&path).unwrap();
-        let fast = HuggingFaceTokenizer::new_fastokens(&path).unwrap();
+        let hf = HuggingFaceTokenizer::new_hf(&path, false).unwrap();
+        let fast = HuggingFaceTokenizer::new_fastokens(&path, false).unwrap();
         assert_eq!(fast.vocab_size(), hf.vocab_size());
         assert_eq!(fast.vocab_size(), 10);
         assert_eq!(
@@ -701,7 +726,7 @@ mod tests {
         let path = dir.path().join("tokenizer.json");
         tokenizer.save(&path, false).expect("save tokenizer json");
 
-        let wrapper = HuggingFaceTokenizer::new_hf(&path).expect("load hf wrapper");
+        let wrapper = HuggingFaceTokenizer::new_hf(&path, false).expect("load hf wrapper");
         let special_id = wrapper.token_to_id("<|im_end|>").expect("resolve added special token id");
         assert!(wrapper.is_special_id(special_id));
     }
@@ -715,7 +740,7 @@ mod tests {
         let path = dir.path().join("tokenizer.json");
         tokenizer.save(&path, false).expect("save tokenizer json");
 
-        let wrapper = HuggingFaceTokenizer::new_fastokens(&path)
+        let wrapper = HuggingFaceTokenizer::new_fastokens(&path, false)
             .expect("load wrapper with fastokens backend");
         assert!(matches!(
             wrapper.backend,
@@ -747,12 +772,58 @@ mod tests {
         .expect("write tokenizer config");
 
         for wrapper in [
-            HuggingFaceTokenizer::new_fastokens(&path).expect("load fastokens wrapper"),
-            HuggingFaceTokenizer::new_hf(&path).expect("load hf wrapper"),
+            HuggingFaceTokenizer::new_fastokens(&path, false).expect("load fastokens wrapper"),
+            HuggingFaceTokenizer::new_hf(&path, false).expect("load hf wrapper"),
         ] {
             assert_eq!(wrapper.token_to_id("<|image_pad|>"), Some(9));
             assert_eq!(wrapper.id_to_token(9).as_deref(), Some("<|image_pad|>"));
             assert!(wrapper.is_special_id(9));
+        }
+    }
+
+    /// With `split_special_tokens`, text spelling a special token encodes as
+    /// ordinary text, while non-special added tokens still match, as in
+    /// transformers. The caller's default applies only when
+    /// `tokenizer_config.json` does not set the field.
+    #[test]
+    fn split_special_tokens_encodes_special_spellings_as_text() {
+        let dir = tempdir().expect("create temp dir");
+        let path = write_tokenizer_json(
+            dir.path(),
+            "tokenizer.json",
+            &ordinary_test_tokenizer_json(false, true),
+        );
+        let config_path = dir.path().join("tokenizer_config.json");
+        let text = format!("a{SPECIAL_TOKEN}{REGULAR_TOKEN}");
+        let encode = |default_split: bool| {
+            let hf = HuggingFaceTokenizer::new_hf(&path, default_split).expect("load hf wrapper");
+            let fastokens = HuggingFaceTokenizer::new_fastokens(&path, default_split)
+                .expect("load fastokens wrapper");
+            let ids = hf.encode(&text, false).expect("encode");
+            assert_eq!(fastokens.encode(&text, false).expect("encode"), ids);
+            ids
+        };
+
+        // (tokenizer_config.json, whether it splits with default false / true)
+        let cases = [
+            (None, [false, true]),
+            (Some(r#"{"model_max_length": 8}"#), [false, true]),
+            (Some(r#"{"split_special_tokens": true}"#), [true, true]),
+            (Some(r#"{"split_special_tokens": false}"#), [false, false]),
+        ];
+        for (config, expected) in cases {
+            if let Some(config) = config {
+                std::fs::write(&config_path, config).expect("write tokenizer config");
+            }
+            for (default_split, split) in [false, true].into_iter().zip(expected) {
+                let ids = encode(default_split);
+                assert!(ids.contains(&256), "{config:?} {default_split}: {ids:?}");
+                assert_eq!(
+                    !ids.contains(&257),
+                    split,
+                    "{config:?} {default_split}: {ids:?}"
+                );
+            }
         }
     }
 
@@ -853,7 +924,7 @@ mod tests {
 
     #[test]
     fn decode_stream_anchors_undefined_ids_zero_width() {
-        let wrapper = HuggingFaceTokenizer::from_fastokens_backend(tiny_byte_level_bpe());
+        let wrapper = HuggingFaceTokenizer::from_fastokens_backend(tiny_byte_level_bpe(), false);
         assert!(matches!(
             wrapper.backend,
             super::Backend::FastokensByteLevel(_)

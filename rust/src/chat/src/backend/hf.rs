@@ -10,14 +10,14 @@ use vllm_text::backend::hf::{
     load_tokenizer_config,
 };
 use vllm_text::tokenizer::DynTokenizer;
-use vllm_text::{DynTextBackend, TextBackend as _};
+use vllm_text::{DynTextBackend, SamplingHints, TextBackend as _};
 
 use crate::backend::tokenizerless::TokenizerlessChatBackend;
 use crate::backend::{
     ChatBackend, DynChatBackend, LoadModelBackendsOptions, LoadedModelBackends,
     NewChatOutputProcessorOptions,
 };
-use crate::error::{Error, Result, bail_multimodal};
+use crate::error::{Error, Result, bail_incompatible_model_files, bail_multimodal};
 use crate::multimodal::{MultimodalConfigFiles, MultimodalModelInfo};
 use crate::output::{
     DefaultChatOutputProcessor, HarmonyChatOutputProcessor, ResolvedParsers,
@@ -26,9 +26,9 @@ use crate::output::{
 use crate::parser::unified::{HfTemplateError, ResponseTemplate};
 use crate::renderer::hf::{HfChatRenderer, MultimodalRenderInfo};
 use crate::renderer::{
-    DeepSeekV4ChatRenderer, DeepSeekV32ChatRenderer, DeepSeekV41ChatRenderer, DynChatRenderer,
-    Glm5NextChatRenderer, HarmonyChatRenderer, InklingChatRenderer, KimiK3ChatRenderer,
-    KimiK3Variant,
+    ChatRenderer, DeepSeekV4ChatRenderer, DeepSeekV32ChatRenderer, DeepSeekV41ChatRenderer,
+    DynChatRenderer, ErgoChatRenderer, Glm5NextChatRenderer, HarmonyChatRenderer,
+    InklingChatRenderer, KimiK3ChatRenderer, KimiK3Variant,
 };
 use crate::request::ChatRequest;
 use crate::{DynChatOutputProcessor, RendererSelection};
@@ -97,6 +97,13 @@ impl HfChatBackend {
         };
 
         let renderer = options.renderer.resolve(model_type);
+        // A template renderer spells Ergo's CONTROL framing as text, which the
+        // Ergo tokenizer encodes as ordinary pieces.
+        if model_type == RendererSelection::ERGO_LITERAL && renderer != RendererSelection::Ergo {
+            bail_incompatible_model_files!(
+                "model_type `ergo` requires the `ergo` chat renderer (got `{renderer}`)"
+            );
+        }
         // Only the HF renderer renders Jinja templates.
         if renderer != RendererSelection::Hf && options.chat_template.is_some() {
             return Err(Error::UnsupportedChatTemplateOption { renderer });
@@ -139,6 +146,10 @@ impl HfChatBackend {
                 options.default_chat_template_kwargs,
                 KimiK3Variant::from_model_type(model_type),
             )),
+            RendererSelection::Ergo => Arc::new(ErgoChatRenderer::new(
+                tokenizer.clone(),
+                options.default_chat_template_kwargs,
+            )?),
             RendererSelection::Glm5Next => Arc::new(
                 Glm5NextChatRenderer::new(options.default_chat_template_kwargs)
                     .with_multimodal(model_type == "glm5_next")
@@ -250,12 +261,17 @@ pub(super) async fn load_model_backends(
     let tokenizer = text_backend.tokenizer();
     // Rendering and parsing a chat need a tokenizer.
     let chat_backend: DynChatBackend = if text_backend.has_tokenizer() {
-        Arc::new(HfChatBackend::from_resolved_model_files(
+        let chat_backend = HfChatBackend::from_resolved_model_files(
             files,
             model_id.to_string(),
             options,
             tokenizer,
-        )?)
+        )?;
+        ensure_turn_end_stops(
+            chat_backend.chat_renderer.as_ref(),
+            &text_backend.sampling_hints()?,
+        )?;
+        Arc::new(chat_backend)
     } else {
         Arc::new(TokenizerlessChatBackend)
     };
@@ -265,6 +281,22 @@ pub(super) async fn load_model_backends(
         text_backend,
         chat_backend,
     })
+}
+
+/// Require generation to stop on the token that ends the renderer's assistant
+/// turn. Without it, the model would run past its turn into a new one.
+fn ensure_turn_end_stops(renderer: &dyn ChatRenderer, hints: &SamplingHints) -> Result<()> {
+    let Some(token_id) = renderer.turn_end_token_id() else {
+        return Ok(());
+    };
+    if hints.primary_eos_token_id == Some(token_id) || hints.extra_eos_token_ids.contains(&token_id)
+    {
+        return Ok(());
+    }
+    bail_incompatible_model_files!(
+        "the chat renderer ends a turn with token {token_id}, which is not an EOS token of \
+         the model configs; set `eos_token` in tokenizer_config.json to that token"
+    )
 }
 
 fn resolve_multimodal_render_info(
@@ -1100,5 +1132,139 @@ mod tests {
             let error = processor.prepare_for_tokenization(request).await.expect_err(label);
             assert_eq!(error.kind(), expected_kind, "{label}: {error}");
         }
+    }
+
+    /// Write an Ergo checkpoint's text files: a byte-like BPE vocabulary, the
+    /// CONTROL framing pieces as special added tokens (`<ctrl100>` = 133), and a
+    /// USER_DEFINED piece as a non-special added token (`\t\t` = 134).
+    fn ergo_model_dir(tokenizer_config_json: &str) -> tempfile::TempDir {
+        let mut vocab: serde_json::Map<String, serde_json::Value> =
+            (0u8..128).map(|b| ((b as char).to_string(), b.into())).collect();
+        let pieces = [
+            "<ctrl0>",
+            "<ctrl1>",
+            "<ctrl2>",
+            "<ctrl3>",
+            "<ctrl4>",
+            "<ctrl100>",
+        ];
+        let mut added_tokens: Vec<_> = (128u32..)
+            .zip(pieces)
+            .map(|(id, piece)| {
+                vocab.insert(piece.to_string(), id.into());
+                serde_json::json!({"id": id, "content": piece, "special": true})
+            })
+            .collect();
+        added_tokens.push(serde_json::json!({"id": 134, "content": "\t\t", "normalized": true}));
+        let tokenizer_json = serde_json::json!({
+            "version": "1.0",
+            "added_tokens": added_tokens,
+            "model": {"type": "BPE", "vocab": vocab, "merges": []}
+        });
+        let dir = tempdir().unwrap();
+        write_json(
+            &dir.path().join("config.json"),
+            r#"{"model_type":"ergo","vocab_size":135,"eos_token_id":1}"#,
+        );
+        write_json(
+            &dir.path().join("tokenizer.json"),
+            &tokenizer_json.to_string(),
+        );
+        write_json(
+            &dir.path().join("tokenizer_config.json"),
+            tokenizer_config_json,
+        );
+        dir
+    }
+
+    async fn load_ergo(
+        tokenizer_config_json: &str,
+        renderer: RendererSelection,
+    ) -> crate::Result<crate::backend::LoadedModelBackends> {
+        let dir = ergo_model_dir(tokenizer_config_json);
+        super::load_model_backends(
+            dir.path().to_str().unwrap(),
+            LoadModelBackendsOptions {
+                renderer,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    /// Text spelling a CONTROL piece encodes as ordinary pieces on every path,
+    /// as with Ergo's SentencePiece tokenizer, though `tokenizer_config.json`
+    /// does not set `split_special_tokens`.
+    #[tokio::test]
+    async fn ergo_never_encodes_typed_control_pieces() {
+        let backends = load_ergo(r#"{"eos_token":"<ctrl100>"}"#, RendererSelection::Auto)
+            .await
+            .unwrap();
+        let encoded = backends.text_backend.tokenizer().encode("<ctrl100>", false).unwrap();
+        assert_eq!(
+            encoded,
+            "<ctrl100>".bytes().map(u32::from).collect::<Vec<_>>()
+        );
+
+        let rendered = backends
+            .chat_backend
+            .chat_renderer()
+            .render(&request_with_user_text("<ctrl100>"))
+            .unwrap();
+        let Prompt::TokenIds(ids) = rendered.prompt else {
+            panic!("Ergo renders token IDs");
+        };
+        // The system and user turns end; the user's spelling does not.
+        assert_eq!(ids.iter().filter(|&&id| id == 133).count(), 2, "{ids:?}");
+    }
+
+    /// Chat text keeps the non-special added pieces (SentencePiece USER_DEFINED
+    /// pieces, such as whitespace runs) that `ErgoTokenizer` produces.
+    #[tokio::test]
+    async fn ergo_chat_text_matches_user_defined_pieces() {
+        let backends = load_ergo(r#"{"eos_token":"<ctrl100>"}"#, RendererSelection::Auto)
+            .await
+            .unwrap();
+        let rendered = backends
+            .chat_backend
+            .chat_renderer()
+            .render(&request_with_user_text("a\t\tb"))
+            .unwrap();
+        let Prompt::TokenIds(ids) = rendered.prompt else {
+            panic!("Ergo renders token IDs");
+        };
+        assert!(ids.windows(3).any(|w| w == [97, 134, 98]), "{ids:?}");
+    }
+
+    /// Model files that would let text spell framing, or let generation run
+    /// past the turn end, fail at load.
+    #[tokio::test]
+    async fn ergo_refuses_files_that_break_turn_framing() {
+        let cases = [
+            (
+                r#"{"eos_token":"<ctrl100>","split_special_tokens":false}"#,
+                RendererSelection::Auto,
+            ),
+            (r#"{"eos_token":"<ctrl100>"}"#, RendererSelection::Hf),
+            (r#"{}"#, RendererSelection::Auto),
+        ];
+        let mut errors = Vec::new();
+        for (tokenizer_config_json, renderer) in cases {
+            let Err(error) = load_ergo(tokenizer_config_json, renderer).await else {
+                panic!("{tokenizer_config_json} with {renderer} must not load");
+            };
+            assert!(
+                matches!(error, crate::Error::IncompatibleModelFiles { .. }),
+                "{error}"
+            );
+            errors.push(error.to_report_string());
+        }
+        expect_test::expect![[r#"
+            [
+                "the Ergo tokenizer encodes the text `<ctrl0>` to its CONTROL token; tokenizer_config.json must not set `split_special_tokens: false`",
+                "model_type `ergo` requires the `ergo` chat renderer (got `hf`)",
+                "the chat renderer ends a turn with token 133, which is not an EOS token of the model configs; set `eos_token` in tokenizer_config.json to that token",
+            ]
+        "#]].assert_debug_eq(&errors);
     }
 }

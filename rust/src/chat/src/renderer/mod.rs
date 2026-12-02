@@ -15,6 +15,7 @@ mod deepseek;
 pub mod deepseek_v32;
 pub mod deepseek_v4;
 pub mod deepseek_v41;
+mod ergo;
 mod glm5_next;
 pub mod harmony;
 pub mod hf;
@@ -28,6 +29,7 @@ mod test_utils;
 pub use deepseek_v4::DeepSeekV4ChatRenderer;
 pub use deepseek_v32::DeepSeekV32ChatRenderer;
 pub use deepseek_v41::DeepSeekV41ChatRenderer;
+pub use ergo::ErgoChatRenderer;
 pub use glm5_next::Glm5NextChatRenderer;
 pub use harmony::HarmonyChatRenderer;
 pub use inkling::InklingChatRenderer;
@@ -93,6 +95,13 @@ pub trait ChatRenderer: Send + Sync {
     /// Render an OpenAI completions `prompt` and `suffix` into the model's
     /// fill-in-the-middle prompt text, or `None` if the model has none.
     fn render_completion_suffix(&self, _prompt: &str, _suffix: &str) -> Option<String> {
+        None
+    }
+
+    /// The token ending the assistant turn the rendered prompt opens, when the
+    /// renderer fixes it rather than the model configs (Python's renderer
+    /// `get_eos_token_id`). Model loading requires generation to stop on it.
+    fn turn_end_token_id(&self) -> Option<u32> {
         None
     }
 }

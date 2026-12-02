@@ -21,11 +21,22 @@ struct TokenizerJson {
 }
 
 /// Minimal `tokenizer_config.json` projection for Hugging Face's
-/// `added_tokens_decoder` map. Other config keys are intentionally ignored.
+/// `added_tokens_decoder` map and `split_special_tokens`. Other config keys
+/// are intentionally ignored.
 #[derive(Debug, Deserialize)]
 struct TokenizerConfigJson {
     #[serde(default)]
     added_tokens_decoder: std::collections::HashMap<String, AddedTokenConfig>,
+    split_special_tokens: Option<bool>,
+}
+
+/// `tokenizer.json` with the extra added tokens of `tokenizer_config.json`
+/// merged in, and the encode option that config sets.
+pub(super) struct LoadedTokenizerJson {
+    pub json: serde_json::Value,
+    /// Transformers' `split_special_tokens`: encoding treats the spelling of a
+    /// special added token as ordinary text. `None` when the config omits it.
+    pub split_special_tokens: Option<bool>,
 }
 
 /// Hugging Face added-token payload. `tokenizer.json` stores `id` inside each
@@ -57,17 +68,21 @@ impl AddedTokenConfig {
 }
 
 /// Read `tokenizer.json`, then merge in extra added tokens from `tokenizer_config.json`.
-pub(super) fn load_tokenizer_json_with_extra_tokens(path: &Path) -> Result<serde_json::Value> {
+pub(super) fn load_tokenizer_json_with_extra_tokens(path: &Path) -> Result<LoadedTokenizerJson> {
     let tokenizer_json = fs::read_to_string(path)
         .map_err(|error| backend!("failed to read {}: {}", path.display(), error))?;
     let mut tokenizer_json: TokenizerJson = serde_json::from_str(&tokenizer_json)
         .map_err(|error| backend!("failed to parse {}: {}", path.display(), error))?;
 
+    let mut split_special_tokens = None;
     if let Some(parent) = path.parent() {
         let config_path = parent.join("tokenizer_config.json");
         if config_path.exists() {
             match load_tokenizer_config_json(&config_path) {
-                Ok(config_json) => merge_added_tokens_from_config(&mut tokenizer_json, config_json),
+                Ok(config_json) => {
+                    split_special_tokens = config_json.split_special_tokens;
+                    merge_added_tokens_from_config(&mut tokenizer_json, config_json);
+                }
                 Err(error) => {
                     warn!(
                         path = %config_path.display(),
@@ -79,8 +94,12 @@ pub(super) fn load_tokenizer_json_with_extra_tokens(path: &Path) -> Result<serde
         }
     }
 
-    serde_json::to_value(tokenizer_json)
-        .map_err(|error| backend!("failed to serialize tokenizer json: {}", error))
+    let json = serde_json::to_value(tokenizer_json)
+        .map_err(|error| backend!("failed to serialize tokenizer json: {}", error))?;
+    Ok(LoadedTokenizerJson {
+        json,
+        split_special_tokens,
+    })
 }
 
 /// Read and parse a sibling `tokenizer_config.json`.
@@ -171,7 +190,7 @@ mod tests {
         )
         .unwrap();
 
-        let merged = load_tokenizer_json_with_extra_tokens(&tokenizer_path).unwrap();
+        let merged = load_tokenizer_json_with_extra_tokens(&tokenizer_path).unwrap().json;
 
         assert_eq!(merged["added_tokens"][0]["id"], 7);
         assert_eq!(merged["added_tokens"][0]["content"], "<extra>");

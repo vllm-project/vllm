@@ -22,6 +22,9 @@ pub enum Error {
     /// failed; request-caused refusals use the typed variants below.
     #[error("chat template error: {0}")]
     ChatTemplate(String),
+    /// The model files cannot serve the selected renderer correctly.
+    #[error("{message}")]
+    IncompatibleModelFiles { message: String },
     /// The chat template failed while rendering this request, including its
     /// `raise_exception`. The request's values usually cause it (a template
     /// filter given a list instead of a string), and a template that is broken
@@ -255,6 +258,7 @@ impl Error {
             Self::MultimodalSpec(error) => spec_error_kind(error),
             Self::MissingChatTemplate
             | Self::ChatTemplate(_)
+            | Self::IncompatibleModelFiles { .. }
             | Self::UnsupportedChatTemplateOption { .. }
             | Self::MultimodalModelUnsupported { .. }
             | Self::Multimodal(_)

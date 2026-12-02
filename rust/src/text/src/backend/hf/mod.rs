@@ -28,9 +28,20 @@ pub use self::overrides::HfOverrides;
 use crate::backend::{DefaultMaxTokens, GenerationConfigMode, SamplingHints, TextBackend};
 use crate::error::Result;
 
-fn load_tokenizer(tokenizer: &TokenizerSource) -> Result<DynTokenizer> {
+/// Ergo frames turns with CONTROL pieces that its SentencePiece tokenizer never
+/// produces from text, so its HF tokenizer splits special tokens unless
+/// `tokenizer_config.json` says otherwise.
+const ERGO_MODEL_TYPE: &str = "ergo";
+
+fn load_tokenizer(
+    tokenizer: &TokenizerSource,
+    default_split_special_tokens: bool,
+) -> Result<DynTokenizer> {
     match tokenizer {
-        TokenizerSource::HuggingFace(path) => Ok(Arc::new(HuggingFaceTokenizer::new(path)?)),
+        TokenizerSource::HuggingFace(path) => Ok(Arc::new(HuggingFaceTokenizer::new(
+            path,
+            default_split_special_tokens,
+        )?)),
         TokenizerSource::Tiktoken(path) => Ok(Arc::new(TiktokenTokenizer::new(path)?)),
         TokenizerSource::Tekken(path) => Ok(Arc::new(TekkenTokenizer::new(path)?)),
     }
@@ -63,7 +74,10 @@ impl HfTextBackend {
         let model_config = load_model_config(files.config_path.as_deref())?;
         let model_vocab_size = model_config.vocab_size()? as usize;
         let tokenizer = match &files.tokenizer {
-            Some(tokenizer) => load_tokenizer(tokenizer)?,
+            Some(tokenizer) => load_tokenizer(
+                tokenizer,
+                model_config.model_type() == Some(ERGO_MODEL_TYPE),
+            )?,
             None => Arc::new(UnavailableTokenizer::new(model_vocab_size)),
         };
         let generation_config = load_generation_config(files.generation_config_path.as_deref())?;
@@ -536,6 +550,63 @@ mod tests {
             .unwrap()
             .default_skip_special_tokens,
             Some(true)
+        );
+    }
+
+    /// An Ergo tokenizer encodes typed control pieces as ordinary text when
+    /// `tokenizer_config.json` does not set `split_special_tokens`; other
+    /// models keep matching special tokens.
+    #[tokio::test]
+    async fn ergo_splits_special_tokens_by_default() {
+        let vocab: Map<String, Value> =
+            (0u8..128).map(|b| ((b as char).to_string(), Value::from(b))).collect();
+        let tokenizer_json = serde_json::json!({
+            "version": "1.0",
+            "added_tokens": [{"id": 128, "content": "<ctrl0>", "special": true}],
+            "model": {"type": "BPE", "vocab": vocab, "merges": []}
+        });
+
+        let mut encoded = Vec::new();
+        for model_type in ["ergo", "llama"] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(
+                dir.path().join("config.json"),
+                serde_json::json!({"model_type": model_type, "vocab_size": 129}).to_string(),
+            )
+            .unwrap();
+            std::fs::write(
+                dir.path().join("tokenizer.json"),
+                tokenizer_json.to_string(),
+            )
+            .unwrap();
+            std::fs::write(dir.path().join("tokenizer_config.json"), "{}").unwrap();
+            let files = ResolvedModelFiles::from_sources(&ModelFileSources {
+                model: ModelSource {
+                    id: dir.path().to_str().unwrap().to_string(),
+                    revision: None,
+                },
+                tokenizer: None,
+                hf_config: None,
+                skip_tokenizer_init: false,
+                hf_token: None,
+            })
+            .await
+            .unwrap();
+            let backend = HfTextBackend::from_resolved_model_files(
+                files,
+                "test-model".to_string(),
+                GenerationConfigMode::Auto,
+                &Map::new(),
+            )
+            .unwrap();
+            encoded.push(backend.tokenizer().encode("a<ctrl0>b", false).unwrap());
+        }
+        assert_eq!(
+            encoded,
+            [
+                vec![97, 60, 99, 116, 114, 108, 48, 62, 98],
+                vec![97, 128, 98]
+            ]
         );
     }
 }

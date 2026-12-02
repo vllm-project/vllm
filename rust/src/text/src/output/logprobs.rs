@@ -247,7 +247,7 @@ mod tests {
             serde_json::to_vec(&config).expect("serialize tokenizer"),
         )
         .expect("write tokenizer");
-        HuggingFaceTokenizer::new(&path).expect("load metaspace tokenizer")
+        HuggingFaceTokenizer::new(&path, false).expect("load metaspace tokenizer")
     }
 
     #[test]
