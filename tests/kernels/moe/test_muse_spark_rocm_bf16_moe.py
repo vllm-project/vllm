@@ -523,9 +523,9 @@ ROCM_AITER_SUPPORTED = False
 
 if ROCM_AVAILABLE:
     from vllm._aiter_ops import is_aiter_found_and_supported, rocm_aiter_ops
-    from vllm.platforms.rocm import on_gfx942, on_gfx950
+    from vllm.platforms.rocm import get_cdna_version, on_gfx950
 
-    ROCM_GFX942 = on_gfx942()
+    ROCM_GFX942 = get_cdna_version() == 3
     ROCM_GFX950 = on_gfx950()
     ROCM_AITER_SUPPORTED = is_aiter_found_and_supported()
 
@@ -708,9 +708,28 @@ def test_rocm_aiter_w4a16_mxfp4_moe_matches_dequantized_reference(
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         captured = _run()
+    hidden_states.mul_(0.75)
+    expected_replay = _run().clone()
     graph.replay()
     torch.accelerator.synchronize()
-    torch.testing.assert_close(captured, actual, rtol=0, atol=0)
+    torch.testing.assert_close(captured, expected_replay)
+
+
+@pytest.mark.skipif(not ROCM_GFX942, reason="requires a GFX942 GPU")
+@pytest.mark.skipif(not ROCM_AITER_SUPPORTED, reason="requires supported AITER")
+@pytest.mark.parametrize("moe_backend", ["auto", "aiter", "aiter_triton_mxfp4_bf16"])
+def test_rocm_aiter_w4a16_mxfp4_accepts_minimax2_routing(
+    enable_rocm_aiter, default_vllm_config, moe_backend: MoEBackend
+) -> None:
+    default_vllm_config.model_config = ModelConfig()
+    config = _moe_config(
+        moe_backend=moe_backend,
+        device="cuda",
+        routing_method=RoutingMethodType.MiniMax2,
+    )
+    method = MuseSparkQuarkOCPMXFusedMoE(config, kMxfp4Static, kMxfp4Dynamic)
+    assert method.mxfp4_backend is Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16
+    assert method.experts_cls is MuseSparkAiterW4A16Experts
 
 
 @pytest.mark.skipif(not ROCM_GFX950, reason="requires a GFX950 GPU")
