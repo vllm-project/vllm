@@ -60,6 +60,7 @@ def prompt_embeds_processor():
         model_config=model_config,
         speculative_config=None,
         structured_outputs_config=None,
+        aux_output_config=AuxOutputConfig(),
     )
     renderer = Mock(tokenizer=None)
     renderer.get_eos_token_id.return_value = None
@@ -175,6 +176,7 @@ def _mock_input_processor() -> Mock:
     processor.renderer = Mock()
     processor.renderer.get_eos_token_id.return_value = None
     processor.vllm_config = Mock()
+    processor.vllm_config.aux_output_config = AuxOutputConfig()
     return processor
 
 
@@ -271,7 +273,7 @@ def test_aux_namespace_validated_before_engine_submission(
     assert exc_info.value.parameter == "aux_namespace"
 
 
-def test_aux_namespace_cache_salt_isolation_and_reserved_marker():
+def test_aux_namespace_cache_salt_isolation_and_required_namespace():
     salts = [None, "user", "a/g", '["a", "g", null]']
     outputs = salts + [
         aux_namespace_cache_salt(p, ns, s)
@@ -281,35 +283,16 @@ def test_aux_namespace_cache_salt_isolation_and_reserved_marker():
     ]
     assert len(set(outputs)) == len(outputs)
 
+    # With a key prefix every request delivers objects and needs a namespace.
     processor = _mock_input_processor()
-    tokens = {"type": "token", "prompt_token_ids": [1, 2, 3]}
-    # Reserved '@' salt is rejected even when aux is off if prefix is set.
-    processor.vllm_config.aux_output_config = AuxOutputConfig(object_key_prefix="job")
-    with pytest.raises(VLLMValidationError, match="must not contain") as exc_info:
-        InputProcessor.process_inputs(
-            processor,
-            "bad",
-            {**tokens, "cache_salt": "@x"},
-            SamplingParams(),
-            ("generate",),
-        )
-    assert exc_info.value.parameter == "cache_salt"
-    # A plain request cannot forge a namespace salt (raw or wrapped).
     processor.vllm_config.aux_output_config = AuxOutputConfig(
         enable_return_routed_experts=True, object_key_prefix="job"
     )
-    ns_salt = InputProcessor.process_inputs(
-        processor, "ns", tokens, SamplingParams(aux_namespace="g"), ("generate",)
-    ).cache_salt
-    for forged in (ns_salt, f"prefix-lm:0:{ns_salt}"):
-        with pytest.raises(VLLMValidationError, match="must not contain"):
-            InputProcessor.process_inputs(
-                processor,
-                "plain",
-                {**tokens, "cache_salt": forged},
-                SamplingParams(),
-                ("generate",),
-            )
+    tokens = {"type": "token", "prompt_token_ids": [1, 2, 3]}
+    with pytest.raises(VLLMValidationError, match="aux_namespace is required"):
+        InputProcessor.process_inputs(
+            processor, "plain", tokens, SamplingParams(), ("generate",)
+        )
 
 
 def _process_inputs_with_max_model_len(

@@ -10,8 +10,7 @@ from typing import Any
 from vllm.compilation.cuda_graph import CUDAGraphStat
 from vllm.config import KVEventsConfig, VllmConfig
 from vllm.distributed.aux_output_connector.connector import (
-    AuxOutputSchedulerConnector,
-    retained_objects,
+    create_aux_output_scheduler_connector,
 )
 from vllm.distributed.ec_transfer.ec_connector.base import (
     ECConnectorBase,
@@ -496,11 +495,7 @@ class Scheduler(SchedulerInterface):
             self.perf_metrics = ModelMetrics(vllm_config)
 
         self.aux_output_connector = (
-            AuxOutputSchedulerConnector(
-                self.kv_cache_manager,
-                retained_objects(vllm_config, self.kv_cache_manager.kv_cache_config)[0],
-                vllm_config.aux_output_config.object_key_prefix,
-            )
+            create_aux_output_scheduler_connector(vllm_config, self.kv_cache_manager)
             if vllm_config.aux_output_config.enabled
             else None
         )

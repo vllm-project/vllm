@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import uuid
+from abc import ABC, abstractmethod
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
@@ -82,6 +83,18 @@ def retained_objects(
     return num_blocks * (block_size // hash_block_size), hash_block_size
 
 
+def create_aux_output_scheduler_connector(
+    vllm_config: VllmConfig, kv_cache_manager: KVCacheManager
+) -> AuxOutputSchedulerConnector:
+    """The scheduler connector of the instance's delivery: objects when
+    `AuxOutputConfig.object_key_prefix` is set, else inline rows."""
+    key_prefix = vllm_config.aux_output_config.object_key_prefix
+    if key_prefix is not None:
+        return ObjectAuxOutputSchedulerConnector(kv_cache_manager, key_prefix)
+    num_objects = retained_objects(vllm_config, kv_cache_manager.kv_cache_config)[0]
+    return InlineAuxOutputSchedulerConnector(kv_cache_manager, num_objects)
+
+
 AuxObject = tuple[str, int, int]
 """`(key, start, end)`: positions `[start, end)` are the first `end - start`
 rows of the object `key`, whose first position is `start`."""
@@ -107,11 +120,11 @@ class AuxOutputConnectorMetadata:
     finished_requests: tuple[str, ...]
     retained_block_hashes: PackedBlockHashes | None = None
     released_block_hashes: PackedBlockHashes | None = None
-    # Namespace requests whose worker keeps the rows they compute from now
-    # on, in a new run; and the objects to write from them.
+    # Object delivery: requests whose worker keeps the rows they compute from
+    # now on, in a new run; the objects to write from them; positions per
+    # object.
     namespace_runs: list[str] | None = None
     object_writes: dict[str, list[AuxObject]] | None = None
-    # Positions per object.
     object_block_size: int = 0
 
 
@@ -121,31 +134,12 @@ class AuxRequestOutput:
     rows: np.ndarray
 
 
-@dataclass(slots=True)
-class _NamespaceRequest:
-    request: Request
-    namespace: str
-    prompt_start: int
-    # Start of its current run, end of the spans its runs wrote, and
-    # positions computed when it was last preempted.
-    start: int = 0
-    written: int = 0
-    computed: int = 0
-    running: bool = False
-    in_worker: bool = False
+class AuxOutputSchedulerConnector(ABC):
+    """Build worker metadata without owning auxiliary output payloads or stores.
+    An instance delivers every request's rows one way, chosen at construction
+    by `create_aux_output_scheduler_connector`."""
 
-
-class AuxOutputSchedulerConnector:
-    """Build worker metadata without owning auxiliary output payloads or stores."""
-
-    def __init__(
-        self,
-        kv_cache_manager: KVCacheManager,
-        num_objects: int,
-        key_prefix: str | None = None,
-    ) -> None:
-        # Number of hashes already sent to the worker for each active request.
-        self._sent_hash_counts: dict[str, int] = {}
+    def __init__(self, kv_cache_manager: KVCacheManager) -> None:
         # Terminal events are delivered with the next connector metadata.
         self._finished_requests: dict[str, PackedBlockHashes | None] = {}
         self._generation = 0
@@ -154,13 +148,102 @@ class AuxOutputSchedulerConnector:
         self._manager = coordinator.single_type_managers[self._group_id]
         self._block_size = self._manager.block_size
         self._hash_block_size = kv_cache_manager.block_pool.hash_block_size
-        # Positions per object: every prefix-cache hit ends on an object
-        # boundary.
-        self._object_size = (
-            self._hash_block_size
-            if key_prefix is not None and coordinator.enable_partial_hash_hits
-            else self._block_size
+
+    @abstractmethod
+    def build_connector_meta(
+        self,
+        scheduler_output: SchedulerOutput,
+        requests: dict[str, Request],
+    ) -> AuxOutputConnectorMetadata:
+        """Build one step's incremental worker metadata."""
+
+    def flush_metadata(self) -> AuxOutputConnectorMetadata | None:
+        """Metadata that hands the worker the writes due when the engine
+        pauses, which no step would send before it resumes. Nothing waits
+        for them. `None` for inline rows."""
+        return None
+
+    @abstractmethod
+    def max_cache_hit(self, request: Request) -> int: ...
+
+    @abstractmethod
+    def cap_external_hit(
+        self, request: Request, num_local: int, num_external: int
+    ) -> int: ...
+
+    @abstractmethod
+    def request_loading(self, request: Request, num_tokens: int) -> None: ...
+
+    @abstractmethod
+    def take_output(
+        self,
+        request: Request,
+        output: dict[str, AuxRequestOutput] | None,
+    ) -> np.ndarray | None:
+        """Return the accepted R3 rows for one scheduled request."""
+
+    @abstractmethod
+    def request_finished(self, request: Request) -> None:
+        """Queue a request's terminal event."""
+
+    @abstractmethod
+    def objects_dropped(self, keys: list[str] | None) -> None:
+        """Note the objects the writer dropped."""
+
+    @abstractmethod
+    def loads_failed(self, request_ids: set[str]) -> None:
+        """Note the requests about to end with an error because KV they hold
+        failed to load."""
+
+    def reset(self, *, clear_dropped: bool = True) -> None:
+        """Start a new auxiliary output namespace after a prefix-cache reset."""
+        self._finished_requests.clear()
+        self._generation += 1
+
+    def _take_metadata(
+        self,
+        scheduled_requests: dict[str, int],
+        block_hashes_by_request: dict[str, PackedBlockHashes],
+        **fields: Any,
+    ) -> AuxOutputConnectorMetadata:
+        # Sending transfers ownership of these one-shot events.
+        finished_requests = tuple(self._finished_requests)
+        block_hashes_by_request.update(
+            (request_id, block_hashes)
+            for request_id, block_hashes in self._finished_requests.items()
+            if block_hashes is not None
         )
+        self._finished_requests = {}
+        return AuxOutputConnectorMetadata(
+            self._generation,
+            scheduled_requests,
+            block_hashes_by_request,
+            finished_requests,
+            **fields,
+        )
+
+    @staticmethod
+    def _emit_start(request: Request) -> int:
+        if request.num_output_tokens:
+            return request.num_tokens - 1
+        params = request.sampling_params
+        assert params is not None
+        start = params.aux_prompt_start or params.routed_experts_prompt_start
+        # A P/D prefiller may cut the prompt short of the requested start.
+        return min(start, request.num_prompt_tokens)
+
+
+class InlineAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
+    """Return rows inline, retained alongside the GPU prefix cache."""
+
+    def __init__(
+        self,
+        kv_cache_manager: KVCacheManager,
+        num_objects: int,
+    ) -> None:
+        super().__init__(kv_cache_manager)
+        # Number of hashes already sent to the worker for each active request.
+        self._sent_hash_counts: dict[str, int] = {}
         self._kv_cached: OrderedDict[ExternalBlockHash, Sequence[BlockHash]] = (
             OrderedDict()
         )
@@ -173,21 +256,6 @@ class AuxOutputSchedulerConnector:
         self._capacity = num_objects // (self._block_size // self._hash_block_size)
         self._retained_hashes: list[bytes] = []
         self._released_hashes: list[bytes] = []
-        if key_prefix is not None and not kv_cache_manager.enable_caching:
-            raise ValueError("AuxOutputConfig.object_key_prefix needs prefix caching.")
-        if key_prefix is not None and any(
-            group.prefix_replay_tokens
-            for group in kv_cache_manager.kv_cache_config.kv_cache_groups
-        ):
-            raise ValueError(
-                "AuxOutputConfig.object_key_prefix does not support prefix "
-                "replay: pass --no-swa-bounded-replay."
-            )
-        self._key_prefix = key_prefix
-        self._namespaces: dict[str, _NamespaceRequest] = {}
-        self._runs: list[str] = []
-        self._writes: dict[str, list[AuxObject]] = {}
-        self._dropped: set[bytes] = set()
 
     def build_connector_meta(
         self,
@@ -198,11 +266,8 @@ class AuxOutputSchedulerConnector:
         scheduled_requests: dict[str, int] = {}
         block_hashes_by_request: dict[str, PackedBlockHashes] = {}
         for request_id, num_tokens in scheduler_output.num_scheduled_tokens.items():
-            request = requests[request_id]
-            if (namespace := self._namespace(request)) is not None:
-                self._run_namespace(request, namespace)
-                continue
             self._sent_hash_counts.setdefault(request_id, 0)
+            request = requests[request_id]
             self._computed_from.setdefault(request_id, request.num_computed_tokens)
             packed = self._take_new_hashes(
                 request, request.num_computed_tokens + num_tokens
@@ -221,29 +286,240 @@ class AuxOutputSchedulerConnector:
                 packed = self._take_new_hashes(request, request.num_computed_tokens)
                 if packed is not None:
                     block_hashes_by_request[request_id] = packed
-        return self._take_metadata(scheduled_requests, block_hashes_by_request)
+        metadata = self._take_metadata(
+            scheduled_requests,
+            block_hashes_by_request,
+            retained_block_hashes=self._pack_hashes(self._retained_hashes),
+            released_block_hashes=self._pack_hashes(self._released_hashes),
+        )
+        self._retained_hashes, self._released_hashes = [], []
+        return metadata
+
+    def max_cache_hit(self, request: Request) -> int:
+        num_blocks = 0
+        for block, keys in self._kv_blocks(request.block_hashes):
+            if block in self._kv_cached:
+                self._kv_cached.move_to_end(block)
+            elif block in self._rowless or not self._gpu_cached(keys[-1]):
+                break
+            num_blocks += 1
+        # A hit needs rows only from the first returned position on.
+        num_hit = max(num_blocks * self._block_size, self._emit_start(request))
+        return min(num_hit, request.num_tokens - 1)
+
+    def cap_external_hit(
+        self, request: Request, num_local: int, num_external: int
+    ) -> int:
+        num_hit = num_local + num_external
+        if num_hit <= self._emit_start(request):
+            for block, keys in islice(
+                self._kv_blocks(request.block_hashes),
+                num_local // self._block_size,
+                cdiv(num_hit, self._block_size),
+            ):
+                if block not in self._kv_cached:
+                    self._rowless[block] = keys[-1]
+        elif num_hit % self._block_size or num_hit > self.max_cache_hit(request):
+            return 0
+        return num_external
+
+    def request_loading(self, request: Request, num_tokens: int) -> None:
+        blocks = islice(
+            self._kv_blocks(request.block_hashes), cdiv(num_tokens, self._block_size)
+        )
+        self._loading[request.request_id] = {block for block, _ in blocks}
+
+    def _release_unheld(self) -> None:
+        loading = set().union(*self._loading.values())
+        if len(self._rowless) > self._capacity:
+            self._rowless = {
+                block: block_hash
+                for block, block_hash in self._rowless.items()
+                if block in loading or self._gpu_cached(block_hash)
+            }
+        excess = len(self._kv_cached) - self._capacity
+        if excess <= 0:
+            return
+        victims = []
+        for block, keys in self._kv_cached.items():
+            if block not in loading and not self._gpu_cached(keys[-1]):
+                victims.append(block)
+                if len(victims) == excess:
+                    break
+        for block in victims:
+            self._released_hashes.extend(self._kv_cached.pop(block))
+
+    def _gpu_cached(self, block_hash: BlockHash) -> list[KVCacheBlock] | None:
+        return self._manager.block_pool.get_cached_block(block_hash, [self._group_id])
+
+    def _kv_blocks(
+        self, hashes: Sequence[BlockHash]
+    ) -> Iterator[tuple[ExternalBlockHash, Sequence[BlockHash]]]:
+        step = self._block_size // self._hash_block_size
+        for end in range(step, len(hashes) + 1, step):
+            yield maybe_convert_block_hash(hashes[end - 1]), hashes[end - step : end]
+
+    def take_output(
+        self,
+        request: Request,
+        output: dict[str, AuxRequestOutput] | None,
+    ) -> np.ndarray | None:
+        """Return the accepted R3 rows for one scheduled request."""
+        request_id = request.request_id
+        # The block this request started mid-block has no rows here. Its hash
+        # exists only once its last token is known; record the block before
+        # the scheduler can cache it.
+        computed_from = self._computed_from.get(request_id, 0)
+        index, offset = divmod(computed_from, self._block_size)
+        last = (index + 1) * (self._block_size // self._hash_block_size) - 1
+        if offset and self._sent_hash_counts[request_id] <= last < len(
+            request.block_hashes
+        ):
+            block_hash = request.block_hashes[last]
+            block = maybe_convert_block_hash(block_hash)
+            if block not in self._kv_cached:
+                self._rowless[block] = block_hash
+        assert output is not None and request_id in output, (
+            f"auxiliary output worker output is missing {request_id}"
+        )
+        request_output = output[request_id]
+        token_end = request.num_tokens - 1
+        local_end = token_end - request_output.token_start
+        if local_end < 0:
+            assert not request.is_finished(), (
+                "finished auxiliary output output has no accepted token range: "
+                f"request={request_id}, token_end={token_end}, "
+                f"output_start={request_output.token_start}, "
+                "output_end="
+                f"{request_output.token_start + len(request_output.rows)}"
+            )
+            return None
+        assert local_end <= len(request_output.rows), (
+            "auxiliary output worker output has an invalid token range: "
+            f"request={request_id}, token_end={token_end}, "
+            f"output_start={request_output.token_start}, "
+            f"output_end={request_output.token_start + len(request_output.rows)}"
+        )
+        return request_output.rows[:local_end]
+
+    def request_finished(self, request: Request) -> None:
+        """Queue a request's terminal event and final block hashes."""
+        request_id = request.request_id
+        self._loading.pop(request_id, None)
+        if request_id in self._sent_hash_counts:
+            # The next metadata delivers this terminal event to the worker.
+            self._finished_requests[request_id] = self._take_new_hashes(
+                request, request.num_computed_tokens
+            )
+            del self._sent_hash_counts[request_id]
+        computed_from = self._computed_from.pop(request_id, request.num_tokens)
+        num_blocks = request.num_computed_tokens // self._block_size
+        blocks = islice(self._kv_blocks(request.block_hashes), num_blocks)
+        for index, (block, keys) in enumerate(blocks):
+            if index * self._block_size >= computed_from:
+                self._rowless.pop(block, None)
+            if (
+                block not in self._kv_cached
+                and block not in self._rowless
+                and self._gpu_cached(keys[-1])
+            ):
+                self._kv_cached[block] = keys
+                self._retained_hashes.extend(keys)
+        self._release_unheld()
+
+    def objects_dropped(self, keys: list[str] | None) -> None:
+        """No objects are written."""
+
+    def loads_failed(self, request_ids: set[str]) -> None:
+        """Rows computed over KV that failed to load are not returned: the
+        requests end with an error."""
+
+    @staticmethod
+    def _pack_hashes(hashes: Sequence[bytes]) -> PackedBlockHashes | None:
+        if not hashes:
+            return None
+        return PackedBlockHashes(b"".join(hashes), len(hashes[0]))
+
+    def _take_new_hashes(
+        self, request: Request, num_computed_tokens: int
+    ) -> PackedBlockHashes | None:
+        block_hashes = request.block_hashes
+        num_sent = self._sent_hash_counts[request.request_id]
+        assert num_sent <= len(block_hashes), "KV block-hash history shrank"
+        num_keyed = min(len(block_hashes), num_computed_tokens // self._hash_block_size)
+        if num_keyed <= num_sent:
+            return None
+        self._sent_hash_counts[request.request_id] = num_keyed
+        return self._pack_hashes(block_hashes[num_sent:num_keyed])
+
+    def reset(self, *, clear_dropped: bool = True) -> None:
+        super().reset(clear_dropped=clear_dropped)
+        # The worker drops temporary state on generation changes; resend hashes.
+        self._sent_hash_counts.clear()
+        self._computed_from.clear()
+        self._released_hashes.extend(chain.from_iterable(self._kv_cached.values()))
+        self._kv_cached.clear()
+        self._rowless.clear()
+
+
+@dataclass(slots=True)
+class _NamespaceRequest:
+    request: Request
+    namespace: str
+    prompt_start: int
+    # Start of its current run, end of the spans its runs wrote, and
+    # positions computed when it was last preempted.
+    start: int = 0
+    written: int = 0
+    computed: int = 0
+    running: bool = False
+    in_worker: bool = False
+
+
+class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
+    """Deliver every request's rows as shared objects, keyed
+    `<key_prefix>/<namespace>/<block hash>`, and list them in its final
+    output. A request's namespace is its `aux_namespace`."""
+
+    def __init__(self, kv_cache_manager: KVCacheManager, key_prefix: str) -> None:
+        super().__init__(kv_cache_manager)
+        if not kv_cache_manager.enable_caching:
+            raise ValueError("AuxOutputConfig.object_key_prefix needs prefix caching.")
+        if any(
+            group.prefix_replay_tokens
+            for group in kv_cache_manager.kv_cache_config.kv_cache_groups
+        ):
+            raise ValueError(
+                "AuxOutputConfig.object_key_prefix does not support prefix "
+                "replay: pass --no-swa-bounded-replay."
+            )
+        # Positions per object: every prefix-cache hit ends on an object
+        # boundary.
+        self._object_size = (
+            self._hash_block_size
+            if kv_cache_manager.coordinator.enable_partial_hash_hits
+            else self._block_size
+        )
+        self._key_prefix = key_prefix
+        self._namespaces: dict[str, _NamespaceRequest] = {}
+        self._runs: list[str] = []
+        self._writes: dict[str, list[AuxObject]] = {}
+        self._dropped: set[bytes] = set()
+
+    def build_connector_meta(
+        self,
+        scheduler_output: SchedulerOutput,
+        requests: dict[str, Request],
+    ) -> AuxOutputConnectorMetadata:
+        """Build one step's incremental worker metadata."""
+        for request_id in scheduler_output.num_scheduled_tokens:
+            self._run_namespace(requests[request_id])
+        return self._take_object_metadata()
 
     def flush_metadata(self) -> AuxOutputConnectorMetadata | None:
-        """Metadata that hands the worker the writes due when the engine
-        pauses, which no step would send before it resumes. Nothing waits
-        for them. `None` without an object key prefix."""
-        if self._key_prefix is None:
-            return None
-        return self._take_metadata({}, {})
+        return self._take_object_metadata()
 
-    def _take_metadata(
-        self,
-        scheduled_requests: dict[str, int],
-        block_hashes_by_request: dict[str, PackedBlockHashes],
-    ) -> AuxOutputConnectorMetadata:
-        # Sending transfers ownership of these one-shot events.
-        finished_requests = tuple(self._finished_requests)
-        block_hashes_by_request.update(
-            (request_id, block_hashes)
-            for request_id, block_hashes in self._finished_requests.items()
-            if block_hashes is not None
-        )
-        self._finished_requests = {}
+    def _take_object_metadata(self) -> AuxOutputConnectorMetadata:
         size = self._object_size
         for state in self._namespaces.values():
             # Only settled steps publish; most steps complete no span.
@@ -252,31 +528,25 @@ class AuxOutputSchedulerConnector:
                 and (settled := self._settled(state.request)) >= state.written + size
             ):
                 self._write_blocks(state, settled)
-        metadata = AuxOutputConnectorMetadata(
-            self._generation,
-            scheduled_requests,
-            block_hashes_by_request,
-            finished_requests,
-            self._pack_hashes(self._retained_hashes),
-            self._pack_hashes(self._released_hashes),
-            self._runs or None,
-            self._writes or None,
-            self._object_size,
+        metadata = self._take_metadata(
+            {},
+            {},
+            namespace_runs=self._runs or None,
+            object_writes=self._writes or None,
+            object_block_size=size,
         )
-        self._retained_hashes, self._released_hashes = [], []
         self._runs, self._writes = [], {}
         return metadata
 
-    def _namespace(self, request: Request) -> str | None:
-        """The namespace of a request that delivers its rows as objects."""
+    @staticmethod
+    def _namespace(request: Request) -> str:
         params = request.sampling_params
-        if self._key_prefix is None or params is None:
-            return None
+        assert params is not None and params.aux_namespace is not None
         return params.aux_namespace
 
-    def _run_namespace(self, request: Request, namespace: str) -> None:
-        """Start a run of a scheduled namespace request, in which the worker
-        keeps the rows it computes. A preempted request runs again from its
+    def _run_namespace(self, request: Request) -> None:
+        """Start a run of a scheduled request, in which the worker keeps the
+        rows it computes. A preempted request runs again from its
         prefix-cache hit, a span boundary: the positions after it are
         computed again, and their rows replace the earlier ones, as for inline
         rows. The blocks before it were written at the preemption. A hit of
@@ -284,7 +554,9 @@ class AuxOutputSchedulerConnector:
         the end of the hit, so that row is neither written nor listed."""
         state = self._namespaces.get(request.request_id)
         if state is None:
-            state = _NamespaceRequest(request, namespace, self._emit_start(request))
+            state = _NamespaceRequest(
+                request, self._namespace(request), self._emit_start(request)
+            )
             self._namespaces[request.request_id] = state
         if state.running:
             return
@@ -353,162 +625,29 @@ class AuxOutputSchedulerConnector:
         in_flight = request.num_in_flight_tokens - request.num_stale_output_tokens
         return request.num_computed_tokens - in_flight
 
-    @staticmethod
-    def _emit_start(request: Request) -> int:
-        if request.num_output_tokens:
-            return request.num_tokens - 1
-        params = request.sampling_params
-        assert params is not None
-        start = params.aux_prompt_start or params.routed_experts_prompt_start
-        # A P/D prefiller may cut the prompt short of the requested start.
-        return min(start, request.num_prompt_tokens)
-
     def max_cache_hit(self, request: Request) -> int:
-        if self._namespace(request) is not None:
-            return min(self._before_dropped(request), request.num_tokens - 1)
-        num_blocks = 0
-        for block, keys in self._kv_blocks(request.block_hashes):
-            if block in self._kv_cached:
-                self._kv_cached.move_to_end(block)
-            elif block in self._rowless or not self._gpu_cached(keys[-1]):
-                break
-            num_blocks += 1
-        # A hit needs rows only from the first returned position on.
-        num_hit = max(num_blocks * self._block_size, self._emit_start(request))
-        return min(num_hit, request.num_tokens - 1)
+        return min(self._before_dropped(request), request.num_tokens - 1)
 
     def cap_external_hit(
         self, request: Request, num_local: int, num_external: int
     ) -> int:
         num_hit = num_local + num_external
-        if self._namespace(request) is not None:
-            hashed = len(request.block_hashes) * self._hash_block_size
-            usable = num_hit % self._object_size == 0 and num_hit <= min(
-                hashed, self._before_dropped(request)
-            )
-            return num_external if usable else 0
-        if num_hit <= self._emit_start(request):
-            for block, keys in islice(
-                self._kv_blocks(request.block_hashes),
-                num_local // self._block_size,
-                cdiv(num_hit, self._block_size),
-            ):
-                if block not in self._kv_cached:
-                    self._rowless[block] = keys[-1]
-        elif num_hit % self._block_size or num_hit > self.max_cache_hit(request):
-            return 0
-        return num_external
+        hashed = len(request.block_hashes) * self._hash_block_size
+        usable = num_hit % self._object_size == 0 and num_hit <= min(
+            hashed, self._before_dropped(request)
+        )
+        return num_external if usable else 0
 
     def request_loading(self, request: Request, num_tokens: int) -> None:
-        if self._namespace(request) is not None:
-            return
-        blocks = islice(
-            self._kv_blocks(request.block_hashes), cdiv(num_tokens, self._block_size)
-        )
-        self._loading[request.request_id] = {block for block, _ in blocks}
-
-    def _release_unheld(self) -> None:
-        loading = set().union(*self._loading.values())
-        if len(self._rowless) > self._capacity:
-            self._rowless = {
-                block: block_hash
-                for block, block_hash in self._rowless.items()
-                if block in loading or self._gpu_cached(block_hash)
-            }
-        excess = len(self._kv_cached) - self._capacity
-        if excess <= 0:
-            return
-        victims = []
-        for block, keys in self._kv_cached.items():
-            if block not in loading and not self._gpu_cached(keys[-1]):
-                victims.append(block)
-                if len(victims) == excess:
-                    break
-        for block in victims:
-            self._released_hashes.extend(self._kv_cached.pop(block))
-
-    def _gpu_cached(self, block_hash: BlockHash) -> list[KVCacheBlock] | None:
-        return self._manager.block_pool.get_cached_block(block_hash, [self._group_id])
-
-    def _kv_blocks(
-        self, hashes: Sequence[BlockHash]
-    ) -> Iterator[tuple[ExternalBlockHash, Sequence[BlockHash]]]:
-        step = self._block_size // self._hash_block_size
-        for end in range(step, len(hashes) + 1, step):
-            yield maybe_convert_block_hash(hashes[end - 1]), hashes[end - step : end]
+        """Hits are capped by `cap_external_hit` alone."""
 
     def take_output(
         self,
         request: Request,
         output: dict[str, AuxRequestOutput] | None,
     ) -> np.ndarray | None:
-        """Return the accepted R3 rows for one scheduled request."""
-        if self._namespace(request) is not None:
-            return None
-        request_id = request.request_id
-        # The block this request started mid-block has no rows here. Its hash
-        # exists only once its last token is known; record the block before
-        # the scheduler can cache it.
-        computed_from = self._computed_from.get(request_id, 0)
-        index, offset = divmod(computed_from, self._block_size)
-        last = (index + 1) * (self._block_size // self._hash_block_size) - 1
-        if offset and self._sent_hash_counts[request_id] <= last < len(
-            request.block_hashes
-        ):
-            block_hash = request.block_hashes[last]
-            block = maybe_convert_block_hash(block_hash)
-            if block not in self._kv_cached:
-                self._rowless[block] = block_hash
-        assert output is not None and request_id in output, (
-            f"auxiliary output worker output is missing {request_id}"
-        )
-        request_output = output[request_id]
-        token_end = request.num_tokens - 1
-        local_end = token_end - request_output.token_start
-        if local_end < 0:
-            assert not request.is_finished(), (
-                "finished auxiliary output output has no accepted token range: "
-                f"request={request_id}, token_end={token_end}, "
-                f"output_start={request_output.token_start}, "
-                "output_end="
-                f"{request_output.token_start + len(request_output.rows)}"
-            )
-            return None
-        assert local_end <= len(request_output.rows), (
-            "auxiliary output worker output has an invalid token range: "
-            f"request={request_id}, token_end={token_end}, "
-            f"output_start={request_output.token_start}, "
-            f"output_end={request_output.token_start + len(request_output.rows)}"
-        )
-        return request_output.rows[:local_end]
-
-    def request_finished(self, request: Request) -> None:
-        """Queue a request's terminal event and final block hashes."""
-        request_id = request.request_id
-        if self._namespace(request) is not None:
-            self._finish_namespace(request)
-            return
-        self._loading.pop(request_id, None)
-        if request_id in self._sent_hash_counts:
-            # The next metadata delivers this terminal event to the worker.
-            self._finished_requests[request_id] = self._take_new_hashes(
-                request, request.num_computed_tokens
-            )
-            del self._sent_hash_counts[request_id]
-        computed_from = self._computed_from.pop(request_id, request.num_tokens)
-        num_blocks = request.num_computed_tokens // self._block_size
-        blocks = islice(self._kv_blocks(request.block_hashes), num_blocks)
-        for index, (block, keys) in enumerate(blocks):
-            if index * self._block_size >= computed_from:
-                self._rowless.pop(block, None)
-            if (
-                block not in self._kv_cached
-                and block not in self._rowless
-                and self._gpu_cached(keys[-1])
-            ):
-                self._kv_cached[block] = keys
-                self._retained_hashes.extend(keys)
-        self._release_unheld()
+        """Rows are not returned inline."""
+        return None
 
     def objects_dropped(self, keys: list[str] | None) -> None:
         """Stop hits on the spans whose objects the writer dropped, until a
@@ -533,9 +672,9 @@ class AuxOutputSchedulerConnector:
             if (state := self._namespaces.get(request_id)) is not None:
                 state.running = False
 
-    def _finish_namespace(self, request: Request) -> None:
-        """Write the full blocks a preempted namespace request computed, which
-        the prefix cache keeps; it runs again from its prefix-cache hit.
+    def request_finished(self, request: Request) -> None:
+        """Write the full blocks a preempted request computed, which the
+        prefix cache keeps; it runs again from its prefix-cache hit.
         End the run of a finished one and keep its listing for its final
         output: the positions whose tokens it returned. One that ended with an
         error lists nothing and writes what it computed, which other requests
@@ -576,39 +715,14 @@ class AuxOutputSchedulerConnector:
         aborted = request.status == RequestStatus.FINISHED_ABORTED
         request.aux_objects = None if aborted and not listing else listing
 
-    @staticmethod
-    def _pack_hashes(hashes: Sequence[bytes]) -> PackedBlockHashes | None:
-        if not hashes:
-            return None
-        return PackedBlockHashes(b"".join(hashes), len(hashes[0]))
-
-    def _take_new_hashes(
-        self, request: Request, num_computed_tokens: int
-    ) -> PackedBlockHashes | None:
-        block_hashes = request.block_hashes
-        num_sent = self._sent_hash_counts[request.request_id]
-        assert num_sent <= len(block_hashes), "KV block-hash history shrank"
-        num_keyed = min(len(block_hashes), num_computed_tokens // self._hash_block_size)
-        if num_keyed <= num_sent:
-            return None
-        self._sent_hash_counts[request.request_id] = num_keyed
-        return self._pack_hashes(block_hashes[num_sent:num_keyed])
-
     def reset(self, *, clear_dropped: bool = True) -> None:
         """Start a new auxiliary output namespace after a prefix-cache reset.
 
-        The worker drops its runs: a preempted namespace request starts a new
-        one when it runs again.
+        The worker drops its runs: a preempted request starts a new one when
+        it runs again.
         """
+        super().reset(clear_dropped=clear_dropped)
         for state in self._namespaces.values():
             state.in_worker = False
-        # The worker drops temporary state on generation changes; resend hashes.
-        self._sent_hash_counts.clear()
-        self._computed_from.clear()
-        self._finished_requests.clear()
-        self._generation += 1
-        self._released_hashes.extend(chain.from_iterable(self._kv_cached.values()))
-        self._kv_cached.clear()
-        self._rowless.clear()
         if clear_dropped:
             self._dropped.clear()

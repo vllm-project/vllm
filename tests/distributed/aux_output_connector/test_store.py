@@ -15,8 +15,8 @@ from vllm.distributed.aux_output_connector import connector as connector_module
 from vllm.distributed.aux_output_connector import store as store_module
 from vllm.distributed.aux_output_connector.connector import (
     AuxOutputConnectorMetadata,
-    AuxOutputSchedulerConnector,
     AuxRequestOutput,
+    InlineAuxOutputSchedulerConnector,
     PackedBlockHashes,
     retained_objects,
 )
@@ -33,7 +33,7 @@ from vllm.distributed.aux_output_connector.store import (
     BlockObjectStoreError,
 )
 from vllm.distributed.aux_output_connector.worker import (
-    AuxOutputWorkerConnector,
+    InlineAuxOutputWorkerConnector,
 )
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
 from vllm.v1.outputs import ModelRunnerOutput
@@ -79,9 +79,7 @@ def _kv_cache_manager(
     )
     return SimpleNamespace(
         coordinator=SimpleNamespace(
-            single_type_managers=[manager],
-            scheduler_block_size=manager.block_size,
-            enable_partial_hash_hits=False,
+            single_type_managers=[manager], scheduler_block_size=manager.block_size
         ),
         block_pool=block_pool,
         kv_cache_config=SimpleNamespace(num_blocks=num_blocks),
@@ -89,7 +87,7 @@ def _kv_cache_manager(
 
 
 def _make_connector():
-    return AuxOutputSchedulerConnector(_kv_cache_manager({}), 0)
+    return InlineAuxOutputSchedulerConnector(_kv_cache_manager({}), 0)
 
 
 @dataclass(slots=True)
@@ -182,7 +180,7 @@ def _execution_ranges(metadata, request_ids):
     return token_starts, num_tokens
 
 
-def _begin_step(worker: AuxOutputWorkerConnector, step: _WorkerStep) -> None:
+def _begin_step(worker: InlineAuxOutputWorkerConnector, step: _WorkerStep) -> None:
     worker.begin_step(step.metadata)
 
 
@@ -191,7 +189,7 @@ def _make_worker(
     max_num_batched_tokens: int | None = None,
     max_concurrent_batches: int = 2,
     max_store_blocks: int | None = None,
-) -> AuxOutputWorkerConnector:
+) -> InlineAuxOutputWorkerConnector:
     object_nbytes = _BLOCK_SIZE * int(np.prod(_SHAPE))
     store = _make_store(
         max_bytes=(
@@ -199,7 +197,7 @@ def _make_worker(
         ),
         object_nbytes=object_nbytes,
     )
-    worker = object.__new__(AuxOutputWorkerConnector)
+    worker = object.__new__(InlineAuxOutputWorkerConnector)
     worker._store = store
     worker._buffer = RoutedExpertsBuffer(
         _DTYPE,
@@ -215,7 +213,6 @@ def _make_worker(
     worker._pending_outputs = []
     worker._lock = threading.Lock()
     worker._max_concurrent_batches = max_concurrent_batches
-    worker._writer = None
     return worker
 
 
@@ -253,7 +250,7 @@ def _input_batch(request_ids, token_starts, query_start_loc):
 
 
 def test_non_output_rank_skips_capture_snapshot():
-    worker = object.__new__(AuxOutputWorkerConnector)
+    worker = object.__new__(InlineAuxOutputWorkerConnector)
     worker._store = None
     worker._buffer = None
     worker._capturer = Mock()
@@ -2028,7 +2025,7 @@ def test_scheduler_connector_reset_derives_emit_start_from_request():
 _HASHES = [bytes([index]) * 32 for index in range(4)]
 
 
-def _kv_cache_metadata(connector: AuxOutputSchedulerConnector):
+def _kv_cache_metadata(connector: InlineAuxOutputSchedulerConnector):
     metadata = connector.build_connector_meta(_step_output([], [], []), {})
     retained, released = metadata.retained_block_hashes, metadata.released_block_hashes
     return list(retained or ()), list(released or ())
@@ -2036,7 +2033,7 @@ def _kv_cache_metadata(connector: AuxOutputSchedulerConnector):
 
 def _finished_request_with_cached_blocks(num_blocks: int = 1):
     cached = {_HASHES[1]: [Mock()], _HASHES[3]: [Mock()]}
-    connector = AuxOutputSchedulerConnector(
+    connector = InlineAuxOutputSchedulerConnector(
         _kv_cache_manager(cached, 2, num_blocks), 2 * num_blocks
     )
     request = _SchedulerRequest(
@@ -2047,7 +2044,7 @@ def _finished_request_with_cached_blocks(num_blocks: int = 1):
     return cached, connector, request
 
 
-def _finish_empty_request(connector: AuxOutputSchedulerConnector):
+def _finish_empty_request(connector: InlineAuxOutputSchedulerConnector):
     connector.request_finished(_SchedulerRequest("empty", [], 1))
     return _kv_cache_metadata(connector)
 
@@ -2097,7 +2094,7 @@ def test_connector_hit_needs_rows_from_emit_start(
 
 def test_connector_forgets_loaded_blocks_once_evicted():
     cached: dict = {}
-    connector = AuxOutputSchedulerConnector(_kv_cache_manager(cached, 2, 1), 2)
+    connector = InlineAuxOutputSchedulerConnector(_kv_cache_manager(cached, 2, 1), 2)
     decode = _SchedulerRequest("decode", list(_HASHES), 17, num_output_tokens=0)
     decode.sampling_params.aux_prompt_start = 16
     request = _SchedulerRequest("request", list(_HASHES), 17, num_output_tokens=0)
@@ -2117,7 +2114,7 @@ def test_connector_forgets_loaded_blocks_once_evicted():
 
 def test_connector_keeps_mark_of_partly_loaded_block():
     cached = {_HASHES[0]: [Mock()], _HASHES[1]: [Mock()]}
-    connector = AuxOutputSchedulerConnector(_kv_cache_manager(cached), 0)
+    connector = InlineAuxOutputSchedulerConnector(_kv_cache_manager(cached), 0)
     decode = _SchedulerRequest("decode", list(_HASHES[:3]), 13, num_output_tokens=0)
     decode.sampling_params.aux_prompt_start = 9
     request = _SchedulerRequest("request", list(_HASHES[:3]), 13, num_output_tokens=0)
@@ -2131,7 +2128,7 @@ def test_connector_keeps_mark_of_partly_loaded_block():
 
 def test_connector_marks_partly_computed_block_once_its_hash_exists():
     cached = {_HASHES[0]: [Mock()], _HASHES[1]: [Mock()]}
-    connector = AuxOutputSchedulerConnector(_kv_cache_manager(cached), 0)
+    connector = InlineAuxOutputSchedulerConnector(_kv_cache_manager(cached), 0)
     decode = _SchedulerRequest("decode", [_HASHES[0]], 7, num_computed_tokens=5)
     request = _SchedulerRequest("request", list(_HASHES[:2]), 9, num_output_tokens=0)
     connector.build_connector_meta(

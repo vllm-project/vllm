@@ -500,7 +500,6 @@ class InputProcessor:
             aux_config = self.vllm_config.aux_output_config
             if (
                 aux_config.enabled
-                or aux_config.object_key_prefix is not None
                 or sampling_params.aux_namespace is not None
                 or sampling_params.aux_prompt_start
             ):

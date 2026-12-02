@@ -24,8 +24,8 @@ from vllm.config import (
 )
 from vllm.config.watermarking import WatermarkConfig
 from vllm.distributed.aux_output_connector.connector import (
-    AuxOutputSchedulerConnector,
     AuxRequestOutput,
+    InlineAuxOutputSchedulerConnector,
     retained_objects,
 )
 from vllm.distributed.ec_transfer.ec_connector.example_connector import (
@@ -508,9 +508,9 @@ def test_add_requests():
         assert len(scheduler.waiting) == i + 1
 
 
-def _aux_output_connector(scheduler: Scheduler) -> AuxOutputSchedulerConnector:
+def _aux_output_connector(scheduler: Scheduler) -> InlineAuxOutputSchedulerConnector:
     manager = scheduler.kv_cache_manager
-    return AuxOutputSchedulerConnector(
+    return InlineAuxOutputSchedulerConnector(
         manager, retained_objects(scheduler.vllm_config, manager.kv_cache_config)[0]
     )
 

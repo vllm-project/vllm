@@ -18,20 +18,21 @@ from tests.distributed.aux_output_connector.utils import fake_store, wait_for_wr
 from tests.v1.core.test_async_scheduler import PipelinedEngine
 from tests.v1.core.utils import EOS_TOKEN_ID, create_scheduler
 from vllm.config import AuxOutputConfig
+from vllm.distributed.aux_output_connector import worker as aux_worker
 from vllm.distributed.aux_output_connector.connector import (
     AuxOutputConnectorMetadata,
-    AuxOutputSchedulerConnector,
-    retained_objects,
+    InlineAuxOutputSchedulerConnector,
+    ObjectAuxOutputSchedulerConnector,
+    create_aux_output_scheduler_connector,
 )
 from vllm.distributed.aux_output_connector.object_store import (
     AuxObjectWriter,
     aux_namespace_cache_salt,
     read_aux_rows,
 )
-from vllm.distributed.aux_output_connector.routed_experts import RoutedExpertsBuffer
-from vllm.distributed.aux_output_connector.store import BlockObjectStore
 from vllm.distributed.aux_output_connector.worker import (
-    AuxOutputWorkerConnector,
+    InlineAuxOutputWorkerConnector,
+    ObjectAuxOutputWorkerConnector,
     PendingAuxOutput,
     _ObjectRun,
 )
@@ -87,9 +88,7 @@ def _requests(
                 prompt_token_ids=prompt,
                 sampling_params=params,
                 pooling_params=None,
-                cache_salt=cache_salt
-                if namespace is None
-                else aux_namespace_cache_salt(_PREFIX, namespace, cache_salt),
+                cache_salt=aux_namespace_cache_salt(_PREFIX, namespace, cache_salt),
                 block_hasher=get_request_block_hasher(_BLOCK, sha256, lookahead),
             )
         )
@@ -97,14 +96,10 @@ def _requests(
 
 
 def _worker(store):
-    worker = object.__new__(AuxOutputWorkerConnector)
+    worker = object.__new__(ObjectAuxOutputWorkerConnector)
     worker._capturer = Mock()
-    worker._store = BlockObjectStore(max_bytes=1 << 20, object_nbytes=_BLOCK * 6)
-    worker._buffer = RoutedExpertsBuffer(
-        np.dtype(np.uint8), (3, 2), _BLOCK, 16, 1024, 2
-    )
     worker._writer = AuxObjectWriter(store, timeout_s=600.0)
-    worker._requests = {}
+    worker._runs = {}
     worker._generation = 0
     worker._step_metadata = None
     worker._pending_outputs = []
@@ -161,19 +156,15 @@ def _model_output(
 
 
 class _Engine:
-    """Minimal harness pairing real Scheduler + AuxOutputSchedulerConnector +
-    AuxOutputWorkerConnector + FakeMooncake store."""
+    """Minimal harness pairing real Scheduler + ObjectAuxOutputSchedulerConnector
+    + ObjectAuxOutputWorkerConnector + FakeMooncake store."""
 
     def __init__(self, scheduler: Scheduler | None = None, **kwargs: Any) -> None:
         if scheduler is None:
             scheduler = create_scheduler(enable_prefix_caching=True, **kwargs)
         self.scheduler = scheduler
         manager = scheduler.kv_cache_manager
-        self.connector = AuxOutputSchedulerConnector(
-            manager,
-            retained_objects(scheduler.vllm_config, manager.kv_cache_config)[0],
-            _PREFIX,
-        )
+        self.connector = ObjectAuxOutputSchedulerConnector(manager, _PREFIX)
         scheduler.aux_output_connector = self.connector
         self.client, self.store = fake_store()
         self.worker = _worker(self.store)
@@ -283,8 +274,7 @@ class _Engine:
 def _check(engine: _Engine):
     for req, objects, num_tokens, aborted in engine.finals:
         ns = req.sampling_params.aux_namespace
-        if ns is None or (aborted and objects is None):
-            assert objects is None
+        if aborted and objects is None:
             continue
         assert objects is not None
         start = req.sampling_params.aux_prompt_start
@@ -426,8 +416,8 @@ def test_siblings_admitted_in_one_step_share_the_prompt():
 
 @pytest.mark.parametrize(
     "namespace,cache_salt,expected",
-    [(_NAMESPACE, None, 8), ("g/2", None, 40), (None, None, 40), (_NAMESPACE, "b", 40)],
-    ids=["same-namespace", "other-namespace", "no-namespace", "other-cache-salt"],
+    [(_NAMESPACE, None, 8), ("g/2", None, 40), (_NAMESPACE, "b", 40)],
+    ids=["same-namespace", "other-namespace", "other-cache-salt"],
 )
 def test_only_requests_of_a_namespace_hit_its_blocks(namespace, cache_salt, expected):
     engine = _Engine()
@@ -692,9 +682,50 @@ def test_scheduler_connector_config_validation(
             ]
         ),
     )
-    if isinstance(expected, tuple):
-        conn = AuxOutputSchedulerConnector(kv, 4, key_prefix)
+    if key_prefix is None:
+        conn = InlineAuxOutputSchedulerConnector(kv, 4)
+        assert (conn._group_id, conn._block_size) == expected
+    elif isinstance(expected, tuple):
+        conn = ObjectAuxOutputSchedulerConnector(kv, key_prefix)
         assert (conn._group_id, conn._object_size) == expected
     else:
         with pytest.raises(ValueError, match=re.escape(expected)):
-            AuxOutputSchedulerConnector(kv, 4, key_prefix)
+            ObjectAuxOutputSchedulerConnector(kv, key_prefix)
+
+
+def test_inline_instance_runs_no_object_code():
+    # Without a key prefix every request returns inline rows, even one that
+    # carries a namespace: no run, write or object size, nothing to flush.
+    scheduler = create_scheduler(enable_prefix_caching=True)
+    conn = create_aux_output_scheduler_connector(
+        scheduler.vllm_config, scheduler.kv_cache_manager
+    )
+    assert isinstance(conn, InlineAuxOutputSchedulerConnector)
+    scheduler.aux_output_connector = conn
+    scheduler.add_request(_requests(["r"], 40, 2)[0])
+    meta = scheduler.schedule().aux_output_connector_metadata
+    assert meta is not None and meta.requests == {"r": 0}
+    assert (meta.namespace_runs, meta.object_writes, meta.object_block_size) == (
+        None,
+        None,
+        0,
+    )
+    assert conn.flush_metadata() is None
+
+
+@pytest.mark.parametrize(
+    "key_prefix,expected",
+    [(None, InlineAuxOutputWorkerConnector), ("job", ObjectAuxOutputWorkerConnector)],
+    ids=["inline", "objects"],
+)
+def test_worker_connector_follows_the_key_prefix(monkeypatch, key_prefix, expected):
+    monkeypatch.setattr(aux_worker, "RoutedExpertsCapturer", Mock())
+    monkeypatch.setattr(aux_worker, "bind_routed_experts_capturer", Mock())
+    config = SimpleNamespace(
+        aux_output_config=AuxOutputConfig(
+            enable_return_routed_experts=True, object_key_prefix=key_prefix
+        ),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=32),
+        max_concurrent_batches=2,
+    )
+    assert type(aux_worker.get_aux_output_connector(Mock(), config)) is expected

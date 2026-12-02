@@ -21,8 +21,9 @@ class AuxOutputConfig:
     Grows when every object is referenced."""
 
     object_key_prefix: str | None = None
-    """Key prefix of the shared objects of `SamplingParams.aux_namespace`
-    requests; a new one per engine start."""
+    """Deliver every request's auxiliary outputs as shared objects under this
+    key prefix, listed in `aux_objects`, instead of inline; a new one per
+    engine start."""
 
     object_store: str = "mooncake"
     """Store of those objects: `"mooncake"`, or the qualified name of an
