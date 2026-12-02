@@ -26,6 +26,7 @@ from vllm.v1.kv_offload.cpu.policies.arc import ARCCachePolicy
 from vllm.v1.kv_offload.cpu.policies.base import CachePolicy, ChunkStatus
 from vllm.v1.kv_offload.cpu.policies.factory import CachePolicyFactory
 from vllm.v1.kv_offload.cpu.policies.lru import LRUCachePolicy
+from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 
 def make_req_context(
@@ -252,6 +253,21 @@ def test_already_stored_chunk_not_evicted_during_prepare_store(eviction_policy):
 
     # chunk 2 must still be present in the cache
     assert manager.lookup(to_key(2), _EMPTY_REQ_CTX) is LookupResult.HIT
+
+
+def test_commit_hits_refuses_a_missing_key_and_reports_host():
+    """The CPU manager reserves nothing: it refuses a set with a missing key
+    and reports every committed key as a host hit."""
+    manager = make_cpu_manager()
+    stored, missing = to_keys([1, 2])
+    manager.prepare_store([stored], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE)
+    manager.complete_store([stored], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE)
+
+    assert manager.commit_hits([stored], _EMPTY_REQ_CTX) == {
+        stored: CacheHitSource.HOST
+    }
+    assert manager.commit_hits([stored, missing], _EMPTY_REQ_CTX) is None
+    assert manager.commit_hits([], _EMPTY_REQ_CTX) is None
 
 
 def test_filter_reused_manager_reports_stores_skipped_counter():
@@ -874,7 +890,7 @@ def test_lru_batch_eviction_failure_is_atomic():
     assert [key for key, _ in evicted] == [keys[0]]
 
 
-def test_lru_repeated_pin_cycles_compact_lazy_heap_entries():
+def test_lru_repeated_pin_cycles_keep_one_index_entry():
     manager = make_cpu_manager(num_chunks=1, cache_policy="lru")
     policy = manager._policy
     assert isinstance(policy, LRUCachePolicy)
@@ -889,7 +905,7 @@ def test_lru_repeated_pin_cycles_compact_lazy_heap_entries():
         manager.prepare_load([key], _EMPTY_REQ_CTX)
         manager.complete_load([key], _EMPTY_REQ_CTX)
 
-    assert len(policy._heap) < 64
+    assert len(list(policy._iter_evictable())) == 1
     evicted = policy.evict(1, set())
     assert evicted is not None
     assert [evicted_key for evicted_key, _ in evicted] == [key]

@@ -5,12 +5,11 @@
 import socket
 from collections.abc import Mapping
 from dataclasses import fields
-from typing import TYPE_CHECKING, Any, TypedDict, cast
+from typing import Any, TypedDict, cast
 
 import torch
 from pydantic import TypeAdapter
 
-from vllm.config import replace
 from vllm.model_executor.model_loader.weight_cache.ipc_backends.base import (
     TensorKind,
 )
@@ -24,9 +23,6 @@ from vllm.model_executor.model_loader.weight_cache.protocol import (
     verify_socket_owner,
 )
 from vllm.platforms import current_platform
-
-if TYPE_CHECKING:
-    from vllm.config import VllmConfig
 
 _CONNECT_TIMEOUT_S = 5.0
 
@@ -174,20 +170,6 @@ def seed_address(
     assert not isinstance(address, str)
     host, port = address
     return host, port + port_offset + global_rank
-
-
-def peer_cache_config(config: "VllmConfig", *, is_draft: bool) -> "VllmConfig":
-    """Switch one daemon's config to the `peer_cache` load format."""
-    extra = dict(config.load_config.model_loader_extra_config or {})
-    extra["is_draft"] = is_draft
-    return replace(
-        config,
-        load_config=replace(
-            config.load_config,
-            load_format="peer_cache",
-            model_loader_extra_config=extra,
-        ),
-    )
 
 
 def mirror_device_indices(addresses: list[SeedAddress], num_local: int) -> list[int]:

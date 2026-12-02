@@ -386,10 +386,11 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
             parallel_agnostic=True,
         ).get_run_config()
         self._control: ControlTransport = ZmqTransport(self._local_id, host, port)
+        self._data: DataTransport
 
         def init_data() -> None:
             try:
-                self._data: DataTransport = NixlTransport(
+                self._data = NixlTransport(
                     self._nixl_agent_name,
                     primary_kv_view,
                     config_fields=config_fields,
