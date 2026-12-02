@@ -1194,7 +1194,7 @@ class _QsaGeometry:
         comp = md.get(idx.compressed_key_cache.prefix)
         if main is None or raw is None or comp is None:
             return None
-        if raw.num_prefills or comp.num_prefills or comp.decode_query_len != self.L:
+        if raw.num_prefills or comp.num_prefills or comp.max_decode_query_len != self.L:
             return None
         kv = attn.kv_cache
         rk, ck = idx.raw_key_cache.kv_cache, idx.compressed_key_cache.kv_cache
@@ -1377,7 +1377,7 @@ class MonoDraft:
             return None
         attn = self.model.layers[0].self_attn
         comp = md.get(attn.indexer.compressed_key_cache.prefix)
-        n = getattr(comp, "decode_query_len", 0)
+        n = getattr(comp, "max_decode_query_len", 0)
         if n not in self.geoms:
             return None
         T = positions.shape[-1]
