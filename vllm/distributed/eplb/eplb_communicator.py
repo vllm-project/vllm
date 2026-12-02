@@ -17,6 +17,7 @@ from torch.distributed import (
     ProcessGroup,
     batch_isend_irecv,
 )
+from torch.distributed.distributed_c10d import _coalescing_manager
 
 import vllm.distributed.nixl_utils as nixl_utils
 from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
@@ -300,26 +301,22 @@ class TorchDistXCCLStagedEplbCommunicator(EplbCommunicator):
         if not self._ops:
             return
 
-        p2p_ops: list[P2POp] = []
-        try:
-            for op, tensor, peer_rank in self._ops:
-                send_or_recv = (
-                    torch.distributed.isend if op == "send" else torch.distributed.irecv
-                )
-                p2p_ops.append(
-                    P2POp(
-                        send_or_recv,
-                        tensor,
-                        peer_rank,
-                        self._ep_group,
-                    )
-                )
-        finally:
-            self._ops.clear()
-
+        ops, self._ops = self._ops, []
+        device = ops[0][1].device
+        # Issue isend/irecv by group rank directly: stateless groups (elastic
+        # EP) are not in torch's group registry, which P2POp would consult.
         with device_stream(self._stream):
-            reqs = batch_isend_irecv(p2p_ops)
-            for req in reqs:
+            with _coalescing_manager(self._ep_group, device, async_ops=True) as cm:
+                for op, tensor, peer_rank in ops:
+                    if op == "send":
+                        torch.distributed.isend(
+                            tensor, group=self._ep_group, group_dst=peer_rank
+                        )
+                    else:
+                        torch.distributed.irecv(
+                            tensor, group=self._ep_group, group_src=peer_rank
+                        )
+            for req in cm.works:
                 req.wait()
 
 
@@ -860,12 +857,13 @@ def create_eplb_communicator(
         group_coordinator: Process-group coordinator that provides the
             device and CPU communication groups.
         backend: Communicator backend name (`"torch_nccl"`,
-            `"torch_gloo"`, `"pynccl"`, `"nixl"`, or `"symm_mem"`).
+            `"torch_gloo"`, `"pynccl"`, `"torch_xccl"`, `"nixl"`,
+            or `"symm_mem"`).
             Falls back to `"torch_nccl"` when *None*.
             Stateless (elastic EP) groups support `"torch_nccl"`,
-            `"pynccl"`, and `"nixl"`; `"torch_nccl"` is silently
-            promoted to `"pynccl"`.  When tensors reside on CPU,
-            `"torch_gloo"` or
+            `"pynccl"`, `"torch_xccl"`, and `"nixl"`; `"torch_nccl"`
+            is silently promoted to `"pynccl"`.  When tensors reside on
+            CPU, `"torch_gloo"` or
             `"torch_nccl"` are used via the CPU process group.
         expert_weights: Expert weight tensors for *all* MoE layers.
             Shape `(num_layers)(num_tensors_per_layer)`.
@@ -922,11 +920,13 @@ def create_eplb_communicator(
 
     is_stateless = isinstance(group_coordinator, StatelessGroupCoordinator)
     if is_stateless and backend != "nixl":
-        if backend not in ("torch_nccl", "pynccl"):
+        if backend not in ("torch_nccl", "pynccl", "torch_xccl"):
             raise ValueError(
-                f"Elastic EP requires 'torch_nccl', 'pynccl', or 'nixl' "
-                f"EPLB communicator (got '{backend}')."
+                f"Elastic EP requires 'torch_nccl', 'pynccl', 'torch_xccl', "
+                f"or 'nixl' EPLB communicator (got '{backend}')."
             )
+        if backend == "torch_xccl":
+            return TorchDistXCCLStagedEplbCommunicator(ep_group=torch_group)
         if backend == "torch_nccl":
             logger.warning(
                 "Stateless elastic EP requires PyNCCL backend. "
