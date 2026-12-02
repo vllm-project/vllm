@@ -3,7 +3,6 @@
 
 import inspect
 from dataclasses import replace
-from types import SimpleNamespace
 
 import pytest
 import torch
@@ -165,7 +164,9 @@ def test_shared_outer_targets_follow_the_stacked_mapping(monkeypatch):
     from vllm.model_executor.layers.fused_moe.layer import _is_moe_lora_target
 
     monkeypatch.setattr("vllm.lora.utils.is_moe_model", lambda _model: True)
-    model = SimpleNamespace(packed_modules_mapping={}, is_3d_moe_weight=True)
+    model = torch.nn.Module()
+    model.packed_modules_mapping = {}
+    model.is_3d_moe_weight = True
     mapping = process_packed_modules_mapping(model, enable_moe_shared_loras=True)
     assert mapping["experts"] == ["experts.w1", "experts.w2", "experts.w3"]
 
@@ -194,6 +195,38 @@ def test_shared_outer_targets_follow_the_stacked_mapping(monkeypatch):
         )
         is False
     )
+
+
+def test_factory_uses_shared_moe_target_rule(monkeypatch):
+    from vllm.lora import utils
+    from vllm.model_executor.layers.fused_moe.layer import _is_moe_lora_target
+
+    calls = []
+
+    def fake_rule(*args, **kwargs):
+        calls.append((args, kwargs))
+        return True
+
+    monkeypatch.setattr(utils, "is_moe_lora_target", fake_rule)
+    mapping = {"experts": ["w1"]}
+    lora_config = _lora_config(["experts.0.gate_proj"])
+
+    assert _is_moe_lora_target(
+        lora_config,
+        _LAYER_NAME,
+        mapping,
+        is_3d_moe_weight=True,
+    )
+    assert calls == [
+        (
+            (_LAYER_NAME, ["experts.0.gate_proj"], mapping),
+            {
+                "enable_moe_shared_loras": False,
+                "force_2d_moe": False,
+                "is_3d_moe_weight": True,
+            },
+        )
+    ]
 
 
 def test_attention_only_lora_keeps_native_moe_backend(dist_init):

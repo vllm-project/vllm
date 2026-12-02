@@ -503,29 +503,15 @@ def _is_moe_lora_target(
     if lora_config is None:
         return False
 
-    from vllm.lora.utils import (
-        SHARED_MOE_LORA_EXPERT_TARGETS,
-        has_dynamic_expert_target,
-        is_in_target_modules,
-        uses_dynamic_expert_mapping,
-    )
+    from vllm.lora.utils import is_moe_lora_target
 
-    effective_mapping = packed_modules_mapping
-    if lora_config.enable_moe_shared_loras:
-        effective_mapping = dict(effective_mapping or {})
-        effective_mapping["experts"] = list(SHARED_MOE_LORA_EXPERT_TARGETS)
-
-    if is_in_target_modules(layer_name, lora_config.target_modules, effective_mapping):
-        return True
-    if lora_config.enable_moe_shared_loras:
-        return False
-    return (
-        layer_name.rsplit(".", 1)[-1] == "experts"
-        and has_dynamic_expert_target(lora_config.target_modules)
-        and uses_dynamic_expert_mapping(
-            is_3d_moe_weight,
-            lora_config.enable_mixed_moe_lora_format,
-        )
+    return is_moe_lora_target(
+        layer_name,
+        lora_config.target_modules,
+        packed_modules_mapping,
+        enable_moe_shared_loras=lora_config.enable_moe_shared_loras,
+        force_2d_moe=lora_config.enable_mixed_moe_lora_format,
+        is_3d_moe_weight=is_3d_moe_weight,
     )
 
 
