@@ -81,6 +81,7 @@ from vllm.tasks import SupportedTask
 from vllm.utils.gc_utils import freeze_gc_for_cudagraph_capture
 from vllm.utils.math_utils import cdiv
 from vllm.utils.mem_utils import DeviceMemoryProfiler, format_gib
+from vllm.utils.platform_utils import is_uva_available
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE, async_tensor_h2d
 from vllm.v1.conf_compute_utils import install as install_conf_compute_copy_patches
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
@@ -116,7 +117,10 @@ from vllm.v1.worker.gpu.attn_utils import (
     init_kv_cache,
 )
 from vllm.v1.worker.gpu.block_table import BlockTables
-from vllm.v1.worker.gpu.buffer_utils import set_default_max_concurrency
+from vllm.v1.worker.gpu.buffer_utils import (
+    SmMetadataCopy,
+    set_default_max_concurrency,
+)
 from vllm.v1.worker.gpu.cp_utils import prepare_dcp_local_seq_lens
 from vllm.v1.worker.gpu.cudagraph_utils import (
     BatchExecutionDescriptor,
@@ -330,12 +334,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.draft_tokens_handler = DraftTokensHandler(self.device)
 
         # Built before memory profiling; block tables are attached at KV init.
-        self.pcp_manager = pcp.maybe_build_pcp_manager(
-            self.vllm_config,
-            self.device,
-            self.supports_mm_inputs,
-            cls=self.pcp_manager_cls,
-        )
+        with self.jit_warmup_registry.activate():
+            self.pcp_manager = pcp.maybe_build_pcp_manager(
+                self.vllm_config,
+                self.device,
+                self.supports_mm_inputs,
+                cls=self.pcp_manager_cls,
+            )
 
         # Pooling models.
         self.is_pooling_model = self.model_config.runner_type == "pooling"
@@ -348,6 +353,25 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             max_num_tokens=self.max_num_tokens,
             device=self.device,
         )
+        self._query_start_loc_copy: SmMetadataCopy | None = None
+        self._idx_mapping_copy: SmMetadataCopy | None = None
+        self._cu_num_logits_copy: SmMetadataCopy | None = None
+        if current_platform.is_cuda() and is_uva_available():
+            with self.jit_warmup_registry.activate():
+                max_concurrency = max(2, vllm_config.max_concurrent_batches)
+                self._query_start_loc_copy = SmMetadataCopy(
+                    self.max_num_reqs + 1,
+                    torch.int32,
+                    max_concurrency=max_concurrency,
+                )
+                self._idx_mapping_copy = SmMetadataCopy(
+                    self.max_num_reqs, torch.int64, max_concurrency=max_concurrency
+                )
+                self._cu_num_logits_copy = SmMetadataCopy(
+                    self.max_num_reqs + 1,
+                    torch.int32,
+                    max_concurrency=max_concurrency,
+                )
         self.fast_prefill: FastPrefillHelper | None = None
         if self.use_pp:
             self.pp_handler = PPHandler(
@@ -1505,10 +1529,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         req_ids = batch_req_state.req_ids
         num_scheduled_tokens_np = batch_req_state.num_scheduled_tokens
         idx_mapping_np = batch_req_state.idx_mapping_np
-        idx_mapping = async_tensor_h2d(
-            idx_mapping_np, device=self.device, dtype=torch.int64
-        )
         num_reqs = len(req_ids)
+        if self._idx_mapping_copy is None:
+            idx_mapping = async_tensor_h2d(
+                idx_mapping_np, device=self.device, dtype=torch.int64
+            )
+        else:
+            idx_mapping = torch.empty(num_reqs, device=self.device, dtype=torch.int64)
+            self._idx_mapping_copy.copy(idx_mapping_np, idx_mapping)
 
         # Get the number of draft tokens for each request.
         draft_tokens = scheduler_output.scheduled_spec_decode_tokens
@@ -1540,7 +1568,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             cu_num_logits_np = np.empty(num_reqs + 1, dtype=np.int32)
             cu_num_logits_np[0] = 0
             np.cumsum(num_logits, out=cu_num_logits_np[1:])
-            cu_num_logits = async_tensor_h2d(cu_num_logits_np, device=self.device)
+            if self._cu_num_logits_copy is None:
+                cu_num_logits = async_tensor_h2d(cu_num_logits_np, device=self.device)
+            else:
+                cu_num_logits = torch.empty(
+                    num_reqs + 1, device=self.device, dtype=torch.int32
+                )
+                self._cu_num_logits_copy.copy(cu_num_logits_np, cu_num_logits)
 
         # The general branch also serves a no-draft batch with k != 1, and
         # compact_batch's budget is only primed when drafts are scheduled.
@@ -1569,7 +1603,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Some attention backends like FA3 require query_start_loc to be non-decreasing.
         query_start_loc_np[num_reqs + 1 :] = num_tokens
         query_start_loc = self.input_buffers.query_start_loc
-        async_tensor_h2d(query_start_loc_np, out=query_start_loc)
+        if self._query_start_loc_copy is None:
+            async_tensor_h2d(query_start_loc_np, out=query_start_loc)
+        else:
+            self._query_start_loc_copy.copy(query_start_loc_np, query_start_loc)
         if adaptive_verification is not None:
             (
                 cu_num_logits,

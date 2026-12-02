@@ -33,7 +33,7 @@ from vllm.utils.deep_gemm import (
     native_next_n_supported,
 )
 from vllm.utils.math_utils import round_down
-from vllm.utils.platform_utils import num_compute_units
+from vllm.utils.platform_utils import is_uva_available, num_compute_units
 from vllm.utils.torch_utils import PIN_MEMORY, async_tensor_h2d
 from vllm.v1.attention.backend import (
     AttentionBackend,
@@ -55,6 +55,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheSpec,
     MLAAttentionSpec,
 )
+from vllm.v1.worker.gpu.buffer_utils import SmMetadataCopy
 
 logger = init_logger(__name__)
 
@@ -348,6 +349,7 @@ def build_pcp_global_chunk_plan(
     dcp_world_size: int,
     device: torch.device,
     interleave: int = 1,
+    metadata_copies: tuple[SmMetadataCopy, SmMetadataCopy] | None = None,
 ) -> PCPGlobalChunkPlan:
     """Plan the PCP packing for one chunk from its requests' KV shard rows.
 
@@ -368,7 +370,7 @@ def build_pcp_global_chunk_plan(
         f"PCP+DCP prefill got an empty context: {region_padded.tolist()}"
     )
 
-    # Pinned host buffers, filled in place so the copies below are async.
+    # Pinned sources support the explicit-copy fallback.
     cu = torch.zeros((3, num_rows + 1), dtype=torch.int32, pin_memory=PIN_MEMORY)
     row_start_cu, global_cu, padded_cu = cu
     # Only a region's first row carries its extent.
@@ -398,14 +400,22 @@ def build_pcp_global_chunk_plan(
             + local
         )
 
-    cu = async_tensor_h2d(cu, device=device)
+    if metadata_copies is None:
+        cu = async_tensor_h2d(cu, device=device)
+        idx = async_tensor_h2d(idx, device=device)
+    else:
+        cu_gpu = torch.empty_like(cu, device=device)
+        idx_gpu = torch.empty_like(idx, device=device)
+        metadata_copies[0].copy(cu.numpy().ravel(), cu_gpu.view(-1))
+        metadata_copies[1].copy(idx_np, idx_gpu)
+        cu, idx = cu_gpu, idx_gpu
     return PCPGlobalChunkPlan(
         row_start_cu=cu[0],
         global_cu=cu[1],
         padded_local_cu=cu[2],
         padded_local_total=padded_total,
         total=total,
-        deinterleave_idx=async_tensor_h2d(idx, device=device),
+        deinterleave_idx=idx,
     )
 
 
@@ -1028,6 +1038,17 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         self.pcp_world_size = parallel_config.prefill_context_parallel_size
         self.use_pcp = self.pcp_world_size > 1
         self.pcp_rank = get_pcp_group().rank_in_group if self.use_pcp else 0
+        self._pcp_chunk_copies: list[tuple[SmMetadataCopy, SmMetadataCopy]] | None = (
+            []
+            if self.use_pcp
+            and self.dcp_world_size > 1
+            and self.device.type == "cuda"
+            and current_platform.is_cuda()
+            and is_uva_available()
+            else None
+        )
+        if self._pcp_chunk_copies is not None:
+            self._pcp_chunk_copies.append(self._new_pcp_chunk_copies())
         self.cp_kv_cache_interleave_size = parallel_config.cp_kv_cache_interleave_size
         # Whether a main MLA layer reads these indexers' top-k token-sharded.
         # Under DCP the MLA layer's gathered context plans them instead
@@ -1202,6 +1223,13 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             )
         # DCP not supported yet
         self.supports_draft_decode_metadata_update = self.dcp_world_size == 1
+
+    def _new_pcp_chunk_copies(self) -> tuple[SmMetadataCopy, SmMetadataCopy]:
+        max_concurrency = max(2, self.vllm_config.max_concurrent_batches)
+        return (
+            SmMetadataCopy(1, torch.int32, max_concurrency),
+            SmMetadataCopy(1, torch.int64, max_concurrency),
+        )
 
     def _dcp_localize_decode_seq_lens(
         self,
@@ -1685,16 +1713,23 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 )
 
             chunks = []
-            for req_slice, query_slice in chunk_specs:
+            for chunk_idx, (req_slice, query_slice) in enumerate(chunk_specs):
                 pcp_plan = None
                 if req_idx is not None:
                     assert shard_rows is not None
+                    metadata_copies = None
+                    if self._pcp_chunk_copies is not None:
+                        # Chunks in one batch must not reuse each other's slots.
+                        if chunk_idx == len(self._pcp_chunk_copies):
+                            self._pcp_chunk_copies.append(self._new_pcp_chunk_copies())
+                        metadata_copies = self._pcp_chunk_copies[chunk_idx]
                     pcp_plan = build_pcp_global_chunk_plan(
                         req_idx[req_slice],
                         shard_rows[req_slice],
                         self.dcp_world_size,
                         self.device,
                         self.cp_kv_cache_interleave_size,
+                        metadata_copies=metadata_copies,
                     )
                 metadata = build_prefill_chunk_metadata(
                     req_slice.start,

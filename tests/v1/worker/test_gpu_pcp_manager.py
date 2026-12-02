@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import json
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -11,6 +12,8 @@ from tests.v1.spec_decode.utils import fake_speculative_config
 from vllm.config import CUDAGraphMode, ParallelConfig, VllmConfig
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.fused_moe.router.fused_topk_router import fused_topk
+from vllm.platforms import current_platform
+from vllm.utils.platform_utils import is_uva_available
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID, get_dcp_local_seq_lens
 from vllm.v1.attention.ops import pcp as attention_pcp
 from vllm.v1.worker.gpu import cp_utils as gpu_cp_utils
@@ -266,6 +269,75 @@ def test_partition_padding_is_derived_from_batch_descriptor(
 
     assert local_batch.num_tokens_after_padding == expected_tokens
     assert local_batch.num_reqs_after_padding == expected_reqs
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not is_uva_available(),
+    reason="Requires CUDA UVA.",
+)
+@pytest.mark.parametrize("pcp_rank", [0, 1])
+@pytest.mark.parametrize("query_len", [1024, 1025])
+def test_partition_metadata_avoids_copy_engine(pcp_rank, query_len, tmp_path):
+    """Rank-local inputs and both masks must not queue behind bulk KV DMA."""
+    device = torch.device("cuda:0")
+    manager = PCPManager(
+        pcp_world_size=2,
+        pcp_rank=pcp_rank,
+        device=device,
+        shard_decode_requests=True,
+        max_num_reqs=4,
+        max_num_tokens=4096,
+        moe_gathers_tokens=True,
+    )
+    buffers = InputBuffers(4, 4096, device)
+    batch = InputBatch.make_dummy(2, 2 * query_len, buffers, query_len)
+    batch = replace(
+        batch,
+        is_prefilling_np=np.ones(2, dtype=np.bool_),
+        has_prefill=True,
+        decode_graph_eligible=False,
+        prefill_len_np=np.full(2, query_len, dtype=np.int32),
+    )
+    batch.input_ids.copy_(torch.arange(batch.num_tokens, device=device))
+    batch.positions.copy_(torch.arange(query_len, device=device).repeat(2))
+    desc = BatchExecutionDescriptor(CUDAGraphMode.NONE, batch.num_tokens, 2)
+    for _ in range(3):
+        manager.partition_batch(batch, desc)
+    torch.accelerator.synchronize()
+
+    with torch.profiler.profile(
+        activities=[
+            torch.profiler.ProfilerActivity.CPU,
+            torch.profiler.ProfilerActivity.CUDA,
+        ]
+    ) as prof:
+        local = manager.partition_batch(batch, desc)
+        slots = manager._convert_to_gathered_slot_mappings(batch.input_ids.unsqueeze(0))
+        restored = slots[0, manager._hidden_restore_idx]
+        torch.accelerator.synchronize()
+
+    torch.testing.assert_close(restored, batch.input_ids, rtol=0, atol=0)
+    assert local.idx_mapping.tolist() == [0, 0, 1, 1]
+    np.testing.assert_array_equal(
+        local.query_start_loc.cpu().numpy(), local.query_start_loc_np
+    )
+    for i, req_idx in enumerate(local.idx_mapping.tolist()):
+        start, end = local.query_start_loc_np[i : i + 2]
+        torch.testing.assert_close(
+            local.positions[start:end],
+            local.input_ids[start:end].to(local.positions.dtype) - req_idx * query_len,
+            rtol=0,
+            atol=0,
+        )
+    assert torch.equal(slots[0] == PAD_SLOT_ID, local.is_padding)
+    trace = tmp_path / "partition.json"
+    prof.export_chrome_trace(str(trace))
+    h2d = [
+        event
+        for event in json.loads(trace.read_text())["traceEvents"]
+        if event.get("cat") == "gpu_memcpy" and "HtoD" in event["name"]
+    ]
+    assert not h2d, [event["args"]["bytes"] for event in h2d]
 
 
 def test_dummy_draft_does_not_reuse_previous_graph_batch():

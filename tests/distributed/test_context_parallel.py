@@ -7,6 +7,7 @@ all workers in a node other than the head node, which can cause the test
 to fail.
 """
 
+import gzip
 import json
 import math
 import os
@@ -27,10 +28,69 @@ from vllm import SamplingParams, TokensPrompt
 from vllm.config.model import RunnerOption
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
+from vllm.utils.platform_utils import is_uva_available
 
 from ..models.registry import HF_EXAMPLE_MODELS
 
 logger = init_logger("test_context_parallel")
+
+
+@pytest.mark.distributed(num_gpus=2)
+@pytest.mark.skipif(
+    not current_platform.is_cuda()
+    or current_platform.device_count() < 2
+    or not is_uva_available(),
+    reason="Requires two CUDA GPUs with UVA",
+)
+@create_new_process_for_each_test()
+def test_pcp_decode_inputs_avoid_copy_engine(monkeypatch, tmp_path):
+    """PCP decode must not wait for DMA after rank-local metadata preparation."""
+    from vllm import LLM, SamplingParams
+
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+    llm = LLM(
+        model="deepseek-ai/DeepSeek-V2-Lite-Chat",
+        dtype="bfloat16",
+        tensor_parallel_size=1,
+        prefill_context_parallel_size=2,
+        distributed_executor_backend="mp",
+        attention_backend="TRITON_MLA",
+        max_model_len=2048,
+        max_num_seqs=2,
+        max_num_batched_tokens=2048,
+        enable_prefix_caching=False,
+        async_scheduling=True,
+        seed=0,
+        compilation_config={"cudagraph_capture_sizes": [1, 2, 4]},
+        profiler_config={
+            "profiler": "torch",
+            "torch_profiler_dir": str(tmp_path),
+            "torch_profiler_with_stack": False,
+        },
+    )
+    ids = llm.get_tokenizer().encode("A lighthouse guides ships. " * 300)
+    prompts = [{"prompt_token_ids": ids[:n]} for n in (1024, 1025)]
+    params = SamplingParams(temperature=0, max_tokens=16, ignore_eos=True)
+    reference = llm.generate(prompts, params, use_tqdm=False)
+    # Two prefill steps precede the decode-only capture.
+    llm.start_profile(delay_iterations=4)
+    outputs = llm.generate(prompts, params, use_tqdm=False)
+    llm.stop_profile()
+    assert [o.outputs[0].token_ids for o in outputs] == [
+        o.outputs[0].token_ids for o in reference
+    ]
+    traces = list(tmp_path.glob("*.pt.trace.json.gz"))
+    assert len(traces) == 2
+    for trace in traces:
+        with gzip.open(trace) as f:
+            events = json.load(f)["traceEvents"]
+        assert any(e.get("cat") == "kernel" for e in events)
+        h2d = [
+            e for e in events if e.get("cat") == "gpu_memcpy" and "HtoD" in e["name"]
+        ]
+        assert not h2d, [e["args"]["bytes"] for e in h2d]
+
 
 VLLM_MULTI_NODE = os.getenv("VLLM_MULTI_NODE", "0") == "1"
 

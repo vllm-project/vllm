@@ -142,6 +142,8 @@ Benefits:
 
 MRV2 uses UVA in some paths to let GPU kernels access large CPU-resident tensors directly (for example `prefill_token_ids`) without duplicating those tensors into GPU memory.
 
+On CUDA systems with coherent UVA, MRV2 uploads global batch metadata, PCP rank-local metadata, and sparse MLA PCP+DCP chunk metadata through GPU cores so bulk KV transfers cannot block these uploads on the H2D copy engine.
+
 ## 6. Triton-Native Sampler
 
 MRV2 reimplements sampling mostly in Triton for better numeric/memory control and optimization.

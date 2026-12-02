@@ -9,6 +9,7 @@ import vllm.model_executor.layers.sparse_attn_indexer as sparse_indexer
 from vllm.distributed.parallel_state import GroupCoordinator
 from vllm.platforms import current_platform
 from vllm.utils.import_utils import has_cutedsl
+from vllm.utils.platform_utils import is_uva_available
 from vllm.v1.attention.backends.mla.indexer import build_prefill_chunk_metadata
 from vllm.v1.attention.backends.mla.sparse_utils import (
     triton_filter_and_convert_dcp_index,
@@ -1265,3 +1266,235 @@ def test_pcp_plan_deinterleave_restores_global_order(
             restored[row_start[row] : row_start[row] + g, 0],
             torch.arange(starts[i], starts[i] + g, dtype=torch.float32),
         )
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not is_uva_available(),
+    reason="Requires CUDA with coherent UVA",
+)
+@pytest.mark.parametrize("interleave", [1, 64])
+@pytest.mark.parametrize("num_reqs", [1, 129])
+def test_pcp_dcp_chunk_uploads_avoid_copy_engine(tmp_path, interleave, num_reqs):
+    """Both chunk offsets and gather indices must bypass DMA and survive reuse."""
+    import json
+
+    from vllm.v1.attention.backends.mla.indexer import build_pcp_global_chunk_plan
+    from vllm.v1.worker.gpu.buffer_utils import SmMetadataCopy
+
+    device = torch.device("cuda")
+    copies = [
+        (SmMetadataCopy(1, torch.int32, 2), SmMetadataCopy(1, torch.int64, 2))
+        for _ in range(3)
+    ]
+    reqs = np.arange(num_reqs, dtype=np.int64)
+    cases = [rows + step for step in range(5) for rows in (64, 65, 129)]
+    expected = []
+    for rows in cases:
+        plan = build_pcp_global_chunk_plan(
+            reqs, np.full(num_reqs, rows), 2, torch.device("cpu"), interleave
+        )
+        expected.append(
+            (
+                plan.row_start_cu,
+                plan.global_cu,
+                plan.padded_local_cu,
+                plan.deinterleave_idx,
+            )
+        )
+    for pair in copies:
+        build_pcp_global_chunk_plan(
+            reqs, np.full(num_reqs, max(cases)), 2, device, interleave, pair
+        )
+    torch.accelerator.synchronize()
+    plans = []
+    with torch.profiler.profile(
+        activities=[
+            torch.profiler.ProfilerActivity.CPU,
+            torch.profiler.ProfilerActivity.CUDA,
+        ]
+    ) as prof:
+        for i, rows in enumerate(cases):
+            plans.append(
+                build_pcp_global_chunk_plan(
+                    reqs,
+                    np.full(num_reqs, rows),
+                    2,
+                    device,
+                    interleave,
+                    copies[i % len(copies)],
+                )
+            )
+        torch.accelerator.synchronize()
+    for i, plan in enumerate(plans):
+        actual = (
+            plan.row_start_cu,
+            plan.global_cu,
+            plan.padded_local_cu,
+            plan.deinterleave_idx,
+        )
+        for got, want in zip(actual, expected[i]):
+            torch.testing.assert_close(got.cpu(), want, rtol=0, atol=0)
+    trace = tmp_path / "chunk-uploads.json"
+    prof.export_chrome_trace(str(trace))
+    events = json.loads(trace.read_text())["traceEvents"]
+    assert not [
+        e for e in events if e.get("cat") == "gpu_memcpy" and "HtoD" in e["name"]
+    ]
+
+
+def _check_pcp_dcp_builder_uploads(rank, init_file, trace_dir):
+    import json
+    from pathlib import Path
+
+    from vllm.config import (
+        CacheConfig,
+        CompilationConfig,
+        ModelConfig,
+        ParallelConfig,
+        SchedulerConfig,
+        VllmConfig,
+        set_current_vllm_config,
+    )
+    from vllm.distributed import (
+        cleanup_dist_env_and_memory,
+        init_distributed_environment,
+        initialize_model_parallel,
+    )
+    from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
+    from vllm.v1.attention.backend import CommonAttentionMetadata
+    from vllm.v1.attention.backends.mla.indexer import (
+        DeepseekV32IndexerMetadataBuilder,
+        build_pcp_global_chunk_plan,
+    )
+    from vllm.v1.kv_cache_interface import MLAAttentionSpec
+
+    torch.accelerator.set_device_index(rank)
+    device = torch.device("cuda", rank)
+    config = VllmConfig(
+        model_config=ModelConfig(model="deepseek-ai/DeepSeek-V3.2", max_model_len=256),
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=2,
+            prefill_context_parallel_size=2,
+            decode_context_parallel_size=2,
+        ),
+        cache_config=CacheConfig(block_size=64),
+        scheduler_config=SchedulerConfig(
+            is_encoder_decoder=False,
+            max_num_seqs=129,
+            max_num_batched_tokens=1024,
+            max_model_len=256,
+            async_scheduling=True,
+        ),
+        compilation_config=CompilationConfig(mode=0, cudagraph_mode="NONE"),
+    )
+    config.attention_config.sparse_mla_prefill_workspace_factor = 1
+    with set_current_vllm_config(config):
+        init_distributed_environment(
+            world_size=4,
+            rank=rank,
+            local_rank=rank,
+            distributed_init_method=f"file://{init_file}",
+        )
+        try:
+            initialize_model_parallel(
+                tensor_model_parallel_size=2,
+                prefill_context_model_parallel_size=2,
+                decode_context_model_parallel_size=2,
+            )
+            registry = JitWarmupRegistry(config)
+            with registry.activate():
+                builder = DeepseekV32IndexerMetadataBuilder(
+                    MLAAttentionSpec(
+                        block_size=64, num_kv_heads=1, head_size=128, dtype=torch.uint8
+                    ),
+                    ["indexer"],
+                    config,
+                    device,
+                    block_table_width=4,
+                )
+            registry.warmup()
+            inputs = []
+            for n in (1, 129):
+                q = torch.arange(n + 1, dtype=torch.int32) * 4
+                seq = torch.full((n,), 130, dtype=torch.int32)
+                inputs.append(
+                    CommonAttentionMetadata(
+                        query_start_loc=q.to(device),
+                        query_start_loc_cpu=q,
+                        seq_lens=seq.to(device),
+                        seq_lens_cpu_upper_bound=seq,
+                        num_reqs=n,
+                        num_actual_tokens=4 * n,
+                        max_query_len=4,
+                        max_seq_len=130,
+                        block_table_tensor=torch.arange(
+                            n * 4, dtype=torch.int32, device=device
+                        ).view(n, 4),
+                        slot_mapping=torch.arange(
+                            4 * n, dtype=torch.int64, device=device
+                        ),
+                        req_idx=np.arange(n),
+                        dcp_local_seq_lens_cpu_upper_bound=torch.full(
+                            (n,), 65, dtype=torch.int32
+                        ),
+                    )
+                )
+            torch.accelerator.synchronize()
+            # Include first-use pair growth, then reuse both staging slots.
+            with torch.profiler.profile(
+                activities=[
+                    torch.profiler.ProfilerActivity.CPU,
+                    torch.profiler.ProfilerActivity.CUDA,
+                ]
+            ) as prof:
+                results = [builder.build(0, inputs[i]) for i in (0, 1, 1, 1, 1)]
+                torch.accelerator.synchronize()
+            assert results[0].prefill is not None
+            assert len(results[0].prefill.chunks) == 1
+            assert results[1].prefill is not None
+            assert len(results[1].prefill.chunks) > 1
+            for result in results:
+                assert result.prefill is not None
+                for chunk in result.prefill.chunks:
+                    expected = build_pcp_global_chunk_plan(
+                        np.arange(chunk.num_reqs),
+                        np.full(chunk.num_reqs, 65),
+                        2,
+                        torch.device("cpu"),
+                    )
+                    for actual, reference in (
+                        (chunk.cu_seq_lens, expected.global_cu),
+                        (chunk.local_cu_seq_lens, expected.padded_local_cu),
+                        (chunk.pcp_deinterleave_idx, expected.deinterleave_idx),
+                    ):
+                        assert actual is not None
+                        torch.testing.assert_close(
+                            actual.cpu(), reference, rtol=0, atol=0
+                        )
+            trace = Path(trace_dir) / f"builder-{rank}.json"
+            prof.export_chrome_trace(str(trace))
+            events = json.loads(trace.read_text())["traceEvents"]
+            assert any(e.get("cat") == "kernel" for e in events)
+            assert not [
+                e
+                for e in events
+                if e.get("cat") == "gpu_memcpy" and "HtoD" in e["name"]
+            ]
+        finally:
+            cleanup_dist_env_and_memory()
+
+
+@pytest.mark.distributed(num_gpus=4)
+@pytest.mark.skipif(
+    not current_platform.is_cuda()
+    or current_platform.device_count() < 4
+    or not is_uva_available(),
+    reason="Requires four CUDA GPUs with coherent UVA",
+)
+def test_pcp_dcp_builder_uploads_avoid_copy_engine(tmp_path):
+    """The real builder must enable SM uploads across chunk growth and reuse."""
+    torch.multiprocessing.spawn(
+        _check_pcp_dcp_builder_uploads,
+        args=(str(tmp_path / "init"), str(tmp_path)),
+        nprocs=4,
+    )
