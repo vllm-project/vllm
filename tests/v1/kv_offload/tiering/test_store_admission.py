@@ -313,3 +313,50 @@ def test_manager_staging_lasts_until_writes_cascades_and_readers_are_done(succes
         ]
         manager.on_schedule_end(ScheduleEndContext([], ()))
     assert not held_back()
+
+
+def test_manager_released_charge_counts_as_new_again():
+    manager, _ = _manager(
+        store_batch_chunks=1, store_max_inflight_chunks=1, store_read_reserve_chunks=0
+    )
+    ctx = _ctx("r", 8)
+    manager.on_new_request(ctx)
+    k5, k6 = to_keys([5, 6])
+    # A stale charge: its chunk is gone from the primary tier.
+    manager._staging_keys[k5] = "other"
+    out = manager.prepare_store([k5, k6], ctx, trigger=ON_COMPUTE)
+    assert out is not None
+    assert out.keys_to_store == [k5]
+    assert out.keys_to_retry == [k6]
+
+
+def test_manager_shared_key_stays_charged_to_its_first_request():
+    manager, _ = _manager(store_batch_chunks=4, store_read_reserve_chunks=0)
+    a, b = _ctx("a", 4), _ctx("b", 4)
+    keys = to_keys(range(3))
+    manager._charge_staging(keys[:2], a)
+    manager._charge_staging(keys[1:], b)
+    assert manager._staging_keys == {keys[0]: "a", keys[1]: "a", keys[2]: "b"}
+
+
+def test_manager_admits_a_long_offer_in_one_pass():
+    num_chunks = 4096
+    primary = CPUPrimaryTierOffloadingManager(num_chunks, _mock_mmap_region(num_chunks))
+    manager = TieringOffloadingManager(
+        primary,
+        [],
+        store_admission=BoundedStoreAdmissionPolicy(
+            {"store_batch_chunks": 256, "store_read_reserve_chunks": 0},
+            num_chunks,
+            1,
+        ),
+        store_unit_tokens=CHUNK_TOKENS,
+        store_unit_chunks=1,
+    )
+    ctx = _ctx("r", num_chunks)
+    manager.on_new_request(ctx)
+    keys = to_keys(range(num_chunks))
+    out = manager.prepare_store(keys, ctx, trigger=ON_COMPUTE)
+    assert out is not None
+    assert out.keys_to_store == keys[:256]
+    assert out.keys_to_retry == keys[256:]

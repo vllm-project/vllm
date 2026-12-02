@@ -1114,7 +1114,9 @@ class TieringOffloadingManager(OffloadingManager):
         self, keys: Iterable[OffloadKey], req_context: ReqContext
     ) -> None:
         if self._store_admission is not None:
-            self._staging_keys.update(dict.fromkeys(keys, req_context.req_id))
+            # A key another request already charged stays that request's.
+            for key in keys:
+                self._staging_keys.setdefault(key, req_context.req_id)
 
     def _keys_needing_charge(
         self, keys: Iterable[OffloadKey], req_context: ReqContext
@@ -1131,25 +1133,39 @@ class TieringOffloadingManager(OffloadingManager):
             and (request_level or primary.get_chunk(key) is None)
         }
 
-    def _store_capacity(self, req_context: ReqContext) -> StoreCapacity:
-        """Snapshot the primary tier, releasing the charges that are done.
+    def _release_done_charges(self) -> None:
+        """Release the charges whose chunks are no longer staging.
 
         A D2H write has ref_cnt=-1. Cascade and load readers have ref_cnt>0.
         A charge stays until ALL such references are gone, including after
         request finalization, and never ends at GPU->primary completion alone.
         """
+        if not self._staging_keys:
+            return
         primary = self.primary_tier
-        parked_keys = {
-            key
-            for state in self._req_state.values()
-            for key in state.pending_cascade_keys
-        }
-        self._staging_keys = {
-            key: req_id
-            for key, req_id in self._staging_keys.items()
-            if (chunk := primary.get_chunk(key)) is not None
-            and (chunk.ref_cnt != 0 or key in parked_keys)
-        }
+        parked_keys: set[OffloadKey] | None = None
+        released = []
+        for key in self._staging_keys:
+            chunk = primary.get_chunk(key)
+            if chunk is not None and chunk.ref_cnt != 0:
+                continue
+            if chunk is not None:
+                # Only an idle chunk can still be parked, so look it up lazily.
+                if parked_keys is None:
+                    parked_keys = {
+                        k
+                        for state in self._req_state.values()
+                        for k in state.pending_cascade_keys
+                    }
+                if key in parked_keys:
+                    continue
+            released.append(key)
+        for key in released:
+            del self._staging_keys[key]
+
+    def _store_capacity(self, req_context: ReqContext) -> StoreCapacity:
+        """Snapshot the primary tier. Release the done charges first."""
+        primary = self.primary_tier
         return StoreCapacity(
             total=primary.num_chunks,
             free=primary.num_free_chunks(),
@@ -1179,6 +1195,8 @@ class TieringOffloadingManager(OffloadingManager):
         if any(pos is None for pos in positions):
             # Without positions there is no prefix order to cut along.
             return keys, []
+        # Release the done charges first, so that their keys count as new.
+        self._release_done_charges()
         needs_charge = self._keys_needing_charge(keys, req_context)
         if not needs_charge:
             return keys, []
@@ -1189,17 +1207,17 @@ class TieringOffloadingManager(OffloadingManager):
             return keys, []
         unit = self._store_unit_tokens
         unit_ends = [cdiv(pos, unit) * unit for pos in positions if pos is not None]
-        charged: set[OffloadKey] = set()
+        # A key has one position, so the units' new keys are disjoint.
+        new_per_unit: dict[int, set[OffloadKey]] = {}
+        for key, end in zip(keys, unit_ends):
+            if key in needs_charge:
+                new_per_unit.setdefault(end, set()).add(key)
+        charged = 0
         frontier = 0
         for end in sorted(set(unit_ends)):
-            unit_new = {
-                key
-                for key, key_end in zip(keys, unit_ends)
-                if key_end == end and key in needs_charge
-            }
-            if len(charged | unit_new) > limit:
+            if charged + len(new_per_unit.get(end, ())) > limit:
                 break
-            charged |= unit_new
+            charged += len(new_per_unit.get(end, ()))
             frontier = end
         admitted = [k for k, end in zip(keys, unit_ends) if end <= frontier]
         held_back = [k for k, end in zip(keys, unit_ends) if end > frontier]
