@@ -136,6 +136,15 @@ class BaseSpeculator(ABC):
         """Prepare draft-side watermarking before `propose`. No-op by default."""
         return
 
+    def observe_target_logits(self, logits: torch.Tensor) -> None:
+        """The target's logits of this step, before any sampling transform:
+        one row for each entry of `input_batch.cu_num_logits`. Sampling only
+        reads them, so they hold until the next `propose` returns. Called
+        unless a grammar bitmask, masked token ids or batch-sharded sampling
+        change them. A speculator may keep a reference until then, and must
+        not write to them."""
+        return
+
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
         """A new or resumed request was assigned request-state slot
         `req_index`, e.g. to reset per-slot state. No-op by default."""

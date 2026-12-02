@@ -174,6 +174,9 @@ class SoloSpecSpeculator(DraftModelSpeculator):
         self.carry_valid = torch.zeros(
             max_num_sampled_tokens, dtype=torch.bool, device=device
         )
+        # The sampler's logits of this step (observe_target_logits), which the
+        # next propose reads and drops.
+        self.target_logits: torch.Tensor | None = None
         # Each request's first row in the logits of the carry's source rows.
         self.carry_row_starts = self.num_speculative_steps * torch.arange(
             self.max_num_reqs, dtype=torch.int64, device=device
@@ -425,6 +428,10 @@ class SoloSpecSpeculator(DraftModelSpeculator):
         # Every draft logits write goes through sample_draft.
         return True
 
+    def observe_target_logits(self, logits: torch.Tensor) -> None:
+        if self.carry_top_k > 0:
+            self.target_logits = logits
+
     def _prepare_inputs_embeds(
         self,
         num_reqs: int,
@@ -432,6 +439,7 @@ class SoloSpecSpeculator(DraftModelSpeculator):
         input_batch: InputBatch,
         last_hidden_states: torch.Tensor,
         num_rejected: torch.Tensor,
+        target_logits: torch.Tensor | None,
     ) -> None:
         """The block's input: the pending token, then for each draft position
         the distribution the verifier predicted for it, or the mask token."""
@@ -443,17 +451,24 @@ class SoloSpecSpeculator(DraftModelSpeculator):
             return
         num_steps = self.num_speculative_steps
         num_rejected = num_rejected[:num_reqs]
-        rows, _ = carry_source_rows(
-            input_batch.query_start_loc[: num_reqs + 1],
-            num_rejected,
-            num_steps,
-            last_hidden_states.shape[0],
-        )
-        logits = self.model.compute_logits(last_hidden_states[rows.flatten()])
+        if target_logits is not None:
+            # The sampler's logits: request i's rows end at cu_num_logits[i + 1].
+            logits = target_logits
+            row_ends = input_batch.cu_num_logits[1 : num_reqs + 1].to(torch.int64)
+        else:
+            # Without them, the LM head again, on the rows the carry reads.
+            rows, _ = carry_source_rows(
+                input_batch.query_start_loc[: num_reqs + 1],
+                num_rejected,
+                num_steps,
+                last_hidden_states.shape[0],
+            )
+            logits = self.model.compute_logits(last_hidden_states[rows.flatten()])
+            row_ends = self.carry_row_starts[:num_reqs] + num_rejected
         num_rows = num_reqs * num_steps
         carry_top_k(
             logits,
-            self.carry_row_starts[:num_reqs] + num_rejected,
+            row_ends,
             num_rejected,
             num_steps,
             self.mask_token_id,
@@ -627,6 +642,8 @@ class SoloSpecSpeculator(DraftModelSpeculator):
     ) -> torch.Tensor:
         num_reqs = input_batch.num_reqs
         num_query_tokens = num_reqs * self.num_query_per_req
+        # Valid for this step only.
+        target_logits, self.target_logits = self.target_logits, None
 
         if dummy_run and skip_attn_for_dummy_run:
             # Memory profiling runs before the block tables exist.
@@ -694,7 +711,12 @@ class SoloSpecSpeculator(DraftModelSpeculator):
         num_tokens_padded = batch_desc.num_tokens
 
         self._prepare_inputs_embeds(
-            num_reqs, num_tokens_padded, input_batch, last_hidden_states, num_rejected
+            num_reqs,
+            num_tokens_padded,
+            input_batch,
+            last_hidden_states,
+            num_rejected,
+            target_logits,
         )
         draft_attn_metadata = self._build_uniform_attn_metadata(
             num_reqs=num_reqs,

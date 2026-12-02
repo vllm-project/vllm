@@ -216,6 +216,44 @@ def test_carry_top_k_reads_the_verifier_rows_past_the_last_accepted_one(
     assert (token_ids[~valid] == MASK).all() and (probs[~valid] == 0).all()
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@torch.no_grad()
+def test_carry_from_the_sampler_logits_equals_the_carry_from_the_lm_head():
+    """The carry reads the sampler's logits, request i's rows ending at
+    cu_num_logits[i + 1]. It gives the same carry as the LM head again on the
+    rows that carry_source_rows picks. Request 0 verified 3 drafts and
+    rejected 2, request 1 rejected none, and request 2 was the last chunk of a
+    prefill: 5 query rows, one logits row."""
+    device = "cuda"
+    num_steps, top_k = 3, 4
+    query_start_loc = torch.tensor([0, 4, 8, 13], device=device)
+    cu_num_logits = torch.tensor([0, 4, 8, 9], dtype=torch.int32, device=device)
+    logits_indices = torch.tensor([0, 1, 2, 3, 4, 5, 6, 7, 12], device=device)
+    num_rejected = torch.tensor([2, 0, 0], dtype=torch.int32, device=device)
+    # The LM head's output for each query row; FP32, so the top k has no ties.
+    row_logits = torch.randn(13, 5000, device=device)
+
+    def carry(logits, row_ends):
+        token_ids = torch.zeros(9, top_k, dtype=torch.int64, device=device)
+        probs = torch.zeros(9, top_k, device=device)
+        valid = torch.zeros(9, dtype=torch.bool, device=device)
+        carry_top_k(
+            logits, row_ends, num_rejected, num_steps, MASK, token_ids, probs, valid
+        )
+        return token_ids, probs, valid
+
+    rows, _ = carry_source_rows(query_start_loc, num_rejected, num_steps, 13)
+    recomputed = carry(
+        row_logits[rows.flatten()],
+        num_steps * torch.arange(3, device=device) + num_rejected,
+    )
+    reused = carry(row_logits[logits_indices], cu_num_logits[1:].to(torch.int64))
+
+    assert recomputed[2].tolist() == [True, True] + [False] * 7
+    for expected, actual in zip(recomputed, reused):
+        assert torch.equal(expected, actual)
+
+
 class _Attention(torch.nn.Module):
     packed_modules_mapping = {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}
 

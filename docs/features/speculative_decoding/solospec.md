@@ -42,7 +42,7 @@ vllm serve /path/to/target \
 | --- | --- | --- |
 | `adapter_path` | required | Adapter folder that makes the target a block drafter. |
 | `mask_token_id` | from the adapter folder | Token that fills draft positions without a carried distribution. |
-| `carry_top_k` | `8` | Each draft position starts from the verifier's top-k prediction for it, when the last verification scored that position. The speculator computes the logits of one verifier row for each draft position, scored or not, so that no step waits for the acceptance counts. `0` drafts from mask tokens only. |
+| `carry_top_k` | `8` | Each draft position starts from the verifier's top-k prediction for it, when the last verification scored that position. The carry reads the logits that the sampler computed for those positions. Where a grammar bitmask or masked token ids change them, or sampling is batch-sharded, the speculator computes the logits of one verifier row for each draft position again, scored or not, so that no step waits for the acceptance counts. `0` drafts from mask tokens only. |
 | `moe_routing` | `per_token` | How the draft pass selects MoE experts. `per_token` keeps the target's rule. `shared` gives the rows of one draft block the same set of experts, which makes the draft pass cheaper. |
 | `moe_top_k` | the target's | Experts for each token, or for each block with `shared`, in the draft pass. |
 | `moe_shared_row_weights` | first draft rows weigh most | `shared`: the weight of each block row in the block's expert score, the pending token's row first. |
