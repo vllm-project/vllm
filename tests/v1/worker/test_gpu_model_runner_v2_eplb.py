@@ -79,7 +79,7 @@ def _make_runner(**overrides: Any) -> Any:
         enable_eplb=True,
         enable_elastic_ep=False,
         enable_batch_sharded_sampling=False,
-        eplb_config=SimpleNamespace(log_balancedness=True),
+        eplb_config=SimpleNamespace(log_balancedness=True, state_path=None),
     )
     runner.compilation_config = CompilationConfig(mode=CompilationMode.NONE)
     runner.vllm_config = SimpleNamespace(
