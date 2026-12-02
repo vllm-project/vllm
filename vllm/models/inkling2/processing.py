@@ -71,11 +71,12 @@ def _pil_to_rgb(image: Image.Image) -> np.ndarray:
 def decode_image(image: ImageInput) -> np.ndarray:
     """Decode an image to HWC uint8 RGB, compositing alpha on a checkerboard.
 
-    Encoded bytes (including `MediaWithBytes.original_bytes`) are preferred
-    over decoded media, so no vLLM-side mode conversion or EXIF handling
-    leaks into the pixels.
+    Decode the original bytes to preserve Inkling's alpha and EXIF handling.
+    Apply the loader's long-edge limit before compositing the checkerboard.
     """
+    edge = None
     if isinstance(image, MediaWithBytes):
+        edge = (image.io_config or {}).get("resize_long_edge")
         image = image.original_bytes
     if isinstance(image, (bytes, bytearray, memoryview)):
         data = bytes(image)
@@ -83,6 +84,10 @@ def decode_image(image: ImageInput) -> np.ndarray:
             data += b"\xff\xd9"
         with Image.open(io.BytesIO(data)) as pil:
             pil.load()
+            if edge is not None:
+                resized = pil.convert("RGBA" if pil.has_transparency_data else "RGB")
+                resized.thumbnail((edge, edge), Image.Resampling.LANCZOS)
+                return _pil_to_rgb(resized)
             return _pil_to_rgb(pil)
     if isinstance(image, np.ndarray):
         image = Image.fromarray(image)
