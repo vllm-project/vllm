@@ -8,7 +8,7 @@ from dataclasses import replace
 from typing import Any, NamedTuple
 
 from vllm.compilation.cuda_graph import CUDAGraphStat
-from vllm.config import KVEventsConfig, VllmConfig
+from vllm.config import CUDAGraphMode, KVEventsConfig, VllmConfig
 from vllm.distributed.aux_output_connector.connector import AuxOutputSchedulerConnector
 from vllm.distributed.ec_transfer.ec_connector.base import (
     ECConnectorBase,
@@ -41,6 +41,7 @@ from vllm.v1.core.encoder_cache_manager import (
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
+from vllm.v1.core.sched.graph_padding import graph_padding
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
 from vllm.v1.core.sched.output import (
     CachedRequestData,
@@ -188,6 +189,18 @@ class Scheduler(SchedulerInterface):
                 self.reply_first_warmup_tokens,
             )
         self._flight = flight_recorder.get()
+        # Token counts of the CUDA graphs that steps carrying prefill run; see
+        # `_fill_graph_padding`. The scheduler is built after graph capture.
+        compilation = vllm_config.compilation_config
+        mixed_graphs = (
+            compilation.cudagraph_mode is not None
+            and compilation.cudagraph_mode.mixed_mode() != CUDAGraphMode.NONE
+        )
+        self.prefill_graph_sizes: tuple[int, ...] = (
+            tuple(sorted(compilation.prefill_cudagraph_capture_token_sizes or ()))
+            if mixed_graphs
+            else ()
+        )
         self.max_num_scheduled_tokens = (
             self.scheduler_config.max_num_scheduled_tokens
             if self.scheduler_config.max_num_scheduled_tokens is not None
@@ -749,6 +762,53 @@ class Scheduler(SchedulerInterface):
             self.kv_cache_manager.get_computed_blocks(request, max_cache_hit_length)
         )
         return blocks, num_local, shared_prefix_boundary, False
+
+    def _fill_graph_padding(
+        self,
+        scheduled_running_reqs: list[Request],
+        num_scheduled_tokens: dict[str, int],
+        req_to_new_blocks: dict[str, KVCacheBlocks],
+        budget: int,
+    ) -> int:
+        """Give a step's CUDA graph padding to running warm-ups.
+
+        A step that carries prefill runs the smallest captured graph of at
+        least its token count, and the GPU computes the difference as padding.
+        Running warm-ups (prefill-only requests) take those tokens from their
+        prompt instead, the last scheduled first, so the step lands on the
+        graph size and the work the padding would cost goes to the cache. A
+        warm-up's chunk can exceed the reply-first warm-up budget by at most
+        the padding. Returns the tokens added.
+        """
+        fill = min(
+            graph_padding(sum(num_scheduled_tokens.values()), self.prefill_graph_sizes),
+            budget,
+        )
+        added = 0
+        for request in reversed(scheduled_running_reqs):
+            if fill <= 0:
+                break
+            if not request.prefill_only:
+                continue
+            request_id = request.request_id
+            scheduled = num_scheduled_tokens[request_id]
+            extra = min(
+                fill, request.num_tokens - request.num_computed_tokens - scheduled
+            )
+            if extra <= 0:
+                continue
+            # Allocated again with the larger count, the request gets only the
+            # blocks the extra tokens need.
+            new_blocks = self.kv_cache_manager.allocate_slots(
+                request, scheduled + extra
+            )
+            if new_blocks is None:
+                continue
+            num_scheduled_tokens[request_id] = scheduled + extra
+            req_to_new_blocks[request_id] = req_to_new_blocks[request_id] + new_blocks
+            fill -= extra
+            added += extra
+        return added
 
     def _reserve_prefill_lookahead(
         self,
@@ -1935,6 +1995,15 @@ class Scheduler(SchedulerInterface):
             if not defer_prefills:
                 _, num_waiting = self.get_request_counts()
                 self.prefill_capacity_bound = num_waiting > len(self.deferred_waiting)
+
+        filled = self._fill_graph_padding(
+            scheduled_running_reqs,
+            num_scheduled_tokens,
+            req_to_new_blocks,
+            min(token_budget, input_budget),
+        )
+        token_budget -= filled
+        input_budget -= filled
 
         # Check if the scheduling constraints are satisfied.
         total_num_scheduled_tokens = sum(num_scheduled_tokens.values())

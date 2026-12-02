@@ -11,10 +11,35 @@ import numpy as np
 import torch
 
 from vllm.v1.outputs import LogprobsTensors
+from vllm.v1.worker.gpu.buffer_utils import UvaBufferPool
 from vllm.v1.worker.gpu.sample.output import SamplerOutput, SamplingMaskTensors
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.input_batch import InputBatch
+
+
+class _ToDevice:
+    """Copies the compaction's index arrays to the GPU without waiting for it.
+
+    `torch.as_tensor(array, device=...)` copies from pageable memory and holds
+    the engine thread until the GPU has run everything queued before the copy:
+    the whole forward pass. Pinned round-robin buffers make the copy
+    asynchronous. A slot is rewritten two calls later, once the engine has
+    waited for the step that used it (batch queue depth 2).
+    """
+
+    def __init__(self) -> None:
+        self._pools: dict[str, UvaBufferPool] = {}
+
+    def __call__(self, name: str, array: np.ndarray) -> torch.Tensor:
+        dtype = torch.from_numpy(array[:0]).dtype
+        pool = self._pools.get(name)
+        if pool is None or pool.dtype != dtype:
+            pool = self._pools[name] = UvaBufferPool(max(len(array), 1024), dtype)
+        return pool.copy_to_gpu(array)
+
+
+_to_device = _ToDevice()
 
 
 def completion_inputs(
@@ -35,20 +60,19 @@ def completion_inputs(
     if not len(rows):
         return None, hidden_states[:0], rows
 
-    device = hidden_states.device
-    row_indices = torch.as_tensor(rows, device=device)
+    row_indices = _to_device("rows", rows)
     query = input_batch.query_start_loc_np
     query_counts = np.diff(query[: input_batch.num_reqs + 1])[rows]
     compact_query = np.concatenate(([0], np.cumsum(query_counts))).astype(np.int32)
     tokens = np.concatenate([np.arange(query[i], query[i + 1]) for i in rows])
-    token_indices = torch.as_tensor(tokens, device=device)
+    token_indices = _to_device("tokens", tokens)
     cu = input_batch.cu_num_logits_np
     logit_counts = np.diff(cu)[rows]
     compact_cu = np.concatenate(([0], np.cumsum(logit_counts))).astype(np.int32)
     logit_rows = np.concatenate([np.arange(cu[i], cu[i + 1]) for i in rows])
-    logit_indices = torch.as_tensor(logit_rows, device=device)
-    offsets = torch.as_tensor(
-        np.repeat(query[rows] - compact_query[:-1], logit_counts), device=device
+    logit_indices = _to_device("logit_rows", logit_rows)
+    offsets = _to_device(
+        "offsets", np.repeat(query[rows] - compact_query[:-1], logit_counts)
     )
     drafts = input_batch.num_draft_tokens_per_req
     compact = replace(
@@ -69,7 +93,7 @@ def completion_inputs(
         num_tokens_after_padding=len(tokens),
         num_draft_tokens=int(drafts[rows].sum()) if drafts is not None else 0,
         num_draft_tokens_per_req=drafts[rows] if drafts is not None else None,
-        query_start_loc=torch.as_tensor(compact_query, device=device),
+        query_start_loc=_to_device("query_start_loc", compact_query),
         query_start_loc_np=compact_query,
         seq_lens=input_batch.seq_lens.index_select(0, row_indices),
         seq_lens_cpu_upper_bound=input_batch.seq_lens_cpu_upper_bound[rows],
@@ -83,7 +107,7 @@ def completion_inputs(
         is_padding=input_batch.is_padding.index_select(0, token_indices),
         logits_indices=input_batch.logits_indices.index_select(0, logit_indices)
         - offsets,
-        cu_num_logits=torch.as_tensor(compact_cu, device=device),
+        cu_num_logits=_to_device("cu_num_logits", compact_cu),
         cu_num_logits_np=compact_cu,
         prompt_lens=(
             input_batch.prompt_lens.index_select(0, row_indices)
@@ -121,7 +145,7 @@ def scatter_completion_output(
             num_sampled=torch.zeros(num_reqs, dtype=torch.int32, device=device),
             num_rejected=torch.zeros(num_reqs, dtype=torch.int32, device=device),
         )
-    indices = torch.as_tensor(rows, device=device)
+    indices = _to_device("output_rows", rows)
 
     def scatter(tensor):
         if tensor is None:
@@ -165,7 +189,7 @@ def scatter_completion_output(
     num_nans = output.num_nans
     if num_nans is not None and num_nans.shape[0] != len(rows):
         assert cu_num_logits is not None
-        cu = torch.as_tensor(cu_num_logits, device=device)
+        cu = _to_device("output_cu_num_logits", np.asarray(cu_num_logits))
         prefix = torch.cat((num_nans.new_zeros(1), num_nans.cumsum(0)))
         num_nans = prefix[cu[1:]] - prefix[cu[:-1]]
     return SamplerOutput(

@@ -110,6 +110,12 @@ def engine():
         TokenBuffer=__import__(
             "vllm.v1.token_buffer", fromlist=["TokenBuffer"]
         ).TokenBuffer,
+        flight_recorder=__import__(
+            "vllm.v1.metrics.flight_recorder", fromlist=["SKIP_OTHER"]
+        ),
+        graph_padding=__import__(
+            "vllm.v1.core.sched.graph_padding", fromlist=["graph_padding"]
+        ).graph_padding,
     )
     load(
         ns,
@@ -184,6 +190,7 @@ def engine():
             "update_draft_token_ids",
             "_preempt_request",
             "_unreserve_parked",
+            "_fill_graph_padding",
             "schedule",
         },
     )
@@ -267,6 +274,8 @@ def request(engine, name="prepare", prefill=True):
 def scheduler(engine, requests):
     result = object.__new__(engine.AsyncScheduler)
     result.reply_first = False
+    result._flight = None
+    result.prefill_graph_sizes = ()
     result.__dict__.update(
         requests={r.request_id: r for r in requests},
         running=list(requests),
@@ -725,3 +734,55 @@ def test_output_processor_abort_is_an_empty_completion_not_pooling(engine):
     final = queue.put.call_args.args[0]
     assert final.finished and final.outputs[0].finish_reason == "abort"
     assert final.outputs[0].token_ids == []
+
+
+class Blocks:
+    """KVCacheBlocks stand-in: block ids that add up across allocations."""
+
+    def __init__(self, ids):
+        self.ids = list(ids)
+
+    def __add__(self, other):
+        return Blocks(self.ids + other.ids)
+
+
+def test_warmups_take_the_graph_padding_last_scheduled_first(engine):
+    first, second = request(engine, "first"), request(engine, "second")
+    reply = request(engine, "reply", prefill=False)
+    sched = scheduler(engine, [first, second, reply])
+    sched.prefill_graph_sizes = (4, 8, 12, 16)
+    sched.kv_cache_manager.allocate_slots.side_effect = lambda r, n: Blocks([n])
+    scheduled = {"first": 2, "second": 1, "reply": 2}  # 5 tokens: 3 of padding
+    new_blocks = {name: Blocks([]) for name in scheduled}
+
+    added = sched._fill_graph_padding(
+        [first, second, reply], scheduled, new_blocks, budget=100
+    )
+
+    # "second", the last warm-up scheduled, has 8 - 1 = 7 prompt tokens left.
+    assert added == 3
+    assert scheduled == {"first": 2, "second": 4, "reply": 2}
+    assert new_blocks["second"].ids == [4]
+    assert new_blocks["first"].ids == []
+
+
+def test_graph_padding_fill_respects_budget_prompt_and_allocation(engine):
+    warm = request(engine, "warm")
+    sched = scheduler(engine, [warm])
+    allocate = sched.kv_cache_manager.allocate_slots
+    allocate.side_effect = lambda r, n: Blocks([n])
+
+    def fill(num_scheduled, sizes, budget=99):
+        sched.prefill_graph_sizes = sizes
+        scheduled = {"warm": num_scheduled}
+        added = sched._fill_graph_padding(
+            [warm], scheduled, {"warm": Blocks([])}, budget
+        )
+        return added, scheduled["warm"]
+
+    assert fill(1, (4, 8), budget=2) == (2, 3)  # capped by the budget
+    assert fill(6, (4, 12)) == (2, 8)  # capped by the 2 prompt tokens left
+    assert fill(5, (4,)) == (0, 5)  # larger than every graph: runs eagerly
+    assert fill(4, (4, 8)) == (0, 4)  # already on a graph size
+    allocate.side_effect = lambda r, n: None
+    assert fill(1, (4, 8)) == (0, 1)  # no blocks: unchanged
