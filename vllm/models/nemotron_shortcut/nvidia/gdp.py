@@ -56,6 +56,7 @@ from vllm.models.nemotron_shortcut.nvidia import (
     gdp_series,
     gdp_splitgather,
     mixfork,
+    resid_quant,
 )
 from vllm.models.nemotron_shortcut.nvidia.gdp_frv_align import (
     FrvAlignReplay,
@@ -510,6 +511,9 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             quant_config=quant_config,
             prefix=f"{prefix}.out_proj",
         )
+        # Where out_proj takes a pre-quantized NVFP4 input, the gated RMSNorm
+        # and that quant run as one kernel (bit-identical; resid_quant.py).
+        self._rq_gnorm = resid_quant.gated_norm_quant_ok(self.norm, self.out_proj)
 
         vllm_config = get_current_vllm_config()
         compilation_config = vllm_config.compilation_config
@@ -635,8 +639,9 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         )
         if self.g_clamp_value is not None:
             a = self.clamp_decay_input(a)
-        # Zeros: the op leaves padded rows, and all rows of profile runs, unwritten.
-        core_out = torch.zeros(
+        # Empty: the op zeroes the rows it leaves unwritten (padded rows, and all
+        # rows of profile runs), so every row holds what a zero fill gives it.
+        core_out = torch.empty(
             (num_tokens, self.num_heads, self.head_dim),
             dtype=projected.dtype,
             device=projected.device,
@@ -648,7 +653,18 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         # place take row strides, and the decode kernel gets aligned copies.
         gate = gate.clone()
         torch.ops.vllm.nemotron_shortcut_gdp(mixed_vkq, b, a, core_out, self.prefix)
-        core_out = self.norm(core_out.reshape(num_tokens, self.value_dim), gate)
+        core_out = core_out.reshape(num_tokens, self.value_dim)
+        if self._rq_gnorm:
+            q, sf = torch.ops.vllm.nemotron_shortcut_rq_gated_norm_quant(
+                core_out,
+                gate,
+                self.norm.weight,
+                self.out_proj.input_global_scale_inv,
+                self.norm.eps,
+            )
+            core_out = resid_quant.quantized(q, sf)
+        else:
+            core_out = self.norm(core_out, gate)
         output, _ = self.out_proj(core_out)
         return output
 
@@ -693,10 +709,13 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         )
         if not isinstance(metadata, GDNAttentionMetadata):
             # Profile and warmup runs carry no mamba metadata.
+            core_out.zero_()
             return
         attn_metadata = metadata
 
         num_actual_tokens = attn_metadata.num_actual_tokens
+        if core_out.size(0) > num_actual_tokens:
+            core_out[num_actual_tokens:].zero_()
         spec_masks = attn_metadata.spec_sequence_masks
         conv_state = (
             self.kv_cache[0]
