@@ -413,7 +413,10 @@ def common_broadcastable_dtype(dtypes: Collection[torch.dtype]):
     """
     return max(
         dtypes,
-        key=lambda dtype: sum(is_lossless_cast(dt, dtype) for dt in dtypes),
+        key=lambda dtype: (
+            sum(is_lossless_cast(dt, dtype) for dt in dtypes),
+            dtype == torch.bfloat16,
+        ),
     )
 
 
