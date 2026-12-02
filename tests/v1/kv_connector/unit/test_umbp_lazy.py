@@ -6,6 +6,8 @@ The scheduler scans the eviction end of the real `BlockPool` free queue, so
 these tests drive a real pool and real `Request` objects through it.
 """
 
+import threading
+from concurrent.futures import wait
 from types import SimpleNamespace
 
 import pytest
@@ -666,3 +668,514 @@ def test_lazy_prefix_chain_skips_blocks_without_lookahead_hash(lazy_scheduler):
     assert len(request.block_hashes) == 1
     scheduler.request_finished(request, ([3, 4],))
     assert set(scheduler._lazy_prefix_chains_by_block) == {3}
+
+
+class _RecheckHandle(_SchedulerHandle):
+    """Records the thread of each lookup; `gate` holds recheck-thread lookups."""
+
+    def __init__(self, hits):
+        super().__init__(hits)
+        self.threads: list[str] = []
+        self.gate: threading.Event | None = None
+        self.lock = threading.Lock()
+
+    def lookup(self, keys):
+        thread = threading.current_thread().name
+        if self.gate is not None and thread.startswith("umbp-lazy-recheck"):
+            assert self.gate.wait(timeout=10)
+        with self.lock:
+            self.threads.append(thread)
+            return super().lookup(keys)
+
+    def scheduler_thread_queries(self) -> list[list[str]]:
+        return [
+            query
+            for query, thread in zip(self.queries, self.threads, strict=True)
+            if not thread.startswith("umbp-lazy-recheck")
+        ]
+
+
+def _wait_for_recheck(scheduler) -> None:
+    """Let a submitted background recheck finish, whatever its outcome."""
+    if scheduler._lazy_recheck is not None:
+        wait([scheduler._lazy_recheck.future], timeout=10)
+
+
+def _stored_and_resident(scheduler, pool, handle, request) -> list[KVCacheBlock]:
+    """Lazily store `request`'s blocks and leave their keys resident."""
+    blocks = _finish(scheduler, pool, request)
+    metadata = _build(scheduler)
+    assert len(metadata.store_plans) == len(blocks)
+    complete_store(scheduler, metadata.store_event)
+    for index in range(len(blocks)):
+        handle.hits[_key(scheduler, request, index)] = True
+    return blocks
+
+
+def test_lazy_recheck_async_looks_up_confirmed_keys_off_the_scheduler_thread(
+    lazy_scheduler, clock
+):
+    handle = _RecheckHandle({})
+    scheduler, pool = lazy_scheduler(handle, lazy_recheck_async=True)
+    request = _request("r", 2)
+    blocks = _stored_and_resident(scheduler, pool, handle, request)
+    keys = {_key(scheduler, request, index) for index in range(2)}
+    identities = {key: scheduler._lazy_confirmed[key] for key in keys}
+    free_queue = _free_queue(pool)
+
+    clock.now += umbp_scheduler._LAZY_RECHECK_S
+    assert _build(scheduler).store_plans == []
+    _wait_for_recheck(scheduler)
+
+    # Only the first scan looked up on the scheduler thread.
+    assert len(handle.scheduler_thread_queries()) == 1
+    assert set(handle.queries[-1]) == keys
+    # Nothing was pinned for the recheck.
+    assert _free_queue(pool) == free_queue
+    assert {block.block_id for block in blocks} <= set(free_queue)
+
+    assert _build(scheduler).store_plans == []
+    assert scheduler._lazy_recheck is None
+    assert scheduler._lazy_confirmed == identities
+    assert len(handle.scheduler_thread_queries()) == 1
+
+
+@pytest.mark.parametrize("recheck_async", [False, True], ids=["sync", "async"])
+def test_lazy_recheck_stores_a_key_the_pool_dropped(
+    lazy_scheduler, clock, recheck_async
+):
+    handle = _RecheckHandle({})
+    scheduler, pool = lazy_scheduler(handle, lazy_recheck_async=recheck_async)
+    kept, dropped = _request("kept", 1), _request("dropped", 1, first_token=100)
+    _stored_and_resident(scheduler, pool, handle, kept)
+    [block] = _stored_and_resident(scheduler, pool, handle, dropped)
+    handle.hits[_key(scheduler, dropped)] = False
+
+    clock.now += umbp_scheduler._LAZY_RECHECK_S
+    metadata = _build(scheduler)
+    if recheck_async:
+        # The answer is applied by the next step's scan.
+        assert metadata.store_plans == []
+        _wait_for_recheck(scheduler)
+        metadata = _build(scheduler)
+
+    assert _planned(metadata) == [(block.block_id, _key(scheduler, dropped))]
+    assert _key(scheduler, kept) in scheduler._lazy_confirmed
+    if recheck_async:
+        # The scheduler thread looked up only the key the recheck unconfirmed.
+        assert handle.scheduler_thread_queries()[-1] == [_key(scheduler, dropped)]
+
+
+class _UnreachableRecheckHandle(_RecheckHandle):
+    """Fails lookups while `down` is set: per-key `None`, or raising."""
+
+    def __init__(self, raises: bool):
+        super().__init__({})
+        self.raises = raises
+        self.down = False
+
+    def lookup(self, keys):
+        if not self.down:
+            return super().lookup(keys)
+        with self.lock:
+            self.threads.append(threading.current_thread().name)
+            self.queries.append(list(keys))
+        if self.raises:
+            raise ConnectionError("UMBP server unreachable")
+        return [None] * len(keys)
+
+
+@pytest.mark.parametrize("raises", [False, True], ids=["unavailable", "raises"])
+def test_lazy_recheck_async_keeps_confirmations_while_the_pool_is_unavailable(
+    lazy_scheduler, clock, raises
+):
+    """A recheck without an answer keeps confirmations; scans go on."""
+    handle = _UnreachableRecheckHandle(raises)
+    scheduler, pool = lazy_scheduler(handle, lazy_recheck_async=True)
+    request = _request("r", 1)
+    _stored_and_resident(scheduler, pool, handle, request)
+    confirmed = dict(scheduler._lazy_confirmed)
+
+    handle.down = True
+    clock.now += umbp_scheduler._LAZY_RECHECK_S
+    assert _build(scheduler).store_plans == []
+    _wait_for_recheck(scheduler)
+    assert _build(scheduler).store_plans == []
+
+    assert scheduler._lazy_lookup_failures == 0
+    assert scheduler._lazy_recheck_failures == 1
+    assert scheduler._lazy_recheck_retry_at > clock.now
+    assert scheduler._lazy_confirmed == confirmed
+    assert not scheduler.has_pending_push_work()
+
+    handle.down = False
+    clock.now += umbp_scheduler._LAZY_RECHECK_S
+    assert _build(scheduler).store_plans == []
+    _wait_for_recheck(scheduler)
+    assert _build(scheduler).store_plans == []
+    assert scheduler._lazy_recheck_failures == 0
+    assert scheduler._lazy_confirmed == confirmed
+
+
+def test_lazy_recheck_async_abandons_a_recheck_that_does_not_answer(
+    lazy_scheduler, clock
+):
+    handle = _RecheckHandle({})
+    scheduler, pool = lazy_scheduler(handle, lazy_recheck_async=True)
+    request = _request("r", 1)
+    [block] = _stored_and_resident(scheduler, pool, handle, request)
+    key = _key(scheduler, request)
+    handle.gate = threading.Event()
+
+    clock.now += umbp_scheduler._LAZY_RECHECK_S
+    assert _build(scheduler).store_plans == []
+    stuck = scheduler._lazy_recheck.future
+    # A slow answer does not hold up the steps.
+    assert _build(scheduler).store_plans == []
+
+    clock.now += umbp_scheduler._LAZY_RECHECK_TIMEOUT_S
+    assert _build(scheduler).store_plans == []
+    assert scheduler._lazy_lookup_failures == 0
+    assert scheduler._lazy_recheck is None
+    # No second recheck queues behind the stuck one.
+    clock.now += umbp_scheduler._LAZY_RECHECK_S
+    assert _build(scheduler).store_plans == []
+    assert scheduler._lazy_recheck is None
+
+    # Its late answer is dropped; the next recheck finds the miss.
+    handle.hits[key] = False
+    handle.gate.set()
+    wait([stuck], timeout=10)
+    assert _build(scheduler).store_plans == []
+    assert key in scheduler._lazy_confirmed
+
+    clock.now += umbp_scheduler._LAZY_RECHECK_S
+    assert _build(scheduler).store_plans == []
+    _wait_for_recheck(scheduler)
+    assert _planned(_build(scheduler)) == [(block.block_id, key)]
+    assert scheduler._lazy_lookup_failures == 0
+    assert scheduler._lazy_recheck_failures == 0
+
+
+def test_lazy_recheck_async_keeps_a_key_confirmed_again_meanwhile(
+    lazy_scheduler, clock
+):
+    handle = _RecheckHandle({})
+    scheduler, pool = lazy_scheduler(handle, lazy_recheck_async=True)
+    request = _request("r", 1)
+    [block] = _stored_and_resident(scheduler, pool, handle, request)
+    key = _key(scheduler, request)
+    handle.gate = threading.Event()
+
+    clock.now += umbp_scheduler._LAZY_RECHECK_S
+    _build(scheduler)
+    # Stored again from another block while the recheck runs.
+    reconfirmed = (block.block_id + 1, request.block_hashes[0])
+    scheduler._lazy_confirmed[key] = reconfirmed
+    handle.hits[key] = False
+    handle.gate.set()
+    _wait_for_recheck(scheduler)
+    _build(scheduler)
+
+    assert scheduler._lazy_confirmed[key] == reconfirmed
+
+
+@pytest.mark.parametrize("recheck_async", [False, True], ids=["sync", "async"])
+def test_lazy_recheck_keeps_a_shared_key_on_its_first_block(
+    lazy_scheduler, clock, recheck_async
+):
+    """Two free blocks with one key: a recheck confirms it on the first only."""
+    handle = _RecheckHandle({})
+    scheduler, pool = lazy_scheduler(handle, lazy_recheck_async=recheck_async)
+    request = _request("a", 1)
+    _stored_and_resident(scheduler, pool, handle, request)
+    _finish(scheduler, pool, _request("b", 1))
+    key = _key(scheduler, request)
+    first_block = next(
+        block.block_id
+        for block in pool.free_block_queue.iter_blocks_after(None)
+        if block.block_hash is not None
+    )
+
+    for _ in range(2):
+        clock.now += umbp_scheduler._LAZY_RECHECK_S
+        assert _build(scheduler).store_plans == []
+        _wait_for_recheck(scheduler)
+        assert _build(scheduler).store_plans == []
+        assert scheduler._lazy_confirmed == {
+            key: (first_block, request.block_hashes[0])
+        }
+    if recheck_async:
+        # The second recheck found the key confirmed on the first block, so
+        # the other block did not send it to the scheduler-thread lookup.
+        assert handle.threads[-1].startswith("umbp-lazy-recheck")
+        assert handle.queries[-1] == [key]
+
+
+def test_lazy_recheck_async_looks_up_whole_objects_per_chunk(
+    lazy_scheduler, monkeypatch
+):
+    monkeypatch.setattr(umbp_scheduler, "_LAZY_RECHECK_CHUNK_KEYS", 3)
+    topology = RankTopology(tp_size=2)
+    codec = BlockIdentityCodec(UMBPNamespace("lazy"))
+    handle = _SchedulerHandle({})
+    scheduler, _ = lazy_scheduler(
+        handle,
+        vllm_config=_vllm_config(
+            {
+                "lazy_offload": True,
+                "lazy_recheck_async": True,
+            },
+            tensor_parallel_size=2,
+            world_size=2,
+        ),
+        codec=codec,
+        topology=topology,
+    )
+    hashes = [bytes([index]) * 32 for index in range(3)]
+    keys = [
+        codec.keys_for_topology(block_hash, topology, (0,)) for block_hash in hashes
+    ]
+    handle.hits = {
+        **dict.fromkeys(keys[0], True),
+        keys[1][0]: True,
+        keys[2][0]: True,
+        keys[2][1]: None,
+    }
+
+    held = scheduler._lookup_lazy_recheck(
+        handle, codec, [(0, block_hash) for block_hash in hashes]
+    )
+
+    # Two objects reach the limit; neither is split across lookups.
+    assert handle.queries == [[*keys[0], *keys[1]], list(keys[2])]
+    assert held == [True, False, None]
+
+
+def test_reset_store_drops_a_running_recheck(lazy_scheduler, clock):
+    handle = _RecheckHandle({})
+    scheduler, pool = lazy_scheduler(handle, lazy_recheck_async=True)
+    request = _request("r", 1)
+    _stored_and_resident(scheduler, pool, handle, request)
+    handle.gate = threading.Event()
+    clock.now += umbp_scheduler._LAZY_RECHECK_S
+    _build(scheduler)
+    job = scheduler._lazy_recheck
+    assert job is not None
+
+    assert scheduler.reset_store()
+
+    assert scheduler._lazy_recheck is None
+    handle.gate.set()
+    job.future.result(timeout=10)
+
+
+def test_lazy_recheck_async_requires_lazy_offload(lazy_scheduler):
+    scheduler, _ = lazy_scheduler(lazy_offload=False, lazy_recheck_async=True)
+    assert scheduler._lazy_recheck_executor is None
+
+
+def test_lazy_recheck_async_timeout_does_not_hold_up_new_candidates(
+    lazy_scheduler, clock
+):
+    """A stuck recheck must not keep a block near eviction from being stored."""
+    handle = _RecheckHandle({})
+    scheduler, pool = lazy_scheduler(handle, lazy_recheck_async=True)
+    _stored_and_resident(scheduler, pool, handle, _request("old", 1))
+    handle.gate = threading.Event()
+    try:
+        clock.now += umbp_scheduler._LAZY_RECHECK_S
+        assert _build(scheduler).store_plans == []
+        stuck = scheduler._lazy_recheck.future
+
+        clock.now += umbp_scheduler._LAZY_RECHECK_TIMEOUT_S
+        new = _request("new", 1, first_token=100)
+        [block] = _finish(scheduler, pool, new)
+        metadata = _build(scheduler)
+
+        assert _planned(metadata) == [(block.block_id, _key(scheduler, new))]
+        assert handle.scheduler_thread_queries()[-1] == [_key(scheduler, new)]
+        assert scheduler._lazy_lookup_failures == 0
+        assert scheduler._lazy_retry_at == 0.0
+        # The stuck recheck still holds the lookup thread; none queues behind.
+        assert not stuck.done()
+        assert scheduler._lazy_recheck is None
+    finally:
+        handle.gate.set()
+
+
+def test_lazy_recheck_async_unanswered_object_does_not_back_off_scans(
+    lazy_scheduler, clock, monkeypatch
+):
+    monkeypatch.setattr(umbp_scheduler, "_LAZY_RECHECK_CHUNK_KEYS", 1)
+    handle = _RecheckHandle({})
+    scheduler, pool = lazy_scheduler(handle, lazy_recheck_async=True)
+    kept = _request("kept", 1)
+    unanswered = _request("unanswered", 1, first_token=100)
+    _stored_and_resident(scheduler, pool, handle, kept)
+    _stored_and_resident(scheduler, pool, handle, unanswered)
+    confirmed = dict(scheduler._lazy_confirmed)
+    handle.hits[_key(scheduler, unanswered)] = None
+
+    clock.now += umbp_scheduler._LAZY_RECHECK_S
+    assert _build(scheduler).store_plans == []
+    _wait_for_recheck(scheduler)
+    new = _request("new", 1, first_token=200)
+    [block] = _finish(scheduler, pool, new)
+
+    assert _planned(_build(scheduler)) == [(block.block_id, _key(scheduler, new))]
+    assert scheduler._lazy_lookup_failures == 0
+    assert scheduler._lazy_confirmed == confirmed
+
+
+def test_lazy_recheck_async_looks_up_new_candidates_first(
+    lazy_scheduler, clock, monkeypatch
+):
+    """The standalone pool answers lookups one at a time, in order."""
+    handle = _RecheckHandle({})
+    scheduler, pool = lazy_scheduler(handle, lazy_recheck_async=True)
+    _stored_and_resident(scheduler, pool, handle, _request("old", 1))
+    new = _request("new", 1, first_token=100)
+    [block] = _finish(scheduler, pool, new)
+    order: list[str] = []
+    lookup = handle.lookup
+
+    def record_lookup(keys):
+        if not threading.current_thread().name.startswith("umbp-lazy-recheck"):
+            order.append("scheduler lookup")
+        return lookup(keys)
+
+    executor = scheduler._lazy_recheck_executor
+    submit = executor.submit
+
+    def record_submit(*args, **kwargs):
+        order.append("recheck submitted")
+        return submit(*args, **kwargs)
+
+    monkeypatch.setattr(handle, "lookup", record_lookup)
+    monkeypatch.setattr(executor, "submit", record_submit)
+
+    clock.now += umbp_scheduler._LAZY_RECHECK_S
+    assert _planned(_build(scheduler)) == [(block.block_id, _key(scheduler, new))]
+    _wait_for_recheck(scheduler)
+
+    assert order == ["scheduler lookup", "recheck submitted"]
+
+
+def test_lazy_recheck_async_keeps_an_idle_engine_stepping_for_its_answer(
+    lazy_scheduler, clock
+):
+    handle = _RecheckHandle({})
+    scheduler, pool = lazy_scheduler(handle, lazy_recheck_async=True)
+    request = _request("r", 1)
+    [block] = _stored_and_resident(scheduler, pool, handle, request)
+    key = _key(scheduler, request)
+    handle.gate = threading.Event()
+
+    clock.now += umbp_scheduler._LAZY_RECHECK_S
+    # The last step with requests submits the recheck.
+    assert _build(scheduler).store_plans == []
+    try:
+        assert scheduler.has_pending_push_work()
+    finally:
+        handle.hits[key] = False
+        handle.gate.set()
+    _wait_for_recheck(scheduler)
+    assert scheduler.has_pending_push_work()
+
+    # The engine loop steps while the connector reports work.
+    planned = []
+    for _ in range(4):
+        if not scheduler.has_pending_push_work():
+            break
+        metadata = _build(scheduler)
+        planned += _planned(metadata)
+        if metadata.store_event is not None:
+            complete_store(scheduler, metadata.store_event)
+    assert planned == [(block.block_id, key)]
+    assert not scheduler.has_pending_push_work()
+
+
+def test_lazy_recheck_async_lets_an_idle_engine_sleep_after_a_timeout(
+    lazy_scheduler, clock
+):
+    handle = _RecheckHandle({})
+    scheduler, pool = lazy_scheduler(handle, lazy_recheck_async=True)
+    _stored_and_resident(scheduler, pool, handle, _request("r", 1))
+    handle.gate = threading.Event()
+    try:
+        clock.now += umbp_scheduler._LAZY_RECHECK_S
+        _build(scheduler)
+        assert scheduler.has_pending_push_work()
+
+        clock.now += umbp_scheduler._LAZY_RECHECK_TIMEOUT_S
+        assert not scheduler.has_pending_push_work()
+        _build(scheduler)
+        assert not scheduler.has_pending_push_work()
+    finally:
+        handle.gate.set()
+
+
+def test_lazy_recheck_async_late_miss_spares_a_newer_confirmation(
+    lazy_scheduler, clock
+):
+    """A miss revokes only the confirmation its recheck was submitted with."""
+    handle = _RecheckHandle({})
+    scheduler, pool = lazy_scheduler(handle, lazy_recheck_async=True)
+    request = _request("r", 1)
+    [block] = _stored_and_resident(scheduler, pool, handle, request)
+    key = _key(scheduler, request)
+    handle.gate = threading.Event()
+    clock.now += umbp_scheduler._LAZY_RECHECK_S
+    _build(scheduler)
+
+    # A request hits the block, so it leaves the window and the next recheck
+    # drops its confirmation.
+    pool.touch([block])
+    clock.now += umbp_scheduler._LAZY_RECHECK_S
+    _build(scheduler)
+    assert key not in scheduler._lazy_confirmed
+    # It finishes; the scan looks the key up and confirms it on the same block
+    # and hash again.
+    _finish(scheduler, pool, _request("hit", 1), [block], num_cached=1)
+    assert _build(scheduler).store_plans == []
+    assert scheduler._lazy_confirmed[key] == (block.block_id, request.block_hashes[0])
+    queries = len(handle.scheduler_thread_queries())
+
+    handle.hits[key] = False
+    handle.gate.set()
+    _wait_for_recheck(scheduler)
+
+    assert _build(scheduler).store_plans == []
+    assert key in scheduler._lazy_confirmed
+    assert len(handle.scheduler_thread_queries()) == queries
+
+
+@pytest.mark.parametrize("stop", ["reset_store", "close"])
+def test_lazy_recheck_async_stops_between_chunks(
+    lazy_scheduler, clock, monkeypatch, stop
+):
+    monkeypatch.setattr(umbp_scheduler, "_LAZY_RECHECK_CHUNK_KEYS", 1)
+    handle = _RecheckHandle({})
+    scheduler, pool = lazy_scheduler(handle, lazy_recheck_async=True)
+    _stored_and_resident(scheduler, pool, handle, _request("a", 1))
+    _stored_and_resident(scheduler, pool, handle, _request("b", 1, first_token=100))
+    handle.gate = threading.Event()
+    clock.now += umbp_scheduler._LAZY_RECHECK_S
+    _build(scheduler)
+    job = scheduler._lazy_recheck.future
+
+    if stop == "reset_store":
+        assert scheduler.reset_store()
+        handle.gate.set()
+    else:
+        # close() waits for the chunk in progress, so open the gate after it
+        # has started waiting.
+        opener = threading.Timer(0.2, handle.gate.set)
+        opener.start()
+        scheduler.close()
+        opener.join()
+    wait([job], timeout=10)
+
+    assert job.done()
+    assert sum(thread.startswith("umbp-lazy-recheck") for thread in handle.threads) == 1
