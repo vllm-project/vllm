@@ -501,7 +501,8 @@ fn api_error_to_status(error: ApiError) -> Status {
     match error {
         ApiError::InvalidRequest { .. }
         | ApiError::JsonParseError { .. }
-        | ApiError::InvalidQuery { .. } => Status::invalid_argument(message),
+        | ApiError::InvalidQuery { .. }
+        | ApiError::UnprocessableEntity { .. } => Status::invalid_argument(message),
         ApiError::ModelNotFound { .. } | ApiError::NotFound { .. } => Status::not_found(message),
         ApiError::Conflict { .. } => Status::failed_precondition(message),
         ApiError::ServiceUnavailable { .. } => Status::unavailable(message),
@@ -519,8 +520,8 @@ mod tests {
     use super::*;
 
     /// Render answers a chat error like the chat routes: media the request
-    /// got wrong is `INVALID_ARGUMENT`, a media host that timed out is this
-    /// side's trouble.
+    /// got wrong and a media URL that cannot be fetched are both
+    /// `INVALID_ARGUMENT`, a failure on this side is `INTERNAL`.
     #[test]
     fn chat_errors_map_to_status_like_the_chat_routes() {
         let errors = [
@@ -529,12 +530,22 @@ mod tests {
                 url: "https://example.com/a.png".to_string(),
                 budget: Duration::from_secs(5),
             }),
+            vllm_chat::Error::from(MediaConnectorError::DecodeIo(std::io::Error::other(
+                "broken pipe",
+            ))),
         ];
         let codes = errors
             .into_iter()
             .map(|error| chat_error_to_status(error).code())
             .collect::<Vec<_>>();
-        assert_eq!(codes, [tonic::Code::InvalidArgument, tonic::Code::Internal]);
+        assert_eq!(
+            codes,
+            [
+                tonic::Code::InvalidArgument,
+                tonic::Code::InvalidArgument,
+                tonic::Code::Internal
+            ]
+        );
     }
 
     #[test]
