@@ -596,6 +596,108 @@ def test_pooling(
     )
 
 
+DEBERTA_TALKING_HEAD = dict(talking_head=True, max_relative_positions=8)
+DEBERTA_V2_BUCKETED = dict(
+    share_att_key=True,
+    position_buckets=8,
+    conv_kernel_size=3,
+    norm_rel_ebd="layer_norm",
+)
+
+
+@pytest.mark.parametrize(
+    "model_type,modes,overrides,dtype",
+    [
+        ("deberta", "p2c|c2p", DEBERTA_TALKING_HEAD, torch.float32),
+        ("deberta-v2", None, {}, torch.float32),
+        ("deberta-v2", "c2p", {}, torch.float32),
+        ("deberta-v2", "p2c", {}, torch.float32),
+        *[
+            ("deberta-v2", "p2c|c2p", DEBERTA_V2_BUCKETED, dtype)
+            for dtype in (torch.float32, torch.float16, torch.bfloat16)
+        ],
+    ],
+    ids=lambda x: str(x) if isinstance(x, torch.dtype) else None,
+)
+@torch.inference_mode()
+def test_deberta_packed_encoder_matches_hf(
+    tmp_path, tp_init, model_type, modes, overrides, dtype
+):
+    """One packed HF encoder pass must match running each prompt in isolation."""
+    from tests.models.test_utils import raise_if_cuda_sync
+    from vllm.model_executor.model_loader.utils import (
+        initialize_model,
+        process_weights_after_loading,
+    )
+    from vllm.platforms import current_platform
+
+    device = torch.device(current_platform.device_type)
+    if dtype != torch.float32 and device.type != "cuda":
+        pytest.skip("CUDA precision case")
+    if dtype == torch.bfloat16 and not torch.cuda.is_bf16_supported():
+        pytest.skip("bfloat16 is not supported on this GPU")
+    torch.manual_seed(42)
+    hf = build_model(
+        model_type,
+        device="cpu",
+        max_position_embeddings=32,
+        position_biased_input=model_type == "deberta",
+        relative_attention=modes is not None,
+        pos_att_type=modes,
+        **overrides,
+    ).eval()
+    if model_type == "deberta":  # Do not test only zero-initialized Q/V biases.
+        for layer in hf.encoder.layer:
+            layer.attention.self.q_bias.normal_(std=0.2)
+            layer.attention.self.v_bias.normal_(std=0.2)
+    hf.config.save_pretrained(tmp_path)
+    hf.to(device=device, dtype=dtype)
+    model_config = ModelConfig(str(tmp_path), dtype=dtype)
+    with set_default_torch_dtype(dtype), device:
+        model = initialize_model(VllmConfig(model_config=model_config)).eval()
+    model.load_weights(hf.state_dict().items())
+    process_weights_after_loading(model, model_config, device)
+
+    encoder_shapes = []
+    model.model.encoder.register_forward_pre_hook(
+        lambda _, args: encoder_shapes.append(args[0].shape[:2])
+    )
+    atol = 1e-5 if device.type == "cpu" else 3e-2 if dtype == torch.bfloat16 else 3e-3
+    mixed = [32, 3, 3, 1]
+    for name, lengths in (
+        ("input_ids", mixed),
+        ("inputs_embeds", mixed),
+        ("input_ids", [3, 3]),
+    ):
+        n = sum(lengths)
+        positions = torch.cat([torch.arange(k, device=device) for k in [*lengths, 2]])
+        data = torch.randint(1, hf.config.vocab_size, positions.shape, device=device)
+        if name == "inputs_embeds":
+            data = hf.get_input_embeddings()(data)
+            data[0, 0] = -1  # Distinguish supplied embeddings from an ID lookup.
+        expected = torch.cat(
+            [
+                hf(**{name: row[None]}).last_hidden_state[0]
+                for row in data[:n].split(lengths)
+            ]
+        )
+        encoder_shapes.clear()
+        with (
+            raise_if_cuda_sync() if device.type == "cuda" else contextlib.nullcontext()
+        ):
+            actual = model(
+                data if name == "input_ids" else None,
+                positions,
+                inputs_embeds=data if name == "inputs_embeds" else None,
+                sequence_lengths_cpu=torch.tensor(lengths),
+            )
+        assert encoder_shapes == [(1, n)]
+        torch.testing.assert_close(actual[:n], expected, atol=atol, rtol=atol)
+        assert torch.count_nonzero(actual[n:]) == 0
+        if device.type == "cpu" and name == "input_ids":
+            torch.testing.assert_close(model(data[:n], positions[:n]), expected)
+
+
 VOCAB_SIZE = 64
 PER_LAYER_VOCAB_SIZE = 32
 NUM_POSITIONS = 16
@@ -887,8 +989,8 @@ def test_missing_encoders_are_skipped():
 NUM_LAYERS = 4
 
 
-def build_model(model_type: str, **overrides) -> nn.Module:
-    """A tiny HF model of `NUM_LAYERS` layers, built on the meta device."""
+def build_model(model_type: str, *, device: str = "meta", **overrides) -> nn.Module:
+    """A tiny HF model of `NUM_LAYERS` layers."""
     try:
         config = AutoConfig.for_model(
             model_type,
@@ -903,7 +1005,7 @@ def build_model(model_type: str, **overrides) -> nn.Module:
         )
     except ValueError:
         pytest.skip(f"The installed transformers has no {model_type!r} model")
-    with torch.device("meta"):
+    with torch.device(device):
         return AutoModel.from_config(config)
 
 

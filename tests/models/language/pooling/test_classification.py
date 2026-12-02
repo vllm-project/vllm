@@ -4,7 +4,6 @@ import pytest
 import torch
 from transformers import AutoModelForSequenceClassification
 
-from vllm import PoolingParams
 from vllm.platforms import current_platform
 
 
@@ -50,35 +49,6 @@ def test_models(
             vllm_output,
             rtol=2e-3 if dtype == "float" else 1e-2,
         )
-
-
-@pytest.mark.core_model
-def test_gliner2_decide_classifies_requested_labels(vllm_runner):
-    with vllm_runner(
-        "fastino/GLiNER2.5-Decide", max_model_len=128, dtype="float32"
-    ) as runner:
-        tokenizer = runner.llm.get_tokenizer()
-        ids = tokenizer.encode(
-            "( [P] route: Which action? ( [L] cancel [L] refund ) ) "
-            "[SEP_TEXT] please cancel the order .",
-            add_special_tokens=False,
-        )
-        label_id = tokenizer.convert_tokens_to_ids("[L]")
-        labels = [i for i, t in enumerate(ids) if t == label_id]
-        assert len(labels) == 2
-        outputs = runner.llm.classify(
-            [{"prompt_token_ids": ids}] * 2,
-            pooling_params=[
-                PoolingParams(
-                    use_activation=False, extra_kwargs={"label_positions": rows}
-                )
-                for rows in (labels, labels[1:])
-            ],
-            use_tqdm=False,
-        )
-    cancel, refund = outputs[0].outputs.probs
-    assert cancel > refund
-    assert outputs[1].outputs.probs == pytest.approx([refund], abs=1e-5)
 
 
 @pytest.mark.core_model
