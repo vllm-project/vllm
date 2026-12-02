@@ -435,6 +435,27 @@ def _skinny_gemm_max_weight_bytes() -> int:
     return _amd_l3_cache_bytes() or _SKINNY_GEMM_FALLBACK_WEIGHT_BYTES
 
 
+@functools.lru_cache(maxsize=1)
+def _skinny_guard_min_n() -> int:
+    """Smallest n the weight cap applies to, evaluated once.
+
+    2 (every n in 1 < n <= 5), as measured on MI355X, except on gfx942
+    (MI300X-class) with VLLM_SKINNY_GEMM_MAX_WEIGHT_BYTES unset: there
+    wvSplitK stays faster than the generic GEMM at n = 2..4 on weights far
+    past the memory-side cache (Gemma 4 31B's gate_up, 43008 x 5376 bf16,
+    462 MB: 111-128 us against 148 us; its lm_head, 262144 x 5376, 2.82 GB:
+    683-707 us against 719-727 us), and only n = 5 collapses (3x slower:
+    the n = 5 tile spills on wave64), so the cap applies from n = 5. An
+    explicit VLLM_SKINNY_GEMM_MAX_WEIGHT_BYTES keeps the cap at every n.
+    Tests that change the env var or the platform must call cache_clear().
+    """
+    from vllm.platforms.rocm import on_gfx942
+
+    if on_gfx942() and envs.VLLM_SKINNY_GEMM_MAX_WEIGHT_BYTES <= 0:
+        return 5
+    return 2
+
+
 def lmhead_skinny_guard_permits(weight: torch.Tensor, n: int) -> bool:
     """Should this weight still take the wvSplitK skinny path at n?
 
@@ -446,7 +467,7 @@ def lmhead_skinny_guard_permits(weight: torch.Tensor, n: int) -> bool:
     size, read from the hardware once at first use, 256 MiB on MI355X;
     see envs.py for what the cap controls and how to tune it) therefore
     skip the skinny path at 1 < n <= 5 and fall through to the generic
-    GEMM.
+    GEMM; on gfx942 only at n = 5 (see _skinny_guard_min_n).
 
     n == 1 always keeps wvSplitK: the n=1 kernel variant shows no
     pathology on large weights, and its fall-through would be a numerics
@@ -456,7 +477,7 @@ def lmhead_skinny_guard_permits(weight: torch.Tensor, n: int) -> bool:
     cap; otherwise returns False after emitting a census WARNING (once per
     (shape, n) per process) naming the redirected site.
     """
-    if n <= 1:
+    if n <= 1 or n < _skinny_guard_min_n():
         return True
     max_bytes = _skinny_gemm_max_weight_bytes()
     if weight.nbytes <= max_bytes:
