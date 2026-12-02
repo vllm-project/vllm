@@ -563,12 +563,15 @@ def _aiter_deferred_activation_key(
     its activation dtype from VLLM_ROCM_USE_AITER_MOE_SITUV2, and the
     DeepSeek-V4.1 a4w4 opt-in from VLLM_ROCM_USE_AITER_MOE_A4W4_DSV4. And only
     behind MoRI EPv1, the one all-to-all that quantizes to MXFP8 before its
-    dispatch: elsewhere the experts get BF16 and AITER picks the activation
-    dtype by token count (BF16 below AITER_BF16_FP8_MOE_BOUND), which forcing
-    MXFP8 would override. A user request for an activation the experts do not
-    compute with raises.
+    dispatch, so the experts receive MXFP8 rather than quantize it themselves.
+    Elsewhere they get BF16 and still compute with MXFP8 at every batch size,
+    as AITER_BF16_FP8_MOE_BOUND=0 is set for the interleaved weights.
+
+    A user request for an activation the experts do not compute with raises,
+    an explicit `null` (BF16) included.
     """
-    if activation_key is None:
+    user_requested = _user_moe_activation_override_is_set()
+    if activation_key is None and not user_requested:
         return None
 
     from vllm._aiter_ops import rocm_aiter_ops
@@ -587,10 +590,11 @@ def _aiter_deferred_activation_key(
             and rocm_aiter_ops.fused_moe_supports_quant_dtype_a()
         ):
             return kMxfp8Dynamic
-    if activation_key != computed_key and _user_moe_activation_override_is_set():
+    if activation_key != computed_key and user_requested:
+        requested = "null (BF16)" if activation_key is None else activation_key
         computed = "null (BF16)" if computed_key is None else computed_key
         raise ValueError(
-            f"quantization_config.moe.activation={activation_key} cannot run on "
+            f"quantization_config.moe.activation={requested} cannot run on "
             f"{Mxfp4MoeBackend.AITER_MXFP4_BF16.value} experts in this "
             f"configuration, which compute with activation={computed}."
         )

@@ -230,8 +230,6 @@ def _dsv41_flash_experts_quant_config(monkeypatch, moe_spec, a4w4=False, moe=Non
         pytest.param(
             {"activation": "mxfp8"}, current_platform.fp8_dtype(), id="user-mxfp8"
         ),
-        # An explicit null asks for unquantized activations, not the default.
-        pytest.param({"activation": None}, torch.bfloat16, id="user-null"),
     ],
 )
 def test_dsv41_flash_dispatch_dtype(
@@ -262,12 +260,11 @@ def test_dsv41_flash_dispatch_dtype(
         pytest.param({"activation": "mxfp8"}, id="user-mxfp8"),
     ],
 )
-def test_dsv41_flash_keeps_aiter_activation_choice_without_mori_epv1(
+def test_dsv41_flash_no_prequantized_input_without_mori_epv1(
     aiter_moe_env, monkeypatch, make_moe, moe_spec
 ):
-    """Without a MoRI EPv1 MXFP8 dispatch the experts get BF16, and AITER keeps
-    choosing their activation dtype by token count (BF16 for small batches)
-    rather than being forced to MXFP8."""
+    """Only a MoRI EPv1 dispatch hands the experts MXFP8; elsewhere they get
+    BF16 and quantize it themselves, so they are not told to expect MXFP8."""
     from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
         mxfp4_w4a16_extra_kwargs,
     )
@@ -310,6 +307,9 @@ def test_dsv41_flash_a4w4_dispatch_stays_bf16(aiter_moe_env, monkeypatch, moe_sp
         pytest.param({"activation": "mxfp4"}, False, id="interleaved-mxfp4"),
         # The a4w4 opt-in computes with MXFP4, not MXFP8.
         pytest.param({"activation": "mxfp8"}, True, id="a4w4-mxfp8"),
+        # Neither computes with BF16, so an explicit null cannot be honored.
+        pytest.param({"activation": None}, False, id="interleaved-null"),
+        pytest.param({"activation": None}, True, id="a4w4-null"),
     ],
 )
 def test_dsv41_flash_rejects_unrunnable_user_activation(
