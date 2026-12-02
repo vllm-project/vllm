@@ -11,15 +11,18 @@ import torch
 pytestmark = pytest.mark.cpu_test
 
 
-@pytest.fixture(params=["nixl_ep", "deepep_ll"])
+@pytest.fixture(params=["nixl_ep", "deepep_ll", "mooncake_ep"])
 def prepare_finalize_module(request, monkeypatch):
     # Only the external transport is mocked; construct the real vLLM adapter.
     from vllm.utils.import_utils import has_deep_ep, has_nixl_ep
 
     backend = request.param
-    transport_name, has_transport = (
-        ("nixl_ep", has_nixl_ep) if backend == "nixl_ep" else ("deep_ep", has_deep_ep)
-    )
+    transport_name, has_transport = {
+        "nixl_ep": ("nixl_ep", has_nixl_ep),
+        "deepep_ll": ("deep_ep", has_deep_ep),
+        # The Mooncake adapter does not import its transport module.
+        "mooncake_ep": ("mooncake", lambda: True),
+    }[backend]
     name = f"vllm.model_executor.layers.fused_moe.prepare_finalize.{backend}"
     if name in sys.modules or has_transport():
         yield importlib.import_module(name)
@@ -66,13 +69,12 @@ def test_routing_preserves_padding(prepare_finalize_module, ids, expected, round
 
     transport = _RecordingTransport()
     mapping = torch.tensor([0, 2, 4, 6, 1, 3, 5, 7]) if round_robin else None
-    if prepare_finalize_module.__name__.endswith(".nixl_ep"):
-        adapter_type = prepare_finalize_module.NixlEPPrepareAndFinalize
-        backend_args = {"expert_capacity": 8}
-    else:
-        adapter_type = prepare_finalize_module.DeepEPLLPrepareAndFinalize
-        backend_args = {}
-    adapter = adapter_type(
+    adapter_name, backend_args = {
+        "nixl_ep": ("NixlEPPrepareAndFinalize", {"expert_capacity": 8}),
+        "deepep_ll": ("DeepEPLLPrepareAndFinalize", {}),
+        "mooncake_ep": ("MooncakeEPPrepareAndFinalize", {"expert_capacity": 8}),
+    }[prepare_finalize_module.__name__.rsplit(".", 1)[1]]
+    adapter = getattr(prepare_finalize_module, adapter_name)(
         buffer=transport,
         max_tokens_per_rank=2,
         num_dispatchers=4,
