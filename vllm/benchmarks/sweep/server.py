@@ -5,7 +5,7 @@ import os
 import signal
 import subprocess
 import time
-from argparse import ArgumentError, ArgumentParser
+from argparse import ArgumentError, ArgumentParser, BooleanOptionalAction
 from pathlib import Path
 from types import TracebackType
 from typing import BinaryIO, Self
@@ -15,6 +15,7 @@ import requests
 
 from vllm import envs
 from vllm.benchmarks.lib.utils import parse_request_headers
+from vllm.utils.argparse_utils import FlexibleArgumentParser
 from vllm.utils.network_utils import join_host_port
 
 
@@ -84,7 +85,15 @@ class ServerProcess:
                 for arg in server_cmd
             )
         ):
-            server_cmd = [*server_cmd, "--enable-cache-reset"]
+            parser = FlexibleArgumentParser(add_help=False, exit_on_error=False)
+            parser.add_argument("--config")
+            parser.add_argument("--enable-cache-reset", action=BooleanOptionalAction)
+            args, _ = parser.parse_known_args(server_cmd)
+            if args.config:
+                config_args = parser.load_config_file(args.config)
+                args, _ = parser.parse_known_args([*config_args, *server_cmd])
+            if args.enable_cache_reset is None:
+                server_cmd = [*server_cmd, "--enable-cache-reset"]
 
         # Create new process for clean termination
         self.launch_time = time.monotonic()
@@ -207,7 +216,6 @@ class ServerProcess:
                 args, _ = parser.parse_known_args(bench_cmd[3:])
             else:
                 from vllm.benchmarks.serve import add_cli_args
-                from vllm.utils.argparse_utils import FlexibleArgumentParser
 
                 # Resolve abbreviations against the complete Python option set.
                 python_parser = FlexibleArgumentParser(exit_on_error=False)

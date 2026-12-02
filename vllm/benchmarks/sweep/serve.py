@@ -75,6 +75,17 @@ def _update_run_data(
     return run_data
 
 
+def _is_valid_run(
+    run_data: object,
+    validate_result: Callable[[dict[str, object]], bool] | None,
+) -> bool:
+    return (
+        isinstance(run_data, dict)
+        and run_data.get("completed") != 0
+        and (validate_result is None or validate_result(run_data))
+    )
+
+
 def _load_completed_run(
     output_path: Path,
     serve_overrides: ParameterSweepItem,
@@ -88,9 +99,7 @@ def _load_completed_run(
             return None
         with output_path.open("rb") as f:
             run_data = json.load(f)
-        if not isinstance(run_data, dict):
-            return None
-        if validate_result is not None and not validate_result(run_data):
+        if not _is_valid_run(run_data, validate_result):
             return None
     except (OSError, ValueError):
         return None
@@ -177,7 +186,7 @@ def run_benchmark(
         pending_path = Path(result_dir) / output_path.name
         with pending_path.open("rb") as f:
             run_data = json.load(f)
-        if validate_result is not None and not validate_result(run_data):
+        if not _is_valid_run(run_data, validate_result):
             raise ValueError(f"Invalid benchmark metrics at {output_path}")
         run_data = _update_run_data(
             run_data, serve_overrides, bench_overrides, run_number
