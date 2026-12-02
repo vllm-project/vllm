@@ -33,6 +33,9 @@ class StoreJobSink(Protocol):
     it.
     """
 
+    # The engine step this sink belongs to.
+    current_step: int
+
     def prepare_store(
         self, keys: Collection[OffloadKey], req_context: ReqContext
     ) -> PrepareStoreOutput | None:
@@ -52,8 +55,23 @@ class StoreJobSink(Protocol):
         *,
         fenced_block_ids: list[int] | None = None,
         deferred_fence_block_ids: list[int] | None = None,
+        record_step: int | None,
     ) -> None:
-        """Make a store job, and let the scheduler track it."""
+        """Make a store job, and let the scheduler track it.
+
+        Args:
+            req_id: the request whose data the job copies, or None.
+            keys: the offload keys of the chunks the job copies.
+            src_spec: the GPU source of the copy.
+            dst_spec: the offloaded destination of the copy.
+            fenced_block_ids: source blocks watched from the job's creation.
+            deferred_fence_block_ids: source blocks watched after the request
+                finishes.
+            record_step: the scheduler step that wrote the copied data, or
+                `None` when the data was written outside this engine (a
+                completed load). Required: a guess here changes a fence.
+
+        """
         ...
 
 

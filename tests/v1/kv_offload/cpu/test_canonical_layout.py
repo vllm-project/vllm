@@ -104,7 +104,7 @@ def _transfer(handler, kv_caches, num_blocks: int) -> None:
     )
     cpu_spec = CPULoadStoreSpec(block_ids)
     device_ptrs = resolve_device_pointers(gpu_spec, kv_caches)
-    assert handler.transfer_async(0, device_ptrs, cpu_spec)
+    assert handler.transfer_async(0, device_ptrs, cpu_spec, wait_for_compute=True)
     deadline = time.time() + 30
     while time.time() < deadline:
         if handler.get_finished():

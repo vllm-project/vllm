@@ -780,9 +780,19 @@ class OffloadingWorker(ABC):
 
     @abstractmethod
     def submit_store(
-        self, job_id: int, device_ptrs: DevicePointers, dst_spec: LoadStoreSpec
+        self,
+        job_id: int,
+        device_ptrs: DevicePointers,
+        dst_spec: LoadStoreSpec,
+        *,
+        wait_for_compute: bool = True,
     ) -> bool:
-        """Async device -> offloaded medium."""
+        """Async device -> offloaded medium.
+
+        `wait_for_compute` says whether the copy must wait for the compute
+        stream's current position. `False` means the data is already valid,
+        so the copy needs no order against the compute stream.
+        """
 
     @abstractmethod
     def submit_load(

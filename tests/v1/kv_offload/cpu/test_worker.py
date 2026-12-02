@@ -311,7 +311,7 @@ def _submit(handler, job_id: int) -> bool:
         block_indices=(0,),
     )
     cpu_spec = CPULoadStoreSpec(block_ids=[0])
-    return handler.transfer_async(job_id, device_ptrs, cpu_spec)
+    return handler.transfer_async(job_id, device_ptrs, cpu_spec, wait_for_compute=True)
 
 
 def test_submit_failure_is_not_reported_until_stream_drains() -> None:

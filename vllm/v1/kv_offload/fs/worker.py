@@ -75,10 +75,11 @@ class FSOffloadingWorker(OffloadingWorker):
         Args:
             file_ops: list of (file_path, ops) pairs.
             is_store: True for device->file, False for file->device.
-            ready_event: device data is not valid until this event
-                completes. Honor it with ready_event.synchronize() on an
-                I/O thread, or stream.wait_event(ready_event) on a
-                backend stream. Never wait on it on the calling thread.
+            ready_event: device data is not valid until the compute stream
+                reaches the point this event was recorded at. Honor it with
+                ready_event.synchronize() on an I/O thread, or
+                stream.wait_event(ready_event) on a backend stream. Never
+                wait on it on the calling thread.
 
         Returns:
             IOCompletions whose completion signals the I/O is done.
@@ -92,11 +93,16 @@ class FSOffloadingWorker(OffloadingWorker):
         """Release backend resources (e.g. cuFileDriverClose)."""
 
     def submit_store(
-        self, job_id: int, device_ptrs: DevicePointers, dst_spec: LoadStoreSpec
+        self,
+        job_id: int,
+        device_ptrs: DevicePointers,
+        dst_spec: LoadStoreSpec,
+        *,
+        wait_for_compute: bool = True,
     ) -> bool:
         assert isinstance(dst_spec, FSLoadStoreSpec)
         completions, num_bytes = self._submit_io(
-            device_ptrs, dst_spec.keys, is_store=True
+            device_ptrs, dst_spec.keys, is_store=True, wait_for_compute=wait_for_compute
         )
         self._transfers[job_id] = _Transfer(
             job_id=job_id,
@@ -115,7 +121,7 @@ class FSOffloadingWorker(OffloadingWorker):
     ) -> bool:
         assert isinstance(src_spec, FSLoadStoreSpec)
         completions, num_bytes = self._submit_io(
-            device_ptrs, src_spec.keys, is_store=False
+            device_ptrs, src_spec.keys, is_store=False, wait_for_compute=True
         )
         self._transfers[job_id] = _Transfer(
             job_id=job_id,
@@ -175,6 +181,7 @@ class FSOffloadingWorker(OffloadingWorker):
         device_ptrs: DevicePointers,
         keys: list[OffloadKey],
         is_store: bool,
+        wait_for_compute: bool,
     ) -> tuple[list[IOCompletion], int]:
         """Build per-file ops from device pointers and delegate to submit_io."""
         file_ops: list[tuple[str, list[FileOp]]] = []
@@ -215,7 +222,16 @@ class FSOffloadingWorker(OffloadingWorker):
 
         assert key_idx == len(keys)
         ready_event = torch.Event()
-        ready_event.record()
+        if wait_for_compute:
+            # The compute stream may still write the data: always under
+            # `blocking`, and under `lag` within the lag. The I/O threads
+            # synchronize on an event before they touch device memory, so
+            # record one here on the calling stream.
+            ready_event.record()
+        # Else the data is already valid: an event that was never recorded was
+        # never created either (c10 creates the CUDA event on first record),
+        # so query() reports True and synchronize() is a no-op, and the I/O
+        # threads proceed without waiting.
         completions = self.submit_io(file_ops, is_store, ready_event)
         return completions, total_bytes
 

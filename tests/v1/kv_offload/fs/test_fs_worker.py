@@ -5,9 +5,11 @@
 from unittest.mock import MagicMock
 
 import numpy as np
+import pytest
 
 from vllm.v1.kv_offload.base import DevicePointers, make_offload_key
 from vllm.v1.kv_offload.file_mapper import FileMapper
+from vllm.v1.kv_offload.fs.common import FSLoadStoreSpec
 from vllm.v1.kv_offload.fs.worker import FileOp, FSOffloadingWorker
 
 
@@ -81,7 +83,9 @@ def test_offset_within_single_file(monkeypatch):
     )
     keys = _keys(1)
 
-    completions, total_bytes = worker._submit_io(device_ptrs, keys, is_store=True)
+    completions, total_bytes = worker._submit_io(
+        device_ptrs, keys, is_store=True, wait_for_compute=True
+    )
     for c in completions:
         c.result()
 
@@ -110,7 +114,9 @@ def test_offset_spanning_two_files(monkeypatch):
     )
     keys = _keys(2)
 
-    completions, total_bytes = worker._submit_io(device_ptrs, keys, is_store=True)
+    completions, total_bytes = worker._submit_io(
+        device_ptrs, keys, is_store=True, wait_for_compute=True
+    )
     for c in completions:
         c.result()
 
@@ -126,3 +132,39 @@ def test_offset_spanning_two_files(monkeypatch):
     assert len(ops1) == 2
     assert ops1[0].file_offset == 0 * block_size
     assert ops1[1].file_offset == 1 * block_size
+
+
+@pytest.mark.parametrize("wait_for_compute", [True, False])
+def test_submit_store_and_load_pass_the_wait_flag(monkeypatch, wait_for_compute):
+    """Both public entry points reach submit_io; a load always waits."""
+    import torch
+
+    recorded_events = []
+
+    def _event():
+        event = MagicMock()
+        event.record = MagicMock()
+        recorded_events.append(event)
+        return event
+
+    monkeypatch.setattr(torch, "Event", _event)
+
+    worker = RecordingFSWorker(blocks_per_file=3)
+    device_ptrs = _make_device_ptrs(
+        n_blocks=1, n_data_refs=1, block_size=64, block_indices=(0,)
+    )
+    spec = FSLoadStoreSpec(_keys(1))
+
+    assert worker.submit_store(1, device_ptrs, spec, wait_for_compute=wait_for_compute)
+    assert worker.submit_load(2, spec, device_ptrs)
+
+    assert len(worker.recorded) == 2
+    assert len(recorded_events) == 2
+    if wait_for_compute:
+        recorded_events[0].record.assert_called_once()
+    else:
+        # A copy that needs no order hands the I/O threads an event that was
+        # never recorded, which reads as complete.
+        recorded_events[0].record.assert_not_called()
+    # A load orders its device writes after pending compute writes.
+    recorded_events[1].record.assert_called_once()

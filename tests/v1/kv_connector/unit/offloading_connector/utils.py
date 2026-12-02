@@ -170,6 +170,10 @@ class MockOffloadingWorker(OffloadingWorker):
         self._failing_jobs: set[int] = set()
         self.completed_jobs: list[int] = []
         self.flushed_jobs: set[int] = set()
+        # Jobs whose copies were submitted with the host blocked.
+        self.waited_jobs: set[int] = set()
+        # job_id -> whether the copy had to wait for the compute stream.
+        self.store_wait_flags: dict[int, bool] = {}
 
     def get_finished(self) -> list[TransferResult]:
         finished = self.completed_transfers
@@ -177,11 +181,17 @@ class MockOffloadingWorker(OffloadingWorker):
         return finished
 
     def submit_store(
-        self, job_id: int, device_ptrs: DevicePointers, dst_spec: LoadStoreSpec
+        self,
+        job_id: int,
+        device_ptrs: DevicePointers,
+        dst_spec: LoadStoreSpec,
+        *,
+        wait_for_compute: bool = True,
     ) -> bool:
         gpu_spec = self._gpu_spec_map.pop(id(device_ptrs))
         self.transfer_specs[job_id] = (gpu_spec, dst_spec)
         self.waiting_jobs.add(job_id)
+        self.store_wait_flags[job_id] = wait_for_compute
         return True
 
     def submit_load(
@@ -212,12 +222,14 @@ class MockOffloadingWorker(OffloadingWorker):
                 self.completed_transfers.append(result)
 
     def wait(self, job_ids: set[int]) -> None:
+        self.waited_jobs |= job_ids
         self.flushed_jobs |= job_ids
         self.complete_jobs(job_ids)
 
     def make_compute_wait(self, job_ids: set[int]) -> None:
         self.flushed_jobs |= job_ids
         self.complete_jobs(job_ids)
+
 
 
 def record_transfers(manager: MagicMock, context: StepEndContext) -> StepResult:

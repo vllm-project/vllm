@@ -125,6 +125,7 @@ class OnHandoffStoreHandler(StoreTriggerHandler):
                     ),
                     store_output.store_spec,
                     fenced_block_ids=[block_id],
+                    record_step=sink.current_step,
                 )
                 self._events_tracker.record_store(
                     req,
@@ -240,4 +241,5 @@ class OnHandoffStoreHandler(StoreTriggerHandler):
                 ),
                 store_output.store_spec,
                 fenced_block_ids=source_blocks,
+                record_step=sink.current_step,
             )
