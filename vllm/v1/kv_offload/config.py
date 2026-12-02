@@ -160,3 +160,5 @@ class OffloadingConfig:
     canonical_kv_replicas: int = 1
     # Capacity in offloaded blocks to use when cpu_bytes_to_use is unset.
     default_num_blocks: int | None = None
+    # Persisted format identity for a certified hybrid with shared Mamba2 B/C.
+    mamba2_format: str | None = None

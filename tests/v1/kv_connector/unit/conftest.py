@@ -5,6 +5,16 @@ import pytest
 from vllm.platforms import current_platform
 
 
+@pytest.fixture
+def ds_conv_layout(monkeypatch):
+    from vllm.model_executor.layers.mamba.mamba_utils import get_conv_state_layout
+
+    monkeypatch.setenv("VLLM_SSM_CONV_STATE_LAYOUT", "DS")
+    get_conv_state_layout.cache_clear()
+    yield
+    get_conv_state_layout.cache_clear()
+
+
 @pytest.fixture(autouse=True)
 def _mock_cpu_backend_block_sizes(monkeypatch):
     """Mock the CPU attention backend's kernel block-size declaration.

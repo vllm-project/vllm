@@ -7,17 +7,20 @@ import msgspec
 import msgspec.msgpack
 import prometheus_client
 import pytest
+import torch
 import zmq
 from tqdm import tqdm
 from transformers import Qwen3MoeConfig
 
+from tests.utils import multi_gpu_test
 from vllm import LLM, SamplingParams, TokensPrompt
-from vllm.config import KVEventsConfig, KVTransferConfig
+from vllm.config import KVEventsConfig, KVTransferConfig, VllmConfig
 from vllm.distributed.kv_events import BlockStored, KVEventBatch
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
     OffloadingConnectorWorker,
 )
 from vllm.platforms import current_platform
+from vllm.v1.core.kv_cache_utils import get_block_hash, get_group_id
 from vllm.v1.kv_offload.cpu.common import CPUOffloadingMetrics
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 from vllm.v1.kv_offload.tiering.manager import TieringOffloadingManager
@@ -1069,6 +1072,153 @@ def _poll_until(condition, timeout_s: float, what: str) -> None:
 def _num_fs_tier_files(root_dir) -> int:
     """Chunks the fs tier has finished writing."""
     return sum(1 for _ in root_dir.rglob("*.bin"))
+
+
+class _MambaBCInspector:
+    """Worker extension to poison and read live Mamba2 B/C conv-state bytes."""
+
+    vllm_config: VllmConfig
+
+    def poison_mamba_conv(self) -> None:
+        from vllm.config import get_layers_from_vllm_config
+        from vllm.model_executor.layers.mamba.abstract import MambaBase
+
+        for layer in get_layers_from_vllm_config(self.vllm_config, MambaBase).values():
+            layer.kv_cache[0][1:].view(torch.uint8).fill_(0x5A)
+        torch.accelerator.synchronize()
+
+    def read_mamba_bc(
+        self, blocks_by_hash: dict[bytes, int]
+    ) -> dict[bytes, dict[str, tuple[bytes, bytes]]]:
+        from vllm.config import get_layers_from_vllm_config
+        from vllm.model_executor.layers.mamba.abstract import MambaBase
+
+        hf = self.vllm_config.model_config.hf_text_config
+        tp = self.vllm_config.parallel_config.tensor_parallel_size
+        x_dim = hf.mamba_d_ssm // tp
+        state_dim = hf.mamba_d_state
+        layers = sorted(
+            get_layers_from_vllm_config(self.vllm_config, MambaBase).items()
+        )
+        torch.accelerator.synchronize()
+        out: dict[bytes, dict[str, tuple[bytes, bytes]]] = {}
+        for block_hash, block_id in blocks_by_hash.items():
+            per_layer: dict[str, tuple[bytes, bytes]] = {}
+            for name, layer in layers:
+                conv = layer.kv_cache[0][block_id]
+                _, b, c = conv.split((x_dim, state_dim, state_dim), dim=0)
+                per_layer[name] = (
+                    b.contiguous().view(torch.uint8).cpu().numpy().tobytes(),
+                    c.contiguous().view(torch.uint8).cpu().numpy().tobytes(),
+                )
+            out[block_hash] = per_layer
+        return out
+
+
+def _cached_mamba_blocks(llm: LLM) -> dict[bytes, int]:
+    from vllm.v1.core.sched.scheduler import Scheduler
+    from vllm.v1.engine.core_client import InprocClient
+
+    client = llm.llm_engine.engine_core
+    assert isinstance(client, InprocClient)
+    scheduler = client.engine_core.scheduler
+    assert isinstance(scheduler, Scheduler)
+    pool = scheduler.kv_cache_manager.block_pool
+    return {
+        get_block_hash(block.block_hash): block.block_id
+        for block in pool.blocks
+        if block.block_hash is not None and get_group_id(block.block_hash) == 1
+    }
+
+
+@multi_gpu_test(num_gpus=2)
+@pytest.mark.parametrize("producer_tp", [1, 2])
+def test_mamba2_canonical_fs_cross_tp(
+    tmp_path, monkeypatch, ds_conv_layout, producer_tp
+):
+    """A fresh consumer must read the other topology's recurrent checkpoint."""
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+    monkeypatch.setenv("VLLM_KV_CACHE_LAYOUT", "LBNHC")
+    block_size = 2048
+    prefix = [200 + i % 701 for i in range(2 * block_size)]
+    producer_bc: dict[bytes, dict[str, tuple[bytes, bytes]]] | None = None
+    for tp in (producer_tp, 3 - producer_tp):
+        writing = tp == producer_tp
+        llm = LLM(
+            model="tiiuae/Falcon-H1-0.5B-Base",
+            revision="59fb76e8c5d3fc7441b062be638e1ba0afd5c687",
+            dtype="bfloat16",
+            tensor_parallel_size=tp,
+            distributed_executor_backend="mp",
+            enforce_eager=True,
+            async_scheduling=False,
+            enable_prefix_caching=True,
+            max_model_len=6144,
+            max_num_batched_tokens=block_size,
+            max_num_seqs=1,
+            block_size=block_size,
+            num_gpu_blocks_override=16,
+            disable_log_stats=False,
+            gpu_memory_utilization=0.18,
+            mamba_cache_dtype="bfloat16",
+            mamba_ssm_cache_dtype="float32",
+            attention_config={"backend": "TRITON_ATTN"},
+            worker_extension_cls=f"{__name__}._MambaBCInspector",
+            kv_transfer_config=KVTransferConfig(
+                kv_connector="OffloadingConnector",
+                kv_role="kv_both",
+                kv_connector_extra_config={
+                    "spec_name": "TieringOffloadingSpec",
+                    "canonical_layout": True,
+                    "cpu_bytes_to_use": 512 << 20,
+                    "access_mode": "write" if writing else "read",
+                    "secondary_tiers": [{"type": "fs", "root_dir": str(tmp_path)}],
+                },
+            ),
+        )
+        try:
+            if not writing:
+                llm.collective_rpc("poison_mamba_conv")
+            result = llm.generate(
+                [TokensPrompt(prompt_token_ids=prefix + [7])],
+                SamplingParams(temperature=0, max_tokens=1),
+                use_tqdm=False,
+            )[0]
+            mamba_blocks = _cached_mamba_blocks(llm)
+            assert mamba_blocks
+            per_rank_bc = llm.collective_rpc("read_mamba_bc", args=(mamba_blocks,))
+            assert len(per_rank_bc) == tp
+            if writing:
+                assert result.num_cached_tokens == 0
+                producer_bc = per_rank_bc[0]
+                assert any(
+                    any(b) and any(c)
+                    for layers in producer_bc.values()
+                    for b, c in layers.values()
+                )
+
+                def stored(engine=llm.llm_engine):
+                    engine.step()
+                    return _num_fs_tier_files(tmp_path) >= 3
+
+                _poll_until(
+                    stored, timeout_s=60, what="attention and Mamba2 file stores"
+                )
+            else:
+                assert result.num_cached_tokens == len(prefix)
+                llm.llm_engine.do_log_stats()
+                assert any(
+                    isinstance(m, Counter)
+                    and m.name == "vllm:kv_offload_tiering_read_bytes"
+                    and m.value > 0
+                    for m in llm.get_metrics()
+                )
+                assert producer_bc is not None
+                for rank_bc in per_rank_bc:
+                    assert rank_bc == producer_bc
+        finally:
+            llm.llm_engine.engine_core.shutdown()
 
 
 def test_tiering_cache_reset_resumes_promotions_on_idle_engine(
