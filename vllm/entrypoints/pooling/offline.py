@@ -22,6 +22,7 @@ from vllm.renderers.chat_utils import (
     ChatTemplateContentFormatOption,
 )
 from vllm.tasks import SCORE_TYPE_MAP, PoolingTask, SupportedTask
+from vllm.v1.engine.core_client import InprocClient
 
 from .base.io_processor import PoolingIOProcessor
 from .factories import init_pooling_io_processors
@@ -444,11 +445,14 @@ class PoolingOfflineMixin(OfflineInferenceMixin):
         outputs: list[PoolingRequestOutput] = []
         added_request_ids: set[str] = set()
 
-        if (self.model_config.renderer_num_workers or 1) > 1:
+        if (self.model_config.renderer_num_workers or 1) > 1 or isinstance(
+            self.llm_engine.engine_core, InprocClient
+        ):
             it = self._executor.map(io_processor.render, request_factory())
         else:
-            # One pool thread adds no render parallelism and, for short
-            # inputs, only competes with this thread for the GIL.
+            # With the engine in another process, one pool thread adds no render
+            # parallelism; for short inputs it only competes with this thread
+            # for the GIL.
             it = (io_processor.render(params) for params in request_factory())
 
         try:
