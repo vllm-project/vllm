@@ -11,7 +11,7 @@ from vllm.platforms import current_platform
 
 pytestmark = pytest.mark.skipif(
     not current_platform.is_cuda()
-    or not current_platform.is_device_capability_family(100),
+    or not any(current_platform.is_device_capability(cap) for cap in (100, 103)),
     reason="The CuTe-DSL MXFP8 experts need SM10x",
 )
 

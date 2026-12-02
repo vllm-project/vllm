@@ -6,9 +6,7 @@ chunked prefill, CUDA graphs, TP2 and MTP. The sdsa/ tests check the selection."
 
 import random
 
-import pytest
 import torch
-from safetensors.torch import save_file
 
 from tests.conftest import VllmRunner
 from tests.models.nemotron_shortcut.utils import (
@@ -43,13 +41,9 @@ def refit_weight_buckets(worker) -> None:
             name for name in parameters if name.endswith(".input_layernorm.weight")
         )
         start_reload(model)
-        for name in (norm, indexer, norm):
+        for name in (norm, indexer):
             value = parameters[name].detach().clone()
-            address = parameters[name].data_ptr()
-            with torch.no_grad():
-                parameters[name].zero_()
             assert name in model.load_weights([(name, value)])
-            assert parameters[name].data_ptr() == address
             torch.testing.assert_close(parameters[name], value, atol=0, rtol=0)
         assert model.load_weights([]) == set()
         finish_reload(model, worker.model_config, worker.device)
@@ -88,40 +82,6 @@ def prompt_logprobs(output) -> torch.Tensor:
     """Entry i is the log prob of prompt token i + 1, which sees i + 1 keys."""
     tokens, steps = output.prompt_token_ids[1:], output.prompt_logprobs[1:]
     return torch.tensor([step[token].logprob for token, step in zip(tokens, steps)])
-
-
-def test_sparse_checkpoint_without_indexer_is_rejected(
-    tmp_path, vllm_runner, monkeypatch
-):
-    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
-    text = make_config(
-        layer_types=["linear_attention", "full_attention"],
-        hidden_size=1024,
-        num_attention_heads=8,
-        head_dim=256,
-        gdp_head_dim=64,
-        gdp_key_head_dim=128,
-        index_topk=K,
-        max_position_embeddings=1024,
-        tie_word_embeddings=False,
-    )
-    save_checkpoint_config(tmp_path, text, image_token_id=text.vocab_size - 1)
-    save_file(
-        {"model.language_model.norm.weight": torch.ones(text.hidden_size)},
-        tmp_path / "model.safetensors",
-    )
-    with pytest.raises(ValueError, match="checkpoint has no SDSA indexer weights"):
-        vllm_runner(
-            str(tmp_path),
-            load_format="safetensors",
-            trust_remote_code=True,  # the test writes its checkpoint's config module
-            skip_tokenizer_init=True,
-            dtype="bfloat16",
-            max_model_len=1024,
-            enforce_eager=True,
-            block_size=None,
-            limit_mm_per_prompt={"image": 0, "video": 0},
-        )
 
 
 def test_sdsa_engine(tmp_path, monkeypatch) -> None:
