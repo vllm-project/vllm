@@ -82,6 +82,28 @@ class SPProjectionHook(ABC):
     ) -> tuple[tuple[Any, ...], dict[str, Any]] | None:
         pass
 
+    @abstractmethod
+    def post(
+        self,
+        layer: LinearBase,
+        context: SPExecutionContext,
+        output: Any,
+    ) -> Any:
+        pass
+
+
+class TPOnlyHook(SPProjectionHook):
+    """Keep regular TP communication regardless of SP availability."""
+
+    def pre(
+        self,
+        layer: LinearBase,
+        context: SPExecutionContext,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> tuple[tuple[Any, ...], dict[str, Any]] | None:
+        return args, kwargs
+
     def post(
         self,
         layer: LinearBase,
@@ -99,20 +121,7 @@ class SPProjectionHook(ABC):
         return output
 
 
-class TPOnlyHook(SPProjectionHook):
-    """Keep regular TP communication regardless of SP availability."""
-
-    def pre(
-        self,
-        layer: LinearBase,
-        context: SPExecutionContext,
-        args: tuple[Any, ...],
-        kwargs: dict[str, Any],
-    ) -> tuple[tuple[Any, ...], dict[str, Any]] | None:
-        return args, kwargs
-
-
-class PlainSPHook(SPProjectionHook):
+class PlainSPHook(TPOnlyHook):
     """Run regular SP collectives when active, otherwise regular TP."""
 
     requires_unquantized_input = True
