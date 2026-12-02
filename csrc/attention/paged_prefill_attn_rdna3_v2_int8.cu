@@ -17,6 +17,7 @@
 //   v_scale_cache (fp32): [num_blocks, block_size, num_kv_heads]
 
 #include <cstdint>
+#include <map>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
@@ -1383,16 +1384,20 @@ template void launch_paged_prefill_attn_v2_int8<bf16_t, 128>(
 // page fault, and triton_attn.py already states the rule: allocate ONCE and
 // never reassign.
 //
-// So: one buffer per device, grown only by allocating a new one, and every
-// buffer ever handed out is kept alive forever. Growth is geometric, so this
-// settles after a couple of steps, and a graph captured against an older
-// buffer stays valid for as long as it can be replayed.
+// So: one buffer per device and stream, grown only by allocating a new one,
+// and every buffer ever handed out is kept alive forever. Growth is
+// geometric, so this settles after a couple of steps, and a graph captured
+// against an older buffer stays valid for as long as it can be replayed.
 static float* prefill_int8_workspace(int64_t need,
                                      const at::TensorOptions& opts) {
   static std::mutex mtx;
-  static std::unordered_map<int, std::vector<at::Tensor>> kept;
+  // One per stream: a prefill on another stream (the prefill lane) may run
+  // concurrently and must not share the partials.
+  static std::map<std::pair<int, hipStream_t>, std::vector<at::Tensor>> kept;
   std::lock_guard<std::mutex> lock(mtx);
-  std::vector<at::Tensor>& bufs = kept[opts.device().index()];
+  const int dev = opts.device().index();
+  std::vector<at::Tensor>& bufs =
+      kept[{dev, at::cuda::getCurrentCUDAStream(dev).stream()}];
   if (bufs.empty() || bufs.back().numel() < need) {
     int64_t n = 8 << 20;  // 32 MiB floor: covers every shape seen in serving
     while (n < need) n *= 2;

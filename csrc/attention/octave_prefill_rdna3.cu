@@ -21,6 +21,7 @@
 // merged with the phase-1 partials; writes the output.
 
 #include <cstdint>
+#include <map>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
@@ -698,11 +699,15 @@ __global__ void __launch_bounds__(D)
 
 // Partials of phase 1, kept alive for the process: a graph that captured a
 // pointer must keep finding it valid. Grows geometrically, so it settles.
+// One per stream: a prefill on another stream (the prefill lane) may run
+// concurrently and must not share the partials.
 float* workspace(int64_t need, const at::TensorOptions& opts) {
   static std::mutex mtx;
-  static std::unordered_map<int, std::vector<at::Tensor>> kept;
+  static std::map<std::pair<int, hipStream_t>, std::vector<at::Tensor>> kept;
   std::lock_guard<std::mutex> lock(mtx);
-  std::vector<at::Tensor>& bufs = kept[opts.device().index()];
+  const int dev = opts.device().index();
+  std::vector<at::Tensor>& bufs =
+      kept[{dev, at::cuda::getCurrentCUDAStream(dev).stream()}];
   if (bufs.empty() || bufs.back().numel() < need) {
     int64_t n = 8 << 20;
     while (n < need) n *= 2;
