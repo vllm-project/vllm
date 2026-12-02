@@ -941,6 +941,7 @@ def cpu_attn_get_scheduler_metadata(
     enable_kv_split: bool,
     dynamic_causal: torch.Tensor | None = None,
     kv_cache_dtype: str = "auto",
+    fixed_kv_splits: bool = False,
 ) -> torch.Tensor:
     scheduler_metadata = torch.ops._C.get_scheduler_metadata(
         num_reqs,
@@ -956,6 +957,7 @@ def cpu_attn_get_scheduler_metadata(
         enable_kv_split,
         dynamic_causal,
         kv_cache_dtype,
+        fixed_kv_splits,
     )
     return scheduler_metadata
 

@@ -271,6 +271,7 @@ class CPUAttentionMetadataBuilder(AttentionMetadataBuilder[CPUAttentionMetadata]
             sliding_window_size=self.window_size,
             isa=self.isa,
             enable_kv_split=envs.VLLM_CPU_ATTN_SPLIT_KV,
+            fixed_kv_splits=envs.VLLM_CPU_ATTN_FIXED_KV_SPLITS,
             dynamic_causal=dynamic_casual,
             kv_cache_dtype=self.kv_cache_dtype,
         )
