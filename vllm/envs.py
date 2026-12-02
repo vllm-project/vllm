@@ -121,6 +121,7 @@ if TYPE_CHECKING:
     VLLM_PLUGINS: list[str] | None = None
     VLLM_LORA_RESOLVER_CACHE_DIR: str | None = None
     VLLM_LORA_RESOLVER_HF_REPO_LIST: str | None = None
+    VLLM_SPEC_DECODE_LENIENT_TAU: float = 0.0
     VLLM_USE_AOT_COMPILE: bool = False
     VLLM_USE_BYTECODE_HOOK: bool = True
     VLLM_FORCE_AOT_LOAD: bool = False
@@ -795,6 +796,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Dump fx graphs to the given directory.
     # It will override CompilationConfig.debug_dump_path if set.
     "VLLM_DEBUG_DUMP_PATH": lambda: os.environ.get("VLLM_DEBUG_DUMP_PATH", None),
+    # Lenient speculative acceptance in the V2 rejection sampler (opt-in; CHANGES
+    # OUTPUTS). A sampled draft token whose target probability is at least
+    # (1 - tau) of its draft probability is accepted as if the ratio were 1.
+    # Must be in [0, 1); 0 (default) is the stock rejection sampler. Read once
+    # at import. Greedy requests are unaffected.
+    "VLLM_SPEC_DECODE_LENIENT_TAU": lambda: float(
+        os.getenv("VLLM_SPEC_DECODE_LENIENT_TAU") or "0"
+    ),
     # Feature flag to enable/disable AOT compilation. This will ensure
     # compilation is done in warmup phase and the compilation will be
     # reused in subsequent calls.

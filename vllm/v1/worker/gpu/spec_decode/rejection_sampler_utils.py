@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import math
+
 import torch
 
-from vllm.triton_utils import tl, tldevice, triton
+from vllm import envs
+from vllm.triton_utils import HAS_TRITON, tl, tldevice, triton
 from vllm.v1.worker.gpu.sample.gumbel import (
     gumbel_block_argmax,
     spec_step_seed,
@@ -14,6 +17,22 @@ from vllm.v1.worker.gpu.spec_decode.draft_logits import (
     draft_logits_row,
 )
 from vllm.v1.worker.gpu.spec_decode.fly import compute_fly_entropy
+
+
+def _lenient_tau() -> float:
+    tau = envs.VLLM_SPEC_DECODE_LENIENT_TAU
+    if not 0.0 <= tau < 1.0:
+        raise ValueError(f"VLLM_SPEC_DECODE_LENIENT_TAU must be in [0, 1), got {tau}")
+    return tau
+
+
+# Lenient acceptance (opt-in, changes outputs): a draft token whose target
+# probability is at least (1 - tau) of the draft's counts as ratio 1.
+# Read once at import; tau = 0 (default) compiles the stock kernels.
+LENIENT_TAU = _lenient_tau()
+_LENIENT_LOG = math.log1p(-LENIENT_TAU) if LENIENT_TAU > 0.0 else 0.0
+LENIENT = tl.constexpr(LENIENT_TAU > 0.0) if HAS_TRITON else LENIENT_TAU > 0.0
+LOG_ONE_MINUS_TAU = tl.constexpr(_LENIENT_LOG) if HAS_TRITON else _LENIENT_LOG
 
 
 @triton.jit
@@ -415,7 +434,14 @@ def _compute_cumulative_log_p_kernel(
                     HAS_DRAFT_LOGITS,
                 )
             )
-            log_p = tl.minimum(log_p + (target_logprob - draft_logprob), 0.0)
+            ratio = target_logprob - draft_logprob
+            if LENIENT:
+                # A lenient token adds max(ratio, 0): a positive ratio still
+                # recovers an earlier dip, so acceptance is never below stock.
+                ratio = tl.where(
+                    ratio >= LOG_ONE_MINUS_TAU, tl.maximum(ratio, 0.0), ratio
+                )
+            log_p = tl.minimum(log_p + ratio, 0.0)
         tl.store(cumulative_log_p_ptr + logit_idx, log_p)
 
 
@@ -723,6 +749,10 @@ def _rejection_kernel(
                     # Probability ratio test: p(x) > u * q(x)
                     # Equivalent log form: log_p(x) > log(u) + log_q(x)
                     accepted = target_logprob > tl.log(u) + draft_logprob
+                    if LENIENT:
+                        accepted = accepted | (
+                            target_logprob - draft_logprob >= LOG_ONE_MINUS_TAU
+                        )
                 if FLY_WINDOW_SIZE > 0:
                     accepted &= is_valid_draft
                     can_defer = (
