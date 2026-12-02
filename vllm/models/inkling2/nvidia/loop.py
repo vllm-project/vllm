@@ -5,8 +5,8 @@
 The core layers `[core_start, core_end)` run `num_passes` times: a prelude,
 then each pass from the AttnRes state after the prelude, then the coda from
 the last pass's state. By default, each pass has its own KV and conv-state
-caches. With `loop_share_cache=True`, chunked prefill can make logprobs
-depend on chunk boundaries. In passes after the first, each core sublayer input
+caches. With `loop_share_cache=True`, chunked prefill and prefix-cache hits
+can affect logprobs. In passes after the first, each core sublayer input
 (attention q/k/v and MLP) is blended with a message: a normalized-value
 AttnRes read of the previous pass's blocks, merged by a gated low-rank
 controller. Each sublayer's short conv runs fused with the next AttnRes mix
@@ -18,7 +18,6 @@ from collections.abc import Sequence
 import torch
 from torch import nn
 
-from vllm.config import get_current_vllm_config
 from vllm.distributed import tensor_model_parallel_all_reduce
 from vllm.logger import init_logger
 
@@ -149,27 +148,13 @@ class Inkling2LoopModel(Inkling2Model):
     ) -> None:
         # Serving options set through --hf-overrides skip the constructor.
         config.check_loop_options()
-        vllm_config = get_current_vllm_config()
-        scheduler = vllm_config.scheduler_config
-        if (
-            config.loop_share_cache
-            and config.num_loop_passes > 1
-            and scheduler.enable_chunked_prefill
-        ):
-            spec = vllm_config.speculative_config
-            draft_slots = spec.max_num_new_slots_for_drafting if spec else 0
-            token_budget = min(
-                scheduler.max_num_scheduled_tokens or scheduler.max_num_batched_tokens,
-                scheduler.max_num_batched_tokens - draft_slots,
+        if config.loop_share_cache and config.num_loop_passes > 1:
+            logger.warning_once(
+                "Inkling2 loop_share_cache=True with multiple loop passes can "
+                "make logprobs depend on prefill chunk boundaries and prefix-cache "
+                "hits. Set loop_share_cache=False to use separate KV caches for "
+                "each pass.",
             )
-            if token_budget < vllm_config.model_config.max_model_len - 1:
-                logger.warning_once(
-                    "Inkling2 loop_share_cache=True with chunked prefill can make "
-                    "logprobs depend on chunk boundaries when a prompt spans multiple "
-                    "chunks (scheduler token budget %d). Set loop_share_cache=False "
-                    "to use separate KV caches for each pass.",
-                    token_budget,
-                )
         super().__init__(config, quant_config, prefix)
         self.loop_core = config.loop_core_layers
         self.hidden_size = config.hidden_size

@@ -4,6 +4,7 @@
 
 import copy
 import json
+import logging
 from typing import Any
 
 import pytest
@@ -188,28 +189,20 @@ def test_tiny_looped_model_shared_cache(tmp_path):
 @pytest.mark.parametrize(
     ("text_overrides", "engine_overrides", "warns"),
     [
-        pytest.param({"loop_share_cache": True}, {}, True, id="small-budget"),
         pytest.param(
             {"loop_share_cache": True},
             {"max_num_batched_tokens": 2047},
-            False,
-            id="single-chunk-budget",
-        ),
-        pytest.param(
-            {"loop_share_cache": True},
-            {"max_num_batched_tokens": 2048, "max_num_scheduled_tokens": 256},
             True,
-            id="small-scheduled-budget",
+            id="single-chunk-budget",
         ),
         pytest.param(
             {"loop_share_cache": True},
             {
                 "max_num_batched_tokens": 2048,
-                "max_num_scheduled_tokens": 256,
                 "enable_chunked_prefill": False,
             },
-            False,
-            id="chunked-prefill-disabled",
+            True,
+            id="chunked-prefill-and-prefix-caching-disabled",
         ),
         pytest.param(
             {"loop_share_cache": True, "loop_num_passes": 1},
@@ -220,7 +213,7 @@ def test_tiny_looped_model_shared_cache(tmp_path):
         pytest.param({}, {}, False, id="separate-pass-caches"),
     ],
 )
-def test_loop_shared_cache_chunked_prefill_warning(
+def test_loop_shared_cache_warning(
     tmp_path,
     text_overrides,
     engine_overrides,
@@ -228,7 +221,7 @@ def test_loop_shared_cache_chunked_prefill_warning(
     caplog_vllm,
     monkeypatch,
 ):
-    """Warn once at startup when the configured budget can split a prompt."""
+    """Warn once at startup for multiple loop passes with a shared KV cache."""
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
     llm = _tiny_looped_llm(
         tmp_path,
@@ -239,10 +232,13 @@ def test_loop_shared_cache_chunked_prefill_warning(
     del llm
     cleanup_dist_env_and_memory()
 
-    prefix = "Inkling2 loop_share_cache=True with chunked prefill"
-    assert sum(message.startswith(prefix) for message in caplog_vllm.messages) == int(
-        warns
-    )
+    prefix = "Inkling2 loop_share_cache=True with multiple loop passes"
+    warnings = [
+        record
+        for record in caplog_vllm.records
+        if record.levelno == logging.WARNING and record.getMessage().startswith(prefix)
+    ]
+    assert len(warnings) == int(warns)
 
 
 @requires_hopper_or_blackwell
