@@ -9,6 +9,7 @@ import pytest
 from tests.v1.kv_offload.conftest import make_offloading_config
 from vllm.v1.kv_offload.base import ReqContext, StoreTrigger, make_offload_key
 from vllm.v1.kv_offload.config import OffloadAccessMode
+from vllm.v1.kv_offload.factory import OffloadingSpecFactory
 from vllm.v1.kv_offload.fs.spec import FSOffloadingSpec
 
 
@@ -59,7 +60,7 @@ def test_rejects_canonical_layout(tmp_path):
         kv_cache_layout="LBHNC",
     )
     with pytest.raises(ValueError, match="canonical_layout is not supported"):
-        FSOffloadingSpec(config)
+        OffloadingSpecFactory.create_spec(config)
 
 
 @pytest.mark.parametrize("access_mode", ["both", "ro", ""])

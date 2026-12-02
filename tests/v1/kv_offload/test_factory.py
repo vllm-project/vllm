@@ -91,16 +91,24 @@ def test_create_cpu_offloading_spec():
 
 
 @pytest.mark.parametrize(
-    "spec_cls", [CPUOffloadingSpec, SingleArgExternalOffloadingSpec]
+    "spec_name, extra_config",
+    [
+        ("CPUOffloadingSpec", {}),
+        (
+            "SingleArgExternalOffloadingSpec",
+            {"spec_module_path": "tests.v1.kv_offload.test_factory"},
+        ),
+    ],
 )
-def test_spec_rejects_canonical_layout_by_default(spec_cls):
+def test_factory_rejects_canonical_layout_by_default(spec_name, extra_config):
     """Specs that don't apply the canonical mapping, including custom ones,
     would store local pages under canonical names; fail at startup."""
-    config = make_offloading_config(canonical_layout=True)
     with pytest.raises(
-        ValueError, match=f"canonical_layout is not supported by {spec_cls.__name__}"
+        ValueError, match=f"canonical_layout is not supported by {spec_name}"
     ):
-        spec_cls(config)
+        _create_spec(
+            spec_name=spec_name, canonical_layout=True, extra_config=extra_config
+        )
 
 
 def test_tiering_spec_accepts_canonical_layout():
