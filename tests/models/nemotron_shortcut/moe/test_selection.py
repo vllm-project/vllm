@@ -28,12 +28,14 @@ from ..utils import make_config, save_checkpoint_config
 
 
 @pytest.mark.parametrize("quantization", [None, "modelopt_fp4"])
-@pytest.mark.parametrize("backend", ["auto", "flashinfer_nvlink_one_sided"])
+@pytest.mark.parametrize(
+    "backend", ["auto", "flashinfer_nvlink_one_sided", "deepep_high_throughput"]
+)
 @pytest.mark.parametrize(
     "architecture", ["Nemotron4ForConditionalGeneration", "NemotronShortcutMTPModel"]
 )
 def test_model_communication_restriction(tmp_path, quantization, backend, architecture):
-    """BF16 and NVFP4 experts need AG/RS; explicit choices are not rewritten."""
+    """BF16 and NVFP4 experts use AG/RS for automatic and explicit backends."""
     save_checkpoint_config(tmp_path, make_config(), image_token_id=127)
     overrides = {"architectures": [architecture]}
     if quantization is not None:
@@ -57,9 +59,8 @@ def test_model_communication_restriction(tmp_path, quantization, backend, archit
             distributed_executor_backend="mp",
         ),
     )
-    expected = "allgather_reducescatter" if backend == "auto" else backend
     assert config.model_config.quantization == quantization
-    assert config.parallel_config.all2all_backend == expected
+    assert config.parallel_config.all2all_backend == "allgather_reducescatter"
 
 
 def _moe_config(**overrides) -> NemotronShortcutMoEConfig:

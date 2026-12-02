@@ -1389,17 +1389,20 @@ class MiniMaxM3SparseForConditionalGenerationConfig(MiniMaxM3SparseConfig):
 
 
 class NemotronShortcutConfig(VerifyAndUpdateConfig):
+    """Use `allgather_reducescatter` for Nemotron Shortcut EP, including NVFP4."""
+
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
         parallel_config = vllm_config.parallel_config
         if (
-            parallel_config._all2all_backend_auto_one_sided
-            and parallel_config.all2all_backend == "flashinfer_nvlink_one_sided"
+            parallel_config.enable_expert_parallel
+            and parallel_config.all2all_backend != "allgather_reducescatter"
         ):
             logger.info_once(
                 "Nemotron Shortcut requires every EP rank to see every token, "
                 "including with NVFP4 experts. Using 'allgather_reducescatter' "
-                "for all2all_backend='auto'."
+                "instead of '%s'.",
+                parallel_config.all2all_backend,
             )
             parallel_config.all2all_backend = "allgather_reducescatter"
 
