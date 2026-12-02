@@ -7,6 +7,7 @@ first KV page as a sink plus the last ``dspark_draft_window`` tokens (2048 by
 default).
 """
 
+from dataclasses import dataclass
 from types import SimpleNamespace
 
 import pytest
@@ -20,6 +21,7 @@ from vllm.v1.attention.backends.rocm_aiter_fa import AiterFlashAttentionBackend
 from vllm.v1.attention.backends.rocm_aiter_fa_dspark import (
     AiterFlashAttentionDSparkBackend,
     AiterFlashAttentionDSparkImpl,
+    _window_decode_metadata,
 )
 from vllm.v1.attention.backends.utils import split_decodes_prefills_and_extends
 from vllm.v1.attention.ops.dspark_draft_window import (
@@ -253,3 +255,23 @@ def test_a_query_longer_than_the_threshold_is_an_extend():
         3 * (threshold + 1),
         0,
     )
+
+
+@dataclass
+class _RowMetadata:
+    block_table: torch.Tensor
+    seq_lens: torch.Tensor
+
+
+def test_window_metadata_refuses_seq_lens_on_another_device():
+    """The decode rows are pointed at the packed window. A seq_lens tensor on
+    another device (the CPU during capture) must raise, not return the
+    unwindowed metadata."""
+    metadata = _RowMetadata(
+        block_table=torch.zeros((3, 0), dtype=torch.int32),
+        seq_lens=torch.ones(3, dtype=torch.int32),
+    )
+    page_win = torch.empty((2, 4), dtype=torch.int32, device="meta")
+    seq_win = torch.empty(2, dtype=torch.int32, device="meta")
+    with pytest.raises(AssertionError, match="seq_lens is on"):
+        _window_decode_metadata(metadata, 2, page_win, seq_win)

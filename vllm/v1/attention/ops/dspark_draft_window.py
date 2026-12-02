@@ -99,8 +99,9 @@ def build_draft_window_sink_tables(
     Short sequences, those no longer than ``sink + window``, keep their real
     length. The returned ``seq_lens`` are the packed lengths the kernel walks.
     """
-    if window < 0:
-        return block_table, seq_lens
+    # A layer with no window never calls this. Returning the full table here
+    # would hand the kernel an unwindowed table without saying so.
+    assert window > 0, f"the draft window gather needs a positive window, got {window}"
 
     device = block_table.device
     dtype = block_table.dtype

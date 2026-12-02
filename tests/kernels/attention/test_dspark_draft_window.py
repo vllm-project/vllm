@@ -249,6 +249,19 @@ def test_window_tables_refuse_seq_lens_on_another_device():
         )
 
 
+@pytest.mark.parametrize("window", [0, -1])
+def test_window_tables_refuse_a_missing_window(window):
+    """A silent passthrough would hand the kernel an unwindowed table."""
+    with pytest.raises(AssertionError, match="positive window"):
+        build_draft_window_sink_tables(
+            torch.arange(8, dtype=torch.int32).view(1, -1),
+            torch.tensor([100], dtype=torch.int32),
+            block_size=64,
+            window=window,
+            sink=DSPARK_DRAFT_SINK,
+        )
+
+
 def test_sink_window_reserves_the_leading_block():
     from vllm.utils.math_utils import cdiv
     from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
