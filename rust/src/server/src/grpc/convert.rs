@@ -352,12 +352,20 @@ pub(super) fn structured_output_to_proto(params: &StructuredOutputsParams) -> pb
 /// as the session ID when the request is lowered.
 const CARRIED_XARGS: [&str; 3] = ["kv_transfer_params", "ec_transfer_params", "session_id"];
 
+/// The `vllm_xargs` keys carried as an object; a null value is unset.
+const TRANSFER_XARGS: [&str; 2] = ["kv_transfer_params", "ec_transfer_params"];
+
 /// Reject, as unimplemented, the settings with no `GenerateRequest` field.
 /// They are known from the request alone, so a caller can check them before
 /// it renders the prompt or fetches media. A value that lowering treats as
 /// unset, such as a disabled `repetition_detection`, is not a setting.
 pub(super) fn check_generation_settings(sampling_params: &SamplingParams) -> Result<(), Status> {
     let params = sampling_params;
+    for (key, value) in params.vllm_xargs.iter().flatten() {
+        if TRANSFER_XARGS.contains(&key.as_str()) && !(value.is_object() || value.is_null()) {
+            return Err(Status::invalid_argument(format!("{key} must be an object")));
+        }
+    }
     let mut unsupported = [
         (
             "repetition_detection",
@@ -449,10 +457,8 @@ pub(super) fn generation_to_proto(
             "ec_transfer_params" => &mut ec_transfer_params,
             _ => continue,
         };
-        *params = Some(
-            json_to_proto_struct(&value)
-                .ok_or_else(|| Status::invalid_argument(format!("{key} must be an object")))?,
-        );
+        // An object or null, as checked above.
+        *params = json_to_proto_struct(&value);
     }
 
     let sampling = pb::RandomSampling {

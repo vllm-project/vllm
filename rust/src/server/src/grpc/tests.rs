@@ -4402,6 +4402,59 @@ async fn render_raw_chat_rejects_unsupported_settings_before_processing_media() 
     assert_eq!(status.code(), tonic::Code::Unimplemented, "{status:?}");
 }
 
+/// A malformed setting is the body's error, whether or not `GenerateRequest`
+/// can carry the setting, and is also known before the media is processed.
+#[tokio::test]
+async fn render_raw_chat_rejects_malformed_settings_before_processing_media() {
+    for (field, value, message) in [
+        (
+            "repetition_detection",
+            serde_json::json!({"max_pattern_size": 4, "min_count": 1}),
+            "min_count",
+        ),
+        (
+            "vllm_xargs",
+            serde_json::json!({"kv_transfer_params": "decode-0"}),
+            "kv_transfer_params must be an object",
+        ),
+    ] {
+        let mut body = serde_json::json!({
+            "model": "render-model",
+            "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,bm90IGFuIGltYWdl"}}
+            ]}]
+        });
+        body[field] = value;
+        let request = pb::RenderRequest {
+            api: pb::Api::Chat as i32,
+            body: serde_json::to_vec(&body).unwrap(),
+            ..Default::default()
+        };
+        let status = render_raw(&multimodal_render_service(), request).await.expect_err(field);
+
+        assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status:?}");
+        assert!(status.message().contains(message), "{status:?}");
+    }
+}
+
+/// A null transfer parameter is an unset one, as on the chat route.
+#[tokio::test]
+async fn render_raw_chat_reads_a_null_transfer_parameter_as_unset() {
+    let body = serde_json::json!({
+        "model": "render-model",
+        "messages": [{"role": "user", "content": "Weather in Paris?"}],
+        "vllm_xargs": {"kv_transfer_params": null}
+    });
+    let request = pb::RenderRequest {
+        api: pb::Api::Chat as i32,
+        body: serde_json::to_vec(&body).unwrap(),
+        ..Default::default()
+    };
+    let rendered = render_raw(&render_service(), request).await.expect("render raw chat");
+
+    assert_eq!(rendered.kv, None);
+}
+
 #[tokio::test]
 async fn render_raw_chat_returns_parser_grammar_for_required_tool_choice() {
     let body = serde_json::json!({
