@@ -5,6 +5,7 @@ of whole pages read from a non-DCP prefill."""
 
 from unittest.mock import MagicMock
 
+import numpy as np
 import pytest
 import torch
 
@@ -20,7 +21,12 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.dcp_gather import (
     layout_words,
     scatter_rank_tokens,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.pull_worker import (
+    NixlPullConnectorWorker,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.tp_mapping import ReadSpec
 from vllm.platforms import current_platform
+from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec
 
 
 def _config(**extra) -> KVTransferConfig:
@@ -275,6 +281,101 @@ def test_failed_write_to_a_peer_spares_the_prefill_and_holds_the_request():
     assert _advance(gather) == {"req"}
     assert worker.failed == [("req", False)]
     assert not gather.jobs and not gather._gather_push_rounds
+
+
+def _read_mode_gather(num_slots: int, worker: _FakeWorker | None = None):
+    """Without owner mode: every rank reads every page itself."""
+    worker = worker or _FakeWorker()
+    config = DcpGatherConfig(enabled=True, owner=False, num_slots=num_slots)
+    gather = DcpGather(worker, config)  # type: ignore[arg-type]
+    gather._gather_slots = StagingSlots(num_slots)
+    gather._gather_local_handle = 1
+    gather._gather_dst_handles["prefill"] = 2
+    gather._gather_remote_offsets["prefill"] = np.array([100])
+    return gather, worker
+
+
+def _remote_pages_read(worker: _FakeWorker) -> list[list[int]]:
+    """Remote descriptors (region offset + block) of each READ posted."""
+    calls = worker.nixl_wrapper.make_prepped_xfer.call_args_list
+    return [call.args[4].tolist() for call in calls]
+
+
+@pytest.mark.cpu_test
+def test_without_owner_mode_reads_wait_for_free_staging_slots():
+    """A round reads as many pages as staging slots are free. A request that
+    found none is held and polled again; a failed one keeps its slots until
+    its read is gone."""
+    gather, worker = _read_mode_gather(num_slots=1)
+    for req_id, items in (("a", [(3, 10), (4, 11)]), ("b", [(5, 12)])):
+        job = GatherJob(req_id, "prefill", remote_rank=0, items=[items])
+        gather.jobs[req_id] = job
+        worker._recving_metadata[req_id] = object()
+        worker._recving_transfers.setdefault(req_id, [])
+        gather.post_round(job)
+    assert _remote_pages_read(worker) == [[110]]
+
+    done = {"b"}
+    gather.advance(done, set())
+    assert done == set() and worker._recving_transfers["b"] == []
+
+    gather.advance(set(), {"a"})
+    assert "a" in gather.jobs and _remote_pages_read(worker) == [[110]]
+
+    del worker._recving_transfers["a"]
+    gather.advance({"b"}, {"a"})
+    assert "a" not in gather.jobs
+    assert _remote_pages_read(worker) == [[110], [112]]
+
+
+class _FakePullWorker(_FakeWorker):
+    """The pull worker state a gathered request's reads go through."""
+
+    def __init__(self, group_spec_types: list[type]):
+        super().__init__()
+        self._dcp_gather: DcpGather | None = None
+        self._group_spec_types = group_spec_types
+        self.kv_cache_config = MagicMock()
+        self._remote_agents = {"prefill": {(0, 0): "prefill-agent"}}
+        self.src_xfer_handles_by_block_size = {self.block_size: 1}
+        self._pending_recv_notifs: dict[str, list] = {}
+        self.state_reads: list[tuple[ReadSpec, bool]] = []
+
+    def _single_remote_stage(self, engine_id):
+        return MagicMock(pp_rank=0)
+
+    def _read_blocks(self, read_spec, defer_notif=False, **kwargs):
+        self.state_reads.append((read_spec, defer_notif))
+        return True
+
+
+@pytest.mark.cpu_test
+def test_gather_pairs_skip_cached_and_null_blocks_and_read_state_regularly():
+    """Local block i of an attention group pairs with remote block
+    `locally cached blocks + i`, the null block (sliding window) is skipped,
+    and a state group keeps the regular read, notifying after the gather."""
+    worker = _FakePullWorker([AttentionSpec, MambaSpec])
+    gather, _ = _read_mode_gather(4, worker)
+    gather.regions["prefill"] = [MagicMock(local_region=0)]
+    gather.local_region_groups = {0: [0]}
+    worker._dcp_gather = gather
+    meta = MagicMock(local_block_ids=([5, 0, 7], [9]), local_num_computed_blocks=[1, 0])
+    meta.remote.engine_id = "prefill"
+    meta.remote.block_ids = ([20, 21, 22, 23], [30])
+    plan = MagicMock(all_source_ranks=[0], local_consumers=1)
+
+    NixlPullConnectorWorker._read_blocks_for_req_gather(
+        worker,  # type: ignore[arg-type]
+        "req",
+        meta,
+        plan,
+    )
+    assert gather.jobs["req"].items == [[(5, 21), (7, 23)]]
+    assert _remote_pages_read(worker) == [[121, 123]]
+    [(state_read, defer_notif)] = worker.state_reads
+    assert state_read.local_block_ids == [[], [9]]
+    assert state_read.remote_block_ids == [[], [30]]
+    assert defer_notif
 
 
 def _pairing(remote_tp=1, remote_pp=1, prefill_block=128, interleave=1):
