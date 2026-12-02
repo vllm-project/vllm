@@ -412,7 +412,7 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
         if prefix in compilation_config.static_forward_context:
             raise ValueError(f"Duplicate layer name: {prefix}")
         compilation_config.static_forward_context[prefix] = self
-        self.kv_cache = torch.tensor([])
+        self.kv_cache: torch.Tensor = torch.tensor([])
 
     # ------------------------------------------------------------------
     # AttentionLayerBase interface

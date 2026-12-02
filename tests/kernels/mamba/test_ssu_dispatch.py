@@ -23,7 +23,10 @@ from vllm.model_executor.layers.mamba.ops.ssu_dispatch import (
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import set_random_seed
-from vllm.v1.attention.backends.mamba2_attn import Mamba2AttentionMetadata
+from vllm.v1.attention.backends.mamba2_attn import (
+    Mamba2AttentionBackend,
+    Mamba2AttentionMetadata,
+)
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
@@ -182,6 +185,7 @@ def test_replayssm_materializes_only_accepted_boundary_with_compacted_rows(
     caches = {}
     for name, page in pages.items():
         layer = SimpleNamespace(
+            get_attn_backend=lambda: Mamba2AttentionBackend,
             get_state_shape=lambda: spec.shapes,
             get_state_dtype=lambda: spec.dtypes,
         )

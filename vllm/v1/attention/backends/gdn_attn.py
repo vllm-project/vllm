@@ -26,12 +26,12 @@ from vllm.model_executor.layers.mamba.ops.ssu_dispatch import (
 )
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import (
-    AttentionBackend,
     AttentionCGSupport,
     AttentionMetadataBuilder,
     CommonAttentionMetadata,
     max_decode_query_len,
 )
+from vllm.v1.attention.backends.mamba_attn import MambaAttentionBackend
 from vllm.v1.attention.backends.utils import (
     NULL_BLOCK_ID,
     compute_causal_conv1d_metadata,
@@ -128,7 +128,7 @@ def build_flashinfer_kda_checkpoint_plan(
     )
 
 
-class GDNAttentionBackend(AttentionBackend):
+class GDNAttentionBackend(MambaAttentionBackend):
     @staticmethod
     def get_name() -> str:
         return "GDN_ATTN"

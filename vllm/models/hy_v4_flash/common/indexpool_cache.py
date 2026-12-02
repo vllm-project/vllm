@@ -8,6 +8,7 @@ from math import lcm
 import torch
 
 from vllm.config import get_current_vllm_config
+from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
 from vllm.utils.math_utils import cdiv, next_power_of_2
 from vllm.v1.attention.backend import AttentionCGSupport, AttentionMetadataBuilder
@@ -61,6 +62,15 @@ class IndexPoolMetadataBuilder(AttentionMetadataBuilder[IndexPoolMetadata]):
 
 
 class IndexPoolBackend(DeepseekV32IndexerBackend):
+    @classmethod
+    def get_runtime_views(
+        cls, kv_cache: torch.Tensor, layer: AttentionLayerBase
+    ) -> torch.Tensor:
+        view = super().get_runtime_views(kv_cache, layer)
+        if view.shape[1] != POOL_PAGE_SIZE:
+            raise ValueError("IndexPool must be bound as 64-state kernel pages")
+        return view
+
     @staticmethod
     def get_name():
         return "HYV4_FLASH_INDEXPOOL"
@@ -143,8 +153,3 @@ class IndexPoolCache(DeepseekV32IndexerCache):
             tokens_per_state=self.ratio,
         )
         return FullAttentionManager.layer_config(spec)
-
-    def bind_kv_cache(self, kv_cache):
-        super().bind_kv_cache(kv_cache)
-        if not self.tail and self.kv_cache.shape[1] != POOL_PAGE_SIZE:
-            raise ValueError("IndexPool must be bound as 64-state kernel pages")

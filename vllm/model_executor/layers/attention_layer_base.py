@@ -28,7 +28,7 @@ class AttentionLayerBase(ABC):
 
     def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
         """Bind the selected backend's runtime view of the allocated cache."""
-        self.kv_cache = self.get_attn_backend().get_runtime_views(kv_cache)
+        self.kv_cache = self.get_attn_backend().get_runtime_views(kv_cache, self)
 
     @abstractmethod
     def get_attn_backend(self) -> type[AttentionBackend]:

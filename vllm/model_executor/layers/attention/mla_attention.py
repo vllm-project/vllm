@@ -731,7 +731,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                     vllm_config=vllm_config,
                 )
 
-        self.kv_cache = torch.tensor([])
+        self.kv_cache: torch.Tensor = torch.tensor([])
 
         self.use_sparse = use_sparse
 

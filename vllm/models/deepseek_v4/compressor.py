@@ -110,6 +110,13 @@ class CompressorBackend(AttentionBackend):
     def __init__(self):
         super().__init__()
 
+    @classmethod
+    def get_runtime_views(
+        cls, kv_cache: torch.Tensor, layer: AttentionLayerBase
+    ) -> torch.Tensor:
+        # [blocks, 1, states, content] -> [blocks, states, content]
+        return kv_cache.squeeze(1)
+
     @staticmethod
     def get_name() -> str:
         return "CompressorBackend"
@@ -196,7 +203,7 @@ class CompressorStateCache(torch.nn.Module, AttentionLayerBase):
         self.state_dim = state_dim
         self.dtype = dtype
         self.prefix = prefix
-        self.kv_cache = torch.tensor([])
+        self.kv_cache: torch.Tensor = torch.tensor([])
         compilation_config = get_current_vllm_config().compilation_config
         if prefix in compilation_config.static_forward_context:
             raise ValueError(f"Duplicate layer name: {prefix}")
@@ -219,10 +226,6 @@ class CompressorStateCache(torch.nn.Module, AttentionLayerBase):
             self.block_size = 8
         else:
             raise ValueError(f"Invalid compress ratio: {compress_ratio}")
-
-    def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
-        # [B, H=1, N, C] -> [B, N, C]
-        self.kv_cache = kv_cache.squeeze(1)
 
     def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
         # fp8_ds_mla is the UE8M0 paged layout and needs 576B alignment. Plain

@@ -3,12 +3,15 @@
 
 import abc
 from dataclasses import dataclass, replace
-from typing import Any, ClassVar, TypeVar
+from math import prod
+from typing import Any, ClassVar, TypeVar, cast
 
 import torch
 
 from vllm.config import VllmConfig
+from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.mamba.abstract import (
+    MambaBase,
     get_kv_cache_checkpoint_alignment,
     get_mamba_num_speculative_blocks,
 )
@@ -16,8 +19,9 @@ from vllm.model_executor.layers.mamba.ops.ssu_dispatch import (
     get_replayssm_align_block_size,
 )
 from vllm.utils.math_utils import cdiv
-from vllm.utils.torch_utils import async_tensor_h2d
+from vllm.utils.torch_utils import async_tensor_h2d, get_dtype_size
 from vllm.v1.attention.backend import (
+    AttentionBackend,
     AttentionCGSupport,
     AttentionMetadataBuilder,
     CommonAttentionMetadata,
@@ -32,6 +36,24 @@ from vllm.v1.attention.backends.utils import (
 from vllm.v1.kv_cache_interface import MambaSpec
 
 M = TypeVar("M", bound="BaseMambaAttentionMetadata")
+
+
+class MambaAttentionBackend(AttentionBackend):
+    @classmethod
+    def get_runtime_views(
+        cls, kv_cache: torch.Tensor, layer: AttentionLayerBase
+    ) -> tuple[torch.Tensor, ...]:
+        """Unpack the back-to-back states in each [B, 1, 1, C] byte page."""
+        mamba = cast(MambaBase, layer)
+        pages = kv_cache.squeeze(dim=(1, 2))
+        states: list[torch.Tensor] = []
+        offset = 0
+        for shape, dtype in zip(mamba.get_state_shape(), mamba.get_state_dtype()):
+            nbytes = prod(shape) * get_dtype_size(dtype)
+            state = pages[:, offset : offset + nbytes].view(dtype)
+            states.append(state.view(-1, *shape))
+            offset += nbytes
+        return tuple(states)
 
 
 @dataclass

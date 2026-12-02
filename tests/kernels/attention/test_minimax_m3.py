@@ -3426,10 +3426,16 @@ def test_aiter_consolidated_qknorm_real_packed_shuffle(skip_index_branch, fp8_in
 
 
 def test_indexer_cache_squeezes_to_contiguous_3d():
-    """The indexer side cache is standardized 4D with H=1: under both layouts
-    the allocator's logical view stays contiguous and squeezes (as
-    `MiniMaxM3IndexerCache.bind_kv_cache` does) to the 3-dim
-    [num_blocks, block_size, head_dim] cache the kernels consume."""
+    """Both layouts expose the contiguous indexer rows consumed by the kernels."""
+    from vllm.models.minimax_m3.common.indexer import (
+        MiniMaxM3IndexerBackend,
+        MiniMaxM3IndexerCache,
+    )
+
+    layer = MiniMaxM3IndexerCache.__new__(MiniMaxM3IndexerCache)
+    torch.nn.Module.__init__(layer)
+    layer.backend_cls = MiniMaxM3IndexerBackend
+
     nb = 5
     ispec = MLAAttentionSpec(
         block_size=BLOCK_SIZE, num_kv_heads=1, head_size=HEAD_DIM, dtype=DTYPE
@@ -3442,7 +3448,9 @@ def test_indexer_cache_squeezes_to_contiguous_3d():
         iraw = torch.zeros(nb * ispec.page_size_bytes, dtype=torch.int8)
         view = dense_kv_cache_views(iraw, ispec, nb, 1, layout, BLOCK_SIZE)[0]
         assert tuple(view.shape) == (nb, 1, BLOCK_SIZE, HEAD_DIM)
-        indexer_cache = view.squeeze(1)
+        layer.bind_kv_cache(view)
+        indexer_cache = layer.kv_cache
+        assert indexer_cache.data_ptr() == view.data_ptr()
         assert tuple(indexer_cache.shape) == (nb, BLOCK_SIZE, HEAD_DIM)
         assert indexer_cache.is_contiguous()
 

@@ -13,13 +13,13 @@ from vllm.model_executor.layers.mamba.checkpoint import (
 )
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import (
-    AttentionBackend,
     CommonAttentionMetadata,
     max_decode_query_len,
 )
 from vllm.v1.attention.backends.mamba_attn import (
     BaseMambaAttentionMetadata,
     BaseMambaAttentionMetadataBuilder,
+    MambaAttentionBackend,
 )
 from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
 
@@ -92,7 +92,7 @@ def compute_varlen_chunk_metadata(
     return cu_chunk_seqlens, last_chunk_indices_t, seq_idx_chunks_t
 
 
-class Mamba2AttentionBackend(AttentionBackend):
+class Mamba2AttentionBackend(MambaAttentionBackend):
     @staticmethod
     def get_name() -> str:
         return "MAMBA2_ATTN"

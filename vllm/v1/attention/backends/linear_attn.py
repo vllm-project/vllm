@@ -14,11 +14,11 @@ from vllm.model_executor.layers.mamba.checkpoint import (
     MambaPrefillCheckpointMetadata,
 )
 from vllm.v1.attention.backend import (
-    AttentionBackend,
     AttentionCGSupport,
     AttentionMetadataBuilder,
     CommonAttentionMetadata,
 )
+from vllm.v1.attention.backends.mamba_attn import MambaAttentionBackend
 from vllm.v1.attention.backends.utils import (
     PAD_SLOT_ID,
     mamba_get_block_table_tensor,
@@ -27,7 +27,7 @@ from vllm.v1.attention.backends.utils import (
 from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
 
 
-class LinearAttentionBackend(AttentionBackend):
+class LinearAttentionBackend(MambaAttentionBackend):
     @staticmethod
     def get_name() -> str:
         return "LINEAR_ATTN"

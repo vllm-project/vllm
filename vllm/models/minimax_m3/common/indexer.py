@@ -79,6 +79,13 @@ class MiniMaxM3IndexerBackend(AttentionBackend):
         "fp8_e5m2",
     ]
 
+    @classmethod
+    def get_runtime_views(
+        cls, kv_cache: torch.Tensor, layer: AttentionLayerBase
+    ) -> torch.Tensor:
+        # [blocks, 1, states, content] -> [blocks, states, content]
+        return kv_cache.squeeze(1)
+
     @staticmethod
     def get_name() -> str:
         return "MINIMAX_M3_SPARSE_INDEXER"
@@ -146,7 +153,7 @@ class MiniMaxM3IndexerCache(nn.Module, AttentionLayerBase):
                 "MiniMax M3 indexer cache (only 'bf16', 'fp8'/'fp8_e4m3' or "
                 "'nvfp4')."
             )
-        self.kv_cache = torch.tensor([])
+        self.kv_cache: torch.Tensor = torch.tensor([])
         self.head_dim = head_dim
         self.indexer_kv_dtype = indexer_kv_dtype
         # Side-cache storage dtype: bf16, e4m3 for the fp8 score path, or uint8
@@ -162,10 +169,6 @@ class MiniMaxM3IndexerCache(nn.Module, AttentionLayerBase):
         if prefix in compilation_config.static_forward_context:
             raise ValueError(f"Duplicate layer name: {prefix}")
         compilation_config.static_forward_context[prefix] = self
-
-    def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
-        # [B, H=1, N, C] -> [B, N, C]
-        self.kv_cache = kv_cache.squeeze(1)
 
     def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
         # Key-only: MLAAttentionSpec budgets one vector/token (not 2x for K+V).

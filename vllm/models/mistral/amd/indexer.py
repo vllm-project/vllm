@@ -53,7 +53,7 @@ class MistralIndexerCache(nn.Module, AttentionLayerBase):
         self, head_dim: int, dtype: torch.dtype, prefix: str, cache_config: CacheConfig
     ) -> None:
         super().__init__()
-        self.kv_cache = torch.tensor([])
+        self.kv_cache: torch.Tensor = torch.tensor([])
         self.head_dim = head_dim
         self.dtype = dtype
         self.prefix = prefix
