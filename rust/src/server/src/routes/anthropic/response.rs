@@ -43,7 +43,8 @@ impl AnthropicError {
             ApiError::InvalidRequest { .. }
             | ApiError::JsonParseError { .. }
             | ApiError::InvalidQuery { .. }
-            | ApiError::Conflict { .. } => ErrorType::InvalidRequestError,
+            | ApiError::Conflict { .. }
+            | ApiError::UnprocessableEntity { .. } => ErrorType::InvalidRequestError,
             ApiError::ModelNotFound { .. } | ApiError::NotFound { .. } => ErrorType::NotFoundError,
             ApiError::ServiceUnavailable { .. } => ErrorType::OverloadedError,
             ApiError::ServerError { .. } => ErrorType::ApiError,
