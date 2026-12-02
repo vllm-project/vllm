@@ -718,8 +718,11 @@ def test_leading_policy_developer_only_converts_when_dropped(
         (get_deepseek_v4_tokenizer, "<｜begin▁of▁sentence｜>", "\n\n"),
         (
             get_deepseek_v41_tokenizer,
-            "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 50 "
-            "(range 1-100, the higher the value, the more thorough the reasoning)\n\n",
+            (
+                "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 50 "
+                "(range 1-100, the higher the value, "
+                "the more thorough the reasoning)\n\n"
+            ),
             "<｜System｜>",
         ),
     ],
