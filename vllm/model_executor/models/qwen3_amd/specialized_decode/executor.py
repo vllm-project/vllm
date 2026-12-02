@@ -13,7 +13,7 @@ from vllm.logger import init_logger
 
 from . import backend
 from .caches import gather_kv_bindings
-from .planning import decide_step, matches_hidden_states
+from .planning import decide_step
 from .weights import _head_dim, build_layer_bindings, final_norm, rope_cache
 
 log = init_logger(__name__)
@@ -200,5 +200,3 @@ class Qwen3DenseSpecializedDecode:
             raise RuntimeError(
                 "Qwen3 RDNA dense specialized decode grid barrier timed out"
             )
-        if not matches_hidden_states(hidden_states, self._out):
-            return

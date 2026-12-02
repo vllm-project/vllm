@@ -129,24 +129,3 @@ def decide_step(
         slot_mapping=slot_mapping,
         seq_lens=seq_lens,
     )
-
-
-def matches_hidden_states(hidden_states: Any, mk_out: Any) -> bool:
-    if hidden_states is None or mk_out is None:
-        return False
-    if not hasattr(hidden_states, "data_ptr") or not hasattr(mk_out, "data_ptr"):
-        return False
-    if hidden_states.data_ptr() == mk_out.data_ptr():
-        return True
-    if (
-        hidden_states.shape != mk_out.shape
-        or hidden_states.dtype != mk_out.dtype
-        or hidden_states.device != mk_out.device
-    ):
-        return False
-    return bool(
-        hidden_states.shape
-        and hidden_states.shape[0] == 1
-        and hidden_states.ndim == 2
-        and torch.equal(hidden_states, mk_out)
-    )
