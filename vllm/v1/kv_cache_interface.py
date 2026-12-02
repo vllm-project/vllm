@@ -874,13 +874,11 @@ class KVCacheConfig:
     kv_tp_replicas: int = 1
     """Consecutive TP ranks holding identical KV for every layer (1: none)."""
 
-    global_kv_cache_groups: tuple[KVCacheGroup, ...] = field(
-        default=(), compare=False, repr=False
-    )
+    global_kv_cache_groups: tuple[KVCacheGroup, ...] = field(default=(), repr=False)
     """The kv cache groups of the whole model, holding the layers of every
     pipeline stage; set by planning."""
 
-    pipeline_stages: tuple[KVCacheStage, ...] = field(default=(), compare=False)
+    pipeline_stages: tuple[KVCacheStage, ...] = ()
     """The KV cache of every pipeline stage, by PP rank, resolved by the engine
     core so that both halves of a KV connector see every stage."""
 

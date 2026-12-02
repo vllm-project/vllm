@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from dataclasses import replace
+
 import torch
 
 from tests.v1.kv_connector.unit.utils import MockKVConfig
@@ -508,8 +510,12 @@ def get_kv_cache_configs(
     layer_configs: list[dict[str, KVCacheLayerConfig]],
     available_memory: list[int],
 ) -> list[KVCacheConfig]:
-    """Each worker's config."""
+    """Each worker's config, without the whole model's groups and stages,
+    which have tests of their own."""
     kv_cache_config = get_scheduler_kv_cache_config(
         vllm_config, layer_configs, available_memory
     )
-    return kv_cache_config.for_workers(layer_configs)
+    return [
+        replace(config, global_kv_cache_groups=(), pipeline_stages=())
+        for config in kv_cache_config.for_workers(layer_configs)
+    ]
