@@ -6,6 +6,7 @@ from typing import Any
 
 import torch
 
+from vllm.config.kv_transfer import KVCacheAccess
 from vllm.platforms import current_platform
 from vllm.v1.kv_offload.base import CanonicalKVCaches
 from vllm.v1.kv_offload.file_mapper import FileMapper
@@ -30,16 +31,16 @@ class HipFileOffloadingWorker(DirectIOFSWorker):
 
     Compat mode is disabled, so hipFile cannot silently fall back to POSIX
     I/O through bounce buffers.  Its direct path needs the device pointer,
-    size, and file offset of every transfer to be multiples of 4096 bytes,
-    and does not accept the driver-mapped memory of the extensible KV cache.
+    size, and file offset of every transfer to be multiples of 4096 bytes.
     """
 
+    # hipFile transfers a single device allocation, not the driver-mapped
+    # memory of the extensible KV cache.
+    kv_cache_access = KVCacheAccess.REGISTERS
     api_name = "hipFile"
     probe_hint = (
-        "hipFile cannot transfer the extensible KV cache (pass "
-        "--no-enable-extensible-kv-cache) or KV blocks whose size is not a "
-        "multiple of 4096 bytes. Run `ais-check` as root to check that hipFile "
-        "is supported for this filesystem and GPU."
+        "Run `ais-check` as root to check that hipFile is supported for this "
+        "filesystem and GPU; the KV block size must be a multiple of 4096 bytes."
     )
 
     def __init__(

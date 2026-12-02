@@ -26,6 +26,7 @@ if TYPE_CHECKING:
         OffloadingConnectorStats,
     )
 
+from vllm.config.kv_transfer import KVCacheAccess
 from vllm.v1.kv_hints import KvHintsEnvelope
 from vllm.v1.kv_offload.config import OffloadAccessMode, OffloadingConfig
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
@@ -821,6 +822,12 @@ class OffloadingSpec(ABC):
 
         """
         return ()
+
+    @classmethod
+    def kv_cache_access(cls, extra_config: Mapping[str, Any]) -> KVCacheAccess:
+        """How this spec's worker reaches the device KV cache; see
+        `KVConnectorBase_V1.kv_cache_access`."""
+        return KVCacheAccess.IN_PROCESS
 
     def __init__(self, config: OffloadingConfig):
         self.config = config

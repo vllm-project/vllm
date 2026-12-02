@@ -115,7 +115,7 @@ Secondary tiers are not supported yet on engines whose workers span several node
 Set `spec_name` to `"FSOffloadingSpec"` to transfer blocks directly between GPU memory and files under `root_dir`. The worker backend is selected by `fs_backend`:
 
 - `gds` (default): NVIDIA GPUDirect Storage (cuFile). Requires an NVIDIA GPU, `libcufile`, and a GDS-capable filesystem.
-- `hipfile`: AMD hipFile. Requires an AMD GPU, ROCm's `libhipfile`, and a filesystem `ais-check` reports as hipFile-capable (xfs or ext4 on local NVMe). hipFile does not yet accept the memory of the extensible KV cache, so pass `--no-enable-extensible-kv-cache`. The size in bytes of an offloaded KV block must be a multiple of 4096.
+- `hipfile`: AMD hipFile. Requires an AMD GPU, ROCm's `libhipfile`, and a filesystem `ais-check` reports as hipFile-capable (xfs or ext4 on local NVMe). hipFile does not yet accept the memory of the extensible KV cache, so this backend turns it off. The size in bytes of an offloaded KV block must be a multiple of 4096.
 
 Both backends disable their library's compatibility mode and, at startup, round-trip one KV block through `root_dir`, so the engine fails to start rather than silently falling back to POSIX I/O through a host bounce buffer.
 

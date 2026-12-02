@@ -14,6 +14,7 @@ from typing import Any
 
 import torch
 
+from vllm.config.kv_transfer import KVCacheAccess
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.v1.kv_offload.base import (
@@ -59,6 +60,10 @@ class FSOffloadingWorker(OffloadingWorker):
     tracking.  Subclasses control how I/O is dispatched by implementing
     submit_io().
     """
+
+    # How the backend reaches the device KV cache; see
+    # KVConnectorBase_V1.kv_cache_access.
+    kv_cache_access = KVCacheAccess.IN_PROCESS
 
     def __init__(self, file_mapper: FileMapper, blocks_per_file: int):
         self._file_mapper = file_mapper
