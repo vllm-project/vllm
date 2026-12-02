@@ -13,6 +13,8 @@ from vllm.config.cache import CacheDType
 from vllm.distributed.parallel_state import get_dcp_world_size_and_rank
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
+from vllm.models.nemotron_shortcut.nvidia import launch_replay
+from vllm.models.nemotron_shortcut.nvidia.mixed_fast import SparseDecodeLauncher
 from vllm.models.nemotron_shortcut.nvidia.sdsa.dcp import (
     DcpPrefillGather,
     SdsaDcpComm,
@@ -103,12 +105,39 @@ def in_place_draft_refresh_supported(vllm_config: VllmConfig) -> bool:
     return True
 
 
+# compact_nvfp4_kv_cache's keyword tensors.
+_COMPACT_TENSORS = (
+    "out",
+    "block_tables",
+    "seq_lens",
+    "scratch",
+    "bitmap",
+    "group_dense",
+    "lengths",
+)
+
+
 def _compact_nvfp4(kv, scales, *args, **kwargs) -> None:
-    """FlashInfer's compact_nvfp4_kv_cache (FlashInfer's SDSA module is
-    imported on first use, as elsewhere in this file)."""
+    """FlashInfer's compact_nvfp4_kv_cache, its launches replayed per layout
+    after the first call (launch_replay)."""
     from flashinfer.sdsa.token_sparse import compact_nvfp4_kv_cache
 
-    compact_nvfp4_kv_cache(kv, scales, *args, **kwargs)
+    def call() -> None:
+        compact_nvfp4_kv_cache(kv, scales, *args, **kwargs)
+
+    tensors = (*kv, *scales, *args, *map(kwargs.get, _COMPACT_TENSORS))
+    if not all(t is None or isinstance(t, torch.Tensor) for t in tensors):
+        call()
+        return
+    scalars = tuple(
+        sorted(
+            (name, value)
+            for name, value in kwargs.items()
+            if value is not None and not isinstance(value, torch.Tensor)
+        )
+    )
+    key = ("compact", len(args), scalars, *map(launch_replay.layout, tensors))
+    launch_replay.run(key, tensors, call)
 
 
 class SdsaIndexerBackend(AttentionBackend):
@@ -1145,28 +1174,16 @@ class SdsaAttentionImpl(AttentionImpl):
         def converted_attention(tokens, tables, lengths, launch_rows) -> None:
             """trtllm-gen token-sparse attention of `tokens` (len(lengths)
             requests, `split` per token) over the converted FP8 K/V rows, in
-            launches of launch_rows requests (0: one launch)."""
+            launches of launch_rows requests (0: one launch), each with the
+            argument list built once (SparseDecodeLauncher)."""
             keys, values = converted.chunk(2, dim=-1)
             q = query[tokens].reshape(len(lengths), -1, self.head_size)
             out = output[tokens].view_as(q)
-            step = launch_rows or len(lengths)
-            for first in range(0, len(lengths), step):
-                part = slice(first, first + step)
-                trtllm_batch_decode_with_kv_cache(
-                    q[part],
-                    (keys, values),
-                    workspace,
-                    tables[part],
-                    lengths[part],
-                    top_k,
-                    bmm1_scale=bmm1_scale,
-                    bmm2_scale=bmm2_scale,
-                    out=out[part],
-                    backend="trtllm-gen",
-                    uses_shared_paged_kv_idx=False,
-                    multi_ctas_kv_counter_buffer=counters,
-                    sparse_top_k=top_k,
-                )
+            launcher = SparseDecodeLauncher(
+                keys, values, workspace, counters, top_k, bmm1_scale, bmm2_scale
+            )
+            step = launch_rows or len(lengths) or 1
+            launcher.launch_all(q, out, tables, lengths, step)
 
         def decode_attention(tokens, tables, lengths) -> None:
             """converted_attention over a decode conversion launch's rows, in
