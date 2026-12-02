@@ -838,14 +838,13 @@ class KVCacheStage:
 
 @dataclass
 class KVCacheConfig:
-    """The KV cache configuration of one process: the scheduler's holds every
-    layer and no tensors, a worker's those of its pipeline stage (`for_stage`).
-    """
+    """The KV cache configuration of a model."""
 
     num_blocks: int
     """The number of KV cache blocks"""
     kv_cache_tensors: list[KVCacheTensor]
-    """How should model runner initialize the KV cache tensors for each layer"""
+    """How should model runner initialize the KV cache tensors for each layer;
+    empty on the scheduler"""
     kv_cache_groups: list[KVCacheGroup]
     """
     The kv cache groups of the model.
