@@ -45,6 +45,7 @@ fn tool_message(name: &str, arguments: &str, channel: &str) -> Message {
 fn decoded_start() -> DecodedTextEvent {
     DecodedTextEvent::Start {
         prompt_token_ids: Arc::<[u32]>::from([]),
+        prompt_cache_usage: Default::default(),
         prompt_logprobs: None,
         prompt_token_id_logprobs: None,
     }
