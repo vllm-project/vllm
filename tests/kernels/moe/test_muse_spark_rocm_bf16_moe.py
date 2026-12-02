@@ -335,15 +335,25 @@ def test_muse_mxfp4_method_requires_w4a4_aiter(monkeypatch) -> None:
     assert method.experts_cls is MuseSparkAiterW4A16Experts
 
     monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", "1")
-    with pytest.raises(NotImplementedError, match="AITER_MXFP4_MXFP4"):
+    with pytest.raises(NotImplementedError, match="VLLM_STRICT_QUANT_SCHEME=1"):
         MuseSparkQuarkOCPMXFusedMoE(auto_config, kMxfp4Static, kMxfp4Dynamic)
+
+    null_act_vllm_config = VllmConfig(
+        model_config=ModelConfig(
+            quantization_config=QuantizationConfigArgs(moe={"activation": None})
+        )
+    )
+    with set_current_vllm_config(null_act_vllm_config):
+        method = MuseSparkQuarkOCPMXFusedMoE(auto_config, kMxfp4Static, kMxfp4Dynamic)
+        assert method.mxfp4_backend is Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16
+        assert method.experts_cls is MuseSparkAiterW4A16Experts
     monkeypatch.delenv("VLLM_STRICT_QUANT_SCHEME")
 
     ep_config = _moe_config(
         parallel_config=_parallel_config(tp_size=8, ep_size=8),
         moe_backend="auto",
     )
-    with pytest.raises(NotImplementedError, match="expert parallelism"):
+    with pytest.raises(NotImplementedError, match="parallel config"):
         MuseSparkQuarkOCPMXFusedMoE(ep_config, kMxfp4Static, kMxfp4Dynamic)
 
     with pytest.raises(NotImplementedError, match="AITER_MXFP4_MXFP4"):

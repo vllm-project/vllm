@@ -13,7 +13,8 @@ import torch.distributed as dist
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm import envs
 from vllm._aiter_ops import rocm_aiter_ops
-from vllm.config import get_current_vllm_config
+from vllm.config import get_current_vllm_config, get_current_vllm_config_or_none
+from vllm.config.quantization import user_activation_override
 from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
@@ -715,6 +716,13 @@ class MuseSparkAiterW4A16Experts(
         return False
 
     @staticmethod
+    def executed_activation_key(
+        weight_key: QuantKey | None,
+        activation_key: QuantKey | None,
+    ) -> QuantKey | None:
+        return None
+
+    @staticmethod
     def _supports_quant_scheme(
         weight_key: QuantKey | None,
         activation_key: QuantKey | None,
@@ -845,15 +853,10 @@ class MuseSparkQuarkOCPMXFusedMoE(QuarkOCP_MX_MoEMethod):
         activation_quant_key: QuantKey | None,
     ) -> None:
         validate_mxfp4_deployment(moe)
-        w4a16_requested = (
-            _use_w4a16_mxfp4_experts()
-            and not envs.VLLM_STRICT_QUANT_SCHEME
-            and moe.moe_backend
-            in (
-                "auto",
-                "aiter",
-                "aiter_triton_mxfp4_bf16",
-            )
+        w4a16_requested = _use_w4a16_mxfp4_experts() and moe.moe_backend in (
+            "auto",
+            "aiter",
+            "aiter_triton_mxfp4_bf16",
         )
         # QuarkOCP_MX_MoEMethod's oracle checks AiterW4A16ExpertsMonolithic,
         # which rejects Muse Spark's MiniMax2 routing on explicit aiter
@@ -873,10 +876,23 @@ class MuseSparkQuarkOCPMXFusedMoE(QuarkOCP_MX_MoEMethod):
         if self.mxfp4_backend is Mxfp4MoeBackend.AITER_MXFP4_MXFP4:
             self.experts_cls = MuseSparkAiterExperts
         elif w4a16_requested:
-            if moe.moe_parallel_config.use_ep:
+            user_override, has_override = user_activation_override(
+                "moe", get_current_vllm_config_or_none()
+            )
+            requested_activation_key = (
+                user_override if has_override else activation_quant_key
+            )
+            supported, reason = MuseSparkAiterW4A16Experts.is_supported_config(
+                MuseSparkAiterW4A16Experts,
+                moe,
+                kMxfp4Static,
+                requested_activation_key,
+                moe.activation_format,
+            )
+            if not supported:
                 raise NotImplementedError(
-                    "Muse Spark W4A16 MXFP4 experts on gfx942 do not support "
-                    "expert parallelism."
+                    "Muse Spark W4A16 MXFP4 experts on gfx942 do not support this "
+                    f"deployment ({reason})."
                 )
             logger.info_once(
                 "Muse Spark MXFP4 on gfx942: using AITER Triton W4A16 experts "
