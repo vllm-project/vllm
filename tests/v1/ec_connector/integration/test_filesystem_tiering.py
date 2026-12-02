@@ -138,10 +138,7 @@ def test_filesystem_entry_survives_restart_and_is_promoted(
     capfd: pytest.CaptureFixture[str],
     request_count: int,
 ) -> None:
-    if (
-        not (current_platform.is_cuda() or current_platform.is_xpu())
-        or current_platform.device_count() < 1
-    ):
+    if not (current_platform.is_cuda() or current_platform.is_xpu()):
         pytest.skip("Requires one CUDA or XPU GPU")
 
     cache_root = tmp_path / "encoder-cache"
