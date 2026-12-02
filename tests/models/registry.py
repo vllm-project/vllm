@@ -630,6 +630,7 @@ _EMBEDDING_EXAMPLE_MODELS = {
         trust_remote_code=True,
         hf_overrides={"architectures": ["GteNewModel"]},
     ),
+    "JinaEmbeddingsV3Model": _HfExamplesInfo("jinaai/jina-embeddings-v3-hf"),
     "Lfm2BidirectionalModel": _HfExamplesInfo(
         "LiquidAI/LFM2.5-Embedding-350M",
     ),
@@ -639,7 +640,8 @@ _EMBEDDING_EXAMPLE_MODELS = {
     ),
     "MistralModel": _HfExamplesInfo("vllm/e5-mistral-7b-instruct"),
     "ModernBertModel": _HfExamplesInfo("Alibaba-NLP/gte-modernbert-base"),
-    "NomicBertModel": _HfExamplesInfo(
+    "NomicBertModel": _HfExamplesInfo("nomic-ai/nomic-embed-text-v1"),
+    "NomicBertMoEModel": _HfExamplesInfo(
         "nomic-ai/nomic-embed-text-v2-moe", trust_remote_code=True
     ),
     "Qwen2Model": _HfExamplesInfo("vllm/Qwen2-7B-Instruct-embed-base"),
