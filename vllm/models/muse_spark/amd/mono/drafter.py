@@ -38,7 +38,6 @@ from .decoder import (
     WORLD_SIZE,
     MonoDims,
     _FusedAttention,
-    kv_cache_refusal,
     register_health_check,
 )
 from .peer import PeerBuffer
@@ -111,6 +110,20 @@ def effective_norm_weight_fp32(norm: nn.Module) -> torch.Tensor:
     if norm.zero_centered_gamma:
         weight = weight + norm.gain_center
     return weight.contiguous()
+
+
+def kv_refusal(kv: torch.Tensor, kv_heads: int, bs: int, fp8: bool) -> str | None:
+    """LBHNC pages `[block][kv head][bs tokens][K | V]`: bf16, or e4m3 with fp8."""
+    dtypes = (torch.uint8, torch.float8_e4m3fn) if fp8 else (torch.bfloat16,)
+    if (
+        kv.numel() == 0
+        or kv.dtype not in dtypes
+        or bs not in (16, 32)
+        or tuple(kv.shape[1:]) != (kv_heads, bs, 128)
+        or tuple(kv.stride()[1:]) != (bs * 128, 128, 1)
+    ):
+        return f"kv:{kv.dtype}{tuple(kv.shape)}{tuple(kv.stride())}"
+    return None
 
 
 def _check(bad: list[str], i: int, name: str, w: torch.Tensor, shape: tuple) -> None:
@@ -196,9 +209,15 @@ class _DraftBuild:
         dims: MonoDims,
         device: torch.device,
         group: Any,
+        kv_fp8: bool,
     ) -> None:
         self.S = S
-        self.launch = kernel.build(kernel.build_vllm(S=S, W=dims.world_size))
+        self.launch = {  # by KV block; a build compiles at its first launch
+            bs: kernel.build(
+                kernel.build_vllm(S=S, W=dims.world_size, bs=bs, kvfp8=kv_fp8)
+            )
+            for bs in (16, 32)
+        }
         self.peers = PeerBuffer(kernel.peer_layout(S)[1] + 256, group)
         self.scratch = torch.zeros(
             kernel.scratch_layout(S)[1] // 4 + 64, dtype=torch.int32, device=device
@@ -233,9 +252,12 @@ class DSparkDrafter:
         group: Any,
         device: torch.device,
         dims: MonoDims,
+        kv_fp8: bool = False,
+        max_num_reqs: int = 2,
     ) -> None:
         self.rank = rank
         self.dims = dims
+        self.kv_fp8 = kv_fp8
         self.kernel, attn_frag = kernels["draft"], kernels["attn_frag"]
         self.layer_names = [layer.self_attn.attn.layer_name for layer in model.layers]
         scales = {
@@ -246,9 +268,10 @@ class DSparkDrafter:
         table = self._weight_table(model, device)
         self.builds = {
             S: _DraftBuild(
-                self.kernel, attn_frag, S, table, scales, self.dims, device, group
+                self.kernel, attn_frag, S, table, scales, dims, device, group, kv_fp8
             )
-            for S in sorted(set(DRAFT_BUILDS.values()))
+            for rows, S in sorted(DRAFT_BUILDS.items())
+            if rows <= QUERY_ROWS * max_num_reqs
         }
         self._fallbacks: set[str] = set()
         self._engaged: set[int] = set()
@@ -316,12 +339,17 @@ class DSparkDrafter:
         table[k.T_G, k.G_Q + 2] = self.cos_sin.data_ptr()
         return table
 
+    def _kv_block(self) -> int:
+        """The KV block of the first draft layer's cache (one for all layers)."""
+        kv = get_attention_context(self.layer_names[0])[2]
+        return kv.shape[-2] if kv.dim() == 4 else 0
+
     def _step_refusal(
         self, positions: torch.Tensor, inputs_embeds: torch.Tensor | None
     ) -> str | None:
         """Why this draft step runs stock (rank-invariant data only); None = mono."""
         rows = positions.shape[0] if positions.dim() == 1 else -1
-        if rows not in DRAFT_BUILDS:
+        if DRAFT_BUILDS.get(rows) not in self.builds:
             return f"rows:{rows}"
         if positions.dtype != torch.int64:
             return "positions"
@@ -340,14 +368,14 @@ class DSparkDrafter:
         metadata = context.attn_metadata
         if not isinstance(metadata, dict) or not metadata:
             return "attn-metadata"
-        nreq = rows // QUERY_ROWS
+        nreq, bs = rows // QUERY_ROWS, self._kv_block()
         for name in self.layer_names:
             # the layers' KV cache groups can differ: each its own metadata and slots
             md: Any = metadata.get(name)
             if md is None:
                 return "attn-metadata"
             _, _, kv_cache, slots = get_attention_context(name)
-            reason = kv_cache_refusal(kv_cache, self.dims.local_kv_heads)
+            reason = kv_refusal(kv_cache, self.dims.local_kv_heads, bs, self.kv_fp8)
             if reason is not None:
                 return reason
             # uniform causal decodes of QUERY_ROWS rows (host counts of the metadata)
@@ -395,10 +423,13 @@ class DSparkDrafter:
                 logger.debug("Muse Spark DSpark drafter: stock step (%s)", reason)
             return None
         rows = positions.shape[0]
-        b = self.builds[DRAFT_BUILDS[rows]]
+        b, bs = self.builds[DRAFT_BUILDS[rows]], self._kv_block()
         if rows not in self._engaged:
             self._engaged.add(rows)
-            logger.info("Muse Spark DSpark drafter engaged: %d rows, S=%d", rows, b.S)
+            logger.info(
+                "Muse Spark DSpark drafter engaged: %d rows, S=%d, KV block %d, %s KV",
+                *(rows, b.S, bs, "FP8 e4m3" if self.kv_fp8 else "bf16"),
+            )
         if inputs_embeds is None:
             inputs_embeds = model.embed_input_ids(input_ids)
         x = inputs_embeds.to(torch.bfloat16).contiguous()
@@ -408,7 +439,7 @@ class DSparkDrafter:
         slots = self._slot_table(
             [get_attention_context(n)[3].data_ptr() for n in self.layer_names]
         )
-        b.launch(
+        b.launch[bs](
             x.data_ptr(),
             out.data_ptr(),
             b.table.data_ptr(),
@@ -491,10 +522,13 @@ def static_refusals(lm: nn.Module, tp_size: int) -> list[str]:
     if not getattr(lm.config, "sample_from_anchor", True):
         reasons.append("DSpark without sample_from_anchor (1 + N query rows)")
     cache = lm.vllm_config.cache_config
-    if cache.cache_dtype not in ("auto", "bfloat16"):
-        reasons.append(f"kv_cache_dtype={cache.cache_dtype} (kernel: bf16)")
-    if cache.block_size != 16:
-        reasons.append(f"kv_cache_block_size={cache.block_size} (kernel: 16)")
+    if cache.cache_dtype not in ("auto", "bfloat16", "fp8_e4m3"):
+        reasons.append(f"kv_cache_dtype={cache.cache_dtype} (kernel: bf16, fp8_e4m3)")
+    if cache.cache_dtype == "fp8_e4m3" and any(
+        (ly.self_attn.attn._k_scale_float, ly.self_attn.attn._v_scale_float) != (1, 1)
+        for ly in lm.model.layers
+    ):
+        reasons.append("draft FP8 KV scales != 1.0")
     reasons += draft_config_refusals(lm.config)
     return reasons or draft_layer_refusals(lm.model, draft_dims(lm.config, tp_size))
 
@@ -541,14 +575,16 @@ def maybe_attach_drafter(lm: nn.Module) -> None:
         group=group.cpu_group,
         device=torch.device("cuda", torch.accelerator.current_device_index()),
         dims=draft_dims(lm.config, group.world_size),
+        kv_fp8=lm.vllm_config.cache_config.cache_dtype == "fp8_e4m3",
+        max_num_reqs=lm.vllm_config.scheduler_config.max_num_seqs,
     )
     register_health_check(id(lm), lm.mono.poll_health)
     logger.info(
         "Muse Spark DSpark drafter attached: draft steps of %s rows run the %d draft "
         "layers and the final norm as one FlyDSL launch (builds S=%s)",
-        "/".join(map(str, DRAFT_BUILDS)),
+        "/".join(str(QUERY_ROWS * S // 8) for S in lm.mono.builds),
         DRAFT_LAYERS,
-        ",".join(map(str, sorted(set(DRAFT_BUILDS.values())))),
+        ",".join(map(str, lm.mono.builds)),
     )
 
 

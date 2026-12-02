@@ -116,6 +116,14 @@ def part_bytes():
     return P_END
 
 
+def _dq8(dw, hi):
+    """2 e4m3 bytes (low / high half of dw) -> a bf16 pair word, exact (scale 1.0)."""
+    v = rocdl.cvt_scalef32_pk_bf16_fp8(
+        T.vec(2, T.bf16), fx.Int32(dw).ir_value(), fx.Float32(1.0).ir_value(), bool(hi)
+    )
+    return fx.Vector(v).bitcast(fx.Int32)[0]
+
+
 def default_cpg(NR, swa):
     g = NR * HKV
     if swa:
@@ -123,11 +131,13 @@ def default_cpg(NR, swa):
     return BLOCKS // g
 
 
-def make(NR, swa, maxk=VLLM_MAX_KEYS, nq=NQ, qcm=0, kvcm=None):
+def make(NR, swa, maxk=VLLM_MAX_KEYS, nq=NQ, qcm=0, kvcm=None, bs=BS, kvfp8=False):
     """The fragment for NR requests; swa = SWA (window 2048) or full attention. It stages enough
     page ids a CTA for maxk keys a request (PGN). nq < NQ: nq query rows a request (q / out row
     nq req + tok; query slots tok >= nq are padding, not stored); qcm / kvcm: the q / K / V load
-    cache policies (a launch that wrote q and the KV itself reads them at device scope)."""
+    cache policies (a launch that wrote q and the KV itself reads them at device scope).
+    bs: KV block (16 / 32); kvfp8: e4m3 KV bytes (scale 1.0) -> bf16 in registers (defaults = K3)."""
+    BS, KB = bs, 1 if kvfp8 else 2  # KB: bytes a KV element
     # K / V load cache policy: cached for SWA, nontemporal for full
     KCM = (0 if swa else CM_NT) if kvcm is None else kvcm
 
@@ -226,7 +236,18 @@ def make(NR, swa, maxk=VLLM_MAX_KEYS, nq=NQ, qcm=0, kvcm=None):
             ok = ok & (kg >= wlo)
         base = d.k + (
             fx.Int64(uniform(pg)) * d.v + fx.Int64(kvh * (BS * 2 * HD))
-        ) * fx.Int64(2)
+        ) * fx.Int64(KB)
+        if const_expr(kvfp8):  # 16 K + 16 V bytes a lane -> 16 bf16 pair words (exact)
+            k8 = [
+                ld_vec_if(
+                    ok, base, (kg % BS) * (HD // 2) + 4 * lch + o, 4, OOB_BOUND, KCM
+                )
+                for o in (0, HD // 4)
+            ]
+            return fx.Vector.from_elements(
+                [_dq8(k8[j][i], h) for j in range(2) for i in range(4) for h in (0, 1)],
+                fx.Int32,
+            )
         # dwords: row (kg % 16) of 128 bf16, channels [16 lch, 16 lch + 16)
         off = (kg % BS) * HD + 8 * lch
         kv = [
@@ -627,6 +648,8 @@ def make(NR, swa, maxk=VLLM_MAX_KEYS, nq=NQ, qcm=0, kvcm=None):
         run=run,
         key=f"attnfrag_nr{NR}_{'swa' if swa else 'full'}_c{CPG}_p{PD}_k{KCM}"
         + (f"_q{nq}_qc{qcm}" if (nq, qcm) != (NQ, 0) else "")
+        + (f"_b{bs}" if bs != 16 else "")
+        + ("_f8" if kvfp8 else "")
         + f"_{_SRC_HASH}",
     )
 
@@ -656,12 +679,17 @@ def vllm_desc(q, kv_cache, block_table, seq_lens, out, part, nreq, scale):
         and q.stride(-1) == 1
         and q.shape[-1] * (q.shape[-2] if q.dim() == 3 else 1) % (NH * HD) == 0
     )
-    assert kv_cache.dtype == torch.bfloat16 and tuple(kv_cache.shape[1:]) == (
-        HKV,
-        BS,
-        2 * HD,
-    ), kv_cache.shape
-    assert tuple(kv_cache.stride()[1:]) == (BS * 2 * HD, 2 * HD, 1), kv_cache.stride()
+    bs = kv_cache.shape[
+        2
+    ]  # 16 (K3) or 32 (make(bs=32)); e4m3 bytes only for make(kvfp8=True)
+    assert kv_cache.dtype in (
+        torch.bfloat16,
+        torch.uint8,
+        torch.float8_e4m3fn,
+    ) and tuple(kv_cache.shape[1:]) in ((HKV, 16, 2 * HD), (HKV, 32, 2 * HD)), (
+        kv_cache.shape
+    )
+    assert tuple(kv_cache.stride()[1:]) == (bs * 2 * HD, 2 * HD, 1), kv_cache.stride()
     assert (
         block_table.dtype == torch.int32
         and block_table.stride(1) == 1

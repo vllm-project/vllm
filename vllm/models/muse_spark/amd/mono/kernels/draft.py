@@ -70,6 +70,7 @@ from .dev import (
     st_if,
     traced,
     uniform,
+    xshfl,
 )
 from .k3 import _lay, bf_tile_load_mma, o_gate, sel_peer
 
@@ -145,9 +146,23 @@ def sfresh64(v):
     )  # fmt: skip
 
 
+def _q8pair(w2):
+    """A bf16 pair word -> its 2 e4m3 bytes (low 16 bits), as vLLM's FP8 insert at scale 1.0:
+    fmed3 to +-448 if finite, v_cvt_pk_fp8_f32 (RNE)."""
+    ys = []
+    for x in ((w2 << 16).bitcast(fx.Float32), (w2 & fx.Int32(-65536)).bitcast(fx.Float32)):
+        fin = (x.bitcast(fx.Int32) & fx.Int32(0x7F800000)) != fx.Int32(0x7F800000)
+        c = rocdl.fmed3(T.f32, x.ir_value(), fx.Float32(448.0).ir_value(), fx.Float32(-448.0).ir_value())
+        ys.append(fin.select(fx.Float32(c), x))
+    w = rocdl.cvt_pk_fp8_f32(T.i32, ys[0].ir_value(), ys[1].ir_value(), fx.Int32(0).ir_value(), False)
+    return fx.Int32(w) & fx.Int32(0xFFFF)
+
+
 @dataclass(frozen=True)
 class Build:
     S: int = 8  # rows: 8 (1 request) or 16 (2 requests)
+    bs: int = 16  # KV block (16 / 32)
+    kvfp8: bool = False  # e4m3 KV cache (scale 1.0): the stock insert rounding, bf16 attention
 
 
 def scratch_layout(S, world=W):
@@ -216,7 +231,8 @@ def build(key: Build):
     CO = OK_K // KCH // WAVES  # o_proj chunks a wave
     CD = FF // KCH // WAVES  # down_proj chunks a wave
     assert CO >= 1 and CD >= 1 and NQT == 5 and NH <= 32
-    FA = attn_frag.make(NR, True, nq=NQ, qcm=CM_DEV, kvcm=CM_DEV)
+    FA = attn_frag.make(NR, True, nq=NQ, qcm=CM_DEV, kvcm=CM_DEV, bs=key.bs, kvfp8=key.kvfp8)
+    BS, SH = key.bs, key.bs.bit_length() - 1
     FaLds = FA.Lds
     _KEYSTR = _KEYSTR + FA.key
     name = f"muse_dspark_s{S}"
@@ -561,17 +577,24 @@ def build(key: Build):
             kv = hh - HQ - isv.select(fx.Int32(HKV), fx.Int32(0))
             slot = uniform(ld_i32(slots, tr * 2))  # int64 slot_mapping: low word
             slot = (tt < R).select(slot, fx.Int32(-1))
+            if const_expr(key.kvfp8):  # the even lane stores 4 bytes: its pair + lane p ^ 1's
+                w8 = _q8pair(bf16_pair(o0, o1))
+                w8 = w8 | (xshfl(w8, 1) << 16)
             if slot >= 0:
-                eoff = fx.Int64(slot >> 4) * kvs + fx.Int64(
-                    (kv * 16 + (slot & 15)) * 128
+                eoff = fx.Int64(slot >> SH) * kvs + fx.Int64(
+                    (kv * BS + (slot & (BS - 1))) * 128
                     + isv.select(fx.Int32(HD), fx.Int32(0))
                 )
-                bo.buffer_store(
-                    bf16_pair(o0, o1),
-                    rsrc(kvc + eoff * fx.Int64(2)),
-                    p,
-                    cache_modifier=CM_DEV,
-                )
+                if const_expr(key.kvfp8):
+                    if (p % 2) == 0:
+                        bo.buffer_store(w8, rsrc(kvc + eoff), p // 2, cache_modifier=CM_DEV)
+                else:
+                    bo.buffer_store(
+                        bf16_pair(o0, o1),
+                        rsrc(kvc + eoff * fx.Int64(2)),
+                        p,
+                        cache_modifier=CM_DEV,
+                    )
 
     @traced
     def stage_qkv(
@@ -1235,7 +1258,7 @@ def build(key: Build):
     return launch
 
 
-def build_vllm(S=8, W=8):
+def build_vllm(S=8, W=8, bs=16, kvfp8=False):
     """The draft build vLLM launches for S rows (8 / 16: 1 / 2 requests of 7 rows), TP = 8."""
-    assert W == 8 and S in (8, 16), (S, W)
-    return Build(S=S)
+    assert W == 8 and S in (8, 16) and bs in (16, 32), (S, W, bs)
+    return Build(S=S, bs=bs, kvfp8=kvfp8)
