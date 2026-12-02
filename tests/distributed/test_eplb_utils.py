@@ -31,7 +31,10 @@ from vllm.distributed.eplb.rebalance_execute import (
 )
 from vllm.distributed.eplb.weight_loading import _current_placement
 from vllm.distributed.parallel_state import GroupCoordinator
-from vllm.model_executor.models.interfaces import get_mixture_of_experts_model
+from vllm.model_executor.models.interfaces import (
+    SupportsMultiModal,
+    get_mixture_of_experts_model,
+)
 from vllm.platforms import current_platform
 from vllm.utils.network_utils import get_open_port
 from vllm.v1.worker.gpu.eplb_utils import (
@@ -902,3 +905,116 @@ def test_generic_registration_starts_from_the_placement_used_at_load(monkeypatch
         assert layer.eplb_state.expert_load_view is not None
         assert layer.eplb_state.logical_replica_count.tolist() == [2] * 4
         assert _current_placement(layer) == placement
+
+
+class _EplbTestMoEModelConfig(_EplbTestModelConfig):
+    is_moe = True
+
+
+# Module-level, as `hash_config_cached` keys on the identity of the config.
+_EPLB_TEST_MOE_DRAFT_CONFIG = _EplbTestMoEModelConfig("moe-draft")
+
+
+@override_parallel_groups(SingleRankGroup())
+def test_draft_and_target_without_moe_interface_register_separately(monkeypatch):
+    """A MoE draft of a method that supports draft EPLB registers through its
+    layers next to its target. Each model keeps its own load view, and
+    disabling unregistered layers once the target has registered must leave
+    the registered draft alone."""
+    vllm_config = make_eplb_vllm_config(num_redundant_experts=4)
+    eplb_config = vllm_config.parallel_config.eplb_config
+    eplb_config.use_async = False
+    eplb_config.communicator = "torch_gloo"
+    draft = _moe_stack(vllm_config, (4,), prefix="draft")
+    target = _moe_stack(vllm_config)
+    target_model_config, _ = _EPLB_TEST_MODEL_CONFIGS
+    speculative_config = fake_speculative_config(
+        method="eagle3",
+        draft_enable_eplb=True,
+        draft_model_config=_EPLB_TEST_MOE_DRAFT_CONFIG,
+    )
+    monkeypatch.setattr(eplb_state_module, "CpuGpuEvent", _EplbTestEvent)
+    monkeypatch.setattr(eplb_state_module, "get_eplb_group", SingleRankGroup)
+    monkeypatch.setattr(
+        eplb_state_module,
+        "create_eplb_communicator",
+        lambda *args, **kwargs: SimpleNamespace(owned_expert_buffer=None),
+    )
+    controller = EPLBController(vllm_config.parallel_config, torch.device("cpu"))
+    controller.prepare_load()
+    speculator_states: list[EplbState] = []
+    # Only `.model` and `.set_eplb_state` of the speculator are used here.
+    speculator = SimpleNamespace(model=draft, set_eplb_state=speculator_states.append)
+
+    assert controller.maybe_register_speculator(
+        speculator, speculative_config, load_dummy_weights=False
+    )
+    assert controller.maybe_register_model(target, target_model_config)
+
+    state = controller.state
+    assert state is not None
+    assert speculator_states == [state]
+    for model, model_config in (
+        (draft, _EPLB_TEST_MOE_DRAFT_CONFIG),
+        (target, target_model_config),
+    ):
+        model_state = state.model_states[hash_config_cached(model_config)]
+        # Fault-tolerance reload and elastic EP look the model up again.
+        assert model_state.model is get_mixture_of_experts_model(model)
+        assert model_state.model.num_moe_layers == len(model)
+        load_buffer = model_state.expert_load_pass_buffer
+        for idx, layer in enumerate(model):
+            layer_state = layer.eplb_state
+            assert layer_state is not None
+            assert (
+                layer_state.expert_load_view.data_ptr() == load_buffer[idx].data_ptr()
+            )
+
+
+@override_parallel_groups(SingleRankGroup())
+def test_layers_with_different_expert_counts_fail_startup_with_elastic_ep():
+    """Elastic EP resizes the expert slots of every MoE layer through EPLB, so
+    a model that EPLB declines for its layout (all its layers built with EPLB)
+    must fail at startup too, not at scale-up."""
+    vllm_config = make_eplb_vllm_config(num_redundant_experts=4)
+    model = _moe_stack(vllm_config, (4, 8))
+    vllm_config.parallel_config.enable_elastic_ep = True
+    controller = EPLBController(vllm_config.parallel_config, torch.device("cpu"))
+
+    with pytest.raises(ValueError, match="EPLB does not support ModuleList"):
+        controller.maybe_register_model(model, vllm_config.model_config)
+
+
+class _TextModelWithoutMoEInterface(torch.nn.Module):
+    def __init__(self, layers: torch.nn.ModuleList):
+        super().__init__()
+        self.layers = layers
+
+    def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+        return input_ids
+
+
+class _MultiModalModelWithoutMoEInterface(torch.nn.Module, SupportsMultiModal):
+    def __init__(self, text_model: torch.nn.Module):
+        super().__init__()
+        self.text_model = text_model
+
+
+@pytest.mark.parametrize("has_language_model", [True, False])
+@override_parallel_groups(SingleRankGroup())
+def test_multimodal_model_without_moe_interface_is_registered_from_its_layers(
+    has_language_model: bool,
+):
+    """A multimodal model is an EPLB model through its language model only if
+    that implements `MixtureOfExperts`. Otherwise, also when it exposes no
+    language model, EPLB must still find its MoE layers."""
+    layers = _moe_stack(make_eplb_vllm_config(num_redundant_experts=4))
+    model = _MultiModalModelWithoutMoEInterface(
+        _TextModelWithoutMoEInterface(layers) if has_language_model else layers
+    )
+
+    moe_model = get_mixture_of_experts_model(model)
+
+    assert moe_model is not None
+    assert list(moe_model.moe_layers) == list(layers)
+    assert moe_model.num_physical_experts == 8
