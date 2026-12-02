@@ -280,6 +280,9 @@ class _SecondaryTierFacingParent(ParentManager):
             req_context, exclude_tier_idx=self._origin_idx
         )
 
+    def on_demand(self, keys: Collection[OffloadKey], at: float) -> None:
+        self._m.primary_tier.on_demand(keys, at)
+
 
 class TieringOffloadingManager(OffloadingManager):
     """Orchestrates multi-tier KV cache offloading.
@@ -633,7 +636,9 @@ class TieringOffloadingManager(OffloadingManager):
             tiers = self.secondary_tiers
         for tier in tiers:
             i = self._tier_index[tier]
-            for completed_job in tier.get_finished_jobs():
+            finished_jobs = list(tier.get_finished_jobs())
+            tier.report_demand(self._tier_parents[tier])
+            for completed_job in finished_jobs:
                 job_id = completed_job.job_id
                 job_metadata = self._pop_job(job_id)
                 assert job_metadata is not None, (
@@ -1173,6 +1178,7 @@ class TieringOffloadingManager(OffloadingManager):
                 if state.request_level_tiers is None:
                     state.request_level_tiers = set()
                 state.request_level_tiers.add(tier_idx)
+        self.primary_tier.on_new_request(req_context)
         self._req_state[req_context.req_id] = state
 
         policy = (
@@ -1246,6 +1252,7 @@ class TieringOffloadingManager(OffloadingManager):
         # safe: _maybe_finalize_request() holds off while pending_cascade_keys is
         # non-empty, so nothing finalizes early and the list still drains.
         self._flush_pending_cascades()
+        self.primary_tier.on_schedule_end(context)
         for tier in self.secondary_tiers:
             tier.on_schedule_end(context)
 

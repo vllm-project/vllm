@@ -2,7 +2,6 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 mod encoding;
-mod writer;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -10,6 +9,7 @@ use std::sync::Arc;
 use serde_json::Value;
 use vllm_text::tokenizer::DynTokenizer;
 
+use super::prompt_writer::{PromptWriter, SpecialTokenizer};
 use super::{ChatRenderer, RenderedPrompt};
 use crate::error::Result;
 use crate::request::ChatRequest;
@@ -18,7 +18,7 @@ use crate::request::ChatRequest;
 pub struct Glm5NextChatRenderer {
     default_template_kwargs: HashMap<String, Value>,
     multimodal: bool,
-    tokenizer: Option<Arc<writer::ControlTokenizer>>,
+    tokenizer: Option<Arc<SpecialTokenizer>>,
 }
 
 impl Glm5NextChatRenderer {
@@ -33,7 +33,11 @@ impl Glm5NextChatRenderer {
     /// Render token IDs: control tokens use added-vocabulary IDs and literal
     /// text uses the base vocabulary.
     pub fn with_tokenizer(mut self, tokenizer: DynTokenizer) -> Result<Self> {
-        self.tokenizer = Some(Arc::new(writer::ControlTokenizer::new(tokenizer)?));
+        self.tokenizer = Some(Arc::new(SpecialTokenizer::new(
+            tokenizer,
+            &encoding::CONTROL_TOKENS,
+            &[],
+        )?));
         Ok(self)
     }
 
@@ -53,7 +57,7 @@ impl ChatRenderer for Glm5NextChatRenderer {
         }
         let messages = encoding::messages(&request.messages);
         let tools = encoding::tools(request.tools());
-        let mut out = writer::Glm5PromptWriter::new(self.tokenizer.as_deref());
+        let mut out = PromptWriter::new(self.tokenizer.as_deref());
         let media_order = encoding::render_into(
             &mut out,
             &messages,

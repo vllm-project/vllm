@@ -351,7 +351,7 @@ def test_get_kwargs(dummy_config_kwargs):
     json_tip = "Should either be a valid JSON string or JSON keys"
     assert json_tip in kwargs["json_tip"]["help"]
     # nested config should construct the nested config
-    assert kwargs["nested_config"]["type"]('{"field": 2}') == NestedConfig(2)  # type: ignore[call-arg]
+    assert kwargs["nested_config"]["type"]('{"field": 2}') == NestedConfig(2)
 
 
 @pytest.mark.parametrize(
@@ -718,6 +718,24 @@ def test_multi_node_world_size_includes_pcp():
     )
     vllm_config = engine_args.create_engine_config()
     assert vllm_config.parallel_config.world_size == 2
+
+
+def test_data_parallel_coordinator_startup_timeout_flows_into_parallel_config():
+    parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
+    args = parser.parse_args(
+        [
+            "--model",
+            "facebook/opt-125m",
+            "--data-parallel-coordinator-startup-timeout-seconds",
+            "300",
+        ]
+    )
+
+    config = EngineArgs.from_cli_args(args).create_engine_config()
+
+    assert (
+        config.parallel_config.data_parallel_coordinator_startup_timeout_seconds == 300
+    )
 
 
 def test_prefix_cache_default():
