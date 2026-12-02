@@ -77,6 +77,7 @@ pub struct RenderConfig {
     pub limit_mm_per_prompt: MmLimitPerPrompt,
     /// Default overrides for multimodal processor options.
     pub mm_processor_kwargs: HashMap<String, Value>,
+    pub media_io_kwargs: vllm_chat::multimodal::MediaIoKwargs,
     pub tls: Option<TlsConfig>,
 }
 
@@ -208,6 +209,7 @@ async fn build_state(config: &RenderConfig) -> Result<Arc<RenderState>> {
             default_chat_template_kwargs: config.default_chat_template_kwargs.clone(),
             limit_mm_per_prompt: config.limit_mm_per_prompt.clone(),
             mm_processor_kwargs: config.mm_processor_kwargs.clone(),
+            media_io_kwargs: config.media_io_kwargs,
         },
     )
     .await
@@ -431,6 +433,7 @@ mod tests {
             dtype: None,
             limit_mm_per_prompt: Default::default(),
             mm_processor_kwargs: Default::default(),
+            media_io_kwargs: Default::default(),
             tls: None,
         }
     }

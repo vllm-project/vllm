@@ -305,6 +305,8 @@ fn transform_error_kind(error: &llm_multimodal::TransformError) -> ErrorKind {
         TransformError::InvalidShape { .. }
         | TransformError::EmptyBatch
         | TransformError::InconsistentShapes
+        | TransformError::ReserveRefused(_)
+        | TransformError::CpuBudgetExhausted(_)
         | TransformError::ShapeError(_) => ErrorKind::Internal,
     }
 }

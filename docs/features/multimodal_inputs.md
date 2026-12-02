@@ -890,6 +890,34 @@ Full example: [examples/generate/multimodal/openai_chat_completion_client_for_mu
     export VLLM_VIDEO_FETCH_TIMEOUT=<timeout>
     ```
 
+#### Rust Frontend Video Sampling
+
+The Rust frontend accepts CPU video sampling defaults through
+`--media-io-kwargs`, for example:
+
+```bash
+vllm-rs serve nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4 \
+  --media-io-kwargs '{"video":{"fps":2,"num_frames":256}}'
+```
+
+Supported FPS values are 0.2 through 5; supported frame budgets are integers
+from 1 through 256. Models using the uniform video loader support both fields.
+Other model-specific samplers can reject `num_frames`. Omitting the settings
+preserves the model's existing sampling policy and defaults.
+
+The native gRPC `GenerateRequest.media_io_kwargs` accepts the same supported
+video fields. A request setting only `fps` clears the startup frame budget; a
+request setting only `num_frames` clears the startup FPS target. An absent or
+empty override keeps the startup settings. Settings apply before decoding to
+URL, data-URI, and raw-byte videos, and changed sampling scopes caller UUIDs
+so incompatible video features do not share cache entries.
+
+This support does not add per-request settings to the Rust HTTP API. Decoder
+backend settings such as `backend: pynvvideocodec` remain unsupported and fail
+validation. GPU decoding, GPU IPC memory configuration, and video pruning
+require separate support; this example is not equivalent to a recipe using
+those features.
+
 #### Video Decoding Backend
 
 vLLM decodes video bytes into frames using a selectable decoding backend. Four
