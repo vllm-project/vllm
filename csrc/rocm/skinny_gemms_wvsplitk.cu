@@ -76,7 +76,7 @@ torch::Tensor wvSplitK(const at::Tensor& in_a, const at::Tensor& in_b,
 // the generic rows. fp16 and wave32 do not spill.
 //
 // A YTILE 3/4 row routes to hf_ when M % YTILE != 0; sml_ at YTILE 2 beats
-// the fragmented hf_ tile there (wave64, both dtypes, measured).
+// the fragmented hf_ tile there (wave64, both dtypes).
 #define WVSPLIT_TILE_GENERIC(_THRDS, _WVPRGRP, _sYT, __N)            \
   {                                                                  \
     bool fit_lds = (Kbp_in * N_in <= max_lds_len);                   \

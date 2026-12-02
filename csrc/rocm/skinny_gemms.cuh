@@ -45,12 +45,6 @@
   #define __HIP__MI3XX__
 #endif
 
-#if defined(__HIPCC__) && defined(__gfx942__)
-  #define __HIP__MI300__
-#elif defined(__HIPCC__) && defined(__gfx950__)
-  #define __HIP__MI350__
-#endif
-
 // gfx1170 and gfx1171 predefine __GFX11__ but have the RDNA4 FP8 dot
 // instruction (v_dot4_f32_fp8_fp8), so wvSplitKQ uses the __GFX12__ path.
 #if defined(__gfx1170__) || defined(__gfx1171__)
@@ -339,7 +333,7 @@ __global__ void LLGemm1_kernel(const scalar_t* in_a, const scalar_t* in_b,
   }
 }
 
-#if defined(__HIP__GFX1X__) || defined(__HIP__MI350__)
+#if defined(__HIP__GFX1X__) || defined(__gfx950__)
   // VOP3-P dots; gfx942/gfx90a have no packed bf16 form and widen it below.
   #define DOT2C(V0, V2, V3)                                                \
     if constexpr (std::is_same_v<scalar_t, half>) {                        \
@@ -1021,7 +1015,7 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS)
   constexpr int max_lds_len = LDS_SIZE / 2;
   // MI350 uses the packed bf16 dot instead; the MFMA path's floatx4
   // accumulators spill at YTILE 3/4.
-  #if defined(__HIP__MI300__)
+  #if defined(__gfx942__)
   constexpr bool use_mfma = (std::is_same_v<scalar_t, __hip_bfloat16>);
   #else
   constexpr bool use_mfma = false;
@@ -1257,7 +1251,7 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS)
                  const scalar_t* __restrict__ BIAS, scalar_t* C,
                  const int _WvPrGrp, const int CuCount) {
   constexpr int max_lds_len = LDS_SIZE / 2;
-  #if defined(__HIP__MI300__)
+  #if defined(__gfx942__)
   constexpr bool use_mfma = (std::is_same_v<scalar_t, __hip_bfloat16>);
   #else
   constexpr bool use_mfma = false;
@@ -1491,7 +1485,7 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS)
                      const scalar_t* __restrict__ BIAS, scalar_t* C,
                      const int _WvPrGrp, const int CuCount) {
   constexpr int max_lds_len = LDS_SIZE / 2;
-  #if defined(__HIP__MI300__)
+  #if defined(__gfx942__)
   constexpr bool use_mfma = (std::is_same_v<scalar_t, __hip_bfloat16>);
   #else
   constexpr bool use_mfma = false;
