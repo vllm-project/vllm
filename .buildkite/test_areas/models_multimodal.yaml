@@ -246,7 +246,10 @@ steps:
   - vllm/
   - "!vllm/distributed/kv_transfer/"
   - tests/models/multimodal/generation
+  - tests/models/multimodal/test_cohere_asr.py
+  - tests/models/multimodal/test_conformer_encoder.py
   - tests/models/multimodal/test_mapping.py
+  - tests/models/multimodal/test_nano_nemotron_vl.py
   commands:
     - >-
       pytest -v -s
@@ -254,6 +257,12 @@ steps:
       -m 'not core_model'
       --ignore models/multimodal/generation/test_common.py
     - pytest -v -s models/multimodal/test_mapping.py
+    - >-
+      pytest -v -s
+      models/multimodal/test_cohere_asr.py
+      models/multimodal/test_conformer_encoder.py
+      models/multimodal/test_nano_nemotron_vl.py
+      -m 'not core_model'
   mirror:
     amd:
       automatic_shard: true

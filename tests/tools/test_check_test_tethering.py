@@ -25,11 +25,13 @@ from tools.pre_commit.check_test_tethering import (
     _to_repo_relative,
     all_test_modules,
     allowlist_entries_missing_reason,
+    deselected_tests,
     is_test_module,
     is_tethered,
     load_allowlist,
     load_selections,
     main,
+    marker_expr_selects,
     normalize_test_path,
     run_changed_files_check,
     run_full_scan,
@@ -778,7 +780,7 @@ def test_tethering_is_deterministic():
 def test_allowlist_entries_are_well_formed():
     allowlist = load_allowlist()
     assert allowlist, "allowlist should not be empty while gaps remain"
-    assert all(is_test_module(path) for path in allowlist)
+    assert all(is_test_module(path.partition("::")[0]) for path in allowlist)
     assert all(not path.startswith("/") for path in allowlist)
 
 
@@ -902,3 +904,233 @@ def test_main_flags_an_untethered_file(monkeypatch):
 def test_to_repo_relative_accepts_absolute_paths():
     absolute = str(REPO_ROOT / "tests" / "kernels" / "test_a.py")
     assert _to_repo_relative(absolute) == "tests/kernels/test_a.py"
+
+
+# --------------------------------------------------------------------------- #
+# Marker filters
+# --------------------------------------------------------------------------- #
+
+
+def test_marker_expression_is_kept_without_changing_collection():
+    (selection,) = _parse_command("pytest -v -s kernels -m 'not core_model'")
+    assert isinstance(selection, PytestSelection)
+    assert selection.marker_expr == "not core_model"
+    assert selection.runs("kernels/test_a.py")
+
+
+@pytest.mark.parametrize(
+    ("expr", "marks", "expected"),
+    [
+        ("core_model", [("core_model", {})], True),
+        ("core_model", [("cpu_test", {})], False),
+        ("not core_model", [], True),
+        # A bare name matches the marker whatever its arguments are.
+        ("distributed", [("distributed", {"num_gpus": 4})], True),
+        ("distributed(num_gpus=2)", [("distributed", {"num_gpus": 2})], True),
+        ("distributed(num_gpus=2)", [("distributed", {"num_gpus": 4})], False),
+        ("distributed(num_gpus=2)", [("distributed", {})], False),
+        (
+            "distributed(num_gpus=1) or distributed(num_gpus=2)",
+            [("distributed", {"num_gpus": 2})],
+            True,
+        ),
+        (
+            "split(group=0) and not core_model",
+            [("split", {"group": 0}), ("core_model", {})],
+            False,
+        ),
+        ("(not slow_test) and (not distributed)", [("slow_test", {})], False),
+    ],
+)
+def test_marker_expression_evaluation(expr, marks, expected):
+    assert marker_expr_selects(expr, marks) is expected
+
+
+@pytest.mark.parametrize(
+    ("expr", "marks"),
+    [
+        ("$MARKERS", []),
+        ("core_model and", []),
+        ("core_model cpu_test", []),
+        ("distributed(num_gpus=N)", [("distributed", {"num_gpus": 2})]),
+        # A marker argument that is not a literal in the test source.
+        ("distributed(num_gpus=2)", [("distributed", {"num_gpus": checker._DYNAMIC})]),
+    ],
+)
+def test_undecidable_marker_expression_raises(expr, marks):
+    """Callers treat these as "selects the test": guessing `False` would
+    report tests that do run."""
+    with pytest.raises(ValueError):
+        marker_expr_selects(expr, marks)
+
+
+_MARKED_MODULE = textwrap.dedent(
+    """\
+    import pytest
+    from tests.utils import multi_gpu_test
+
+    CORE = pytest.param(1, marks=pytest.mark.core_model)
+
+    def test_unmarked(): ...
+
+    @pytest.mark.core_model
+    def test_marked(): ...
+
+    @pytest.mark.skipif(True, reason="x")
+    @pytest.mark.parametrize("x", [1, (-2, "a")])
+    def test_literal_params(x): ...
+
+    @pytest.mark.parametrize("x", [pytest.param(1, marks=pytest.mark.core_model)])
+    def test_param_marks(x): ...
+
+    @pytest.mark.parametrize("x", [CORE, *OTHERS])
+    def test_named_params(x): ...
+
+    @pytest.mark.parametrize("x", CASES)
+    def test_named_argvalues(x): ...
+
+    @multi_gpu_test(num_gpus=2)
+    def test_helper_decorator(): ...
+
+    class TestMarked:
+        pytestmark = [pytest.mark.core_model]
+        def test_method(self): ...
+
+    @pytest.mark.slow_test
+    class TestUnselected:
+        async def test_method(self): ...
+
+    class TestDerived(Base):
+        def test_method(self): ...
+
+    class TestNotCollected:
+        __test__ = False
+        def test_method(self): ...
+    """
+)
+
+
+def _write_module(repo: Path, source: str) -> str:
+    (repo / "tests" / "kernels" / "test_new.py").write_text(source)
+    return "tests/kernels/test_new.py"
+
+
+def test_tests_no_marker_filter_selects_are_reported(fake_repo):
+    """Only tests whose markers are certain are reported: a helper decorator,
+    a base class, or a name standing for `pytest.param(marks=...)` could each
+    add `core_model`."""
+    path = _write_module(fake_repo, _MARKED_MODULE)
+    selections = _parse_command("pytest -v -s kernels -m core_model")
+    assert list(deselected_tests(path, selections)) == [
+        f"{path}::test_unmarked",
+        f"{path}::test_literal_params",
+        f"{path}::TestUnselected::test_method",
+    ]
+
+
+@pytest.mark.parametrize(
+    "other_job",
+    [
+        "pytest -v -s kernels/test_new.py",
+        "pytest -v -s kernels -m 'not core_model'",
+        # Commands whose files this check cannot name may run any of them.
+        "find kernels -name 'test_*.py' | grep -v slow | xargs pytest -v -s",
+        "pytest -v -s kernels/${SUITE}.py",
+        'for f in kernels/test_*.py; do pytest -v -s "$f"; done',
+        "uv run pytest -v -s kernels",
+    ],
+)
+def test_a_second_job_that_may_run_the_test_reports_nothing(fake_repo, other_job):
+    path = _write_module(fake_repo, _MARKED_MODULE)
+    selections = [
+        *_parse_command("pytest -v -s kernels -m core_model"),
+        *_parse_command(other_job),
+    ]
+    assert deselected_tests(path, selections) == {}
+
+
+@pytest.mark.parametrize(
+    "module",
+    [
+        "pytestmark = [pytest.mark.cpu_test] if FLAG else []\ndef test_x(): ...",
+        "pytestmark = []\npytestmark.append(pytest.mark.core_model)\ndef test_x(): ...",
+        (
+            "pytestmark = pytest.mark.a\npytestmark = pytest.mark.core_model\n"
+            "def test_x(): ..."
+        ),
+        "from tests.marks import pytestmark\ndef test_x(): ...",
+        # A fixture's params can carry marks for every test that uses it.
+        (
+            "@pytest.fixture(params=[pytest.param(1, marks=pytest.mark.core_model)])\n"
+            "def server(request): ...\ndef test_x(server): ..."
+        ),
+    ],
+)
+def test_markers_set_outside_the_test_report_nothing(fake_repo, module):
+    path = _write_module(fake_repo, f"import pytest\n{module}\n")
+    selections = _parse_command("pytest -v -s kernels -m core_model")
+    assert deselected_tests(path, selections) == {}
+
+
+@pytest.mark.parametrize(
+    "conftest",
+    [
+        "@pytest.fixture(params=CASES)\ndef server(request): ...",
+        "def pytest_generate_tests(metafunc): ...",
+    ],
+)
+def test_conftest_that_can_parametrize_reports_nothing(fake_repo, conftest, capsys):
+    (fake_repo / "tests" / "conftest.py").write_text(f"import pytest\n{conftest}\n")
+    selections = _parse_command("pytest -v -s kernels -m core_model")
+    assert deselected_tests("tests/kernels/test_new.py", selections) == {}
+    assert run_full_scan(selections, set(), strict=False) == 0
+    assert "`-m` filters were not checked" in capsys.readouterr().out
+
+
+def test_unresolved_pytest_command_is_noted(fake_repo, capsys):
+    selections = _parse_command("pytest -v -s kernels/${SUITE}.py")
+    assert run_full_scan(selections, {"tests/kernels/test_new.py"}, strict=False) == 0
+    assert "`-m` filters were not checked" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "find kernels -name 'test_*.py' | xargs pytest -v -s",
+        "find kernels -name 'test_*.py' | sort | xargs -r pytest -m 'not core_model'",
+    ],
+)
+def test_find_sweep_that_feeds_pytest_is_resolved(command):
+    assert not any(map(checker._is_unresolved, _parse_command(command)))
+
+
+def test_deselected_test_fails_both_modes_until_allowlisted(fake_repo, capsys):
+    selections = _parse_command("pytest -v -s kernels -m core_model")
+    path = "tests/kernels/test_new.py"
+    node = f"{path}::test_x"
+
+    assert run_changed_files_check([path], selections, set()) == 1
+    assert run_full_scan(selections, set(), strict=False) == 1
+    assert (
+        capsys.readouterr().out.count(
+            f"error: {node} runs in no Buildkite job: only collected with "
+            "`-m core_model`"
+        )
+        == 2
+    )
+
+    assert run_changed_files_check([path], selections, {node}) == 0
+    assert run_full_scan(selections, {node}, strict=True) == 0
+    # A file-level entry covers its tests in both modes as well.
+    assert run_changed_files_check([path], selections, {path}) == 0
+    assert run_full_scan(selections, {path}, strict=False) == 0
+
+
+def test_stale_deselected_allowlist_entry_is_reported(fake_repo, capsys):
+    """A `path::test` entry goes stale once a job selects the test."""
+    allowlist = {"tests/kernels/test_new.py::test_x"}
+    assert run_full_scan(_parse_command("pytest -v -s kernels"), allowlist, strict=True)
+    assert "test_x is no longer deselected" in capsys.readouterr().out
+    # With no job collecting the file, only the untethered error applies.
+    run_full_scan([], allowlist, strict=False)
+    assert "no longer deselected" not in capsys.readouterr().out

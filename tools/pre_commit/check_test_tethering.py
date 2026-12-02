@@ -21,6 +21,10 @@ How it works
    (`tools/pre_commit/test_tethering_allowlist.txt` - the set of pre-existing
    gaps, which is only ever meant to shrink). Every allowlist entry must carry a
    trailing `# <reason>`; a bare path line is itself an error.
+4. A collected file can still hold tests that never run: when every job that
+   collects it passes `-m <expr>`, a test none of those expressions selects
+   is reported as `path::test`. Markers are read from the source, and a test
+   whose markers are not certain from it counts as run (`deselected_tests`).
 
 Modes
 -----
@@ -44,7 +48,9 @@ Usage::
 """
 
 import argparse
+import ast
 import fnmatch
+import functools
 import shlex
 import subprocess
 import sys
@@ -187,11 +193,13 @@ def _glob_match_path(pattern: str, path: str) -> bool:
 class PytestSelection:
     """A `pytest`-style command: run everything under `included_paths`
     except what an `--ignore` (path prefix) or `--ignore-glob` (whole-path
-    `fnmatch`) removes."""
+    `fnmatch`) removes. `marker_expr` is its `-m` expression, which
+    narrows the collected files to some of their tests."""
 
     included_paths: list[str] = field(default_factory=list)
     ignored_paths: list[str] = field(default_factory=list)
     ignored_globs: list[str] = field(default_factory=list)
+    marker_expr: str | None = None
 
     def runs(self, test_file: str) -> bool:
         included = any(self._arg_covers(arg, test_file) for arg in self.included_paths)
@@ -263,8 +271,8 @@ def _parse_pytest_command(tokens: list[str]) -> PytestSelection:
     Positional path args are the included paths; `--ignore` values (and a
     bare-path `--deselect`) are ignored paths, `--ignore-glob` values are
     ignored globs. Value-taking options and their values, and every other flag,
-    are skipped. `-k` / `-m` filtering is intentionally *not* modelled - a
-    file that a marker expression narrows is still "run".
+    are skipped. A `-m` expression is kept for `deselected_tests`; it does
+    not change which files the command collects. `-k` is not modelled.
     """
     selection = PytestSelection()
 
@@ -288,6 +296,8 @@ def _parse_pytest_command(tokens: list[str]) -> PytestSelection:
             # bare-path deselect removes anything at file granularity.
             if value and "::" not in value:
                 selection.ignored_paths.append(value)
+        elif token == "-m":
+            selection.marker_expr = next(tokens, None)
         elif token in PYTEST_OPTIONS_WITH_VALUE:
             next(tokens, None)  # consume and discard the option's value
         elif token.startswith("-"):
@@ -655,13 +665,22 @@ def _parse_command(command: str, visited: set[str] | None = None) -> list[Select
     visited = visited if visited is not None else set()
     stages = _split_shell_stages(command)
     selections: list[Selection] = []
-    for index, (_, tokens) in enumerate(stages):
+    in_find_pipeline = False
+    for index, (sep, tokens) in enumerate(stages):
+        in_find_pipeline = in_find_pipeline and sep == "|"
+        found: list[Selection] = []
         for selection in _classify_subcommand(tokens, visited):
-            if isinstance(selection, FindSelection) and not _find_feeds_pytest(
-                stages, index
-            ):
-                continue
-            selections.append(selection)
+            if isinstance(selection, FindSelection):
+                if not _find_feeds_pytest(stages, index):
+                    continue
+                in_find_pipeline = True
+            found.append(selection)
+        # A stage that names pytest but resolves to no selection (`uv run
+        # pytest`, a loop body, `find | grep | xargs pytest`) may run any file;
+        # an empty selection records that without inventing coverage.
+        if not found and not in_find_pipeline and PYTEST_COMMANDS.intersection(tokens):
+            found.append(PytestSelection())
+        selections.extend(found)
     return selections
 
 
@@ -747,6 +766,254 @@ def is_tethered(test_file: str, selections: list[Selection]) -> bool:
 
 
 # --------------------------------------------------------------------------- #
+# Marker filters - "which tests does every job's `-m` leave out?"
+# --------------------------------------------------------------------------- #
+
+# A marker as written in a test's source: its name and keyword arguments.
+Mark = tuple[str, dict[str, object]]
+# Stands in for a marker keyword argument that is not a literal.
+_DYNAMIC = object()
+
+
+def marker_expr_selects(expr: str, marks: list[Mark]) -> bool:
+    """Evaluate a pytest `-m` expression (`not` / `and` / `or`, parentheses,
+    `name` and `name(kwarg=value)`) against one test's markers. That grammar
+    is a subset of Python's, so the expression is parsed as one. Raises
+    `ValueError` for what it cannot decide: any other syntax, or a keyword
+    match against a non-literal marker argument."""
+
+    def selects(node: ast.expr) -> bool:
+        match node:
+            case ast.BoolOp(op=ast.And(), values=values):
+                return all(selects(value) for value in values)
+            case ast.BoolOp(op=ast.Or(), values=values):
+                return any(selects(value) for value in values)
+            case ast.UnaryOp(op=ast.Not(), operand=operand):
+                return not selects(operand)
+            case ast.Name(id=name):
+                return any(mark_name == name for mark_name, _ in marks)
+            case ast.Call(func=ast.Name(id=name), args=[], keywords=keywords):
+                wanted = {kw.arg: ast.literal_eval(kw.value) for kw in keywords}
+                for mark_name, kwargs in marks:
+                    if mark_name != name:
+                        continue
+                    if any(kwargs.get(key) is _DYNAMIC for key in wanted):
+                        raise ValueError(f"{name} has a non-literal argument")
+                    if all(k in kwargs and kwargs[k] == v for k, v in wanted.items()):
+                        return True
+                return False
+        raise ValueError(f"cannot evaluate marker expression {expr!r}")
+
+    try:
+        tree = ast.parse(expr.strip(), mode="eval")
+    except SyntaxError:
+        raise ValueError(f"cannot parse marker expression {expr!r}") from None
+    return selects(tree.body)
+
+
+def _literal_mark(node: ast.expr) -> Mark | None:
+    """`pytest.mark.<name>` or `pytest.mark.<name>(...)` as a `Mark`;
+    `None` for any other expression."""
+    kwargs: dict[str, object] = {}
+    if isinstance(node, ast.Call):
+        for keyword in node.keywords:
+            if keyword.arg is None:  # `**kwargs`
+                return None
+            is_literal = isinstance(keyword.value, ast.Constant)
+            kwargs[keyword.arg] = keyword.value.value if is_literal else _DYNAMIC
+        node = node.func
+    match node:
+        case ast.Attribute(
+            value=ast.Attribute(value=ast.Name(id="pytest"), attr="mark"), attr=name
+        ):
+            return name, kwargs
+    return None
+
+
+def _is_literal(node: ast.expr | None) -> bool:
+    """True for a constant, or a list / tuple / set / dict display of them."""
+    match node:
+        case ast.Constant() | ast.UnaryOp(op=ast.USub(), operand=ast.Constant()):
+            return True
+        case ast.List(elts=elts) | ast.Tuple(elts=elts) | ast.Set(elts=elts):
+            return all(map(_is_literal, elts))
+        case ast.Dict(keys=keys, values=values):
+            return all(map(_is_literal, [*keys, *values]))
+    return False
+
+
+def _parametrize_can_add_marks(call: ast.expr) -> bool:
+    """`parametrize` attaches markers through `pytest.param(marks=...)`,
+    which a name or call among the argvalues can stand for, so only a list or
+    tuple of literals is known to add none."""
+    if not isinstance(call, ast.Call):
+        return True
+    values = next(
+        (keyword.value for keyword in call.keywords if keyword.arg == "argvalues"),
+        call.args[1] if len(call.args) > 1 else None,
+    )
+    return not (isinstance(values, ast.List | ast.Tuple) and _is_literal(values))
+
+
+def _fixture_params_can_add_marks(tree: ast.AST) -> bool:
+    """True if `tree` can parametrize tests out of their sight: a fixture
+    whose `params` are not all literals, or a `pytest_generate_tests`
+    hook. A `pytest.param(marks=...)` there marks every test it reaches."""
+    for node in ast.walk(tree):
+        match node:
+            case ast.FunctionDef(name="pytest_generate_tests"):
+                return True
+            case ast.Call(
+                func=ast.Name(id="fixture") | ast.Attribute(attr="fixture"),
+                keywords=keywords,
+            ):
+                if any(
+                    keyword.arg is None
+                    or (keyword.arg == "params" and not _is_literal(keyword.value))
+                    for keyword in keywords
+                ):
+                    return True
+    return False
+
+
+@functools.cache
+def _conftest_can_add_marks(conftest: Path) -> bool:
+    try:
+        return _fixture_params_can_add_marks(ast.parse(conftest.read_bytes()))
+    except OSError:
+        return False
+    except (SyntaxError, ValueError):
+        return True
+
+
+def _marks_from(nodes: list[ast.expr]) -> list[Mark] | None:
+    """The markers a decorator list (or a `pytestmark` value) applies, or
+    `None` when one of them is not a literal mark and could add any marker."""
+    marks = []
+    for node in nodes:
+        mark = _literal_mark(node)
+        if mark is None:
+            return None
+        if mark[0] == "parametrize" and _parametrize_can_add_marks(node):
+            return None
+        marks.append(mark)
+    return marks
+
+
+def static_test_marks(tree: ast.Module) -> dict[str, list[Mark] | None]:
+    """Map each test function in a parsed module (`test_x`,
+    `TestY::test_x`) to the markers it carries, or to `None` when they
+    cannot be read statically."""
+    tests: dict[str, list[Mark] | None] = {}
+    literal_pytestmarks = 0
+
+    def visit(body: list[ast.stmt], scope: list[Mark] | None, prefix: str) -> None:
+        nonlocal literal_pytestmarks
+        assigned = [
+            stmt.value
+            for stmt in body
+            if isinstance(stmt, ast.Assign)
+            and ast.unparse(stmt.targets[0]) == "pytestmark"
+        ]
+        literal_pytestmarks += len(assigned)
+        if len(assigned) == 1:
+            (value,) = assigned
+            added = _marks_from(
+                value.elts if isinstance(value, ast.List | ast.Tuple) else [value]
+            )
+            scope = None if scope is None or added is None else scope + added
+        elif assigned:  # reassigned: pytest keeps the last, whichever that is
+            scope = None
+
+        for stmt in body:
+            if isinstance(
+                stmt, ast.FunctionDef | ast.AsyncFunctionDef
+            ) and stmt.name.startswith("test"):
+                added = _marks_from(stmt.decorator_list)
+                tests[prefix + stmt.name] = (
+                    None if scope is None or added is None else scope + added
+                )
+            elif isinstance(stmt, ast.ClassDef) and stmt.name.startswith("Test"):
+                source = ast.unparse(stmt)
+                if "__init__" in source or "__test__" in source:
+                    continue  # pytest may not collect it; any mention counts
+                # A base class can carry markers this file does not show.
+                added = None if stmt.bases else _marks_from(stmt.decorator_list)
+                visit(
+                    stmt.body,
+                    None if scope is None or added is None else scope + added,
+                    f"{prefix}{stmt.name}::",
+                )
+
+    visit(tree.body, [], "")
+    # A `pytestmark` that is imported, set conditionally, appended to or
+    # otherwise used outside a plain assignment makes every marker unknown.
+    references = sum(
+        (isinstance(node, ast.Name) and node.id == "pytestmark")
+        or (
+            isinstance(node, ast.alias)
+            and bool({"pytestmark", "*"} & {node.name, node.asname})
+        )
+        for node in ast.walk(tree)
+    )
+    if references != literal_pytestmarks or _fixture_params_can_add_marks(tree):
+        return dict.fromkeys(tests)
+    return tests
+
+
+def _is_unresolved(selection: Selection) -> bool:
+    """A `pytest` run whose paths could not be read off the command line,
+    so it may run any file."""
+    return isinstance(selection, PytestSelection) and not selection.included_paths
+
+
+def deselected_tests(
+    test_file: str, selections: list[Selection]
+) -> dict[str, list[str]]:
+    """The test functions in `test_file` that no CI job runs although the
+    file is collected, as `path::test` node ids mapped to the `-m`
+    expressions that deselect them: every selection that collects the file
+    narrows it with `-m`, and none of those expressions selects the test.
+    A test whose markers cannot be read statically counts as run."""
+    normalized = normalize_test_path(test_file)
+    exprs: set[str] = set()
+    for selection in selections:
+        if _is_unresolved(selection):
+            return {}
+        if not selection.runs(normalized):
+            continue
+        expr = selection.marker_expr if isinstance(selection, PytestSelection) else None
+        if expr is None:
+            return {}
+        exprs.add(expr)
+    if not exprs:
+        return {}
+
+    path = TESTS_DIR / normalized
+    for directory in path.parents:
+        if _conftest_can_add_marks(directory / "conftest.py"):
+            return {}
+        if directory == TESTS_DIR:
+            break
+    try:
+        tests = static_test_marks(ast.parse(path.read_bytes()))
+    except (OSError, SyntaxError, ValueError):
+        return {}
+
+    deselected = {}
+    for name, marks in tests.items():
+        if marks is None:
+            continue
+        try:
+            selected = any(marker_expr_selects(expr, marks) for expr in exprs)
+        except ValueError:
+            selected = True
+        if not selected:
+            deselected[f"tests/{normalized}::{name}"] = sorted(exprs)
+    return deselected
+
+
+# --------------------------------------------------------------------------- #
 # Test-file inventory and allowlist
 # --------------------------------------------------------------------------- #
 
@@ -783,8 +1050,9 @@ def all_test_modules() -> list[str]:
 
 
 def load_allowlist() -> set[str]:
-    """Read the allowlist file into a set of repo-relative paths. Blank lines and
-    `#` comments (whole-line or trailing) are ignored."""
+    """Read the allowlist file into a set of repo-relative paths and
+    `path::test` node ids. Blank lines and `#` comments (whole-line or
+    trailing) are ignored."""
     if not ALLOWLIST_PATH.exists():
         return set()
 
@@ -815,28 +1083,80 @@ def allowlist_entries_missing_reason() -> list[str]:
 # The two check modes
 # --------------------------------------------------------------------------- #
 
+_FIX = (
+    "Give each a marker that one of those jobs selects, wire its file into a "
+    "job without that filter, or add its `path::test` id to "
+    f"{ALLOWLIST_PATH.relative_to(REPO_ROOT)} with a reason."
+)
+
+
+def _print_deselected(deselected: dict[str, list[str]]) -> None:
+    for node, exprs in sorted(deselected.items()):
+        filters = ", ".join(f"`-m {shlex.quote(expr)}`" for expr in exprs)
+        print(f"error: {node} runs in no Buildkite job: only collected with {filters}")
+
 
 def run_full_scan(
     selections: list[Selection], allowlist: set[str], *, strict: bool
 ) -> int:
-    """Scan every test module. Untethered files that aren't allowlisted are
-    always errors. Allowlist entries that have become tethered, or whose file no
-    longer exists, are reported either way but are only errors when `strict`
-    (an explicit `--all` run, as opposed to a PR that happened to touch CI
-    config - which shouldn't be blocked by unrelated allowlist cleanup).
+    """Scan every test module. Untethered files and deselected tests that
+    aren't allowlisted are always errors. Allowlist entries that have become
+    tethered or selected, or whose file no longer exists, are reported either
+    way but are only errors when `strict` (an explicit `--all` run, as opposed
+    to a PR that happened to touch CI config - which shouldn't be blocked by
+    unrelated allowlist cleanup).
     """
+    modules = all_test_modules()
     untethered = [
         path
-        for path in all_test_modules()
+        for path in modules
         if path not in allowlist and not is_tethered(path, selections)
     ]
-    now_tethered = sorted(path for path in allowlist if is_tethered(path, selections))
-    deleted = sorted(path for path in allowlist if not (REPO_ROOT / path).exists())
+    all_deselected = {
+        node: exprs
+        for path in modules
+        if path not in allowlist
+        for node, exprs in deselected_tests(path, selections).items()
+    }
+    deselected = {
+        node: exprs for node, exprs in all_deselected.items() if node not in allowlist
+    }
+    deleted = sorted(
+        entry
+        for entry in allowlist
+        if not (REPO_ROOT / entry.partition("::")[0]).exists()
+    )
+    now_tethered = sorted(
+        entry
+        for entry in allowlist
+        if "::" not in entry and is_tethered(entry, selections)
+    )
+    now_selected = sorted(
+        entry
+        for entry in allowlist
+        if "::" in entry
+        and entry not in all_deselected
+        and entry not in deleted
+        and is_tethered(entry, selections)
+    )
 
     for path in untethered:
         print(f"error: {path} is not run by any Buildkite job")
+    _print_deselected(deselected)
+    if any(_is_unresolved(selection) for selection in selections):
+        print(
+            "note: `-m` filters were not checked - a job runs pytest on paths "
+            "this check cannot resolve"
+        )
+    if _conftest_can_add_marks(TESTS_DIR / "conftest.py"):
+        print(
+            "note: `-m` filters were not checked - tests/conftest.py can "
+            "parametrize any test"
+        )
     for path in now_tethered:
         print(f"note: {path} is now tethered - remove it from the allowlist")
+    for node in now_selected:
+        print(f"note: {node} is no longer deselected - remove it from the allowlist")
     for path in deleted:
         print(f"note: {path} no longer exists - remove it from the allowlist")
 
@@ -846,10 +1166,12 @@ def run_full_scan(
             "each into a job's `commands` in a .buildkite/ pipeline yaml, or add "
             f"it to {ALLOWLIST_PATH.relative_to(REPO_ROOT)} with a reason."
         )
+    if deselected:
+        print(f"\n{len(deselected)} test(s) are collected but never run. {_FIX}")
 
-    error_count = len(untethered)
+    error_count = len(untethered) + len(deselected)
     if strict:
-        error_count += len(now_tethered) + len(deleted)
+        error_count += len(now_tethered) + len(now_selected) + len(deleted)
     return 1 if error_count else 0
 
 
@@ -859,16 +1181,26 @@ def run_changed_files_check(
     """Check only the given paths (what pre-commit passes). Non-test files, and
     paths that don't exist on disk, are ignored."""
     untethered = []
+    deselected: dict[str, list[str]] = {}
     for raw_path in paths:
         repo_path = _to_repo_relative(raw_path)
         if not is_test_module(repo_path) or not (REPO_ROOT / repo_path).is_file():
             continue
-        if repo_path in allowlist or is_tethered(repo_path, selections):
+        if repo_path in allowlist:
             continue
-        untethered.append(repo_path)
+        if not is_tethered(repo_path, selections):
+            untethered.append(repo_path)
+        deselected |= {
+            node: exprs
+            for node, exprs in deselected_tests(repo_path, selections).items()
+            if node not in allowlist
+        }
 
     for path in untethered:
         print(f"error: {path} is not run by any Buildkite job")
+    _print_deselected(deselected)
+    if deselected:
+        print(f"\n{_FIX}")
     if untethered:
         print(
             "\nAdd the test to a job's `commands` (and `source_file_dependencies`)"
@@ -876,7 +1208,7 @@ def run_changed_files_check(
             f"in CI, add it to {ALLOWLIST_PATH.relative_to(REPO_ROOT)} with a "
             "comment explaining why."
         )
-    return 1 if untethered else 0
+    return 1 if untethered or deselected else 0
 
 
 def _to_repo_relative(path: str) -> str:
