@@ -39,6 +39,8 @@ WorkloadVariable = Literal["request_rate", "max_concurrency"]
 def _workload_metrics_valid(
     run_data: dict[str, object], *, workload_var: WorkloadVariable
 ) -> bool:
+    if run_data.get("completed") == 0:
+        return False
     metrics = ["request_throughput"]
     if workload_var == "max_concurrency":
         metrics.append("mean_e2el_ms")

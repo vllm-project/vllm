@@ -70,7 +70,20 @@ class ServerProcess:
             stdout = subprocess.DEVNULL
 
         server_cmd = self.server_cmd
-        if enable_cache_reset and server_cmd[0].endswith("vllm"):
+        if (
+            enable_cache_reset
+            and not self.after_bench_cmd
+            and server_cmd[0].endswith("vllm")
+            and not any(
+                arg.replace("_", "-")
+                in (
+                    "--enable-cache-reset",
+                    "--no-enable-cache-reset",
+                    "--disable-cache-reset",
+                )
+                for arg in server_cmd
+            )
+        ):
             server_cmd = [*server_cmd, "--enable-cache-reset"]
 
         # Create new process for clean termination
