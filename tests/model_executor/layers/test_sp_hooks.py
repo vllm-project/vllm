@@ -10,12 +10,13 @@ from torch import nn
 from vllm.model_executor.layers import sp_hooks
 from vllm.model_executor.layers.linear import ColumnParallelLinear, RowParallelLinear
 from vllm.model_executor.layers.sp_hooks import (
+    FusedSPHook,
     PlainSPHook,
     SPProjectionHook,
     TPOnlyHook,
 )
 from vllm.models.common.ops.model_sp_adapter import ModelSPAdapter, SPRuntime
-from vllm.models.common.ops.sp_linear import AGMM, FusedSPHook, MMRS
+from vllm.models.common.ops.sp_linear import AGMM, MMRS
 
 
 def _linear(column: bool) -> ColumnParallelLinear | RowParallelLinear:

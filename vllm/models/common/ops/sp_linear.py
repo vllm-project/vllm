@@ -12,18 +12,13 @@ from torch.distributed._symmetric_memory import enable_symm_mem_for_group
 from vllm.distributed import get_tp_group
 from vllm.logger import init_logger
 from vllm.model_executor.custom_op import PluggableLayer, maybe_get_oot_by_class
-from vllm.model_executor.layers.comm_hook import SPExecutionContext
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     LinearBase,
     RowParallelLinear,
     UnquantizedLinearMethod,
 )
-from vllm.model_executor.layers.sp_hooks import (
-    PlainSPHook,
-    SPProjectionHook,
-    _get_forward_input,
-)
+from vllm.model_executor.layers.sp_hooks import FusedSPHook, SPProjectionHook
 from vllm.models.common.ops.sequence_parallel import (
     can_sp_all_gather_matmul,
     can_sp_matmul_reduce_scatter,
@@ -195,65 +190,6 @@ def _create_sp_linear_boundary(
     boundary_cls = MMRS if isinstance(linear, RowParallelLinear) else AGMM
     oot_cls = maybe_get_oot_by_class(boundary_cls)
     return oot_cls.create(linear)
-
-
-class FusedSPHook(PlainSPHook):
-    """Run AGMM before a column GEMM or MMRS after a row GEMM."""
-
-    def create_boundary(self, layer: LinearBase) -> SPLinearBoundary:
-        return _create_sp_linear_boundary(layer)
-
-    def pre(
-        self,
-        layer: LinearBase,
-        context: SPExecutionContext,
-        args: tuple[Any, ...],
-        kwargs: dict[str, Any],
-    ) -> tuple[tuple[Any, ...], dict[str, Any]] | None:
-        x = _get_forward_input(args, kwargs)
-        sp_active = context.num_tokens is not None and x.shape[0] < context.num_tokens
-        boundary = self.boundary
-        if (
-            not sp_active
-            or not layer.supports_sp_fusion()
-            or boundary is None
-            or not boundary.can_fuse(x)
-        ):
-            return super().pre(layer, context, args, kwargs)
-
-        assert context.num_tokens is not None
-        context.sp_active = True
-        context.fused_input = x
-        if self._is_column:
-            assert isinstance(boundary, AGMM)
-            context.set_fused_gemm_output(boundary.fused(x, context.num_tokens))
-        else:
-            assert isinstance(boundary, MMRS)
-            context.skip_gemm = True
-            context.skip_tp_reduce = True
-            context.skip_reduce_scatter = True
-        return args, kwargs
-
-    def post(
-        self,
-        layer: LinearBase,
-        context: SPExecutionContext,
-        output: Any,
-    ) -> Any:
-        if not self._is_column and context.skip_gemm:
-            assert isinstance(self.boundary, MMRS)
-            assert context.fused_input is not None
-            assert context.num_tokens is not None
-            fused_output = self.boundary.fused(context.fused_input, context.num_tokens)
-            context.fused_output = fused_output
-            if layer.return_bias:
-                output = (
-                    fused_output,
-                    layer.bias if layer.skip_bias_add else None,
-                )
-            else:
-                output = fused_output
-        return super().post(layer, context, output)
 
 
 def configure_sp_projection(
