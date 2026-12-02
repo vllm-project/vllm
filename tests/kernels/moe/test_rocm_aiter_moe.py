@@ -2017,19 +2017,21 @@ class _MoriMoEConfig:
         raise AttributeError(name)
 
 
-# (use_mxfp4_w4a4_dsv4, use_mxfp4_w4a16, fp4): the DeepSeek V4.1 a4w4 MoE runs on
-# a W4A16 quant config and dispatches FP4; the plain W4A16 path, or the a4w4
-# flag on another quant path, keeps dispatching BF16.
+# (use_mxfp4_w4a4_dsv4, use_mxfp4_w4a4, use_mxfp4_w4a16, fp4): the DeepSeek V4.1
+# a4w4 MoE runs on a W4A16 quant config and dispatches FP4; the plain W4A16
+# path, or the a4w4 flag on another quant path, keeps dispatching BF16; MXFP4
+# W4A4 checkpoints of other models dispatch FP4 without the a4w4 flag.
 _MORI_FP4_DISPATCH_CASES = [
-    (True, True, True),
-    (False, True, False),
-    (True, False, False),
+    (True, False, True, True),
+    (False, False, True, False),
+    (True, False, False, False),
+    (False, True, False, True),
 ]
 
 
-@pytest.mark.parametrize("dsv4, w4a16, fp4", _MORI_FP4_DISPATCH_CASES)
+@pytest.mark.parametrize("dsv4, w4a4, w4a16, fp4", _MORI_FP4_DISPATCH_CASES)
 def test_mori_fp4_dispatch_for_dsv4_a4w4(
-    dsv4: bool, w4a16: bool, fp4: bool, monkeypatch: pytest.MonkeyPatch
+    dsv4: bool, w4a4: bool, w4a16: bool, fp4: bool, monkeypatch: pytest.MonkeyPatch
 ):
     """The DeepSeek V4.1 a4w4 MoE (VLLM_ROCM_USE_AITER_MOE_A4W4_DSV4=1) sends its
     input through MoRI EPv1 as packed MXFP4 with one e8m0 scale per 32 elements;
@@ -2050,7 +2052,7 @@ def test_mori_fp4_dispatch_for_dsv4_a4w4(
         raising=False,
     )
     quant_config = types.SimpleNamespace(
-        use_mxfp4_w4a4=False,
+        use_mxfp4_w4a4=w4a4,
         use_mxfp4_w4a16=w4a16,
         is_per_act_token=False,
         is_block_quantized=False,
@@ -2074,9 +2076,9 @@ def test_mori_fp4_dispatch_for_dsv4_a4w4(
 
 
 @pytest.mark.parametrize("epv1", [True, False])
-@pytest.mark.parametrize("dsv4, w4a16, fp4", _MORI_FP4_DISPATCH_CASES)
+@pytest.mark.parametrize("dsv4, w4a4, w4a16, fp4", _MORI_FP4_DISPATCH_CASES)
 def test_aiter_experts_output_width_with_packed_fp4_input(
-    dsv4: bool, w4a16: bool, fp4: bool, epv1: bool
+    dsv4: bool, w4a4: bool, w4a16: bool, fp4: bool, epv1: bool
 ):
     """A packed MXFP4 input holds two values per byte, so the experts' output is
     twice the input's K exactly when MoRI EPv1 dispatched the a4w4 input as FP4.
@@ -2090,7 +2092,7 @@ def test_aiter_experts_output_width_with_packed_fp4_input(
     experts = object.__new__(AiterMxfp4Experts)
     experts.moe_config = _MoriMoEConfig(dsv4, epv1=epv1)
     experts.quant_config = types.SimpleNamespace(
-        use_mxfp4_w4a4=False, use_mxfp4_w4a16=w4a16
+        use_mxfp4_w4a4=w4a4, use_mxfp4_w4a16=w4a16
     )
 
     _, _, output = experts.workspace_shapes(5, 512, 128, 2, 16, 2, None, None)
@@ -2099,9 +2101,9 @@ def test_aiter_experts_output_width_with_packed_fp4_input(
 
 
 @pytest.mark.parametrize("epv1", [True, False])
-@pytest.mark.parametrize("dsv4, w4a16, fp4", _MORI_FP4_DISPATCH_CASES)
+@pytest.mark.parametrize("dsv4, w4a4, w4a16, fp4", _MORI_FP4_DISPATCH_CASES)
 def test_aiter_experts_output_hidden_dim_with_packed_fp4_input(
-    dsv4: bool, w4a16: bool, fp4: bool, epv1: bool
+    dsv4: bool, w4a4: bool, w4a16: bool, fp4: bool, epv1: bool
 ):
     """An EP rank that receives no tokens sizes its empty output from the
     dispatched width, which packed MXFP4 halves; it maps back to the hidden
@@ -2115,7 +2117,7 @@ def test_aiter_experts_output_hidden_dim_with_packed_fp4_input(
     experts = object.__new__(AiterMxfp4Experts)
     experts.moe_config = _MoriMoEConfig(dsv4, epv1=epv1)
     experts.quant_config = types.SimpleNamespace(
-        use_mxfp4_w4a4=False, use_mxfp4_w4a16=w4a16
+        use_mxfp4_w4a4=w4a4, use_mxfp4_w4a16=w4a16
     )
 
     assert experts.output_hidden_dim(128) == (256 if fp4 and epv1 else 128)
