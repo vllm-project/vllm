@@ -783,6 +783,7 @@ def test_engine_core_checks_and_salts_object_requests(
         aux_output_config=AuxOutputConfig(
             enable_return_routed_experts=enabled, object_key_prefix=key_prefix
         ),
+        kv_transfer_config=None,
         lora_config=None,
         watermark_config=None,
     )

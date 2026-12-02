@@ -84,6 +84,7 @@ class Request:
         abort_immediately: bool = False,
         kv_hints: KvHintsEnvelope | None = None,
         block_hashes: list["BlockHash"] | None = None,
+        transferred_mrope_position_delta: int | None = None,
     ) -> None:
         self.request_id = request_id
         self.client_index = client_index
@@ -114,6 +115,7 @@ class Request:
         # P/D: M-RoPE position delta the KV producer's worker computed for the
         # prompt, reported to the decode instance in kv_transfer_params.
         self.mrope_position_delta: int | None = None
+        self.transferred_mrope_position_delta = transferred_mrope_position_delta
 
         if pooling_params is not None:
             # Pooling models.
@@ -266,6 +268,7 @@ class Request:
         request: EngineCoreRequest,
         block_hasher: Callable[["Request"], list["BlockHash"]] | None,
         block_hashes: list["BlockHash"] | None = None,
+        transferred_mrope_position_delta: int | None = None,
     ) -> "Request":
         return cls(
             request_id=request.request_id,
@@ -289,6 +292,7 @@ class Request:
             reasoning_parser_kwargs=request.reasoning_parser_kwargs,
             abort_immediately=request.abort_immediately,
             block_hashes=block_hashes,
+            transferred_mrope_position_delta=transferred_mrope_position_delta,
         )
 
     def append_output_token_ids(
@@ -361,6 +365,11 @@ class Request:
         # The last token is always recomputed to produce logits.
         limits = (self.num_tokens - 1, self.prefix_cache_hit_limit, bound)
         return min(limit for limit in limits if limit is not None)
+
+    @property
+    def skip_shared_kv_cache(self) -> bool:
+        """Whether the request uses positions outside the shared cache identity."""
+        return bool(self.transferred_mrope_position_delta)
 
     @property
     def skip_reading_external_kv(self) -> bool:
