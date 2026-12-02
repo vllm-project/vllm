@@ -88,11 +88,16 @@ class FSOffloadingWorker(OffloadingWorker):
         """Release backend resources (e.g. cuFileDriverClose)."""
 
     def submit_store(
-        self, job_id: int, device_ptrs: DevicePointers, dst_spec: LoadStoreSpec
+        self,
+        job_id: int,
+        device_ptrs: DevicePointers,
+        dst_spec: LoadStoreSpec,
+        *,
+        ready_event: torch.Event | None = None,
     ) -> bool:
         assert isinstance(dst_spec, FSLoadStoreSpec)
         completions, num_bytes = self._submit_io(
-            device_ptrs, dst_spec.keys, is_store=True
+            device_ptrs, dst_spec.keys, is_store=True, ready_event=ready_event
         )
         self._transfers[job_id] = _Transfer(
             job_id=job_id,
@@ -171,6 +176,7 @@ class FSOffloadingWorker(OffloadingWorker):
         device_ptrs: DevicePointers,
         keys: list[OffloadKey],
         is_store: bool,
+        ready_event: torch.Event | None = None,
     ) -> tuple[list[IOCompletion], int]:
         """Build per-file ops from device pointers and delegate to submit_io."""
         file_ops: list[tuple[str, list[FileOp]]] = []
@@ -210,8 +216,15 @@ class FSOffloadingWorker(OffloadingWorker):
                 dev_blk += n_blks
 
         assert key_idx == len(keys)
-        ready_event = torch.Event()
-        ready_event.record()
+        if ready_event is None:
+            # The connector passes an event while the compute stream may still
+            # write the data: always under `blocking`, and under `lag` within
+            # the lag. None means the data is already valid. The I/O threads
+            # still synchronize on an event before they touch device memory, so
+            # record one here on the calling stream. This worker then pays a
+            # full fence even under `lag`.
+            ready_event = torch.Event()
+            ready_event.record()
         completions = self.submit_io(file_ops, is_store, ready_event)
         return completions, total_bytes
 

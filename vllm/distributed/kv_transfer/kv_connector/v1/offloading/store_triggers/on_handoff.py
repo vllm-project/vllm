@@ -125,6 +125,7 @@ class OnHandoffStoreHandler(StoreTriggerHandler):
                     ),
                     store_output.store_spec,
                     fenced_block_ids=[block_id],
+                    record_step=sink.current_step,
                 )
                 self._events_tracker.record_store(
                     req,
@@ -172,6 +173,11 @@ class OnHandoffStoreHandler(StoreTriggerHandler):
             assert boundary > 0
             assert boundary % self._config.tokens_per_hash == 0
             assert boundary <= max_boundary
+            # Under lookahead the prompt can be longer than the hashed
+            # prefix, so this is the only range guard before
+            # register_boundary_key reads the hashes.
+            if boundary > len(req.block_hashes) * self._config.tokens_per_hash:
+                continue
 
             cow_blocks = {group_idx: block_id for group_idx, block_id, _ in entries}
             assert self._cow_source_groups.issubset(cow_blocks)
@@ -240,4 +246,5 @@ class OnHandoffStoreHandler(StoreTriggerHandler):
                 ),
                 store_output.store_spec,
                 fenced_block_ids=source_blocks,
+                record_step=sink.current_step,
             )

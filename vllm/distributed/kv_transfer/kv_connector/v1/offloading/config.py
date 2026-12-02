@@ -4,6 +4,9 @@
 
 from typing import TYPE_CHECKING
 
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
+    model_runner_writes_before_store,
+)
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.v1.core.kv_cache_planning import kv_cache_groups_tp_replicas
 from vllm.v1.core.kv_cache_utils import (
@@ -28,6 +31,7 @@ from vllm.v1.kv_offload.config import (
     OffloadingGroupConfig,
     OffloadingModelConfig,
     OffloadingParallelConfig,
+    StoreSyncMode,
 )
 
 if TYPE_CHECKING:
@@ -82,7 +86,7 @@ def build_offloading_config(
     extra_config = kv_transfer_config.kv_connector_extra_config
     assert kv_transfer_config.engine_id is not None
     engine_id = kv_transfer_config.engine_id
-
+    store_sync_mode = StoreSyncMode.from_config(extra_config.get("store_sync_mode"))
     parallel_config = vllm_config.parallel_config
     selected_groups = tuple(
         (group_id, kv_cache_config.kv_cache_groups[group_id])
@@ -107,6 +111,20 @@ def build_offloading_config(
     blocks_per_chunk = 1
     blocks_per_chunk_config = extra_config.get("blocks_per_chunk")
     tokens_per_chunk = extra_config.get("block_size")
+
+    # The model runner writes a block before a store copy of it is submitted:
+    # it zeroes a new block when the KV cache needs zeroing, and it applies a
+    # CoW copy when a prefix-cache hit ends inside a block. Only `blocking`
+    # covers that write.
+    runner_writes_before_copy = model_runner_writes_before_store(
+        kv_cache_config, vllm_config
+    )
+    if runner_writes_before_copy and store_sync_mode is not StoreSyncMode.BLOCKING:
+        raise ValueError(
+            "store_sync_mode must be 'blocking' when the model runner writes a "
+            "block before a store copy reads it: the KV cache needs zeroing, "
+            "or a prefix-cache hit ends inside a block (copy-on-write)."
+        )
 
     if blocks_per_chunk_config is not None and tokens_per_chunk is not None:
         raise ValueError(
@@ -312,4 +330,5 @@ def build_offloading_config(
         canonical_layout=canonical_layout,
         canonical_kv_replicas=canonical_kv_replicas,
         kv_cache_layout=vllm_config.cache_config.kv_cache_layout,
+        store_sync_mode=store_sync_mode,
     )

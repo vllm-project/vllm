@@ -563,6 +563,8 @@ class SingleDirectionOffloadingHandler:
         job_id: int,
         device_ptrs: DevicePointers,
         cpu_spec: BlockIDsLoadStoreSpec,
+        *,
+        ready_event: torch.Event | None = None,
     ) -> bool:
         cpu_blocks = cpu_spec.block_ids
         assert cpu_blocks.ndim == 1
@@ -636,7 +638,14 @@ class SingleDirectionOffloadingHandler:
         # the step that allocates it for the load and cannot retract zeroing
         # shipped in an earlier step for a since-reallocated block; with async
         # scheduling nothing else orders that zeroing against this copy.
-        stream.wait_stream(current_platform.current_stream())
+        if self.gpu_to_cpu:
+            # The caller says what position the copied data is valid after. It
+            # records one event, created on first use and re-recorded since, so
+            # this wait binds the record that exists here.
+            if ready_event is not None:
+                stream.wait_event(ready_event)
+        else:
+            stream.wait_stream(current_platform.current_stream())
         if self._transfers:
             last_transfer: Transfer = self._transfers[-1]
             last_event = last_transfer.end_event
@@ -760,6 +769,17 @@ class SingleDirectionOffloadingHandler:
                         "for it to complete",
                         job_id,
                     )
+
+    def fence_stream(self, job_ids: set[int]) -> None:
+        """Wait on this handler's stream for its newest job in job_ids.
+
+        Every transfer waits for the previous one on the same stream, so the
+        end event of the newest job implies the end of the rest.
+        """
+        for transfer in reversed(self._transfers):
+            if transfer.job_id in job_ids:
+                current_platform.current_stream().wait_event(transfer.end_event)
+                return
 
     def shutdown(self) -> None:
         """Drain this direction and release its transfer-side resources."""
@@ -957,11 +977,18 @@ class CPUOffloadingWorker(OffloadingWorker):
         self._ready.set()
 
     def submit_store(
-        self, job_id: int, device_ptrs: DevicePointers, dst_spec: LoadStoreSpec
+        self,
+        job_id: int,
+        device_ptrs: DevicePointers,
+        dst_spec: LoadStoreSpec,
+        *,
+        ready_event: torch.Event | None = None,
     ) -> bool:
         """Async GPU -> CPU."""
         assert isinstance(dst_spec, BlockIDsLoadStoreSpec)
-        return self._store_handler.transfer_async(job_id, device_ptrs, dst_spec)
+        return self._store_handler.transfer_async(
+            job_id, device_ptrs, dst_spec, ready_event=ready_event
+        )
 
     def submit_load(
         self,
@@ -986,6 +1013,11 @@ class CPUOffloadingWorker(OffloadingWorker):
         self._store_handler.wait(job_ids)
         self._load_handler.wait(job_ids)
         self._expedited_load_handler.wait(job_ids)
+
+    def fence_stream(self, job_ids: set[int]) -> None:
+        self._store_handler.fence_stream(job_ids)
+        self._load_handler.fence_stream(job_ids)
+        self._expedited_load_handler.fence_stream(job_ids)
 
     def shutdown(self) -> None:
         # The region must outlive the setup thread that touches it.

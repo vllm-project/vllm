@@ -70,6 +70,10 @@ from vllm.v1.kv_offload.base import (
     make_offload_key,
 )
 from vllm.v1.kv_offload.config import OffloadingConfig
+from vllm.v1.kv_offload.cpu.spec import (
+    CPUOffloadingSpec,
+    parse_store_triggers,
+)
 from vllm.v1.request import Request
 from vllm.v1.structured_output import StructuredOutputManager
 
@@ -155,6 +159,24 @@ class MockLoadStoreSpec(LoadStoreSpec):
         return repr(self.offload_keys)
 
 
+class FakeEvent:
+    """Stands in for a `torch.Event` on the CPU test platform."""
+
+    __slots__ = ("done",)
+
+    def __init__(self, done: bool = False):
+        self.done = done
+
+    def record(self, stream: torch.Stream | None = None) -> None:
+        pass
+
+    def query(self) -> bool:
+        return self.done
+
+    def synchronize(self) -> None:
+        pass
+
+
 class MockOffloadingWorker(OffloadingWorker):
     def __init__(self, gpu_spec_map: dict[int, "GPULoadStoreSpec"]):
         self._gpu_spec_map = gpu_spec_map
@@ -166,6 +188,12 @@ class MockOffloadingWorker(OffloadingWorker):
         self._failing_jobs: set[int] = set()
         self.completed_jobs: list[int] = []
         self.flushed_jobs: set[int] = set()
+        # Jobs whose copies were submitted with the host blocked, and jobs
+        # that a device fence covered instead.
+        self.waited_jobs: set[int] = set()
+        self.fenced_jobs: set[int] = set()
+        # job_id -> the compute-stream position the copy had to follow.
+        self.store_ready_events: dict[int, torch.Event | None] = {}
 
     def get_finished(self) -> list[TransferResult]:
         finished = self.completed_transfers
@@ -173,11 +201,17 @@ class MockOffloadingWorker(OffloadingWorker):
         return finished
 
     def submit_store(
-        self, job_id: int, device_ptrs: DevicePointers, dst_spec: LoadStoreSpec
+        self,
+        job_id: int,
+        device_ptrs: DevicePointers,
+        dst_spec: LoadStoreSpec,
+        *,
+        ready_event: torch.Event | None = None,
     ) -> bool:
         gpu_spec = self._gpu_spec_map.pop(id(device_ptrs))
         self.transfer_specs[job_id] = (gpu_spec, dst_spec)
         self.waiting_jobs.add(job_id)
+        self.store_ready_events[job_id] = ready_event
         return True
 
     def submit_load(
@@ -208,6 +242,12 @@ class MockOffloadingWorker(OffloadingWorker):
                 self.completed_transfers.append(result)
 
     def wait(self, job_ids: set[int]) -> None:
+        self.waited_jobs |= job_ids
+        self.flushed_jobs |= job_ids
+        self.complete_jobs(job_ids)
+
+    def fence_stream(self, job_ids: set[int]) -> None:
+        self.fenced_jobs |= job_ids
         self.flushed_jobs |= job_ids
         self.complete_jobs(job_ids)
 
@@ -240,6 +280,11 @@ class MockOffloadingSpec(OffloadingSpec):
             return result
 
         _cm.resolve_device_pointers = _tracking_resolve
+        # The manager is a mock, so give it the triggers of the CPU spec.
+        self.store_triggers = parse_store_triggers(
+            self.extra_config, CPUOffloadingSpec.STORE_TRIGGERS_ALLOWED
+        )
+        self.manager.store_triggers = self.store_triggers
 
     def get_manager(self) -> OffloadingManager:
         return self.manager
@@ -398,21 +443,31 @@ class RequestRunner:
         kv_caches: dict[str, torch.Tensor] = {}
         for group in kv_cache_groups:
             spec = uniform_spec(group)
-            assert isinstance(spec, AttentionSpec)
             for layer_name in group.layer_names:
-                # Shape follows FlashAttention layout:
-                # Shape: (num_blocks, 2, block_size, num_kv_heads, head_size)
-                kv_caches[layer_name] = torch.empty(
-                    num_gpu_blocks,
-                    2,
-                    spec.block_size,
-                    spec.num_kv_heads,
-                    spec.head_size,
-                    dtype=spec.dtype,
-                )
+                if isinstance(spec, AttentionSpec):
+                    # Shape follows FlashAttention layout:
+                    # Shape: (num_blocks, 2, block_size, num_kv_heads, head_size)
+                    kv_caches[layer_name] = torch.empty(
+                        num_gpu_blocks,
+                        2,
+                        spec.block_size,
+                        spec.num_kv_heads,
+                        spec.head_size,
+                        dtype=spec.dtype,
+                    )
+                elif isinstance(spec, MambaSpec):
+                    kv_caches[layer_name] = torch.empty(
+                        num_gpu_blocks, spec.page_size_bytes, dtype=torch.int8
+                    )
+                else:
+                    raise NotImplementedError(type(spec).__name__)
 
         with set_current_vllm_config(vllm_config):
             self.worker_connector.register_kv_caches(kv_caches)
+            # The CPU platform records no events; the harness completes step
+            # events by hand.
+            assert self.worker_connector.connector_worker is not None
+            self.worker_connector.connector_worker._new_event = FakeEvent  # type: ignore[method-assign]
 
         # extract connector of scheduler
         scheduler_connector = self.scheduler.connector

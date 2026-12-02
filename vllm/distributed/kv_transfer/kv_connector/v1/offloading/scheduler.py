@@ -33,10 +33,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
     SchedulerOffloadConfig,
     resolve_mamba_align_size,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers import (
-    OnComputeStoreHandler,
-    OnHandoffStoreHandler,
-    StoreTriggerHandler,
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.factory import (  # noqa: E501
+    StoreHandlerFactory,
 )
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv, round_down
@@ -179,14 +177,19 @@ class _StoreJobSink:
     """The store-job intake of one handler in one scheduler step."""
 
     def __init__(
-        self, scheduler: "OffloadingConnectorScheduler", trigger: StoreTrigger
+        self,
+        scheduler: "OffloadingConnectorScheduler",
+        trigger: StoreTrigger,
     ):
         self._scheduler = scheduler
         self._trigger = trigger
+        # The step whose data the jobs of this sink copy, unless a handler
+        # makes a job for older data.
+        self.current_step = scheduler._current_step
         self.jobs: dict[int, TransferJob] = {}
 
     def prepare_store(
-        self, keys: Collection[OffloadKey], req_context: ReqContext
+        self, keys: Collection[OffloadKey], req_context: ReqContext | None
     ) -> PrepareStoreOutput | None:
         output = self._scheduler.manager.prepare_store(
             keys, req_context, trigger=self._trigger
@@ -202,13 +205,14 @@ class _StoreJobSink:
 
     def add_job(
         self,
-        req_id: ReqId,
+        req_id: ReqId | None,
         keys: Collection[OffloadKey],
         src_spec: GPULoadStoreSpec,
         dst_spec: LoadStoreSpec,
         *,
         fenced_block_ids: list[int] | None = None,
         deferred_fence_block_ids: list[int] | None = None,
+        record_step: int | None,
     ) -> None:
         job_id = self._scheduler._track_store_job(
             req_id,
@@ -218,7 +222,10 @@ class _StoreJobSink:
             deferred_fence_block_ids=deferred_fence_block_ids,
         )
         self.jobs[job_id] = TransferJob(
-            req_id=req_id, src_spec=src_spec, dst_spec=dst_spec
+            req_id=req_id,
+            src_spec=src_spec,
+            dst_spec=dst_spec,
+            record_step=record_step,
         )
 
 
@@ -313,6 +320,10 @@ class OffloadingConnectorScheduler:
 
         # Job ID counter shared by loads and stores.
         self._job_counter: int = 0
+        # Engine step counter, bumped once per build_connector_meta(). Store
+        # jobs carry the step that wrote their data, so the worker can tell
+        # how far behind the compute stream they are.
+        self._current_step: int = 0
         # Threshold value for stale jobs. All job ids >= _stale_job_threshold are
         # active jobs.
         self._stale_job_threshold: int = 0
@@ -340,14 +351,14 @@ class OffloadingConnectorScheduler:
             num_hash_lookahead_tokens=vllm_config.num_hash_lookahead_tokens,
         )
 
-        handler_classes: list[type[StoreTriggerHandler]] = []
-        if self.config.supports_handoff:
-            handler_classes.append(OnHandoffStoreHandler)
-        handler_classes.append(OnComputeStoreHandler)
-        self._store_handlers: dict[StoreTrigger, StoreTriggerHandler] = {
-            handler_cls.trigger: handler_cls(self.config, self._events_tracker)
-            for handler_cls in handler_classes
-        }
+        self._store_handlers = StoreHandlerFactory.create_handlers(
+            self.config,
+            self.manager.store_triggers,
+            self._events_tracker,
+            vllm_config,
+            kv_cache_config,
+            spec.extra_config,
+        )
 
     # Holds the manager lock for the current schedule(), or None between steps.
     # Read and written only by the scheduler thread, so it needs no
@@ -1176,6 +1187,30 @@ class OffloadingConnectorScheduler:
             return 0
         return local_prefix_tokens // group_config.tokens_per_block
 
+    def _notify_blocks_allocated(
+        self,
+        req_status: RequestOffloadState,
+        block_id_groups: Sequence[Sequence[int]],
+        start_block_idxs: Sequence[int],
+    ) -> None:
+        """Give the blocks of the offloaded groups to the store handlers.
+
+        Args:
+            req_status: the request that gets the blocks.
+            block_id_groups: per KV cache group, the allocated block ids.
+            start_block_idxs: per offloaded group, the position of the first
+                allocated block in the request.
+
+        """
+        offloaded_block_ids = [
+            block_id_groups[group_config.group_idx]
+            for group_config in self.config.kv_group_configs
+        ]
+        for handler in self._store_handlers.values():
+            handler.on_request_blocks_allocated(
+                req_status, offloaded_block_ids, start_block_idxs
+            )
+
     def update_state_after_alloc(
         self, request: Request, blocks: KVCacheBlocks, num_external_tokens: int
     ):
@@ -1200,6 +1235,11 @@ class OffloadingConnectorScheduler:
             self.manager.commit_hits((), req_status.req_context)
             req_status.load_sources = {}
             return
+        # An async load request is not in the scheduler output of this step, so
+        # the handlers record its blocks from position 0.
+        self._notify_blocks_allocated(
+            req_status, blocks.get_block_ids(), [0] * len(req_status.group_states)
+        )
 
         # prepare_load() below pins keys that get_num_new_matched_tokens()
         # already saw as HIT, so both must sit inside the same region.
@@ -1218,6 +1258,8 @@ class OffloadingConnectorScheduler:
         # per group
         group_sizes: list[int] = []
         block_indices: list[int] = []
+        load_chunk_ranges: list[tuple[int, int]] = []
+        load_block_ids: list[list[int]] = []
         for group_config, group_state in zip(
             self.config.kv_group_configs, req_status.group_states
         ):
@@ -1254,10 +1296,15 @@ class OffloadingConnectorScheduler:
                     + 1
                 )
 
+            load_block_ids.append([block.block_id for block in group_blocks])
+            load_chunk_ranges.append((0, 0))
             if num_pending_gpu_blocks:
                 start_chunk_idx = (
                     load_start_gpu_block_idx // self.config.blocks_per_chunk
                 )
+                num_chunks = cdiv(num_cached_tokens, tokens_per_chunk)
+                end_chunk_idx = num_chunks - (partial_tail_boundary is not None)
+                load_chunk_ranges[-1] = (start_chunk_idx, end_chunk_idx)
                 group_keys_to_load = self._group_load_keys(
                     req_status,
                     group_config,
@@ -1292,7 +1339,9 @@ class OffloadingConnectorScheduler:
             block_indices.append(load_start_gpu_block_idx)
 
         for handler in self._store_handlers.values():
-            handler.on_load_scheduled(req_status, num_cached_tokens)
+            handler.on_load_scheduled(
+                req_status, num_cached_tokens, load_chunk_ranges, load_block_ids
+            )
 
         src_spec = self.manager.prepare_load(keys_to_load, req_status.req_context)
         dst_spec = GPULoadStoreSpec(
@@ -1348,6 +1397,10 @@ class OffloadingConnectorScheduler:
                         len(req_status.group_states[config_group_idx].block_ids)
                         for config_group_idx in self._sliding_window_groups
                     )
+                start_block_idxs = [
+                    len(group_state.block_ids)
+                    for group_state in req_status.group_states
+                ]
                 req_status.update_block_id_groups(block_id_groups)
                 local_prefix_tokens = 0
                 if is_full_table:
@@ -1367,6 +1420,9 @@ class OffloadingConnectorScheduler:
                     self._current_batch_write_candidate_block_ids.update(
                         bid for bid in group_blocks[num_prefix_blocks:] if bid != 0
                     )
+                self._notify_blocks_allocated(
+                    req_status, block_id_groups, start_block_idxs
+                )
 
         self._current_batch_write_candidate_block_ids.update(
             bid for bid in scheduler_output.new_block_ids_to_zero or () if bid != 0
@@ -1411,7 +1467,7 @@ class OffloadingConnectorScheduler:
 
     def _track_store_job(
         self,
-        req_id: ReqId,
+        req_id: ReqId | None,
         keys: Collection[OffloadKey],
         *,
         trigger: StoreTrigger,
@@ -1429,6 +1485,14 @@ class OffloadingConnectorScheduler:
             trigger=trigger,
         )
         job_id = self._generate_job_id()
+        if req_id is None:
+            # A job that belongs to no request: its source blocks already
+            # hold new data, so flush it in this step. It carries no fences:
+            # it is waited for before the next forward pass, so no block can
+            # be reallocated under it.
+            self._current_batch_jobs_to_flush.add(job_id)
+            self._job_statuses[job_id] = job_status
+            return job_id
         req_status = self._req_status[req_id]
         # a store can only be issued when no load is pending.
         if req_status.transfer_jobs:
@@ -1475,6 +1539,7 @@ class OffloadingConnectorScheduler:
     ) -> KVConnectorMetadata:
         # Every step reaches here, including the empty steps a held fence
         # keeps the engine taking when no request is left.
+        self._current_step += 1
         if (
             self._reset_fence
             and time.monotonic() - self._reset_fence_since > _RESET_FENCE_WARN_S
@@ -1522,6 +1587,11 @@ class OffloadingConnectorScheduler:
                 for jid in self._block_id_to_pending_jobs[bid]
             )
 
+        for handler in self._store_handlers.values():
+            handler.on_blocks_allocated(
+                frozenset(self._current_batch_write_candidate_block_ids)
+            )
+
         store_jobs: dict[int, TransferJob] = {}
         if self._offloading_enabled and self.access_mode.can_write:
             # Chunks skipped while offloading was off are still offered:
@@ -1537,6 +1607,7 @@ class OffloadingConnectorScheduler:
             store_jobs=store_jobs,
             jobs_to_flush=self._current_batch_jobs_to_flush,
             offloading_enabled=self._offloading_enabled,
+            current_step=self._current_step,
         )
 
         # All prepare_store calls for finished requests have been issued.
@@ -1663,7 +1734,13 @@ class OffloadingConnectorScheduler:
                 continue
             assert job_status.pending_count == 0
 
-            req_status = self._req_status[job_status.req_id]
+            # A job without a request is a store.
+            req_status = (
+                None
+                if job_status.req_id is None
+                else self._req_status[job_status.req_id]
+            )
+            req_context = None if req_status is None else req_status.req_context
             if job_status.is_store:
                 if job_status.failed:
                     logger.warning(
@@ -1675,11 +1752,15 @@ class OffloadingConnectorScheduler:
                 assert job_status.trigger is not None
                 self.manager.complete_store(
                     job_status.keys,
-                    req_status.req_context,
+                    req_context,
                     trigger=job_status.trigger,
                     success=not job_status.failed,
                 )
+                if req_status is None:
+                    del self._job_statuses[job_id]
+                    continue
             else:
+                assert req_status is not None and req_context is not None
                 if job_status.failed:
                     logger.warning(
                         "KV offload load job %d failed; request %s will not "
@@ -1688,7 +1769,9 @@ class OffloadingConnectorScheduler:
                         job_status.req_id,
                     )
                     req_status.load_failed = True
-                self.manager.complete_load(job_status.keys, req_status.req_context)
+                self.manager.complete_load(job_status.keys, req_context)
+                for handler in self._store_handlers.values():
+                    handler.on_load_complete(job_status)
                 if self._chunks_being_loaded:
                     self._chunks_being_loaded.difference_update(job_status.keys)
             if self._block_id_to_pending_jobs:
@@ -1705,7 +1788,7 @@ class OffloadingConnectorScheduler:
             del self._job_statuses[job_id]
             req_status.transfer_jobs.remove(job_id)
             if req_status.finished_signaled and not req_status.transfer_jobs:
-                self._remove_request(job_status.req_id)
+                self._remove_request(req_status.req.request_id)
 
     def get_stats(self) -> OffloadingConnectorStats | None:
         stats: OffloadingConnectorStats | None = None
@@ -1859,7 +1942,7 @@ class OffloadingConnectorScheduler:
         self._job_statuses.clear()
         self._block_id_to_pending_jobs.clear()
         for handler in self._store_handlers.values():
-            handler.reset()
+            handler.reset(self._req_status)
 
         # The manager pool is empty; pending event payloads and announced
         # reference counts are stale.

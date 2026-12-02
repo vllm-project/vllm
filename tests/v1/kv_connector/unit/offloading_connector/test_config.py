@@ -44,6 +44,7 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     MLAAttentionSpec,
 )
+from vllm.v1.kv_offload.config import StoreSyncMode
 from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
 
@@ -1415,3 +1416,56 @@ def test_blocks_per_chunk_must_be_positive():
 
     with pytest.raises(ValueError, match="greater than 0"):
         build_offloading_config(config, _make_kv_cache_config())
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        (None, StoreSyncMode.BLOCKING),
+        ("blocking", StoreSyncMode.BLOCKING),
+        ("lag", StoreSyncMode.LAG),
+    ],
+)
+def test_store_sync_mode_defaults_and_values(value, expected):
+    extra_config = {} if value is None else {"store_sync_mode": value}
+    config = _make_vllm_config(extra_config=extra_config)
+
+    offloading_config = build_offloading_config(config, _make_kv_cache_config())
+
+    assert offloading_config.store_sync_mode is expected
+
+
+def test_an_unknown_store_sync_mode_is_rejected():
+    config = _make_vllm_config(extra_config={"store_sync_mode": "eager"})
+
+    with pytest.raises(ValueError, match="store_sync_mode"):
+        build_offloading_config(config, _make_kv_cache_config())
+
+
+def test_a_model_that_writes_a_block_needs_blocking():
+    """A zeroing or CoW model writes the block before the copy reads it."""
+    extra_config = {"store_sync_mode": "lag"}
+    config = _make_vllm_config(extra_config=extra_config)
+    writes = (
+        "vllm.distributed.kv_transfer.kv_connector.v1.offloading.config."
+        "model_runner_writes_before_store"
+    )
+
+    with (
+        patch(writes, return_value=True),
+        pytest.raises(ValueError, match="store_sync_mode"),
+    ):
+        build_offloading_config(config, _make_kv_cache_config())
+
+
+def test_blocking_is_accepted_for_a_model_that_writes_a_block():
+    config = _make_vllm_config(extra_config={"store_sync_mode": "blocking"})
+    writes = (
+        "vllm.distributed.kv_transfer.kv_connector.v1.offloading.config."
+        "model_runner_writes_before_store"
+    )
+
+    with patch(writes, return_value=True):
+        offloading_config = build_offloading_config(config, _make_kv_cache_config())
+
+    assert offloading_config.store_sync_mode is StoreSyncMode.BLOCKING
