@@ -262,7 +262,6 @@ async def serve_http(
         if shutdown_event.is_set():
             return
         logger.info_once("[shutdown] API server: shutdown triggered")
-        app.state.draining = True
         shutdown_event.set()
 
     async def dummy_shutdown() -> None:
@@ -270,6 +269,7 @@ async def serve_http(
 
     async def handle_shutdown() -> None:
         await shutdown_event.wait()
+        app.state.draining = True
 
         if engine_client is not None:
             timeout = engine_client.vllm_config.shutdown_timeout
