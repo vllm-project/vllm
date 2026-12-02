@@ -52,7 +52,7 @@ install(CODE "set(CMAKE_INSTALL_LOCAL_ONLY TRUE)" ALL_COMPONENTS)
 set(PYTHON_SUPPORTED_VERSIONS "3.11" "3.12" "3.13" "3.14")
 
 # Supported AMD GPU architectures.
-set(HIP_SUPPORTED_ARCHS "gfx906;gfx908;gfx90a;gfx942;gfx950;gfx1250;gfx1030;gfx1100;gfx1101;gfx1102;gfx1103;gfx1150;gfx1151;gfx1152;gfx1153;gfx1200;gfx1201")
+set(HIP_SUPPORTED_ARCHS "gfx906;gfx908;gfx90a;gfx942;gfx950;gfx1250;gfx1030;gfx1100;gfx1101;gfx1102;gfx1103;gfx1150;gfx1151;gfx1152;gfx1153;gfx1170;gfx1171;gfx1200;gfx1201")
 
 # ROCm installation prefix. Default to /opt/rocm but allow override via
 # -DROCM_PATH=/your/rocm/path when invoking cmake.
@@ -401,6 +401,30 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
       "${CMAKE_CURRENT_BINARY_DIR}/csrc/attention/octave_decode_mfma_cdna.hip"
       PROPERTIES COMPILE_FLAGS "-mllvm -amdgpu-mfma-vgpr-form")
   endif()
+
+  set(VLLM_OCTAVE_RDNA4_ARCHES)
+  foreach(_arch IN LISTS VLLM_GPU_ARCHES)
+    if(_arch STREQUAL "gfx1200" OR _arch STREQUAL "gfx1201")
+      list(APPEND VLLM_OCTAVE_RDNA4_ARCHES ${_arch})
+    endif()
+  endforeach()
+  if(VLLM_OCTAVE_RDNA4_ARCHES)
+    # Compile the native HIP kernels only for RDNA4 in multi-arch builds.
+    add_library(octave_rdna4 OBJECT
+      "csrc/attention/octave_rdna4/geometry.hip"
+      "csrc/attention/octave_rdna4/decode.hip"
+      "csrc/attention/octave_rdna4/prefill.hip"
+      "csrc/attention/octave_rdna4/prefix.hip")
+    set_target_properties(octave_rdna4 PROPERTIES
+      HIP_STANDARD 20
+      HIP_STANDARD_REQUIRED ON
+      HIP_ARCHITECTURES "${VLLM_OCTAVE_RDNA4_ARCHES}"
+      POSITION_INDEPENDENT_CODE ON)
+    target_sources(_C PRIVATE "csrc/attention/octave_rdna4/torch_bindings.cpp")
+    target_link_libraries(_C PRIVATE octave_rdna4)
+    message(STATUS
+      "Building RDNA4 Octave ops for ${VLLM_OCTAVE_RDNA4_ARCHES}")
+  endif()
 endif() # _C HIP endif
 
 if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
@@ -476,7 +500,6 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     "csrc/sampler.cu"
     "csrc/attention/dsa/topk/top_k_per_row.cu"
     "csrc/attention/dsa/topk/topk.cu"
-    "csrc/mamba/selective_scan_fwd.cu"
     "csrc/cache_kernels.cu"
     "csrc/cache_kernels_fused.cu"
     "csrc/custom_all_gather_reduce_scatter.cu"
@@ -1253,12 +1276,14 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
       "10.0f" "${CUDA_ARCHS}")
   endif()
   if(QWEN4_EXP_HC_UP_GATE_MIX_ARCHS)
-    set(QWEN4_EXP_HC_UP_GATE_MIX_SRC "csrc/qwen4_exp/hc_up_gate_mix.cu")
+    set(QWEN4_EXP_HC_UP_GATE_MIX_SRC
+      "csrc/qwen4_exp/hc_up_gate_mix.cu"
+      "csrc/qwen4_exp/hc_down_silu.cu")
     set_gencode_flags_for_srcs(
       SRCS "${QWEN4_EXP_HC_UP_GATE_MIX_SRC}"
       CUDA_ARCHS "${QWEN4_EXP_HC_UP_GATE_MIX_ARCHS}")
     list(APPEND VLLM_STABLE_EXT_SRC "${QWEN4_EXP_HC_UP_GATE_MIX_SRC}")
-    message(STATUS "Building Qwen4Exp HC up+gate mix for archs: "
+    message(STATUS "Building Qwen4Exp HC SM100 kernels for archs: "
       "${QWEN4_EXP_HC_UP_GATE_MIX_ARCHS}")
   endif()
 
