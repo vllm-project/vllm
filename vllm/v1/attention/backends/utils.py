@@ -19,6 +19,7 @@ from typing_extensions import runtime_checkable
 
 from vllm.config import CacheConfig, VllmConfig, get_layers_from_vllm_config
 from vllm.config.cache import _layout_from_name
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.math_utils import cdiv, round_down
@@ -32,6 +33,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheLayerConfig,
     KVCacheLayout,
     KVCacheSpec,
+    KVQuantMode,
     MambaSpec,
     get_kv_quant_mode,
 )
@@ -58,6 +60,18 @@ logger = init_logger(__name__)
 
 PAD_SLOT_ID = -1
 NULL_BLOCK_ID = 0
+
+
+def get_diffkv_cache_views(
+    page: torch.Tensor, spec: KVCacheSpec
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Keep the packed writer page and bind token-major views for the reader."""
+    assert isinstance(spec, AttentionSpec)
+    reader = page.transpose(1, 2)
+    if spec.kv_quant_mode == KVQuantMode.FP8_PER_TENSOR:
+        reader = reader.view(current_platform.fp8_dtype())
+    key, value = reader.split((spec.head_size, spec.head_size_v), dim=-1)
+    return page, key, value
 
 
 ImplT = TypeVar("ImplT", bound=AttentionImpl)

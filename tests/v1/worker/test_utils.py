@@ -1608,21 +1608,40 @@ def test_gdn_runtime_states_alias_planned_pages(layout, runner, num_blocks):
 
 @pytest.mark.parametrize("layout", list(KVCacheLayout))
 @pytest.mark.parametrize("blocks,heads", [(1, 1), (3, 2)])
-def test_dense_flash_bound_cache(layout, blocks, heads):
+@pytest.mark.parametrize(
+    "backend_name,k_width,v_width,fp8",
+    [
+        ("FLASH_ATTN", 64, 64, False),
+        ("FLASH_ATTN_DIFFKV", 192, 128, False),
+        ("TRITON_ATTN_DIFFKV", 192, 128, False),
+        ("FLASH_ATTN_DIFFKV", 64, 128, True),
+        ("TRITON_ATTN_DIFFKV", 64, 128, True),
+    ],
+)
+def test_bound_packed_and_kv_views(
+    layout, blocks, heads, backend_name, k_width, v_width, fp8
+):
     from vllm.forward_context import ForwardContext, override_forward_context
     from vllm.model_executor.layers.attention import Attention
     from vllm.model_executor.layers.attention.attention import get_attention_context
     from vllm.utils.torch_utils import canonicalize_singleton_dim_strides
-    from vllm.v1.attention.backends.flash_attn import FlashAttentionBackend
-    from vllm.v1.kv_cache_interface import AttentionSpec
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVQuantMode
 
-    rows, width = 16, 64
+    rows = 16
     spec = AttentionSpec(
-        block_size=rows, num_kv_heads=heads, head_size=width, dtype=torch.bfloat16
+        block_size=rows,
+        num_kv_heads=heads,
+        head_size=k_width,
+        head_size_v=v_width,
+        dtype=torch.uint8 if fp8 else torch.bfloat16,
+        kv_quant_mode=KVQuantMode.FP8_PER_TENSOR if fp8 else KVQuantMode.NONE,
     )
-    shape = (2, blocks, heads, rows, 2 * width)
+    shape = (2, blocks, heads, rows, k_width + v_width)
     order = layout.stride_order
-    raw = torch.zeros(16 + 2 * blocks * heads * rows * 2 * width, dtype=spec.dtype)
+    raw = torch.zeros(
+        16 + 2 * blocks * heads * rows * (k_width + v_width), dtype=spec.dtype
+    )
     pages = (
         raw[16:]
         .view(tuple(shape[i] for i in order))
@@ -1630,22 +1649,28 @@ def test_dense_flash_bound_cache(layout, blocks, heads):
     )
     layer = Attention.__new__(Attention)
     torch.nn.Module.__init__(layer)
-    layer.attn_backend = FlashAttentionBackend
+    layer.attn_backend = AttentionBackendEnum[backend_name].get_class()
     page = pages[1]
     layer.bind_kv_cache(page, spec=spec, layout=layout)
     assert isinstance(layer.kv_cache, tuple)
     packed, k, v = layer.kv_cache
     assert packed is page
-    expected_k, expected_v = pages[1].transpose(1, 2).split(width, dim=-1)
+    typed_page = page.view(current_platform.fp8_dtype()) if fp8 else page
+    expected_k, expected_v = typed_page.transpose(1, 2).split(
+        (k_width, v_width), dim=-1
+    )
     for bound, previous in zip((k, v), (expected_k, expected_v)):
-        previous = canonicalize_singleton_dim_strides(previous)
+        if backend_name.startswith("FLASH_ATTN"):
+            previous = canonicalize_singleton_dim_strides(previous)
+        assert bound.dtype == previous.dtype
         assert bound.shape == previous.shape
         assert bound.stride() == previous.stride()
         assert bound.data_ptr() == previous.data_ptr()
 
-    payload = torch.arange(k.numel()).reshape(k.shape).remainder(97).to(spec.dtype)
-    k.copy_(payload)
-    v.copy_(-payload)
+    payload = (
+        torch.arange(page.numel()).reshape(page.shape).remainder(97).to(spec.dtype)
+    )
+    packed.copy_(payload)
     ctx = ForwardContext(
         no_compile_layers={"layer": layer},
         attn_metadata={"layer": None},
@@ -1654,8 +1679,8 @@ def test_dense_flash_bound_cache(layout, blocks, heads):
     with override_forward_context(ctx):
         _, _, bound_cache, _ = get_attention_context("layer")
     assert bound_cache is layer.kv_cache
-    assert torch.equal(pages[1, ..., :width], payload.transpose(1, 2))
-    assert torch.equal(pages[1, ..., width:], -payload.transpose(1, 2))
+    assert torch.equal(k.view(spec.dtype), payload[..., :k_width].transpose(1, 2))
+    assert torch.equal(v.view(spec.dtype), payload[..., k_width:].transpose(1, 2))
     assert not pages[0].any()
 
 

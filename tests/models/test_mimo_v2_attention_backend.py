@@ -114,8 +114,8 @@ def test_layer_v_head_dim_reaches_the_backend(dist_init) -> None:
 
     The DiffKV backends default to `head_size_v = 128`, which is this model's
     own V width, so a missing `set_head_size_v` call is invisible at the
-    model's geometry. That attribute is what the metadata builder and forward
-    read, so assert it carries the layer's width instead of the default.
+    model's geometry. Check that model construction propagates the configured width even
+    when it differs from the backend default.
     """
     from vllm.v1.attention.backends.triton_attn_diffkv import (
         TritonAttentionDiffKVBackend,
@@ -146,23 +146,29 @@ def test_only_backends_that_can_serve_v_head_size_are_admitted() -> None:
     )
 
 
-def test_cache_write_matches_pytorch_reference(dist_init) -> None:
+@pytest.mark.parametrize(
+    "backend",
+    [
+        AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN,
+        AttentionBackendEnum.TRITON_ATTN_DIFFKV,
+    ],
+)
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires a CUDA or ROCm GPU")
+def test_cache_write_matches_pytorch_reference(dist_init, backend) -> None:
     """Fill the packed cache through the impl, then compare with torch.
 
-    The layer hands the kernel two views of one layer buffer, and V has its own
-    width, so the check is what lands in that buffer: K in the first
-    `head_dim` slots of a row, V in the remaining `v_head_dim`. Same shape
-    as the aiter FA check in tests/kernels/attention/test_rocm_aiter_fa.py, for
-    the asymmetric case those backends cannot serve.
+    Each mapped row stores K in its first `head_dim` slots and V in the
+    remaining `v_head_dim` slots. Unmapped rows retain their initial values.
     """
     from vllm._aiter_ops import IS_AITER_FOUND
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayout
 
-    if not IS_AITER_FOUND:
+    if backend == AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN and not IS_AITER_FOUND:
         pytest.skip("aiter is not installed")
 
     from tests.kernels.allclose_default import get_default_atol, get_default_rtol
 
-    layer = _build_attention(AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN)
+    layer = _build_attention(backend)
     impl = layer.attn.impl
     num_kv_heads = layer.num_kv_heads
     num_tokens, block_size, num_blocks = 6, 16, 2
@@ -191,7 +197,15 @@ def test_cache_write_matches_pytorch_reference(dist_init) -> None:
     scales = torch.nn.Module()
     scales._k_scale = torch.ones((), dtype=torch.float32, device="cuda")
     scales._v_scale = torch.ones((), dtype=torch.float32, device="cuda")
-    impl.do_kv_cache_update(scales, key, value, packed, slot_mapping)
+    spec = AttentionSpec(
+        block_size=block_size,
+        num_kv_heads=num_kv_heads,
+        head_size=HEAD_DIM,
+        head_size_v=V_HEAD_DIM,
+        dtype=packed.dtype,
+    )
+    layer.attn.bind_kv_cache(packed, spec=spec, layout=KVCacheLayout.LBHNC)
+    impl.do_kv_cache_update(scales, key, value, layer.attn.kv_cache, slot_mapping)
 
     expected = torch.zeros_like(packed)
     for token, slot in enumerate(slot_mapping.tolist()):

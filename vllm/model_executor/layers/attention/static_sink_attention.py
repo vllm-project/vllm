@@ -171,6 +171,8 @@ class StaticSinkAttention(Attention, CustomOp):
         )
         if not self.sink_populated:
             self_kv_cache = self.kv_cache
+            if isinstance(self_kv_cache, tuple):
+                self_kv_cache = self_kv_cache[0]
             torch.ops.vllm.maybe_populate_sink(
                 self_kv_cache, _encode_layer_name(self.layer_name)
             )
