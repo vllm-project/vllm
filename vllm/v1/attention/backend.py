@@ -1020,21 +1020,20 @@ class AttentionImpl(AttentionImplBase[T], Generic[T]):
         layer: AttentionLayer,
         qkv: torch.Tensor,
         q_out: torch.Tensor,
-        k_out: torch.Tensor,
         positions: torch.Tensor,
         q_weight: torch.Tensor,
         k_weight: torch.Tensor,
         rms_norm_eps: float,
         cos_sin_cache: torch.Tensor,
         is_neox: bool,
-        mrope_section: tuple[int, int, int],
+        mrope_section: tuple[int, int, int] | None,
         is_interleaved: bool,
         rotary_dim: int,
         kv_cache: torch.Tensor,
         layer_slot_mapping: torch.Tensor,
-    ):
+    ) -> torch.Tensor:
         """Gated-attention variant of do_qk_norm_mrope_kvcache_update: Q from the
-        [q | gate] heads to q_out, K to k_out, and K/V to the cache."""
+        [q | gate] heads to q_out and K/V to the cache. Returns the gate."""
         raise NotImplementedError
 
     def do_rope_and_kv_cache_update(

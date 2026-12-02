@@ -1987,21 +1987,20 @@ class AiterFlashAttentionImpl(AttentionImpl):
         layer: AttentionLayer,
         qkv: torch.Tensor,
         q_out: torch.Tensor,
-        k_out: torch.Tensor,
         positions: torch.Tensor,
         q_weight: torch.Tensor,
         k_weight: torch.Tensor,
         rms_norm_eps: float,
         cos_sin_cache: torch.Tensor,
         is_neox: bool,
-        mrope_section: tuple[int, int, int],
+        mrope_section: tuple[int, int, int] | None,
         is_interleaved: bool,
         rotary_dim: int,
         kv_cache: torch.Tensor,
         layer_slot_mapping: torch.Tensor,
-    ):
+    ) -> torch.Tensor:
         key_cache, value_cache = self._split_kv_cache(kv_cache)
-        rocm_aiter_ops.do_qk_norm_mrope_gated_kvcache_update(
+        return rocm_aiter_ops.do_qk_norm_mrope_gated_kvcache_update(
             qkv=qkv,
             q_weight=q_weight,
             k_weight=k_weight,
@@ -2011,11 +2010,10 @@ class AiterFlashAttentionImpl(AttentionImpl):
             num_heads_k=self.num_kv_heads,
             head_dim=self.head_size,
             is_neox=is_neox,
-            mrope_section=list(mrope_section),
+            mrope_section=None if mrope_section is None else list(mrope_section),
             is_interleaved=is_interleaved,
             rms_norm_eps=rms_norm_eps,
             q_out=q_out,
-            k_out=k_out,
             key_cache=key_cache,
             value_cache=value_cache,
             slot_mapping=layer_slot_mapping,

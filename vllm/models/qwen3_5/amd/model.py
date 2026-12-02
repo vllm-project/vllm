@@ -46,18 +46,24 @@ from transformers import (
 )
 
 from vllm._aiter_ops import rocm_aiter_ops
-from vllm.config import MultiModalConfig, VllmConfig
+from vllm.config import MultiModalConfig, VllmConfig, get_current_vllm_config
 from vllm.distributed import (
     get_pp_group,
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_gather,
     tensor_model_parallel_all_reduce,
 )
+from vllm.kernels.triton.fused_sigmoid_gate_mul import fused_sigmoid_gate_mul
 from vllm.logger import init_logger
+from vllm.model_executor.layers.attention.attention import get_attention_context
 from vllm.model_executor.layers.fused_allreduce_gemma_rms_norm import (
     fused_allreduce_gemma_rms_norm,
 )
 from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
+from vllm.model_executor.layers.fusion.quant_activation import (
+    QuantizedActivation,
+    get_input_quant_key,
+)
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
     QwenGatedDeltaNetAttention,
@@ -133,6 +139,9 @@ from ..common.fused_gdn_gated_norm import fused_gdn_gated_rms_norm
 
 logger = init_logger(__name__)
 
+# Above it the fused prologue saves nothing over the unfused kernels.
+MAX_FUSED_QK_NORM_ROPE_KVCACHE_TOKENS = 256
+
 
 def _fused_gdn_gated_rms_norm(
     *, out: torch.Tensor, out_proj: nn.Module, **kwargs
@@ -182,6 +191,71 @@ class Qwen3_5RMSNorm(nn.Module):
         if self.reduce_inputs:
             return fused_allreduce_gemma_rms_norm(x, residual, self)
         return self(x, residual)
+
+
+class Qwen3_5Attention(Qwen3NextAttention):
+    """Qwen3NextAttention that runs QK-norm + RoPE + the KV-cache write as one
+    AITER launch when the attention impl supports it (ROCM_AITER_FA)."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        attn = self.attn
+        self.use_fused_qk_norm_rope_kvcache = (
+            self.supports_fused_qk_norm_rope_gate
+            and attn.impl.fused_qk_norm_mrope_gated_kvcache_supported()
+            and not attn.attn_backend.forward_includes_kv_cache_update
+            and attn.kv_sharing_target_layer_name is None
+            and get_input_quant_key(self.o_proj) is None
+            and get_current_vllm_config().parallel_config.decode_context_parallel_size
+            == 1
+        )
+        # The impl writes the KV cache in the layout the backend reads, packed or
+        # shuffled, so the backend's packed-only bypass flag does not apply.
+        attn.kv_cache_update_bypass = self.use_fused_qk_norm_rope_kvcache
+
+    def forward(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor | QuantizedActivation,
+    ) -> torch.Tensor:
+        if (
+            self.use_fused_qk_norm_rope_kvcache
+            and isinstance(hidden_states, torch.Tensor)
+            and hidden_states.shape[0] <= MAX_FUSED_QK_NORM_ROPE_KVCACHE_TOKENS
+        ):
+            _, _, kv_cache, slot_mapping = get_attention_context(self.attn.layer_name)
+            # No cache bound yet (profiling): take the unfused path.
+            if slot_mapping is not None and kv_cache.numel() > 0:
+                qkv, _ = self.qkv_proj(hidden_states)
+                q = torch.empty(
+                    qkv.shape[0],
+                    self.q_size,
+                    dtype=qkv.dtype,
+                    device=qkv.device,
+                )
+                mrope_section = getattr(self.rotary_emb, "mrope_section", None)
+                if positions.ndim == 2 and not mrope_section:
+                    positions = positions[0]
+                gate = self.attn.impl.do_qk_norm_mrope_gated_kvcache_update(
+                    self.attn,
+                    qkv,
+                    q,
+                    positions,
+                    self.q_norm.weight,
+                    self.k_norm.weight,
+                    self.q_norm.variance_epsilon,
+                    self.rotary_emb.cos_sin_cache,
+                    self.rotary_emb.is_neox_style,
+                    tuple(mrope_section) if mrope_section else None,
+                    getattr(self.rotary_emb, "mrope_interleaved", False),
+                    self.rotary_emb.rotary_dim,
+                    kv_cache,
+                    slot_mapping,
+                )
+                attn_output = self.attn(q, None, None)
+                output, _ = self.o_proj(fused_sigmoid_gate_mul(attn_output, gate))
+                return output
+        return super().forward(positions, hidden_states)
 
 
 class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
@@ -234,7 +308,7 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
                 fused_gdn_gated_rms_norm=_fused_gdn_gated_rms_norm,
             )
         elif self.layer_type == "full_attention":
-            self.self_attn = Qwen3NextAttention(
+            self.self_attn = Qwen3_5Attention(
                 config,
                 model_config=model_config,
                 cache_config=cache_config,

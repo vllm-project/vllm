@@ -4906,26 +4906,25 @@ class rocm_aiter_ops:
         num_heads_k: int,
         head_dim: int,
         is_neox: bool,
-        mrope_section: list[int],
+        mrope_section: list[int] | None,
         is_interleaved: bool,
         rms_norm_eps: float,
         q_out: torch.Tensor,
-        k_out: torch.Tensor,
         key_cache: torch.Tensor,
         value_cache: torch.Tensor,
         slot_mapping: torch.Tensor,
         rotary_dim: int,
         use_shuffle_layout: bool,
-    ) -> None:
+    ) -> torch.Tensor:
         """Gated ([q | gate] heads, GemmaRMSNorm) QK-norm + MRoPE from packed qkv
-        on AITER's Triton kernel: Q to q_out, K to k_out and the cache, V to the cache."""
+        on AITER's Triton kernel: Q to q_out, K/V to the cache. Returns the gate."""
         from aiter.ops.triton.rope.fused_qkv_split_qk_norm_rope_cache import (
             fused_qkv_split_qk_norm_rope_cache,
         )
 
         num_tokens = qkv.shape[0]
         half = (rotary_dim or cos_sin_cache.shape[-1]) // 2
-        fused_qkv_split_qk_norm_rope_cache(
+        _, gate, _, _ = fused_qkv_split_qk_norm_rope_cache(
             qkv,
             q_weight,
             k_weight,
@@ -4944,13 +4943,17 @@ class rocm_aiter_ops:
             eps=rms_norm_eps,
             gated_qkv_layout="interleaved",
             kv_cache_layout="SHUFFLE" if use_shuffle_layout else "NHD",
-            mrope_section=tuple(mrope_section) if positions.ndim == 2 else None,
+            mrope_section=(
+                tuple(mrope_section)
+                if mrope_section is not None and positions.ndim == 2
+                else None
+            ),
             mrope_interleaved=is_interleaved,
-            return_gate=False,
+            return_gate=True,
             return_v=False,
             q_out=q_out.view(num_tokens, num_heads_q, head_dim),
-            k_out=k_out.view(num_tokens, num_heads_k, head_dim),
         )
+        return gate.view(num_tokens, -1)
 
     @staticmethod
     def triton_rope_and_cache(
