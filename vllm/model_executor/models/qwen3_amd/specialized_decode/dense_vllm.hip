@@ -80,13 +80,17 @@ constexpr int kProbeBase = 192;
 constexpr int kMaxSteps = 4096;
 
 struct Layer {
-  const u4v* q;
-  const u4v* k;
-  const u4v* v;
-  const u4v* o;
-  const u4v* gate;
-  const u4v* up;
-  const u4v* down;
+  struct MatrixView {
+    const u4v* data;
+    uint32_t row_stride_vec;
+  };
+  MatrixView q;
+  MatrixView k;
+  MatrixView v;
+  MatrixView o;
+  MatrixView gate;
+  MatrixView up;
+  MatrixView down;
   const float* attn_norm;
   const float* ffn_norm;
   const float* q_norm;  // [kDim], when kQKNorm
@@ -215,14 +219,14 @@ __device__ __forceinline__ T ldg(const T* p) {
 // activations in LDS. Returns row 32 * rb + lane over chunks [c0, c1), a multiple of 32 chunks.
 // Rows go 4 at a time: the wave reads 512 contiguous bytes of each (lane l: chunk c0 + l + 32 j),
 // then a transpose-reduce leaves row r's sum in lanes 8 (r % 4) .. + 7 and lane l picks row l.
-__device__ __forceinline__ float bf16_dot(const u4v* __restrict__ W, int rb, int KC, int c0, int c1,
+__device__ __forceinline__ float bf16_dot(const Layer::MatrixView& W, int rb, int KC, int c0, int c1,
                                           const float* x) {
   constexpr int RG = 4, LPR = 32 / RG;
   const int lane = threadIdx.x & 31;
   float res = 0.f;
 #pragma unroll 1
   for (int g = 0; g < 32 / RG; g++) {
-    const u4v* p = W + (unsigned)(rb * 32 + RG * g) * KC;
+    const u4v* p = W.data + (unsigned)(rb * 32 + RG * g) * W.row_stride_vec;
     float acc[RG];
 #pragma unroll
     for (int r = 0; r < RG; r++) acc[r] = 0.f;
@@ -231,7 +235,7 @@ __device__ __forceinline__ float bf16_dot(const u4v* __restrict__ W, int rb, int
       const float4 xa = *(const float4*)(x + 8 * c), xb = *(const float4*)(x + 8 * c + 4);
 #pragma unroll
       for (int r = 0; r < RG; r++) {
-        const u4v w = ldg(p + (unsigned)r * KC + c);
+        const u4v w = ldg(p + (unsigned)r * W.row_stride_vec + c);
         float s = bf16_lo(w.x) * xa.x;
         s = __builtin_fmaf(bf16_hi(w.x), xa.y, s);
         s = __builtin_fmaf(bf16_lo(w.y), xa.z, s);
@@ -586,7 +590,7 @@ __device__ __forceinline__ void decode_step(const Args& a, Smem& sm, int pos, in
 #pragma unroll
       for (int r = 0; r < kKQKV; r++) {
         const int rb = b0 + kGrid * r;
-        const u4v* W = rb < kRbQ ? L.q : rb < kRbQ + kRbK ? L.k : L.v;
+        const Layer::MatrixView& W = rb < kRbQ ? L.q : rb < kRbQ + kRbK ? L.k : L.v;
         const int lr = rb < kRbQ ? rb : rb < kRbQ + kRbK ? rb - kRbQ : rb - kRbQ - kRbK;
         p[r][0] = has_rb(rb, kRbQKV) ? bf16_dot(W, lr, kHidden / 8, wv * KCH, wv * KCH + KCH, sm.u.h.x) : 0.f;
       }
@@ -736,14 +740,19 @@ using namespace mk_dense_impl;
 
 extern "C" {
 
+struct mk_vllm_dense_matrix_view {
+  const void* data;
+  uint32_t row_stride_vec;
+};
+
 struct mk_vllm_dense_layer {
-  const void* q;  // rows of qkv_proj: Q [heads * 128], K [1024], V [1024], each [hidden] BF16
-  const void* k;
-  const void* v;
-  const void* o;
-  const void* gate;  // rows of gate_up_proj: gate [ffn], up [ffn]
-  const void* up;
-  const void* down;
+  mk_vllm_dense_matrix_view q;  // rows of qkv_proj: Q [heads * 128], K [1024], V [1024], each [hidden] BF16
+  mk_vllm_dense_matrix_view k;
+  mk_vllm_dense_matrix_view v;
+  mk_vllm_dense_matrix_view o;
+  mk_vllm_dense_matrix_view gate;  // rows of gate_up_proj: gate [ffn], up [ffn]
+  mk_vllm_dense_matrix_view up;
+  mk_vllm_dense_matrix_view down;
   const float* attn_norm;  // fp32 copies of the BF16 norm weights
   const float* ffn_norm;
   const float* q_norm;  // [128] per-head Q/K norms (Qwen3), else null
@@ -809,8 +818,20 @@ mk_vllm_dense* mk_vllm_dense_create(int n_layers, const mk_vllm_dense_layer* lay
   std::vector<Layer> hl(n_layers);
   for (int l = 0; l < n_layers; l++) {
     const mk_vllm_dense_layer& s = layers[l];
-    hl[l] = {(const u4v*)s.q,  (const u4v*)s.k,    (const u4v*)s.v, (const u4v*)s.o,  (const u4v*)s.gate,
-             (const u4v*)s.up, (const u4v*)s.down, s.attn_norm,      s.ffn_norm, s.q_norm, s.k_norm};
+    Layer layer = {
+        {(const u4v*)s.q.data, s.q.row_stride_vec},
+        {(const u4v*)s.k.data, s.k.row_stride_vec},
+        {(const u4v*)s.v.data, s.v.row_stride_vec},
+        {(const u4v*)s.o.data, s.o.row_stride_vec},
+        {(const u4v*)s.gate.data, s.gate.row_stride_vec},
+        {(const u4v*)s.up.data, s.up.row_stride_vec},
+        {(const u4v*)s.down.data, s.down.row_stride_vec},
+        s.attn_norm,
+        s.ffn_norm,
+        s.q_norm,
+        s.k_norm,
+    };
+    hl[l] = layer;
     if (kQKNorm && (!s.q_norm || !s.k_norm)) {
       snprintf(err, err_len, "layer %d: this model needs the per-head Q/K norm weights", l);
       mk_vllm_dense_free(mk);

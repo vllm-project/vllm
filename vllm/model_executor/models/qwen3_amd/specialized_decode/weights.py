@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import torch
 
-from .backend import _Layer
+from .backend import _Layer, _MatrixView
 
 
 def _head_dim(config) -> int:
@@ -27,11 +27,25 @@ def _row_major_bf16(
         raise ValueError(
             f"{name} shape {tuple(tensor.shape)} does not match {expected_shape}"
         )
-    if tensor.is_contiguous():
-        return tensor
-    packed = tensor.contiguous()
-    keep.append(packed)
-    return packed
+    if tensor.stride(1) != 1:
+        raise ValueError(f"{name} columns must be contiguous")
+    if tensor.stride(0) < tensor.shape[1]:
+        raise ValueError(f"{name} row stride {tensor.stride(0)} is invalid")
+    if tensor.data_ptr() % 16 != 0:
+        raise ValueError(f"{name} data pointer is not 16-byte aligned")
+    if tensor.stride(0) % 8 != 0:
+        raise ValueError(f"{name} row stride {tensor.stride(0)} is not 8-element aligned")
+    return tensor
+
+
+def _matrix_view(tensor: torch.Tensor, row_offset: int = 0) -> _MatrixView:
+    row_stride_elems = tensor.stride(0)
+    row_stride_bytes = row_stride_elems * tensor.element_size()
+    ptr = tensor.data_ptr() + row_offset * row_stride_bytes
+    return _MatrixView(
+        data=ptr,
+        row_stride_vec=row_stride_elems // 8,
+    )
 
 
 def build_layer_bindings(owner, qk_norm: bool, keep: list[torch.Tensor]):
@@ -77,15 +91,14 @@ def build_layer_bindings(owner, qk_norm: bool, keep: list[torch.Tensor]):
             q_norm = layer.self_attn.q_norm.weight.float().contiguous()
             k_norm = layer.self_attn.k_norm.weight.float().contiguous()
             keep.extend([q_norm, k_norm])
-        base = qkv.data_ptr()
         layers[idx] = _Layer(
-            base,
-            base + q * hidden_size * 2,
-            base + (q + kv) * hidden_size * 2,
-            o_proj.data_ptr(),
-            gate_up.data_ptr(),
-            gate_up.data_ptr() + intermediate_size * hidden_size * 2,
-            down_proj.data_ptr(),
+            _matrix_view(qkv),
+            _matrix_view(qkv, q),
+            _matrix_view(qkv, q + kv),
+            _matrix_view(o_proj),
+            _matrix_view(gate_up),
+            _matrix_view(gate_up, intermediate_size),
+            _matrix_view(down_proj),
             attn_norm.data_ptr(),
             ffn_norm.data_ptr(),
             q_norm.data_ptr() if q_norm is not None else None,

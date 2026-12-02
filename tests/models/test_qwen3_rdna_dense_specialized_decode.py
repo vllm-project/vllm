@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from vllm.model_executor.models.qwen3_amd.specialized_decode.backend import _Layer
 from vllm.model_executor.models.qwen3_amd.specialized_decode.caches import (
     gather_kv_bindings,
 )
@@ -21,6 +22,7 @@ from vllm.model_executor.models.qwen3_amd.specialized_decode.planning import (
     decide_step,
 )
 from vllm.model_executor.models.qwen3_amd.specialized_decode.weights import (
+    build_layer_bindings,
     _row_major_bf16,
 )
 
@@ -264,18 +266,26 @@ def test_decide_step_rejects_batch2_decode():
     assert decision.reason == "num_decodes=2"
 
 
-def test_row_major_bf16_packs_padded_weight():
+def test_row_major_bf16_accepts_padded_weight_without_copy():
     base = torch.arange(16, dtype=torch.bfloat16).view(2, 8)
-    padded = torch.nn.functional.pad(base, (0, 2))[..., :-2]
+    padded = torch.nn.functional.pad(base, (0, 8))[..., :-8]
     assert tuple(padded.shape) == (2, 8)
     assert not padded.is_contiguous()
 
     keep: list[torch.Tensor] = []
     packed = _row_major_bf16("weight", padded, (2, 8), keep)
 
-    assert packed.is_contiguous()
+    assert packed.data_ptr() == padded.data_ptr()
     assert torch.equal(packed, base)
-    assert keep == [packed]
+    assert keep == []
+
+
+def test_row_major_bf16_rejects_unaligned_row_stride():
+    storage = torch.zeros((2, 9), dtype=torch.bfloat16)
+    tensor = storage[:, :8]
+    keep: list[torch.Tensor] = []
+    with pytest.raises(ValueError, match="not 8-element aligned"):
+        _row_major_bf16("weight", tensor, (2, 8), keep)
 
 
 def test_row_major_bf16_rejects_wrong_shape():
@@ -318,6 +328,63 @@ def test_gather_kv_bindings_rejects_mixed_block_sizes():
 def test_gather_kv_bindings_rejects_invalid_layout():
     kv = torch.zeros((3, 2, 16, 1024), dtype=torch.bfloat16)
     assert gather_kv_bindings(_make_kv_model(kv), 8, 128) is None
+
+
+def test_build_layer_bindings_preserves_padded_row_stride():
+    def padded(rows, cols, extra_cols):
+        storage = torch.zeros((rows, cols + extra_cols), dtype=torch.bfloat16)
+        return storage[:, :cols]
+
+    qkv = padded(4096, 2048, 16)
+    gate_up = padded(12288, 2048, 16)
+    o_proj = padded(2048, 2048, 16)
+    down_proj = padded(2048, 6144, 16)
+    layer = SimpleNamespace(
+        self_attn=SimpleNamespace(
+            qkv_proj=SimpleNamespace(weight=qkv),
+            o_proj=SimpleNamespace(weight=o_proj),
+            q_norm=SimpleNamespace(weight=torch.ones((128,), dtype=torch.bfloat16)),
+            k_norm=SimpleNamespace(weight=torch.ones((128,), dtype=torch.bfloat16)),
+        ),
+        mlp=SimpleNamespace(
+            gate_up_proj=SimpleNamespace(weight=gate_up),
+            down_proj=SimpleNamespace(weight=down_proj),
+        ),
+        input_layernorm=SimpleNamespace(weight=torch.ones((2048,), dtype=torch.bfloat16)),
+        post_attention_layernorm=SimpleNamespace(weight=torch.ones((2048,), dtype=torch.bfloat16)),
+    )
+    owner = SimpleNamespace(
+        model=SimpleNamespace(layers=[layer]),
+        config=SimpleNamespace(
+            hidden_size=2048,
+            intermediate_size=6144,
+            num_attention_heads=16,
+            num_key_value_heads=8,
+            head_dim=128,
+        ),
+    )
+    keep: list[torch.Tensor] = []
+    bindings = build_layer_bindings(owner, True, keep)
+    row_stride_vec = qkv.stride(0) // 8
+    gate_stride_vec = gate_up.stride(0) // 8
+    o_stride_vec = o_proj.stride(0) // 8
+    down_stride_vec = down_proj.stride(0) // 8
+
+    assert isinstance(bindings[0], _Layer)
+    assert bindings[0].q.data == qkv.data_ptr()
+    assert bindings[0].q.row_stride_vec == row_stride_vec
+    assert bindings[0].k.data == qkv.data_ptr() + 2048 * qkv.stride(0) * qkv.element_size()
+    assert bindings[0].k.row_stride_vec == row_stride_vec
+    assert bindings[0].v.data == qkv.data_ptr() + 3072 * qkv.stride(0) * qkv.element_size()
+    assert bindings[0].v.row_stride_vec == row_stride_vec
+    assert bindings[0].o.data == o_proj.data_ptr()
+    assert bindings[0].o.row_stride_vec == o_stride_vec
+    assert bindings[0].gate.data == gate_up.data_ptr()
+    assert bindings[0].gate.row_stride_vec == gate_stride_vec
+    assert bindings[0].up.data == gate_up.data_ptr() + 6144 * gate_up.stride(0) * gate_up.element_size()
+    assert bindings[0].up.row_stride_vec == gate_stride_vec
+    assert bindings[0].down.data == down_proj.data_ptr()
+    assert bindings[0].down.row_stride_vec == down_stride_vec
 
 
 def _executor_stub(off_reason: str):

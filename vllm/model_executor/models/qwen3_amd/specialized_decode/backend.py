@@ -15,9 +15,16 @@ from vllm.logger import init_logger
 log = init_logger(__name__)
 
 
+class _MatrixView(ctypes.Structure):
+    _fields_ = [
+        ("data", ctypes.c_void_p),
+        ("row_stride_vec", ctypes.c_uint32),
+    ]
+
+
 class _Layer(ctypes.Structure):
     _fields_ = [
-        (name, ctypes.c_void_p)
+        (name, _MatrixView)
         for name in (
             "q",
             "k",
@@ -26,11 +33,12 @@ class _Layer(ctypes.Structure):
             "gate",
             "up",
             "down",
-            "attn_norm",
-            "ffn_norm",
-            "q_norm",
-            "k_norm",
         )
+    ] + [
+        ("attn_norm", ctypes.c_void_p),
+        ("ffn_norm", ctypes.c_void_p),
+        ("q_norm", ctypes.c_void_p),
+        ("k_norm", ctypes.c_void_p),
     ]
 
 
