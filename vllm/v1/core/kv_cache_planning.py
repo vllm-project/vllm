@@ -237,7 +237,10 @@ def _get_region_widths(
                     start,
                     start + num_regions,
                     group.blocks_per_slab * block_bytes,
-                    group.blocks_per_slab * alignment,
+                    # A padded block stays as aligned as its bytes, up to the 16
+                    # that TMA loads need.
+                    group.blocks_per_slab
+                    * math.lcm(alignment, math.gcd(block_bytes, 16)),
                 )
             )
             start += num_regions

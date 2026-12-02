@@ -643,6 +643,14 @@ class MambaSpec(MultiComponentSpec):
             )
         )
 
+    @property
+    def state_content_size_bytes(self) -> int:
+        # Whole elements of every state, each viewed with its dtype across pages.
+        return round_up(
+            super().state_content_size_bytes,
+            math.lcm(*map(get_dtype_size, self.dtypes)),
+        )
+
 
 def get_reusable_prefix_length(
     num_tokens: int,
