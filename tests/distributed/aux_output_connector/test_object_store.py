@@ -24,6 +24,7 @@ from tests.distributed.aux_output_connector.utils import (
 from vllm.distributed.aux_output_connector import object_store
 from vllm.distributed.aux_output_connector.object_store import (
     DEFAULT_AUX_SALT_DIR,
+    EMPTY_AUX_SALT_DIR,
     AuxObjectWriter,
     MooncakeAuxObjectStore,
     aux_object_cache_salt,
@@ -220,15 +221,19 @@ def test_release_prefixes_escape_and_match_exactly(prefix, salt, kind):
 
 
 def test_salt_prefix_removes_only_its_own_salt():
-    # Directories hold no `/`, none starts another's keys, and no salt maps
-    # to the directory of requests without one.
-    salts = [None, "", "a", "a/b", "a/", "a%2Fb", "@none", "..", "é"]
+    # Directories are non-empty, hold no `/`, none starts another's keys, and
+    # no salt maps to the directory of requests without one or with `""`.
+    salts = [None, "", "a", "a/b", "a/", "a%2Fb", "@none", "@empty", "..", "é"]
     keys = [f"p/{aux_salt_dir(salt)}/ab" for salt in salts]
-    assert len(set(keys)) == len(keys) and keys[0] == f"p/{DEFAULT_AUX_SALT_DIR}/ab"
+    assert len(set(keys)) == len(keys)
+    assert keys[:2] == [f"p/{DEFAULT_AUX_SALT_DIR}/ab", f"p/{EMPTY_AUX_SALT_DIR}/ab"]
+    assert all("//" not in k for k in keys)
     for salt, key in zip(salts, keys):
+        prefix = aux_salt_prefix("p", salt)
+        assert "//" not in prefix
         store = DictObjectStore()
         store.put_batch(keys, [b"r"] * len(keys))
-        store.remove_prefix(aux_salt_prefix("p", salt))
+        store.remove_prefix(prefix)
         assert [k for k in keys if k not in store.objects] == [key]
 
 

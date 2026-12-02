@@ -151,13 +151,20 @@ DEFAULT_AUX_SALT_DIR = "@none"
 """The key directory of the objects of requests without a cache salt, shared
 by all of them; `aux_salt_dir` never returns it for a salt."""
 
+EMPTY_AUX_SALT_DIR = "@empty"
+"""The key directory of the objects of requests with the empty cache salt
+`""`, so that every key directory is non-empty."""
+
 
 def aux_salt_dir(cache_salt: str | None) -> str:
     """The key directory of the objects of requests with the client cache salt
     `cache_salt`: the salt percent-encoded (`urllib.parse.quote` with no safe
-    characters), so that a directory holds no `/` and no directory's keys start
-    with another's; `DEFAULT_AUX_SALT_DIR` without a salt."""
-    return DEFAULT_AUX_SALT_DIR if cache_salt is None else quote(cache_salt, safe="")
+    characters), so that a directory is non-empty, holds no `/` and no
+    directory's keys start with another's; `EMPTY_AUX_SALT_DIR` for `""` and
+    `DEFAULT_AUX_SALT_DIR` without a salt."""
+    if cache_salt is None:
+        return DEFAULT_AUX_SALT_DIR
+    return quote(cache_salt, safe="") if cache_salt else EMPTY_AUX_SALT_DIR
 
 
 def aux_salt_prefix(key_prefix: str, cache_salt: str | None) -> str:
