@@ -218,7 +218,8 @@ class _ToyModel(torch.nn.Module):
         quantize_on_load(self.online, "weight", _quantize_int8, "weight_scale")
 
     def load_weights(self, weights):
-        params = dict(self.named_parameters())
+        # as LoRA's mapping does, for modules wrapped after cold start
+        params = {n.replace("base_layer.", ""): p for n, p in self.named_parameters()}
         loaded = set()
         for name, weight in weights:
             param = params[name]
@@ -490,6 +491,17 @@ def test_retry_after_aborted_update_matches_cold_start():
     _reload(model, _checkpoint(1.01))
     assert "_direct_reload_begun" not in model.__dict__
     _assert_same(_state(model), _state(_cold_start(_checkpoint(1.01))))
+
+
+def test_reload_of_module_wrapped_after_cold_start():
+    # LoRA wraps layers after cold start, which renames their parameters
+    model = _cold_start(_checkpoint())
+    wrapper = torch.nn.Module()
+    wrapper.base_layer = model.rename
+    model.rename = wrapper
+    _reload(model, _checkpoint(1.01))
+    expected = _state(_cold_start(_checkpoint(1.01)).rename)
+    _assert_same(_state(model.rename.base_layer), expected)
 
 
 def test_start_and_finish_reload_run_direct_reload():
