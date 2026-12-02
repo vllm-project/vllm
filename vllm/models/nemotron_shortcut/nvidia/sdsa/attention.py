@@ -572,7 +572,13 @@ class SdsaAttention(nn.Module):
             cache = cache.view(-1, PAGE * (key_bytes + scale_bytes))
             union_row = num_decode_rows
             for round_ in metadata.dcp_rounds:
-                pages = gather_prefill_pages(comm, cache, round_.gather, gather_buffer)
+                pages = gather_prefill_pages(
+                    comm,
+                    cache,
+                    round_.gather,
+                    gather_buffer,
+                    (key_bytes, scale_bytes) if scale_bytes else None,
+                )
                 keys, scales = indexer_pages(pages, self.sdsa_config.indexer_dtype)
                 plan = round_.plan
                 start = num_decode_rows + round_.first_row

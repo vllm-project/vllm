@@ -257,44 +257,61 @@ def paged(rows: torch.Tensor, table: torch.Tensor, rank: int, world: int):
     return pages
 
 
-@pytest.mark.parametrize("row_bytes", [2 * HEAD * 2, 256])  # core [K | V], indexer
+@pytest.mark.parametrize(
+    "token_bytes",
+    [(2 * HEAD * 2,), (256,), (64, 8)],
+    ids=["core_kv", "indexer_bf16", "indexer_nvfp4"],
+)
 @pytest.mark.parametrize("world", [2, 4])
 @torch.inference_mode()
-def test_gather_prefill_pages_byte_exact(world, row_bytes) -> None:
+def test_gather_prefill_pages_byte_exact(world, token_bytes) -> None:
     """Every rank's gathered workspace holds each prefill request's positions
-    in TP's pages byte for byte; a step past the capacity has no plan."""
+    in TP's pages byte for byte, in every block of a page (an NVFP4 indexer
+    page: its keys, then their scales); a step past the capacity has no
+    plan."""
     torch.manual_seed(world)
     contexts = [130, 64, 1000, 1, 2051]
     requests, longest = len(contexts), max(contexts)
-    data = torch.randint(-128, 128, (requests, longest, row_bytes), dtype=torch.int8)
-    data = data.view(torch.uint8).cuda()
+    data = [
+        torch.randint(-128, 128, (requests, longest, b), dtype=torch.int8)
+        .view(torch.uint8)
+        .cuda()
+        for b in token_bytes
+    ]
     width = cdiv(longest, PAGE * world) + 1
     table = torch.randperm(requests * width, dtype=torch.int32, device="cuda")
     table = table.view(requests, width)
-    page_bytes = PAGE * row_bytes
+    page_bytes = PAGE * sum(token_bytes)
     local_pages = sum(cdiv(cdiv(n, PAGE), world) for n in contexts)
     capacity = dcp.prefill_gather_capacity(longest * requests, page_bytes, world)
     assert capacity >= local_pages
     over = dcp.build_prefill_gather(contexts, table, world, local_pages - 1, "cuda")
     assert over is None
     ranks = Ranks(world)
+    blocks = () if len(token_bytes) == 1 else (token_bytes,)  # default: one block
 
     def rank_fn(rank: int):
-        cache = paged(data, table, rank, world).view(-1, page_bytes)
+        cache = torch.cat([paged(d, table, rank, world).flatten(1) for d in data], 1)
         plan = dcp.build_prefill_gather(contexts, table, world, capacity, "cuda")
         assert plan is not None and plan.num_local == local_pages
         buffer = torch.empty(
             (2 * world + 1) * capacity * page_bytes, dtype=torch.uint8, device="cuda"
         )
-        pages = dcp.gather_prefill_pages(Comm(ranks, rank), cache, plan, buffer)
+        pages = dcp.gather_prefill_pages(
+            Comm(ranks, rank), cache, plan, buffer, *blocks
+        )
         return pages.clone(), plan.table
 
     for pages, table_of_pages in ranks.run(rank_fn):
-        for i, n in enumerate(contexts):
-            position = torch.arange(n, device="cuda")
-            page = table_of_pages[i, position // PAGE].long()
-            rows = pages.view(-1, PAGE, row_bytes)[page, position % PAGE]
-            assert torch.equal(rows, data[i, :n]), f"request {i}"
+        offset = 0
+        for d, b in zip(data, token_bytes):
+            block = pages[:, offset : offset + PAGE * b].reshape(-1, PAGE, b)
+            offset += PAGE * b
+            for i, n in enumerate(contexts):
+                position = torch.arange(n, device="cuda")
+                page = table_of_pages[i, position // PAGE].long()
+                rows = block[page, position % PAGE]
+                assert torch.equal(rows, d[i, :n]), f"request {i}, {b}-byte rows"
 
 
 @torch.inference_mode()
@@ -433,14 +450,16 @@ def dcp_ranks(request, monkeypatch):
     workspace.reset_workspace_manager()
 
 
-def run_layer(ranks: Ranks, heads: int, drafts: int, steps: list) -> tuple:
-    """A whole SDSA layer per rank (BF16 keys and K/V, heads split over the
-    ranks) through `steps`, each rank checked against the reference: each
-    step's gather rounds, and the steps that took the one-row path. The
-    workspace locks once every rank has profiled, so a buffer not requested
-    then fails."""
+def run_layer(
+    ranks: Ranks, heads: int, drafts: int, steps: list, indexer: str = "bf16"
+) -> tuple:
+    """A whole SDSA layer per rank (BF16 or NVFP4 indexer keys, BF16 K/V,
+    heads split over the ranks) through `steps`, each rank checked against
+    the reference: each step's gather rounds, and the steps that took the
+    one-row path. The workspace locks once every rank has profiled, so a
+    buffer not requested then fails."""
     world, mine = ranks.world, heads // ranks.world
-    config = SdsaConfig(indexer_dtype="bf16", decode_fused=False)
+    config = SdsaConfig(indexer_dtype=indexer, decode_fused=False)
 
     def setup(rank: int) -> DcpRankFixture:
         worker = worker_config(mine, 20480, 3 * (1 + drafts) + 600, drafts=drafts)
@@ -480,8 +499,9 @@ def run_layer(ranks: Ranks, heads: int, drafts: int, steps: list) -> tuple:
     ("heads", "drafts"), [(16, 0), (16, 3), (128, 3)], ids=["h16", "h16_mtp", "h128"]
 )
 @pytest.mark.parametrize("dcp_ranks", [2, 4], indirect=True, ids=["w2", "w4"])
+@pytest.mark.parametrize("indexer", ["bf16", "nvfp4"])
 @torch.inference_mode()
-def test_dcp_layer_matches_reference(dcp_ranks, heads, drafts) -> None:
+def test_dcp_layer_matches_reference(dcp_ranks, heads, drafts, indexer) -> None:
     """Decode steps (MTP rows, unequal decodes as one-row groups, CUDA graph
     padding), decodes with prefill over the gathered context, and prefill
     requests whose context passes the gather's capacity together (one round
@@ -495,7 +515,10 @@ def test_dcp_layer_matches_reference(dcp_ranks, heads, drafts) -> None:
         BatchSpec([2 * 5120, 3, 0], [rows, rows, rows]),
         BatchSpec([20000, 20000, 9000], [129, 300, 5]),
     ]
-    assert run_layer(dcp_ranks, heads, drafts, steps) == ([0, 1, 1, 0, 0, 3], 0)
+    assert run_layer(dcp_ranks, heads, drafts, steps, indexer) == (
+        [0, 1, 1, 0, 0, 3],
+        0,
+    )
 
 
 @pytest.mark.parametrize(
@@ -504,8 +527,11 @@ def test_dcp_layer_matches_reference(dcp_ranks, heads, drafts) -> None:
     indirect=["dcp_ranks"],
     ids=["w2-union", "w2-token", "w4-union"],
 )
+@pytest.mark.parametrize("indexer", ["bf16", "nvfp4"])
 @torch.inference_mode()
-def test_dcp_layer_gathers_prefill_in_rounds(dcp_ranks, heads, monkeypatch) -> None:
+def test_dcp_layer_gathers_prefill_in_rounds(
+    dcp_ranks, heads, indexer, monkeypatch
+) -> None:
     """With a prefill gather of 80 local pages at W = 2 (44 at W = 4), prefill
     requests whose context passes it are gathered in rounds of consecutive
     requests, each with its own plan, unions, union sizes and mask rows (the
@@ -519,4 +545,4 @@ def test_dcp_layer_gathers_prefill_in_rounds(dcp_ranks, heads, monkeypatch) -> N
         BatchSpec([9000, 8193, 9000], [300, 129, 5]),
         BatchSpec([20000, 7, 9000], [129, 7, 5]),
     ]
-    assert run_layer(dcp_ranks, heads, 3, steps) == ([2, 2, 3, 0], 1)
+    assert run_layer(dcp_ranks, heads, 3, steps, indexer) == ([2, 2, 3, 0], 1)

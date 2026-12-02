@@ -493,7 +493,9 @@ def select_dcp(
 # selector's sampled thresholds can break ties differently run to run, as in
 # TP). Per SDSA layer and cache (indexer keys in `select`, core K/V in the
 # core): pack the requests' local pages, all-gather them, interleave them into
-# TP's pages. Workspace page g of a request holds its positions PAGE g ..
+# TP's pages, a block of per-token rows at a time (a K/V or BF16 indexer page
+# is one block; an NVFP4 indexer page is its keys, then their scales).
+# Workspace page g of a request holds its positions PAGE g ..
 # PAGE g + PAGE - 1: position p is local position p // W of rank p % W, so the
 # page takes slots (PAGE / W) (g % W) .. + PAGE / W - 1 of local page g // W
 # from every rank. The gather's buffer:
@@ -647,11 +649,13 @@ def _dcp_interleave_kernel(
     ROW_WORDS: tl.constexpr,
     BLOCK_WORDS: tl.constexpr,
     W: tl.constexpr,
+    OFFSET_WORDS: tl.constexpr,
 ):
-    """Words [BLOCK_WORDS b, + BLOCK_WORDS) of every token row of workspace page
-    g from the received pages [W, M, page] of PAGE_TOKENS rows of ROW_WORDS
-    4-byte words: token t comes from rank t % W, slot (PAGE / W) q + t // W of
-    packed local page j (sources[g] = j W + q)."""
+    """Words [BLOCK_WORDS b, + BLOCK_WORDS) of every token row of a page block
+    (PAGE_TOKENS rows of ROW_WORDS 4-byte words, OFFSET_WORDS into each page) of
+    workspace page g from the received pages [W, M, page]: token t comes from
+    rank t % W, slot (PAGE / W) q + t // W of packed local page j (sources[g] =
+    j W + q)."""
     g = tl.program_id(0).to(tl.int64)
     block = tl.program_id(1)
     code = tl.load(sources + g)
@@ -662,9 +666,10 @@ def _dcp_interleave_kernel(
     source = (token % W).to(tl.int64) * num_local + local
     words = block * BLOCK_WORDS + tl.arange(0, BLOCK_WORDS)
     mask = words[None, :] < ROW_WORDS
-    src = received + source[:, None] * PAGE_WORDS + slot[:, None] * ROW_WORDS
+    src = received + source[:, None] * PAGE_WORDS + OFFSET_WORDS
+    src += slot[:, None] * ROW_WORDS
     x = tl.load(src + words[None, :], mask=mask)
-    dst = out + g * PAGE_WORDS + token[:, None] * ROW_WORDS
+    dst = out + g * PAGE_WORDS + OFFSET_WORDS + token[:, None] * ROW_WORDS
     tl.store(dst + words[None, :], x, mask=mask)
 
 
@@ -676,12 +681,15 @@ def gather_prefill_pages(
     pages: torch.Tensor,
     plan: DcpPrefillGather,
     buffer: torch.Tensor,
+    token_bytes: tuple[int, ...] | None = None,
 ) -> torch.Tensor:
     """The workspace pages (uint8 `[capacity pages, page_bytes]`, the plan's
     first `num_pages` filled) from this rank's cache pages (uint8
-    `[num_pages, page_bytes]`, each page PAGE token rows): pack, all-gather
-    (`comm`, SdsaDcpComm), interleave. The buffer is
-    `[W M: workspace][W M: received][M: packed]`, M local pages of the
+    `[num_pages, page_bytes]`): pack, all-gather (`comm`, SdsaDcpComm),
+    interleave. A page is blocks of PAGE token rows, `token_bytes` bytes per
+    row in each block (default: one block, as K/V and BF16 indexer pages are;
+    an NVFP4 indexer page is (64, 8): its keys, then their scales). The buffer
+    is `[W M: workspace][W M: received][M: packed]`, M local pages of the
     largest page."""
     from vllm.models.nemotron_shortcut.nvidia.sdsa.prefill import PAGE
 
@@ -697,18 +705,24 @@ def gather_prefill_pages(
     packed = packed.view(num_local, page_bytes)
     torch.index_select(pages, 0, plan.pack_pages, out=packed)
     comm.all_gather_into(received, packed)
-    row_words = page_bytes // 4 // PAGE
-    grid = (num_pages, cdiv(row_words, _INTERLEAVE_BLOCK_WORDS))
-    _dcp_interleave_kernel[grid](
-        received.view(torch.int32),
-        out.view(torch.int32),
-        plan.sources,
-        num_local,
-        PAGE_WORDS=page_bytes // 4,
-        PAGE_TOKENS=PAGE,
-        ROW_WORDS=row_words,
-        BLOCK_WORDS=min(_INTERLEAVE_BLOCK_WORDS, triton.next_power_of_2(row_words)),
-        W=world,
-        num_warps=4,
-    )
+    blocks = token_bytes or (page_bytes // PAGE,)
+    assert PAGE * sum(blocks) == page_bytes and all(b % 4 == 0 for b in blocks)
+    offset_words = 0
+    for row_bytes in blocks:
+        row_words = row_bytes // 4
+        grid = (num_pages, cdiv(row_words, _INTERLEAVE_BLOCK_WORDS))
+        _dcp_interleave_kernel[grid](
+            received.view(torch.int32),
+            out.view(torch.int32),
+            plan.sources,
+            num_local,
+            PAGE_WORDS=page_bytes // 4,
+            PAGE_TOKENS=PAGE,
+            ROW_WORDS=row_words,
+            BLOCK_WORDS=min(_INTERLEAVE_BLOCK_WORDS, triton.next_power_of_2(row_words)),
+            W=world,
+            OFFSET_WORDS=offset_words,
+            num_warps=4,
+        )
+        offset_words += PAGE * row_words
     return out
