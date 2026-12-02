@@ -13,7 +13,6 @@ from vllm import PoolingParams, SamplingParams
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
 from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
-from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.sched.output import (
     CachedRequestData,
@@ -520,10 +519,6 @@ def run_kv_cache_sizing_warmup(
 ) -> None:
     """Run the steps an extensible KV cache measures its transient reserve on.
     These size rather than compile, so they run without JIT warmup.
-
-    On ROCm this also measures a step with a prompt in every request slot. On
-    H100, a burst of short prompts does not run out of memory without it, and
-    the step leaves the kept size unchanged.
     """
     if model_runner.is_encoder_decoder:
         return
@@ -561,18 +556,17 @@ def run_kv_cache_sizing_warmup(
         prefill_only_fallback=True,
         mixed_step_context=_measure_sizing_step(model_runner),
     )
-    if current_platform.is_rocm():
-        # The step above holds the fewest prompts. Per-sequence or per-chunk
-        # state (linear attention, SSMs) peaks with a prompt in every slot.
-        run_mixed_prefill_decode_warmup(
-            model_runner,
-            worker_execute_model,
-            worker_sample_tokens,
-            max_num_tokens,
-            prefill_only_fallback=True,
-            spread_prefills=True,
-            mixed_step_context=_measure_sizing_step(model_runner),
-        )
+    # The step above holds the fewest prompts. Per-sequence or per-chunk
+    # state (linear attention, SSMs) peaks with a prompt in every slot.
+    run_mixed_prefill_decode_warmup(
+        model_runner,
+        worker_execute_model,
+        worker_sample_tokens,
+        max_num_tokens,
+        prefill_only_fallback=True,
+        spread_prefills=True,
+        mixed_step_context=_measure_sizing_step(model_runner),
+    )
     if model_runner.model_config.use_mla:
         from vllm.model_executor.layers.attention.mla_attention import (
             MLACommonMetadataBuilder,

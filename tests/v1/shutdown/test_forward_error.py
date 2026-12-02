@@ -24,7 +24,7 @@ MODELS = ["vllm/tiny-random-LlamaForCausalLM"]
 
 def evil_forward(self, *args, **kwargs):
     """Evil forward method that raise an exception after 15 calls."""
-    # Must exceed the forward passes at startup (11 on ROCm), so the error
+    # Must exceed the forward passes at startup (11 now), so the error
     # comes from generate.
     NUMBER_OF_GOOD_PASSES = 15
 
