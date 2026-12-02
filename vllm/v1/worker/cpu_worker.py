@@ -165,6 +165,9 @@ class CPUWorker(Worker):
         logger.warning("sleep mode is not supported on CPU, ignore it.")
         pass
 
+    def validate_discard(self, tags: tuple[str, ...]) -> tuple[int, str]:
+        return self.rank, "Selective discard is not supported on CPU."
+
     def discard(self, tags: tuple[str, ...]) -> None:
         raise RuntimeError("Selective discard is not supported on CPU.")
 

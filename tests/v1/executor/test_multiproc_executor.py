@@ -9,8 +9,135 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from vllm.config import ParallelConfig, VllmConfig
 from vllm.v1.executor.multiproc_executor import MultiprocExecutor, WorkerProc
 from vllm.v1.outputs import DraftTokenIds
+
+
+class _LifecycleReplyQueue:
+    def __init__(self):
+        self.reply = None
+        self.reads = 0
+
+    def dequeue(self, *, timeout):
+        assert timeout is not None and timeout > 0
+        self.reads += 1
+        if self.reply is None:
+            raise TimeoutError
+        return self.reply
+
+    def shutdown(self):
+        pass
+
+
+class _LifecycleTransport:
+    def __init__(self):
+        self.calls = []
+        self.replies = [_LifecycleReplyQueue(), _LifecycleReplyQueue()]
+        self.validation = [(0, None), (1, None)]
+        self.failure = {}
+        self.closed = False
+
+    def enqueue(self, payload):
+        method, _, _, reply_rank = payload
+        self.calls.append(method)
+        assert reply_rank is None
+        success = WorkerProc.ResponseStatus.SUCCESS
+        responses = (
+            [(success, result) for result in self.validation]
+            if method == "validate_discard"
+            else [(success, None), (success, None)]
+        )
+        if method in self.failure:
+            responses[1] = self.failure[method]
+        for queue, response in zip(self.replies, responses):
+            queue.reply = response
+
+    def shutdown(self):
+        self.closed = True
+
+
+class _LifecycleExecutor(MultiprocExecutor):
+    def _init_executor(self) -> None:
+        self.transport = _LifecycleTransport()
+        self.rpc_broadcast_mq = self.transport  # type: ignore[assignment]
+        self.response_mqs = self.transport.replies  # type: ignore[assignment]
+        self.futures_queue = deque()
+
+
+@pytest.fixture
+def lifecycle_executor():
+    config = VllmConfig(
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=2, distributed_executor_backend="mp"
+        )
+    )
+    return _LifecycleExecutor(config)
+
+
+@pytest.mark.parametrize("ranks", [(1,), (0, 1)])
+def test_discard_validation_collects_rejections_before_allowing_retry(
+    lifecycle_executor, ranks
+):
+    executor = lifecycle_executor
+    transport = executor.transport
+    transport.validation = [
+        (rank, "discard unsupported" if rank in ranks else None) for rank in range(2)
+    ]
+    with pytest.raises(ValueError, match="discard validation failed") as exc:
+        executor.discard(("weights",))
+    assert all(f"rank {rank}: discard unsupported" in str(exc.value) for rank in ranks)
+    assert transport.calls == ["validate_discard"]
+    assert not executor.sleeping_tags and not executor.is_failed
+
+    transport.validation = [(0, None), (1, None)]
+    executor.discard(("weights",))
+    assert transport.calls == ["validate_discard", "validate_discard", "discard"]
+    assert [queue.reads for queue in transport.replies] == [3, 3]
+    assert executor.sleeping_tags == {"weights"}
+
+
+@pytest.mark.parametrize("operation", ["sleep", "discard", "wake_up"])
+@pytest.mark.parametrize("missing_reply", [False, True])
+def test_partial_lifecycle_failure_stops_executor(
+    lifecycle_executor, operation, missing_reply
+):
+    executor = lifecycle_executor
+    transport = executor.transport
+    failures = []
+    executor.register_failure_callback(lambda: failures.append(transport.closed))
+    if operation == "wake_up":
+        executor.sleep()
+        assert executor.sleeping_tags == {"weights", "kv_cache"}
+        executor.wake_up(["weights"])
+        assert executor.sleeping_tags == {"kv_cache"}
+    committed_tags = executor.sleeping_tags.copy()
+    transport.failure[operation] = (
+        None if missing_reply else (WorkerProc.ResponseStatus.FAILURE, "worker error")
+    )
+    with pytest.raises(TimeoutError if missing_reply else RuntimeError):
+        if operation == "discard":
+            executor.discard(("kv_cache",))
+        else:
+            getattr(executor, operation)()
+
+    assert executor.is_failed and executor.sleeping_tags == committed_tags
+    with pytest.raises(RuntimeError, match="Executor failed"):
+        executor.wake_up()
+    with pytest.raises(RuntimeError, match="Executor failed"):
+        executor.discard(("kv_cache",))
+    with pytest.raises(RuntimeError, match="Executor failed"):
+        executor.collective_rpc("check_health")
+    assert failures == [True]
+
+
+def test_discard_validation_timeout_leaves_resources_untouched(lifecycle_executor):
+    executor = lifecycle_executor
+    executor.transport.failure["validate_discard"] = None
+    with pytest.raises(TimeoutError, match="validate_discard timed out"):
+        executor.discard(("kv_cache",))
+    assert executor.transport.calls == ["validate_discard"]
+    assert not executor.sleeping_tags
 
 
 class _ExitWorkerLoop(RuntimeError):

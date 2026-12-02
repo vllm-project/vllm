@@ -39,6 +39,14 @@ This is the same on CUDA, ROCm and XPU.
 
 **Host memory** is what non-parameter state takes, plus any preserved parameters. For example, DeepSeek-V4.1-Flash at TP 4 frees 80 GiB per GPU and backs up 2.35 GiB per rank. An allocation that mixes parameters with other tensors is backed up whole.
 
+## Lifecycle failures
+
+Selective discard validates the requested tags on every worker before releasing
+memory. A validation rejection leaves the engine usable. If a worker fails
+while executing sleep, selective discard, or wake-up, the engine stops serving
+because worker memory or connector registrations may have changed on only some
+ranks. Restart the engine before sending more requests.
+
 ## Usage
 
 ### Offline inference

@@ -3,6 +3,7 @@
 
 import copy
 import gc
+import os
 import time
 import uuid
 from collections import deque
@@ -43,18 +44,37 @@ from vllm.v1.engine.core import (
     EngineCoreProc,
     EngineShutdownState,
 )
+from vllm.v1.engine.core_client import InprocClient
 from vllm.v1.executor.abstract import Executor
 from vllm.v1.executor.uniproc_executor import UniProcExecutor
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.outputs import ModelRunnerOutput
+from vllm.v1.worker.gpu_worker import Worker
 
-from ...utils import create_new_process_for_each_test, multi_gpu_test
+from ...utils import create_new_process_for_each_test, multi_gpu_marks, multi_gpu_test
 
 if not (current_platform.is_cuda_alike() or current_platform.is_xpu()):
     pytest.skip(
         reason="V1 is currently supported only on CUDA, ROCm, and XPU.",
         allow_module_level=True,
     )
+
+class LifecycleTestWorker(Worker):
+    def validate_discard(self, tags):
+        if os.environ.get("TEST_LIFECYCLE_FAILURE") == "validate_discard":
+            return self.rank, "discard disabled by test worker"
+        return super().validate_discard(tags)
+
+    def sleep(self, level=1):
+        if os.environ.get("TEST_LIFECYCLE_FAILURE") == f"sleep:{self.rank}":
+            raise RuntimeError(f"sleep failed on rank {self.rank}")
+        super().sleep(level)
+
+    def wake_up(self, tags=None):
+        if os.environ.get("TEST_LIFECYCLE_FAILURE") == f"wake_up:{self.rank}":
+            raise RuntimeError(f"wake_up failed on rank {self.rank}")
+        super().wake_up(tags)
+
 
 MODEL_NAME = "vllm/tiny-random-LlamaForCausalLM"
 TOKENIZER = AutoTokenizer.from_pretrained(MODEL_NAME)
@@ -1027,6 +1047,9 @@ def test_kv_cache_discard_resets_connector_unless_kept(entry, kwargs, expected):
         reset_calls.append(reset_connector)
 
     core._reset_caches = _reset_caches  # type: ignore[method-assign]
+    core.model_executor.discard.side_effect = (
+        lambda tags, *, before_discard: before_discard()
+    )
 
     if entry == "sleep":
         core.sleep(level=1, mode="keep", **kwargs)
@@ -1035,6 +1058,77 @@ def test_kv_cache_discard_resets_connector_unless_kept(entry, kwargs, expected):
         core.release_kv_cache_memory(**kwargs)
 
     assert reset_calls == [expected]
+
+
+@create_new_process_for_each_test()
+def test_discard_preflight_rejection_allows_inference(monkeypatch):
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    monkeypatch.setenv("TEST_LIFECYCLE_FAILURE", "validate_discard")
+    llm = LLM(
+        MODEL_NAME,
+        worker_cls=f"{__name__}.LifecycleTestWorker",
+        distributed_executor_backend="uni",
+        enable_sleep_mode=True,
+        enforce_eager=True,
+        max_model_len=128,
+    )
+    client = llm.llm_engine.engine_core
+    assert isinstance(client, InprocClient)
+    try:
+        sampling = SamplingParams(temperature=0, max_tokens=4)
+        before = llm.generate(PROMPT, sampling)[0].outputs[0].token_ids
+        llm.sleep(level=0)
+        with pytest.raises(ValueError, match="rank 0: discard disabled by test worker"):
+            llm.release_kv_cache_memory()
+        assert not client.engine_core.model_executor.sleeping_tags
+        assert llm.wake_up(tags=["scheduling"])
+        after = llm.generate(PROMPT, sampling)[0].outputs[0].token_ids
+        assert after == before
+    finally:
+        client.shutdown()
+
+
+@pytest.mark.parametrize(
+    "operation,tp_size",
+    [
+        ("sleep", 1),
+        pytest.param("sleep", 2, marks=multi_gpu_marks(num_gpus=2)),
+        pytest.param("wake_up", 2, marks=multi_gpu_marks(num_gpus=2)),
+    ],
+)
+@create_new_process_for_each_test()
+def test_worker_lifecycle_failure_keeps_engine_paused(monkeypatch, operation, tp_size):
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+    failed_rank = tp_size - 1
+    monkeypatch.setenv("TEST_LIFECYCLE_FAILURE", f"{operation}:{failed_rank}")
+    llm = LLM(
+        MODEL_NAME,
+        worker_cls=f"{__name__}.LifecycleTestWorker",
+        distributed_executor_backend="uni" if tp_size == 1 else "mp",
+        tensor_parallel_size=tp_size,
+        enable_sleep_mode=True,
+        enforce_eager=True,
+        max_model_len=128,
+    )
+    client = llm.llm_engine.engine_core
+    assert isinstance(client, InprocClient)
+    core = client.engine_core
+    try:
+        if operation == "wake_up":
+            llm.sleep()
+        with pytest.raises(RuntimeError, match=f"{operation} failed on rank {failed_rank}"):
+            getattr(llm, operation)()
+        assert core.is_scheduler_paused() and not core.is_inference_ready()
+        with pytest.raises(RuntimeError, match="Executor failed"):
+            llm.wake_up(tags=["scheduling"])
+        with pytest.raises(RuntimeError, match="Executor failed"):
+            core.resume_scheduler()
+        with pytest.raises(RuntimeError, match="Executor failed"):
+            llm.generate(PROMPT, SamplingParams(max_tokens=1))
+        assert core.is_scheduler_paused()
+    finally:
+        client.shutdown()
 
 
 @pytest.mark.parametrize("reset_connector", [True, False])

@@ -267,6 +267,12 @@ class WorkerBase:
         """Get vocabulary size from model configuration."""
         return self.model_config.get_vocab_size()
 
+    def validate_discard(self, tags: tuple[str, ...]) -> tuple[int, str | None]:
+        """Return this worker's rank and any reason it cannot discard tags."""
+        if not callable(getattr(self, "discard", None)):
+            return self.rank, "Worker does not support selective discard."
+        return self.rank, None
+
     def shutdown(self) -> None:
         """Clean up resources held by the worker."""
         return
@@ -426,6 +432,12 @@ class WorkerWrapperBase:
 
     def __getattr__(self, attr: str):
         return getattr(self.worker, attr)
+
+    def validate_sleep(self, level: int) -> tuple[int, str | None]:
+        validate = getattr(self.worker, "validate_sleep", None)
+        if validate is not None:
+            return validate(level)
+        return self.worker.rank, None
 
     def _apply_mm_cache(self, scheduler_output: SchedulerOutput) -> None:
         mm_cache = self.mm_receiver_cache

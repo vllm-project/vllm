@@ -21,12 +21,14 @@ def executor():
     calls: list[tuple[Any, ...]] = []
     obj = CUDACheckpointExecutor.__new__(CUDACheckpointExecutor)
     obj._checkpoint_lock = threading.RLock()
+    obj._failure_lock = threading.Lock()
     obj._checkpoint_active = False
     obj._use_nccl_suspend = False
     obj._checkpoint_flashinfer = False
     obj.is_failed = False
     obj.sleeping_tags = set()
     obj.failure_callback = None
+    obj.parallel_config = SimpleNamespace(world_size=2)
     obj.workers = [SimpleNamespace(proc=SimpleNamespace(pid=p)) for p in (11, 22)]
     obj._checkpoint = SimpleNamespace(
         suspend=lambda pids: calls.append(("checkpoint", pids)),
@@ -101,6 +103,7 @@ def test_failed_checkpoint_stops_workers_and_blocks_wake(executor):
     with pytest.raises(RuntimeError, match="partial"):
         obj.sleep()
     assert obj.is_failed and ("shutdown",) in calls and ("close",) in calls
+    assert not obj.sleeping_tags
     with pytest.raises(RuntimeError, match="failed"):
         obj.wake_up()
     assert not any(c[0] == "wake" for c in calls)
@@ -343,7 +346,7 @@ def test_worker_termination_reaps_real_processes():
 def test_kv_first_partial_wake_then_sleep_preserves_parent_noop(executor):
     obj, calls = executor
     obj._use_nccl_suspend = True
-    obj.collective_rpc = Mock()
+    obj.collective_rpc = Mock(return_value=[(0, None), (1, None)])
     obj.sleep()
     obj.wake_up(["kv_cache"])
     assert obj.sleeping_tags == {"weights"}

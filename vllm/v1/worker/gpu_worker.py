@@ -362,6 +362,14 @@ class Worker(WorkerBase):
             )
         return set(storage.values()) - preserved
 
+    def validate_sleep(self, level: int) -> tuple[int, str | None]:
+        if level == 2 and type(self).sleep is Worker.sleep:
+            try:
+                self._discardable_parameters(self.model_runner.model)
+            except ValueError as e:
+                return self.rank, str(e)
+        return self.rank, None
+
     def sleep(self, level: int = 1) -> None:
         if loader := _bound_model_loader(self.model_runner):
             loader.on_sleep(level)
@@ -419,6 +427,16 @@ class Worker(WorkerBase):
 
         if loader := _bound_model_loader(self.model_runner):
             loader.on_wake_up(tags)
+
+    def validate_discard(self, tags: tuple[str, ...]) -> tuple[int, str | None]:
+        if type(self).discard is not Worker.discard:
+            return super().validate_discard(tags)
+        from vllm.device_allocator.sleep_mode_backend import SleepModeBackendFactory
+
+        backend_cls = SleepModeBackendFactory.get_backend_class(
+            self.model_config.sleep_mode_backend
+        )
+        return self.rank, backend_cls.discard_unsupported_reason(tags)
 
     def discard(self, tags: tuple[str, ...]) -> None:
         if has_kv_transfer_group() and "kv_cache" in tags:

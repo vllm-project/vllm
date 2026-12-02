@@ -564,6 +564,7 @@ class EngineCore:
         `request_wave`: indicate which wave of requests this is expected to
         belong to in DP case
         """
+        self.model_executor.raise_if_failed()
         # Validate the request_id type.
         if not isinstance(request.request_id, str):
             raise TypeError(
@@ -713,6 +714,7 @@ class EngineCore:
         Returns tuple of outputs and a flag indicating whether the model
         was executed.
         """
+        self.model_executor.raise_if_failed()
         # Check for any requests remaining in the scheduler - unfinished,
         # or finished and not yet removed from the batch.
         if not self.scheduler.has_requests():
@@ -785,6 +787,7 @@ class EngineCore:
         batch in the job queue is finished.
         3. Update the scheduler from the output.
         """
+        self.model_executor.raise_if_failed()
         batch_queue = self.batch_queue
         assert batch_queue is not None
 
@@ -1099,6 +1102,7 @@ class EngineCore:
 
     def resume_scheduler(self) -> None:
         """Resume the scheduler and flush any requests queued while paused."""
+        self.model_executor.raise_if_failed()
         if not self._checkpoint_state.is_restored:
             raise RuntimeError(
                 f"Cannot resume scheduling while the checkpoint state is "
@@ -1144,6 +1148,7 @@ class EngineCore:
                 `LLM.sleep`.
 
         """
+        self.model_executor.raise_if_failed()
         if self._checkpoint_state != CheckpointState.RUNNING:
             raise RuntimeError(
                 f"Cannot sleep while the checkpoint state is {self._checkpoint_state}"
@@ -1187,6 +1192,7 @@ class EngineCore:
             Whether all executor memory is resident again (fully awake).
 
         """
+        self.model_executor.raise_if_failed()
         if not self._checkpoint_state.is_restored:
             raise RuntimeError(
                 f"Cannot wake up while the checkpoint state is {self._checkpoint_state}"
@@ -1213,6 +1219,7 @@ class EngineCore:
         and all executor memory to be resident. Kept requests are recomputed
         after wake-up. `reset_connector` is as for `sleep`.
         """
+        self.model_executor.raise_if_failed()
         if not (
             self.is_scheduler_paused()
             and not self.scheduler.has_requests()
@@ -1225,8 +1232,10 @@ class EngineCore:
             raise RuntimeError(
                 "release_kv_cache_memory() requires all executor memory to be resident"
             )
-        self._reset_caches(reset_connector=reset_connector)
-        self.model_executor.discard(("kv_cache",))
+        self.model_executor.discard(
+            ("kv_cache",),
+            before_discard=lambda: self._reset_caches(reset_connector=reset_connector),
+        )
 
     def checkpoint_state(self) -> tuple[CheckpointState, str | None]:
         return self._checkpoint_state, self._checkpoint_error
@@ -1244,8 +1253,10 @@ class EngineCore:
         """Whether the engine can accept and process new requests: it is not
         paused (including for a checkpoint) or asleep, and no weight update has
         left the weights incomplete."""
-        return not self.is_sleeping() and not any(
-            self.collective_rpc("has_incomplete_weight_update")
+        return (
+            not self.model_executor.is_failed
+            and not self.is_sleeping()
+            and not any(self.collective_rpc("has_incomplete_weight_update"))
         )
 
     def execute_dummy_batch(self):
@@ -2756,6 +2767,7 @@ class DPEngineCoreProc(EngineCoreProc):
                 )
 
     def resume_scheduler(self):
+        self.model_executor.raise_if_failed()
         if self.pending_pause or (self.engines_running and self.ignore_start_dp_wave):
             raise RuntimeError(
                 "resume_scheduler called while pause is still in "
