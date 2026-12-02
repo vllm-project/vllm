@@ -6278,3 +6278,40 @@ def test_mamba_config_restricts_prefix_cache_retention_interval(
     else:
         with pytest.raises(ValueError, match="must be 0 or None"):
             VllmConfig(model_config=model_config, cache_config=cache_config)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "should_raise"),
+    [
+        ({"rejection_sample_method": "fly"}, True),
+        (
+            {
+                "rejection_sample_method": "synthetic",
+                "synthetic_acceptance_length": 2.0,
+            },
+            True,
+        ),
+        (
+            {"rejection_sample_method": "fly", "suffix_decoding_corpus_tokens": 0},
+            False,
+        ),
+        (
+            {
+                "rejection_sample_method": "fly",
+                "suffix_decoding_max_cached_requests": 0,
+            },
+            False,
+        ),
+        ({"rejection_sample_method": "standard"}, False),
+    ],
+    ids=["fly", "synthetic", "fly-corpus-off", "fly-no-cached-requests", "standard"],
+)
+def test_suffix_corpus_rejects_lossy_verifiers(overrides, should_raise):
+    """A lossy verifier can commit drafts the target rejects, so it is not
+    allowed while suffix decoding drafts from the cross-request corpus."""
+    kwargs = {"method": "suffix", "num_speculative_tokens": 4, **overrides}
+    if should_raise:
+        with pytest.raises(ValueError, match="cross-request corpus"):
+            SpeculativeConfig(**kwargs)
+    else:
+        SpeculativeConfig(**kwargs)
