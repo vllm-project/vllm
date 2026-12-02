@@ -80,6 +80,7 @@ GPU-side fusion is controlled by `multimodal_config.mm_device_do_normalize`:
 
 | name                       | Architecture                                  | Example HF Models                                     |
 | -------------------------- | --------------------------------------------- | ----------------------------------------------------- |
+| `clip`                     | `CLIPModel`                                   | `openai/clip-vit-base-patch32`, etc.                  |
 | `deepseek-v4`              | `DeepseekV4ForConditionalGeneration`          | `deepseek-ai/DeepSeek-V4-Flash-Vision-Exp`            |
 | `deepseek-v4.1`            | `DeepseekV41ForCausalLM`                      | `deepseek-ai/DeepSeek-V4.1-Flash`                     |
 | `gemma-3`                  | `Gemma3ForConditionalGeneration`              | `google/gemma-3-4b-it`, etc.                          |
