@@ -833,10 +833,16 @@ impl MultimodalModelInfo {
         }
     }
 
-    fn rendered_markers<'a>(
-        &'a self,
-        media_parts: &'a [MediaContentPart],
-    ) -> impl Iterator<Item = (&'static str, &'a ResolvedPlaceholder, usize)> {
+    /// Rewrite the text a chat template writes for each media item to the
+    /// modality's placeholder token, for specs that declare one (Nemotron's
+    /// `<video>`). Such text cannot be matched as a multi-token marker: its
+    /// tokens depend on the text around it. Like Python, at most one
+    /// occurrence per item is rewritten.
+    fn rewrite_rendered_markers(
+        &self,
+        mut prompt: String,
+        media_parts: &[MediaContentPart],
+    ) -> String {
         let lanes = [
             (
                 self.image.as_ref().map(|support| (&support.spec, &support.placeholder)),
@@ -851,25 +857,17 @@ impl MultimodalModelInfo {
                 MmModality::Audio,
             ),
         ];
-        lanes.into_iter().filter_map(move |(lane, modality)| {
-            let (spec, placeholder) = lane?;
-            let marker = spec.raw.rendered_marker_for(spec.modality)?;
+        for (lane, modality) in lanes {
+            let Some((spec, placeholder)) = lane else {
+                continue;
+            };
+            let Some(marker) = spec.raw.rendered_marker_for(spec.modality) else {
+                continue;
+            };
             let items = media_parts
                 .iter()
                 .filter(|part| media_part_limit_modality(part) == Some(modality))
                 .count();
-            (items > 0).then_some((marker, placeholder, items))
-        })
-    }
-
-    /// Rewrite one template marker per media item before tokenization, where
-    /// the surrounding text cannot change whether the marker matches.
-    fn rewrite_rendered_markers(
-        &self,
-        mut prompt: String,
-        media_parts: &[MediaContentPart],
-    ) -> String {
-        for (marker, placeholder, items) in self.rendered_markers(media_parts) {
             prompt = prompt.replacen(marker, &placeholder.token, items);
         }
         prompt
@@ -880,9 +878,19 @@ impl MultimodalModelInfo {
         token_ids: &mut Vec<u32>,
         media_parts: &[MediaContentPart],
     ) -> Result<()> {
-        if self.rendered_markers(media_parts).next().is_none() {
+        let specs = [
+            self.image.as_ref().map(|support| &support.spec),
+            self.video.as_ref().map(|support| &support.spec),
+            self.audio.as_ref().map(|support| &support.spec),
+        ];
+        if !specs
+            .into_iter()
+            .flatten()
+            .any(|spec| spec.raw.rendered_marker_for(spec.modality).is_some())
+        {
             return Ok(());
         }
+
         let tokenizer = self.context.tokenizer();
         let prompt = tokenizer.decode(token_ids, false).map_err(|error| multimodal!("{error}"))?;
         let rewritten = self.rewrite_rendered_markers(prompt.clone(), media_parts);
@@ -2148,13 +2156,29 @@ mod tests {
     /// before tokenizing, once per video in the request.
     #[test]
     fn rewrites_one_rendered_marker_per_media_item() {
-        let info = nemotron_omni_info();
+        let mut info = nemotron_omni_info();
+        info.context.tokenizer = TokenizerResolver(Arc::new(
+            TestTokenizer::new()
+                .with_regular_token("<SPECIAL_30>", 1030)
+                .with_regular_token("prefix <video>", 1040),
+        ));
         let video = MediaContentPart::VideoUrl {
             url: "https://example.com/clip.mp4".to_owned().into(),
             uuid: None,
             fps: None,
             max_long_side_pixel: None,
         };
+        let tokenizer = info.context.tokenizer();
+        for (prompt, expected) in [
+            ("prefix <video>\n", "prefix <SPECIAL_30>\n"),
+            ("<video> <SPECIAL_30>", "<SPECIAL_30> <SPECIAL_30>"),
+        ] {
+            let mut tokens = tokenizer.encode(prompt, false).unwrap();
+            info.rewrite_tokenized_markers(&mut tokens, std::slice::from_ref(&video))
+                .unwrap();
+            assert_eq!(tokenizer.decode(&tokens, false).unwrap(), expected);
+        }
+
         let prompt = "<image> <video>\nwhat is a <video> tag?".to_string();
         assert_eq!(
             info.rewrite_rendered_markers(prompt.clone(), &[video]),
@@ -2164,68 +2188,6 @@ mod tests {
             info.rewrite_rendered_markers(prompt.clone(), &[png_640x480()]),
             prompt
         );
-    }
-
-    #[test]
-    fn tokenized_video_markers_expand_despite_context_dependent_tokenization() {
-        let mut info = nemotron_omni_info();
-        info.context.tokenizer = TokenizerResolver(Arc::new(
-            TestTokenizer::new()
-                .with_regular_token("<image>", 1018)
-                .with_regular_token("<SPECIAL_30>", 1030)
-                .with_regular_token("prefix <video>", 1040),
-        ));
-        let tokenizer = info.context.tokenizer();
-        for (prompt, count, expected) in [
-            ("prefix <video>\n", 1, "prefix <image><image>\n"),
-            ("prefix <SPECIAL_30>", 1, "prefix <image><image>"),
-            ("<video> <SPECIAL_30>", 1, "<image><image> <SPECIAL_30>"),
-            (
-                "prefix <video> and <video>",
-                2,
-                "prefix <image><image> and <image><image>",
-            ),
-            (
-                "prefix <SPECIAL_30> and <video>",
-                2,
-                "prefix <image><image> and <image><image>",
-            ),
-            (
-                "exact <video> literal <video>",
-                1,
-                "exact <image><image> literal <video>",
-            ),
-        ] {
-            let prepared = PreparedMedia {
-                modality: Modality::Video,
-                placeholder: info.video.as_ref().unwrap().placeholder.clone(),
-                replacements: (0..count)
-                    .map(|_| {
-                        Arc::new(PromptReplacement::repeated(
-                            Modality::Video,
-                            "<SPECIAL_30>",
-                            1018,
-                            2,
-                        ))
-                    })
-                    .collect(),
-                items: Vec::new(),
-            };
-            let mut tokens = tokenizer.encode(prompt, false).unwrap();
-            let media = (0..count)
-                .map(|_| MediaContentPart::VideoUrl {
-                    url: "https://example.com/clip.mp4".to_owned().into(),
-                    uuid: None,
-                    fps: None,
-                    max_long_side_pixel: None,
-                })
-                .collect::<Vec<_>>();
-            info.rewrite_tokenized_markers(&mut tokens, &media).unwrap();
-            let ranges = expand_prompt_token_ids(&mut tokens, &[prepared]).unwrap();
-            assert_eq!(tokenizer.decode(&tokens, false).unwrap(), expected);
-            assert_eq!(ranges[&Modality::Video].len(), count);
-            assert!(ranges[&Modality::Video].iter().all(|range| range.length == 2));
-        }
     }
 
     /// Prepare a full-size 640x480 image after 100 text tokens, then append

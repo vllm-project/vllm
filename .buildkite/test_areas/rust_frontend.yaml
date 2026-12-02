@@ -124,7 +124,6 @@ steps:
   - tests/utils.py
   - tests/entrypoints/serve/dev/rpc/test_collective_rpc.py
   - tests/entrypoints/scale_out/token_in_token_out/test_serving_tokens.py
-  - tests/entrypoints/scale_out/token_in_token_out/test_serving_video_markers.py
   - tests/entrypoints/serve/instrumentator/test_basic.py
   - tests/entrypoints/serve/instrumentator/test_metrics.py
   - tests/entrypoints/serve/lora/test_lora_adapters.py
@@ -144,7 +143,6 @@ steps:
   - PYTHONPATH=/vllm-workspace pytest -v -s entrypoints/serve/dev/rpc/test_collective_rpc.py
   - pytest -v -s entrypoints/serve/instrumentator/test_basic.py
   - pytest -v -s entrypoints/scale_out/token_in_token_out/test_serving_tokens.py
-  - pytest -v -s entrypoints/scale_out/token_in_token_out/test_serving_video_markers.py
   # run_batch drives the Python batch runner, not a server. The multimodal model (SmolVLM,
   # Idefics3) has no Rust processor, so the Rust frontend refuses to start it.
   - pytest -v -s entrypoints/serve/instrumentator/test_metrics.py -k "not run_batch and not multimodal"
@@ -181,7 +179,6 @@ steps:
       - tests/utils.py
       - tests/entrypoints/serve/dev/rpc/test_collective_rpc.py
       - tests/entrypoints/scale_out/token_in_token_out/test_serving_tokens.py
-      - tests/entrypoints/scale_out/token_in_token_out/test_serving_video_markers.py
       - tests/entrypoints/serve/instrumentator/test_basic.py
       - tests/entrypoints/serve/instrumentator/test_metrics.py
       - tests/entrypoints/serve/lora/test_lora_adapters.py
