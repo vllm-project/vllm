@@ -81,16 +81,15 @@ You can compute pairwise similarity scores to build a similarity matrix using th
     `model` field:
 
     ```bash
-    vllm serve jinaai/jina-embeddings-v5-text-small --enable-lora
+    vllm serve jinaai/jina-embeddings-v5-text-small --revision refs/pr/23 --enable-lora
     ```
 
-    For `-nano`, also pass `--pooler-config '{"seq_pooling_type": "LAST"}'`.
+    For `-nano`, use `--revision refs/pr/14` and also pass `--pooler-config '{"seq_pooling_type": "LAST"}'`.
     Serving a base repo this way requires its `config.json` to declare `Qwen3Model` (`-small`)
-    or `EuroBertModel` (`-nano`) in `architectures`. Until
+    or `EuroBertModel` (`-nano`) in `architectures`, so `--revision` is needed until
     [jina-embeddings-v5-text-small#23](https://huggingface.co/jinaai/jina-embeddings-v5-text-small/discussions/23) and
     [jina-embeddings-v5-text-nano#14](https://huggingface.co/jinaai/jina-embeddings-v5-text-nano/discussions/14)
-    are merged, serve the base repos from those PRs with `--revision refs/pr/23` (`-small`)
-    or `--revision refs/pr/14` (`-nano`).
+    are merged.
 
 ### Multimodal Models
 
