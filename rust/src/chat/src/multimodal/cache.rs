@@ -284,6 +284,7 @@ pub(super) mod tests {
                     ModelDtype::Float32,
                     None,
                     cache,
+                    None,
                 )
                 .await
                 .unwrap();
@@ -319,6 +320,7 @@ pub(super) mod tests {
                     ModelDtype::Float32,
                     None,
                     Some(&shm),
+                    None,
                 )
                 .await
                 .unwrap()

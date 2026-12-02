@@ -298,6 +298,11 @@ pub struct EngineUnsupportedArgs {
     #[arg(long)]
     pub mm_hasher_algorithm: Option<Unsupported>,
 
+    /// Mix a request's `cache_salt` into the cache identity of its multi-modal
+    /// items. The Rust frontend always does; turning it off is not supported.
+    #[arg(long, default_missing_value = "true", num_args = 0..=1)]
+    pub mm_cache_salt_isolation: Option<Unsupported>,
+
     /// IPC (inter-process communication) method for multimodal tensors.
     /// - "direct_rpc": Use msgspec serialization via RPC
     /// - "torch_shm": Use torch.multiprocessing shared memory for zero-copy IPC

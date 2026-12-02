@@ -1795,6 +1795,34 @@ def test_processor_inputs_hashes_separate_content_and_uuid_domains():
     assert aliased_key != content_key
 
 
+def test_processor_inputs_hashes_scope_by_cache_salt():
+    """Requests with different `cache_salt` values never share a cache key.
+
+    The processor and encoder caches are keyed by these hashes. If two salts
+    shared a key, one tenant could tell by timing whether another tenant
+    recently sent the same media, or read another tenant's media by reusing
+    its `uuid`.
+    """
+    image = random_image(np.random.RandomState(0), min_wh=8, max_wh=9)
+    mm_data_items = MultiModalDataParser().parse_mm_data({"image": [image]})
+
+    def mm_hash(cache_salt: str | None, uuid: str | None) -> str:
+        return ProcessorInputs(
+            prompt=[],
+            mm_data_items=mm_data_items,
+            mm_uuid_items={"image": [uuid]},
+            cache_salt=cache_salt,
+        ).get_mm_hashes("test-model", "blake3")["image"][0]
+
+    for uuid in (None, "image-uuid"):
+        unsalted = mm_hash(None, uuid)
+        salted = mm_hash("tenant-a", uuid)
+        assert salted == mm_hash("tenant-a", uuid)
+        assert len({unsalted, salted, mm_hash("tenant-b", uuid)}) == 3
+
+    assert mm_hash("", "image-uuid") == "uuid:image-uuid"
+
+
 def test_processor_inputs_hashes_scope_kwargs_by_modality():
     """Changing one modality's options must not invalidate another item."""
     rng = np.random.RandomState(0)

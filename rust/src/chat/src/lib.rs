@@ -184,6 +184,7 @@ impl ChatRequestProcessor {
         &self,
         media: multimodal::MultimodalInput,
         token_ids: &mut Vec<u32>,
+        cache_salt: Option<&str>,
     ) -> Result<Option<MmFeatures>> {
         if media.is_empty() {
             return Ok(None);
@@ -203,6 +204,7 @@ impl ChatRequestProcessor {
                 model_dtype,
                 self.max_model_len,
                 self.mm_processor_cache.as_deref(),
+                cache_salt,
             )
             .await?;
         }
@@ -518,8 +520,9 @@ impl ChatLlm {
         &self,
         media: impl Into<multimodal::MultimodalInput>,
         token_ids: &mut Vec<u32>,
+        cache_salt: Option<&str>,
     ) -> Result<Option<MmFeatures>> {
-        self.processor.prepare_media(media.into(), token_ids).await
+        self.processor.prepare_media(media.into(), token_ids, cache_salt).await
     }
 
     /// Effective tool-call parser name for this model, if parsing is enabled.

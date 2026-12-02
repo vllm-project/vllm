@@ -30,13 +30,14 @@ impl MultimodalModelInfo {
         clips: Vec<Arc<AudioClip>>,
         uuids: Vec<Option<String>>,
         mm_cache: Option<&MmProcessorCache>,
+        cache_salt: Option<&str>,
     ) -> Result<PreparedMedia> {
         let support = self
             .audio
             .as_ref()
             .ok_or_else(|| self.unsupported_modality(MmModality::Audio))?;
 
-        let sources = super::keyed_sources(clips, uuids, |media| &media.hash);
+        let sources = super::keyed_sources(clips, uuids, cache_salt, |media| &media.hash);
         self.prepare_media(
             Modality::Audio,
             &support.placeholder,
@@ -290,6 +291,7 @@ mod tests {
             ModelDtype::Float32,
             None,
             None,
+            None,
         )
         .instrument(mm_request_span(REQUEST_ID))
         .await
@@ -326,8 +328,10 @@ mod tests {
             .await
             .unwrap();
 
-        let prepared =
-            info.prepare_audios(fetched.audios, fetched.audio_uuids, None).await.unwrap();
+        let prepared = info
+            .prepare_audios(fetched.audios, fetched.audio_uuids, None, None)
+            .await
+            .unwrap();
 
         assert_eq!(prepared.replacements.len(), 1);
         assert!(
@@ -368,8 +372,10 @@ mod tests {
             .await
             .unwrap();
 
-        let prepared =
-            info.prepare_audios(fetched.audios, fetched.audio_uuids, None).await.unwrap();
+        let prepared = info
+            .prepare_audios(fetched.audios, fetched.audio_uuids, None, None)
+            .await
+            .unwrap();
 
         assert_eq!(prepared.replacements.len(), 1);
         // Every replacement token is the soft placeholder; the typed

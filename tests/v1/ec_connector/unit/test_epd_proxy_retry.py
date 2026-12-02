@@ -424,6 +424,7 @@ def test_raw_media_keeps_encoder_transfer_identity(proxy, monkeypatch):
             "media_io_kwargs": {"image": {"image_mode": "RGB"}},
             "priority": -3,
             "session_id": "session-123",
+            "cache_salt": "tenant-a",
         },
     ],
 )
@@ -568,6 +569,7 @@ async def test_http_roundtrip_preserves_payload_and_response_bytes(
                 "media_io_kwargs",
                 "priority",
                 "session_id",
+                "cache_salt",
             ):
                 assert forwarded.get(key) == body.get(key)
     final = seen["decode"][-1]

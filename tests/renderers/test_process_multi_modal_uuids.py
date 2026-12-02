@@ -24,12 +24,16 @@ baby_reading_video = (
 
 
 def _build_renderer(
-    *, mm_cache_gb: float = 4.0, enable_prefix_caching: bool = True
+    *,
+    mm_cache_gb: float = 4.0,
+    enable_prefix_caching: bool = True,
+    mm_cache_salt_isolation: bool = True,
 ) -> HfRenderer:
     model_config = ModelConfig(
         model="Qwen/Qwen2.5-VL-3B-Instruct",
         max_model_len=128,
         mm_processor_cache_gb=mm_cache_gb,
+        mm_cache_salt_isolation=mm_cache_salt_isolation,
     )
 
     vllm_config = VllmConfig(
@@ -224,3 +228,27 @@ def test_multi_modal_uuids_preserved_when_caching_disabled(mm_uuids, expected):
     )
 
     assert processed_mm_uuids == expected
+
+
+@pytest.mark.parametrize("mm_cache_salt_isolation", [True, False])
+def test_cache_salt_scopes_mm_hashes(mm_cache_salt_isolation: bool):
+    """A request's `cache_salt` reaches the multimodal cache keys unless
+    `--no-mm-cache-salt-isolation` is set."""
+    renderer = _build_renderer(mm_cache_salt_isolation=mm_cache_salt_isolation)
+    prompt_token_ids = renderer.get_tokenizer().encode(
+        "<|vision_start|><|image_pad|><|vision_end|>"
+    )
+
+    def mm_hashes(cache_salt: str | None) -> tuple[str, ...]:
+        prompt = {
+            "prompt_token_ids": prompt_token_ids,
+            "multi_modal_data": {"image": [cherry_pil_image]},
+        }
+        if cache_salt is not None:
+            prompt["cache_salt"] = cache_salt
+        engine_input = renderer._process_tokens(prompt)
+        assert engine_input["type"] == "multimodal"
+        return tuple(engine_input["mm_hashes"]["image"])
+
+    hashes = {mm_hashes(None), mm_hashes("tenant-a"), mm_hashes("tenant-b")}
+    assert len(hashes) == (3 if mm_cache_salt_isolation else 1)

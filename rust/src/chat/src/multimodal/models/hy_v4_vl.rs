@@ -1514,6 +1514,7 @@ mod tests {
                 vec![None, None],
                 ModelDtype::Float32,
                 None,
+                None,
             )
             .await
             .unwrap();

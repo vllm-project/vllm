@@ -27,6 +27,7 @@ use llm_multimodal::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest as _, Sha256};
 use thiserror_ext::AsReport as _;
 use tracing::{Instrument as _, warn};
 use vllm_engine_core_client::protocol::dtype::ModelDtype;
@@ -491,6 +492,7 @@ struct PreparedItem {
 fn keyed_sources<Source>(
     media: Vec<Source>,
     uuids: Vec<Option<String>>,
+    cache_salt: Option<&str>,
     content_hash: impl Fn(&Source) -> &str,
 ) -> Vec<(Source, String)> {
     // Like Python, tag the cache key with its source, so a client
@@ -501,6 +503,20 @@ fn keyed_sources<Source>(
             let key = match uuid {
                 Some(uuid) => format!("uuid:{uuid}"),
                 None => format!("content:{}", content_hash(&source)),
+            };
+            // Like Python, scope the key to the request's `cache_salt`, so
+            // requests with different salts share no entry in the engine's
+            // caches. The key is a digest, so the salt never appears in it.
+            let key = match cache_salt {
+                Some(salt) => {
+                    let mut hasher = Sha256::new();
+                    for part in [salt, key.as_str()] {
+                        hasher.update((part.len() as u64).to_le_bytes());
+                        hasher.update(part);
+                    }
+                    format!("content:{}", hex::encode(hasher.finalize()))
+                }
+                None => key,
             };
             (source, key)
         })
@@ -924,6 +940,7 @@ pub(crate) async fn finalize_rendered_prompt(
             model_dtype,
             max_model_len,
             mm_cache,
+            request.cache_salt.as_deref(),
         )
         .instrument(mm_request_span(&request.request_id))
         .await?;
@@ -1137,6 +1154,7 @@ impl MultimodalModelInfo {
         model_dtype: ModelDtype,
         max_model_len: Option<usize>,
         mm_cache: Option<&MmProcessorCache>,
+        cache_salt: Option<&str>,
     ) -> Result<()> {
         let start = features
             .iter()
@@ -1160,6 +1178,7 @@ impl MultimodalModelInfo {
                 model_dtype,
                 max_model_len.map(|limit| limit.saturating_sub(start)),
                 mm_cache,
+                cache_salt,
             )
             .await;
         prompt_token_ids.append(&mut tail);
@@ -1202,6 +1221,7 @@ impl MultimodalModelInfo {
         model_dtype: ModelDtype,
         max_model_len: Option<usize>,
         mm_cache: Option<&MmProcessorCache>,
+        cache_salt: Option<&str>,
     ) -> Result<MmFeatures> {
         if media_parts.is_empty() {
             return Ok(Vec::new());
@@ -1212,6 +1232,7 @@ impl MultimodalModelInfo {
             model_dtype,
             max_model_len,
             mm_cache,
+            cache_salt,
         )
         .await
     }
@@ -1231,6 +1252,7 @@ impl MultimodalModelInfo {
         model_dtype: ModelDtype,
         max_model_len: Option<usize>,
         mm_cache: Option<&MmProcessorCache>,
+        cache_salt: Option<&str>,
     ) -> Result<MmFeatures> {
         let media_parts_len = media_parts.len();
         self.validate_mm_limits(&media_parts)?;
@@ -1246,19 +1268,28 @@ impl MultimodalModelInfo {
                     model_dtype,
                     vision_context,
                     mm_cache,
+                    cache_salt,
                 )
                 .await?,
             );
         }
         if !fetched.videos.is_empty() {
             prepared.push(
-                self.prepare_videos(fetched.videos, fetched.video_uuids, model_dtype, mm_cache)
-                    .await?,
+                self.prepare_videos(
+                    fetched.videos,
+                    fetched.video_uuids,
+                    model_dtype,
+                    mm_cache,
+                    cache_salt,
+                )
+                .await?,
             );
         }
         if !fetched.audios.is_empty() {
-            prepared
-                .push(self.prepare_audios(fetched.audios, fetched.audio_uuids, mm_cache).await?);
+            prepared.push(
+                self.prepare_audios(fetched.audios, fetched.audio_uuids, mm_cache, cache_salt)
+                    .await?,
+            );
         }
 
         let mut ranges = expand_prompt_token_ids(prompt_token_ids, &prepared)?;
@@ -1732,6 +1763,32 @@ mod tests {
     }
 
     #[test]
+    fn keyed_sources_scope_keys_by_cache_salt() {
+        let keys = |cache_salt| {
+            keyed_sources(
+                vec!["digest"; 2],
+                vec![None, Some("u".to_owned())],
+                cache_salt,
+                |s| s,
+            )
+            .into_iter()
+            .map(|(_, key)| key)
+            .collect::<Vec<_>>()
+        };
+        let unsalted = keys(None);
+        assert_eq!(unsalted, ["content:digest", "uuid:u"]);
+
+        let salted = keys(Some("tenant-a"));
+        assert_eq!(salted, keys(Some("tenant-a")));
+        let other = keys(Some("tenant-b"));
+        for i in 0..2 {
+            assert_ne!(salted[i], unsalted[i]);
+            assert_ne!(salted[i], other[i]);
+            assert!(!salted[i].contains("tenant-a"));
+        }
+    }
+
+    #[test]
     fn request_video_fps_scopes_the_uuid_and_needs_a_rate_based_sampling() {
         let part = |fps| MediaContentPart::VideoUrl {
             url: "https://example.com/clip.mp4".to_owned().into(),
@@ -1862,7 +1919,14 @@ mod tests {
             };
             let mut tokens = vec![11, QWEN3_IMAGE_PAD_ID, 12];
             let mut features = info
-                .prepare_multimodal(vec![media], &mut tokens, ModelDtype::Float32, None, None)
+                .prepare_multimodal(
+                    vec![media],
+                    &mut tokens,
+                    ModelDtype::Float32,
+                    None,
+                    None,
+                    None,
+                )
                 .await
                 .unwrap();
             features.remove(0).data
@@ -1982,7 +2046,14 @@ mod tests {
         tokens.push(1018);
 
         let features = info
-            .prepare_multimodal(vec![media], &mut tokens, ModelDtype::Float32, None, None)
+            .prepare_multimodal(
+                vec![media],
+                &mut tokens,
+                ModelDtype::Float32,
+                None,
+                None,
+                None,
+            )
             .await
             .unwrap();
         assert_eq!(features.len(), 1);
@@ -2043,6 +2114,7 @@ mod tests {
                     ModelDtype::Float32,
                     max_model_len,
                     Some(cache),
+                    None,
                 )
                 .await
                 .unwrap();
@@ -2089,6 +2161,7 @@ mod tests {
                 vec![small, png_640x480()],
                 &mut tokens,
                 ModelDtype::Float32,
+                None,
                 None,
                 None,
             )
@@ -2158,6 +2231,7 @@ mod tests {
                 ModelDtype::Float32,
                 None,
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -2179,6 +2253,7 @@ mod tests {
             &mut tokens,
             ModelDtype::Float32,
             Some(402 + 303),
+            None,
             None,
         )
         .await
@@ -2210,6 +2285,7 @@ mod tests {
                 vec![png_640x480()],
                 &mut tokens,
                 ModelDtype::Float32,
+                None,
                 None,
                 None,
             )
@@ -2437,7 +2513,7 @@ mod tests {
             AudioSource::InlineBytes,
             "audio".to_owned(),
         ));
-        let prepared = info.prepare_audios(vec![audio], vec![None], None).await.unwrap();
+        let prepared = info.prepare_audios(vec![audio], vec![None], None, None).await.unwrap();
         assert_eq!(prepared.replacements[0].tokens, [201463, 200038, 201464]);
 
         let frame_len = 3 * 28 * 28;
@@ -2460,7 +2536,7 @@ mod tests {
             2.0,
         ));
         let prepared = info
-            .prepare_videos(vec![clip], vec![None], ModelDtype::Float32, None)
+            .prepare_videos(vec![clip], vec![None], ModelDtype::Float32, None, None)
             .await
             .unwrap();
         let token_ids =
@@ -2651,7 +2727,7 @@ mod tests {
         );
 
         let error = info
-            .prepare_videos(Vec::new(), Vec::new(), ModelDtype::Float32, None)
+            .prepare_videos(Vec::new(), Vec::new(), ModelDtype::Float32, None, None)
             .await
             .err()
             .expect("video input should be rejected");
@@ -2660,7 +2736,7 @@ mod tests {
         // The checkpoint does not declare audio, so the model itself does not
         // take it.
         let error = info
-            .prepare_audios(Vec::new(), Vec::new(), None)
+            .prepare_audios(Vec::new(), Vec::new(), None, None)
             .await
             .err()
             .expect("audio input should be rejected");
@@ -3145,7 +3221,14 @@ mod tests {
         tokens.extend([HY4_IMAGE_START_ID, HY4_IMAGE_TOKEN_ID, HY4_IMAGE_END_ID]);
 
         let features = info
-            .prepare_multimodal(vec![media], &mut tokens, ModelDtype::Float32, None, None)
+            .prepare_multimodal(
+                vec![media],
+                &mut tokens,
+                ModelDtype::Float32,
+                None,
+                None,
+                None,
+            )
             .await
             .unwrap();
 
@@ -3267,7 +3350,7 @@ mod tests {
             2.0,
         ));
         let prepared = info
-            .prepare_videos(vec![clip], vec![None], ModelDtype::Float32, None)
+            .prepare_videos(vec![clip], vec![None], ModelDtype::Float32, None, None)
             .await
             .unwrap();
 
