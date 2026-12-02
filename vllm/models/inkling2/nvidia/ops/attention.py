@@ -903,7 +903,9 @@ def _verify_softmax_fa4(
     token_o = gl.convert_layout(token, o_row_layout)[:, None]
     head_o = gl.convert_layout(head * D, o_row_layout)[:, None]
     offs_d = gl.arange(0, O_CHUNK, gl.SliceLayout(0, o_layout))[None, :]
-    _bw.mbarrier.wait(o_final, 0)
+    # A request without keys (CUDA graph padding) has no rows and no commit.
+    if num_iters > 0:
+        _bw.mbarrier.wait(o_final, 0)
     for c in gl.static_range(D // O_CHUNK):
         col = head_o + c * O_CHUNK + offs_d
         gate = gl.load(Gate + token_o * stride_gate + col, mask=o_valid, other=0.0)

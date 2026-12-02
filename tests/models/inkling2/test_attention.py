@@ -392,6 +392,7 @@ def test_inkling2_rel_decode_attention(
 @requires_sm100
 @pytest.mark.parametrize("is_local", [False, True])
 @pytest.mark.parametrize("block_size", [64, 128])
+@pytest.mark.timeout(300, method="thread")
 @torch.inference_mode()
 def test_inkling2_rel_decode_attention_batch_invariant_fa4_bits(
     is_local, block_size, monkeypatch
@@ -399,7 +400,8 @@ def test_inkling2_rel_decode_attention_batch_invariant_fa4_bits(
     """Under batch-invariant mode, decode and verify rows on the Gluon kernel
     get the bits FA4 gives them in the prefill path (one split, each
     128-position query tile its own request), gate and sink included, so a
-    token's output does not depend on which kernel runs it."""
+    token's output does not depend on which kernel runs it. A CUDA graph's
+    padding request (no queries, no keys) must not hang the kernel."""
     from vllm import envs
     from vllm.models.inkling2.nvidia.ops.attention import (
         _INKLING2_FA4_REL_ATTENTION_KERNEL,
@@ -412,9 +414,10 @@ def test_inkling2_rel_decode_attention_batch_invariant_fa4_bits(
     device = "cuda"
     num_heads, num_kv_heads = 24, 8
     # Decodes at block edges, verify blocks across a 128-position boundary,
-    # and the most queries the kernel takes (21 at 3 q heads per KV head).
-    query_lens = [1, 1, 1, 8, 8, 21, 15]
-    kv_lens = [1, 128, 2049, 1031, 133, 1100, 270]
+    # the most queries the kernel takes (21 at 3 q heads per KV head), and
+    # a padding request.
+    query_lens = [1, 1, 1, 8, 8, 21, 15, 0]
+    kv_lens = [1, 128, 2049, 1031, 133, 1100, 270, 0]
     seqs = list(zip(query_lens, kv_lens))
     tiles, tile_reqs = [], []
     for i, (q_len, kv_len) in enumerate(seqs):

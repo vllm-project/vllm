@@ -235,7 +235,9 @@ def test_tiny_looped_model_batch_invariant(
     llm.apply_model(_redraw_loop_controllers)
     llm.apply_model(_redraw_attention)
     targets = [[7, 8, 9], list(range(2, 202)), [5] * 40, list(range(300, 900))]
-    fillers = [[2 + (7 * j + i) % 990 for j in range(1500)] for i in range(4)]
+    # Seven requests: decode-only steps replay the 8-request CUDA graph, whose
+    # padding request has no keys.
+    fillers = [[2 + (7 * j + i) % 990 for j in range(1500)] for i in range(3)]
     params = SamplingParams(
         max_tokens=24, temperature=0, logprobs=0, ignore_eos=True, detokenize=False
     )
