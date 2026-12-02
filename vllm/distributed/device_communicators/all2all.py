@@ -434,11 +434,9 @@ class DeepEPLLAll2AllManager(DeepEPAll2AllManagerBase):
 class _NixlEPBufferState:
     buffer: Any
     max_num_ep_ranks: int
-    connected_ep_size: int
+    connected_ranks: set[int]
     active_ep_size: int
-    # FT scale-down disconnects ranks but preserves their slots and size bounds.
-    ft_disconnected_ranks: set[int] = field(default_factory=set)
-    # Connected during prepare; remain masked until commit.
+    # Standby connections stay masked until the topology is committed.
     pending_activation_ranks: set[int] = field(default_factory=set)
 
 
@@ -507,102 +505,48 @@ class NixlEPAll2AllManager(All2AllManagerBase):
         NixlEPAll2AllManager._buffer = _NixlEPBufferState(
             buffer=buffer,
             max_num_ep_ranks=max_num_ep_ranks,
-            connected_ep_size=self.world_size,
+            connected_ranks=set(ranks_to_connect),
             active_ep_size=self.world_size,
         )
-
-    def _connect_to_ep_size(self, ep_size: int, *, make_active: bool) -> None:
-        assert NixlEPAll2AllManager._buffer is not None
-        state = NixlEPAll2AllManager._buffer
-        ranks = set(range(state.connected_ep_size, ep_size))
-        # Include disconnected slots inside the target group.
-        for rank in state.ft_disconnected_ranks:
-            if rank < ep_size:
-                ranks.add(rank)
-        ranks_to_connect = sorted(ranks)
-        if not ranks_to_connect:
-            return
-
-        state.buffer.set_tcp_store_group(self.tcp_store_group.store)
-        state.buffer.connect_ranks(ranks_to_connect, activate=make_active)
-        state.ft_disconnected_ranks.difference_update(ranks_to_connect)
-        state.connected_ep_size = max(state.connected_ep_size, ep_size)
-        if make_active:
-            state.active_ep_size = ep_size
-        else:
-            state.pending_activation_ranks.update(ranks_to_connect)
 
     def disconnect_ranks(self, ranks: list[int]) -> None:
         with NixlEPAll2AllManager._lock:
             state = NixlEPAll2AllManager._buffer
             assert state is not None
-            disconnected = sorted(set(ranks) - state.ft_disconnected_ranks)
-            if disconnected:
-                state.buffer.disconnect_ranks(disconnected)
-                state.ft_disconnected_ranks.update(disconnected)
-                state.pending_activation_ranks.difference_update(disconnected)
-
-    def _disconnect_to_ep_size(self, ep_size: int) -> None:
-        assert NixlEPAll2AllManager._buffer is not None
-        state = NixlEPAll2AllManager._buffer
-        if ep_size >= state.connected_ep_size:
-            return
-
-        state.buffer.set_tcp_store_group(self.tcp_store_group.store)
-        ranks_to_disconnect = sorted(
-            set(range(ep_size, state.connected_ep_size)) - state.ft_disconnected_ranks
-        )
-        if ranks_to_disconnect:
-            state.buffer.disconnect_ranks(ranks_to_disconnect)
-        state.ft_disconnected_ranks.intersection_update(range(ep_size))
-        state.pending_activation_ranks.intersection_update(range(ep_size))
-        state.connected_ep_size = ep_size
-        state.active_ep_size = min(state.active_ep_size, ep_size)
-
-    def _unmask_connected_ranks(self, target_ep_size: int) -> None:
-        assert NixlEPAll2AllManager._buffer is not None
-        state = NixlEPAll2AllManager._buffer
-        state.buffer.set_tcp_store_group(self.tcp_store_group.store)
-        ranks_to_activate = sorted(
-            set(range(state.active_ep_size, target_ep_size))
-            | state.pending_activation_ranks
-        )
-        if not ranks_to_activate:
-            return
-        assert state.connected_ep_size >= target_ep_size
-
-        for rank in ranks_to_activate:
-            state.buffer.update_mask_buffer(rank, mask=False)
-        torch.accelerator.synchronize()
-        state.pending_activation_ranks.clear()
-        state.active_ep_size = target_ep_size
-        NixlEPAll2AllManager._last_mask = None
-
-    def _stage_ep_size(self) -> None:
-        assert NixlEPAll2AllManager._buffer is not None
-        target_ep_size = self.world_size
-
-        # Scale-up can safely connect standby ranks while leaving them masked.
-        # Scale-down must not disconnect active ranks until commit.
-        self._connect_to_ep_size(target_ep_size, make_active=False)
+            peers = state.connected_ranks.intersection(ranks)
+            if peers:
+                state.buffer.disconnect_ranks(sorted(peers))
+                state.connected_ranks -= peers
+                state.pending_activation_ranks -= peers
 
     def stage_ep_size(self) -> None:
+        """Connect missing target slots without changing the active mask."""
         with NixlEPAll2AllManager._lock:
-            self._stage_ep_size()
+            state = NixlEPAll2AllManager._buffer
+            assert state is not None
+            joining = set(range(self.world_size)) - state.connected_ranks
+            if joining:
+                state.buffer.set_tcp_store_group(self.tcp_store_group.store)
+                state.buffer.connect_ranks(sorted(joining), activate=False)
+                state.connected_ranks.update(joining)
+                state.pending_activation_ranks.update(joining)
 
     def commit_ep_size(self) -> None:
-        """Commit the staged EP size to the active communication set."""
         with NixlEPAll2AllManager._lock:
-            assert NixlEPAll2AllManager._buffer is not None
             state = NixlEPAll2AllManager._buffer
-            target_ep_size = self.world_size
-
-            if target_ep_size < state.connected_ep_size:
-                self._disconnect_to_ep_size(target_ep_size)
-            else:
-                self._connect_to_ep_size(target_ep_size, make_active=True)
-
-            self._unmask_connected_ranks(target_ep_size)
+            assert state is not None
+            state.buffer.set_tcp_store_group(self.tcp_store_group.store)
+            self.disconnect_ranks(
+                sorted(state.connected_ranks - set(range(self.world_size)))
+            )
+            self.stage_ep_size()
+            if state.pending_activation_ranks:
+                for rank in sorted(state.pending_activation_ranks):
+                    state.buffer.update_mask_buffer(rank, mask=False)
+                torch.accelerator.synchronize()
+                state.pending_activation_ranks.clear()
+                NixlEPAll2AllManager._last_mask = None
+            state.active_ep_size = self.world_size
 
     @contextmanager
     def mask_remote_ranks(self) -> Generator[None]:

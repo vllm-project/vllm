@@ -108,8 +108,6 @@ from vllm.v1.engine.utils import (
 from vllm.v1.executor import Executor
 from vllm.v1.fault_tolerance.engine_core_sentinel import (
     FT_UTILITY_METHOD,
-    DPCoordinatorConnection,
-    DPCoordinatorOutputUpdate,
     EngineCoreSentinel,
     fault_tolerant_wrapper,
 )
@@ -1391,9 +1389,7 @@ class EngineCoreProc(EngineCore):
         engine_index: int = 0,
     ):
         self.input_queue = queue.Queue[tuple[EngineCoreRequestType, Any]]()
-        self.output_queue = queue.Queue[
-            tuple[int, EngineCoreOutputs] | bytes | DPCoordinatorOutputUpdate
-        ]()
+        self.output_queue = queue.Queue[tuple[int, EngineCoreOutputs] | bytes | str]()
         # Inputs taken from input_queue while waiting for a step's output that
         # must not be handled until the step completes (see _wait_for_output).
         self._deferred_inputs = deque[tuple[EngineCoreRequestType, Any]]()
@@ -1618,9 +1614,6 @@ class EngineCoreProc(EngineCore):
                 )
                 ready_msg["elastic_ep_max_dp_size"] = (
                     vllm_config.parallel_config.elastic_ep_max_dp_size
-                )
-                ready_msg["data_parallel_master_rank"] = (
-                    vllm_config.parallel_config._data_parallel_master_rank
                 )
                 ready_msg["num_redundant_experts"] = (
                     vllm_config.parallel_config.eplb_config.num_redundant_experts
@@ -2196,7 +2189,6 @@ class EngineCoreProc(EngineCore):
                 if self.vllm_config.lora_config is not None
                 else 0
             ),
-            data_parallel_master_rank=parallel_config._data_parallel_master_rank,
             kv_events_config=self.scheduler.get_kv_event_publisher_config(),
             weight_transfer_backend=(
                 self.vllm_config.weight_transfer_config.backend
@@ -2293,17 +2285,14 @@ class EngineCoreProc(EngineCore):
 
             ready_event.set()
             del ready_event
-            coordinator_connection = DPCoordinatorConnection(
-                self, ctx, stack, poller, coord_socket, coord_input_address
-            )
-
             while True:
                 for input_socket, _ in poller.poll():
                     # (RequestType, RequestData)
                     type_frame, *data_frames = input_socket.recv_multipart(copy=False)
-                    # READY also acknowledges reconnection after master removal.
+                    # NOTE(yongji): ignore READY message sent by DP coordinator
+                    # that is used to notify newly started engines
                     if type_frame.buffer == b"READY":
-                        coordinator_connection.acknowledge_ready(input_socket)
+                        assert input_socket == coord_socket
                         continue
                     request_type = EngineCoreRequestType(bytes(type_frame.buffer))
 
@@ -2329,10 +2318,19 @@ class EngineCoreProc(EngineCore):
                     elif request_type == EngineCoreRequestType.UTILITY:
                         request = generic_decoder.decode(data_frames)
                         client_idx, call_id, method, args = request
-                        if coordinator_connection.handle_utility(
-                            client_idx, call_id, method, args
+                        if method == "reinitialize_distributed" and (
+                            addresses := args[0].get("coordinator_addresses")
                         ):
-                            continue
+                            # Each socket stays on its owning IO thread.
+                            assert coord_socket is not None and coord_input_address
+                            new_input, new_output, stats = addresses
+                            coord_socket.disconnect(coord_input_address)
+                            coord_socket.connect(new_input)
+                            coord_input_address = new_input
+                            self.output_queue.put_nowait(new_output)
+                            self.addresses.coordinator_input = new_input
+                            self.addresses.coordinator_output = new_output
+                            self.frontend_stats_publish_address = stats
                         if method == FT_UTILITY_METHOD:
                             self.ft_sentinel.handle_command(
                                 client_idx, call_id, args[0]
@@ -2387,8 +2385,11 @@ class EngineCoreProc(EngineCore):
 
             while True:
                 output = self.output_queue.get()
-                if isinstance(output, DPCoordinatorOutputUpdate):
-                    coord_socket = output.apply(self, stack, ctx, coord_socket, encoder)
+                if isinstance(output, str):
+                    assert coord_socket is not None and coord_output_path
+                    coord_socket.disconnect(coord_output_path)
+                    coord_socket.connect(output)
+                    coord_output_path = output
                     continue
                 if output == EngineCoreProc.ENGINE_CORE_DEAD:
                     for socket in sockets:
@@ -2979,9 +2980,7 @@ class DPEngineCoreProc(EngineCoreProc):
             reconfig_request.new_data_parallel_master_port_list
         )
         new_parallel_config._coord_store_port = reconfig_request.coord_store_port
-        new_parallel_config._data_parallel_master_rank = (
-            reconfig_request.data_parallel_master_rank
-        )
+
         is_scale_down = reconfig_request.new_data_parallel_size < old_dp_size
         is_shutdown = (
             reconfig_request.new_data_parallel_rank
@@ -2990,6 +2989,15 @@ class DPEngineCoreProc(EngineCoreProc):
 
         if self.eep_scaling_state is not None:
             raise RuntimeError("Elastic EP reconfiguration is already active")
+
+        if reconfig_request.coordinator_addresses is not None:
+            # Seed the replacement coordinator before engines resume idle waiting.
+            wave = (
+                EngineCoreOutputs(start_wave=self.current_wave)
+                if self.engines_running
+                else EngineCoreOutputs(wave_complete=self.current_wave - 1)
+            )
+            self.output_queue.put_nowait((-1, wave))
 
         state = ElasticEPScalingState(
             model_executor=self.model_executor,

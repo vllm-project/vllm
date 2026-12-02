@@ -152,6 +152,9 @@ class AsyncLLM(EngineClient):
         maybe_register_config_serialize_by_value()
 
         self.vllm_config = vllm_config
+        self._elastic_ep_lock = asyncio.Lock()
+        self._last_completed_ft_request: FaultToleranceRequest | None = None
+        self._ft_status: dict[str, str | None] = {}
         self.model_config = vllm_config.model_config
         self.scheduler_config = vllm_config.scheduler_config
         self.observability_config = vllm_config.observability_config
@@ -1424,14 +1427,14 @@ class AsyncLLM(EngineClient):
         self, new_data_parallel_size: int, drain_timeout: int = 300
     ):
         """Scale the elastic EP data parallel size."""
-        async with self.engine_core.frontend_sentinel.lock:
+        async with self._elastic_ep_lock:
             await self._scale_elastic_ep(new_data_parallel_size, drain_timeout)
 
     async def _scale_elastic_ep(
-        self, new_data_parallel_size: int, drain_timeout: int
+        self, new_data_parallel_size: int, drain_timeout: int = 300
     ) -> None:
         parallel_config = self.vllm_config.parallel_config
-        old_data_parallel_size = parallel_config.data_parallel_size
+        old_data_parallel_size = len(self.engine_core.live_dp_ranks)
         if old_data_parallel_size == new_data_parallel_size:
             logger.info(
                 "Data parallel size is already %s, skipping scale",
@@ -1496,10 +1499,37 @@ class AsyncLLM(EngineClient):
     async def handle_fault(
         self, fault_tolerance_request: FaultToleranceRequest
     ) -> FaultToleranceResult:
-        return await self.engine_core.handle_fault(fault_tolerance_request)
+        request = fault_tolerance_request
+        async with self._elastic_ep_lock:
+            self._ft_status = {
+                "last_ft_request_id": request.request_id,
+                "ft_state": "recovering",
+            }
+            result = FaultToleranceResult(request.request_id, True)
+            try:
+                if request != self._last_completed_ft_request:
+                    if request.instruction == "scale_up":
+                        target = await asyncio.to_thread(
+                            self.engine_core.prepare_ft_scale_up, request
+                        )
+                        await self._scale_elastic_ep(target)
+                    else:
+                        result = await self.engine_core.handle_fault(request)
+            except Exception as exc:
+                result = FaultToleranceResult(
+                    request.request_id, False, str(exc) or type(exc).__name__
+                )
+            if result.success:
+                self._last_completed_ft_request = request
+                self._ft_status["ft_state"] = "completed"
+            else:
+                self._ft_status.update(ft_state="failed", ft_error=result.reason)
+            return result
 
     async def get_status(self):
-        return await self.engine_core.get_status()
+        status = await self.engine_core.get_status()
+        status["engines"] = [engine | self._ft_status for engine in status["engines"]]
+        return status
 
     @property
     def is_running(self) -> bool:

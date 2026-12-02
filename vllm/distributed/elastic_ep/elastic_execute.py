@@ -6,6 +6,7 @@ from collections.abc import Generator, Iterable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
+from itertools import repeat
 from typing import TYPE_CHECKING
 
 import msgspec
@@ -79,19 +80,16 @@ def can_reuse_fused_moe_kernel(parallel_config: ParallelConfig) -> bool:
     return parallel_config.all2all_backend in ("nixl_ep", "mooncake_ep")
 
 
-def scale_up_source_rank(
-    existing_ranks: list[int], new_ranks: list[int], rank: int
-) -> int:
-    """Pair joiners with survivors, balancing contiguous receiver slices."""
-    index = new_ranks.index(rank)
-    count, remainder = divmod(len(new_ranks), len(existing_ranks))
-    larger_span = remainder * (count + 1)
-    sender_index = (
-        index // (count + 1)
-        if index < larger_span
-        else remainder + (index - larger_span) // count
+def _weight_senders(existing: list[int], target_size: int) -> dict[int, int]:
+    """Assign contiguous groups of joining ranks to surviving weight sources."""
+    joining = sorted(set(range(target_size)).difference(existing))
+    count, extra = divmod(len(joining), len(existing))
+    senders = (
+        rank
+        for i, source in enumerate(existing)
+        for rank in repeat(source, count + (i < extra))
     )
-    return existing_ranks[sender_index]
+    return dict(zip(joining, senders, strict=True))
 
 
 def batch_transfer_weights(
@@ -340,10 +338,6 @@ class ElasticEPScalingExecutor:
             model_runner.model_config, eplb_group
         )
 
-    @staticmethod
-    def _joining_dp_ranks(existing: list[int], new_dp_size: int) -> list[int]:
-        return [rank for rank in range(new_dp_size) if rank not in existing]
-
     def transfer_weights(self, old_dp_size: int, new_dp_size: int) -> None:
         standby_dp_group = get_standby_dp_group()
         assert standby_dp_group is not None
@@ -357,13 +351,11 @@ class ElasticEPScalingExecutor:
             standby_dp_group.tcp_store_group.store.set(
                 _EXISTING_DP_RANKS_KEY, msgspec.msgpack.encode(existing)
             )
-        new = self._joining_dp_ranks(existing, new_dp_size)
-        ranks_to_send = [
-            rank for rank in new if scale_up_source_rank(existing, new, rank) == dp_rank
-        ]
+        senders = _weight_senders(existing, new_dp_size)
+        ranks_to_send = [rank for rank, source in senders.items() if source == dp_rank]
 
         model = self.worker.model_runner.get_model()
-        for new_worker_rank in sorted(ranks_to_send):
+        for new_worker_rank in ranks_to_send:
             batch_transfer_weights(
                 model=model,
                 is_sender=True,
@@ -534,9 +526,6 @@ class ElasticEPScalingExecutor:
         parallel_config.data_parallel_master_ip = (
             reconfig_request.new_data_parallel_master_ip
         )
-        parallel_config._data_parallel_master_rank = (
-            reconfig_request.data_parallel_master_rank
-        )
         parallel_config.data_parallel_master_port = (
             reconfig_request.new_data_parallel_master_port
         )
@@ -686,8 +675,9 @@ class ElasticEPScalingExecutor:
             type=list[int],
         )
         self._mapping_source_rank = existing[0]
-        new = self._joining_dp_ranks(existing, dp_group.world_size)
-        sender_rank = scale_up_source_rank(existing, new, dp_group.rank_in_group)
+        sender_rank = _weight_senders(existing, dp_group.world_size)[
+            dp_group.rank_in_group
+        ]
 
         model = self.worker.model_runner.get_model()
         expert_weights = [

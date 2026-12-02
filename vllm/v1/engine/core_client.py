@@ -27,6 +27,7 @@ from vllm.config import VllmConfig
 from vllm.config.kv_events import KVEventsConfig
 from vllm.distributed.elastic_ep.external_elastic_ep import (
     ExternalElasticEPScaleCoordinator,
+    get_control_store_address,
 )
 from vllm.envs import VLLM_ENGINE_READY_TIMEOUT_S
 from vllm.logger import init_logger
@@ -67,10 +68,11 @@ from vllm.v1.engine.utils import (
     launch_core_engines,
 )
 from vllm.v1.executor import Executor
-from vllm.v1.fault_tolerance.frontend_sentinel import FrontendSentinel
+from vllm.v1.fault_tolerance.engine_core_sentinel import FT_UTILITY_METHOD
 from vllm.v1.fault_tolerance.utils import (
     FaultToleranceRequest,
     FaultToleranceResult,
+    wait_for_recovery_round,
 )
 from vllm.v1.pool.late_interaction import get_late_interaction_engine_index
 from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder, bytestr
@@ -298,11 +300,6 @@ class EngineCoreClient(ABC):
         raise NotImplementedError
 
     async def abort_external_elastic_ep(self, error: str) -> None:
-        raise NotImplementedError
-
-    async def recover_elastic_ep_coord_store(
-        self, master_ip: str, port: int, rank: int, size: int, request_id: str
-    ) -> None:
         raise NotImplementedError
 
     async def get_external_elastic_ep_status(
@@ -950,9 +947,6 @@ class MPClient(EngineCoreClient):
 
         parallel_config = vllm_config.parallel_config
         if response.coord_store_port:
-            parallel_config._data_parallel_master_rank = (
-                response.data_parallel_master_rank
-            )
             if parallel_config._coord_store_port:
                 assert response.coord_store_port == parallel_config._coord_store_port
             else:
@@ -1217,10 +1211,10 @@ class AsyncMPClient(MPClient):
 
         self.client_count = client_count
         self.client_index = client_index
-        self.frontend_sentinel = FrontendSentinel(self)
         self.outputs_queue = asyncio.Queue[EngineCoreOutputs | Exception]()
 
         # locally-cached engine status
+        self.recovered_topology: tuple[list[int], tuple[str, int]] | None = None
         self._engine_status: dict[int, dict] = {}
         if self.vllm_config.parallel_config.enable_fault_tolerance:
             self._engine_status = {
@@ -1286,9 +1280,12 @@ class AsyncMPClient(MPClient):
                             if not _self:
                                 return
                             if outputs.utility_output.result is not None:
-                                _self._engine_status[outputs.engine_index] = (
-                                    outputs.utility_output.result.result
-                                )
+                                status = outputs.utility_output.result.result
+                                if status["status"] == "healthy":
+                                    _self.recovered_topology = status.pop(
+                                        "recovered_topology", None
+                                    )
+                                _self._engine_status[outputs.engine_index] = status
                         else:
                             _process_utility_output(
                                 outputs.utility_output, utility_results
@@ -1517,7 +1514,40 @@ class AsyncMPClient(MPClient):
     async def handle_fault(
         self, ft_request: FaultToleranceRequest
     ) -> FaultToleranceResult:
-        return await self.frontend_sentinel.handle_fault(ft_request)
+        res = await self.call_utility_async(FT_UTILITY_METHOD, ft_request)
+        return msgspec.convert(res, FaultToleranceResult)
+
+    def prepare_ft_scale_up(self, request: FaultToleranceRequest) -> int:
+        from vllm.distributed.utils import get_cached_tcp_store_client
+
+        parallel = self.vllm_config.parallel_config
+        if not parallel.enable_elastic_ep:
+            raise ValueError("scale_up requires --enable-elastic-ep.")
+        if self.engine_status.get("status") != "healthy":
+            raise ValueError("scale_up requires a healthy surviving engine.")
+        target = request.params.get("new_data_parallel_size")
+        live_ranks = self.live_dp_ranks
+        if type(target) is not int or target <= len(live_ranks):
+            raise ValueError(
+                "new_data_parallel_size must be an integer greater than the "
+                f"number of live DP ranks ({len(live_ranks)})."
+            )
+        if len(live_ranks) > 1:
+            store = get_cached_tcp_store_client(*get_control_store_address(self))
+            wait_for_recovery_round(
+                store,
+                f"ft_scale_up_{target}",
+                request.request_id,
+                parallel.data_parallel_rank,
+                live_ranks,
+            )
+        return target
+
+    @property
+    def live_dp_ranks(self) -> list[int]:
+        if self.recovered_topology is not None:
+            return self.recovered_topology[0]
+        return list(range(self.vllm_config.parallel_config.data_parallel_size))
 
     @property
     def engine_status(self) -> dict:
@@ -1525,7 +1555,11 @@ class AsyncMPClient(MPClient):
         return self._engine_status.get(self.engine_ranks_managed[0], {})
 
     async def get_status(self):
-        return self.frontend_sentinel.get_status()
+        return {
+            "schema_version": 1,
+            "total_engines": len(self.engine_ranks_managed),
+            "engines": list(self._engine_status.values()),
+        }
 
 
 class DPAsyncMPClient(AsyncMPClient):
@@ -1622,9 +1656,27 @@ class DPAsyncMPClient(AsyncMPClient):
             run_engine_stats_update_task()
         )
 
+    async def _reconnect_stats_update_socket(self, address: str) -> None:
+        if self.stats_update_address == address:
+            return
+
+        resources = self.resources
+        task = resources.stats_update_task
+        if task is not None:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+            resources.stats_update_task = None
+        if resources.stats_update_socket is not None:
+            resources.stats_update_socket.close(linger=0)
+            resources.stats_update_socket = None
+
+        self.stats_update_address = address
+        self._ensure_stats_update_task()
+
     async def _notify_dp_scale(self, new_size: int) -> None:
         parallel = self.vllm_config.parallel_config
-        assert parallel.data_parallel_rank == parallel._data_parallel_master_rank
+        assert parallel.data_parallel_rank == 0
         assert parallel.data_parallel_size == new_size
         assert not parallel.data_parallel_hybrid_lb
         # External LB clients continue to manage only local ranks.
@@ -1703,36 +1755,13 @@ class DPAsyncMPClient(AsyncMPClient):
         return coordinator
 
     async def prepare_elastic_ep(self, new_data_parallel_size: int) -> None:
-        self.frontend_sentinel.validate_scale_up(new_data_parallel_size)
-        await self._get_external_eep_coordinator().prepare(
-            new_data_parallel_size,
-            existing_dp_ranks=self.frontend_sentinel.active_dp_ranks,
-        )
+        await self._get_external_eep_coordinator().prepare(new_data_parallel_size)
 
     async def commit_elastic_ep(self) -> None:
         await self._get_external_eep_coordinator().commit()
 
     async def abort_external_elastic_ep(self, error: str) -> None:
         self._get_external_eep_coordinator().abort(error)
-
-    async def reconnect_dp_coordinator(
-        self, input_address: str, output_address: str, stats_address: str
-    ) -> None:
-        await self._get_external_eep_coordinator().reconnect_dp_coordinator(
-            input_address, output_address, stats_address
-        )
-
-    async def recover_elastic_ep_coord_store(
-        self, master_ip: str, port: int, rank: int, size: int, request_id: str
-    ) -> None:
-        """Migrate Elastic EP coordination after fault recovery removes its owner.
-
-        Recreate the control store on a survivor. The DP coordinator stays on
-        rank 0 and is recreated when that rank returns during scale-up.
-        """
-        await self._get_external_eep_coordinator().migrate_coord_store(
-            master_ip, port, rank, size, request_id
-        )
 
     async def get_external_elastic_ep_status(
         self,
@@ -1970,7 +1999,6 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
             num_redundant_experts
         )
         self._prepared_elastic_ep = None
-        self.frontend_sentinel.reset_after_scale_reconfiguration(new_data_parallel_size)
 
     async def prepare_elastic_ep(self, new_data_parallel_size: int) -> None:
         """Prepare elastic EP scaling without routing requests to new engines."""

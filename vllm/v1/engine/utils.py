@@ -1571,7 +1571,6 @@ def wait_for_engine_startup(
                         "data_parallel_master_port",
                         "_data_parallel_master_port_list",
                         "_coord_store_port",
-                        "_data_parallel_master_rank",
                         "data_parallel_size",
                     )
                 }
@@ -1597,9 +1596,6 @@ def wait_for_engine_startup(
             coord_store_port = msg.get("coord_store_port")
             if coord_store_port is not None and local:
                 parallel_config._coord_store_port = coord_store_port
-                parallel_config._data_parallel_master_rank = msg.get(
-                    "data_parallel_master_rank", 0
-                )
             num_redundant_experts = msg.get("num_redundant_experts")
             if num_redundant_experts is not None and local:
                 parallel_config.eplb_config.num_redundant_experts = (

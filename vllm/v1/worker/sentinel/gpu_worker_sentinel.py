@@ -19,7 +19,6 @@ from vllm.distributed import (
     stateless_init_torch_distributed_process_group,
 )
 from vllm.distributed.eplb.eplb_communicator import NixlEplbCommunicator
-from vllm.distributed.eplb.eplb_state import _commit_eplb_maps
 from vllm.distributed.utils import (
     allocate_group_ports,
     enter_steady_state,
