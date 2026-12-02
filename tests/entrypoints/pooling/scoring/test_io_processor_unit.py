@@ -78,7 +78,16 @@ class _DummyTokenizer:
 
 
 @pytest.fixture
-def scoring_tokenizer():
+def scoring_tokenizer(request):
+    if getattr(request, "param", None) == "bytelevel":
+        vocab = {
+            token: i
+            for i, token in enumerate(sorted(pre_tokenizers.ByteLevel.alphabet()))
+        }
+        backend = Tokenizer(models.BPE(vocab=vocab, merges=[]))
+        backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+        return TokenizersBackend(tokenizer_object=backend)
+
     vocab = {
         "[UNK]": 0,
         "[CLS]": 1,
@@ -664,7 +673,7 @@ def test_string_scoring_truncation_preserves_image_placeholders(
     kept_text,
 ):
     """Token limits apply to the text only, never to the image placeholders
-    that string-format parsing adds, for every content shape parsing accepts."""
+    that string-format parsing adds, for each supported scoring content shape."""
     processor = multimodal_reranker_processor
     if chat_template is None:
         processor.saved_chat_template = None
@@ -683,6 +692,33 @@ def test_string_scoring_truncation_preserves_image_placeholders(
     )
     assert len(inputs["multi_modal_data"]["image"]) == 1
     assert document == original
+
+
+@pytest.mark.parametrize("multimodal_reranker_processor", ["qwen3_vl"], indirect=True)
+@pytest.mark.parametrize("with_image", [False, True], ids=["text_only", "with_image"])
+@pytest.mark.parametrize(
+    "scoring_tokenizer,expected_text",
+    [("wordpiece", "a\nbc"), ("bytelevel", "a\n")],
+    indirect=["scoring_tokenizer"],
+)
+def test_string_scoring_truncation_counts_text_blocks_as_rendered(
+    multimodal_reranker_processor,
+    with_image,
+    expected_text,
+):
+    """String format joins text blocks with newlines; limits count that text."""
+    processor = multimodal_reranker_processor
+    processor.saved_chat_template = None
+    image = [{"type": "image_url", "image_url": _IMAGE_URL}] if with_image else []
+    document = [
+        *image,
+        {"type": "text", "text": "a"},
+        {"type": "text", "text": "bc"},
+        {"type": "text", "text": "a"},
+    ]
+    prompt, _ = processor.get_score_prompt("a", document, {}, max_tokens_per_doc=2)
+    placeholders = "<|vision_start|><|image_pad|><|vision_end|>" if with_image else ""
+    assert prompt == f"a{placeholders}{expected_text}"
 
 
 @pytest.mark.parametrize("multimodal_reranker_processor", ["qwen3_vl"], indirect=True)

@@ -287,20 +287,49 @@ def _score_text_field(part: object) -> str | None:
     return None
 
 
+def _score_part_text(part: object) -> str | None:
+    """Text of a raw text part, or None for media and parts without text."""
+    if isinstance(part, str):
+        return part
+    if isinstance(part, dict) and (field := _score_text_field(part)) is not None:
+        text = part.get(field)
+        return text if isinstance(text, str) else None
+    return None
+
+
 def truncate_score_content(
     content: ScoreData,
     tokenizer,
     max_tokens: int,
+    separator: str | None = None,
 ) -> ScoreData:
     """Limit text tokens across content blocks without dropping media blocks.
 
-    Accepts the raw parts that chat parsing accepts, so it can run before
-    multimodal placeholders are inserted. Non-text parts are kept as is.
+    Accepts the raw content parts supported for scoring, so it can run before
+    multimodal placeholders are inserted. Parts without text are kept as is.
+    With `separator`, the text parts are replaced by one part holding their
+    joined, truncated text. Otherwise, each run of adjacent text parts is
+    counted together.
     """
     if isinstance(content, str):
         return truncate_text_to_tokens(content, tokenizer, max_tokens)
 
     result: list[Any] = []
+    if separator is not None:
+        # String-format parsing joins the text parts with `separator` and puts
+        # multimodal placeholders first, so one text part renders the same.
+        texts = [_score_part_text(part) for part in content]
+        truncated = truncate_text_to_tokens(
+            separator.join(t for t in texts if t), tokenizer, max_tokens
+        )
+        for part, part_text in zip(content, texts):
+            if not part_text:
+                result.append(part)
+            elif truncated:
+                result.append({"type": "text", "text": truncated})
+                truncated = ""
+        return result
+
     for is_text, group in groupby(
         content,
         key=lambda part: isinstance(part, str) or _score_text_field(part) is not None,
@@ -310,23 +339,19 @@ def truncate_score_content(
             result.extend(parts)
             continue
 
-        fields = [None if isinstance(p, str) else _score_text_field(p) for p in parts]
-        # Text parts without a string, which chat parsing skips, contribute "".
-        texts = [p if f is None else p.get(f) for p, f in zip(parts, fields)]
-        texts = [t if isinstance(t, str) else "" for t in texts]
+        texts = [_score_part_text(part) for part in parts]
         # Tokenize adjacent text together: token counts are not additive.
         text, num_tokens = _truncate_text_to_tokens(
-            "".join(texts), tokenizer, max_tokens
+            "".join(t for t in texts if t), tokenizer, max_tokens
         )
         max_tokens -= num_tokens
-        for part, field, part_text in zip(parts, fields, texts):
-            kept, text = text[: len(part_text)], text[len(part_text) :]
-            if field is None:
-                result.append(kept)
-            elif isinstance(part.get(field), str):
-                result.append({**part, field: kept})
-            else:
+        for part, part_text in zip(parts, texts):
+            if not part_text:
                 result.append(part)
+                continue
+            kept, text = text[: len(part_text)], text[len(part_text) :]
+            field = _score_text_field(part)
+            result.append(kept if field is None else {**part, field: kept})
     return result
 
 

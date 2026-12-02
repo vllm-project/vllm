@@ -835,15 +835,29 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
                 else given_format
             )
 
-        # Limit text before parsing into messages so flattened multimodal
-        # placeholder tokens are neither counted nor sliced.
-        if max_tokens_per_query > 0:
-            data_1 = truncate_score_content(data_1, tokenizer, max_tokens_per_query)
-        if max_tokens_per_doc > 0:
-            data_2 = truncate_score_content(data_2, tokenizer, max_tokens_per_doc)
+        def truncate_pair(
+            content_format: ChatTemplateContentFormat,
+        ) -> tuple[ScoreData, ScoreData]:
+            # Limit text before parsing into messages so flattened multimodal
+            # placeholder tokens are neither counted nor sliced. String-format
+            # parsing joins the text parts of a message with "\n".
+            separator = "\n" if content_format == "string" else None
+            query, document = data_1, data_2
+            if max_tokens_per_query > 0:
+                query = truncate_score_content(
+                    query, tokenizer, max_tokens_per_query, separator
+                )
+            if max_tokens_per_doc > 0:
+                document = truncate_score_content(
+                    document, tokenizer, max_tokens_per_doc, separator
+                )
+            return query, document
 
         conversation, mm_data, mm_uuids = parse_score_messages(
-            data_1, data_2, model_config, content_format, media_io_kwargs
+            *truncate_pair(content_format),
+            model_config,
+            content_format,
+            media_io_kwargs,
         )
 
         prompt_1, prompt_2 = (message["content"] for message in conversation)
@@ -935,7 +949,9 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
                 prompt_inputs = tokenizer(full_prompt, **encode_kwargs)
             except ChatTemplateResolutionError:
                 conversation, mm_data, mm_uuids = parse_score_messages(
-                    data_1, data_2, model_config, media_io_kwargs=media_io_kwargs
+                    *truncate_pair("string"),
+                    model_config,
+                    media_io_kwargs=media_io_kwargs,
                 )
                 prompt_1, prompt_2 = (message["content"] for message in conversation)
                 assert isinstance(prompt_1, str) and isinstance(prompt_2, str)
