@@ -216,6 +216,9 @@ class MooncakeLookupResult:
 
     hit_length: int
     tail_key_boundaries: tuple[TailKeyBoundary, ...] = ()
+    # Shared attention prefixes still missing a recurrent checkpoint.
+    # These are future save targets, never reusable token counts.
+    checkpoint_targets: tuple[int, ...] = ()
 
 
 @dataclass(slots=True)

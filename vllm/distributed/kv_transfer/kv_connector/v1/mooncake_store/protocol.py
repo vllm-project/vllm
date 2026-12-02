@@ -20,6 +20,12 @@ Wire format (REQ/REP over IPC):
                   or more 8-byte tail-key boundaries. Each entry is group_id
                   (u32), then boundary_tokens (u32).
 
+      msg_type == LOOKUP_CHECKPOINT_MSG:
+          Same request frames as LOOKUP_MSG. Responses with checkpoint targets
+          start with MCPT, a u32 target count, and that many u32 save positions,
+          followed by the legacy lookup response. These positions do not extend
+          the restorable prefix. LOOKUP_MSG continues returning the legacy form.
+
       msg_type == RESET_MSG:
           (no payload frames)
         Response: [RESP_OK] or [RESP_ERR]
@@ -40,6 +46,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (
 
 # Request message-type tags. Frame 0 of every request.
 LOOKUP_MSG: bytes = b"lookup"
+LOOKUP_CHECKPOINT_MSG: bytes = b"lookup_checkpoints"
+_CHECKPOINT_MAGIC: bytes = b"MCPT"
 RESET_MSG: bytes = b"reset"
 
 # Single-byte response status codes for admin commands.
@@ -51,31 +59,42 @@ TAIL_KEY_BOUNDARY_ENTRY_SIZE: int = 8
 
 
 def encode_lookup_response(result: MooncakeLookupResult) -> bytes:
-    hit_length = result.hit_length.to_bytes(4, "big")
-    if not result.tail_key_boundaries:
-        return hit_length
-
-    payload = bytearray(hit_length)
+    payload = bytearray(result.hit_length.to_bytes(4, "big"))
     for boundary in result.tail_key_boundaries:
         payload.extend(boundary.group_id.to_bytes(4, "big"))
         payload.extend(boundary.num_tokens.to_bytes(4, "big"))
-    return bytes(payload)
+    if not result.checkpoint_targets:
+        return bytes(payload)
+    header = bytearray(_CHECKPOINT_MAGIC)
+    header.extend(len(result.checkpoint_targets).to_bytes(4, "big"))
+    for target in result.checkpoint_targets:
+        header.extend(target.to_bytes(4, "big"))
+    return bytes(header + payload)
 
 
 def decode_lookup_response(payload: bytes) -> MooncakeLookupResult:
+    targets = ()
+    if payload.startswith(_CHECKPOINT_MAGIC):
+        if len(payload) < 12:
+            raise ValueError("Invalid Mooncake checkpoint response")
+        count = int.from_bytes(payload[4:8], "big")
+        end = 8 + count * 4
+        if count == 0 or len(payload) < end + 4:
+            raise ValueError("Invalid Mooncake checkpoint response")
+        targets = tuple(
+            int.from_bytes(payload[i : i + 4], "big") for i in range(8, end, 4)
+        )
+        if not all(target > 0 for target in targets):
+            raise ValueError("Invalid Mooncake checkpoint target")
+        payload = payload[end:]
     if len(payload) < 4 or (len(payload) - 4) % TAIL_KEY_BOUNDARY_ENTRY_SIZE:
         raise ValueError("Invalid Mooncake lookup response")
 
-    hit_length = int.from_bytes(payload[:4], "big")
-    if len(payload) == 4:
-        return MooncakeLookupResult(hit_length)
-
-    boundaries = []
-    for offset in range(4, len(payload), TAIL_KEY_BOUNDARY_ENTRY_SIZE):
-        boundaries.append(
-            TailKeyBoundary(
-                group_id=int.from_bytes(payload[offset : offset + 4], "big"),
-                num_tokens=int.from_bytes(payload[offset + 4 : offset + 8], "big"),
-            )
+    boundaries = tuple(
+        TailKeyBoundary(
+            group_id=int.from_bytes(payload[offset : offset + 4], "big"),
+            num_tokens=int.from_bytes(payload[offset + 4 : offset + 8], "big"),
         )
-    return MooncakeLookupResult(hit_length, tuple(boundaries))
+        for offset in range(4, len(payload), TAIL_KEY_BOUNDARY_ENTRY_SIZE)
+    )
+    return MooncakeLookupResult(int.from_bytes(payload[:4], "big"), boundaries, targets)
