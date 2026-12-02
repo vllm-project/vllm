@@ -152,7 +152,11 @@ from vllm.v1.worker.workspace import current_workspace_manager, init_workspace_m
 
 from ...model_executor.model_loader import TensorizerLoader
 from .gpu.cudagraph_utils import has_compiled_submodule
-from .gpu.warmup import run_kv_cache_sizing_warmup, warmup_kernels
+from .gpu.warmup import (
+    run_kv_cache_sizing_warmup,
+    serving_shape_warmup_kernels,
+    warmup_kernels,
+)
 from .utils import request_memory
 
 logger = init_logger(__name__)
@@ -638,6 +642,16 @@ class Worker(WorkerBase):
     # FIXME(youkaichao & ywang96): Use TorchDispatchMode instead of memory pool
     # to hijack tensor allocation.
     def load_model(self, *, load_dummy_weights: bool = False) -> None:
+        if (
+            self.observability_config.jit_monitor_verbose
+            and self.vllm_config.kernel_config.enable_jit_warmup
+        ):
+            # Verbose JIT monitor: time every kernel compile from here on
+            # (model build, warmup, CUDA graph capture); activate() logs the
+            # startup summary.
+            from vllm.utils.jit_monitor import install_timing_hooks
+
+            install_timing_hooks()
         with (
             self._maybe_get_memory_pool_context(tag="weights"),
             set_current_vllm_config(self.vllm_config),
@@ -1161,6 +1175,18 @@ class Worker(WorkerBase):
         ):
             # A workspace resize after capture frees what the graphs point at.
             warmup_kernels(self.model_runner, self.execute_model, self.sample_tokens)
+        kernel_config = self.vllm_config.kernel_config
+        if kernel_config.serving_shape_warmup:
+            if kernel_config.enable_jit_warmup:
+                # Full-budget mixed serving steps and a ladder of small ones.
+                serving_shape_warmup_kernels(
+                    self.model_runner, self.execute_model, self.sample_tokens
+                )
+            else:
+                logger.warning(
+                    "serving_shape_warmup is skipped because enable_jit_warmup "
+                    "is off."
+                )
         if self.cache_config.enable_extensible_kv_cache:
             kv_cache = self.model_runner.extensible_kv_cache
             assert kv_cache is not None

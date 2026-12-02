@@ -290,6 +290,76 @@ def _rocm_aiter_gemm_warmup(worker: "Worker") -> None:
     )
 
 
+def _cute_dsl_fp4_m_sweep(max_m: int) -> list[int]:
+    """Row counts that reach every (tactic, L2-policy) class FlashInfer's
+    mm_fp4 CuTe-DSL heuristic can pick for M in [1, max_m]: a ~1.125x
+    geometric grid plus both sides of every 1/2/3-token-tile boundary (the L2
+    policy, part of the kernel cache key, flips above two token tiles)."""
+    ms = {1, max_m}
+    m = 1.0
+    while m < max_m:
+        ms.add(int(m))
+        m = max(m + 1, m * 1.125)
+    for tile in (32, 64, 96, 128, 192, 256):
+        for k in (1, 2, 3):
+            ms.update((tile * k, tile * k + 1))
+    return sorted(x for x in ms if 1 <= x <= max_m)
+
+
+def _warmup_cute_dsl_linear_tactics(worker: "Worker") -> None:
+    """Compile every FlashInfer CuTe-DSL mm_fp4 / mm_mxfp8 kernel the served
+    row counts can select (`enable_cutedsl_linear_tactic_warmup`).
+
+    FlashInfer's mm_mxfp8 CuTe-DSL backend compiles through the same mm_fp4
+    path. Autotuning skips the CuTe-DSL fp4_gemm op, so FlashInfer's heuristic
+    picks a tactic per call and compiles it lazily: on a fresh server the first
+    prefill burst paid ~0.45 s per rank. One layer per (kernel, K, N, dtype) is
+    enough: the kernels are keyed by tactic, not by weight.
+    """
+    from vllm.model_executor.kernels.linear.mxfp8.flashinfer import (
+        FlashInferCutedslMxfp8LinearKernel,
+    )
+    from vllm.model_executor.kernels.linear.nvfp4.flashinfer import (
+        FlashInferCuteDslNvFp4LinearKernel,
+    )
+
+    kinds = (FlashInferCuteDslNvFp4LinearKernel, FlashInferCutedslMxfp8LinearKernel)
+    max_m = int(worker.scheduler_config.max_num_batched_tokens)
+    seen: set[tuple[str, int, int, torch.dtype]] = set()
+    start = time.perf_counter()
+    calls = 0
+    for module in worker.get_model().modules():
+        kernel = None
+        for holder_name in ("quant_method", "scheme"):
+            kernel = getattr(getattr(module, holder_name, None), "kernel", None)
+            if isinstance(kernel, kinds):
+                break
+        else:
+            continue
+        k = int(getattr(module, "input_size_per_partition", 0))
+        n = int(getattr(module, "output_size_per_partition", 0))
+        dtype = getattr(module, "params_dtype", torch.bfloat16)
+        key = (type(kernel).__name__, k, n, dtype)
+        if not k or not n or key in seen:
+            continue
+        seen.add(key)
+        x_full = torch.zeros(max_m, k, dtype=dtype, device=module.weight.device)
+        for m in _cute_dsl_fp4_m_sweep(max_m):
+            kernel.apply_weights(module, x_full[:m])
+            calls += 1
+        del x_full
+    if seen:
+        torch.accelerator.synchronize()
+        logger.info(
+            "CuTe-DSL NVFP4/MXFP8 linear tactic warmup: %d shapes, %d calls "
+            "(M 1..%d) in %.2fs",
+            len(seen),
+            calls,
+            max_m,
+            time.perf_counter() - start,
+        )
+
+
 def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
     from vllm.model_executor.warmup.step5_dsa_warmup import step5_dsa_warmup
 
@@ -337,6 +407,12 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
         _warmup_ll_bf16_router_gemm(worker.get_model())
 
     _warmup_gemm_rs_ar()
+
+    if (
+        worker.vllm_config.kernel_config.enable_cutedsl_linear_tactic_warmup
+        and current_platform.is_cuda()
+    ):
+        _warmup_cute_dsl_linear_tactics(worker)
 
     if worker.vllm_config.kernel_config.enable_cutedsl_warmup:
         # TODO(roberto): Remove after registered CuTeDSL warmups are migrated

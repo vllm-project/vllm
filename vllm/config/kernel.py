@@ -457,6 +457,24 @@ class KernelConfig:
     Requires eager execution; CPU count polling cannot be CUDA graph captured.
     """
 
+    serving_shape_warmup: bool = False
+    """If True (Model Runner V2, CUDA-alike platforms, with `enable_jit_warmup`),
+    also run serving-shape steps at startup, after the kernel warmup steps and
+    before CUDA graph capture: full-budget mixed steps (spec-decode rows, a
+    long prompt chunk, a continuation chunk over a long context, a cache hit
+    with few new tokens, per-request sampling mixes, DP-rank-dependent shapes)
+    and a ladder of small mixed steps over every token-count octave up to
+    `max_num_batched_tokens`. Kernels such steps launch (and that the kernel
+    warmup steps do not) otherwise compile inside the serving loop. Adds
+    startup time; KV blocks it writes are re-zeroed."""
+
+    enable_cutedsl_linear_tactic_warmup: bool = False
+    """If True, compile at startup every FlashInfer CuTe-DSL NVFP4 / MXFP8
+    linear-GEMM tactic the served row counts (1 to `max_num_batched_tokens`)
+    can select, once per (K, N) shape. FlashInfer picks those tactics per call
+    by heuristic and compiles them lazily, which otherwise stalls the first
+    steps that reach each row-count class. Adds startup time."""
+
     monokernel: bool = False
     """If True, run decode steps on the model's specialized decode (RFC #60904),
     e.g. a persistent kernel covering most or all of a decoder layer. Equivalent
@@ -750,6 +768,8 @@ class KernelConfig:
             "enable_rocm_segmented_attn_autotune",
             "enable_rocm_aiter_gemm_warmup",
             "flashinfer_sparse_mla_cubin_warmup",
+            "serving_shape_warmup",
+            "enable_cutedsl_linear_tactic_warmup",
         }
         if self.linear_backend_per_quant is None:
             ignored_factors.add("linear_backend_per_quant")

@@ -139,6 +139,9 @@ def _patch_jit_modules(fake_knobs, *, cute_compile=_fake_cute_compile):
                 **_fake_cute_import_modules(cute_compile),
                 **_fake_flydsl_import_modules(),
                 **_fake_tilelang_import_modules(),
+                # The FlashInfer hook has its own tests (test_timing.py).
+                "flashinfer.jit.core": None,
+                "flashinfer.jit.cubin_loader": None,
             },
         ),
         mock.patch.object(jit_monitor, "HAS_TRITON", True),

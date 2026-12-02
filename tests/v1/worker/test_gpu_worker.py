@@ -145,6 +145,7 @@ def _loading_worker(monkeypatch, load_model, release_weight_page_cache=False):
             ),
             weight_transfer_config=None,
         ),
+        observability_config=SimpleNamespace(jit_monitor_verbose=False),
         model_runner=SimpleNamespace(
             load_model=load_model, intermediate_tensors=None, pp_handler=None
         ),
@@ -760,7 +761,9 @@ def test_every_pp_rank_runs_a_forward_before_the_sync_check(
     worker = SimpleNamespace(
         vllm_config=SimpleNamespace(
             compilation_config=compilation_config,
-            kernel_config=SimpleNamespace(enable_jit_warmup=False),
+            kernel_config=SimpleNamespace(
+                enable_jit_warmup=False, serving_shape_warmup=False
+            ),
         ),
         cache_config=SimpleNamespace(
             enable_extensible_kv_cache=False, kv_cache_memory_bytes=None

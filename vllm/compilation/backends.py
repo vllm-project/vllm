@@ -257,6 +257,15 @@ class CompilerManager:
             compilation_start_time = time.perf_counter()
 
         compilation_counter.num_backend_compilations += 1
+        if graph_index == 0:
+            from vllm.utils import jit_monitor
+
+            # A graph compiled (or loaded from the cache) after warmup stalls
+            # the serving step that hit it (reported by a verbose JIT monitor
+            # and by the serving-shape warmup verification).
+            jit_monitor.report_compile(
+                "torch.compile", f"graph for compile range {compile_range}"
+            )
 
         compiled_graph = None
         handle = None
@@ -275,6 +284,7 @@ class CompilerManager:
                     str(compile_range),
                     elapsed,
                 )
+                _report_compile_time(compile_range, elapsed)
             return compiled_graph
 
         # no compiler cached the graph, or the cache is disabled,
@@ -381,8 +391,18 @@ class CompilerManager:
                 str(compile_range),
                 elapsed,
             )
+            _report_compile_time(compile_range, elapsed)
 
         return compiled_graph
+
+
+def _report_compile_time(compile_range: Range, seconds: float) -> None:
+    """Duration of the graph(s) `report_compile` counted for this range."""
+    from vllm.utils import jit_monitor
+
+    jit_monitor.report_compile_time(
+        "torch.compile", f"graph for compile range {compile_range}", seconds
+    )
 
 
 class StopCompiling(BaseException):
