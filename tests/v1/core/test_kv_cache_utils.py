@@ -2392,7 +2392,10 @@ def test_mamba_group_requires_block_zeroing():
         kv_cache_groups=[new_kv_cache_group(["mamba"], mamba)],
     )
     config = kv_cache_planning._combine_kv_cache_configs(
-        get_kv_cache_config_builder(vllm_config), vllm_config, [stage]
+        get_kv_cache_config_builder(vllm_config),
+        vllm_config,
+        stage.kv_cache_groups,
+        [stage],
     )
 
     assert config.needs_kv_cache_zeroing

@@ -1303,42 +1303,36 @@ def _project_kv_cache_groups_to_worker(
 def _combine_kv_cache_configs(
     builder: KVCacheConfigBuilder,
     vllm_config: VllmConfig,
+    global_kv_cache_groups: list[KVCacheGroup],
     kv_cache_configs: list[KVCacheConfig],
 ) -> KVCacheConfig:
-    """The scheduler's configuration of the whole model, combined from the
-    workers' configurations. The workers of a pipeline stage hold the same
-    layers, and the stages come in PP rank order, as the workers do."""
+    """The scheduler's configuration of the whole model: its groups, and the
+    tensors of each pipeline stage from the workers' configurations. The
+    workers of a stage hold the same layers, and the stages come in PP rank
+    order, as the workers do."""
     counts = {(c.num_blocks, c.hisparse_host_num_blocks) for c in kv_cache_configs}
     assert len(counts) == 1, counts
     stages: dict[frozenset[str], KVCacheConfig] = {}
     for config in kv_cache_configs:
-        layers = (
+        layers = frozenset(
             name for group in config.kv_cache_groups for name in group.layer_names
         )
-        stages.setdefault(frozenset(layers), config)
-    stage_configs = list(stages.values())
-    groups = [
-        replace(
-            group,
-            kv_cache_specs={
-                name: spec
-                for config in stage_configs
-                for name, spec in config.kv_cache_groups[i].kv_cache_specs.items()
-            },
-        )
-        for i, group in enumerate(stage_configs[0].kv_cache_groups)
-    ]
+        # Workers receive these groups projected onto their stage (`for_stage`).
+        assert config.kv_cache_groups == [
+            group.for_layers(layers) for group in global_kv_cache_groups
+        ]
+        stages.setdefault(layers, config)
     parallel_config = vllm_config.parallel_config
     return replace(
-        stage_configs[0],
+        kv_cache_configs[0],
         kv_cache_tensors=[],
-        kv_cache_groups=groups,
+        kv_cache_groups=list(global_kv_cache_groups),
         kv_tp_replicas=kv_cache_groups_tp_replicas(
-            groups,
+            global_kv_cache_groups,
             parallel_config.tensor_parallel_size,
             parallel_config.decode_context_parallel_size,
         ),
-        global_kv_cache_groups=tuple(groups),
+        global_kv_cache_groups=tuple(global_kv_cache_groups),
         pipeline_stages=tuple(
             KVCacheStage(
                 bytes_per_block=_pool_bytes_per_block_from_builder(
@@ -1352,7 +1346,7 @@ def _combine_kv_cache_configs(
         # Every worker receives the scheduler's new_block_ids_to_zero.
         needs_kv_cache_zeroing=any(
             config.has_mamba_layers or config.has_mixed_precision_kv_cache
-            for config in stage_configs
+            for config in stages.values()
         ),
     )
 
@@ -1489,7 +1483,9 @@ def get_scheduler_kv_cache_config(
             min_num_blocks,
         )
 
-    return _combine_kv_cache_configs(builder, vllm_config, kv_cache_configs)
+    return _combine_kv_cache_configs(
+        builder, vllm_config, global_kv_cache_groups, kv_cache_configs
+    )
 
 
 def resolve_mamba_block_size(
