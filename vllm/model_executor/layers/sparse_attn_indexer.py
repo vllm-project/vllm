@@ -837,8 +837,15 @@ def sparse_attn_indexer(
     # top-k kernels scatter valid indices into it. On the fused deepseek_v32
     # nvidia path, _fused_norm_rope_kernel already cleared the same
     # [:num_tokens, :topk] region earlier in this forward, so skip the redundant
-    # fill.
-    if not skip_topk_buffer_clear:
+    # fill. Neither does a decode-only step into a topk_tokens-wide buffer: the
+    # decode top-k writes each row in full, -1 past a short row
+    # (SparseIndexerTopk.forward and the DCP merge both overwrite every column).
+    decode_fills_all = (
+        not has_prefill
+        and num_decode_tokens == hidden_states.shape[0]
+        and topk_indices_buffer.shape[1] == topk_tokens
+    )
+    if not (skip_topk_buffer_clear or decode_fills_all):
         topk_indices_buffer[: hidden_states.shape[0]] = -1
     if has_prefill:
         prefill_metadata = attn_metadata_narrowed.prefill
