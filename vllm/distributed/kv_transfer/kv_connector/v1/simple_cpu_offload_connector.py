@@ -28,6 +28,8 @@ from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.simple_kv_offload.host_buffer import parse_hugepage_size
 from vllm.v1.simple_kv_offload.manager import (
     BoundaryStoreStats,
+    EvictDiagConfig,
+    LazyOffloadOrdering,
     SimpleCPUOffloadScheduler,
 )
 from vllm.v1.simple_kv_offload.metadata import (
@@ -206,6 +208,8 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
                 disk_capacity_bytes=disk_capacity_bytes if disk_mode else 0,
                 use_page_cache=use_page_cache if disk_mode else False,
                 num_cpu_blocks=num_cpu_blocks,
+                lazy_ordering=LazyOffloadOrdering.from_extra_config(extra_config),
+                evict_diag=EvictDiagConfig.from_extra_config(extra_config),
             )
         elif role == KVConnectorRole.WORKER:
             self.worker_handler = SimpleCPUOffloadWorker(
@@ -226,6 +230,8 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
     def shutdown(self) -> None:
         if self.worker_handler is not None:
             self.worker_handler.shutdown()
+        if self.scheduler_manager is not None:
+            self.scheduler_manager.shutdown()
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]) -> None:
         if self.worker_handler is not None:
