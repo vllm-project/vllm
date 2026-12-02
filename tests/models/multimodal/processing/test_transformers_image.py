@@ -309,6 +309,12 @@ def test_spliced_prompt_matches_hf_expansion(model_id, prompt):
             [(640, 480)],
             {"target_sizes": [(3, 2)]},
         ),
+        # ERNIE 4.5 VL MoE's per-prompt token types belong to no image
+        (
+            "hf-internal-testing/tiny-processor-ernie4_5_vl_moe",
+            [(640, 480), (64, 64)],
+            {"pixel_values": [(192, 48), (196, 48)]},
+        ),
     ],
 )
 def test_per_image_rows_stay_with_their_image(model_id, image_sizes, shapes):
