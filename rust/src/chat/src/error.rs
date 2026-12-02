@@ -77,6 +77,17 @@ pub enum Error {
     MmLimitExceeded { modality: String, limit: usize },
     #[error("invalid inline multimodal features: {message}")]
     InvalidPreprocessedMultimodal { message: String },
+    /// The prompt has no placeholder left for some media items: the request's
+    /// token IDs or chat template leave it out, or the media sits where the
+    /// template renders none. Python's `PromptUpdateMismatchError`.
+    #[error(
+        "placeholder token `{placeholder}` was not found in tokenized prompt for {remaining} remaining `{modality}` item(s)"
+    )]
+    MissingMultimodalPlaceholder {
+        placeholder: String,
+        remaining: usize,
+        modality: llm_multimodal::Modality,
+    },
     #[error(
         "failed to prepare media after the last preprocessed feature range, ending at offset {offset}"
     )]
@@ -190,8 +201,31 @@ pub enum Error {
 pub type Result<T> = std::result::Result<T, Error>;
 
 impl Error {
+    /// Whether this is a media URL the request named that could not be
+    /// fetched: a malformed URL, a host that cannot be resolved or reached,
+    /// that answered an error status or ran out of the fetch budget, or a
+    /// download over the size cap. Answered as 422, as in Python; a fetch
+    /// that failed on this side stays a server error.
+    pub fn is_unfetchable_media(&self) -> bool {
+        use llm_multimodal::{MediaConnectorError, MediaErrorCode, MediaFault, MultiModalError};
+
+        match self {
+            Self::Media(MultiModalError::Media(error)) => match error {
+                MediaConnectorError::InvalidUrl(_)
+                | MediaConnectorError::PayloadTooLarge { .. } => true,
+                _ => {
+                    error.code() == MediaErrorCode::FetchFailed
+                        && error.fault() != MediaFault::Internal
+                }
+            },
+            Self::MediaAfterPreprocessed { source, .. } => source.is_unfetchable_media(),
+            _ => false,
+        }
+    }
+
     /// Classify this error as a client request-validation failure (with its
-    /// canonical OpenAI `param`, if any) or an internal server failure.
+    /// canonical OpenAI `param`, if any), a request that cannot be taken now,
+    /// or an internal server failure.
     pub fn kind(&self) -> ErrorKind {
         match self {
             Self::Text(error) => error.kind(),
@@ -227,6 +261,7 @@ impl Error {
             | Self::UnsupportedModality { .. }
             | Self::RustFrontendUnsupportedModality { .. }
             | Self::MmLimitExceeded { .. }
+            | Self::MissingMultimodalPlaceholder { .. }
             | Self::InvalidPreprocessedMultimodal { .. }
             | Self::Tokenizer(vllm_tokenizer::TokenizerError::Unavailable) => {
                 ErrorKind::invalid_request()
@@ -258,12 +293,6 @@ impl Error {
                 ErrorKind::Internal
             }
         }
-    }
-
-    /// Whether the request could not be taken now, so retrying later may
-    /// succeed.
-    pub fn is_unavailable(&self) -> bool {
-        matches!(self, Self::Text(error) if error.is_unavailable())
     }
 }
 
