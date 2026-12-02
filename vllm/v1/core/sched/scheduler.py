@@ -47,6 +47,7 @@ from vllm.v1.core.encoder_cache_manager import (
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
+from vllm.v1.core.sched.align_skip import MambaAlignSkip
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
 from vllm.v1.core.sched.output import (
     CachedRequestData,
@@ -448,6 +449,11 @@ class Scheduler(SchedulerInterface):
         self.needs_kv_cache_zeroing = kv_cache_config.needs_kv_cache_zeroing
         self.need_mamba_block_aligned_split = (
             self.has_mamba_layers and self.cache_config.enable_prefix_caching
+        )
+        self.mamba_align_skip = (
+            MambaAlignSkip.maybe_create()
+            if self.need_mamba_block_aligned_split
+            else None
         )
         self.pp_microbatch_cap = PPMicrobatchCap.create(
             self, self.parallel_config.pipeline_parallel_size
@@ -1077,6 +1083,8 @@ class Scheduler(SchedulerInterface):
             step_skipped_waiting: deque[Request] = deque()
             step_skipped_kv_holding: deque[Request] = deque()
             step_skipped_async_kv: deque[Request] = deque()
+            if self.mamba_align_skip is not None:
+                self.mamba_align_skip.begin_scan()
             # Async loads started this step: newer than any block-holder.
             step_started_kv_loads: list[Request] = []
 
@@ -1429,6 +1437,14 @@ class Scheduler(SchedulerInterface):
                             num_external_computed_tokens,
                         )
                         if num_new_tokens == 0:
+                            if (
+                                self.mamba_align_skip is not None
+                                and self.mamba_align_skip.should_skip(request_id)
+                            ):
+                                # Not even one Mamba block of budget is left for
+                                # this request; let a later one use it.
+                                skip_request(request_queue)
+                                continue
                             break
                         if (
                             pad_spec_decode
@@ -1655,6 +1671,8 @@ class Scheduler(SchedulerInterface):
                 input_budget -= num_new_tokens + draft_slots
                 request.status = RequestStatus.RUNNING
                 request.num_computed_tokens = num_computed_tokens
+                if self.mamba_align_skip is not None:
+                    self.mamba_align_skip.on_admit(request_id)
                 self._set_kv_fetch_stage(request, None)
                 drafts_needed = drafts_needed or not self._drafts_unused(
                     request, num_computed_tokens, num_new_tokens

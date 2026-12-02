@@ -358,6 +358,7 @@ if TYPE_CHECKING:
     VLLM_NIC_SELECTION_VARS: str = ""
     VLLM_ENABLE_HPC_OPS: bool = False
     VLLM_REQUEST_BODY_LOG_LEVEL: str = "DEBUG"
+    VLLM_MAMBA_ALIGN_SKIP: bool = False
     VLLM_TEST_FORCE_LOAD_FORMAT: str = "dummy"
     VLLM_MOE_ROUTING_SIMULATION_STRATEGY: str = ""
     VLLM_PROCESS_NAME_PREFIX: str = "VLLM"
@@ -2460,6 +2461,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_REQUEST_BODY_LOG_LEVEL": lambda: os.getenv(
         "VLLM_REQUEST_BODY_LOG_LEVEL", "DEBUG"
     ).upper(),
+    # Hybrid Mamba models with prefix caching: when the leftover token budget is
+    # smaller than one Mamba block, set the head waiting request aside and keep
+    # scanning the waiting queue instead of ending the scan.
+    "VLLM_MAMBA_ALIGN_SKIP": lambda: bool(int(os.getenv("VLLM_MAMBA_ALIGN_SKIP", "0"))),
 }
 
 
