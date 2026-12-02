@@ -81,7 +81,6 @@ from vllm.v1.attention.backend import (
 from vllm.v1.attention.backends.utils import (
     fill_mm_prefix_query_ranges,
     get_dcp_local_seq_lens,
-    get_dense_kv_cache_views,
     get_flashinfer_dense_kv_views,
     get_flashinfer_kv_cache_layouts,
     get_flashinfer_layout_string,
@@ -677,8 +676,15 @@ class FlashInferBackend(AttentionBackend):
     ) -> tuple[torch.Tensor, ...] | None:
         if not isinstance(spec, AttentionSpec):
             return None
-        if spec.kv_quant_mode == KVQuantMode.NONE and spec.dtype == torch.bfloat16:
-            return get_dense_kv_cache_views(kv_cache, spec)
+        if spec.kv_quant_mode == KVQuantMode.FP8_PER_TENSOR or (
+            spec.kv_quant_mode == KVQuantMode.NONE and spec.dtype == torch.bfloat16
+        ):
+            # The writer takes storage-dtype views. Forward interprets packed FP8
+            # bytes as E4M3 or E5M2 according to the layer's cache dtype.
+            key, value = kv_cache.transpose(1, 2).split(
+                (spec.head_size, spec.head_size_v), dim=-1
+            )
+            return kv_cache, key, value
         if not spec.kv_quant_mode.is_nvfp4:
             return None
         # The native cache writer addresses full packed head slots. FA2 append
@@ -3302,8 +3308,12 @@ class FlashInferImpl(AttentionImpl):
                     kv_layout=kv_layout,
                 )
                 return
-            if isinstance(kv_cache, tuple) and kv_cache[0].dtype == torch.bfloat16:
-                _, k_cache, v_cache = kv_cache
+            if isinstance(kv_cache, tuple) and not self.is_kvcache_nvfp4:
+                packed, k_cache, v_cache = kv_cache
+                if k_cache.dtype != packed.dtype:
+                    # Composite attention binds FP8-typed views for the Triton reader.
+                    k_cache = k_cache.view(packed.dtype)
+                    v_cache = v_cache.view(packed.dtype)
             else:
                 packed = kv_cache[0] if isinstance(kv_cache, tuple) else kv_cache
                 if self.is_kvcache_nvfp4:

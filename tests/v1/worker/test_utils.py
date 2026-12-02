@@ -1613,6 +1613,7 @@ def test_gdn_runtime_states_alias_planned_pages(layout, runner, num_blocks):
     [
         ("FLASH_ATTN", 64, 64, False),
         ("FLASHINFER", 64, 64, False),
+        ("FLASHINFER", 64, 64, True),
         ("TRITON_ATTN", 64, 64, False),
         ("TRITON_ATTN", 64, 64, True),
         ("TRITON_FLASH_ATTN", 256, 256, True),
@@ -1661,7 +1662,11 @@ def test_bound_packed_and_kv_views(
     assert isinstance(layer.kv_cache, tuple)
     packed, k, v = layer.kv_cache
     assert packed is page
-    typed_page = page.view(current_platform.fp8_dtype()) if fp8 else page
+    typed_page = (
+        page.view(current_platform.fp8_dtype())
+        if fp8 and backend_name != "FLASHINFER"
+        else page
+    )
     expected_k, expected_v = typed_page.transpose(1, 2).split(
         (k_width, v_width), dim=-1
     )
