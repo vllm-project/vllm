@@ -250,8 +250,6 @@ steps:
       depends_on:
       - image-build-amd
       working_dir: /vllm-workspace/
-      # csrc/ runs this step only through the csrc/ paths listed below: the files
-      # of the ops it calls (ROCm kernel record) and the headers they include.
       amd_run_all_exclude_patterns:
       - csrc/
       source_file_dependencies:
@@ -349,8 +347,6 @@ steps:
       working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
-      # csrc/ runs this step only through the csrc/ paths listed below: the files
-      # of the ops it calls (ROCm kernel record) and the headers they include.
       amd_run_all_exclude_patterns:
       - csrc/
       source_file_dependencies:
