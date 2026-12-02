@@ -8,6 +8,7 @@ import torch
 
 from tests.utils import ensure_current_vllm_config, multi_gpu_test
 from vllm import _custom_ops as ops
+from vllm import envs
 from vllm.distributed import (
     init_distributed_environment,
     initialize_model_parallel,
@@ -149,6 +150,8 @@ def use_fused_moe_lora_kernel(
     add_inputs=True,
     shrink_split_k=1,
     expert_map=None,
+    mul_routed_weight=False,
+    row_map=None,
 ):
     max_num_tokens_padded = topk_ids.numel() + num_experts * (block_size - 1)
     max_num_tokens_padded = round_up(max_num_tokens_padded, block_size)
@@ -190,7 +193,6 @@ def use_fused_moe_lora_kernel(
         "SPLIT_K": 1,
     }
 
-    mul_routed_weight = False
     expert_ids = expert_ids.view(max_loras, -1)
     sorted_token_ids = sorted_token_ids.view(max_loras, -1)
 
@@ -232,6 +234,7 @@ def use_fused_moe_lora_kernel(
         fully_sharded=fully_sharded,
         offset=offset,
         add_inputs=add_inputs,
+        row_map=row_map,
     )
 
 
@@ -265,6 +268,77 @@ DEVICE_TYPE = current_platform.device_type
 DTYPES = [torch.float16, torch.bfloat16]
 DEVICES = [f"{DEVICE_TYPE}:{0}"]
 SEED = [42]
+
+
+@pytest.mark.parametrize(
+    "naive,top_k_num,max_lora_rank", [(False, 2, 16), (True, 1, 8)]
+)
+@pytest.mark.parametrize("mul_routed_weight", [False, True])
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("device", DEVICES)
+def test_fused_moe_lora_batch_invariant_residual(
+    monkeypatch, naive, top_k_num, max_lora_rank, mul_routed_weight, dtype, device
+):
+    """Appending a token must not change existing rows across the fused threshold."""
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+    torch.set_default_device(device)
+    set_random_seed(0)
+
+    num_tokens = FUSED_MOE_LORA_TWO_KERNEL_MAX_TOKENS + 1
+    num_experts, max_loras, N, K = 4, 2, 256, 512
+    num_slices = 1 if mul_routed_weight else 2
+    input_rows_per_token = top_k_num if mul_routed_weight else 1
+    token_ids = torch.arange(num_tokens, dtype=torch.int32)
+    topk_ids = torch.stack(
+        [(token_ids + i) % num_experts for i in range(top_k_num)], dim=1
+    )
+    topk_weights = torch.full((num_tokens, top_k_num), 1 / top_k_num)
+    token_lora_mapping = token_ids % max_loras
+    lora_ids = torch.tensor([0, 1, -1], dtype=torch.int32)
+    lora_a = [
+        torch.randn((max_loras, num_experts, max_lora_rank, K), dtype=dtype) * 0.1
+        for _ in range(num_slices)
+    ]
+    lora_b = [
+        torch.randn(
+            (max_loras, num_experts, N // num_slices, max_lora_rank), dtype=dtype
+        )
+        * 0.1
+        for _ in range(num_slices)
+    ]
+    hidden_states = (
+        torch.randn((num_tokens * input_rows_per_token, K), dtype=dtype) * 0.1
+    )
+    residual = torch.randn((num_tokens, top_k_num, N), dtype=dtype) * 0.1
+
+    outputs = []
+    for batch in (num_tokens - 1, num_tokens):
+        output = residual[:batch].clone()
+        args = (
+            topk_ids[:batch],
+            topk_weights[:batch],
+            token_lora_mapping[:batch],
+            max_lora_rank,
+            top_k_num,
+            lora_ids,
+            lora_a,
+            lora_b,
+            hidden_states[: batch * input_rows_per_token],
+            output,
+            max_loras,
+        )
+        if naive:
+            use_fused_moe_lora_kernel_naive(
+                *args, 64, mul_routed_weight=mul_routed_weight
+            )
+        else:
+            use_fused_moe_lora_kernel(
+                *args, num_experts, 64, mul_routed_weight=mul_routed_weight
+            )
+        outputs.append(output)
+
+    torch.testing.assert_close(outputs[0], outputs[1][:-1], atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("num_tokens", [100])
@@ -476,6 +550,8 @@ def use_fused_moe_lora_kernel_naive(
     offset=0,
     add_inputs=True,
     shrink_split_k=1,
+    mul_routed_weight=False,
+    row_map=None,
 ):
     """Test helper for naive_block_assignment path.
     Skips moe_lora_align_block_size and uses flattened topk_ids as expert_ids.
@@ -489,8 +565,6 @@ def use_fused_moe_lora_kernel_naive(
         "NUM_STAGES": 3,
         "SPLIT_K": 1,
     }
-
-    mul_routed_weight = False
 
     # In naive mode:
     # - expert_ids = topk_ids.view(-1), shape: (num_tokens * top_k,)
@@ -540,6 +614,7 @@ def use_fused_moe_lora_kernel_naive(
         fully_sharded=fully_sharded,
         offset=offset,
         add_inputs=add_inputs,
+        row_map=row_map,
     )
 
 
@@ -653,6 +728,87 @@ def test_fused_moe_lora_kernel_naive_block_assignment(
     )
 
     torch.testing.assert_close(output, output_ref, atol=1e-2, rtol=1e-2)
+
+
+# (num_tokens, top_k_num, max_lora_rank, naive) cover the two-kernel path,
+# the one-shot kernel, and the small-batch kernel.
+@pytest.mark.parametrize(
+    "num_tokens,top_k_num,max_lora_rank,naive",
+    [(8, 4, 16, False), (8, 4, 16, True), (100, 4, 16, False), (80, 1, 8, True)],
+)
+@pytest.mark.parametrize("mul_routed_weight", [False, True])
+@pytest.mark.parametrize("device", DEVICES)
+def test_fused_moe_lora_kernel_row_map(
+    num_tokens, top_k_num, max_lora_rank, naive, mul_routed_weight, device
+):
+    """With `row_map`, every (token, topk) pair must read its per-pair input
+    from and accumulate into row `row_map[pair]` exactly as the unmapped call
+    does at row `pair`; pairs mapped to -1 must leave the output untouched."""
+    torch.set_default_device(device)
+    set_random_seed(0)
+    num_experts, max_loras, N, K, num_slices = 64, 4, 512, 256, 2
+    dtype = torch.bfloat16
+    num_pairs = num_tokens * top_k_num
+    topk_ids, topk_weights, token_lora_mapping, lora_ids = sample_data(
+        num_tokens, min(num_tokens, 4), max_loras, num_experts, top_k_num
+    )
+    lora_a = [
+        torch.rand((max_loras, num_experts, max_lora_rank, K), dtype=dtype) - 0.5
+        for _ in range(num_slices)
+    ]
+    lora_b = [
+        torch.rand(
+            (max_loras, num_experts, N // num_slices, max_lora_rank), dtype=dtype
+        )
+        - 0.5
+        for _ in range(num_slices)
+    ]
+    row_map = torch.randperm(num_pairs).to(torch.int32)
+    invalid = torch.randperm(num_pairs)[: num_pairs // 4]
+    row_map[invalid] = -1
+    valid = row_map >= 0
+
+    x_rows = num_pairs if mul_routed_weight else num_tokens
+    x = torch.rand((x_rows, K), dtype=dtype) - 0.5
+    out = torch.rand((num_pairs, N), dtype=dtype)
+    grouped_x = x.clone()
+    grouped_out = out.clone()
+    if mul_routed_weight:
+        grouped_x[row_map[valid].long()] = x[valid]
+    grouped_out[row_map[valid].long()] = out[valid]
+    expected = grouped_out.clone()
+
+    def run(hidden_states, output, rmap):
+        args = (
+            topk_ids,
+            topk_weights,
+            token_lora_mapping,
+            max_lora_rank,
+            top_k_num,
+            lora_ids,
+            lora_a,
+            lora_b,
+            hidden_states,
+            output.view(num_tokens, top_k_num, N),
+            max_loras,
+        )
+        if naive:
+            use_fused_moe_lora_kernel_naive(
+                *args, 16, mul_routed_weight=mul_routed_weight, row_map=rmap
+            )
+        else:
+            use_fused_moe_lora_kernel(
+                *args,
+                num_experts,
+                16,
+                mul_routed_weight=mul_routed_weight,
+                row_map=rmap,
+            )
+
+    run(x, out, None)
+    run(grouped_x, grouped_out, row_map)
+    expected[row_map[valid].long()] = out[valid]
+    torch.testing.assert_close(grouped_out, expected, atol=0, rtol=0)
 
 
 @multi_gpu_test(num_gpus=2)
