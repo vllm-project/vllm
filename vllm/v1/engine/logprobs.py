@@ -16,8 +16,10 @@ from vllm.logprobs import (
     create_sample_logprobs,
 )
 from vllm.tokenizers.detokenizer_utils import (
+    INITIAL_INCREMENTAL_DETOKENIZATION_OFFSET,
     TokenizerLike,
     convert_ids_list_to_tokens,
+    get_leading_space_marker,
 )
 from vllm.v1.engine import EngineCoreOutput, EngineCoreRequest
 from vllm.v1.outputs import LogprobsLists, LogprobsTensors
@@ -43,6 +45,11 @@ class LogprobsProcessor:
     prompt_token_id_logprobs: np.ndarray | None = None
     # False keeps sample logprobs without decoded token strings.
     detokenize_sample_logprobs: bool = True
+    # The ids before the output text starts, all decoding to no text, or None
+    # once it has started. decode() drops the leading space of the token that
+    # starts the text, so that token's restored space is not in the text.
+    text_start_ids: list[int] | None = None
+    skip_special_tokens: bool = True
 
     @classmethod
     def from_new_request(
@@ -60,6 +67,17 @@ class LogprobsProcessor:
             # Positions up to prompt_logprob_start are not scored.
             for _ in range(sampling_params.prompt_logprob_start or 0):
                 prompt_logprobs.append(None)
+        text_start_ids = None
+        skip = sampling_params.skip_special_tokens
+        if (
+            num_logprobs is not None
+            and sampling_params._detokenize_logprobs
+            and tokenizer is not None
+            and get_leading_space_marker(tokenizer) is not None
+        ):
+            text_start_ids = cls._prompt_ids_without_text(
+                tokenizer, request.prompt_token_ids, skip
+            )
         return cls(
             tokenizer=tokenizer,
             cumulative_logprob=(None if num_logprobs is None else 0.0),
@@ -72,7 +90,28 @@ class LogprobsProcessor:
             num_prompt_logprobs=num_prompt_logprobs,
             num_logprobs=num_logprobs,
             detokenize_sample_logprobs=sampling_params._detokenize_logprobs,
+            text_start_ids=text_start_ids,
+            skip_special_tokens=skip,
         )
+
+    @staticmethod
+    def _prompt_ids_without_text(
+        tokenizer: TokenizerLike,
+        prompt_token_ids: list[int] | None,
+        skip_special_tokens: bool,
+    ) -> list[int] | None:
+        """The prompt's ids if they decode to no text, so that the output text
+        starts at the first sampled token, else None."""
+        # Prompt embeds have no ids, and their output text starts from scratch.
+        ids = [] if prompt_token_ids is None else prompt_token_ids
+        # The last few ids settle almost every prompt. Lone "▁" ids decode to
+        # no text alone but to spaces together, so the whole prompt decides.
+        if any(
+            tokenizer.decode([token_id], skip_special_tokens=skip_special_tokens)
+            for token_id in reversed(ids[-INITIAL_INCREMENTAL_DETOKENIZATION_OFFSET:])
+        ) or tokenizer.decode(ids, skip_special_tokens=skip_special_tokens):
+            return None
+        return list(ids)
 
     def _update_sample_logprobs(self, logprobs_lists: LogprobsLists) -> None:
         """Update with sample logprobs from EngineCore.
@@ -185,7 +224,36 @@ class LogprobsProcessor:
                 tokens=token_ids[row].tolist(),
                 context_token_ids=context,
             )
+        if self.text_start_ids is not None and logprobs_source is self.logprobs:
+            self._decode_text_start(token_ids, decoded)
         return decoded
+
+    def _decode_text_start(self, token_ids: np.ndarray, decoded: list[str]) -> None:
+        """Replace each sampled token's string with the text it adds, until the
+        output text starts. Every slot of the row that holds the sampled id
+        changes, because the top-k can repeat it."""
+        assert self.tokenizer is not None and self.text_start_ids is not None
+        width = token_ids.shape[1]
+        for row, row_ids in enumerate(token_ids.tolist()):
+            sampled = row_ids[0]
+            text = self.tokenizer.decode(
+                self.text_start_ids + [sampled],
+                skip_special_tokens=self.skip_special_tokens,
+            )
+            if not text and not decoded[row * width].isspace():
+                # A skipped special token adds no text and keeps its spelling.
+                # decode() drops it, so it is not kept as context either.
+                continue
+            # A byte-fallback piece was already corrected from its context.
+            if not text.endswith("�"):
+                for col, token_id in enumerate(row_ids):
+                    if token_id == sampled:
+                        decoded[row * width + col] = text
+            if text:
+                self.text_start_ids = None
+                return
+            # A lone "▁" adds no text either: decode() strips its space here.
+            self.text_start_ids.append(sampled)
 
     def pop_prompt_logprobs(self) -> PromptLogprobs | None:
         """Pop and return all request prompt logprobs.
