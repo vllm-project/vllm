@@ -19,6 +19,9 @@ _TOPK_WORKSPACE_BYTES = 1024 * 1024
 # row by row. Up to max rows this beats the tiled kernel; measured with the
 # 168-page decode table on MI300X and MI325X (CDNA3) and MI355X (CDNA4).
 _ROWS_KERNEL_PROFILES = {3: (32, 32, 4), 4: (128, 128, 2)}
+# The length-aware decode top-k takes at most this many rows; past that its
+# radix path loses to the prefill kernel on wide rows.
+_DECODE_TOPK_MAX_ROWS = 384
 
 
 @triton.jit
@@ -1013,11 +1016,11 @@ def qsa_select_paged_tokens(
     blocks_buffer = torch.empty(
         (chunk_rows, block_topk), dtype=torch.int32, device=q.device
     )
-    # The length-aware decode top-k takes at most 384 rows; past that its radix
-    # path loses to the prefill kernel on wide rows.
     row_starts = (
         torch.zeros(chunk_rows, dtype=torch.int32, device=q.device)
-        if get_cdna_version() in (3, 4) and chunk_rows > 384 and columns >= 12288
+        if get_cdna_version() in (3, 4)
+        and chunk_rows > _DECODE_TOPK_MAX_ROWS
+        and columns >= 12288
         else None
     )
     topk_workspace = torch.empty(
@@ -1063,7 +1066,7 @@ def qsa_select_paged_tokens(
                 block_topk,
                 columns,
             )
-        elif row_starts is not None and blocks.shape[0] > 384:
+        elif row_starts is not None and blocks.shape[0] > _DECODE_TOPK_MAX_ROWS:
             ops.top_k_per_row_prefill(
                 logits,
                 row_starts[: blocks.shape[0]],
