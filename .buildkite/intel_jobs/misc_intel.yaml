@@ -561,3 +561,28 @@ steps:
       'export VLLM_WORKER_MULTIPROC_METHOD=spawn &&
       export MODEL=Qwen/Qwen3-VL-4B-Instruct &&
       pytest -v -s tests/v1/ec_connector/integration/test_filesystem_tiering.py'
+
+- label: ":intel: (BMG) KVCR Tier"
+  key: kvcr-tier-xpu
+  timeout_in_minutes: 20
+  num_devices: 1
+  device: intel_gpu
+  agent_tags:
+    label: production
+    gpu: 1+
+    mem: 16+
+  no_plugin: true
+  working_dir: "."
+  env:
+    REGISTRY: "public.ecr.aws/q9t5s3a7"
+    REPO: "vllm-ci-test-repo"
+    VLLM_TEST_DEVICE: "xpu"
+  source_file_dependencies:
+    - vllm/v1/kv_offload/tiering/
+    - tests/v1/kv_offload/tiering/test_kvcr_tier.py
+  commands:
+    - >-
+      bash .buildkite/scripts/hardware_ci/run-intel-test.sh
+      'uv pip install --no-deps kvcr==0.2.0 &&
+      export VLLM_WORKER_MULTIPROC_METHOD=spawn &&
+      pytest -v -s tests/v1/kv_offload/tiering/test_kvcr_tier.py'
