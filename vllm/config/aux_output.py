@@ -15,8 +15,10 @@ class AuxOutputConfig:
     """Capture and return routed-experts auxiliary outputs."""
 
     max_bytes: int | None = Field(default=None, gt=0)
-    """Initial capacity, or `None` to derive it from the KV cache capacity.
-    Grows when every object is referenced."""
+    """Initial capacity for retained routed experts, or `None` to derive it
+    from the KV cache capacity. The store also holds the rows of requests in
+    flight, and grows when every object is referenced. With native CPU KV
+    offloading, the derived capacity is a lower bound."""
 
     @property
     def enabled(self) -> bool:

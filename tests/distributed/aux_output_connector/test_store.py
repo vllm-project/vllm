@@ -35,6 +35,13 @@ from vllm.distributed.aux_output_connector.store import (
 from vllm.distributed.aux_output_connector.worker import (
     AuxOutputWorkerConnector,
 )
+from vllm.distributed.kv_events import (
+    MEDIUM_CPU,
+    MEDIUM_GPU,
+    BlockRemoved,
+    BlockStored,
+)
+from vllm.v1.core.kv_cache_utils import maybe_convert_block_hash
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.worker.gpu import async_utils
@@ -73,6 +80,7 @@ def _kv_cache_manager(
     block_pool = SimpleNamespace(
         get_cached_block=lambda block_hash, _: cached.get(block_hash),
         hash_block_size=_BLOCK_SIZE,
+        kv_event_queue=[],
     )
     manager = SimpleNamespace(
         block_size=hashes_per_block * _BLOCK_SIZE, block_pool=block_pool
@@ -114,6 +122,7 @@ class _SchedulerRequest:
     num_computed_tokens: int = 0
     num_in_flight_tokens: int = 0
     finished: bool = False
+    aux_output_external_hit_limit: int | None = None
     sampling_params: SimpleNamespace = field(
         default_factory=lambda: SimpleNamespace(routed_experts_prompt_start=0)
     )
@@ -2049,25 +2058,50 @@ def _finish_empty_request(connector: AuxOutputSchedulerConnector):
 
 
 @pytest.mark.parametrize(
-    "max_bytes,kv_transfer_config,expected",
-    [(None, None, 6), (None, object(), 12), (400, object(), 5), (1, None, 1)],
-    ids=["kv-cache", "kv-connector", "max-bytes", "max-bytes-floor"],
+    "max_bytes,kv_transfer_config,residency,expected,worker_expected",
+    [
+        (None, None, False, 6, 12),
+        (None, object(), False, 12, 18),
+        (400, object(), False, 5, 11),
+        (1, None, False, 1, 7),
+        (None, object(), True, 19, 19),
+        (400, object(), True, 19, 19),
+        (4000, object(), True, 50, 50),
+    ],
+    ids=[
+        "kv-cache",
+        "kv-connector",
+        "max-bytes",
+        "max-bytes-floor",
+        "cpu-residency",
+        "cpu-residency-small-max-bytes",
+        "cpu-residency-large-max-bytes",
+    ],
 )
 def test_retained_objects_follow_max_bytes(
-    monkeypatch, max_bytes, kv_transfer_config, expected
+    monkeypatch, max_bytes, kv_transfer_config, residency, expected, worker_expected
 ):
+    """The worker's store also has room for one KV cache of rows in flight.
+    With CPU residency, retention covers 2x the GPU blocks plus the CPU tier,
+    and `max_bytes` can only raise it."""
     monkeypatch.setattr(
         connector_module, "resolve_kv_cache_block_sizes", lambda *_: (16, 8)
     )
     monkeypatch.setattr(
         connector_module, "get_routed_experts_bytes_per_token", lambda _: 10
     )
+    monkeypatch.setattr(connector_module, "_cpu_tier_objects", lambda *_: 7)
     vllm_config = SimpleNamespace(
         aux_output_config=SimpleNamespace(max_bytes=max_bytes),
         kv_transfer_config=kv_transfer_config,
+        aux_output_tracks_offload_residency=residency,
     )
     kv_cache_config = SimpleNamespace(num_blocks=3)
     assert retained_objects(vllm_config, kv_cache_config) == (expected, 8)
+    assert retained_objects(vllm_config, kv_cache_config, include_active=True) == (
+        worker_expected,
+        8,
+    )
 
 
 @pytest.mark.parametrize(
@@ -2185,3 +2219,221 @@ def test_worker_retains_kv_cache_blocks_in_the_sending_generation():
     step.metadata.released_block_hashes = PackedBlockHashes(_HASHES[1], 32)
     _begin_step(worker, step)
     assert not store._references
+
+
+def _event(event_type, medium, block_hash):
+    block = maybe_convert_block_hash(block_hash)
+    if event_type is BlockRemoved:
+        return BlockRemoved([block], medium, group_idx=0)
+    return BlockStored(
+        block_hashes=[block],
+        parent_block_hash=None,
+        token_ids=[],
+        block_size=_BLOCK_SIZE,
+        lora_id=None,
+        medium=medium,
+        lora_name=None,
+        group_idx=0,
+    )
+
+
+def _cpu_offload_case(num_blocks: int = 8):
+    """A finished request whose two KV blocks of two hash blocks each are
+    cached on the GPU, and stored in the CPU tier."""
+    cached = {_HASHES[1]: [Mock()], _HASHES[3]: [Mock()]}
+    connector = AuxOutputSchedulerConnector(
+        _kv_cache_manager(cached, 2, num_blocks), 0, cpu_offload=True
+    )
+    request = _SchedulerRequest(
+        "request", list(_HASHES), 17, num_output_tokens=0, num_computed_tokens=16
+    )
+    connector.request_finished(request)
+    assert _kv_cache_metadata(connector) == (_HASHES, [])
+    connector.update_kv_cache_events(
+        [_event(BlockStored, MEDIUM_CPU, h) for h in (_HASHES[1], _HASHES[3])]
+    )
+    return cached, connector, request
+
+
+def _evict_from_gpu(cached, connector):
+    evicted = list(cached)
+    cached.clear()
+    connector.update_kv_cache_events(
+        [_event(BlockRemoved, MEDIUM_GPU, h) for h in evicted]
+    )
+
+
+@pytest.mark.parametrize("release", ["cpu-eviction", "cpu-reset"])
+def test_cpu_tier_keeps_routed_experts_of_gpu_evicted_blocks(release):
+    cached, connector, request = _cpu_offload_case()
+    _evict_from_gpu(cached, connector)
+    assert _kv_cache_metadata(connector) == ([], [])
+    assert connector.max_cache_hit(request) == 16
+
+    if release == "cpu-eviction":
+        connector.update_kv_cache_events(
+            [_event(BlockRemoved, MEDIUM_CPU, h) for h in (_HASHES[1], _HASHES[3])]
+        )
+    else:
+        connector.reset_connector_cache()
+    assert _kv_cache_metadata(connector) == ([], _HASHES)
+    assert connector.max_cache_hit(request) == 0
+
+
+def test_pending_cpu_load_keeps_routed_experts_until_reset():
+    cached, connector, request = _cpu_offload_case()
+    connector.request_loading(request, 16)
+    _evict_from_gpu(cached, connector)
+    connector.update_kv_cache_events(
+        [_event(BlockRemoved, MEDIUM_CPU, h) for h in (_HASHES[1], _HASHES[3])]
+    )
+    assert _kv_cache_metadata(connector) == ([], [])
+
+    connector.reset()
+    assert _kv_cache_metadata(connector) == ([], _HASHES)
+
+
+def test_grace_queue_overflow_keeps_rows_of_a_block_held_again():
+    """A GPU-evicted block waits in the grace queue for its CPU store event.
+    If the GPU caches it again first, overflowing the queue keeps its rows."""
+    hashes = _HASHES[:3]
+    cached = {block_hash: [Mock()] for block_hash in hashes}
+    connector = AuxOutputSchedulerConnector(
+        _kv_cache_manager(cached, num_blocks=2), 0, cpu_offload=True
+    )
+    request = _SchedulerRequest(
+        "request", list(hashes), 13, num_output_tokens=0, num_computed_tokens=12
+    )
+    connector.request_finished(request)
+    assert _kv_cache_metadata(connector) == (hashes, [])
+
+    cached.clear()
+    connector.update_kv_cache_events(
+        [_event(BlockRemoved, MEDIUM_GPU, h) for h in hashes[:2]]
+    )
+    cached[hashes[0]] = [Mock()]
+    connector.update_kv_cache_events([_event(BlockRemoved, MEDIUM_GPU, hashes[2])])
+
+    assert _kv_cache_metadata(connector) == ([], [])
+    assert connector.max_cache_hit(request) == 12
+
+
+def test_pending_rowless_load_keeps_its_mark_through_a_gpu_eviction():
+    """A block loading from the CPU tier without rows stays marked when an
+    older GPU copy of it is evicted, so it is never retained as having rows."""
+    cached = {_HASHES[1]: [Mock()]}
+    connector = AuxOutputSchedulerConnector(
+        _kv_cache_manager(cached, 2, 8), 0, cpu_offload=True
+    )
+    request = _SchedulerRequest("request", list(_HASHES), 17)
+    assert connector.cap_external_hit(request, 0, 16) == 16
+    connector.request_loading(request, 16)
+
+    _evict_from_gpu(cached, connector)
+    cached.update({_HASHES[1]: [Mock()], _HASHES[3]: [Mock()]})
+    request.num_computed_tokens = 17
+    connector.request_finished(request)
+
+    assert _kv_cache_metadata(connector) == ([], [])
+    query = _SchedulerRequest("query", list(_HASHES), 17, num_output_tokens=0)
+    assert connector.max_cache_hit(query) == 0
+
+
+# Hash blocks of _BLOCK_SIZE tokens, two per KV block.
+_TAIL_HASHES = [bytes([16 + index]) * 32 for index in range(6)]
+
+
+def _cpu_residency_connector(cached):
+    return AuxOutputSchedulerConnector(
+        _kv_cache_manager(cached, 2, num_blocks=8), 0, cpu_offload=True
+    )
+
+
+def test_cpu_hit_cap_keeps_partial_tails_within_routed_experts():
+    cached = {_TAIL_HASHES[1]: [Mock()], _TAIL_HASHES[3]: [Mock()]}
+    connector = _cpu_residency_connector(cached)
+    producer = _SchedulerRequest(
+        "producer", _TAIL_HASHES[:4], 17, num_output_tokens=1, num_computed_tokens=16
+    )
+    connector.request_finished(producer)
+    request = _SchedulerRequest("request", _TAIL_HASHES[:5], 22, num_output_tokens=0)
+
+    request.aux_output_external_hit_limit = 16
+    # A partial tail inside a KV block with routed experts is kept as planned.
+    assert connector.cap_external_hit(request, 0, 12) == 12
+    # A boundary inside a hash block never comes from the CPU tier.
+    assert connector.cap_external_hit(request, 0, 13) == 0
+
+    request.aux_output_external_hit_limit = 8
+    # Past the routed experts a partial-tail plan is dropped; whole blocks are
+    # cut short.
+    assert connector.cap_external_hit(request, 0, 12) == 0
+    assert connector.cap_external_hit(request, 0, 16) == 8
+
+
+def test_cap_before_admission_marks_no_block():
+    """Capping a hit that is not admitted yet leaves its blocks unmarked."""
+    cached = {_HASHES[1]: [Mock()], _HASHES[3]: [Mock()]}
+    connector = AuxOutputSchedulerConnector(_kv_cache_manager(cached, 2), 0)
+    decode = _SchedulerRequest("decode", list(_HASHES), 17)
+    query = _SchedulerRequest("query", list(_HASHES), 17, num_output_tokens=0)
+
+    assert connector.cap_external_hit(decode, 0, 16, admit=False) == 16
+    assert connector.max_cache_hit(query) == 16
+    assert connector.cap_external_hit(decode, 0, 16) == 16
+    assert connector.max_cache_hit(query) == 0
+
+
+def _run_step(connector, worker, request, start, count, rows, sampled):
+    request.num_computed_tokens = start
+    metadata = connector.build_connector_meta(
+        _step_output([request.request_id], [start], [count]),
+        {request.request_id: request},
+    )
+    output = _process_output(
+        worker,
+        metadata,
+        rows[start : start + count],
+        [request.request_id],
+        np.array([0]),
+        num_sampled=np.array([sampled]),
+        token_starts=(start,),
+        num_tokens=(count,),
+    )
+    request.num_computed_tokens = start + count
+    return output
+
+
+@pytest.mark.parametrize("chunk", [2, 4, 10], ids=["chunk-2", "chunk-4", "one-chunk"])
+def test_request_started_mid_block_never_retains_that_block_with_rows(chunk):
+    """A request returning rows from position 12 starts computing inside the KV
+    block [8, 16) and has no rows for [8, 12). For any chunk size, that block is
+    not retained as having rows, and a request returning rows from zero stops
+    before it."""
+    cached = {_TAIL_HASHES[1]: [Mock()]}
+    connector = _cpu_residency_connector(cached)
+    worker = _make_worker(1)
+    rows = np.arange(22 * 6, dtype=_DTYPE).reshape(22, *_SHAPE)
+    try:
+        request = _SchedulerRequest(
+            "request", _TAIL_HASHES[:5], 22, num_output_tokens=0
+        )
+        request.sampling_params.routed_experts_prompt_start = 12
+        output = {}
+        for start in range(12, 22, chunk):
+            count = min(chunk, 22 - start)
+            sampled = int(start + count == 22)
+            output = _run_step(connector, worker, request, start, count, rows, sampled)
+        request.num_tokens, request.num_output_tokens = 23, 1
+        np.testing.assert_array_equal(
+            connector.take_output(request, output), rows[12:22]
+        )
+
+        cached[_TAIL_HASHES[3]] = [Mock()]
+        connector.request_finished(request)
+
+        assert _kv_cache_metadata(connector) == (_TAIL_HASHES[:2], [])
+        query = _SchedulerRequest("query", _TAIL_HASHES[:5], 22, num_output_tokens=0)
+        assert connector.max_cache_hit(query) == 8
+    finally:
+        worker.close()
