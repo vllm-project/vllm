@@ -9,7 +9,8 @@ from unittest.mock import Mock
 
 import pytest
 import torch
-from transformers import Qwen3_5Config
+from transformers import Gemma3Config, Qwen3_5Config, Qwen3VLVideoProcessor
+from transformers.models.gemma3.image_processing_gemma3 import Gemma3ImageProcessor
 from transformers.models.qwen2_vl.image_processing_qwen2_vl import Qwen2VLImageProcessor
 
 from vllm.config import (
@@ -701,3 +702,34 @@ class TestBuildMMInputNorm:
         ).reshape(1, -1)
         actual = norm(pixels.reshape(1, -1).to(_DEVICE), torch.bfloat16).cpu()
         torch.testing.assert_close(actual, expected.bfloat16(), atol=0, rtol=0)
+
+    def test_gemma3_matches_image_processor(self, tmp_path):
+        Gemma3Config(architectures=["Gemma3ForConditionalGeneration"]).save_pretrained(
+            tmp_path
+        )
+        processor = Gemma3ImageProcessor(processor_class="Gemma3Processor")
+        processor.save_pretrained(tmp_path)
+        model_config = ModelConfig(model=str(tmp_path), mm_device_do_normalize=True)
+        norm = build_mm_input_norm(model_config, layout="bchw").to(_DEVICE)
+        pixels = torch.arange(256, dtype=torch.uint8).repeat(3).reshape(1, 3, 16, 16)
+        expected = processor.preprocess(pixels, do_resize=False, return_tensors="pt")[
+            "pixel_values"
+        ]
+        actual = norm(pixels.to(_DEVICE), torch.float32).cpu()
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+    def test_different_video_parameters_keep_processor_side_normalization(
+        self, tmp_path
+    ):
+        Qwen3_5Config(
+            architectures=["Qwen3_5ForConditionalGeneration"]
+        ).save_pretrained(tmp_path)
+        Qwen2VLImageProcessor(processor_class="Qwen3VLProcessor").save_pretrained(
+            tmp_path
+        )
+        Qwen3VLVideoProcessor(image_std=[0.25] * 3).save_pretrained(tmp_path)
+
+        model_config = ModelConfig(model=str(tmp_path), mm_device_do_normalize=True)
+        mm_config = model_config.get_multimodal_config()
+        assert not mm_config.mm_device_do_normalize
+        assert mm_config.merge_mm_processor_kwargs({}) == {}

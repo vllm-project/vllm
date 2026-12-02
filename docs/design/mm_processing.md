@@ -58,9 +58,9 @@ with:
     weight[c] = rescale_factor / image_std[c]
     bias[c]   = -image_mean[c] / image_std[c]
 
-The kernel accepts `uint8`, `float16`, `bfloat16` and `float32` inputs. The `uint8` path is the primary fast path: raw bytes travel to the device unprocessed, and the rescale factor is folded into `weight` — no separate divide-by-255 step. Compute is always done in fp32 inside the kernel.
+The kernel accepts `uint8`, `float16`, `bfloat16` and `float32` inputs. Raw `uint8` pixels travel to the device unprocessed. The kernel folds rescaling into the normalization coefficients and computes in FP32.
 
-With normalization enabled, Qwen3-VL and Qwen3.5 use the Hugging Face processor's operation order for image and video pixels. The layer scales the mean and standard deviation by the inverse rescale factor, subtracts the resulting mean from the raw pixel, and divides by the resulting standard deviation in FP32 before casting to the vision dtype. Rescale-only configurations still multiply by the rescale factor.
+For processors that use torchvision's normalization implementation, the layer subtracts the mean and divides by the standard deviation in raw pixel units before casting to the vision dtype. Rescale-only configurations multiply by the rescale factor. Models with different configured image and video normalization use processor-side normalization when the encoder would otherwise share one set of device coefficients.
 
 #### Optimized Data Path
 
