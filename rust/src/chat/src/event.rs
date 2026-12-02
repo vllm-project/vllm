@@ -7,7 +7,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use vllm_engine_core_client::protocol::output::RequestSpecDecodeMetrics;
 use vllm_engine_core_client::protocol::tensor::WireNdArray;
-use vllm_llm::{RequestTimestamps, TokenUsage, WeightVersionSpan};
+use vllm_llm::{PromptCacheUsage, RequestTimestamps, TokenUsage, WeightVersionSpan};
 use vllm_text::{DecodedLogprobs, DecodedPromptLogprobs};
 
 use crate::FinishReason;
@@ -192,6 +192,8 @@ pub enum ChatEvent {
     Start {
         /// The actual prompt token IDs for this request.
         prompt_token_ids: Arc<[u32]>,
+        /// Cache accounting from the first engine output.
+        prompt_cache_usage: PromptCacheUsage,
         /// Once-only prompt logprobs metadata, when requested.
         prompt_logprobs: Option<DecodedPromptLogprobs>,
     },
