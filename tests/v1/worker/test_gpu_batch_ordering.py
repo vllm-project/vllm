@@ -17,6 +17,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
+import pytest
 import torch
 
 from vllm.v1.attention.backend import CommonAttentionMetadata
@@ -48,12 +49,15 @@ def _make_common_attn_metadata(query_lens: list[int]) -> CommonAttentionMetadata
 
 
 def _make_runner(
-    req_states: dict[str, tuple[int, int]], decode_query_len: int = 8
+    req_states: dict[str, tuple[int, int]],
+    decode_query_len: int = 8,
+    use_replayssm: bool = False,
 ) -> Any:
     """Build a runner stub from {req_id: (num_computed_tokens, prefill_len)}."""
     prefill_lens = np.array([s[1] for s in req_states.values()], dtype=np.int32)
     num_computed = np.array([s[0] for s in req_states.values()], dtype=np.int32)
     runner: Any = GPUModelRunner.__new__(GPUModelRunner)
+    runner.cache_config = SimpleNamespace(use_replayssm=use_replayssm)
     runner.decode_query_len = decode_query_len
     runner.adaptive_verification = None
     runner.pcp_manager = None
@@ -154,6 +158,52 @@ def test_one_new_prompt_token_over_context_runs_as_decode():
     }
 
 
+def test_replayssm_runs_only_the_prompt_tail_as_decode():
+    # ReplaySSM decode stores the state only on a flush, so a prompt row that
+    # decoded cannot prefill its next chunk: a one-token mid-prompt chunk stays
+    # a prefill. The prompt's last token, padded or not, still runs as a
+    # decode: no prompt chunk follows it.
+    batch = {"tail": (128, 129), "padded": (128, 129), "mid": (64, 129)}
+    runner = _make_runner(batch, decode_query_len=4, use_replayssm=True)
+    scheduler_output = SimpleNamespace(
+        num_scheduled_tokens={"tail": 1, "padded": 4, "mid": 1},
+        total_num_scheduled_tokens=6,
+        scheduled_spec_decode_tokens={"padded": [-1] * 3},
+    )
+    state, uniform_tok_count = runner.gather_batch_req_state(scheduler_output, False)
+    assert state is not None
+    runs_as_decode = dict(zip(state.req_ids, state.prefill_runs_as_decode_np))
+    assert runs_as_decode == {"tail": True, "padded": True, "mid": False}
+    assert not state.decode_graph_eligible
+    assert uniform_tok_count is None
+
+
+@pytest.mark.parametrize("use_replayssm", [False, True])
+def test_replayssm_sorts_a_mid_prompt_chunk_after_the_decodes(use_replayssm):
+    # The scheduler can place a one-token mid-prompt chunk ahead of running
+    # decodes (e.g. a chunk cut short by the encoder budget). Under ReplaySSM
+    # that chunk is a prefill, and the builders take every row after the first
+    # prefill as a prefill, so it must sort after the decodes, which then lose
+    # the full decode graph. Without ReplaySSM it runs as a decode in place.
+    batch = {"mid": (64, 129), "d0": (16, 16), "d1": (16, 16)}
+    runner = _make_runner(batch, decode_query_len=1, use_replayssm=use_replayssm)
+    scheduler_output = SimpleNamespace(
+        num_scheduled_tokens={req_id: 1 for req_id in batch},
+        total_num_scheduled_tokens=3,
+        scheduled_spec_decode_tokens={},
+    )
+    state, uniform_tok_count = runner.gather_batch_req_state(scheduler_output, False)
+    assert state is not None
+    if use_replayssm:
+        assert state.req_ids == ["d0", "d1", "mid"]
+        assert state.prefill_runs_as_decode_np.tolist() == [False, False, False]
+        assert uniform_tok_count is None
+    else:
+        assert state.req_ids == ["mid", "d0", "d1"]
+        assert state.prefill_runs_as_decode_np.tolist() == [True, False, False]
+        assert uniform_tok_count == 1
+
+
 def test_one_token_prompt_tail_with_prior_context_is_uniform_decode():
     # Replaying the last prompt token over existing context (full prefix-cache
     # hit or P/D KV import) computes exactly like a decode.
@@ -244,6 +294,7 @@ def test_uniform_decode_uses_state_index_not_batch_position():
     position would read its row and wrongly reject the two decodes.
     """
     runner: Any = GPUModelRunner.__new__(GPUModelRunner)
+    runner.cache_config = SimpleNamespace(use_replayssm=False)
     runner.decode_query_len = 8
     runner.adaptive_verification = None
     runner.pcp_manager = None

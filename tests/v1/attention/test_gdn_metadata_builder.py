@@ -155,12 +155,14 @@ def _create_gdn_builder(
     num_speculative_tokens: int = 0,
     full_cuda_graph: bool = False,
     adaptive_verification: bool = False,
+    use_replayssm: bool = False,
 ) -> GDNAttentionMetadataBuilder:
     """Create a GDNAttentionMetadataBuilder with minimal config."""
     vllm_config = create_vllm_config(
         model_name="Qwen/Qwen3.5-0.8B",
         block_size=BLOCK_SIZE,
     )
+    vllm_config.cache_config.use_replayssm = use_replayssm
     vllm_config.compilation_config.cudagraph_mode = (
         CUDAGraphMode.FULL_AND_PIECEWISE if full_cuda_graph else CUDAGraphMode.NONE
     )
@@ -436,6 +438,22 @@ def test_one_token_chunk_classification(
         assert meta.has_initial_state is None
 
 
+def test_replayssm_keeps_a_resumed_one_token_chunk_on_prefill():
+    """Under ReplaySSM a resumed one-token prompt chunk stays a prefill: the
+    decode stores the state only on a flush, so the prompt's next chunk would
+    prefill from a stale state. It keeps its prior state."""
+    builder = _create_gdn_builder(use_replayssm=True)
+    common = create_common_attn_metadata(
+        BatchSpec(seq_lens=[100, 65], query_lens=[1, 1]), BLOCK_SIZE, DEVICE
+    ).replace(is_prefilling=torch.tensor([False, True]))
+    meta = builder.build(0, common)
+
+    assert meta.num_decodes == 1
+    assert meta.num_prefills == 1
+    assert meta.has_initial_state is not None
+    assert meta.has_initial_state.tolist() == [True, True]
+
+
 def test_one_token_first_chunk_excludes_padding():
     """Neither padding requests nor padding tokens count as prefill work."""
     common = create_common_attn_metadata(
@@ -600,9 +618,11 @@ def _assert_plans_into_persistent_buffers(
 
 def test_replayssm_single_token_prefill_runs_as_decode():
     # A final single-token prefill chunk continues from the state its earlier
-    # chunks left, so it decodes on the ring that their prefill reset.
+    # chunks left, so it decodes on the ring that their prefill reset. Under
+    # ReplaySSM the model runner marks it (`prefill_runs_as_decode_np`) and
+    # hands it to the builder as not prefilling.
     builder = _create_replayssm_gdn_builder(full_cuda_graph=True)
-    meta = _build_replayssm(builder, [106, 100], [1, 1], [False, True])
+    meta = _build_replayssm(builder, [106, 100], [1, 1], [False, False])
 
     assert meta.num_decodes == 2
     assert meta.num_prefills == 0

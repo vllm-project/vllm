@@ -130,8 +130,10 @@ def test_triton_replayssm_planning_buffers(enable_prefix_caching):
 
 def test_spec_decode_single_token_chunk_synthesizes_acceptance_metadata():
     builder = _create_replayssm_builder(16, num_speculative_tokens=3)
-    # Single-token prefill chunk with prior state, run as a decode row.
-    case = ReplaySSMBuildCase(seq_lens=[100], query_lens=[1], is_prefilling=[True])
+    # A prompt's last token with prior state, run as a decode row. Under
+    # ReplaySSM the model runner marks it (`prefill_runs_as_decode_np`) and
+    # hands it to the builder as not prefilling.
+    case = ReplaySSMBuildCase(seq_lens=[100], query_lens=[1], is_prefilling=[False])
 
     meta = _build(builder, case)
 

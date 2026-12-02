@@ -470,7 +470,11 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         if spec_sequence_masks is None:
             # V2 already excludes prefills from full decode graphs via
             # has_prefill. Classify first chunks as prefills to mask recycled
-            # state; resumed one-token chunks can still use the decode kernels.
+            # state; resumed one-token chunks can still use the decode kernels,
+            # except under ReplaySSM, whose decode stores the state only on a
+            # flush: the prompt's next chunk would prefill from a stale state.
+            # There every row still in its prompt is a prefill; the GPU model
+            # runner already sends a prompt's last token to decode.
             assert m.seq_lens_cpu_upper_bound is not None
             query_lens_cpu = query_start_loc_cpu.diff()
             no_prior_state = (query_lens_cpu > 0) & (
@@ -478,10 +482,12 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             )
             # Capture batches also have seq_len == query_len, but are not
             # prefills.
-            if m.is_prefilling is not None:
-                no_prior_state &= m.is_prefilling
-            else:
+            if m.is_prefilling is None:
                 no_prior_state = torch.zeros_like(no_prior_state)
+            elif self.vllm_config.cache_config.use_replayssm:
+                no_prior_state = (query_lens_cpu > 0) & m.is_prefilling
+            else:
+                no_prior_state &= m.is_prefilling
             num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
                 split_decodes_and_prefills(
                     m.replace(is_prefilling=no_prior_state),

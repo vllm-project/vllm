@@ -1409,6 +1409,31 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 scheduler_output.kv_cache_block_copies,
             )
 
+    def _prompt_chunks_last(
+        self,
+        req_ids: list[str],
+        num_tokens_per_req: dict[str, int],
+        draft_tokens: dict[str, list[int]],
+    ) -> list[str]:
+        """Move the prompt chunks that run as prefills after every other row.
+
+        Under ReplaySSM only a prompt's last token runs as a decode (see
+        `gather_batch_req_state`), so a one-token mid-prompt chunk is a prefill
+        that sorts among the decodes. The metadata builders treat every row
+        after the first prefill as a prefill, and a decode row taken as a
+        prefill starts from its stored state without its replay ring."""
+        states = self.req_states
+
+        def runs_as_prefill(req_id: str) -> bool:
+            idx = states.req_id_to_index[req_id]
+            computed = int(states.num_computed_prefill_tokens[idx])
+            prefill_len = int(states.prefill_len.np[idx])
+            new = num_tokens_per_req[req_id] - len(draft_tokens.get(req_id, ()))
+            last_token = new == 1 and 0 < computed == prefill_len - 1
+            return computed < prefill_len and not last_token
+
+        return sorted(req_ids, key=runs_as_prefill)
+
     def gather_batch_req_state(
         self, scheduler_output: SchedulerOutput, dummy_run: bool
     ) -> tuple["BatchReqState | None", int | None]:
@@ -1431,6 +1456,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         req_ids = sort_batch_req_ids(
             num_tokens_per_req, draft_tokens, self.decode_query_len
         )
+        if self.cache_config.use_replayssm:
+            req_ids = self._prompt_chunks_last(
+                req_ids, num_tokens_per_req, draft_tokens
+            )
 
         numtoks_iter = map(num_tokens_per_req.__getitem__, req_ids)
         num_scheduled_tokens = np.fromiter(numtoks_iter, dtype=np.int32, count=num_reqs)
@@ -1468,6 +1497,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if num_draft_tokens_np is not None:
                 num_new_tokens = num_new_tokens - num_draft_tokens_np
             one_token_ext = (num_new_tokens == 1) & (num_computed_prefill_tokens_np > 0)
+            if self.cache_config.use_replayssm:
+                # ReplaySSM decode stores the state only on a flush, and a
+                # prefill starts from the stored state: a prompt row that ran
+                # as a decode must not prefill again, so only its last token
+                # may run as one.
+                one_token_ext &= num_computed_prefill_tokens_np + 1 == prefill_len_np
             prefill_runs_as_decode_np = is_prefilling_np & one_token_ext
             decode_graph_eligible = bool(
                 (prefill_runs_as_decode_np | ~is_prefilling_np).all()

@@ -357,6 +357,40 @@ def test_iteration_workload_of_chunked_prefills():
         )
 
 
+def test_chunked_prefill_gives_a_prompt_one_token_then_a_longer_chunk():
+    """Without prefix caching, nothing aligns prompt chunks: when the running
+    requests leave one token of the step's budget, a prompt gets a one-token
+    chunk mid-prompt, and a longer one once they finish. This is the sequence
+    ReplaySSM must not run as decode-then-prefill (see
+    tests/v1/worker/test_gpu_batch_ordering.py)."""
+    scheduler = create_scheduler(
+        max_num_seqs=8, max_model_len=64, max_num_batched_tokens=8
+    )
+    short_ids = [f"short{i}" for i in range(7)]
+    shorts = create_requests(
+        num_requests=7, num_tokens=1, max_tokens=2, req_ids=short_ids
+    )
+    (prompt,) = create_requests(num_requests=1, num_tokens=40, req_ids=["prompt"])
+    for request in (*shorts, prompt):
+        scheduler.add_request(request)
+
+    chunks = []
+    for _ in range(3):
+        output = scheduler.schedule()
+        chunks.append(output.num_scheduled_tokens.get("prompt", 0))
+        req_ids = list(output.num_scheduled_tokens)
+        scheduler.update_from_output(
+            output,
+            ModelRunnerOutput(
+                req_ids=req_ids,
+                sampled_token_ids=[[] if r == "prompt" else [0] for r in req_ids],
+            ),
+        )
+
+    # The second chunk resumes the prompt with one token; the third follows it.
+    assert chunks == [1, 1, 8]
+
+
 def test_iteration_workload_of_decodes_and_waiting_requests():
     scheduler = create_scheduler(
         max_num_seqs=2, max_model_len=128, enable_logging_iteration_details=True

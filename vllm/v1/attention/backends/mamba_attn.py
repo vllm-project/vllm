@@ -453,10 +453,12 @@ class BaseMambaAttentionMetadataBuilder(AttentionMetadataBuilder[M], abc.ABC):
 
         # FULL-CG dispatch is shape-based, so one-token prefills with
         # prior Mamba state can replay a decode graph while `is_prefilling`
-        # is still true. Treat them as decode/update rows. This is required
-        # for NIXL disagg's h(N-1)->N recompute path and for sporadic
-        # final single-token prefill chunks that land in a `uniform` FULL-CG
-        # batch. Relies on `reorder` putting short extends before pure prefills.
+        # is still true. Treat them as decode/update rows (under ReplaySSM,
+        # only a prompt's last token, which the GPU model runner marks). This
+        # is required for NIXL disagg's h(N-1)->N recompute path and for
+        # sporadic final single-token prefill chunks that land in a `uniform`
+        # FULL-CG batch. Relies on `reorder` putting short extends before pure
+        # prefills.
         is_prefilling = common_attn_metadata.is_prefilling
         assert is_prefilling is not None
         seq_lens_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
@@ -467,8 +469,14 @@ class BaseMambaAttentionMetadataBuilder(AttentionMetadataBuilder[M], abc.ABC):
         has_prior_state = seq_lens_cpu > query_lens_cpu
         stateful_prefill_rows = is_prefilling & has_prior_state
 
-        # One-token prefills with prior state can use the decode/update path.
-        prefill_to_decode = stateful_prefill_rows & (query_lens_cpu == 1)
+        # One-token prefills with prior state can use the decode/update path,
+        # except under ReplaySSM, whose decode stores the state only on a
+        # flush: the prompt's next chunk would prefill from a stale state. The
+        # GPU model runner already sends a prompt's last token to decode there.
+        if self.use_replayssm:
+            prefill_to_decode = torch.zeros_like(stateful_prefill_rows)
+        else:
+            prefill_to_decode = stateful_prefill_rows & (query_lens_cpu == 1)
 
         # The scheduler may pad a one-token remote prompt tail with placeholder
         # drafts to retain the uniform K+1 decode graph. This is a speculative
