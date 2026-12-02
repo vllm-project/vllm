@@ -3,7 +3,9 @@
 """Tests for InternVL's multimodal preprocessing kwargs."""
 
 from collections.abc import Mapping
+from functools import partial
 
+import numpy as np
 import pytest
 import torch
 from PIL import Image
@@ -137,4 +139,47 @@ def test_processor_override(
         min_num,
         max_num,
         hf_processor_mm_kwargs,
+    )
+
+
+@pytest.mark.parametrize("modality", ["image", "video"])
+def test_device_normalize_matches_cpu(
+    image_assets: ImageTestAssets, modality: str, default_vllm_config
+):
+    from vllm.model_executor.layers.fusion.mm_input_norm import FusedMMInputNorm
+    from vllm.transformers_utils.processors.internvl import (
+        IMAGENET_MEAN,
+        IMAGENET_STD,
+        image_to_pixel_values_internvl,
+        video_to_pixel_values_internvl,
+    )
+
+    image = image_assets[0].pil_image
+    if modality == "image":
+        to_pixels = partial(
+            image_to_pixel_values_internvl,
+            image,
+            min_num=1,
+            max_num=6,
+            use_thumbnail=True,
+        )
+    else:
+        video = np.stack([np.asarray(image.convert("RGB"))] * 2)
+        to_pixels = partial(
+            video_to_pixel_values_internvl,
+            video,
+            min_num=1,
+            max_num=1,
+            use_thumbnail=False,
+        )
+
+    expected = to_pixels(input_size=448)
+    raw = to_pixels(input_size=448, do_normalize=False)
+    assert raw.dtype == torch.uint8
+
+    input_norm = FusedMMInputNorm(
+        list(IMAGENET_MEAN), list(IMAGENET_STD), 1 / 255, layout="bchw"
+    )
+    torch.testing.assert_close(
+        input_norm.forward_native(raw, torch.float32), expected, rtol=1e-5, atol=1e-5
     )
