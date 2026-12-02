@@ -181,7 +181,7 @@ For backward compatibility, passing an integer works as before and is interprete
 !!! note
     - The size hints affect memory profiling only. They shape the dummy inputs used to compute reserved activation sizes. They do not change how inputs are actually processed at inference time.
     - If a hint exceeds what the model can accept, vLLM clamps it to the model's effective maximum and may log a warning.
-    - Profiling runs as many hinted items as one step can schedule, bounded by the encoder budget, `max_num_seqs` and the per-prompt limit (and, without chunked prefill, `max_num_batched_tokens`). When the encoder budget is the bound, a smaller hint does not reduce the encoder activation reserved for linear-cost encoders; when `max_num_seqs` or the per-prompt limit is the bound (for example `max_num_seqs=1` with one item per prompt), it does.
+    - Profiling batches whole dummy items based on their processed size. The batch is bounded by the encoder budget, `max_num_seqs`, and the per-prompt limit (and by `max_num_batched_tokens` when chunked prefill is disabled). Counting whole items can leave some of the encoder budget unused. The reserved activation memory depends on the batch that actually runs during profiling.
     - For Qwen2-VL-family models, increasing `max_model_len` can increase the profiled video size and reduce the memory available for the KV cache. Profiling remains subject to the processor's pixel limits and the frame cap. Set `video` hints to profile the videos you expect instead.
 
 !!! warning
