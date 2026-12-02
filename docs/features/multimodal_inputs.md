@@ -30,9 +30,9 @@ this checkpoint. For Python text-only inference, set
 `limit_mm_per_prompt={"image": 0, "video": 0}` in `LLM`, or pass
 `--limit-mm-per-prompt '{"image": 0, "video": 0}'` to `vllm serve`.
 
-## Nemotron Shortcut with the Rust frontend
+## `nemotron4` checkpoints with the Rust frontend
 
-Nemotron Shortcut checkpoints with `model_type=nemotron4` support text, image,
+Checkpoints with `model_type=nemotron4` support text, image,
 and video chat through the Rust frontend. The Python frontend is the default;
 enable the Rust frontend explicitly:
 
