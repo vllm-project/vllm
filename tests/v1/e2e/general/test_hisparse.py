@@ -95,10 +95,10 @@ def _skip_without_sparse_mla() -> None:
 
         if not on_gfx950():
             pytest.skip("HiSparse on ROCm requires gfx950")
-        return
-    capability = current_platform.get_device_capability()
-    if capability is None or capability.major < 9:
-        pytest.skip("Sparse MLA requires Hopper or newer")
+    else:
+        capability = current_platform.get_device_capability()
+        if capability is None or capability.major < 9:
+            pytest.skip("Sparse MLA requires Hopper or newer")
 
 
 def _get_hisparse_worker(runner: VllmRunner) -> HiSparseConnectorWorker:
