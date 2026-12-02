@@ -62,7 +62,9 @@ from vllm.model_executor.model_loader.reload.layerwise import (
     finalize_layerwise_processing,
 )
 from vllm.model_executor.parameter import BasevLLMParameter
+from vllm.platforms import current_platform
 
+DEVICE = current_platform.device_type
 # Not a multiple of the vocab padding, so the head has zero-filled rows.
 VOCAB, HIDDEN = 4000, 2048
 
@@ -144,7 +146,7 @@ def _kernel_available(scheme: Scheme) -> bool:
         choose_mp_linear_kernel(config)
     except (ValueError, RuntimeError):
         return False
-    return torch.cuda.is_available()
+    return current_platform.is_cuda_alike() or current_platform.is_xpu()
 
 
 parametrize_kernel_schemes = pytest.mark.parametrize(
@@ -353,7 +355,7 @@ def online_head_config(dist_init, monkeypatch, scheme):
         lambda: SimpleNamespace(model_config=SimpleNamespace(dtype=torch.bfloat16)),
     )
     config = OnlineQuantizationConfig(QuantizationConfigArgs(targets=scheme.target))
-    with set_current_vllm_config(VllmConfig()), torch.device("cuda"):
+    with set_current_vllm_config(VllmConfig()), torch.device(DEVICE):
         yield config
 
 
@@ -399,12 +401,12 @@ def test_untied_head_matches_reference(
     assert isinstance(head.quant_method, scheme.method)
     assert head.weight.is_meta  # materialized while loading
     _require_vllm_parameters(head, monkeypatch)
-    loaded = (torch.randn(VOCAB, HIDDEN, device="cuda") * 0.02).to(torch.bfloat16)
+    loaded = (torch.randn(VOCAB, HIDDEN, device=DEVICE) * 0.02).to(torch.bfloat16)
     head.weight.weight_loader(head.weight, loaded)
     # The padded vocab rows are never loaded: processing waits for finalize.
     finalize_layerwise_processing(head, model_config=None)
     assert head.weight.dtype == torch.int8 or head.weight.dtype == torch.int32
-    x = torch.randn(num_tokens, HIDDEN, device="cuda", dtype=torch.bfloat16)
+    x = torch.randn(num_tokens, HIDDEN, device=DEVICE, dtype=torch.bfloat16)
     out = head.quant_method.apply(head, x)
     assert out.shape == (num_tokens, head.num_embeddings_per_partition)
     err = _rel_err(out[:, :VOCAB], _reference_logits(scheme, x, loaded))
@@ -440,9 +442,9 @@ def test_tied_head_keeps_the_embedding(online_head_config, scheme, monkeypatch):
     assert head.weight is not embed.weight
     assert embed.weight.dtype == torch.bfloat16
     torch.testing.assert_close(embed.weight.data, original, rtol=0, atol=0)
-    tokens = torch.arange(16, device="cuda")
+    tokens = torch.arange(16, device=DEVICE)
     torch.testing.assert_close(embed(tokens), original[tokens], rtol=0, atol=0)
-    x = torch.randn(4, HIDDEN, device="cuda", dtype=torch.bfloat16)
+    x = torch.randn(4, HIDDEN, device=DEVICE, dtype=torch.bfloat16)
     out = head.quant_method.apply(head, x)
     err = _rel_err(out[:, :VOCAB], _reference_logits(scheme, x, original[:VOCAB]))
     assert err < 1e-2, err
