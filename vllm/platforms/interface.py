@@ -250,6 +250,13 @@ class Platform:
 
         return cumem_available
 
+    def defer_lora_linear_bias(self) -> bool:
+        """Whether row-parallel LoRA adds bias after the TP all-reduce.
+
+        Platforms that require matching GEMM graphs across TP ranks can opt in.
+        """
+        return False
+
     @classmethod
     def is_confidential_compute(cls) -> bool:
         """Whether the device runs in a confidential-computing mode that makes
@@ -392,8 +399,11 @@ class Platform:
         Platforms whose Triton kernels need replacement implementations
         override this method and call
         `vllm.triton_utils.dispatcher.register_kernels`
-        with their overrides. It runs during model runner init, before any
-        kernel launch. The default implementation does nothing.
+        with their overrides. Platforms that only need other launch values
+        (e.g. block sizes) call
+        `vllm.triton_utils.dispatcher.override_kernel_heuristics`.
+        It runs during model runner init, before any kernel launch. The
+        default implementation does nothing.
         """
         return
 
