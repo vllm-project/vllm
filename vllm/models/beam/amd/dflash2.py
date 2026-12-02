@@ -19,7 +19,12 @@ import torch.nn.functional as F
 from torch import nn
 
 from vllm import _custom_ops as ops
-from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config
+from vllm.config import (
+    AttentionConfig,
+    CacheConfig,
+    VllmConfig,
+    get_current_vllm_config,
+)
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
@@ -45,11 +50,22 @@ from vllm.model_executor.models.utils import (
     maybe_prefix,
 )
 from vllm.model_executor.utils import refill_derived
+from vllm.v1.kv_cache_interface import KVCacheSpecKind
 from vllm.v1.worker.gpu.spec_decode.dflash2.config import DFlash2SpeculatorConfig
 
 from .dflash2_attention import BeamDFlash2AttentionBackend
 
 logger = init_logger(__name__)
+
+
+def _has_explicit_dflash_attention_backend(
+    attention_config: AttentionConfig,
+) -> bool:
+    effective_backend = attention_config.backend_per_kind.get(
+        KVCacheSpecKind.SLIDING_WINDOW.value,
+        attention_config.backend,
+    )
+    return effective_backend is not None
 
 
 class DFlash2BeamAttention(nn.Module):
@@ -112,7 +128,9 @@ class DFlash2BeamAttention(nn.Module):
             prefix=f"{prefix}.attn",
             attn_backend=(
                 None
-                if get_current_vllm_config().attention_config.backend is not None
+                if _has_explicit_dflash_attention_backend(
+                    get_current_vllm_config().attention_config
+                )
                 else BeamDFlash2AttentionBackend
             ),
         )

@@ -46,6 +46,18 @@ _KV_CACHE_DTYPES: list[CacheDType] = ["auto", "bfloat16", "fp8", "fp8_e4m3"]
 _workspaces: dict[tuple, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
 
 
+def _get_workspace_rows(
+    max_num_reqs: int,
+    num_query_tokens_per_req: int,
+    max_num_batched_tokens: int,
+) -> int:
+    max_num_query_tokens = min(
+        max_num_reqs * num_query_tokens_per_req,
+        max_num_batched_tokens,
+    )
+    return max(_MIN_WORKSPACE_ROWS, max_num_query_tokens)
+
+
 def _workspace(
     rows: int, num_heads: int, head_size: int, device: torch.device
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -200,8 +212,16 @@ class BeamDFlash2AttentionImpl(AttentionImpl[BeamDFlash2AttentionMetadata]):
         device_index = torch.accelerator.current_device_index()
         device = torch.device("cuda", device_index)
         self.target_programs = 2 * num_compute_units(device_index)
-        max_num_seqs = get_current_vllm_config().scheduler_config.max_num_seqs
-        rows = max(_MIN_WORKSPACE_ROWS, 16 * max_num_seqs)
+        vllm_config = get_current_vllm_config()
+        scheduler_config = vllm_config.scheduler_config
+        max_num_reqs = (
+            scheduler_config.max_num_active_seqs or scheduler_config.max_num_seqs
+        )
+        rows = _get_workspace_rows(
+            max_num_reqs=max_num_reqs,
+            num_query_tokens_per_req=vllm_config.num_lookahead_tokens,
+            max_num_batched_tokens=scheduler_config.max_num_batched_tokens,
+        )
         self.workspace = _workspace(rows, num_heads, head_size, device)
 
     def forward(
