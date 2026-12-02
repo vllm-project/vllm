@@ -8,18 +8,17 @@ from dataclasses import dataclass
 ACTIVE_TAIL_PAGES = 2
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class HiSparsePageTransfer:
     """Copy one logical KV page between cache-manager and worker-owned tiers."""
 
     transfer_id: int
     host_block_id: int
     device_block_ids: tuple[int, ...]
-    runs_after_forward: bool
     is_restore: bool = False
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class HiSparseRowMirror:
     """Mirror one contiguous device-row span into the host cache."""
 
@@ -28,7 +27,7 @@ class HiSparseRowMirror:
     num_rows: int
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class HiSparseResidencyUpdate:
     """GPU block ids of some of a request's device pages, per device group.
     A null block id means the page is read from the host."""
@@ -37,7 +36,7 @@ class HiSparseResidencyUpdate:
     block_ids: tuple[list[int], ...]
 
 
-@dataclass
+@dataclass(slots=True)
 class HiSparseTransferCommand:
     """Opaque scheduler-to-worker command for one model step."""
 

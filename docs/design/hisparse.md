@@ -10,7 +10,7 @@ There are three different jobs:
 2. `HiSparseCoordinator` manages logical host blocks, host-prefix identity, and
    host/GPU residency transitions.
 3. `HiSparseConnector` carries residency work between scheduler and worker;
-   `HiSparseWorker` coordinates transfers, while per-cache
+   `HiSparseConnectorWorker` coordinates transfers, while per-cache
    `HiSparseRuntime` objects own host/hot views and GPU replacement state.
 
 Neither worker-side object allocates or frees logical blocks. HMA provides the
@@ -30,10 +30,13 @@ configured, `MultiConnector` composes it with `HiSparseConnector`.
 
 `host_pool_gib` is configured on `HiSparseConnector` and is the usable
 host-cache capacity per data-parallel replica, not a node-wide memory budget.
-Tensor-parallel ranks hold replicated views of that logical cache. Those views
-may use private per-rank backing or one shared
-physical allocation without changing the configured capacity. Physical host
-memory consumption is therefore topology- and implementation-dependent. The
+MLA tensor-parallel ranks hold replicated views of that logical cache, using
+private per-rank backing or one shared physical allocation. QSA stores full K/V
+heads in private per-rank pools, with each rank writing its own shard. Its
+logical capacity counts each unique K/V head once; heads replicated when TP
+exceeds the K/V head count still consume physical memory in each rank's pool.
+Padding also contributes to physical allocation, not logical capacity. Physical
+host memory consumption is therefore topology- and implementation-dependent. The
 realized capacity may be slightly smaller because the budget is rounded down
 to complete host blocks.
 
@@ -49,8 +52,12 @@ footprint. Host-pool metrics are listed in
 
 | Term | Meaning |
 | --- | --- |
-| Host block / host page | A block of the separate CPU pool and the KV page it holds. The host pages are the authoritative copy of a request's sparse-MLA KV. |
-| Device page | A request's KV page held in a GPU block of its device group. Hot rows are also in GPU memory but are not device pages. |
+| Host block / host page | A block of the separate CPU pool and the KV page it holds. The host pages are the authoritative copy of a request's sparse-attention KV. |
+| Host group | The cache group whose blocks come from the host pool (`HiSparseHostManager`, `host_resident=True`). |
+| Host leader | The TP rank that creates, writes and imports into a node's shared host pool (`get_hisparse_host_leader_rank`); its peers only read it. |
+| Device page / device group | A request's KV page held in a GPU block, and the cache group holding those blocks (`HiSparseDeviceManager`). Hot rows are also in GPU memory but are not device pages. |
+| Device pool groups | Every GPU group sharing the device pool: the indexer, device and hot groups, plus ordinary groups. |
+| Indexer group | The indexer's KV (`KVCacheGroupRole.HISPARSE_INDEXER`). It stays in an ordinary prefix-cacheable GPU group; HiSparse never offloads it. |
 | Hot cache | The GPU cache group, and its tensor, that holds every request's hot buffer. |
 | Hot buffer / hot row | A request's fixed set of GPU blocks that hold host pages fetched for attention, and one row within it. |
 | Write-back | Copying a device page to its host page. Happens eagerly, not only under memory pressure. |
@@ -59,14 +66,43 @@ footprint. Host-pool metrics are listed in
 | Durable | A page whose write-back (or import) has completed, so its device block can be released. |
 | Publish | Registering durable host pages in the prefix cache so later requests can hit them. |
 | Resolve residency | Mapping attention's top-k positions to physical rows: device pages directly, hot rows on a hit, and host rows copied into the hot buffer on a miss (`resolve_residency`). |
+| Prefill staging | Gathering a prefill's selected rows from device pages and host pages into a contiguous buffer before attention (`HiSparsePrefillStagingPlan`). |
+| Group prefetch | The indexer layer resolving top-k once for every layer sharing it and queuing their host misses ahead of their attention. |
 | Restore | Copying a host page back into a device page. |
-| Import | KV arriving from a P/D prefill node. |
+| Import | KV arriving from a P/D prefill node into host pages. |
+| Promote | Restoring an import's earlier pages into new device pages while the pool has room above the read-from-host watermark. |
+| Import reservation | Host pages held back for an admitted import's remaining sequence, so later admissions cannot take them. |
 | Pin / release | Holding or dropping a device page's allocation reference. Releasing (`BlockPool.unpin_blocks` in core) keeps the block readable until the pool evicts it. |
 | Lease / free | An extra block reference a page transfer or pending publication holds (`BlockPool.touch`) so the block outlives the copy, and dropping it (`BlockPool.free_blocks`). |
+| Active tail | The last `ACTIVE_TAIL_PAGES` pages of a request, which stay pinned because an in-flight step may still write them. |
+| Read-from-host watermark | The free device-pool block count below which requests ask for a hot buffer, so they can read from host and release their durable pages (`read_from_host_watermark`). |
 | GPU copy | A durable device page whose reference was released but whose contents stay readable until the pool evicts its block. |
 | Revive | A host-prefix hit taking back a released GPU copy the pool has not yet evicted, re-pinning it instead of reading the page from host. |
 | Evict | The pool handing a released block to another allocation, which destroys any GPU copy it held. |
 | Residency update | The scheduler telling the worker which GPU block, if any, each of a request's pages is read from (`take_residency_updates`). The block table stays append-only. |
+
+## QSA models
+
+For Qwen4Exp QSA models, configure `HiSparseConnector` to offload the main K/V
+cache.
+
+```bash
+vllm serve QSA_MODEL \
+  --kv-transfer-config '{"kv_connector":"HiSparseConnector","kv_role":"kv_both","kv_connector_extra_config":{"host_pool_gib":8}}'
+```
+
+The device layout resolves to `BLNHC`, so one copy row holds a token's K and V
+for every local K/V head. HiSparse leaves compressed indexer keys, raw-key rings
+and recurrent state in their normal GPU cache groups. With prefix caching,
+prefixes are reused at whole scheduler-page boundaries; matching tokens past
+the boundary are recomputed.
+
+QSA does not yet implement decode context parallelism, even without HiSparse.
+The current HiSparse configuration also rejects DCP.
+
+QSA P/D with HiSparse requires a separate NIXL integration for mixed host/GPU
+cache registration and transfer-group mapping across P and D. It is not yet
+supported by this implementation.
 
 ## Ownership
 
@@ -78,7 +114,7 @@ footprint. Host-pool metrics are listed in
 | Per-page residency | `HiSparseCoordinator` | decides which pages attention reads from GPU and sends residency updates |
 | Residency transitions | `HiSparseCoordinator` | plans write-back-before-release transactions |
 | Logical host block allocation | `HiSparseCoordinator` | owns the separate CPU block pool and its lifecycle |
-| Pinned host-pool lifecycle | `HiSparseWorker` | worker-wide backing and teardown |
+| Pinned host-pool lifecycle | `HiSparseHostPool` | per-process backing, registration and teardown, shared by the node's TP ranks when the pool is shared |
 | Per-cache host view and hot contents | `HiSparseRuntime` | binds host/hot storage and fills cache-manager-provided hot leases |
 | Hot row map and LRU | `HiSparseRuntime` | resolves hits and chooses victims on GPU |
 | Device-cache route | `HiSparseCacheHandle` | exposes device or host/hot resolution to attention |
@@ -86,21 +122,22 @@ footprint. Host-pool metrics are listed in
 | HMA | allocator | provides GPU capacity; owns no KV meaning |
 
 The key distinction is logical allocation versus contents. `HiSparseCoordinator`
-owns host block IDs and their request/prefix associations. `HiSparseWorker` and
-its per-cache runtimes own the corresponding bytes. The normal cache manager
-sees only device pools.
+owns host block IDs and their request/prefix associations.
+`HiSparseConnectorWorker` and its per-cache runtimes own the corresponding
+bytes. The normal cache manager sees only device pools.
 The host group has `block_pool_id=None`; device-pool consumers must narrow it
 before indexing, so host ownership cannot masquerade as a numeric GPU pool.
 
-For single-node MP tensor parallelism, every TP worker maps the same pinned host
-pool and uses the same block and layer offsets. MLA KV is replicated
-across TP ranks, so this stores one physical copy instead of one copy per rank.
-TP rank 0 writes the shared host pool; peers wait on its IPC events before
-reading it. Other executor and parallel layouts retain private per-rank pools.
+For MLA with MP tensor parallelism, every TP worker on a node maps the same
+pinned host pool and uses the same block and layer offsets. MLA KV is replicated
+across TP ranks, so this stores one physical copy per node instead of one copy per
+rank. The host leader, the lowest TP rank on each node, writes that node's pool; its peers wait on
+its IPC events before reading it. Other executor and parallel layouts retain
+private per-rank pools.
 
-The shared layout backs the per-replica logical capacity with one physical pool;
-the private layout allocates one physical pool per rank. Physical pool size
-includes block-stride alignment.
+The shared layout backs the per-replica logical capacity with one physical pool
+per node; the private layout allocates one physical pool per rank. Physical pool
+size includes block-stride alignment.
 
 ## Code boundary
 
@@ -108,7 +145,7 @@ includes block-stride alignment.
 scheduler process                           worker process
 
 HiSparseConnector                          HiSparseConnector
-  └─ HiSparseCoordinator                         └─ HiSparseWorker
+  └─ HiSparseCoordinator                         └─ HiSparseConnectorWorker
        │                                          │
        │ connector metadata                       ├─ host bytes
        │ - page transfers                         ├─ copy scheduling
@@ -129,7 +166,7 @@ pages durable and publish them.
 Device pages are intentionally outside `HiSparseRuntime`.
 
 KV-cache initialization binds cache-manager allocations to the attention-facing
-`HiSparseCacheHandle` before constructing `HiSparseWorker`. That same
+`HiSparseCacheHandle` before constructing `HiSparseConnectorWorker`. That same
 handle's runtime retains the device group index needed by a transfer plan.
 There is no second device object or registration wrapper.
 
@@ -142,10 +179,10 @@ KV cache setup
    ├─ bind host/hot allocation ──► HiSparseRuntime
    │                               host + hot + GPU LRU
    │
-   └─ register cache handles ────► HiSparseWorker
+   └─ register cache handles ────► HiSparseConnectorWorker
                                    step-level transfers
 
-HiSparseWorker registers the same HiSparseCacheHandle objects directly
+HiSparseConnectorWorker registers the same HiSparseCacheHandle objects directly
 ```
 
 Attention construction links each layer to the most recent layer that actually
@@ -172,44 +209,40 @@ behind it.
 
 ## P/D import target
 
-The decoder chooses the landing target once per request from the normal cache
-admission calculation. If the complete imported prefix fits the device pools,
-NIXL transfers it directly into device pages. Otherwise, if the fixed
-host-backed GPU footprint and host blocks fit, the request imports into
-the host tier. There is no context-length threshold or other heuristic, and a
-request waiting for capacity retains its choice across admission retries.
-
-A host import reads through a bounded decoder-GPU staging pool before copying
-into registered host memory. Pages needed immediately are mirrored into their
-device destinations during that copy. Both landing targets then use the same
-fused decode resolver described above.
+For supported P/D configurations, NIXL and Mooncake import offloaded main KV
+into the host tier; under a shared host pool, each node's host leader receives
+it. Admission reserves the import's host pages for its full sequence. After an
+import completes, the coordinator restores the tail page and promotes earlier
+imported pages using free GPU blocks above the read-from-host watermark.
+Promoted pages keep their host backing and follow the normal residency policy.
+A cancelled import still publishes its host prefix but restores nothing.
+Indexer KV is transferred to its GPU cache group.
 
 ## Indexer KV offloading
 
 HiSparse does not keep a private CPU copy of indexer KV. The indexer remains a
 normal prefix-cacheable GPU cache group. If `OffloadingConnector` is configured
 with HiSparse, it stores and restores that group through the generic KV
-offloading path; HiSparse continues to own only the sparse MLA host tier.
+offloading path; HiSparse continues to own only the main sparse-attention host tier.
 
 The two prefix sources can have different hit lengths. When the HiSparse host
 prefix extends beyond the device indexer prefix, the scheduler asks
 `OffloadingConnector` to restore only the missing indexer suffix, capped at the
 host prefix boundary. If that suffix is unavailable, all groups fall back to
-the shorter prefix they share. NIXL P/D transfers continue to place indexer KV
-directly in its GPU group.
+the shorter prefix they share.
 
 ## Write-back transaction
 
 A device page cannot be released until its write-back has completed.
 
 ```text
-HiSparseCoordinator                            HiSparseWorker
+HiSparseCoordinator                            HiSparseConnectorWorker
           │                                     │
-          │ lease device and host blocks      │
-          │── HiSparsePageTransfer ─────────────►│
+          │ lease device and host blocks        │
+          │── HiSparsePageTransfer ────────────►│
           │                                     │ enqueue GPU-to-host copy
           │◄── enqueued transfer ID ────────────│
-          │ free device leases                │
+          │ free device leases                  │
           │                                     │ copy reaches its event
           │◄── completed transfer ID ───────────│
           │ mark page durable                   │
@@ -223,13 +256,44 @@ it safe to free the device leases, since later GPU work cannot overtake the
 copy, but the page is not yet durable. “Completed” means the worker has
 observed the copy's event; only then does the coordinator mark the page
 durable, release its device block once the request can read from host,
-publish the host page for prefix reuse and free its host lease. A host-write event separately protects direct
-CPU readers from writes already queued on the accelerator.
+publish the host page for prefix reuse and free its host lease. A host-write
+event separately protects direct CPU readers from writes already queued on the
+accelerator.
 
 The worker transfer contains only its transfer ID and physical copy
 coordinates. Request identity and logical page state remain in the scheduler.
 
 ## Hot lookup and LRU
+
+### Speculative decode group prefetch
+
+HiSparse prefetches historical KV for layers sharing an indexer during pure
+decode batches, including multi-token verification with speculative decoding
+such as MTP. It uses the existing speculative-decoding configuration and swap
+capacity; no additional switch or backend capability flag is required.
+
+The index-producing layer resolves the current top-k once and queues each
+layer's missing rows on the group's copy stream. Each layer waits on its own
+completion event before consuming those rows, allowing later layers' copies to
+overlap earlier layers' computation. Prefill and mixed prefill/decode batches
+retain per-layer staging.
+
+This prefetch eligibility is separate from single-token device-write and host
+mirror policy. Current verification tokens remain in device pages, are excluded
+from the historical host-row swap plan, and are written by each layer before
+its attention runs. Prefetching does not publish rejected draft tokens as
+durable host KV. The benefit depends on host misses, shared-index group size,
+and how much copy work can overlap computation.
+
+The CUDA compact gather uses at most 64 thread blocks per launch. Workers loop
+over additional rows when verification expands the batch beyond that limit;
+the existing column parallelism is retained for smaller batches. This bounds
+copy-kernel occupancy while later layers are prefetched, without reading miss
+counts back to the CPU or launching a separate compaction kernel. Actual copy
+bandwidth and end-to-end latency must be measured together, since bounding the
+grid can trade peak copy throughput for compute overlap.
+
+### Row resolution
 
 The NVIDIA CUDA path keeps replacement entirely on the accelerator:
 
@@ -246,9 +310,16 @@ hot row? ──────── yes ──► existing hot physical row + upda
 choose GPU LRU victim ──► copy pinned host row ──► hot physical row
 ```
 
-ROCm is not currently supported because the fused HiSparse cache operations are
-implemented only by CUDA kernels. A future platform-specific worker may provide
-the same command, output, and cache-resolution boundaries.
+Device operations are selected by `Platform.get_hisparse_backend_cls()`. The base
+platform returns `None`; CUDA selects `CUDAHiSparseBackend` in `platforms/cuda.py`.
+Hardware plugins can provide a `HiSparseBackend` for host registration, cache
+operations, IPC events, capture queries, and transfers while reusing the common
+runtime and connector. HiSparse validates availability and cache formats before
+allocation. Streams, ordinary events, current-stream queries, and synchronization
+use `torch.Stream`, `torch.Event`, and `torch.accelerator` directly. The backend
+provides IPC event creation/import/export only for shared host pools.
+Without HiSparse, sparse attention keeps its normal stream and event path.
+ROCm does not currently provide a HiSparse backend.
 
 ## Main classes
 
@@ -256,9 +327,13 @@ the same command, output, and cache-resolution boundaries.
 | --- | --- | --- |
 | `HiSparseCoordinator` | plain scheduler component | host allocation, host prefixes, device leases, and page-transfer state machine |
 | `HiSparseConnector` | `KVConnectorBase_V1`, `SupportsHMA` | scheduler/worker metadata and lifecycle boundary |
+| `HiSparseHostManager` | `FullAttentionManager` | host-group allocation from the private host pool and prefix publication once durable |
 | `HiSparseDeviceManager` | `SingleTypeKVCacheManager` | normal block-pool bookkeeping with host-backed holes |
+| `HiSparseHotManager` | `SingleTypeKVCacheManager` | allocates a request's hot buffer once it must read from host |
 | `PagedCacheView` | immutable data object | shared device/hot HMA tensor binding |
-| `HiSparseWorker` | connector-owned worker component | worker-wide transfer scheduling and host-pool lifecycle |
+| `HiSparseConnectorWorker` | connector-owned worker component | worker-wide transfer scheduling |
+| `HiSparseHostPool` | plain worker component | pinned host backing and its registration |
+| `HiSparseBackend` | platform plugin | host registration, cache operations, IPC events and transfers |
 | `HiSparseRuntime` | plain worker-owned component | per-cache host/hot tensors, GPU LRU, and fused resolution |
 | `HiSparseCacheHandle` | plain attention component | device view and fused cache resolution |
 | `HiSparseTransferCommand` | dataclass | opaque scheduler-to-worker work |
@@ -285,6 +360,5 @@ the same command, output, and cache-resolution boundaries.
 The command/result and attention-layer boundaries can be shared. The host
 allocator, copy implementation, hot layout, and replacement policy should stay
 platform-specific. NVIDIA uses the current accelerator LRU and fused host/hot
-kernel. ROCm is not currently supported; AMD or other accelerator backends can
-implement their own worker without forcing NVIDIA's policy into the shared
-boundary.
+kernel. Other accelerators can implement `HiSparseBackend` and return its class
+path from their platform override without changing the shared control flow.

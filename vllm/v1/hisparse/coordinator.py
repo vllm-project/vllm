@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from collections.abc import Iterable, Mapping, Sequence
+import itertools
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -26,7 +27,6 @@ from vllm.v1.hisparse.types import (
     HiSparseTransferCommand,
 )
 from vllm.v1.kv_cache_interface import (
-    HiSparseDeviceSpec,
     KVCacheConfig,
 )
 from vllm.v1.request import Request
@@ -35,7 +35,7 @@ if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheManager
 
 
-@dataclass
+@dataclass(slots=True)
 class _PendingPublication:
     request: Request
     num_computed_tokens: int
@@ -46,16 +46,16 @@ class _PendingPublication:
     num_cached_blocks: int = 0
 
 
-@dataclass
+@dataclass(slots=True)
 class _HiSparseRequestState:
     """Residency bookkeeping for one request.
 
     A device page moves through three states: not yet durable (only the GPU
-    copy exists), durable (``durable_pages``: its host copy is complete) and
-    released (``released_pages``: durable, and its allocation reference was
-    released so the pool may evict it). ``pinned_durable_pages`` tracks durable pages
-    still holding their reference, which only happens before the request can
-    read from host.
+    copy exists), durable (`durable_pages`: its host copy is complete) and
+    released (`released_pages`: durable, and its allocation reference was
+    released so the pool may evict it). `pinned_durable_pages` tracks durable
+    pages still holding their reference, which only happens before the request
+    can read from host.
     """
 
     durable_pages: set[int] = field(default_factory=set)
@@ -73,7 +73,7 @@ class _HiSparseRequestState:
     stale_pages: set[int] = field(default_factory=set)
 
 
-@dataclass
+@dataclass(slots=True)
 class _PendingTransfer:
     transfer_id: int
     page: tuple[str, int]
@@ -89,12 +89,12 @@ class _PendingTransfer:
 class HiSparseCoordinator:
     """Own HiSparse host allocation, publication, page transfers, and GPU residency.
 
-    device pages are a write-back cache of the host tier. Once a page's
+    Device pages are a write-back cache of the host tier. Once a page's
     host copy is durable and its request can read from host (it has, or has
     asked for, a hot buffer), the page's allocation reference is released with
-    ``BlockPool.unpin_blocks``: the block keeps being read, but the pool counts
+    `BlockPool.unpin_blocks`: the block keeps being read, but the pool counts
     it as free and may hand it out, at which point the request stops reading it.
-    Residency changes reach the worker through ``take_residency_updates``, not
+    Residency changes reach the worker through `take_residency_updates`, not
     the block table, which stays append-only.
     """
 
@@ -105,9 +105,10 @@ class HiSparseCoordinator:
         max_model_len: int,
         *,
         num_reprefillable_tokens: int,
+        import_step_tokens: int = 0,
     ) -> None:
-        self.managers = managers
-        self.max_model_len = max_model_len
+        # Spec decode step tokens an import needs beyond its sequence.
+        self.import_step_tokens = import_step_tokens
         self.num_reprefillable_tokens = num_reprefillable_tokens
         groups = kv_cache_config.kv_cache_groups
 
@@ -115,11 +116,7 @@ class HiSparseCoordinator:
         hot_managers: list[HiSparseHotManager] = []
         device_group_ids: list[int] = []
         for group_id, (group, manager) in enumerate(zip(groups, managers)):
-            if isinstance(group.kv_cache_spec, HiSparseDeviceSpec):
-                if not isinstance(manager, HiSparseDeviceManager):
-                    raise TypeError(
-                        "HiSparse device specs require device cache managers."
-                    )
+            if isinstance(manager, HiSparseDeviceManager):
                 device_managers.append(manager)
                 device_group_ids.append(group_id)
                 assert not group.host_resident
@@ -144,8 +141,6 @@ class HiSparseCoordinator:
                 self.host_manager = manager
                 manager.coordinator = self
                 manager.bind_host_pool(num_host_blocks)
-        self.has_host_cache = self.host_manager is not None
-        self.gpu_pool: BlockPool | None = None
         self.read_from_host_watermark = 0
         if self.device_managers:
             assert self.host_manager is not None
@@ -163,7 +158,6 @@ class HiSparseCoordinator:
             if self.host_manager.block_size != device_block_size:
                 raise ValueError("HiSparse host and device block sizes must match.")
             self.max_transfers_per_step = max_model_len // device_block_size
-            self.gpu_pool = self.device_managers[0].block_pool
             # Requests start reading from host once the shared pool runs this
             # low, so admissions find evictable pages rather than pinned ones.
             hot_cost = sum(manager.blocks_per_request for manager in hot_managers)
@@ -176,6 +170,14 @@ class HiSparseCoordinator:
         self._retained_cow_copies: dict[int, tuple[KVCacheBlock, KVCacheBlock]] = {}
         # request -> prefix length an external load is still filling in.
         self._pending_import_tokens: dict[str, int] = {}
+        # request -> full-sequence host pages of an admitted import. A waiting
+        # import holds host pages and is never preempted, so the pages it has
+        # yet to allocate stay reserved against later admissions.
+        self._import_pages: dict[str, int] = {}
+        self._import_reservations: dict[str, int] = {}
+        self._num_reserved_import_pages = 0
+        # The import the admission gate last sized, kept for its allocation.
+        self._sized_import: tuple[str, int] | None = None
         # Requests whose device pages were all non-null when last scanned.
         # Pages only become null at admission or import (before the first
         # scan) and when the pool evicts a released page (_unmap_evicted_page).
@@ -189,7 +191,18 @@ class HiSparseCoordinator:
         self.gpu_copies: dict[BlockHashWithGroupId, tuple[KVCacheBlock, ...]] = {}
         self._gpu_copy_by_block: dict[int, BlockHashWithGroupId] = {}
         # Released GPU block id -> (request, page) pairs still reading it.
-        self._gpu_copy_readers: dict[int, set[tuple[str, int]]] = {}
+        self._gpu_copy_readers: dict[int, tuple[tuple[str, int], ...]] = {}
+        self._eviction_watcher = self._on_block_evicted
+
+    @property
+    def gpu_pool(self) -> BlockPool:
+        return self.device_managers[0].block_pool
+
+    def _num_device_pages(self, request_id: str) -> int:
+        return min(
+            len(manager.req_to_blocks.get(request_id, ()))
+            for manager in self.device_managers
+        )
 
     def _get_request_state(self, request_id: str) -> _HiSparseRequestState:
         state = self.request_states.get(request_id)
@@ -271,18 +284,37 @@ class HiSparseCoordinator:
         """
         if not self.gpu_copies:
             return
+        gpu_copies: dict[int, tuple[KVCacheBlock, ...]] = {}
         for page_idx, host_block in enumerate(host_blocks):
             if host_block.is_null or host_block.block_hash is None:
                 continue
             blocks = self.gpu_copies.get(host_block.block_hash)
-            if blocks is None:
-                continue
-            for manager, block in zip(self.device_managers, blocks):
-                if manager.revive_device_page(request_id, page_idx, block):
-                    manager.block_pool.touch([block])
-                    state.pinned_durable_pages.add(page_idx)
-                    if page_idx < state.synced_pages:
-                        state.stale_pages.add(page_idx)
+            if blocks is not None:
+                gpu_copies[page_idx] = blocks
+        if not gpu_copies:
+            return
+        page_indices = list(gpu_copies)
+        revived: list[KVCacheBlock] = []
+        for manager, column in zip(self.device_managers, zip(*gpu_copies.values())):
+            for page_idx, block in manager.revive_device_pages(
+                request_id, page_indices, column
+            ):
+                revived.append(block)
+                state.pinned_durable_pages.add(page_idx)
+                if page_idx < state.synced_pages:
+                    state.stale_pages.add(page_idx)
+        self.gpu_pool.touch(revived)
+
+    def _revive_pending_gpu_copies(
+        self, request_id: str, state: _HiSparseRequestState
+    ) -> None:
+        if state.pages_to_revive:
+            assert self.host_manager is not None
+            host_blocks = self.host_manager.req_to_blocks.get(request_id, ())
+            self._revive_gpu_copies(
+                request_id, state, host_blocks[: state.pages_to_revive]
+            )
+            state.pages_to_revive = 0
 
     def _record_gpu_copies(self, request_id: str, num_computed_tokens: int) -> None:
         """Index the GPU copies of just-published host pages for later hits."""
@@ -296,10 +328,20 @@ class HiSparseCoordinator:
         num_host_pages = min(
             num_computed_tokens // self.host_manager.block_size, len(host_blocks)
         )
-        for page_idx in range(state.gpu_copies_recorded_up_to, num_host_pages):
-            if page_idx in state.in_flight_transfers:
-                continue
-            self._record_gpu_copy(request_id, page_idx, host_blocks[page_idx])
+        if state.gpu_copies_recorded_up_to >= num_host_pages:
+            return
+        num_pages = min(num_host_pages, self._num_device_pages(request_id))
+        pages = [
+            page_idx
+            for page_idx in range(state.gpu_copies_recorded_up_to, num_pages)
+            if page_idx not in state.in_flight_transfers
+        ]
+        columns = [
+            manager.get_residency_pages(request_id, pages)
+            for manager in self.device_managers
+        ]
+        for page_idx, blocks in zip(pages, zip(*columns)):
+            self._store_gpu_copy(host_blocks[page_idx], blocks)
         state.gpu_copies_recorded_up_to = max(
             state.gpu_copies_recorded_up_to, num_host_pages
         )
@@ -307,16 +349,25 @@ class HiSparseCoordinator:
     def _record_gpu_copy(
         self, request_id: str, page_idx: int, host_block: KVCacheBlock
     ) -> None:
-        if host_block.is_null or host_block.block_hash is None:
+        if page_idx >= self._num_device_pages(request_id):
             return
-        blocks: list[KVCacheBlock] = []
-        for manager in self.device_managers:
-            block = manager.get_device_page(request_id, page_idx)
-            if block is None:
-                return
-            blocks.append(block)
+        blocks = tuple(
+            manager.get_residency_pages(request_id, (page_idx,))[0]
+            for manager in self.device_managers
+        )
+        self._store_gpu_copy(host_block, blocks)
+
+    def _store_gpu_copy(
+        self, host_block: KVCacheBlock, blocks: tuple[KVCacheBlock, ...]
+    ) -> None:
+        if (
+            host_block.is_null
+            or host_block.block_hash is None
+            or any(block.is_null for block in blocks)
+        ):
+            return
         self._drop_gpu_copy(host_block.block_hash)
-        self.gpu_copies[host_block.block_hash] = tuple(blocks)
+        self.gpu_copies[host_block.block_hash] = blocks
         for block in blocks:
             self._gpu_copy_by_block[block.block_id] = host_block.block_hash
 
@@ -350,48 +401,72 @@ class HiSparseCoordinator:
             for manager in self.device_managers
         )
 
-    def _device_page_blocks(
-        self, request_id: str, page_idx: int
-    ) -> list[KVCacheBlock] | None:
-        blocks: list[KVCacheBlock] = []
-        for manager in self.device_managers:
-            num_pages = len(manager.req_to_blocks.get(request_id, ()))
-            block = manager.get_device_page(request_id, page_idx)
-            if page_idx >= num_pages - ACTIVE_TAIL_PAGES or block is None:
-                return None
-            blocks.append(block)
-        return blocks
+    def _iter_releasable_pages(
+        self,
+        request_id: str,
+        state: _HiSparseRequestState,
+        page_indices: Iterable[int],
+    ) -> Iterator[tuple[int, tuple[KVCacheBlock, ...]]]:
+        """Select complete, durable pages outside the active tail."""
+        num_releasable = self._num_device_pages(request_id) - ACTIVE_TAIL_PAGES
+        pages = [
+            page_idx
+            for page_idx in page_indices
+            if page_idx < num_releasable
+            and page_idx not in state.in_flight_transfers
+            and page_idx in state.durable_pages
+        ]
+        if not pages:
+            return
+        columns = [
+            manager.get_residency_pages(request_id, pages)
+            for manager in self.device_managers
+        ]
+        null_slots = {
+            slot
+            for column in columns
+            for slot, block in enumerate(column)
+            if block.is_null
+        }
+        for slot, blocks in enumerate(zip(*columns)):
+            if slot not in null_slots:
+                yield pages[slot], blocks
 
-    def _release_page(
-        self, request_id: str, state: _HiSparseRequestState, page_idx: int
-    ) -> bool:
-        if page_idx in state.in_flight_transfers or page_idx not in state.durable_pages:
-            return False
-        blocks = self._device_page_blocks(request_id, page_idx)
-        if blocks is None:
-            return False
-        for manager, block in zip(self.device_managers, blocks):
-            self._gpu_copy_readers.setdefault(block.block_id, set()).add(
-                (request_id, page_idx)
-            )
-            manager.block_pool.unpin_blocks([block], self._on_block_evicted)
-        state.pinned_durable_pages.discard(page_idx)
-        state.released_pages.add(page_idx)
-        return True
+    def _release_pages(
+        self,
+        request_id: str,
+        state: _HiSparseRequestState,
+        page_indices: Iterable[int],
+    ) -> None:
+        """Release the pages' device blocks to the pool, in the given order."""
+        readers = self._gpu_copy_readers
+        released_pages: list[int] = []
+        released: list[KVCacheBlock] = []
+        for page_idx, blocks in self._iter_releasable_pages(
+            request_id, state, page_indices
+        ):
+            single = ((request_id, page_idx),)
+            for block in blocks:
+                current = readers.get(block.block_id)
+                readers[block.block_id] = (
+                    single if current is None else current + single
+                )
+            released_pages.append(page_idx)
+            released.extend(blocks)
+        if released:
+            state.pinned_durable_pages.difference_update(released_pages)
+            state.released_pages.update(released_pages)
+            self.gpu_pool.unpin_blocks(released, self._eviction_watcher)
 
     def _release_durable_pages(
         self, request_id: str, state: _HiSparseRequestState
     ) -> None:
         # Tail first, so a prefix loses its tail pages before its head.
-        for page_idx in sorted(state.pinned_durable_pages, reverse=True):
-            self._release_page(request_id, state, page_idx)
-
-    def _page_became_durable(
-        self, request_id: str, state: _HiSparseRequestState, page_idx: int
-    ) -> None:
-        state.pinned_durable_pages.add(page_idx)
-        if self._can_read_from_host(request_id):
-            self._release_page(request_id, state, page_idx)
+        if not state.pinned_durable_pages:
+            return
+        self._release_pages(
+            request_id, state, sorted(state.pinned_durable_pages, reverse=True)
+        )
 
     def _on_block_evicted(self, block: KVCacheBlock) -> None:
         host_hash = self._gpu_copy_by_block.get(block.block_id)
@@ -399,6 +474,16 @@ class HiSparseCoordinator:
             self._drop_gpu_copy(host_hash)
         for request_id, page_idx in self._gpu_copy_readers.pop(block.block_id, ()):
             self._unmap_evicted_page(request_id, page_idx)
+
+    def _discard_gpu_copy_reader(self, block_id: int, reader: tuple[str, int]) -> None:
+        readers = self._gpu_copy_readers.get(block_id)
+        if readers is None or reader not in readers:
+            return
+        remaining = tuple(r for r in readers if r != reader)
+        if remaining:
+            self._gpu_copy_readers[block_id] = remaining
+        else:
+            del self._gpu_copy_readers[block_id]
 
     def _unmap_evicted_page(self, request_id: str, page_idx: int) -> None:
         self._on_device_requests.discard(request_id)
@@ -409,14 +494,49 @@ class HiSparseCoordinator:
             block = manager.drop_device_page(request_id, page_idx)
             if block is None:
                 continue
-            readers = self._gpu_copy_readers.get(block.block_id)
-            if readers is not None:
-                readers.discard((request_id, page_idx))
+            self._discard_gpu_copy_reader(block.block_id, (request_id, page_idx))
         state.released_pages.discard(page_idx)
         if page_idx < state.synced_pages:
             state.stale_pages.add(page_idx)
         for hot_manager in self.hot_managers:
             hot_manager.request_hot_buffer(request_id)
+
+    def get_num_releasable_blocks(self, request_id: str) -> int:
+        """Durable device blocks a hot-first allocation can release immediately."""
+        state = self.request_states.get(request_id)
+        if state is None:
+            return 0
+        return sum(
+            block.ref_cnt == 1
+            for _, blocks in self._iter_releasable_pages(
+                request_id, state, state.pinned_durable_pages
+            )
+            for block in blocks
+        )
+
+    def try_preallocate_hot(
+        self, request_id: str, shortfall: int, available: int
+    ) -> bool:
+        """Fund this allocation only if the hot buffer fits and releasing covers
+        the shortfall."""
+        if not self.device_managers:
+            return False
+        upfront = 0
+        for manager in self.hot_managers:
+            missing = manager.get_num_required_blocks(request_id)
+            upfront += missing
+            # A running request's ordinary estimate counts its hot buffer only
+            # after it has been requested. Charge any additional hot groups here.
+            if request_id not in manager.hot_buffer_requests:
+                shortfall += missing
+        if not upfront or upfront > available:
+            return False
+        if self.get_num_releasable_blocks(request_id) < shortfall:
+            return False
+        for manager in self.hot_managers:
+            manager.preallocate(request_id)
+        self.update_residency(request_id)
+        return True
 
     def update_residency(self, request_id: str) -> None:
         """Per-step residency policy for a scheduled request.
@@ -430,15 +550,8 @@ class HiSparseCoordinator:
         if not self.device_managers:
             return
         state = self._get_request_state(request_id)
-        if state.pages_to_revive:
-            assert self.host_manager is not None
-            host_blocks = self.host_manager.req_to_blocks.get(request_id, ())
-            self._revive_gpu_copies(
-                request_id, state, host_blocks[: state.pages_to_revive]
-            )
-            state.pages_to_revive = 0
+        self._revive_pending_gpu_copies(request_id, state)
         if not self._can_read_from_host(request_id):
-            assert self.gpu_pool is not None
             if (
                 self.gpu_pool.get_num_free_blocks() >= self.read_from_host_watermark
                 and not self._fills_admission_window(request_id)
@@ -456,10 +569,9 @@ class HiSparseCoordinator:
     def advance_scheduled(self, requests: Iterable[tuple[str, int]]) -> None:
         """Run the per-step residency work for each scheduled request.
 
-        ``requests`` pairs a request id with the number of tokens computed
-        once the step completes. As in ``KVCacheCoordinator.cache_blocks``, the
-        last ``num_reprefillable_tokens`` are not final yet and are not written
-        back.
+        `requests` pairs a request id with the number of tokens computed
+        once the step completes. Multi-module MTP may still rewrite the last
+        `num_reprefillable_tokens`, so they are not written back yet.
         """
         if not self.device_managers:
             return
@@ -482,20 +594,16 @@ class HiSparseCoordinator:
         state = self._get_request_state(request_id)
         budget = max(self.max_transfers_per_step - len(self.transfers_to_send), 0)
         first_page = max(state.num_durable_prefix_pages, importing_pages)
-        for page_idx in range(first_page, num_pages):
-            if budget == 0:
-                break
-            if page_idx in state.in_flight_transfers:
-                continue
-            if page_idx in state.durable_pages:
-                continue
-            if not all(
-                manager.get_device_page(request_id, page_idx) is not None
-                for manager in self.device_managers
-            ):
-                continue
-            if self._plan_page_transfer(request_id, page_idx, runs_after_forward=True):
-                budget -= 1
+        if budget > 0 and first_page < num_pages:
+            self._plan_page_transfers(
+                request_id,
+                (
+                    page_idx
+                    for page_idx in range(first_page, num_pages)
+                    if page_idx not in state.durable_pages
+                ),
+                budget,
+            )
 
     def publish_when_durable(
         self,
@@ -509,6 +617,11 @@ class HiSparseCoordinator:
         manager = self.host_manager
         if manager is None:
             return
+        # A lookahead hash arrives only once the tokens after its page are known.
+        num_computed_tokens = min(
+            num_computed_tokens,
+            len(request.block_hashes) * manager.block_pool.hash_block_size,
+        )
         request_id = request.request_id
         self._get_request_state(request_id).pending_publication = _PendingPublication(
             request=request,
@@ -551,9 +664,48 @@ class HiSparseCoordinator:
         """Note a prefix an external load is populating in host pages."""
         self._on_device_requests.discard(request_id)
         self._pending_import_tokens[request_id] = num_tokens
+        if self._sized_import is not None and self._sized_import[0] == request_id:
+            self._import_pages[request_id] = self._sized_import[1]
+        self._sized_import = None
 
-    def finish_host_import(self, request_id: str, *, failed: bool) -> None:
-        """Publish externally populated host pages after connector completion."""
+    def size_import(self, request_id: str, num_pages: int) -> None:
+        """Note the full-sequence host pages of an import being admitted.
+
+        The admission gate runs in the same `allocate_slots` call as the
+        allocation, so the next `record_pending_host_import` is this
+        request's if it is admitted; a size left by a rejected admission is
+        discarded.
+        """
+        self._sized_import = (request_id, num_pages)
+
+    @property
+    def reserved_import_pages(self) -> int:
+        """Host pages admitted imports still need for their sequence."""
+        return self._num_reserved_import_pages
+
+    def update_import_reservation(self, request_id: str, num_held_pages: int) -> None:
+        pages = self._import_pages.get(request_id)
+        if pages is None:
+            return
+        self._set_import_reservation(request_id, max(pages - num_held_pages, 0))
+        if num_held_pages >= pages:
+            del self._import_pages[request_id]
+
+    def _set_import_reservation(self, request_id: str, num_pages: int) -> None:
+        self._num_reserved_import_pages += num_pages - self._import_reservations.pop(
+            request_id, 0
+        )
+        if num_pages > 0:
+            self._import_reservations[request_id] = num_pages
+
+    def finish_host_import(
+        self, request_id: str, *, failed: bool, restore: bool = True
+    ) -> None:
+        """Publish externally populated host pages after connector completion.
+
+        Without `restore`, the import was cancelled: its host prefix is still
+        published, but nothing is restored to the GPU.
+        """
         num_computed_tokens = self._pending_import_tokens.pop(request_id, None)
         if num_computed_tokens is None or failed or not self.device_managers:
             return
@@ -562,64 +714,130 @@ class HiSparseCoordinator:
         state = self._get_request_state(request_id)
         state.durable_pages = set(range(num_pages))
         state.num_durable_prefix_pages = num_pages
-        if num_computed_tokens:
-            self._plan_page_transfer(
-                request_id,
-                (num_computed_tokens - 1) // block_size,
-                runs_after_forward=False,
-                is_restore=True,
+        if not restore:
+            # Skip these pages when indexing GPU copies: their landing blocks
+            # were never filled.
+            state.gpu_copies_recorded_up_to = max(
+                state.gpu_copies_recorded_up_to, num_pages
+            )
+        elif num_computed_tokens:
+            # A local prefix hit's surviving GPU copies cost no copy, so revive
+            # them before promoting the rest.
+            self._revive_pending_gpu_copies(request_id, state)
+            tail_page = (num_computed_tokens - 1) // block_size
+            pages = (tail_page, *self._promote_imported_pages(request_id, tail_page))
+            self._plan_page_transfers(
+                request_id, pages, budget=len(pages), is_restore=True
             )
         self._publish_if_durable(request_id)
 
-    def _plan_page_transfer(
+    def _promote_imported_pages(self, request_id: str, num_pages: int) -> list[int]:
+        """Back an import's first `num_pages` host pages with new GPU pages.
+
+        Imports land in the host tier. While the GPU pool has room above the
+        read-from-host watermark, the imported pages are restored into device
+        pages too, so decode reads them like a locally computed prefix. They are
+        durable GPU copies of host pages: the residency policy releases them.
+
+        Promotion takes only blocks that hold no cached prefix: a host prefix
+        hit also needs its prefix-cached indexer blocks, and a promoted page
+        costs one block per device group.
+        """
+        assert self.host_manager is not None
+        num_managers = len(self.device_managers)
+        host_blocks = self.host_manager.req_to_blocks[request_id]
+        num_pages = min(num_pages, len(host_blocks), self._num_device_pages(request_id))
+        state = self._get_request_state(request_id)
+        candidates = [
+            page_idx
+            for page_idx in range(num_pages)
+            if not host_blocks[page_idx].is_null
+            and page_idx not in state.in_flight_transfers
+        ]
+        columns = [
+            manager.get_residency_pages(request_id, candidates)
+            for manager in self.device_managers
+        ]
+        pages = [
+            page_idx
+            for page_idx, blocks in zip(candidates, zip(*columns))
+            if all(block.is_null for block in blocks)
+        ]
+        spare = min(
+            self.gpu_pool.get_num_free_blocks() - self.read_from_host_watermark,
+            self.gpu_pool.get_num_uncached_free_blocks(len(pages) * num_managers),
+        )
+        pages = pages[: max(spare, 0) // num_managers]
+        if not pages:
+            return []
+        blocks = self.gpu_pool.get_new_blocks(len(pages) * num_managers)
+        for slot, manager in enumerate(self.device_managers):
+            revived = manager.revive_device_pages(
+                request_id, pages, blocks[slot::num_managers]
+            )
+            assert len(revived) == len(pages), f"Cannot promote pages of {request_id}"
+        state.stale_pages.update(
+            page_idx for page_idx in pages if page_idx < state.synced_pages
+        )
+        return pages
+
+    def _plan_page_transfers(
         self,
         request_id: str,
-        page_idx: int,
+        page_indices: Iterable[int],
+        budget: int,
         *,
-        runs_after_forward: bool,
         is_restore: bool = False,
-    ) -> bool:
+    ) -> None:
+        """Plan up to `budget` transfers for the pages, in the given order."""
         assert self.host_manager is not None
-        state = self._get_request_state(request_id)
-        if page_idx in state.in_flight_transfers:
-            return False
         host_blocks = self.host_manager.req_to_blocks.get(request_id)
-        if host_blocks is None or page_idx >= len(host_blocks):
-            return False
-        host_block = host_blocks[page_idx]
-        if host_block.is_null:
-            return False
-
-        blocks: list[KVCacheBlock] = []
-        for manager in self.device_managers:
-            block = manager.get_device_page(request_id, page_idx)
-            if block is None:
-                return False
-            blocks.append(block)
-
-        self.host_manager.block_pool.touch([host_block])
-        for manager, block in zip(self.device_managers, blocks):
-            manager.block_pool.touch([block])
-        transfer_id = self.next_transfer_id
-        self.next_transfer_id += 1
-        plan = HiSparsePageTransfer(
-            transfer_id=transfer_id,
-            host_block_id=host_block.block_id,
-            device_block_ids=tuple(block.block_id for block in blocks),
-            runs_after_forward=runs_after_forward,
-            is_restore=is_restore,
+        if host_blocks is None:
+            return
+        state = self._get_request_state(request_id)
+        num_pages = min(len(host_blocks), self._num_device_pages(request_id))
+        candidates = (
+            page_idx
+            for page_idx in page_indices
+            if page_idx < num_pages
+            and page_idx not in state.in_flight_transfers
+            and not host_blocks[page_idx].is_null
         )
-        self.pending_transfers[transfer_id] = _PendingTransfer(
-            transfer_id=transfer_id,
-            page=(request_id, page_idx),
-            request_state=state,
-            host_block=host_block,
-            device_blocks=tuple(blocks),
-            is_restore=is_restore,
-        )
-        state.in_flight_transfers[page_idx] = transfer_id
-        self.transfers_to_send.append(plan)
-        return True
+        leased_host_blocks: list[KVCacheBlock] = []
+        leased_blocks: list[KVCacheBlock] = []
+        while budget > 0 and (pages := list(itertools.islice(candidates, budget))):
+            columns = [
+                manager.get_residency_pages(request_id, pages)
+                for manager in self.device_managers
+            ]
+            for page_idx, blocks in zip(pages, zip(*columns)):
+                if any(block.is_null for block in blocks):
+                    continue
+                host_block = host_blocks[page_idx]
+                budget -= 1
+                leased_host_blocks.append(host_block)
+                leased_blocks.extend(blocks)
+                transfer_id = self.next_transfer_id
+                self.next_transfer_id += 1
+                plan = HiSparsePageTransfer(
+                    transfer_id=transfer_id,
+                    host_block_id=host_block.block_id,
+                    device_block_ids=tuple(block.block_id for block in blocks),
+                    is_restore=is_restore,
+                )
+                self.pending_transfers[transfer_id] = _PendingTransfer(
+                    transfer_id=transfer_id,
+                    page=(request_id, page_idx),
+                    request_state=state,
+                    host_block=host_block,
+                    device_blocks=blocks,
+                    is_restore=is_restore,
+                )
+                state.in_flight_transfers[page_idx] = transfer_id
+                self.transfers_to_send.append(plan)
+        if leased_blocks:
+            self.host_manager.block_pool.touch(leased_host_blocks)
+            self.gpu_pool.touch(leased_blocks)
 
     # ------------------------------------------------------------------
     # Worker-facing views
@@ -792,6 +1010,7 @@ class HiSparseCoordinator:
 
     def _apply_enqueued_transfers(self) -> None:
         """Free the GPU leases once every worker has completed the transfer."""
+        freed: list[KVCacheBlock] = []
         for pending in self.pending_transfers.values():
             if (
                 pending.enqueue_applied
@@ -799,9 +1018,12 @@ class HiSparseCoordinator:
                 or pending.worker_completions < pending.expected_worker_completions
             ):
                 continue
-            for manager, block in zip(self.device_managers, pending.device_blocks):
-                manager.block_pool.free_blocks([block])
+            freed.extend(pending.device_blocks)
             pending.enqueue_applied = True
+        if freed:
+            # Device blocks are never hashed, so each one freed is prepended:
+            # reversing keeps the queue order of freeing them one at a time.
+            self.gpu_pool.free_blocks(reversed(freed))
 
     def _complete_transfers(self) -> None:
         completed = [
@@ -811,7 +1033,8 @@ class HiSparseCoordinator:
             and pending.expected_worker_completions
             and pending.worker_completions >= pending.expected_worker_completions
         ]
-        completed_request_ids: set[str] = set()
+        completed_request_ids: dict[str, None] = {}
+        durable_runs: list[tuple[str, list[int]]] = []
         for pending in completed:
             self.pending_transfers.pop(pending.transfer_id, None)
             request_id, page_idx = pending.page
@@ -819,19 +1042,24 @@ class HiSparseCoordinator:
             if self.request_states.get(request_id) is pending.request_state:
                 if not pending.is_restore:
                     pending.request_state.durable_pages.add(page_idx)
+                completed_request_ids[request_id] = None
                 if page_idx in pending.request_state.durable_pages:
-                    self._page_became_durable(
-                        request_id, pending.request_state, page_idx
-                    )
+                    pending.request_state.pinned_durable_pages.add(page_idx)
+                    if durable_runs and durable_runs[-1][0] == request_id:
+                        durable_runs[-1][1].append(page_idx)
+                    else:
+                        durable_runs.append((request_id, [page_idx]))
                     if pending.is_restore:
                         self._record_gpu_copy(request_id, page_idx, pending.host_block)
-                completed_request_ids.add(request_id)
             elif pending.request_state.pending_publication is not None:
                 if not pending.is_restore:
                     pending.request_state.durable_pages.add(page_idx)
                 self._publish_finished_prefix(pending.request_state)
             assert self.host_manager is not None
             self.host_manager.block_pool.free_blocks([pending.host_block])
+        for request_id, pages in durable_runs:
+            if self._can_read_from_host(request_id):
+                self._release_pages(request_id, self.request_states[request_id], pages)
         for request_id in completed_request_ids:
             state = self.request_states[request_id]
             while state.num_durable_prefix_pages in state.durable_pages:
@@ -865,6 +1093,8 @@ class HiSparseCoordinator:
         """Detach the request; its durable pages stay readable GPU copies."""
         self._on_device_requests.discard(request_id)
         self._pending_import_tokens.pop(request_id, None)
+        self._import_pages.pop(request_id, None)
+        self._set_import_reservation(request_id, 0)
         state = self.request_states.pop(request_id, None)
         if state is None:
             return
@@ -888,29 +1118,48 @@ class HiSparseCoordinator:
             # Preemption can cancel a scheduled forward after its write-backs were
             # planned, so its copies do not prove that the KV was computed.
             state.pending_publication = None
-        for manager in self.device_managers:
-            blocks = manager.get_residency_row(request_id)
-            # Tail first, so a prefix loses its tail pages before its head.
-            for page_idx in reversed(range(len(blocks))):
-                block = blocks[page_idx]
-                if block.is_null:
+        rows = [
+            manager.get_residency_row(request_id) for manager in self.device_managers
+        ]
+        released: list[KVCacheBlock] = []
+        deprioritized: list[KVCacheBlock] = []
+        dropped: list[list[int]] = [[] for _ in rows]
+        # Tail pages first, each page's blocks across groups adjacent.
+        for page_idx in reversed(range(max(map(len, rows), default=0))):
+            for row, row_dropped in zip(rows, dropped):
+                if page_idx >= len(row) or row[page_idx].is_null:
                     continue
+                block = row[page_idx]
                 if page_idx in state.released_pages:
-                    readers = self._gpu_copy_readers.get(block.block_id)
-                    if readers is not None:
-                        readers.discard((request_id, page_idx))
+                    self._discard_gpu_copy_reader(
+                        block.block_id, (request_id, page_idx)
+                    )
                 elif (
                     page_idx in state.durable_pages
                     and page_idx not in state.in_flight_transfers
                 ):
-                    manager.block_pool.unpin_blocks([block], self._on_block_evicted)
+                    released.append(block)
                 else:
                     continue
-                manager.drop_device_page(request_id, page_idx)
+                deprioritized.append(block)
+                row_dropped.append(page_idx)
+        if released:
+            self.gpu_pool.unpin_blocks(released, self._eviction_watcher)
+        if deprioritized:
+            self.gpu_pool.deprioritize_blocks(
+                block
+                for block in deprioritized
+                if block.block_id not in self._gpu_copy_readers
+            )
+        for manager, row_dropped in zip(self.device_managers, dropped):
+            manager.drop_device_pages(request_id, row_dropped)
 
 
 def get_hisparse_coordinator(
     kv_cache_manager: "KVCacheManager",
+    *,
+    import_step_tokens: int | None = None,
+    num_reprefillable_tokens: int | None = None,
 ) -> HiSparseCoordinator:
     """Return the coordinator shared by a KV cache manager's HiSparse groups.
 
@@ -922,13 +1171,20 @@ def get_hisparse_coordinator(
         coordinator = getattr(manager, "coordinator", None)
         if coordinator is not None:
             assert isinstance(coordinator, HiSparseCoordinator)
+            assert import_step_tokens in (None, coordinator.import_step_tokens)
+            assert num_reprefillable_tokens in (
+                None,
+                coordinator.num_reprefillable_tokens,
+            )
             return coordinator
     coordinator = HiSparseCoordinator(
         kv_cache_manager.kv_cache_config,
         managers,
         kv_cache_manager.max_model_len,
-        num_reprefillable_tokens=kv_cache_manager.coordinator.num_reprefillable_tokens,
+        num_reprefillable_tokens=num_reprefillable_tokens or 0,
+        import_step_tokens=import_step_tokens or 0,
     )
     if coordinator.host_manager is None:
         raise ValueError("No HiSparse cache group is configured.")
+    kv_cache_manager.reclaim_blocks = coordinator.try_preallocate_hot
     return coordinator
