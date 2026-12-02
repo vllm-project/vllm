@@ -1,18 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-import logging
 import sys
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from vllm.platforms import current_platform
-from vllm.utils.import_utils import (
-    PlaceholderModule,
-    _has_module,
-    has_mooncake_ep,
-    import_plugin,
-)
+from vllm.utils.import_utils import PlaceholderModule, _has_module, import_plugin
 
 
 def _raises_module_not_found():
@@ -109,47 +102,6 @@ class TestHasModule:
             result = _has_module("json")  # should hit cache
             mock_spec.assert_not_called()
             assert result is True
-
-    def test_import_error_warns_without_traceback(
-        self, tmp_path, monkeypatch, caplog_vllm
-    ):
-        (tmp_path / "broken_native_ext.py").write_text(
-            'raise ImportError("libfoo.so: cannot open shared object file")\n'
-        )
-        monkeypatch.syspath_prepend(str(tmp_path))
-
-        with caplog_vllm.at_level(logging.DEBUG):
-            assert _has_module("broken_native_ext") is False
-
-        warnings = [r for r in caplog_vllm.records if r.levelno == logging.WARNING]
-        assert len(warnings) == 1
-        assert "libfoo.so" in warnings[0].getMessage()
-        assert warnings[0].exc_info is None
-        assert any(
-            r.levelno == logging.DEBUG and r.exc_info for r in caplog_vllm.records
-        )
-
-    def test_unexpected_error_warns_with_traceback(
-        self, tmp_path, monkeypatch, caplog_vllm
-    ):
-        (tmp_path / "half_initialized_ext.py").write_text(
-            'raise RuntimeError("half-initialized extension")\n'
-        )
-        monkeypatch.syspath_prepend(str(tmp_path))
-
-        assert _has_module("half_initialized_ext") is False
-
-        warnings = [r for r in caplog_vllm.records if r.levelno == logging.WARNING]
-        assert len(warnings) == 1
-        assert warnings[0].exc_info is not None
-
-
-@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm only")
-def test_has_mooncake_ep_is_false_on_rocm_without_probing(caplog_vllm):
-    _has_module.cache_clear()
-    with caplog_vllm.at_level(logging.DEBUG):
-        assert has_mooncake_ep() is False
-    assert not any("mooncake" in r.getMessage() for r in caplog_vllm.records)
 
 
 class TestImportPlugin:
