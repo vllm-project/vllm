@@ -29,8 +29,8 @@ from transformers import DeepseekV2Config
 from tests.v1.attention.utils import dense_kv_cache_views
 from tests.v1.core.utils import new_kv_cache_group, uniform_spec
 from tests.v1.kv_connector.unit.offloading_connector.utils import make_kv_cache_group
-from tests.v1.spec_decode.utils import fake_speculative_config
 from tests.v1.kv_connector.unit.utils import as_single_stage
+from tests.v1.spec_decode.utils import fake_speculative_config
 from vllm import LLM
 from vllm.config import (
     KVTransferConfig,
@@ -811,7 +811,9 @@ class TestNixlHandshake:
 
         # Test worker role in decode server.
         kv_cache_config = make_kv_cache_config(block_size=block_size, num_blocks=10)
-        connector = NixlConnector(vllm_config, KVConnectorRole.WORKER, as_single_stage(kv_cache_config))
+        connector = NixlConnector(
+            vllm_config, KVConnectorRole.WORKER, as_single_stage(kv_cache_config)
+        )
         connector.connector_worker = FakeNixlConnectorWorker(
             vllm_config,
             connector.engine_id,
@@ -964,7 +966,9 @@ class TestNixlHandshake:
         # with the minimal single-block registration below (num_descs == 1);
         # _fa_desc_replicated cross-checks the two.
         kv_cache_config = make_kv_cache_config(block_size=block_size, num_blocks=1)
-        connector = NixlConnector(vllm_config, KVConnectorRole.WORKER, as_single_stage(kv_cache_config))
+        connector = NixlConnector(
+            vllm_config, KVConnectorRole.WORKER, as_single_stage(kv_cache_config)
+        )
         connector.connector_worker = FakeNixlConnectorWorker(
             vllm_config,
             connector.engine_id,
@@ -2868,7 +2872,9 @@ def test_register_kv_caches(
             ],
         )
         # Create connector
-        connector = NixlConnector(vllm_config, KVConnectorRole.WORKER, as_single_stage(kv_cache_config))
+        connector = NixlConnector(
+            vllm_config, KVConnectorRole.WORKER, as_single_stage(kv_cache_config)
+        )
         connector.connector_worker = FakeNixlConnectorWorker(
             vllm_config,
             connector.engine_id,
@@ -3054,7 +3060,9 @@ def test_register_packed_dsv4_mla_cache_as_single_region(
         vllm_config = create_vllm_config(attention_backend="TRITON_ATTN")
         vllm_config.cache_config.block_size = 256
         vllm_config.cache_config.kv_cache_layout = "BLHNC"
-        connector = NixlConnector(vllm_config, KVConnectorRole.WORKER, as_single_stage(kv_cache_config))
+        connector = NixlConnector(
+            vllm_config, KVConnectorRole.WORKER, as_single_stage(kv_cache_config)
+        )
         connector.connector_worker = FakeNixlConnectorWorker(
             vllm_config,
             connector.engine_id,
@@ -3278,7 +3286,9 @@ def test_sleep_unregisters_and_restores_kv_caches(dist_init):
         raw, spec, 2, num_layers=1, layout=KVCacheLayout.BLHNC
     )
     with set_current_vllm_config(vllm_config):
-        connector = NixlConnector(vllm_config, KVConnectorRole.WORKER, as_single_stage(kv_cache_config))
+        connector = NixlConnector(
+            vllm_config, KVConnectorRole.WORKER, as_single_stage(kv_cache_config)
+        )
         connector.register_kv_caches({"layer0": cache})
     worker = connector.connector_worker
     assert worker is not None
@@ -5247,7 +5257,9 @@ def test_mla_broadcast_notif_uses_remote_request_id(
     with contextlib.ExitStack() as cleanup:
         if current_platform.is_cpu() and sys.platform == "linux":
             cleanup.callback(os.sched_setaffinity, 0, os.sched_getaffinity(0))
-        worker = NixlConnectorWorker(vllm_config, "decode_engine", as_single_stage(kv_cache_config))
+        worker = NixlConnectorWorker(
+            vllm_config, "decode_engine", as_single_stage(kv_cache_config)
+        )
         cleanup.callback(worker.shutdown)
         shape = compute_layer_kv_cache_shape_bytes(spec, kv_cache_config.num_blocks)
         cache = torch.zeros(

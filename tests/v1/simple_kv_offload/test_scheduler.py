@@ -12,7 +12,11 @@ import torch
 
 from tests.v1.core.utils import uniform_spec
 from tests.v1.kv_connector.unit.offloading_connector.utils import make_kv_cache_group
-from tests.v1.kv_connector.unit.utils import as_single_stage, create_scheduler, set_mtp_config
+from tests.v1.kv_connector.unit.utils import (
+    as_single_stage,
+    create_scheduler,
+    set_mtp_config,
+)
 from vllm import SamplingParams
 from vllm.config import (
     CacheConfig,

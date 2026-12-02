@@ -191,7 +191,9 @@ def _make_mamba_no_prefix_caching_kv_cache_config(
                 ),
             ),
         )
-    kv_cache_config = KVCacheConfig(num_blocks=4, kv_cache_tensors=[], kv_cache_groups=groups)
+    kv_cache_config = KVCacheConfig(
+        num_blocks=4, kv_cache_tensors=[], kv_cache_groups=groups
+    )
     return as_single_stage(kv_cache_config)
 
 

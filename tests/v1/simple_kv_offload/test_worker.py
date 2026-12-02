@@ -877,7 +877,9 @@ def test_cpu_caches_round_trip_on_pinned_host_buffer(hugepages, hugepage_with_fr
     )
     caches = dict(zip(names, raw.view(num_layers, num_blocks, BLOCK_BYTES)))
     page = hugepage_with_free(1) if hugepages else None
-    worker = SimpleCPUOffloadWorker(None, config, raw.nbytes, cpu_hugepage_size=page)
+    worker = SimpleCPUOffloadWorker(
+        None, as_single_stage(config), raw.nbytes, cpu_hugepage_size=page
+    )
     blocks = list(range(num_blocks))
     expected = raw.clone()
     try:

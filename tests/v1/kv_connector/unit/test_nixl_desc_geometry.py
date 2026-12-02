@@ -908,7 +908,9 @@ def test_nixl_compressed_kernel_split(layout, kernel_block_size, raises):
         set_current_vllm_config(vllm_config),
         ctx,
     ):
-        worker = NixlConnectorWorker(vllm_config, "local-engine", as_single_stage(kv_cache_config))
+        worker = NixlConnectorWorker(
+            vllm_config, "local-engine", as_single_stage(kv_cache_config)
+        )
         worker.shutdown()
 
 
@@ -1156,7 +1158,9 @@ def _whole_row_draft_worker(
         patch("threading.Thread"),
         set_current_vllm_config(vllm_config),
     ):
-        worker = NixlConnectorWorker(vllm_config, engine_id, as_single_stage(kv_cache_config))
+        worker = NixlConnectorWorker(
+            vllm_config, engine_id, as_single_stage(kv_cache_config)
+        )
         worker.use_mla = True
         worker.register_kv_caches(caches)
     return worker, raw
@@ -2072,7 +2076,9 @@ def _make_csa_linear_ple_worker(
         ),
         set_current_vllm_config(vllm_config),
     ):
-        worker = NixlConnectorWorker(vllm_config, "local-engine", as_single_stage(kv_cache_config))
+        worker = NixlConnectorWorker(
+            vllm_config, "local-engine", as_single_stage(kv_cache_config)
+        )
         tensors = [
             torch.zeros((2, stride), dtype=torch.uint8) for stride in block_strides
         ]
@@ -2351,7 +2357,9 @@ def _make_ring_worker():
         patch.object(bw, "current_platform", fake_platform),
         set_current_vllm_config(vllm_config),
     ):
-        worker = NixlConnectorWorker(vllm_config, "local-engine", as_single_stage(kv_cache_config))
+        worker = NixlConnectorWorker(
+            vllm_config, "local-engine", as_single_stage(kv_cache_config)
+        )
         tensors = [torch.zeros((2, 256), dtype=torch.uint8) for _ in range(2)]
         worker.register_kv_caches(
             {
@@ -2469,7 +2477,9 @@ def _make_shared_base_ring_worker():
         patch.object(bw, "current_platform", fake_platform),
         set_current_vllm_config(vllm_config),
     ):
-        worker = NixlConnectorWorker(vllm_config, "local-engine", as_single_stage(kv_cache_config))
+        worker = NixlConnectorWorker(
+            vllm_config, "local-engine", as_single_stage(kv_cache_config)
+        )
         swa_cache = raw.as_strided((num_blocks, swa_page), (block_stride, 1))
         ring_cache = raw.as_strided(
             (num_blocks, 1, ring_page), (block_stride, block_stride, 1)
@@ -2814,7 +2824,9 @@ def _real_model_worker(engine_id, vllm_config, kv_cache_config, caches):
         ),
         set_current_vllm_config(vllm_config),
     ):
-        worker = NixlConnectorWorker(vllm_config, engine_id, as_single_stage(kv_cache_config))
+        worker = NixlConnectorWorker(
+            vllm_config, engine_id, as_single_stage(kv_cache_config)
+        )
         worker.use_mla = use_mla
         worker.register_kv_caches(caches)
     return worker

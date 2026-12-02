@@ -801,7 +801,9 @@ def test_pipeline_stages_describe_every_stage():
     vllm_config.cache_config.kv_cache_layout = "LBNHC"
     vllm_config.parallel_config.pipeline_parallel_size = 2
 
-    stages = get_kv_cache_config(vllm_config, layer_configs, [2**30] * 4).pipeline_stages
+    stages = get_kv_cache_config(
+        vllm_config, layer_configs, [2**30] * 4
+    ).pipeline_stages
 
     page = kv_cache_planning._get_layer_block_stride(layer.spec)
     assert [stage.bytes_per_block for stage in stages] == [2 * page, 3 * page]
