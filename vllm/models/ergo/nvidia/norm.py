@@ -1,21 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Ergo norm weights: fp32 RMSNorm, checkpoint `.scale` weights and the gated
-residual coefficients."""
+"""Ergo norm weights: checkpoint `.scale` weights and the gated residual
+coefficients."""
 
 import torch
-import torch.nn.functional as F
 from torch import nn
-
-
-class ErgoRMSNorm(nn.Module):
-    def __init__(self, size: int, eps: float) -> None:
-        super().__init__()
-        self.weight = nn.Parameter(torch.ones(size, dtype=torch.float32))
-        self.eps = eps
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return F.rms_norm(x.float(), self.weight.shape, self.weight, self.eps)
 
 
 class ErgoNormScale(nn.Module):

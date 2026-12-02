@@ -9,6 +9,7 @@ from torch import nn
 from vllm import _custom_ops as ops
 from vllm.config import CacheConfig
 from vllm.model_executor.layers.attention import Attention
+from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     QKVParallelLinear,
     RowParallelLinear,
@@ -17,16 +18,6 @@ from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.rotary_embedding import get_rope
 
 from ..configs import ErgoConfig
-from .norm import ErgoRMSNorm
-
-
-def _rms_norm_rows(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
-    """`x / sqrt(mean(x²) + eps) * weight` over the last dim, in fp32, returned
-    in `x`'s dtype."""
-    a = x.float()
-    return (a / torch.sqrt(a.square().mean(-1, keepdim=True) + eps) * weight).to(
-        x.dtype
-    )
 
 
 class ErgoAttention(nn.Module):
@@ -60,8 +51,8 @@ class ErgoAttention(nn.Module):
         )
         self.q_size = self.wqkv.num_heads * self.head_dim
         self.kv_size = self.wqkv.num_kv_heads * self.head_dim
-        self.q_norm = ErgoRMSNorm(config.head_dim, config.rms_norm_eps)
-        self.k_norm = ErgoRMSNorm(config.head_dim, config.rms_norm_eps)
+        self.q_norm = RMSNorm(config.head_dim, config.rms_norm_eps, dtype=torch.float32)
+        self.k_norm = RMSNorm(config.head_dim, config.rms_norm_eps, dtype=torch.float32)
         self.rotary_emb = (
             get_rope(
                 config.head_dim,
@@ -94,9 +85,9 @@ class ErgoAttention(nn.Module):
             prefix=f"{prefix}.attn",
         )
 
-    def _norm_heads(self, heads: torch.Tensor, norm: ErgoRMSNorm) -> torch.Tensor:
-        rows = heads.reshape(-1, self.head_dim)
-        return _rms_norm_rows(rows, norm.weight, self.eps).view(heads.shape)
+    def _norm_heads(self, heads: torch.Tensor, norm: RMSNorm) -> torch.Tensor:
+        rows = heads.unflatten(-1, (-1, self.head_dim)).float()
+        return norm(rows).flatten(-2).to(heads.dtype)
 
     def forward(self, positions: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
         qkv, _ = self.wqkv(x)

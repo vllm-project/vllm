@@ -11,8 +11,8 @@ from collections.abc import Iterable
 import torch
 from torch import nn
 
-from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
+from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
@@ -29,7 +29,7 @@ from vllm.sequence import IntermediateTensors
 from ..configs import ErgoConfig
 from .attention import ErgoAttention
 from .moe import ErgoMLP, ErgoMoE, non_expert_linear_quant_config
-from .norm import ErgoResidual, ErgoRMSNorm
+from .norm import ErgoResidual
 from .ops.norm import residual_norm
 
 
@@ -46,7 +46,7 @@ class ErgoDecoderLayer(nn.Module):
         eps = config.rms_norm_eps
         quant_config = vllm_config.quant_config
         linear_quant_config = non_expert_linear_quant_config(quant_config)
-        self.attention_norm = ErgoRMSNorm(hidden_size, eps)
+        self.attention_norm = RMSNorm(hidden_size, eps, dtype=torch.float32)
         self.attention = ErgoAttention(
             config,
             layer_id,
@@ -54,9 +54,9 @@ class ErgoDecoderLayer(nn.Module):
             linear_quant_config,
             prefix=f"{prefix}.attention",
         )
-        self.post_attention_norm = ErgoRMSNorm(hidden_size, eps)
+        self.post_attention_norm = RMSNorm(hidden_size, eps, dtype=torch.float32)
         self.post_attention_residual = ErgoResidual(hidden_size)
-        self.ffn_norm = ErgoRMSNorm(hidden_size, eps)
+        self.ffn_norm = RMSNorm(hidden_size, eps, dtype=torch.float32)
         self.feed_forward: nn.Module
         if not config.num_experts:
             raise NotImplementedError("Dense Ergo models are not supported yet")
@@ -72,7 +72,7 @@ class ErgoDecoderLayer(nn.Module):
                 linear_quant_config,
                 prefix=f"{prefix}.feed_forward",
             )
-        self.post_ffn_norm = ErgoRMSNorm(hidden_size, eps)
+        self.post_ffn_norm = RMSNorm(hidden_size, eps, dtype=torch.float32)
         self.post_ffn_residual = ErgoResidual(hidden_size)
 
     def forward(
@@ -80,7 +80,7 @@ class ErgoDecoderLayer(nn.Module):
         positions: torch.Tensor,
         residual: torch.Tensor,
         attention_input: torch.Tensor,
-        next_norm: ErgoRMSNorm,
+        next_norm: RMSNorm,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Takes the normed attention input, returns the new residual and the
         input of `next_norm`'s projection (the next block or the head)."""
@@ -91,7 +91,7 @@ class ErgoDecoderLayer(nn.Module):
             self.post_attention_residual.branch_coefficient,
             self.post_attention_residual.residual_coefficient,
             self.ffn_norm.weight,
-            self.post_attention_norm.eps,
+            self.post_attention_norm.variance_epsilon,
         )
         shared = shared_scale = None
         if isinstance(self.feed_forward, ErgoMoE):
@@ -106,13 +106,12 @@ class ErgoDecoderLayer(nn.Module):
             self.post_ffn_residual.branch_coefficient,
             self.post_ffn_residual.residual_coefficient,
             next_norm.weight,
-            self.post_ffn_norm.eps,
+            self.post_ffn_norm.variance_epsilon,
             shared=shared,
             shared_scale=shared_scale,
         )
 
 
-@support_torch_compile(dynamic_arg_dims={"input_ids": 0, "positions": -1})
 class ErgoModel(nn.Module, EagleModelMixin):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
@@ -135,7 +134,9 @@ class ErgoModel(nn.Module, EagleModelMixin):
             )
             for layer_id in range(config.num_hidden_layers)
         )
-        self.norm = ErgoRMSNorm(config.hidden_size, config.rms_norm_eps)
+        self.norm = RMSNorm(
+            config.hidden_size, config.rms_norm_eps, dtype=torch.float32
+        )
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
