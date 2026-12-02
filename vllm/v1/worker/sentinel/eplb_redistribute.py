@@ -297,7 +297,12 @@ def reset_eplb_async_state(model_runner: GPUModelRunner) -> None:
             raise RuntimeError(
                 f"Async EPLB worker still in a transfer cycle after {timeout}s."
             )
-    eplb_state.async_worker_error = None
+    # A worker that a policy process failure ended stays dead, because
+    # start_async_loop() does not restart a non-None async_worker. Keep its
+    # error so step() keeps failing instead of reporting a healthy EPLB.
+    worker = eplb_state.async_worker
+    if worker is None or worker.is_alive():
+        eplb_state.async_worker_error = None
 
     eplb_state.expert_rearrangement_step = 0
     eplb_state.expert_load_window_step = 0

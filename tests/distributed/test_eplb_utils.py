@@ -26,6 +26,7 @@ from vllm.distributed.eplb.eplb_state import (
 )
 from vllm.distributed.eplb.eplb_utils import CpuGpuEvent
 from vllm.distributed.eplb.policy import AbstractEplbPolicy, EplbStats
+from vllm.distributed.eplb.policy_process import EplbPolicyProcessError
 from vllm.distributed.eplb.rebalance_execute import (
     AsyncEplbLayerResult,
     TransferMetadata,
@@ -774,6 +775,28 @@ def test_fault_tolerance_reset_refuses_a_running_async_eplb_cycle(
     assert run.state.async_worker_error is run.failure
     reset_eplb_async_state(runner)
     assert run.state.async_worker_error is None
+
+
+def test_fault_tolerance_reset_keeps_error_when_async_eplb_worker_died(
+    ft_async_eplb, monkeypatch
+):
+    """A policy process failure ends the worker thread even under fault
+    tolerance, and start_async_loop() does not restart it. The FT reset must
+    keep the error, so a retry does not report a healthy EPLB with no worker.
+    """
+    run = ft_async_eplb
+    failure = EplbPolicyProcessError("injected policy failure")
+
+    def failing_rebalance(*args, **kwargs):
+        raise failure
+
+    monkeypatch.setattr(async_worker, "run_rebalance_experts", failing_rebalance)
+    _signal_rearrangement(run.state)
+    run.state.async_worker.join(_WorkerProbe.HANG_TIMEOUT_S)
+    assert not run.state.async_worker.is_alive()
+
+    reset_eplb_async_state(SimpleNamespace(eplb_state=run.state))
+    assert isinstance(run.state.async_worker_error, EplbPolicyProcessError)
 
 
 def test_fault_tolerance_reset_succeeds_after_failed_rearrange_signal(
