@@ -7,6 +7,7 @@ import json
 from dataclasses import replace
 
 from vllm.parser.qwen3 import (
+    _PARAM_OPENER_RE,
     _PARAM_RE,
     _PARTIAL_PARAM_RE,
     CHATML_TURN_BOUNDARIES,
@@ -16,7 +17,28 @@ from vllm.parser.qwen3 import (
 )
 
 
+def _json_object_arguments(raw_args: str) -> dict | None:
+    """Return *raw_args* as a JSON object, or None if it is not a complete one.
+
+    The chat template writes string arguments verbatim inside `<function=...>`,
+    so a call in conversation history, and the model's own output, can carry a
+    JSON object instead of `<parameter=...>` tags.
+    """
+    body = raw_args.strip()
+    if not body.startswith("{"):
+        return None
+    try:
+        arguments = json.loads(body)
+    except json.JSONDecodeError:
+        return None
+    return arguments if isinstance(arguments, dict) else None
+
+
 def _mimo_arg_converter(raw_args: str, partial: bool) -> str:
+    if not _PARAM_OPENER_RE.search(raw_args):
+        arguments = _json_object_arguments(raw_args)
+        if arguments is not None:
+            return json.dumps(arguments, ensure_ascii=False)
     params = {m.group(1): m.group(2) for m in _PARAM_RE.finditer(raw_args)}
     if partial:
         match = _PARTIAL_PARAM_RE.search(_PARAM_RE.sub("", raw_args))
