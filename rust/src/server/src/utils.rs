@@ -197,6 +197,11 @@ pub fn resolve_request_context(
     }
 }
 
+/// The base request ID a handler resolved, kept in its response's extensions
+/// for the access log.
+#[derive(Debug, Clone)]
+pub struct ResolvedRequestId(pub String);
+
 /// Resolve the base external request ID before API-specific prefixes such as
 /// `chatcmpl-`.
 pub fn resolve_base_request_id(

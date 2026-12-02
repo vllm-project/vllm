@@ -293,6 +293,10 @@ pub(super) struct CompletionResponse {
     pub service_tier: Option<String>,
     pub usage: Option<Usage>,
     pub metrics: Option<PerRequestMetrics>,
+    /// Rust-only, so omitted when unset: each prompt's metrics in a batch of
+    /// several prompts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_metrics: Option<Vec<PerRequestMetrics>>,
     pub system_fingerprint: Option<String>,
     pub kv_transfer_params: Option<Value>,
     pub ec_transfer_params: Option<Value>,

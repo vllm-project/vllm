@@ -20,13 +20,24 @@ const PROMPT_TOKEN_SOURCE_LOCAL_COMPUTE: &str = "local_compute";
 const PROMPT_TOKEN_SOURCE_LOCAL_CACHE_HIT: &str = "local_cache_hit";
 const PROMPT_TOKEN_SOURCE_EXTERNAL_KV_TRANSFER: &str = "external_kv_transfer";
 
-/// Engine lifecycle timestamps used by frontend per-request response metrics.
+/// Engine lifecycle timestamps used by frontend per-request response metrics,
+/// with the engine's prefill and preemption counts for the same request.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct RequestTimestamps {
     pub queued_ts: f64,
     pub scheduled_ts: f64,
     pub first_token_ts: f64,
     pub last_token_ts: f64,
+    /// Batch timestamp of the output carrying [`Self::prefill_stats`]: the
+    /// request's first output once its prompt is prefilled. It equals
+    /// `first_token_ts` for a generating request and marks the end of the
+    /// prefill for a prefill-only one, which samples no token.
+    pub prefill_done_ts: f64,
+    /// `PREEMPTED` lifecycle events seen so far. Like the timestamps above,
+    /// counted only when engines record stats.
+    pub num_preemptions: u64,
+    /// The engine's breakdown of the prompt's prefill, sent once per request.
+    pub prefill_stats: Option<PrefillStats>,
 }
 
 /// Request-scoped metrics state tracked across streamed engine-core updates.
@@ -60,7 +71,8 @@ pub(crate) struct RequestMetricsTracker {
     first_token_latency: f64,
     num_generation_tokens: u32,
     num_preemptions: u64,
-    latest_num_cached_tokens: u32,
+    prefill_done_ts: f64,
+    prefill_stats: Option<PrefillStats>,
     is_corrupted: bool,
     /// `vllm:watermark_requests` series to count at finish, resolved when the
     /// engine reports the request's watermarking.
@@ -258,7 +270,8 @@ impl RequestMetricsTracker {
             first_token_latency: 0.0,
             num_generation_tokens: 0,
             num_preemptions: 0,
-            latest_num_cached_tokens: 0,
+            prefill_done_ts: 0.0,
+            prefill_stats: None,
             is_corrupted: false,
             watermark_requests: None,
         }
@@ -275,7 +288,8 @@ impl RequestMetricsTracker {
         output: &EngineCoreOutput,
     ) {
         if let Some(prefill_stats) = &output.prefill_stats {
-            self.latest_num_cached_tokens = prefill_stats.num_cached_tokens;
+            self.prefill_stats = Some(**prefill_stats);
+            self.prefill_done_ts = batch_timestamp;
         }
         self.num_generation_tokens += output.new_token_ids.len() as u32;
         self.handles.generation_tokens.inc_by(output.new_token_ids.len() as u64);
@@ -320,8 +334,8 @@ impl RequestMetricsTracker {
     /// Original Python finished-request stats:
     /// <https://github.com/vllm-project/vllm/blob/bc2c0c86efb28e77677a3cfb8687e976914a313a/vllm/v1/metrics/stats.py#L222-L237>
     pub(crate) fn record_finished(&self, received_at: f64, finish_reason: FinishReason) {
-        let prefill_kv_computed_tokens =
-            self.prompt_len.saturating_sub(self.latest_num_cached_tokens);
+        let num_cached_tokens = self.prefill_stats.map_or(0, |stats| stats.num_cached_tokens);
+        let prefill_kv_computed_tokens = self.prompt_len.saturating_sub(num_cached_tokens);
         let e2e_latency_seconds = received_at - self.arrival_time;
         let decode_time_seconds = diff_or_zero(self.last_token_ts, self.first_token_ts);
         let time_per_output_token_seconds = if self.num_generation_tokens > 1 {
@@ -382,13 +396,16 @@ impl RequestMetricsTracker {
         }
     }
 
-    /// Engine lifecycle timestamps recorded so far.
+    /// Engine lifecycle timestamps and counts recorded so far.
     pub(crate) fn timestamps(&self) -> RequestTimestamps {
         RequestTimestamps {
             queued_ts: self.queued_ts,
             scheduled_ts: self.scheduled_ts,
             first_token_ts: self.first_token_ts,
             last_token_ts: self.last_token_ts,
+            prefill_done_ts: self.prefill_done_ts,
+            num_preemptions: self.num_preemptions,
+            prefill_stats: self.prefill_stats,
         }
     }
 
@@ -612,12 +629,73 @@ mod tests {
                 scheduled_ts: 9.0,
                 first_token_ts: 10.0,
                 last_token_ts: 11.5,
+                prefill_done_ts: 10.0,
+                num_preemptions: 1,
+                prefill_stats: Some(PrefillStats {
+                    num_prompt_tokens: 64,
+                    num_computed_tokens: 60,
+                    num_cached_tokens: 4,
+                    num_local_cached_tokens: 4,
+                    num_external_cached_tokens: 0,
+                    ..Default::default()
+                }),
             }
         );
         assert!((tracker.first_token_latency - 0.2).abs() < 1e-9);
         assert_eq!(
             diff_or_zero(tracker.last_token_ts, tracker.first_token_ts),
             1.5
+        );
+    }
+
+    /// A prefill-only request gets one output, with no token, once its prompt
+    /// is prefilled: its batch timestamp is the only mark of the prefill's end.
+    #[test]
+    fn tracker_marks_the_end_of_a_prefill_without_tokens() {
+        let handles = Arc::new(resolve_request_metric_handles("model", 3, true));
+        let mut tracker = RequestMetricsTracker::new(handles, 100.0, 64, Some(1), None, false);
+        let prefill_stats = PrefillStats {
+            num_prompt_tokens: 64,
+            num_computed_tokens: 16,
+            num_cached_tokens: 48,
+            num_local_cached_tokens: 32,
+            num_external_cached_tokens: 16,
+            ..Default::default()
+        };
+
+        tracker.observe_output(
+            12.0,
+            100.5,
+            &vllm_engine_core_client::protocol::output::EngineCoreOutput {
+                request_id: "req-1".to_string(),
+                new_token_ids: Vec::new(),
+                finish_reason: Some(
+                    vllm_engine_core_client::protocol::output::EngineCoreFinishReason::Stop,
+                ),
+                events: Some(vec![
+                    EngineCoreEvent {
+                        r#type: EngineCoreEventType::Queued,
+                        timestamp: 10.0,
+                    },
+                    EngineCoreEvent {
+                        r#type: EngineCoreEventType::Scheduled,
+                        timestamp: 11.0,
+                    },
+                ]),
+                prefill_stats: Some(Box::new(prefill_stats)),
+                ..Default::default()
+            },
+        );
+
+        assert_eq!(
+            tracker.timestamps(),
+            RequestTimestamps {
+                queued_ts: 10.0,
+                scheduled_ts: 11.0,
+                prefill_done_ts: 12.0,
+                prefill_stats: Some(prefill_stats),
+                ..Default::default()
+            }
         );
     }
 }

@@ -224,7 +224,7 @@ impl TerminalOutput {
                 finish_reason,
                 kv_transfer_params: kv_transfer_params.map(|params| *params),
                 ec_transfer_params: ec_transfer_params.map(|params| *params),
-                timestamps,
+                timestamps: *timestamps,
             }),
             _ => None,
         }

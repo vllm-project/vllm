@@ -54,7 +54,9 @@ pub(crate) enum AssistantEvent {
     ToolCallArgumentsDelta { delta: String },
     Done {
         usage: ChatTokenUsage,
-        timestamps: RequestTimestamps,
+        /// Boxed, like `kv_transfer_params`, to keep the per-token variants of
+        /// this enum small.
+        timestamps: Box<RequestTimestamps>,
         spec_decode_metrics: Option<RequestSpecDecodeMetrics>,
         finish_reason: FinishReason,
         /// Connector-specific KV transfer parameters for disaggregated serving.

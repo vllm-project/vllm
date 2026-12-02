@@ -11074,6 +11074,67 @@ async fn access_log_records_each_response() {
     "#]].assert_debug_eq(&lines);
 }
 
+/// The access log names the request ID the handler resolved: from the
+/// `X-Request-Id` header, the body, or generated. A response without one,
+/// such as a rejection before the handler, falls back to the header.
+#[tokio::test]
+#[serial]
+async fn access_log_records_the_resolved_request_id() {
+    // Rejected by the handler, after it resolved the request ID.
+    let invalid_chat = |request_id_header: Option<&str>, body_request_id: Option<&str>| {
+        let mut body = json!({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "hello"}],
+            "max_completion_tokens": 0,
+            "stream": true,
+        });
+        if let Some(request_id) = body_request_id {
+            body["request_id"] = json!(request_id);
+        }
+        let mut request = Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header("authorization", "Bearer secret")
+            .header("content-type", "application/json");
+        if let Some(request_id) = request_id_header {
+            request = request.header("X-Request-Id", request_id);
+        }
+        request.body(Body::from(body.to_string())).expect("build request")
+    };
+    let unauthorized = Request::builder()
+        .method("GET")
+        .uri("/v1/models")
+        .header("X-Request-Id", "rejected")
+        .body(Body::empty())
+        .expect("build request");
+
+    let lines = access_log_lines(
+        AccessLogConfig::default(),
+        vec![
+            invalid_chat(Some("abc"), Some("ignored")),
+            invalid_chat(None, Some("from-body")),
+            invalid_chat(None, None),
+            unauthorized,
+        ],
+    )
+    .await;
+
+    let generated =
+        (lines[2].rsplit_once("request_id=").expect("generated request ID").1).trim_matches('"');
+    assert!(
+        generated.len() == 8 && generated.chars().all(|c| c.is_ascii_hexdigit()),
+        "{generated}"
+    );
+    expect_test::expect![[r#"
+        [
+            "INFO message=HTTP response method=POST uri=\"/v1/chat/completions\" version=HTTP/1.1 status=400 latency=<elapsed> request_id=\"abc\"",
+            "INFO message=HTTP response method=POST uri=\"/v1/chat/completions\" version=HTTP/1.1 status=400 latency=<elapsed> request_id=\"from-body\"",
+            "INFO message=HTTP response method=GET uri=\"/v1/models\" version=HTTP/1.1 status=401 latency=<elapsed> request_id=\"rejected\"",
+        ]
+    "#]]
+    .assert_debug_eq(&[&lines[..2], &lines[3..]].concat());
+}
+
 /// `--disable-access-log` removes the access log.
 #[tokio::test]
 #[serial]

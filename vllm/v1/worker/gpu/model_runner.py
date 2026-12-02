@@ -82,6 +82,7 @@ from vllm.v1.kv_cache_interface import (
     UniformTypeKVCacheSpecs,
     get_block_table_width,
 )
+from vllm.v1.metrics import flight_recorder
 from vllm.v1.outputs import (
     DraftTokenIds,
     ECConnectorOutput,
@@ -342,6 +343,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.pooling_runner: PoolingRunner | None = None
 
         self.step_timing = StepTimingCollector()
+        self.flight = flight_recorder.get()
         self.adaptive_verification: AdaptiveVerificationManager | None = None
         self.input_buffers = InputBuffers(
             max_num_reqs=self.max_num_reqs,
@@ -1939,6 +1941,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         randomize_inputs: bool = False,
     ) -> ModelRunnerOutput | IntermediateTensors | None:
         if not dummy_run:
+            if self.flight is not None:
+                self.flight.gpu_begin(scheduler_output)
             self.draft_tokens_handler.begin_step(scheduler_output)
             # Update the request states.
             self.update_pp_decode_requests()
@@ -1958,6 +1962,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 )
             if scheduler_output.total_num_scheduled_tokens == 0:
                 # No need to run the model.
+                if self.flight is not None:
+                    self.flight.gpu_cancel()
                 empty_output = self.kv_connector.no_forward(scheduler_output)
                 return self._merge_ec_connector_no_forward(
                     scheduler_output, empty_output
@@ -2218,6 +2224,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             input_batch, batch_desc.cg_mode == CUDAGraphMode.FULL
         )
         self.step_timing.forward_start()
+        if self.flight is not None:
+            self.flight.gpu_forward_start(
+                batch_desc.cg_mode, input_batch.num_tokens_after_padding
+            )
 
         # Run model.
         if batch_desc.cg_mode == CUDAGraphMode.FULL:
@@ -2267,6 +2277,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     # Eager (NONE): call the raw model directly.
                     model_output = self.model(**model_inputs)
 
+        if self.flight is not None:
+            self.flight.gpu_forward_end()
         self.kv_connector.finish_forward()
 
         if self.is_last_pp_rank:
@@ -2479,6 +2491,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             input_batch.query_start_loc,
         )
 
+        if self.flight is not None:
+            self.flight.gpu_sample_end()
         if self.speculator is not None:
             assert self.sampler is not None
             if isinstance(self.speculator, DraftModelSpeculator):
@@ -2531,6 +2545,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if defer_kv_finalize:
             self.kv_connector.finalize_step()
         model_runner_output.ec_connector_output = ec_connector_output
+        if self.flight is not None:
+            self.flight.gpu_end()
 
         return async_output
 

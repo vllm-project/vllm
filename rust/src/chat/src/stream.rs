@@ -144,7 +144,7 @@ impl ChatEventStream {
                         }),
                         token_ids,
                         usage,
-                        timestamps,
+                        timestamps: *timestamps,
                         spec_decode_metrics,
                         finish_reason,
                         kv_transfer_params: kv_transfer_params.map(|value| *value),

@@ -126,6 +126,9 @@ class BlockPool:
 
     """
 
+    # Evicted-block counters per KV cache group, set by the flight recorder.
+    flight_evictions: list[int] | None = None
+
     def __init__(
         self,
         num_gpu_blocks: int,
@@ -793,6 +796,10 @@ class BlockPool:
             # The block doesn't have hash, eviction is not needed
             return False
 
+        if self.flight_evictions is not None:
+            # The group id is the last byte of a BlockHashWithGroupId.
+            for block_hash in evicted_hashes:
+                self.flight_evictions[block_hash[-1]] += 1
         self._emit_block_removed_events(evicted_hashes)
         return True
 

@@ -8,6 +8,7 @@ mod validate;
 use std::convert::Infallible;
 use std::result::Result;
 use std::sync::Arc;
+use std::time::Instant;
 
 use asynk_strim_attr::{TryYielder, try_stream};
 use axum::Json;
@@ -15,7 +16,7 @@ use axum::extract::State;
 use axum::http::HeaderMap;
 use axum::response::sse::Event;
 use axum::response::{IntoResponse, Response};
-use futures::{Stream, StreamExt as _, future, pin_mut};
+use futures::{Stream, StreamExt as _, TryStreamExt as _, future, pin_mut};
 use serde_json::Value;
 use thiserror_ext::AsReport as _;
 use tracing::{debug, error, info, trace};
@@ -42,7 +43,7 @@ use crate::routes::openai::utils::choices::{ChoiceChunk, merge_choice_chunk_stre
 use crate::routes::openai::utils::logprobs::{
     decoded_logprobs_to_openai_chat, prompt_logprobs_to_maps,
 };
-use crate::routes::openai::utils::metrics::PerRequestMetrics;
+use crate::routes::openai::utils::metrics::{PerRequestMetrics, ServerTiming};
 use crate::routes::openai::utils::types::{
     ChatLogProbs, FunctionCallDelta, FunctionCallResponse, StreamResponseEnvelope, ToolCall,
     ToolCallDelta, Usage,
@@ -52,7 +53,10 @@ use crate::routes::openai::utils::validated_json::ValidatedJson;
 use crate::routes::openai::utils::{validate_max_output_tokens, validate_n_limit};
 use crate::routes::output_log::{LoggedOutput, chat_output_text};
 use crate::state::AppState;
-use crate::utils::{ResolvedRequestContext, resolve_request_context, sse_response, unix_timestamp};
+use crate::utils::{
+    ResolvedRequestContext, ResolvedRequestId, resolve_request_context, sse_response,
+    unix_timestamp,
+};
 
 pub(crate) fn lower_chat_request(
     request: ChatCompletionRequest,
@@ -69,8 +73,22 @@ pub async fn chat_completions(
     headers: HeaderMap,
     ValidatedJson(body): ValidatedJson<ChatCompletionRequest>,
 ) -> Response {
-    let stream = body.stream;
+    let started = Instant::now();
     let request_context = resolve_request_context(&headers, body.request_id.as_deref());
+    let request_id = ResolvedRequestId(request_context.request_id.clone());
+    let mut response = respond_chat_completions(state, started, request_context, body).await;
+    response.extensions_mut().insert(request_id);
+    response
+}
+
+/// Answer one chat completion request whose request ID is resolved.
+async fn respond_chat_completions(
+    state: Arc<AppState>,
+    started: Instant,
+    request_context: ResolvedRequestContext,
+    body: ChatCompletionRequest,
+) -> Response {
+    let stream = body.stream;
     let requested_model = body.model.as_deref().filter(|model| !model.is_empty());
     let lora_resolution = state.resolve_model_with_loras(requested_model).await;
 
@@ -98,7 +116,8 @@ pub async fn chat_completions(
     let created = unix_timestamp();
     let api_server_options = state.api_server_options;
     if prepared.prefill_only {
-        return match chat_prefill(&state, prepared, created).instrument(request_span).await {
+        return match chat_prefill(&state, prepared, created, started).instrument(request_span).await
+        {
             Ok(response) => Json(response).into_response(),
             Err(error) => error.into_response(),
         };
@@ -119,6 +138,8 @@ pub async fn chat_completions(
             return chat_submit_error("failed to submit chat request", error).into_response();
         }
     };
+    let server_timing =
+        (api_server_options.enable_per_request_metrics).then(|| ServerTiming::submitted(started));
 
     if stream {
         let chunk_streams = chat_streams
@@ -138,8 +159,14 @@ pub async fn chat_completions(
                 )
             })
             .collect();
-        let sse_stream = chat_completion_sse_stream(merge_choice_chunk_streams(chunk_streams))
-            .instrument(request_span);
+        // Only the final usage chunk carries metrics.
+        let chunks = merge_choice_chunk_streams(chunk_streams).map_ok(move |mut chunk| {
+            if let (Some(timing), Some(metrics)) = (server_timing, chunk.metrics.as_mut()) {
+                metrics.record_server_timing(timing);
+            }
+            chunk
+        });
+        let sse_stream = chat_completion_sse_stream(chunks).instrument(request_span);
 
         sse_response(sse_stream, api_server_options.sse_keep_alive_interval)
     } else {
@@ -158,7 +185,13 @@ pub async fn chat_completions(
         .instrument(request_span.clone())
         .await;
         match responses {
-            Ok(responses) => Json(merge_choice_responses(responses)).into_response(),
+            Ok(responses) => {
+                let mut response = merge_choice_responses(responses);
+                if let (Some(timing), Some(metrics)) = (server_timing, response.metrics.as_mut()) {
+                    metrics.record_server_timing(timing);
+                }
+                Json(response).into_response()
+            }
             Err(error) => error.into_response(),
         }
     }
@@ -171,6 +204,7 @@ async fn chat_prefill(
     state: &AppState,
     prepared: convert::PreparedRequest,
     created: u64,
+    started: Instant,
 ) -> Result<ChatCompletionResponse, ApiError> {
     let convert::PreparedRequest {
         request_id,
@@ -184,6 +218,7 @@ async fn chat_prefill(
         .prefill(chat_request)
         .await
         .map_err(|error| chat_submit_error("failed to submit chat prefill", error))?;
+    let server_timing = ServerTiming::submitted(started);
     let collected = stream.collect_output().await.map_err(|error| {
         server_error!("chat prefill stream failed: {}", error.to_report_string())
     })?;
@@ -193,6 +228,12 @@ async fn chat_prefill(
     }
     // Like Python, a prefill always reports its prompt-token details.
     let usage = Usage::from_token_usage(collected.usage, true, None);
+    // Unlike Python, which reports no metrics for a prefill.
+    let metrics = state.api_server_options.enable_per_request_metrics.then(|| {
+        let mut metrics = PerRequestMetrics::from_prefill_timestamps(collected.timestamps);
+        metrics.record_server_timing(server_timing);
+        metrics
+    });
     if state.api_server_options.enable_log_requests {
         info!(
             model = %response_model,
@@ -226,7 +267,7 @@ async fn chat_prefill(
         }],
         service_tier: None,
         usage: Some(usage),
-        metrics: None,
+        metrics,
         system_fingerprint: state.system_fingerprint.clone(),
         prompt_logprobs: None,
         prompt_token_ids: options.return_token_ids.then(|| collected.prompt_token_ids.to_vec()),
@@ -730,7 +771,7 @@ async fn chat_completion_chunk_stream(
                 if include_usage {
                     let metrics = PerRequestMetrics::from_request(
                         enable_per_request_metrics,
-                        timestamps,
+                        *timestamps,
                         final_usage.output_token_count,
                         spec_decode_metrics,
                     );
@@ -1387,12 +1428,13 @@ mod tests {
             Ok(ChatEvent::Done {
                 message: Default::default(),
                 usage: done_usage(1, 1, 1),
-                timestamps: vllm_llm::RequestTimestamps {
+                timestamps: Box::new(vllm_llm::RequestTimestamps {
                     queued_ts: 10.0,
                     scheduled_ts: 10.2,
                     first_token_ts: 10.5,
                     last_token_ts: 11.0,
-                },
+                    ..Default::default()
+                }),
                 spec_decode_metrics: Some(RequestSpecDecodeMetrics {
                     num_spec_tokens: 3,
                     histogram: vec![0, 1, 1, 0],

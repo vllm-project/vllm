@@ -236,8 +236,10 @@ pub enum ChatEvent {
     Done {
         message: AssistantMessage,
         usage: ChatTokenUsage,
-        /// Engine lifecycle times used by frontend response metrics.
-        timestamps: RequestTimestamps,
+        /// Engine lifecycle times used by frontend response metrics. Boxed,
+        /// like `kv_transfer_params`, to keep the per-token variants of this
+        /// enum small.
+        timestamps: Box<RequestTimestamps>,
         /// Per-request speculative-decoding statistics emitted by the engine.
         spec_decode_metrics: Option<RequestSpecDecodeMetrics>,
         finish_reason: FinishReason,

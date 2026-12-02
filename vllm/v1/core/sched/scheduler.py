@@ -63,6 +63,7 @@ from vllm.v1.kv_cache_interface import (
     get_mamba_prefill_checkpoint_position,
     is_mamba_prefill_checkpoint_valid,
 )
+from vllm.v1.metrics import flight_recorder
 from vllm.v1.metrics.perf import ModelMetrics, PerfStats
 from vllm.v1.metrics.stats import (
     KV_FETCH_COMPLETED_WAITING,
@@ -186,6 +187,7 @@ class Scheduler(SchedulerInterface):
                 self.reply_first_holdback_s,
                 self.reply_first_warmup_tokens,
             )
+        self._flight = flight_recorder.get()
         self.max_num_scheduled_tokens = (
             self.scheduler_config.max_num_scheduled_tokens
             if self.scheduler_config.max_num_scheduled_tokens is not None
@@ -890,6 +892,8 @@ class Scheduler(SchedulerInterface):
                 not warmup_tokens
                 or scheduled_timestamp - request.reply_first_queued_at < holdback_s
             ):
+                if self._flight is not None:
+                    self._flight.held_running_warmups += 1
                 req_index += 1
                 continue
             request_draft_slots = 0 if request.prefill_only else draft_slots
@@ -1181,10 +1185,19 @@ class Scheduler(SchedulerInterface):
                     )
                 )
 
+            flight = self._flight if self._flight and self._flight.active else None
+            # What ended the waiting pass, for the flight recorder.
+            stop_reason = ""
+
             def skip_request(
-                from_queue: RequestQueue, *, track_capacity: bool = True
+                from_queue: RequestQueue,
+                *,
+                track_capacity: bool = True,
+                reason: int = flight_recorder.SKIP_OTHER,
             ) -> None:
                 request_to_skip = from_queue.pop_request()
+                if flight is not None:
+                    flight.on_skip(request_to_skip, reason)
                 if track_capacity:
                     self.deferred_waiting.add(request_to_skip)
                 holds_blocks = self._holds_kv_blocks(request_to_skip)
@@ -1217,6 +1230,11 @@ class Scheduler(SchedulerInterface):
                     # only, which take neither until their KV has arrived.
                     request_queue = self.async_kv_waiting
                 else:
+                    stop_reason = (
+                        "max_running"
+                        if num_running >= self.max_num_active_reqs
+                        else "token_budget"
+                    )
                     break
                 if not request_queue:
                     break
@@ -1226,11 +1244,12 @@ class Scheduler(SchedulerInterface):
                 # Warm-ups verify no drafts, so they need no draft slots.
                 request_draft_slots = 0 if request.prefill_only else draft_slots
                 if not loads_only and input_budget <= request_draft_slots:
+                    stop_reason = "input_budget"
                     break
 
                 ready_to_schedule = self._handle_blocked_waiting_request(request)
                 if not ready_to_schedule:
-                    skip_request(request_queue)
+                    skip_request(request_queue, reason=flight_recorder.SKIP_BLOCKED)
                     continue
 
                 new_warmup_slot = (
@@ -1239,9 +1258,10 @@ class Scheduler(SchedulerInterface):
                     and request_queue is not self.kv_holding_waiting
                 )
                 limit_warmup = reply_work and request.prefill_only
-                if (
+                slots_full = (
                     new_warmup_slot and warmup_slots >= self.reply_first_prefill_slots
-                ) or (
+                )
+                if slots_full or (
                     limit_warmup
                     and (
                         not warmup_tokens
@@ -1249,7 +1269,15 @@ class Scheduler(SchedulerInterface):
                         < holdback_s
                     )
                 ):
-                    skip_request(request_queue, track_capacity=False)
+                    skip_request(
+                        request_queue,
+                        track_capacity=False,
+                        reason=(
+                            flight_recorder.SKIP_RF_SLOTS
+                            if slots_full
+                            else flight_recorder.SKIP_RF_HOLDBACK
+                        ),
+                    )
                     continue
 
                 if request.num_stale_output_tokens and not request.drop_stale_output:
@@ -1521,6 +1549,7 @@ class Scheduler(SchedulerInterface):
                     # while none is free. It waits at the head of its queue;
                     # other queues may still admit.
                     if request_queue is not self.async_kv_waiting:
+                        stop_reason = "kv_load_limit"
                         break
                     take_async_kv = False
                     continue
@@ -1725,6 +1754,7 @@ class Scheduler(SchedulerInterface):
                     if limit_warmup:
                         skip_request(request_queue, track_capacity=False)
                         continue
+                    stop_reason = "kv_blocks"
                     break
 
                 if new_warmup_slot:
@@ -1886,6 +1916,9 @@ class Scheduler(SchedulerInterface):
                         + external_load_encoder_input,
                         duplicate_encoder_inputs,
                     )
+
+            if flight is not None:
+                flight.stop_reason = stop_reason
 
             # re-queue requests skipped in this pass ahead of older skipped items.
             if step_skipped_kv_holding:
@@ -3406,6 +3439,8 @@ class Scheduler(SchedulerInterface):
         self, request: Request, delay_free_blocks: bool = False
     ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
         assert request.is_finished()
+        if self._flight is not None and self._flight.active:
+            self._flight.on_request_freed(request)
 
         if self.aux_output_connector is not None:
             self.aux_output_connector.request_finished(request)

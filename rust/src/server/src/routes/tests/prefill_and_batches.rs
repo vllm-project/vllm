@@ -4,11 +4,34 @@
 //! Zero-token chat completions, which only cache the prompt, and completions
 //! of several prompts in one request.
 
+use vllm_engine_core_client::protocol::output::{EngineCoreEvent, EngineCoreEventType};
+
 use super::*;
 
 /// An app whose engine answers `count` requests with `outputs(request)`, and
 /// the requests it received.
 async fn test_app_answering(
+    count: usize,
+    outputs: impl Fn(&EngineCoreRequest) -> EngineCoreOutputs + Send + 'static,
+) -> (
+    axum::Router,
+    MockEngineTask,
+    tokio::sync::oneshot::Receiver<Vec<EngineCoreRequest>>,
+) {
+    test_app_answering_with(
+        ApiServerOptions {
+            enable_prompt_tokens_details: true,
+            ..Default::default()
+        },
+        count,
+        outputs,
+    )
+    .await
+}
+
+/// [`test_app_answering`] with the given server options.
+async fn test_app_answering_with(
+    api_server_options: ApiServerOptions,
     count: usize,
     outputs: impl Fn(&EngineCoreRequest) -> EngineCoreOutputs + Send + 'static,
 ) -> (
@@ -48,12 +71,56 @@ async fn test_app_answering(
     .expect("connect client");
     let chat = ChatLlm::from_shared_backend(test_llm(client), Arc::new(FakeChatBackend::new()));
     let app = build_router(Arc::new(
-        AppState::new(vec!["model".to_string()], chat).with_api_server_options(ApiServerOptions {
-            enable_prompt_tokens_details: true,
-            ..Default::default()
-        }),
+        AppState::new(vec!["model".to_string()], chat).with_api_server_options(api_server_options),
     ));
     (app, engine_task, requests_rx)
+}
+
+/// One output that finishes the request in the step at `done`, after it was
+/// queued at `queued` and scheduled at `scheduled`, with a prefill that took 3
+/// prompt tokens from the caches: 2 local, 1 external.
+fn finished_output_with_lifecycle(
+    request: &EngineCoreRequest,
+    token_ids: Vec<u32>,
+    finish_reason: EngineCoreFinishReason,
+    [queued, scheduled, done]: [f64; 3],
+) -> EngineCoreOutputs {
+    let num_prompt_tokens = decode_prompt_token_ids(request).unwrap().len() as u32;
+    let event = |r#type, timestamp| EngineCoreEvent { r#type, timestamp };
+    RequestBatchOutputs {
+        outputs: vec![EngineCoreOutput {
+            events: Some(vec![
+                event(EngineCoreEventType::Queued, queued),
+                event(EngineCoreEventType::Scheduled, scheduled),
+            ]),
+            prefill_stats: Some(Box::new(PrefillStats {
+                num_prompt_tokens,
+                num_computed_tokens: num_prompt_tokens - 3,
+                num_cached_tokens: 3,
+                num_local_cached_tokens: 2,
+                num_external_cached_tokens: 1,
+                num_cache_creation_tokens: num_prompt_tokens - 3,
+            })),
+            ..request_output(&request.request_id, token_ids, Some(finish_reason))
+        }],
+        timestamp: done,
+        ..Default::default()
+    }
+    .into()
+}
+
+/// Replace the server's own timings, which differ on every run, after
+/// checking that the total covers the submission.
+fn without_server_timing(mut metrics: serde_json::Value) -> serde_json::Value {
+    let frontend_pre_ms = metrics["frontend_pre_ms"].as_f64().expect("frontend_pre_ms");
+    let server_total_ms = metrics["server_total_ms"].as_f64().expect("server_total_ms");
+    assert!(
+        0.0 <= frontend_pre_ms && frontend_pre_ms <= server_total_ms,
+        "{metrics}"
+    );
+    metrics["frontend_pre_ms"] = json!("<elapsed>");
+    metrics["server_total_ms"] = json!("<elapsed>");
+    metrics
 }
 
 /// One output that finishes the request, with its prompt's cache counts.
@@ -181,6 +248,62 @@ async fn zero_token_chat_completion_caches_the_prompt() {
         assert!(json["id"].as_str().unwrap().starts_with("chatprefill-"));
         assert_eq!(without_run_fields(json), expected.take());
     }
+}
+
+/// With per-request metrics, a prefill reports its queue time and, as its
+/// time to first token, the time until the step that completed its prefill.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn zero_token_chat_completion_reports_prefill_metrics() {
+    let (mut app, engine_task, requests) = test_app_answering_with(
+        ApiServerOptions {
+            enable_per_request_metrics: true,
+            ..Default::default()
+        },
+        1,
+        |request| {
+            finished_output_with_lifecycle(
+                request,
+                Vec::new(),
+                EngineCoreFinishReason::Stop,
+                [10.0, 10.25, 10.75],
+            )
+        },
+    )
+    .await;
+    let (status, json) = post_json(
+        &mut app,
+        "/v1/chat/completions",
+        json!({
+            "model": "model",
+            "messages": [{"role": "user", "content": "hello"}],
+            "max_completion_tokens": 0,
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    engine_task.await.expect("mock engine task");
+    let requests = requests.await.expect("engine requests");
+    let num_prompt_tokens = decode_prompt_token_ids(&requests[0]).unwrap().len();
+
+    assert_eq!(
+        without_server_timing(json["metrics"].clone()),
+        json!({
+            "time_to_first_token_ms": 500.0,
+            "generation_time_ms": null,
+            "queue_time_ms": 250.0,
+            "mean_itl_ms": null,
+            "tokens_per_second": null,
+            "speculative_decoding": null,
+            "num_computed_tokens": num_prompt_tokens - 3,
+            "num_cached_tokens": 3,
+            "num_local_cached_tokens": 2,
+            "num_external_cached_tokens": 1,
+            "num_preemptions": 0,
+            "frontend_pre_ms": "<elapsed>",
+            "server_total_ms": "<elapsed>",
+        })
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -315,6 +438,9 @@ async fn completions_of_several_prompts_answer_each_prompt() {
             (&json!(2), &json!("2"))
         ]
     );
+    // Without per-request metrics, the response keeps Python's fields.
+    assert_eq!(json["metrics"], serde_json::Value::Null);
+    assert!(json.get("prompt_metrics").is_none(), "{json}");
     // Like Python: prompt tokens add up, and the cached tokens are the last
     // prompt's.
     let prompt_lens: Vec<_> = prompts
@@ -396,4 +522,149 @@ async fn streaming_completions_of_several_prompts_are_rejected() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
     assert_eq!(json["error"]["param"], "prompt");
+}
+
+/// Unlike Python, per-request metrics of several prompts are kept, one per
+/// prompt in prompt order, in `prompt_metrics`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn completions_of_several_prompts_report_metrics_per_prompt() {
+    let (mut app, engine_task, _requests) = test_app_answering_with(
+        ApiServerOptions {
+            enable_per_request_metrics: true,
+            ..Default::default()
+        },
+        2,
+        |request| {
+            let index: f64 = request.request_id.rsplit('-').next().unwrap().parse().unwrap();
+            finished_output_with_lifecycle(
+                request,
+                vec![u32::from(b'a')],
+                EngineCoreFinishReason::Length,
+                [10.0, 10.0 + 0.25 * (index + 1.0), 11.0],
+            )
+        },
+    )
+    .await;
+    let (status, json) = post_json(
+        &mut app,
+        "/v1/completions",
+        json!({
+            "model": "model",
+            "prompt": [[11, 12, 13, 14], [15, 16, 17, 18, 19]],
+            "max_tokens": 1,
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    engine_task.await.expect("mock engine task");
+
+    assert_eq!(json["metrics"], serde_json::Value::Null);
+    let prompt_metrics: Vec<_> = json["prompt_metrics"]
+        .as_array()
+        .expect("prompt_metrics")
+        .iter()
+        .cloned()
+        .map(without_server_timing)
+        .collect();
+    let expected = |queue_time_ms: f64, num_computed_tokens: u32| {
+        json!({
+            "time_to_first_token_ms": 1000.0 - queue_time_ms,
+            "generation_time_ms": 0.0,
+            "queue_time_ms": queue_time_ms,
+            "mean_itl_ms": null,
+            "tokens_per_second": 1000.0 / (1000.0 - queue_time_ms),
+            "speculative_decoding": null,
+            "num_computed_tokens": num_computed_tokens,
+            "num_cached_tokens": 3,
+            "num_local_cached_tokens": 2,
+            "num_external_cached_tokens": 1,
+            "num_preemptions": 0,
+            "frontend_pre_ms": "<elapsed>",
+            "server_total_ms": "<elapsed>",
+        })
+    };
+    assert_eq!(prompt_metrics, [expected(250.0, 1), expected(500.0, 2)]);
+}
+
+/// The final usage chunk of a stream carries the new metrics too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn streams_report_metrics_in_their_final_usage_chunk() {
+    for (uri, body) in [
+        (
+            "/v1/chat/completions",
+            json!({
+                "model": "model",
+                "messages": [{"role": "user", "content": "hello"}],
+                "max_completion_tokens": 1,
+            }),
+        ),
+        (
+            "/v1/completions",
+            json!({"model": "model", "prompt": [11, 12, 13, 14], "max_tokens": 1}),
+        ),
+    ] {
+        let (mut app, engine_task, _requests) = test_app_answering_with(
+            ApiServerOptions {
+                enable_per_request_metrics: true,
+                ..Default::default()
+            },
+            1,
+            |request| {
+                finished_output_with_lifecycle(
+                    request,
+                    vec![u32::from(b'a')],
+                    EngineCoreFinishReason::Length,
+                    [10.0, 10.25, 10.75],
+                )
+            },
+        )
+        .await;
+        let mut body = body;
+        body.as_object_mut().unwrap().extend(
+            json!({"stream": true, "stream_options": {"include_usage": true}})
+                .as_object()
+                .unwrap()
+                .clone(),
+        );
+        let response = app
+            .call(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .expect("build request"),
+            )
+            .await
+            .expect("call app");
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+        engine_task.await.expect("mock engine task");
+        let payloads = sse_json_payloads(std::str::from_utf8(&bytes).expect("utf8 body"));
+        let (usage_chunk, chunks) = payloads.split_last().expect("usage chunk");
+        assert!(
+            chunks.iter().all(|chunk| chunk.get("metrics").is_none()),
+            "{uri}: {payloads:?}"
+        );
+
+        assert_eq!(
+            without_server_timing(usage_chunk["metrics"].clone()),
+            json!({
+                "time_to_first_token_ms": 500.0,
+                "generation_time_ms": 0.0,
+                "queue_time_ms": 250.0,
+                "tokens_per_second": 2.0,
+                "num_computed_tokens": usage_chunk["usage"]["prompt_tokens"].as_u64().unwrap() - 3,
+                "num_cached_tokens": 3,
+                "num_local_cached_tokens": 2,
+                "num_external_cached_tokens": 1,
+                "num_preemptions": 0,
+                "frontend_pre_ms": "<elapsed>",
+                "server_total_ms": "<elapsed>",
+            }),
+            "{uri}"
+        );
+    }
 }

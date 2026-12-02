@@ -284,7 +284,7 @@ pub(crate) async fn unified_event_stream(
                             engine: finished.usage,
                             reasoning_tokens: state.reasoning_tokens,
                         },
-                        timestamps: finished.timestamps,
+                        timestamps: Box::new(finished.timestamps),
                         spec_decode_metrics: finished.spec_decode_metrics,
                         finish_reason: finished.finish_reason,
                         kv_transfer_params: finished.kv_transfer_params,

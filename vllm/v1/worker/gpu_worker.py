@@ -105,6 +105,7 @@ from vllm.utils.vmm_driver import vmm_unavailable_reason
 from vllm.v1.attention.backends.utils import record_kv_cache_layout
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
+from vllm.v1.metrics import flight_recorder
 from vllm.v1.outputs import (
     AsyncModelRunnerOutput,
     DraftTokenIds,
@@ -1788,6 +1789,22 @@ class Worker(WorkerBase):
         # Weight transfer bypasses GPUModelRunner.reload_weights().
         if not self._weight_update_is_draft:
             self.model_runner.reset_lora_state()
+
+    def drain_flight_recorder(self) -> dict[str, Any] | None:
+        """Rows the flight recorder gathered since the last drain, or None
+        when VLLM_FLIGHT_RECORDER is off."""
+        return flight_recorder.drain()
+
+    def set_flight_recorder(self, active: bool) -> bool | None:
+        """Pause or resume the flight recorder; None when it is off."""
+        return flight_recorder.set_active(active)
+
+    def flight_profile_python(
+        self, seconds: float, rate: int = 50
+    ) -> dict[str, Any] | None:
+        """Sample the engine's Python stacks with py-spy; None when the flight
+        recorder is off."""
+        return flight_recorder.profile_python(seconds, rate)
 
     def shutdown(self) -> None:
         gc.unfreeze()

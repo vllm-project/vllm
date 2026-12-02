@@ -175,6 +175,8 @@ if TYPE_CHECKING:
     VLLM_USE_RUST_BENCH: bool = False
     VLLM_RUST_FRONTEND_PATH: str | None = "auto"
     VLLM_SERVER_DEV_MODE: bool = False
+    VLLM_FLIGHT_RECORDER: bool = False
+    VLLM_FLIGHT_RECORDER_DIR: str = "/tmp/vllm-flight"
     VLLM_V1_OUTPUT_PROC_CHUNK_SIZE: int = 128
     VLLM_MLA_DISABLE: bool = False
     VLLM_RAY_PER_WORKER_GPUS: float = 1.0
@@ -1549,6 +1551,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # some additional endpoints for developing and debugging,
     # e.g. `/reset_prefix_cache`
     "VLLM_SERVER_DEV_MODE": lambda: bool(int(os.getenv("VLLM_SERVER_DEV_MODE", "0"))),
+    # If set, the engine core records one row per engine step and one per
+    # request (GPU phase times from CUDA events, batch makeup, KV cache and
+    # scheduler state) for load-test diagnosis; see
+    # vllm/v1/metrics/flight_recorder.py. Rows are read with the dev-mode
+    # `/collective_rpc` method `drain_flight_recorder`.
+    "VLLM_FLIGHT_RECORDER": lambda: bool(int(os.getenv("VLLM_FLIGHT_RECORDER", "0"))),
+    # Where the flight recorder's sidecar and py-spy profiles write.
+    "VLLM_FLIGHT_RECORDER_DIR": lambda: os.getenv(
+        "VLLM_FLIGHT_RECORDER_DIR", "/tmp/vllm-flight"
+    ),
     # Controls the maximum number of requests to handle in a
     # single asyncio task when processing per-token outputs in the
     # V1 AsyncLLM interface. It is applicable when handling a high

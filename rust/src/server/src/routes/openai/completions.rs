@@ -8,6 +8,7 @@ mod validate;
 use std::convert::Infallible;
 use std::result::Result;
 use std::sync::Arc;
+use std::time::Instant;
 
 use asynk_strim_attr::{TryYielder, try_stream};
 use axum::Json;
@@ -15,7 +16,7 @@ use axum::extract::State;
 use axum::http::HeaderMap;
 use axum::response::sse::Event;
 use axum::response::{IntoResponse, Response};
-use futures::{Stream, StreamExt as _, future, pin_mut};
+use futures::{Stream, StreamExt as _, TryStreamExt as _, future, pin_mut};
 use serde_json::Value;
 use thiserror_ext::AsReport as _;
 use tracing::{debug, error, info, trace};
@@ -33,7 +34,7 @@ use super::utils::logprobs::{
     collected_logprobs_to_openai, decoded_logprobs_to_openai, decoded_prompt_logprobs_to_openai,
     prompt_logprobs_to_maps, text_end_offset, text_len,
 };
-use super::utils::metrics::PerRequestMetrics;
+use super::utils::metrics::{PerRequestMetrics, ServerTiming};
 use super::utils::types::{StreamResponseEnvelope, Usage};
 use crate::config::ApiServerOptions;
 use crate::error::{ApiError, bail_server_error, engine_error, server_error, text_submit_error};
@@ -49,7 +50,10 @@ use crate::routes::openai::utils::validated_json::ValidatedJson;
 use crate::routes::openai::utils::{validate_max_output_tokens, validate_n_limit};
 use crate::routes::output_log::LoggedOutput;
 use crate::state::AppState;
-use crate::utils::{ResolvedRequestContext, resolve_request_context, sse_response, unix_timestamp};
+use crate::utils::{
+    ResolvedRequestContext, ResolvedRequestId, resolve_request_context, sse_response,
+    unix_timestamp,
+};
 
 pub(crate) fn lower_completion_request(
     request: CompletionRequest,
@@ -68,8 +72,22 @@ pub async fn completions(
     headers: HeaderMap,
     ValidatedJson(body): ValidatedJson<CompletionRequest>,
 ) -> Response {
-    let stream = body.stream;
+    let started = Instant::now();
     let request_context = resolve_request_context(&headers, body.request_id.as_deref());
+    let request_id = ResolvedRequestId(request_context.request_id.clone());
+    let mut response = respond_completions(state, started, request_context, body).await;
+    response.extensions_mut().insert(request_id);
+    response
+}
+
+/// Answer one completions request whose request ID is resolved.
+async fn respond_completions(
+    state: Arc<AppState>,
+    started: Instant,
+    request_context: ResolvedRequestContext,
+    body: CompletionRequest,
+) -> Response {
+    let stream = body.stream;
     let requested_model = body.model.as_deref().filter(|model| !model.is_empty());
     let lora_resolution = state.resolve_model_with_loras(requested_model).await;
     let processor = state.chat.text().request_processor();
@@ -136,7 +154,11 @@ pub async fn completions(
             .instrument(request_span.clone())
             .await
         {
-            Ok(streams) => prompt_streams.push((prepared.options, streams)),
+            Ok(streams) => {
+                let server_timing = (api_server_options.enable_per_request_metrics)
+                    .then(|| ServerTiming::submitted(started));
+                prompt_streams.push((prepared.options, streams, server_timing));
+            }
             Err(error) => {
                 return text_submit_error("failed to submit completion request", error)
                     .into_response();
@@ -146,7 +168,8 @@ pub async fn completions(
 
     if stream {
         // Lowering rejects streaming several prompts.
-        let (options, text_streams) = prompt_streams.pop().expect("one streamed prompt");
+        let (options, text_streams, server_timing) =
+            prompt_streams.pop().expect("one streamed prompt");
         let chunk_streams = text_streams
             .into_iter()
             .map(|text_stream| {
@@ -161,13 +184,21 @@ pub async fn completions(
                 )
             })
             .collect();
-        let sse_stream = completion_sse_stream(merge_choice_chunk_streams(chunk_streams))
-            .instrument(request_span);
+        // Only the final usage chunk carries metrics.
+        let chunks = merge_choice_chunk_streams(chunk_streams).map_ok(move |mut chunk| {
+            let (CompletionSseChunk::Chunk(response) | CompletionSseChunk::Usage(response)) =
+                &mut chunk;
+            if let (Some(timing), Some(metrics)) = (server_timing, response.metrics.as_mut()) {
+                metrics.record_server_timing(timing);
+            }
+            chunk
+        });
+        let sse_stream = completion_sse_stream(chunks).instrument(request_span);
 
         sse_response(sse_stream, api_server_options.sse_keep_alive_interval)
     } else {
-        let responses =
-            future::try_join_all(prompt_streams.into_iter().map(|(options, text_streams)| {
+        let responses = future::try_join_all(prompt_streams.into_iter().map(
+            |(options, text_streams, server_timing)| {
                 let responses = future::try_join_all(text_streams.into_iter().map(|text_stream| {
                     collect_completion(
                         text_stream,
@@ -179,12 +210,25 @@ pub async fn completions(
                         options.clone(),
                     )
                 }));
-                async move { responses.await.map(merge_choice_responses) }
-            }))
-            .instrument(request_span.clone())
-            .await;
+                async move {
+                    let mut response = merge_choice_responses(responses.await?);
+                    if let (Some(timing), Some(metrics)) =
+                        (server_timing, response.metrics.as_mut())
+                    {
+                        metrics.record_server_timing(timing);
+                    }
+                    Ok::<_, ApiError>(response)
+                }
+            },
+        ))
+        .instrument(request_span.clone())
+        .await;
         match responses {
-            Ok(responses) => Json(merge_prompt_responses(responses)).into_response(),
+            Ok(responses) => Json(merge_prompt_responses(
+                responses,
+                api_server_options.enable_per_request_metrics,
+            ))
+            .into_response(),
             Err(error) => error.into_response(),
         }
     }
@@ -215,7 +259,17 @@ fn merge_choice_responses(responses: Vec<CompletionResponse>) -> CompletionRespo
 /// gets index `p * n + i`, usage adds up per [`Usage::add_prompt`], the
 /// transfer params come from the first prompt, and per-request metrics are
 /// reported only for a single prompt.
-fn merge_prompt_responses(responses: Vec<CompletionResponse>) -> CompletionResponse {
+///
+/// Unlike Python, which drops the metrics of several prompts, timing metrics
+/// keep them in `prompt_metrics`, one per prompt in prompt order, when every
+/// prompt reports them (`n = 1`).
+fn merge_prompt_responses(
+    responses: Vec<CompletionResponse>,
+    enable_per_request_metrics: bool,
+) -> CompletionResponse {
+    let prompt_metrics = (enable_per_request_metrics && responses.len() > 1)
+        .then(|| responses.iter().map(|response| response.metrics.clone()).collect())
+        .flatten();
     let mut responses = responses.into_iter();
     let mut merged = responses.next().expect("a request has at least one prompt");
     for response in responses {
@@ -229,6 +283,7 @@ fn merge_prompt_responses(responses: Vec<CompletionResponse>) -> CompletionRespo
             choice
         }));
     }
+    merged.prompt_metrics = prompt_metrics;
     merged
 }
 
@@ -378,6 +433,7 @@ async fn collect_completion(
         service_tier: None,
         usage: Some(usage),
         metrics,
+        prompt_metrics: None,
         system_fingerprint,
         kv_transfer_params: collected.kv_transfer_params,
         ec_transfer_params: collected.ec_transfer_params,
@@ -919,6 +975,7 @@ mod tests {
                             scheduled_ts: 10.2,
                             first_token_ts: 10.5,
                             last_token_ts: 10.5,
+                            ..Default::default()
                         },
                         weight_versions: None,
                     }),
@@ -1057,6 +1114,7 @@ mod tests {
                         scheduled_ts: 10.2,
                         first_token_ts: 10.5,
                         last_token_ts: 11.0,
+                        ..Default::default()
                     },
                     weight_versions: None,
                 }),

@@ -152,7 +152,7 @@ impl StructuredEventState {
     fn finish(
         &mut self,
         usage: ChatTokenUsage,
-        timestamps: RequestTimestamps,
+        timestamps: Box<RequestTimestamps>,
         spec_decode_metrics: Option<RequestSpecDecodeMetrics>,
         finish_reason: FinishReason,
         kv_transfer_params: Option<Box<serde_json::Value>>,
