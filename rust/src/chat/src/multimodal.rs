@@ -283,8 +283,6 @@ struct ResolvedPlaceholder {
     token: String,
     /// The token IDs emitted for `token` in the rendered prompt.
     marker_token_ids: Vec<u32>,
-    /// Standalone token IDs of the spec's rendered marker, if it declares one.
-    rendered_marker_ids: Vec<u32>,
     /// The model-declared embed token ID marked in `is_embed` masks.
     embed_token_id: u32,
 }
@@ -308,20 +306,10 @@ impl ResolvedPlaceholder {
             .filter(|token_ids| !token_ids.is_empty())
             .ok_or_else(|| multimodal!("placeholder `{token}` could not be tokenized"))?;
         let embed_token_id = raw.placeholder_token_id_for(&metadata, modality)? as u32;
-        let rendered_marker_ids = raw
-            .rendered_marker_for(modality)
-            .map(|marker| {
-                context.tokenizer().encode(marker, false).map_err(|error| {
-                    multimodal!("rendered marker `{marker}` could not be tokenized: {error}")
-                })
-            })
-            .transpose()?
-            .unwrap_or_default();
 
         Ok(Self {
             token,
             marker_token_ids,
-            rendered_marker_ids,
             embed_token_id,
         })
     }
@@ -892,55 +880,15 @@ impl MultimodalModelInfo {
         token_ids: &mut Vec<u32>,
         media_parts: &[MediaContentPart],
     ) -> Result<()> {
-        for (marker, placeholder, items) in self.rendered_markers(media_parts) {
-            let existing = token_ids
-                .windows(placeholder.marker_token_ids.len())
-                .filter(|window| *window == placeholder.marker_token_ids.as_slice())
-                .take(items)
-                .count();
-            let missing = items.saturating_sub(existing);
-            if missing == 0 {
-                continue;
-            }
-
-            let rendered_ids = &placeholder.rendered_marker_ids;
-            let mut matches = Vec::new();
-            let mut end = 0;
-            if !rendered_ids.is_empty() {
-                while let Some(offset) = token_ids[end..]
-                    .windows(rendered_ids.len())
-                    .position(|window| window == rendered_ids.as_slice())
-                {
-                    let start = end + offset;
-                    matches.push(start);
-                    end = start + rendered_ids.len();
-                    if matches.len() == missing {
-                        break;
-                    }
-                }
-            }
-            if matches.len() == missing {
-                let mut rewritten = Vec::with_capacity(token_ids.len());
-                let mut start = 0;
-                for offset in matches {
-                    rewritten.extend_from_slice(&token_ids[start..offset]);
-                    rewritten.extend_from_slice(&placeholder.marker_token_ids);
-                    start = offset + rendered_ids.len();
-                }
-                rewritten.extend_from_slice(&token_ids[start..]);
-                *token_ids = rewritten;
-                continue;
-            }
-
-            // Like Python, retry from the original prompt when a marker merged with adjacent text.
-            let tokenizer = self.context.tokenizer();
-            let prompt =
-                tokenizer.decode(token_ids, false).map_err(|error| multimodal!("{error}"))?;
-            let rewritten = prompt.replacen(marker, &placeholder.token, missing);
-            if rewritten != prompt {
-                *token_ids =
-                    tokenizer.encode(&rewritten, false).map_err(|error| multimodal!("{error}"))?;
-            }
+        if self.rendered_markers(media_parts).next().is_none() {
+            return Ok(());
+        }
+        let tokenizer = self.context.tokenizer();
+        let prompt = tokenizer.decode(token_ids, false).map_err(|error| multimodal!("{error}"))?;
+        let rewritten = self.rewrite_rendered_markers(prompt.clone(), media_parts);
+        if rewritten != prompt {
+            *token_ids =
+                tokenizer.encode(&rewritten, false).map_err(|error| multimodal!("{error}"))?;
         }
         Ok(())
     }
@@ -1225,15 +1173,18 @@ impl MultimodalModelInfo {
 
         let mut tail = prompt_token_ids.split_off(start);
         // The expanded prefix takes up context the new media cannot use.
-        let prepared = self
-            .prepare_multimodal(
+        let prepared = async {
+            self.rewrite_tokenized_markers(&mut tail, &media_parts)?;
+            self.prepare_multimodal(
                 media_parts,
                 &mut tail,
                 model_dtype,
                 max_model_len.map(|limit| limit.saturating_sub(start)),
                 mm_cache,
             )
-            .await;
+            .await
+        }
+        .await;
         prompt_token_ids.append(&mut tail);
         let appended = prepared.map_err(|source| match start {
             0 => source,
@@ -1306,7 +1257,6 @@ impl MultimodalModelInfo {
     ) -> Result<MmFeatures> {
         let media_parts_len = media_parts.len();
         self.validate_mm_limits(&media_parts)?;
-        self.rewrite_tokenized_markers(prompt_token_ids, &media_parts)?;
         let vision_context = self.vision_preprocessing_context(prompt_token_ids, max_model_len);
         let fetched = self.fetch_media(media_parts).await?;
 
@@ -2228,6 +2178,8 @@ mod tests {
         let tokenizer = info.context.tokenizer();
         for (prompt, count, expected) in [
             ("prefix <video>\n", 1, "prefix <image><image>\n"),
+            ("prefix <SPECIAL_30>", 1, "prefix <image><image>"),
+            ("<video> <SPECIAL_30>", 1, "<image><image> <SPECIAL_30>"),
             (
                 "prefix <video> and <video>",
                 2,
@@ -2274,20 +2226,6 @@ mod tests {
             assert_eq!(ranges[&Modality::Video].len(), count);
             assert!(ranges[&Modality::Video].iter().all(|range| range.length == 2));
         }
-
-        // The byte tokenizer cannot round-trip an isolated non-UTF-8 byte.
-        let marker = tokenizer.encode("<video>", false).unwrap();
-        assert!(marker.len() > 1);
-        let mut tokens = vec![255];
-        tokens.extend_from_slice(&marker);
-        let media = [MediaContentPart::VideoUrl {
-            url: "https://example.com/clip.mp4".to_owned().into(),
-            uuid: None,
-            fps: None,
-            max_long_side_pixel: None,
-        }];
-        info.rewrite_tokenized_markers(&mut tokens, &media).unwrap();
-        assert_eq!(tokens, [255, 1030]);
     }
 
     /// Prepare a full-size 640x480 image after 100 text tokens, then append

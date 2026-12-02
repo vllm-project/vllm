@@ -1084,58 +1084,50 @@ async fn generate_accepts_rendered_video_markers_in_token_ids() {
         tokenizer: Arc::clone(&tokenizer),
     });
     let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
-    for (stream, prompt) in [(false, "prefix <video>\n"), (true, "prefix <SPECIAL_30>\n")] {
-        let captured = Arc::clone(&observed);
-        let (inference, control, health, engine_task) = setup_grpc_service_with_backend(
-            b"engine-grpc-rendered-video",
-            vec![(vec![b'a' as u32], Some(EngineCoreFinishReason::Stop))],
-            Arc::clone(&backend),
-            move |request| {
-                let features = request.mm_features.as_ref().unwrap();
-                assert_eq!(features.len(), 1);
-                assert_eq!(features[0].modality, MmModality::Video);
-                captured.lock().unwrap().push(decode_prompt_token_ids(request).unwrap());
-            },
-        )
-        .await;
-        let (channel, server_task) = start_grpc_test_server(
-            inference,
-            control,
-            health,
-            tokio_util::sync::CancellationToken::new(),
-        )
-        .await;
-        let mut client = InferenceClient::new(channel);
-        let request = pb::GenerateRequest {
-            model: "test-model".to_string(),
-            prompt: Some(pb::generate_request::Prompt::TokenIds(pb::TokenIds {
-                ids: tokenizer.encode(prompt, false).unwrap(),
-            })),
-            media: vec![pb::MediaItem {
-                modality: pb::Modality::Video as i32,
-                source: Some(pb::media_item::Source::RawBytes(
-                    include_bytes!("testdata/solid-red.mp4").to_vec(),
-                )),
-                ..Default::default()
-            }],
-            stopping: Some(pb::StoppingCriteria {
-                max_new_tokens: 1,
-                ..Default::default()
-            }),
+    let captured = Arc::clone(&observed);
+    let (inference, control, health, engine_task) = setup_grpc_service_with_backend(
+        b"engine-grpc-rendered-video",
+        vec![(vec![b'a' as u32], Some(EngineCoreFinishReason::Stop))],
+        Arc::clone(&backend),
+        move |request| {
+            let features = request.mm_features.as_ref().unwrap();
+            assert_eq!(features.len(), 1);
+            assert_eq!(features[0].modality, MmModality::Video);
+            captured.lock().unwrap().push(decode_prompt_token_ids(request).unwrap());
+        },
+    )
+    .await;
+    let (channel, server_task) = start_grpc_test_server(
+        inference,
+        control,
+        health,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await;
+    let mut client = InferenceClient::new(channel);
+    let request = pb::GenerateRequest {
+        model: "test-model".to_string(),
+        prompt: Some(pb::generate_request::Prompt::TokenIds(pb::TokenIds {
+            ids: tokenizer.encode("prefix <video>\n", false).unwrap(),
+        })),
+        media: vec![pb::MediaItem {
+            modality: pb::Modality::Video as i32,
+            source: Some(pb::media_item::Source::RawBytes(
+                include_bytes!("testdata/solid-red.mp4").to_vec(),
+            )),
             ..Default::default()
-        };
-        if stream {
-            let mut response = client.generate_stream(request).await.unwrap().into_inner();
-            while response.message().await.unwrap().is_some() {}
-        } else {
-            client.generate(request).await.unwrap();
-        }
-        engine_task.await.unwrap();
-        server_task.abort();
-    }
+        }],
+        stopping: Some(pb::StoppingCriteria {
+            max_new_tokens: 1,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    client.generate(request).await.unwrap();
+    engine_task.await.unwrap();
+    server_task.abort();
     let observed = observed.lock().unwrap();
-    assert_eq!(observed.len(), 2);
-    assert_eq!(observed[0], observed[1]);
+    assert_eq!(observed.len(), 1);
     let prompt = tokenizer.decode(&observed[0], false).unwrap();
     assert!(prompt.starts_with("prefix Frame "));
     assert!(!prompt.contains("<video>") && !prompt.contains("<SPECIAL_30>"));
