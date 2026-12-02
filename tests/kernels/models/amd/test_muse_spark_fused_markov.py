@@ -19,6 +19,9 @@ cached logit of its own round differed.
 The sampling itself is checked exactly: each fused draft token must be the
 token that vLLM's sampler (DSparkSpeculator._sample_logits) draws from the
 logits that the fused launch cached for that request and round.
+
+fused_markov_tp (the rounds as one vocabulary-sharded launch) must give
+fused_markov's draft tokens and cache bits.
 """
 
 import os
@@ -245,3 +248,95 @@ def test_fused_markov_falls_back():
     s.model.d2t_is_identity = False
     assert not fused_markov.sample_sequential(s, 1, hidden)
     assert not s.draft_tokens.any()
+
+
+# fused_markov_tp: the 8 TP ranks of its vocabulary-sharded launch emulated in one
+# launch on this GPU, on a vocabulary small enough for all programs to be
+# resident. Every rank must hold fused_markov's draft tokens and its whole draft
+# logits cache, bit for bit.
+TP_W, TP_VOCAB = 8, 8 * 3000  # 12 programs a rank at block 256
+POISON = 0x7FC1  # a bf16 NaN
+
+
+def _fused_markov(s, num_reqs):
+    from vllm.models.muse_spark.amd.ops import fused_markov
+
+    s.draft_tokens.zero_()
+    if s.draft_logits is not None:
+        s.draft_logits.values.view(torch.int16).fill_(POISON)
+    hidden = torch.zeros(MAX_REQS * N_SPEC, 8, device="cuda")
+    assert fused_markov.sample_sequential(s, num_reqs, hidden)
+    cache = None if s.draft_logits is None else s.draft_logits.values.clone()
+    return s.draft_tokens.clone(), cache
+
+
+class _Ranks:
+    """TP_W emulated ranks: their caches, token buffers and base-logit slices."""
+
+    def __init__(self, s, num_reqs):
+        from vllm.models.muse_spark.amd.ops import fused_markov_tp
+
+        self.s, self.num_reqs, self.m = s, num_reqs, fused_markov_tp
+        self.st = fused_markov_tp.setup(s, emulate=TP_W)
+        vs = TP_VOCAB // TP_W
+        self.tok = torch.zeros(TP_W, MAX_REQS, N_SPEC, dtype=torch.int64).cuda()
+        self.caches = None
+        if s.draft_logits is not None:
+            self.caches = s.draft_logits.values.expand(TP_W, -1, -1, -1).clone()
+            self.st.cache_tab.copy_(torch.tensor([c.data_ptr() for c in self.caches]))
+        b = s.model.base[: num_reqs * N_SPEC]
+        self.base = torch.stack([b[:, r * vs : (r + 1) * vs] for r in range(TP_W)])
+
+    def poison(self):
+        self.tok.fill_(-7)
+        if self.caches is not None:
+            self.caches.view(torch.int16).fill_(POISON)
+
+    def run(self):
+        self.m.launch(self.s, self.st, self.num_reqs, self.base, tokens=self.tok)
+
+    def assert_equal(self, tokens, cache):
+        n = self.num_reqs
+        for r in range(TP_W):
+            assert torch.equal(self.tok[r, :n], tokens[:n]), f"rank {r} tokens"
+            if cache is not None:
+                assert self.caches is not None
+                bits = self.caches[r].view(torch.int16)
+                assert torch.equal(bits, cache.view(torch.int16)), f"rank {r} cache"
+        assert all(int(m[0]) == 0 for m in self.st.mbox_t), "health"
+
+
+@pytest.mark.parametrize("num_reqs", [1, 2, 3, 8, 16])
+@pytest.mark.parametrize(("temp", "greedy"), [(0.0, False), (1.0, False), (0, True)])
+def test_sharded_rounds_match_fused_markov(monkeypatch, num_reqs, temp, greedy):
+    monkeypatch.setitem(globals(), "VOCAB", TP_VOCAB)
+    monkeypatch.setitem(globals(), "DRAFT", "")
+    s = _speculator(temp, seed=num_reqs, greedy=greedy)
+    tokens, cache = _fused_markov(s, num_reqs)
+    ranks = _Ranks(s, num_reqs)
+    ranks.poison()
+    ranks.run()
+    torch.accelerator.synchronize()
+    ranks.assert_equal(tokens, cache)
+
+
+def test_graph_replays_with_new_inputs(monkeypatch):
+    monkeypatch.setitem(globals(), "VOCAB", TP_VOCAB)
+    monkeypatch.setitem(globals(), "DRAFT", "")
+    s = _speculator(1.0, seed=3)
+    ranks = _Ranks(s, 2)
+    ranks.run()
+    torch.accelerator.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        ranks.run()
+    g = torch.Generator(device="cuda").manual_seed(5)
+    for _ in range(20):
+        s.input_buffers.input_ids.random_(0, TP_VOCAB, generator=g)
+        s.seeds.random_(0, 2**62, generator=g)
+        tokens, cache = _fused_markov(s, 2)
+        ranks.poison()
+        graph.replay()
+        torch.accelerator.synchronize()
+        ranks.assert_equal(tokens, cache)
+    assert all(int(m[16]) == 21 for m in ranks.st.mbox_t), "launch counters"

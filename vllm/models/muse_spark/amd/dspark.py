@@ -42,7 +42,7 @@ from vllm.model_executor.models.utils import (
 from vllm.model_executor.utils import refill_derived
 from vllm.models.muse_spark.amd.model import MuseSparkDecoderLayer
 from vllm.models.muse_spark.amd.mono.drafter import maybe_attach_drafter
-from vllm.models.muse_spark.amd.ops import fused_markov
+from vllm.models.muse_spark.amd.ops import fused_markov_tp
 from vllm.models.muse_spark.amd.ops.fused_markov_sampling import (
     MuseSparkFusedMarkov,
     use_fused_markov_sampling,
@@ -394,14 +394,14 @@ class MuseSparkDSparkForCausalLM(Qwen3DSparkForCausalLM):
         else:
             self.output_multiplier = 1.0
         self.output_soft_cap_temp = self.config.output_soft_cap_temp
-        # With --monokernel on ROCm, a Markov round of the speculator's
-        # sequential sampling is one launch. Batch-sharded sampling keeps its
-        # own sharded loop.
+        # With --monokernel on ROCm, the speculator's sequential sampling is one
+        # vocabulary-sharded launch (one launch a round where it does not apply).
+        # Batch-sharded sampling keeps its own sharded loop.
         if (
             vllm_config.kernel_config.monokernel
             and not vllm_config.parallel_config.enable_batch_sharded_sampling
         ):
-            self.sample_sequential = fused_markov.sample_sequential  # type: ignore[assignment]
+            self.sample_sequential = fused_markov_tp.sample_sequential  # type: ignore[assignment]
         if use_fused_markov_sampling(vllm_config):
             fused = MuseSparkFusedMarkov(self)
             self.sample_sequential = fused.sample  # type: ignore[assignment]
