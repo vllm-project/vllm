@@ -567,11 +567,12 @@ class ServerRole:
             if claim.job is not None:
                 self._register_claim(lookup, claim.job)
             # A HIT evicted before the claim could pin it is pending again.
-            for h in (*claim.pending_keys, *claim.missing_keys):
+            for h in claim.pending_keys:
                 lookup.resolved.pop(h, None)
                 lookup.pending.add(h)
-            # A key the primary cannot take back now is not served.
-            for h in claim.rejected_keys:
+            # A key no tier holds, or that the primary cannot take back now, is
+            # not served.
+            for h in (*claim.missing_keys, *claim.rejected_keys):
                 lookup.resolved[h] = False
                 lookup.pending.discard(h)
         return [h for h in new_hits if lookup.resolved.get(h)]

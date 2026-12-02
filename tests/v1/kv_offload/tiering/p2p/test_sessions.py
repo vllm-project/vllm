@@ -1801,9 +1801,11 @@ class TestServerLookupHandling:
         resps = _lookup_resps(conn, sent_before)
         assert [r[LookupRespMsg.HITS] for r in resps] == [[False]]
 
-    def test_hit_evicted_before_the_claim_is_not_answered(self):
+    @pytest.mark.parametrize("readable_again", [True, False])
+    def test_hit_evicted_before_the_claim_is_not_answered(self, readable_again):
         """A key that looked up HIT but that the claim reports pending (it was
-        evicted in between) is not answered HIT with nothing pinned."""
+        evicted in between) is not answered HIT with nothing pinned. The next
+        serve claims it again: HIT and pinned once readable, MISS if gone."""
         key = OffloadKey(b"hA")
 
         class EvictedAfterLookup(FakeParent):
@@ -1820,6 +1822,63 @@ class TestServerLookupHandling:
         _serve(session, cb)
 
         assert _lookup_resps(conn, sent_before) == []
+
+        cb.pending.discard(key)
+        if readable_again:
+            cb.stored[key] = 7
+        _serve(session, cb)
+
+        resps = _lookup_resps(conn, sent_before)
+        assert [r[LookupRespMsg.HITS] for r in resps] == [[readable_again]]
+        outbound = _srv_outbound(session, "req-1")
+        pinned = outbound is not None and b"hA" in outbound.available
+        assert pinned is readable_again
+
+    def test_partial_claim_serves_one_fetch_from_two_claim_jobs(self):
+        """Both keys look up HIT but the first claim pins only hA (hB was
+        evicted in between); the next serve claims hB. The peer gets one
+        `[True, True]` answer, one fetch reads both pinned chunks, and the
+        transfer releases both claim jobs."""
+        h_a, h_b = OffloadKey(b"hA"), OffloadKey(b"hB")
+
+        class EvictedAfterLookup(FakeParent):
+            def lookup(self, key: OffloadKey, ctx: ReqContext) -> LookupResult:
+                return LookupResult.HIT
+
+        cb = EvictedAfterLookup(stored={h_a: 7}, pending={h_b})
+        session, conn, transport = _make_session()
+        _activate(session, conn)
+
+        sent_before = len(conn._sent)
+        _send_lookup(conn, "req-1", [b"hA", b"hB"])
+        session.poll()
+        _serve(session, cb)
+        assert _lookup_resps(conn, sent_before) == []
+
+        cb.pending.discard(h_b)
+        cb.stored[h_b] = 8
+        _serve(session, cb)
+        resps = _lookup_resps(conn, sent_before)
+        assert [r[LookupRespMsg.HITS] for r in resps] == [[True, True]]
+
+        conn.enqueue(
+            {
+                TYPE_KEY: FetchMsg.TYPE,
+                FetchMsg.ROUND_SEQ: 0,
+                FetchMsg.KV_REQUEST_ID: "req-1",
+                FetchMsg.KEYS: [b"hA", b"hB"],
+                FetchMsg.BLOCK_INDEXES: [20, 21],
+            }
+        )
+        session.poll()
+        assert len(transport._transfers) == 1
+        _, (_peer, local, remote) = next(iter(transport._transfers.items()))
+        assert (local, remote) == ([7, 8], [20, 21])
+
+        transport._poll_done.append(0)
+        result = session.poll()
+        # FakeParent numbers jobs from 1000: hA's claim, then hB's.
+        assert sorted(s.job_id for s in result.stores if s.success) == [1000, 1001]
 
     def test_pending_timeout_replies_miss_no_store_job(self):
         """A HIT_PENDING key that stays pending past the batch
