@@ -52,6 +52,7 @@ from vllm.config.kernel import IrOpPriorityConfig
 from vllm.config.load import LoadConfig
 from vllm.config.mamba import MambaBackendEnum
 from vllm.config.profiler import ProfilerConfig
+from vllm.config.quantization import QuantizationConfigArgs
 from vllm.config.speculative import _validate_qwen3_omni_dspark
 from vllm.config.utils import get_field, hash_config
 from vllm.config.vllm import OPTIMIZATION_LEVEL_TO_CONFIG, OptimizationLevel
@@ -86,6 +87,11 @@ from vllm.v1.worker.gpu.spec_decode.ngram.config import NgramSpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.xpress.config import XPressSpeculatorConfig
 
 DEVICE_TYPE = current_platform.device_type
+
+
+def validate_mamba_cached_kernel(config: VllmConfig) -> None:
+    # mypy sees the @model_validator as a descriptor proxy, not a callable
+    VllmConfig.validate_mamba_cached_kernel(config)  # type: ignore[operator]
 
 
 def test_nested_rope_validation_patch_preserves_flat_rope_parameters(monkeypatch):
@@ -207,9 +213,9 @@ def test_flashinfer_replayssm_validates_config(
     )
     if error:
         with pytest.raises(ValueError, match=error):
-            VllmConfig.validate_mamba_cached_kernel(config)
+            validate_mamba_cached_kernel(config)
     else:
-        VllmConfig.validate_mamba_cached_kernel(config)
+        validate_mamba_cached_kernel(config)
 
 
 @pytest.mark.parametrize(
@@ -248,9 +254,9 @@ def test_triton_replayssm_spec_decode_validates_config(
     )
     if error:
         with pytest.raises(ValueError, match=error):
-            VllmConfig.validate_mamba_cached_kernel(config)
+            validate_mamba_cached_kernel(config)
     else:
-        VllmConfig.validate_mamba_cached_kernel(config)
+        validate_mamba_cached_kernel(config)
 
 
 @pytest.mark.parametrize(
@@ -489,30 +495,30 @@ def test_kda_recoverssm_derivation_is_revalidated():
         kv_transfer_config=None,
     )
 
-    VllmConfig.validate_mamba_cached_kernel(config)
+    validate_mamba_cached_kernel(config)
     assert config.cache_config.use_replayssm
     assert config.cache_config.use_kda_recoverssm
 
     config.cache_config.enable_prefix_caching = True
-    VllmConfig.validate_mamba_cached_kernel(config)
+    validate_mamba_cached_kernel(config)
     config.cache_config.enable_prefix_caching = False
 
     config.model_config.architecture = "NemotronHForCausalLM"
     config.mamba_config.backend = MambaBackendEnum.FLASHINFER
-    VllmConfig.validate_mamba_cached_kernel(config)
+    validate_mamba_cached_kernel(config)
     assert not config.cache_config.use_kda_recoverssm
 
     config.model_config.architecture = "KimiLinearForCausalLM"
     config.mamba_config.backend = MambaBackendEnum.TRITON
     config.parallel_config.pipeline_parallel_size = 2
     with pytest.raises(ValueError, match="pipeline_parallel_size=1"):
-        VllmConfig.validate_mamba_cached_kernel(config)
+        validate_mamba_cached_kernel(config)
 
     # Ordinary Triton ReplaySSM keeps its pre-existing PP support surface.
     config.model_config.architecture = "NemotronHForCausalLM"
     config.num_speculative_tokens = 0
     config.cache_config.use_kda_recoverssm = False
-    VllmConfig.validate_mamba_cached_kernel(config)
+    validate_mamba_cached_kernel(config)
 
 
 @pytest.mark.parametrize("supported", [True, False])
@@ -717,6 +723,47 @@ def test_kv_offloading_does_not_adjust_dcp_interleave_size():
     assert config.parallel_config.cp_kv_cache_interleave_size == 1
 
 
+@pytest.mark.parametrize(
+    ("explicit_interleave", "with_mtp", "expected"),
+    [
+        (None, False, 16),
+        (None, True, 1),
+        (1, False, 1),
+        (8, False, 8),
+        ("deprecated-8", False, 8),
+    ],
+)
+def test_moriio_dcp_interleave_size_defaults_to_block_size(
+    explicit_interleave, with_mtp, expected
+):
+    deprecated = explicit_interleave == "deprecated-8"
+    if deprecated:
+        explicit_interleave = None
+    config = SimpleNamespace(
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="MoRIIOConnector", kv_role="kv_consumer"
+        ),
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=2,
+            decode_context_parallel_size=2,
+            cp_kv_cache_interleave_size=explicit_interleave or 1,
+            _allow_auto_resolve_cp_interleave_size=explicit_interleave is None,
+            dcp_kv_cache_interleave_size=8 if deprecated else 1,
+            distributed_executor_backend="mp",
+        ),
+        speculative_config=fake_speculative_config(method="mtp") if with_mtp else None,
+    )
+
+    # A recurrent-state group is not DCP-sharded and does not set the size.
+    kv_cache_groups = [
+        SimpleNamespace(block_size=16, dcp_sharded=True),
+        SimpleNamespace(block_size=7, dcp_sharded=False),
+    ]
+    VllmConfig.adjust_dcp_kv_cache_interleave_size(config, kv_cache_groups)
+
+    assert config.parallel_config.cp_kv_cache_interleave_size == expected
+
+
 def test_empty_kv_cache_groups_preserve_dcp_interleave_size():
     config = VllmConfig(
         device_config=DeviceConfig(device="cpu"),
@@ -821,6 +868,7 @@ def test_monokernel_and_decode_backend_are_one_switch(monokernel, extra):
         additional_config=dict(extra),
     )
     assert config.kernel_config.monokernel
+    assert isinstance(config.additional_config, dict)
     assert config.additional_config["decode_backend"] == "latency_specialized"
     assert (
         config.compile_factors()
@@ -831,6 +879,7 @@ def test_monokernel_and_decode_backend_are_one_switch(monokernel, extra):
 def test_default_config_enables_neither_switch():
     config = VllmConfig()
     assert not config.kernel_config.monokernel
+    assert isinstance(config.additional_config, dict)
     assert "decode_backend" not in config.additional_config
 
 
@@ -1085,6 +1134,7 @@ def test_hisparse_connector_preserves_explicit_attention_config(monkeypatch):
             disable_hybrid_kv_cache_manager=False,
         ),
     )
+    assert config.attention_config.hisparse_config is not None
     assert config.attention_config.hisparse_config.device_buffer_size == 512
 
 
@@ -1240,6 +1290,12 @@ def test_breakable_cudagraph_platform_default(
         ("eager", 2048, (16, 8), 6144, 1, False),
         ("fp16", 2048, (16, 8), 6144, 1, False),
         ("quantized", 2048, (16, 8), 6144, 1, False),
+        ("mxfp4", 2048, (16, 8), 6144, 1, False),
+        ("gpt_oss_mxfp4", 2048, (16, 8), 6144, 1, True),
+        ("qcfg-linear", 2048, (16, 8), 6144, 1, False),
+        ("qcfg-linear-args", 2048, (16, 8), 6144, 1, False),
+        ("qcfg-targets", 2048, (16, 8), 6144, 1, False),
+        ("qcfg-moe", 2048, (16, 8), 6144, 1, True),
         ("untuned", 4096, (32, 32), 11008, 1, False),
         ("tp4-tuned", 4096, (8, 2), 12288, 4, True),
         ("list-intermediate", 2048, (16, 8), [2048, 4096], 1, False),
@@ -1272,7 +1328,17 @@ def test_batch_invariant_breakable_cudagraph(
         architectures=["Qwen3ForCausalLM"],
         enforce_eager=case == "eager",
         dtype=torch.float16 if case == "fp16" else torch.bfloat16,
-        quantization="fp8" if case == "quantized" else None,
+        quantization={
+            "quantized": "fp8",
+            "mxfp4": "mxfp4",
+            "gpt_oss_mxfp4": "gpt_oss_mxfp4",
+        }.get(case),
+        quantization_config={
+            "qcfg-linear": {"linear": "fp8_per_tensor"},
+            "qcfg-linear-args": QuantizationConfigArgs(linear="fp8_per_tensor"),
+            "qcfg-targets": {"targets": {"re:.*qkv_proj": "fp8_per_tensor"}},
+            "qcfg-moe": {"moe": "fp8_per_tensor"},
+        }.get(case),
         hf_text_config=SimpleNamespace(intermediate_size=intermediate),
         get_hidden_size=lambda: hidden,
         get_head_size=lambda: 128,
@@ -2585,6 +2651,7 @@ def test_engram_model_support(
     VllmConfig._resolve_and_verify_engram_config(resolved)
     assert (resolved.engram_config is not None) == supported
     if supported:
+        assert resolved.engram_config is not None
         assert resolved.engram_config.cpu_offload is True
 
 
@@ -2682,6 +2749,7 @@ def test_engram_draft_config_validates_target(monkeypatch, target_has_ple, expli
         VllmConfig._resolve_and_verify_engram_config(config)
         assert (config.engram_config is not None) == target_has_ple
         if target_has_ple:
+            assert config.engram_config is not None
             assert config.engram_config.cpu_offload is True
 
 
@@ -2738,6 +2806,16 @@ def test_data_parallel_rpc_port_accepts_valid_ports(port: int):
 def test_data_parallel_rpc_port_rejects_invalid_ports(port: int):
     with pytest.raises(ValidationError):
         ParallelConfig(data_parallel_rpc_port=port)
+
+
+def test_data_parallel_coordinator_startup_timeout_fits_poll_timeout():
+    config = ParallelConfig(data_parallel_coordinator_startup_timeout_seconds=2_147_483)
+    assert config.data_parallel_coordinator_startup_timeout_seconds == 2_147_483
+
+    with pytest.raises(
+        ValidationError, match="data_parallel_coordinator_startup_timeout_seconds"
+    ):
+        ParallelConfig(data_parallel_coordinator_startup_timeout_seconds=2_147_484)
 
 
 def test_reconfigure_for_independent_dp_rank_on_multinode_dense_model():
@@ -3842,6 +3920,7 @@ def test_get_pooling_config_from_args():
 def test_default_seq_pooling_type(model_id, default_pooling_type, pooling_type):
     model_config = ModelConfig(model_id)
     assert model_config._model_info.default_seq_pooling_type == default_pooling_type
+    assert model_config.pooler_config is not None
     assert model_config.pooler_config.seq_pooling_type == pooling_type
 
 
@@ -3855,6 +3934,7 @@ def test_default_seq_pooling_type(model_id, default_pooling_type, pooling_type):
 def test_default_tok_pooling_type(model_id, default_pooling_type, pooling_type):
     model_config = ModelConfig(model_id)
     assert model_config._model_info.default_tok_pooling_type == default_pooling_type
+    assert model_config.pooler_config is not None
     assert model_config.pooler_config.tok_pooling_type == pooling_type
 
 
@@ -3901,6 +3981,7 @@ def test_get_bert_tokenization_sentence_transformer_config():
 
     bert_bge_model_config = bge_model_config._get_encoder_config()
 
+    assert bert_bge_model_config is not None
     assert bert_bge_model_config["max_seq_length"] == 512
     assert bert_bge_model_config["do_lower_case"]
 
@@ -4654,12 +4735,15 @@ def test_vllm_config_defaults_are_none():
         # Use the global optimization level defaults
         default_config = OPTIMIZATION_LEVEL_TO_CONFIG[opt_level]
 
+        compilation_defaults = default_config["compilation_config"]
+        assert isinstance(compilation_defaults, dict)
+
         # Verify that all pass_config values are None before defaults are applied
-        for pass_k in default_config["compilation_config"]["pass_config"]:
+        for pass_k in compilation_defaults["pass_config"]:
             assert getattr(config.compilation_config.pass_config, pass_k) is None
 
         # Verify that other config values are None before defaults are applied
-        for k in default_config["compilation_config"]:
+        for k in compilation_defaults:
             if k != "pass_config":
                 assert getattr(config.compilation_config, k) is None
 
@@ -4748,7 +4832,9 @@ def test_vllm_config_defaults(model_id, compilation_config, optimization_level):
     default_config = OPTIMIZATION_LEVEL_TO_CONFIG[optimization_level]
 
     # Verify pass_config defaults (nested under compilation_config)
-    pass_config_dict = default_config["compilation_config"]["pass_config"]
+    compilation_config_dict = default_config["compilation_config"]
+    assert isinstance(compilation_config_dict, dict)
+    pass_config_dict = compilation_config_dict["pass_config"]
     for pass_k, pass_v in pass_config_dict.items():
         actual = getattr(vllm_config.compilation_config.pass_config, pass_k)
         expected = pass_v(vllm_config) if callable(pass_v) else pass_v
@@ -4757,7 +4843,6 @@ def test_vllm_config_defaults(model_id, compilation_config, optimization_level):
         )
 
     # Verify other compilation_config defaults
-    compilation_config_dict = default_config["compilation_config"]
     for k, v in compilation_config_dict.items():
         if k == "pass_config":
             continue
@@ -4946,7 +5031,7 @@ def test_scheduler_config_init():
     with pytest.raises(ValidationError):
         # Positional InitVars missing
         # (InitVars cannot have defaults otherwise they will become attributes)
-        SchedulerConfig()
+        SchedulerConfig()  # type: ignore[call-arg]
 
     with pytest.raises(AttributeError):
         # InitVar does not become an attribute
@@ -5581,14 +5666,14 @@ def test_invalid_watermark_key_file_is_rejected_without_quoting_it(tmp_path, con
     key_file.write_text(content)
 
     with pytest.raises(ValidationError, match="decimal integer") as error:
-        WatermarkConfig(key_file=str(key_file))
+        WatermarkConfig(key_file=str(key_file))  # type: ignore[call-arg]
 
     assert content not in str(error.value).replace(str(key_file), "")
 
 
 def test_missing_watermark_key_file_is_rejected(tmp_path):
     with pytest.raises(ValidationError, match="Cannot read watermark key file"):
-        WatermarkConfig(key_file=str(tmp_path / "missing"))
+        WatermarkConfig(key_file=str(tmp_path / "missing"))  # type: ignore[call-arg]
 
 
 @patch("vllm.config.ModelConfig")
@@ -5844,7 +5929,9 @@ def test_ir_op_priority_str():
 
     with pytest.raises(pydantic.ValidationError):
         # must be list of only strings
-        priority_config = IrOpPriorityConfig(rms_norm=["vllm_c", 4, "native"])
+        priority_config = IrOpPriorityConfig(
+            rms_norm=["vllm_c", 4, "native"]  # type: ignore[list-item]
+        )
 
 
 def test_ir_op_priority_ctx():
@@ -6023,3 +6110,83 @@ def test_layer_range_with_prefill_context_parallel(monkeypatch):
         for rank in range(8)
     ]
     assert ranges == [(0, 5)] * 4 + [(5, 12)] * 4
+
+
+@pytest.mark.parametrize(
+    ("use_mla", "num_q", "num_kv", "tp", "pcp", "dcp", "error"),
+    [
+        # dcp <= pcp: GQA/MQA imposes no restriction on tp_size or head ratio.
+        (False, 32, 8, 1, 4, 4, None),
+        (False, 32, 8, 4, 2, 2, None),
+        (False, 32, 8, 8, 2, 2, None),
+        (False, 16, 8, 2, 4, 4, None),
+        # dcp > pcp with GQA/MQA: TP-side DCP constraints apply to dcp // pcp.
+        (False, 32, 8, 16, 1, 2, None),
+        (False, 32, 1, 4, 2, 8, None),
+        (False, 32, 8, 8, 1, 2, r"greater than the model's total number of KV heads"),
+        (False, 32, 8, 4, 2, 8, r"greater than the model's total number of KV heads"),
+        (False, 32, 8, 16, 1, 4, r"exceeds the maximum supported value \(2\)"),
+        (False, 32, 2, 8, 2, 16, r"exceeds the maximum supported value \(8\)"),
+        (False, 72, 8, 24, 1, 2, r"number of query heads per KV head \(9\)"),
+        # MLA is exempt from GQA/MQA head checks even when dcp > pcp.
+        (True, 16, 16, 2, 2, 4, None),
+    ],
+)
+def test_dcp_model_config_gqa_validation(
+    tmp_path: Path,
+    use_mla: bool,
+    num_q: int,
+    num_kv: int,
+    tp: int,
+    pcp: int,
+    dcp: int,
+    error: str | None,
+):
+    """GQA/MQA DCP TP/head checks apply only when DCP > PCP."""
+    if use_mla:
+        hf_cfg = {
+            "model_type": "deepseek_v2",
+            "architectures": ["DeepseekV2ForCausalLM"],
+            "hidden_size": 128,
+            "intermediate_size": 256,
+            "num_hidden_layers": 1,
+            "num_attention_heads": num_q,
+            "num_key_value_heads": num_kv,
+            "kv_lora_rank": 64,
+            "q_lora_rank": 64,
+            "qk_nope_head_dim": 16,
+            "qk_rope_head_dim": 8,
+            "v_head_dim": 16,
+            "max_position_embeddings": 512,
+            "vocab_size": 64,
+        }
+    else:
+        hf_cfg = {
+            "model_type": "llama",
+            "architectures": ["LlamaForCausalLM"],
+            "hidden_size": num_q * 16,
+            "intermediate_size": 256,
+            "num_hidden_layers": 1,
+            "num_attention_heads": num_q,
+            "num_key_value_heads": num_kv,
+            "max_position_embeddings": 512,
+            "vocab_size": 64,
+        }
+    (tmp_path / "config.json").write_text(json.dumps(hf_cfg))
+    model = ModelConfig(
+        model=str(tmp_path),
+        skip_tokenizer_init=True,
+        max_model_len=512,
+    )
+    assert model.use_mla is use_mla
+    parallel = ParallelConfig(
+        tensor_parallel_size=tp,
+        prefill_context_parallel_size=pcp,
+        decode_context_parallel_size=dcp,
+        distributed_executor_backend="mp",
+    )
+    if error is not None:
+        with pytest.raises(ValueError, match=error):
+            model.verify_with_parallel_config(parallel)
+        return
+    model.verify_with_parallel_config(parallel)

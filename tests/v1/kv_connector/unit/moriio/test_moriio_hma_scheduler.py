@@ -1033,6 +1033,28 @@ def test_scheduler_rejects_circular_buffer_in_hybrid_write():
         )
 
 
+@pytest.mark.usefixtures("restore_moriio_role")
+def test_write_keeps_circular_buffer_block_without_mamba():
+    # DeepSeek-V4.1 shape: attention plus a ring group (its KV compressor).
+    tail = KVCacheGroup.from_layers(
+        {"tail": CircularBufferManager.layer_config(_tail_spec(block_size=8))}
+    )
+    config = SimpleNamespace(kv_cache_groups=[_attn_group(), tail])
+    config.transfer_groups = tuple(config.kv_cache_groups)
+    config.select_transfer_block_ids = lambda blocks: tuple(blocks)
+
+    sched = moriio_connector.MoRIIOConnectorScheduler(
+        _gate_vllm_config(read_mode=False), "engine", config
+    )
+
+    # Both the decode's notify and the prefill's save list come from this
+    # clamp: 20 prompt tokens keep two 16-token attention blocks and drop the
+    # lookahead block, while the ring keeps its single block.
+    assert sched._clamp_to_prompt_blocks(
+        SimpleNamespace(num_prompt_tokens=20), [[10, 11, 12], [42]]
+    ) == [[10, 11], [42]]
+
+
 def test_split_block_groups_rejects_non_hybrid_use():
     sched = _FakeScheduler(_has_mamba=False)
 
@@ -1169,6 +1191,35 @@ def _make_read_request(remote_block_ids, num_prompt_tokens=2):
             "remote_notify_port": 6001,
         },
     )
+
+
+@pytest.mark.parametrize("peer_known", [True, False])
+def test_read_release_without_prefill_address_is_skipped(peer_known):
+    """After a failed KV load the frontend finishes a cleanup copy of the
+    request under an id that embeds no prefill address. Its release cannot be
+    routed, so it is skipped instead of failing the next connector metadata."""
+    sched = _make_read_scheduler()
+    sched._has_mamba = False
+    sched.blocks_per_sw = [0]
+    sched._write_recvs_in_flight = {}
+    params = {
+        "do_remote_prefill": True,
+        "transfer_id": "tx",
+        "remote_engine_id": "prefill",
+        "remote_block_ids": [[10, 11]],
+    }
+    if peer_known:
+        params.update(
+            remote_host="127.0.0.1", remote_handshake_port=6000, remote_notify_port=6001
+        )
+    request = SimpleNamespace(
+        request_id="ad780c39f0ad1090", kv_transfer_params=params, status=None
+    )
+
+    assert sched.request_finished(request, []) == (False, None)
+    meta = sched.build_connector_meta(SchedulerOutput.make_empty())
+
+    assert list(meta.reqs_to_recv) == (["ad780c39f0ad1090"] if peer_known else [])
 
 
 @pytest.mark.parametrize("external_tokens", [0, 256])
@@ -1663,6 +1714,8 @@ def _make_register_worker(caches, geoms, *, disable_hma: bool = True):
         tp_rank=0,
         dp_rank=0,
         is_producer=False,
+        dcp_size=1,
+        cp_kv_cache_interleave_size=1,
         vllm_config=SimpleNamespace(
             model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="x")),
             scheduler_config=SimpleNamespace(
