@@ -70,12 +70,9 @@ class BeamSearchOnlineMixin(ABC):
             temperature=temperature,
             watermarking=watermarking,
             detokenize=False,
+            # When watermarking, mark the beam-so-far as generated context.
+            _watermark_context_start=(tokenized_length if watermarking else None),
         )
-        if watermarking:
-            # The beam-so-far rides in the prompt of each fresh 1-token
-            # request, so the watermark sampler must treat it as generated
-            # context rather than prompt.
-            sampling_params._watermark_context_start = tokenized_length
         params.configure_logprobs(
             sampling_params, self.engine_client.input_processor.vllm_config
         )
