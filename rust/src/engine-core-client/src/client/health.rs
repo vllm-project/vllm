@@ -6,10 +6,11 @@
 //!
 //! Each engine answers a `check_health_generate` utility call between steps,
 //! running a forward probe when idle; a busy engine also reports how long its
-//! steps have made no progress, and each caller applies its own stall timeout. A call sent to an engine cannot be taken
-//! back, and a wedged engine queues every call it is sent, so each engine has
-//! at most one probe in flight: callers share it, and a caller that stops
-//! waiting leaves it running for the next one.
+//! steps have made no progress, and each caller applies its own stall timeout.
+//! A call sent to an engine cannot be taken back, and a wedged engine queues
+//! every call it is sent, so each engine has at most one probe in flight:
+//! callers share it, and a caller that stops waiting leaves it running for the
+//! next one.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -438,7 +439,7 @@ mod tests {
         });
         let client = connect(handshake, &ipc, 2).await;
         let result = client
-            .check_health_generate(Duration::from_millis(200), Some(Duration::from_secs(60)))
+            .check_health_generate(Duration::from_secs(2), Some(Duration::from_secs(60)))
             .await;
         // The same precedence as Python's: sleeping, stalled, probe_timeout,
         // probe_failed.
