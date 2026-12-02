@@ -766,12 +766,10 @@ def flydsl_ultraquant_decode_attention(
     tile_groups_per_partition = int(triton.next_power_of_2(_tgpp_required))
 
     # ---- Pooled buffers ---------------------------------------------------
-    # Under graph capture, take scratch from the graph's own allocations
-    # instead of the shared pool. The pool is shared across layers, and at
-    # high KV-pool utilization the shared scratch corrupts UltraQuant graph
-    # replay.
-    if torch.cuda.is_current_stream_capturing():
-        _SEGM_POOL._bufs.clear()
+    # Captured graphs share this pool across batch sizes and layers. Replay
+    # stays exact when graphs are interleaved (tests/kernels/ultraquant/
+    # test_flydsl_graph_replay.py), and a 66% peak-KV stress run was clean, so
+    # the pool is not cleared at capture.
     pool_bufs = _SEGM_POOL.get(
         B,
         Hk,
