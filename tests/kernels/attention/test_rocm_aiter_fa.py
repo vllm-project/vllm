@@ -1587,7 +1587,12 @@ def test_aiter_fa_metadata_build_does_not_sync(sliding_window, num_speculative_t
     # The extend row gathers its 80 - 32 cached tokens; through the sliding
     # window it fetches its 32 new tokens and the 16 - 1 before them, plus one.
     chunks = metadata.extend_metadata.chunk_context_metadata
-    assert chunks.total_token_per_batch == [48]
-    if sliding_window is not None:
+    if sliding_window is None:
+        assert chunks.total_token_per_batch == [48]
+    else:
+        # Every layer of this builder has a window, so build() skips the
+        # chunked-context metadata and reads only swa_metadata.
+        assert chunks.num_chunks == 0
+        assert chunks.total_token_per_batch == []
         assert chunks.swa_metadata is not None
         assert chunks.swa_metadata.swa_total_tokens == 32 + (16 - 1) + 1
