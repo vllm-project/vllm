@@ -633,7 +633,7 @@ class NixlBaseConnectorScheduler:
 
     def get_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int
-    ) -> tuple[int, bool]:
+    ) -> tuple[int | None, bool]:
         raise NotImplementedError
 
     def update_state_after_alloc(

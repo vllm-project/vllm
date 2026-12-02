@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import os
+import time
 
+import httpx
 import openai
 
 PREFILL_HOST = os.getenv("PREFILL_HOST", "localhost")
@@ -78,3 +80,66 @@ def test_edge_cases():
     prefill_response = completion.choices[0].text
     print(f"PARTIAL CACHE HIT: {proxy_response=}")
     assert proxy_response == prefill_response
+
+    # (4) Check that the children of an n > 1 decode request share one read of
+    # the prefill's KV. The prefill frees it after the first read, so another
+    # read would send a notification the prefill no longer recognizes.
+    expired_before = notifications_after_expiry(prefill_client)
+    completion = prefill_client.completions.create(
+        model=MODEL,
+        prompt=LONG_PROMPT,
+        max_tokens=1,
+        extra_body={
+            "kv_transfer_params": {
+                "do_remote_decode": True,
+                "do_remote_prefill": False,
+                "remote_engine_id": None,
+                "remote_block_ids": None,
+                "remote_host": None,
+                "remote_port": None,
+            }
+        },
+    )
+    kv_transfer_params = completion.model_extra["kv_transfer_params"]
+    completion = decode_client.completions.create(
+        model=MODEL,
+        prompt=LONG_PROMPT,
+        n=4,
+        # n > 1 rejects greedy sampling; top_k=1 keeps the children identical.
+        temperature=1.0,
+        extra_body={"top_k": 1, "kv_transfer_params": kv_transfer_params},
+    )
+    texts = [choice.text for choice in completion.choices]
+    print(f"PARALLEL SAMPLING: {texts=}")
+    assert texts == [texts[0]] * 4
+    assert wait_for_notifications_after_expiry(prefill_client) == expired_before
+
+
+def notifications_after_expiry(client: openai.OpenAI) -> float:
+    metrics = httpx.get(f"{str(client.base_url).removesuffix('/v1/')}/metrics").text
+    values = [
+        float(line.rsplit(" ", 1)[1])
+        for line in metrics.splitlines()
+        if line.startswith("vllm:nixl_num_notifications_after_expiry_total")
+    ]
+    assert values, "Prefill doesn't report vllm:nixl_num_notifications_after_expiry"
+    return sum(values)
+
+
+def wait_for_notifications_after_expiry(
+    client: openai.OpenAI, num_stable_polls: int = 5, max_polls: int = 30
+) -> float:
+    """The metric once the prefill has drained the decode's notifications."""
+    model = client.models.list().data[0].id
+    value = notifications_after_expiry(client)
+    stable_polls = 0
+    for _ in range(max_polls):
+        # Steps the prefill, which drains notifications and logs metrics.
+        client.completions.create(model=model, prompt=SHORT_PROMPT, max_tokens=1)
+        time.sleep(1)
+        new_value = notifications_after_expiry(client)
+        stable_polls = stable_polls + 1 if new_value == value else 0
+        value = new_value
+        if stable_polls == num_stable_polls:
+            break
+    return value

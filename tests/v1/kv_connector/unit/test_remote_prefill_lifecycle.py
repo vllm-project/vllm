@@ -7,6 +7,11 @@ from unittest.mock import patch
 import pytest
 
 from tests.v1.core.utils import uniform_spec
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
+    NixlConnectorMetadata,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import ReqMeta
+from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheGroup
 from vllm.v1.metrics.stats import KV_FETCH_STAGES
 from vllm.v1.outputs import (
@@ -14,7 +19,7 @@ from vllm.v1.outputs import (
     KVConnectorOutput,
     ModelRunnerOutput,
 )
-from vllm.v1.request import FinishReason, RequestStatus
+from vllm.v1.request import FinishReason, Request, RequestStatus
 
 from .utils import (
     assert_scheduler_empty,
@@ -1238,3 +1243,117 @@ def test_deferred_lookup_does_not_block_parked_load():
         scheduler_output = scheduler.schedule()
         assert req_a.status == RequestStatus.RUNNING
         assert scheduler_output.num_scheduled_tokens[req_a.request_id] > 0
+
+
+def _reqs_to_recv(scheduler_output: SchedulerOutput) -> dict[str, ReqMeta]:
+    metadata = scheduler_output.kv_connector_metadata
+    assert isinstance(metadata, NixlConnectorMetadata)
+    return metadata.reqs_to_recv
+
+
+def _parallel_samples(n: int, num_tokens: int, block_size: int) -> list[Request]:
+    """`n` requests sharing one remote prefill, like the children of a parallel
+    sampling request."""
+    children = [
+        create_request(
+            block_size=block_size,
+            num_tokens=num_tokens,
+            common_prefix_len=num_tokens,
+            do_remote_prefill=True,
+        )
+        for _ in range(n)
+    ]
+    for child in children[1:]:
+        assert children[0].kv_transfer_params is not None
+        child.kv_transfer_params = dict(children[0].kv_transfer_params)
+    return children
+
+
+def test_parallel_samples_read_remote_prefill_once():
+    """Only one request reads a shared remote prefill, as P frees it after one
+    read. The others wait for it and reuse its blocks from the prefix cache."""
+    vllm_config = create_vllm_config()
+    scheduler = create_scheduler(vllm_config)
+    block_size = vllm_config.cache_config.block_size
+    num_tokens = int(block_size * 2.5)
+    leader, *followers = children = _parallel_samples(3, num_tokens, block_size)
+    for child in children:
+        scheduler.add_request(child)
+
+    scheduler_output = scheduler.schedule()
+    assert _reqs_to_recv(scheduler_output).keys() == {leader.request_id}
+    assert leader.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert [f.status for f in followers] == [RequestStatus.WAITING] * 2
+
+    scheduler.update_from_output(scheduler_output, EMPTY_MODEL_RUNNER_OUTPUT)
+    scheduler_output = scheduler.schedule()
+    assert not _reqs_to_recv(scheduler_output)
+    assert not scheduler.running
+
+    scheduler.update_from_output(
+        scheduler_output,
+        create_model_runner_output([], finished_recving={leader.request_id}),
+    )
+    scheduler_output = scheduler.schedule()
+    assert not _reqs_to_recv(scheduler_output)
+    assert scheduler.running == children
+    # The followers only compute the partial block the leader didn't cache.
+    assert scheduler_output.num_scheduled_tokens == {
+        leader.request_id: 1,
+        **{f.request_id: num_tokens - 2 * block_size for f in followers},
+    }
+
+
+def test_aborted_parallel_samples_notify_p_once():
+    """Requests sharing a remote prefill, aborted before any reads it, notify P
+    once: P frees its blocks on the first notification."""
+    vllm_config = create_vllm_config()
+    scheduler = create_scheduler(vllm_config)
+    block_size = vllm_config.cache_config.block_size
+    children = _parallel_samples(3, block_size * 2, block_size)
+    for child in children:
+        scheduler.add_request(child)
+
+    scheduler.finish_requests(
+        [c.request_id for c in children], RequestStatus.FINISHED_ABORTED
+    )
+    scheduler_output = scheduler.schedule()
+    assert _reqs_to_recv(scheduler_output).keys() == {children[-1].request_id}
+
+
+def test_aborted_parallel_sample_does_not_notify_p_during_read():
+    """A request aborted while another one reads the remote prefill they share
+    must not notify P, which would free the blocks under that read."""
+    vllm_config = create_vllm_config()
+    scheduler = create_scheduler(vllm_config)
+    block_size = vllm_config.cache_config.block_size
+    leader, follower = _parallel_samples(2, block_size * 2, block_size)
+    scheduler.add_request(leader)
+    scheduler.add_request(follower)
+    scheduler_output = scheduler.schedule()
+    assert leader.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+
+    scheduler.update_from_output(scheduler_output, EMPTY_MODEL_RUNNER_OUTPUT)
+    scheduler.finish_requests(follower.request_id, RequestStatus.FINISHED_ABORTED)
+    scheduler_output = scheduler.schedule()
+    assert not _reqs_to_recv(scheduler_output)
+
+
+def test_parallel_samples_recompute_after_reader_aborts():
+    """When the request reading a shared remote prefill is aborted, the others
+    compute the prompt locally: P frees the blocks after that read."""
+    vllm_config = create_vllm_config()
+    scheduler = create_scheduler(vllm_config)
+    block_size = vllm_config.cache_config.block_size
+    num_tokens = block_size * 2
+    leader, follower = _parallel_samples(2, num_tokens, block_size)
+    scheduler.add_request(leader)
+    scheduler.add_request(follower)
+    scheduler_output = scheduler.schedule()
+    scheduler.update_from_output(scheduler_output, EMPTY_MODEL_RUNNER_OUTPUT)
+
+    scheduler.finish_requests(leader.request_id, RequestStatus.FINISHED_ABORTED)
+    scheduler_output = scheduler.schedule()
+    assert not _reqs_to_recv(scheduler_output)
+    assert scheduler.running == [follower]
+    assert scheduler_output.num_scheduled_tokens[follower.request_id] == num_tokens
