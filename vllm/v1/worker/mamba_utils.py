@@ -531,7 +531,8 @@ def preprocess_mamba_align_fused_kernel(
       3. Advance state_idx to the new running block. Reset num_accepted to 1
          when the block changes: the migrated convolution state
          now sits at the start of the new block and must be read with the neutral
-         accepted-token bias. ReplaySSM ring cursors are migrated separately.
+         accepted-token bias. The pre-copy moves the ReplaySSM ring trackers
+         with the rest of the page.
     """
     offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offsets < num_reqs
@@ -715,13 +716,15 @@ def _get_mamba_gpu_state_copy_funcs(
 ) -> MambaStateCopyFuncs:
     state_copy_funcs = copy_funcs[spec.mamba_type]
     if isinstance(layer, MambaBase) and layer.use_replayssm_trackers:
-        if len(layer.kv_cache) != 5 or state_copy_funcs != (
-            get_conv_copy_spec,
-            get_temporal_copy_spec,
+        if (
+            len(spec.shapes) not in (3, 6)
+            or len(spec.shapes) != len(spec.dtypes)
+            or spec.shapes[-1] != (2,)
+            or spec.dtypes[-1] != torch.int32
+            or state_copy_funcs != (get_conv_copy_spec, get_temporal_copy_spec)
         ):
             raise ValueError(
-                "ReplaySSM trackers require conv and temporal canonical "
-                "states and three bound ring states"
+                "ReplaySSM needs conv and temporal states and int32 trackers"
             )
         state_copy_funcs += (get_temporal_copy_spec,) * (len(spec.shapes) - 2)
     return state_copy_funcs
@@ -947,13 +950,17 @@ class MambaSpecDecodeGPUContext:
                 state_copy_funcs = _get_mamba_gpu_state_copy_funcs(
                     mamba_spec, attention, mamba_state_copy_funcs
                 )
-                kv_caches: list[torch.Tensor] = attention.kv_cache
+                kv_caches = attention.kv_cache
                 uses_replayssm_trackers = (
                     isinstance(attention, MambaBase)
                     and attention.use_replayssm_trackers
                 )
                 has_baseline_layer |= not uses_replayssm_trackers
                 if uses_replayssm_trackers:
+                    if len(kv_caches) != 6:
+                        raise ValueError("ReplaySSM requires six bound state views")
+                    # An extra ring block is bound but is not part of the state page.
+                    kv_caches = (*kv_caches[: len(state_copy_funcs) - 1], kv_caches[-1])
                     mixers.append(attention)
                 if len(kv_caches) < len(state_copy_funcs):
                     raise ValueError(
@@ -1073,17 +1080,12 @@ class MambaSpecDecodeGPUContext:
             )
 
         if replayssm_groups:
-            _, num_speculative_blocks = get_mamba_group_params(
-                kv_cache_config, self.mamba_group_ids
-            )
             self.replayssm = ReplaySSMModelContext.create(
                 replayssm_groups,
                 self.num_accepted_tokens_snapshot.numel(),
                 materialize_prefixes=is_mamba_prefix_caching_group(
                     kv_cache_config.kv_cache_groups[self.mamba_group_ids[0]]
                 ),
-                # ReplaySSM reserves speculative blocks only for its rings.
-                ring_col=num_speculative_blocks,
             )
 
         self.is_initialized = True
@@ -1147,6 +1149,10 @@ class MambaSpecDecodeGPUContext:
         """
         if num_reqs == 0 or not self.is_initialized:
             return
+        if self.replayssm is not None and self.replayssm.materializer is not None:
+            self.replayssm.materializer.fold_before_copy(
+                self.replayssm, idx_mapping, src_col_gpu, state_idx_gpu, num_reqs
+            )
         total_states = self.num_states
         grid = (num_reqs, total_states, _TEMPORAL_TILES)
         precopy_mamba_align_fused_kernel[grid](

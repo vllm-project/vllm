@@ -1,13 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""GLM-5.3-Flash KDA ReplaySSM verify step (CUDA, sm_90a/100a/103a).
-
-FP32 checkpoint and (u, k, g) rings use FP16×FP16→FP32 record folds and TF32 readout.
-"""
+"""GLM-5.3-Flash ReplaySSM verification and prefix materialization."""
 
 import functools
 import math
-from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import NamedTuple
 
@@ -27,6 +23,7 @@ from vllm.v1.attention.backends.gdn_attn import (
     GDNAttentionMetadataBuilder,
 )
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+from vllm.v1.worker.replayssm_utils import _store_trackers, _tracker_row
 
 RING_LEN = 32
 WINDOW = 16
@@ -175,7 +172,6 @@ class StepCursors(NamedTuple):
 
 
 def step_cursors(layer, metadata: GDNAttentionMetadata) -> StepCursors:
-    """The step's verify cursors, cached per metadata in the forward context."""
     held = get_forward_context().additional_kwargs.setdefault(
         "kda_replayssm_cursors", {}
     )
@@ -199,6 +195,54 @@ def step_cursors(layer, metadata: GDNAttentionMetadata) -> StepCursors:
 
 
 @triton.jit
+def _plan_folds_before_copy(
+    idx_mapping,
+    src_cols,
+    dst_cols,
+    block_tables,
+    block_strides,
+    tracker_ptrs,
+    tracker_strides,
+    layer_offsets,
+    num_layers,
+    src_slots_ptrs,
+    dst_slots_ptrs,
+    plan_start,
+    plan_count,
+    MAX_NUM_REQS: tl.constexpr,
+    R: tl.constexpr,
+    PAD: tl.constexpr,
+):
+    batch = tl.program_id(0)
+    group = tl.program_id(1)
+    req = batch if idx_mapping is None else tl.load(idx_mapping + batch)
+    src_col = tl.load(src_cols + req, mask=req >= 0, other=-1)
+    dst_col = tl.load(dst_cols + req, mask=req >= 0, other=-1)
+    table = tl.load(block_tables + group).to(tl.pointer_type(tl.int32))
+    row = table + batch * tl.load(block_strides + group)
+    src = tl.load(row + src_col, mask=src_col >= 0, other=PAD)
+    dst = tl.load(row + dst_col, mask=dst_col >= 0, other=PAD)
+    moved = (src != PAD) & (dst != PAD) & (src != dst)
+    first = tl.load(layer_offsets + group)
+    layers = tl.load(num_layers + group)
+    trackers = _tracker_row(tracker_ptrs, tracker_strides, first, src)
+    start = tl.load(trackers, mask=moved, other=0)
+    count = tl.load(trackers + 1, mask=moved, other=0)
+    fold = moved & (count > 0)
+    tl.store(plan_start + batch, start, mask=group == 0)
+    tl.store(plan_count + batch, tl.where(fold, count, -1), mask=group == 0)
+    sources = tl.load(src_slots_ptrs + group).to(tl.pointer_type(tl.int32))
+    targets = tl.load(dst_slots_ptrs + group).to(tl.pointer_type(tl.int32))
+    for layer in range(layers):
+        offset = layer * MAX_NUM_REQS + batch
+        tl.store(sources + offset, tl.where(fold, src, PAD))
+        tl.store(targets + offset, tl.where(fold, src, PAD))
+    _store_trackers(
+        tracker_ptrs, tracker_strides, first, layers, src, (start + count) % R, 0, fold
+    )
+
+
+@triton.jit
 def _slot_base(ptrs, strides, i, slot, DTYPE: tl.constexpr):
     return tl.load(ptrs + i).to(tl.pointer_type(DTYPE)) + slot * tl.load(strides + i)
 
@@ -208,7 +252,8 @@ def _materialize_kernel(
     ptrs,
     strides,
     src_slots,
-    ring_slots,
+    idx_mapping,
+    live_cols,
     dst_slots,
     ring_start,
     flush_count,
@@ -228,7 +273,10 @@ def _materialize_kernel(
     first_layer = tl.program_id(1) // NUM_HEADS * LAYERS
     rows = tl.arange(0, R)
     offs = tl.arange(0, D)
-    records = rows[:, None] < tl.load(flush_count + req)
+    count = tl.load(flush_count + req)
+    records = rows[:, None] < count
+    req_idx = req if idx_mapping is None else tl.load(idx_mapping + req)
+    live_col = 0 if live_cols is None else tl.load(live_cols + req_idx)
     ring_rows = (tl.load(ring_start + req) + rows) % R
     ring = head * R * D + ring_rows[:, None] * D + offs[None, :]
     state = head * D * D + offs[:, None] * D + offs[None, :]
@@ -237,9 +285,11 @@ def _materialize_kernel(
         src = tl.load(src_slots + slot_offset).to(tl.int64)
         dst = tl.load(dst_slots + slot_offset).to(tl.int64)
         if (src != PAD_SLOT_ID) & (dst != PAD_SLOT_ID):
-            # `[layers, 4]` tables: checkpoint, u, k, g.
-            i = 4 * layer
-            ring_slot = tl.load(ring_slots + slot_offset).to(tl.int64)
+            i = 5 * layer
+            table = _slot_base(ptrs, strides, i + 4, req.to(tl.int64), tl.int32)
+            ring_slot = tl.load(table + live_col + 1, mask=count > 0, other=0).to(
+                tl.int64
+            )
             u = _slot_base(ptrs, strides, i + 1, ring_slot, tl.float32)
             k = _slot_base(ptrs, strides, i + 2, ring_slot, tl.float32)
             g = _slot_base(ptrs, strides, i + 3, ring_slot, tl.float32)
@@ -254,50 +304,63 @@ def _materialize_kernel(
             tl.store(_slot_base(ptrs, strides, i, dst, tl.float32) + state, S)
 
 
-def replayssm_materializer(mixers: Sequence) -> Callable[..., None]:
-    """Stores each `src` checkpoint, advanced by the first `flush_count` ring
-    records, at `dst` for the requests in `active_request_indices`."""
-    caches = [mixer.kv_cache[1:] for mixer in mixers]
-    device = caches[0][0].device
-    ptrs, strides = (
-        torch.tensor(
-            [[f(state) for state in cache] for cache in caches],
-            dtype=torch.int64,
-            device=device,
+class KDAMaterializer:
+    def __init__(self, grouped):
+        rows = [
+            (*m.kv_cache[1:5], table) for mixers, _, table in grouped for m in mixers
+        ]
+        self.ptrs, self.strides = (
+            torch.tensor(
+                [[f(t) for t in row] for row in rows],
+                dtype=torch.int64,
+                device=rows[0][0].device,
+            )
+            for f in (torch.Tensor.data_ptr, lambda t: t.stride(0))
         )
-        for f in (torch.Tensor.data_ptr, lambda t: t.stride(0))
-    )
-    num_heads, head_dim = caches[0][0].shape[1:3]
-    num_layers = len(caches)
+        self.num_heads, self.head_dim = rows[0][0].shape[1:3]
 
-    def materialize(
-        src_slots: torch.Tensor,
-        ring_slots: torch.Tensor,
-        dst_slots: torch.Tensor,
-        ring_start: torch.Tensor,
-        flush_count: torch.Tensor,
-        active_request_indices: torch.Tensor,
-        num_reqs: int,
-    ) -> None:
+    def fold_before_copy(self, ctx, idx_mapping, src_cols, dst_cols, num_reqs):
+        # The destination checkpoint can overwrite the source rings.
+        _plan_folds_before_copy[(num_reqs, len(ctx.block_tables))](
+            idx_mapping,
+            src_cols,
+            dst_cols,
+            ctx.block_table_ptrs,
+            ctx.block_table_strides,
+            ctx.tracker_ptrs,
+            ctx.tracker_slot_strides,
+            ctx.layer_offsets,
+            ctx.num_layers,
+            ctx.src_slots_ptrs,
+            ctx.dst_slots_ptrs,
+            ctx.plan_ring_start,
+            ctx.plan_flush_count,
+            MAX_NUM_REQS=ctx.max_num_reqs,
+            R=RING_LEN,
+            PAD=NULL_BLOCK_ID,
+        )
+        ctx.materialize(idx_mapping, src_cols, num_reqs)
+
+    def __call__(self, ctx, idx_mapping, live_cols, num_reqs):
+        layers = len(ctx.mixers)
         _materialize_kernel[
-            (num_reqs, num_heads * triton.cdiv(num_layers, MATERIALIZE_LAYERS))
+            (num_reqs, self.num_heads * triton.cdiv(layers, MATERIALIZE_LAYERS))
         ](
-            ptrs,
-            strides,
-            src_slots,
-            ring_slots,
-            dst_slots,
-            ring_start,
-            flush_count,
-            active_request_indices,
-            num_layers,
+            self.ptrs,
+            self.strides,
+            ctx.src_slots,
+            idx_mapping,
+            live_cols,
+            ctx.dst_slots,
+            ctx.plan_ring_start,
+            ctx.plan_flush_count,
+            ctx.active_request_indices,
+            layers,
             PAD_SLOT_ID=NULL_BLOCK_ID,
-            MAX_NUM_REQS=src_slots.size(1),
-            NUM_HEADS=num_heads,
-            D=head_dim,
+            MAX_NUM_REQS=ctx.max_num_reqs,
+            NUM_HEADS=self.num_heads,
+            D=self.head_dim,
             R=RING_LEN,
             LAYERS=MATERIALIZE_LAYERS,
             num_warps=8,
         )
-
-    return materialize

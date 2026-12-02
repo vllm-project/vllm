@@ -19,12 +19,16 @@ from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
 
 
-def initialize_replayssm_ring_trackers(
+def assign_replayssm_decode_planners(
     kv_cache_config: KVCacheConfig,
     forward_context: Mapping[str, Any],
 ) -> None:
-    """Allocate and bind one tracker pair per ReplaySSM cache group, and the
-    stochastic-rounding seed slots of the FlashInfer ReplaySSM layers."""
+    """Pick, per cache group, the layer that plans each Triton decode step, and
+    bind the stochastic-rounding seed slots of the FlashInfer ReplaySSM layers.
+
+    The ring trackers live in each layer's Mamba page (the last state), so block copies,
+    the align pre-copy and KV cache accounting handle them like the rings.
+    """
     seeded: list[str] = []
     for group in kv_cache_config.kv_cache_groups:
         names = [
@@ -36,27 +40,7 @@ def initialize_replayssm_ring_trackers(
         if not names:
             continue
         layers = [forward_context[name] for name in names]
-        state = layers[0].kv_cache[0]
-        num_blocks, device = state.shape[0], state.device
-        trackers = (
-            layers[0]._replayssm_ring_start,
-            layers[0]._replayssm_prev_num_accepted,
-        )
-        # Extensible caches rebind after capture. Keep the captured addresses.
-        if all(
-            t.numel() >= num_blocks and t.device == device for t in trackers
-        ) and all(
-            layer._replayssm_ring_start is trackers[0]
-            and layer._replayssm_prev_num_accepted is trackers[1]
-            for layer in layers
-        ):
-            ring_start, num_committed = (t[:num_blocks] for t in trackers)
-        else:
-            ring_start = torch.zeros(num_blocks, dtype=torch.int32, device=device)
-            num_committed = torch.zeros_like(ring_start)
         for layer in layers:
-            layer._replayssm_ring_start = ring_start
-            layer._replayssm_prev_num_accepted = num_committed
             layer._plans_replayssm_decode = False
         # Triton plans each decode step in the group's first executed layer.
         planner = min(names, key=extract_layer_index)
@@ -92,22 +76,35 @@ def _bind_replayssm_rand_seeds(
     layers[0]._replayssm_rand_seeds = seeds
 
 
-def get_replayssm_block_copy_tensors(
-    forward_context: Mapping[str, Any],
-) -> list[torch.Tensor]:
-    """Include shared trackers in scheduler block copies alongside packed pages."""
-    tensors: list[torch.Tensor] = []
-    for layer in forward_context.values():
-        if isinstance(layer, MambaBase) and layer.use_replayssm_trackers:
-            tensors.extend(
-                (layer._replayssm_ring_start, layer._replayssm_prev_num_accepted)
-            )
-    return tensors
-
-
 def _reinterpret_u64_as_i64(value: int) -> int:
     """Preserve a uint64 pointer bit pattern in a torch.int64 tensor."""
     return value if value < (1 << 63) else value - (1 << 64)
+
+
+@triton.jit
+def _tracker_row(tracker_ptrs, tracker_slot_strides, layer, slot):
+    """Address of a slot's (ring_start, num_committed) pair in a layer's page."""
+    base = tl.load(tracker_ptrs + layer).to(tl.pointer_type(tl.int32))
+    # Page-sized slot strides: index in 64 bits.
+    return base + slot.to(tl.int64) * tl.load(tracker_slot_strides + layer)
+
+
+@triton.jit
+def _store_trackers(
+    tracker_ptrs,
+    tracker_slot_strides,
+    first_layer,
+    num_layers,
+    slot,
+    start,
+    committed,
+    mask,
+):
+    """Write a slot's trackers to every layer of a cache group."""
+    for layer in range(first_layer, first_layer + num_layers):
+        row = _tracker_row(tracker_ptrs, tracker_slot_strides, layer, slot)
+        tl.store(row, start, mask=mask)
+        tl.store(row + 1, committed, mask=mask)
 
 
 @triton.jit
@@ -130,37 +127,24 @@ def _reset_new_replayssm_slots_kernel(
     src_cols,
     dst_cols,
     block_table_ptrs,
-    tracker_start_ptrs,
-    tracker_committed_ptrs,
-    block_table_strides,
-    src_slots_ptrs,
-    ring_slots_ptrs,
-    dst_slots_ptrs,
-    plan_ring_start,
-    plan_flush_count,
+    tracker_ptrs,
+    tracker_slot_strides,
+    layer_offsets,
     num_layers,
+    block_table_strides,
     PAD_SLOT_ID: tl.constexpr,
     HAS_IDX_MAPPING: tl.constexpr,
-    MAX_NUM_REQS: tl.constexpr,
-    RING_BUFFER_LEN: tl.constexpr,
-    RING_COL: tl.constexpr,
 ) -> None:
-    """Copy live cursors or reset a fresh destination in this cache group.
+    """Reset the trackers of a fresh destination slot in this cache group.
 
     Source and destination are logical block-table columns. Their slot lookups
-    distinguish a missing group-local source from a continuation. With rings
-    `RING_COL` blocks past the state, the new block's rings start empty, so the
-    plan folds the committed records into the source checkpoint first.
+    distinguish a missing group-local source from a continuation. A
+    continuation needs nothing here: the align pre-copy, which runs first,
+    copies the source page, trackers included.
     """
     batch_idx = tl.program_id(0)
     group_idx = tl.program_id(1)
     block_table = tl.load(block_table_ptrs + group_idx).to(tl.pointer_type(tl.int32))
-    tracker_start = tl.load(tracker_start_ptrs + group_idx).to(
-        tl.pointer_type(tl.int32)
-    )
-    tracker_committed = tl.load(tracker_committed_ptrs + group_idx).to(
-        tl.pointer_type(tl.int32)
-    )
     block_table_stride_req = tl.load(block_table_strides + group_idx)
     req_idx = batch_idx
     if HAS_IDX_MAPPING:
@@ -185,38 +169,16 @@ def _reset_new_replayssm_slots_kernel(
     )
     valid_src = valid_src_col & (src_slot != PAD_SLOT_ID)
 
-    changed = valid_dst & (~valid_src | (src_slot != dst_slot))
-    start = tl.load(tracker_start + src_slot, mask=valid_src, other=0)
-    committed = tl.load(tracker_committed + src_slot, mask=valid_src, other=0)
-    if RING_COL > 0:
-        fold = changed & valid_src & (committed > 0)
-        ring_slot = tl.load(
-            block_table + batch_idx * block_table_stride_req + src_col + RING_COL,
-            mask=fold,
-            other=PAD_SLOT_ID,
-        )
-        writes_plan = group_idx == 0
-        tl.store(plan_ring_start + batch_idx, start, mask=writes_plan)
-        tl.store(
-            plan_flush_count + batch_idx,
-            tl.where(fold, committed, -1),
-            mask=writes_plan,
-        )
-        src_slots = tl.load(src_slots_ptrs + group_idx).to(tl.pointer_type(tl.int32))
-        ring_slots = tl.load(ring_slots_ptrs + group_idx).to(tl.pointer_type(tl.int32))
-        dst_slots = tl.load(dst_slots_ptrs + group_idx).to(tl.pointer_type(tl.int32))
-        for layer_idx in range(tl.load(num_layers + group_idx)):
-            slot_offset = layer_idx * MAX_NUM_REQS + batch_idx
-            fold_slot = tl.where(fold, src_slot, PAD_SLOT_ID)
-            tl.store(src_slots + slot_offset, fold_slot)
-            tl.store(ring_slots + slot_offset, ring_slot)
-            tl.store(dst_slots + slot_offset, fold_slot)
-        start = tl.where(fold, (start + committed) % RING_BUFFER_LEN, start)
-        committed = tl.where(fold, 0, committed)
-        tl.store(tracker_start + src_slot, start, mask=fold)
-        tl.store(tracker_committed + src_slot, committed, mask=fold)
-    tl.store(tracker_start + dst_slot, start, mask=changed)
-    tl.store(tracker_committed + dst_slot, committed, mask=changed)
+    _store_trackers(
+        tracker_ptrs,
+        tracker_slot_strides,
+        tl.load(layer_offsets + group_idx),
+        tl.load(num_layers + group_idx),
+        dst_slot,
+        0,
+        0,
+        valid_dst & ~valid_src,
+    )
 
 
 @triton.jit
@@ -228,8 +190,9 @@ def _postprocess_replayssm_kernel(
     is_prefilling,
     live_cols,
     block_table_ptrs,
-    tracker_start_ptrs,
-    tracker_committed_ptrs,
+    tracker_ptrs,
+    tracker_slot_strides,
+    layer_offsets,
     src_slots_ptrs,
     dst_slots_ptrs,
     plan_ring_start,
@@ -246,19 +209,14 @@ def _postprocess_replayssm_kernel(
     HAS_IDX_MAPPING: tl.constexpr,
     MATERIALIZE_PREFIXES: tl.constexpr,
     LIVE_COL_IS_ZERO: tl.constexpr,
-    ring_slots_ptrs=None,
-    RING_COL: tl.constexpr = 0,
 ) -> None:
     """Commit a completed step and prepare an optional prefix snapshot."""
     batch_idx = tl.program_id(0)
     group_idx = tl.program_id(1)
     block_table = tl.load(block_table_ptrs + group_idx).to(tl.pointer_type(tl.int32))
-    tracker_start = tl.load(tracker_start_ptrs + group_idx).to(
-        tl.pointer_type(tl.int32)
-    )
-    tracker_committed = tl.load(tracker_committed_ptrs + group_idx).to(
-        tl.pointer_type(tl.int32)
-    )
+    # Every layer's page holds the group's trackers: read the first, write all.
+    first_layer = tl.load(layer_offsets + group_idx)
+    group_layers = tl.load(num_layers + group_idx)
     src_slots = tl.load(src_slots_ptrs + group_idx).to(tl.pointer_type(tl.int32))
     dst_slots = tl.load(dst_slots_ptrs + group_idx).to(tl.pointer_type(tl.int32))
     block_table_stride_req = tl.load(block_table_strides + group_idx)
@@ -324,7 +282,7 @@ def _postprocess_replayssm_kernel(
     if MATERIALIZE_PREFIXES:
         # FlashInfer's ABI requires packed [layer, batch] tables even though all
         # layers in this cache group share the same physical slot namespace.
-        for layer_idx in range(tl.load(num_layers + group_idx)):
+        for layer_idx in range(group_layers):
             slot_offset = layer_idx * MAX_NUM_REQS + batch_idx
             tl.store(
                 src_slots + slot_offset,
@@ -334,17 +292,6 @@ def _postprocess_replayssm_kernel(
                 dst_slots + slot_offset,
                 tl.where(materialize, dst_slot, PAD_SLOT_ID),
             )
-        if RING_COL > 0:
-            ring_slot = tl.load(
-                block_table + batch_idx * block_table_stride_req + live_col + RING_COL,
-                mask=materialize,
-                other=PAD_SLOT_ID,
-            )
-            ring_slots = tl.load(ring_slots_ptrs + group_idx).to(
-                tl.pointer_type(tl.int32)
-            )
-            for layer_idx in range(tl.load(num_layers + group_idx)):
-                tl.store(ring_slots + layer_idx * MAX_NUM_REQS + batch_idx, ring_slot)
     if prefilling:
         if MATERIALIZE_PREFIXES:
             first_col = computed_before // MAMBA_BLOCK_SIZE
@@ -358,19 +305,37 @@ def _postprocess_replayssm_kernel(
                 prefill_slot = tl.load(
                     block_table + batch_idx * block_table_stride_req + col
                 )
-                valid_prefill_slot = prefill_slot != PAD_SLOT_ID
-                tl.store(tracker_start + prefill_slot, 0, mask=valid_prefill_slot)
-                tl.store(tracker_committed + prefill_slot, 0, mask=valid_prefill_slot)
+                _store_trackers(
+                    tracker_ptrs,
+                    tracker_slot_strides,
+                    first_layer,
+                    group_layers,
+                    prefill_slot,
+                    0,
+                    0,
+                    prefill_slot != PAD_SLOT_ID,
+                )
         else:
             # Mode none has one live column, regardless of the prompt length.
-            tl.store(tracker_start + live_slot, 0, mask=valid_live)
-            tl.store(tracker_committed + live_slot, 0, mask=valid_live)
+            _store_trackers(
+                tracker_ptrs,
+                tracker_slot_strides,
+                first_layer,
+                group_layers,
+                live_slot,
+                0,
+                0,
+                valid_live,
+            )
         if wants_materialize & (live_col != dst_col):
             # Prefill already wrote canonical state; only another slot needs a copy.
             tl.store(plan_flush_count + batch_idx, 0, mask=writes_plan)
     elif valid_live:
-        old_start = tl.load(tracker_start + live_slot)
-        old_committed = tl.load(tracker_committed + live_slot)
+        live_row = _tracker_row(
+            tracker_ptrs, tracker_slot_strides, first_layer, live_slot
+        )
+        old_start = tl.load(live_row)
+        old_committed = tl.load(live_row + 1)
         checkpointed = old_committed + query_len > LOGICAL_WINDOW
         next_start = tl.where(
             checkpointed,
@@ -378,8 +343,16 @@ def _postprocess_replayssm_kernel(
             old_start,
         )
         next_committed = tl.where(checkpointed, accepted, old_committed + accepted)
-        tl.store(tracker_start + live_slot, next_start)
-        tl.store(tracker_committed + live_slot, next_committed)
+        _store_trackers(
+            tracker_ptrs,
+            tracker_slot_strides,
+            first_layer,
+            group_layers,
+            live_slot,
+            next_start,
+            next_committed,
+            valid_live,
+        )
 
         if wants_materialize:
             tl.store(plan_ring_start + batch_idx, next_start, mask=writes_plan)
@@ -392,8 +365,16 @@ def _postprocess_replayssm_kernel(
     # The published destination is canonical and therefore has no live replay.
     # When dst_slot aliases live_slot, these stores intentionally supersede the
     # live tracker update above: the newly published snapshot is canonical.
-    tl.store(tracker_start + dst_slot, 0, mask=materialize)
-    tl.store(tracker_committed + dst_slot, 0, mask=materialize)
+    _store_trackers(
+        tracker_ptrs,
+        tracker_slot_strides,
+        first_layer,
+        group_layers,
+        dst_slot,
+        0,
+        0,
+        materialize,
+    )
 
 
 @triton.jit(do_not_specialize=["num_reqs"])
@@ -447,16 +428,17 @@ class ReplaySSMModelContext:
     block_tables: list[torch.Tensor]
     block_table_ptrs: torch.Tensor
     block_table_strides: torch.Tensor
-    ring_start_ptrs: torch.Tensor
-    num_committed_ptrs: torch.Tensor
+    # Per layer, flat over groups: each page's tracker base and slot stride.
+    tracker_ptrs: torch.Tensor
+    tracker_slot_strides: torch.Tensor
+    # Per group: index of its first layer in the flat per-layer tables.
+    layer_offsets: torch.Tensor
     src_slots_ptrs: torch.Tensor
-    ring_slots_ptrs: torch.Tensor
     dst_slots_ptrs: torch.Tensor
     num_layers: torch.Tensor
     materialize_tables: _ReplaySSMMaterializeTables | None
-    materializer: Callable[..., None] | None
+    materializer: Any
     src_slots: torch.Tensor
-    ring_slots: torch.Tensor
     dst_slots: torch.Tensor
     plan_ring_start: torch.Tensor
     plan_flush_count: torch.Tensor
@@ -466,7 +448,6 @@ class ReplaySSMModelContext:
     logical_window: int
     ring_buffer_len: int
     materialize_prefixes: bool
-    ring_col: int
 
     @classmethod
     def create(
@@ -474,13 +455,11 @@ class ReplaySSMModelContext:
         grouped: Sequence[tuple[list[Any], MambaSpec, torch.Tensor]],
         max_num_reqs: int,
         materialize_prefixes: bool,
-        ring_col: int = 0,
     ) -> "ReplaySSMModelContext":
         mixers = [mixer for group, _, _ in grouped for mixer in group]
         first = mixers[0]
         first_spec = grouped[0][1]
-        materializer = getattr(first, "replayssm_materializer", None)
-        mamba2_tables = materialize_prefixes and materializer is None
+        factory = getattr(first, "replayssm_materializer", None)
         # Homogeneous groups share cache-hit lookup, logical columns, and replay
         # transitions. The scheduler still assigns each group its own slots.
         assert all(spec == first_spec for _, spec, _ in grouped), (
@@ -489,10 +468,27 @@ class ReplaySSMModelContext:
         geometry = [(state.shape[1:], state.dtype) for state in first.kv_cache[1:]]
         assert all(
             [(state.shape[1:], state.dtype) for state in mixer.kv_cache[1:]] == geometry
-            and (not mamba2_tables or mixer.A.dtype == first.A.dtype)
+            and (factory is not None or mixer.A.dtype == first.A.dtype)
             and mixer.replayssm_buffer_len == first.replayssm_buffer_len
             for mixer in mixers
         ), "ReplaySSM trackers require equal materialization geometry"
+        # FlashInfer reads the SSM state and the x and B rings with 16-byte
+        # copies. The page layout makes them aligned for supported models;
+        # fail clearly instead of faulting inside the kernel otherwise.
+        for mixer in mixers:
+            if not mixer.use_flashinfer_replayssm:
+                continue
+            for name, state in zip(
+                ("ssm state", "x ring", "B ring"), mixer.kv_cache[1:4]
+            ):
+                slot_stride = state.stride(0) * state.element_size()
+                if state.data_ptr() % 16 or slot_stride % 16:
+                    raise ValueError(
+                        f"FlashInfer ReplaySSM needs a 16-byte-aligned {name}, "
+                        f"but layer {mixer.prefix} has base address "
+                        f"{state.data_ptr():#x} and slot stride {slot_stride} "
+                        "bytes: this model's Mamba page layout is not aligned."
+                    )
 
         device = first.kv_cache[1].device
         block_tables = [table for _, _, table in grouped]
@@ -502,7 +498,6 @@ class ReplaySSMModelContext:
             dtype=torch.int32,
             device=device,
         )
-        ring_slots = torch.full_like(src_slots, NULL_BLOCK_ID)
         dst_slots = torch.full_like(src_slots, NULL_BLOCK_ID)
         layer_offsets = [0]
         for group, _, _ in grouped:
@@ -515,17 +510,15 @@ class ReplaySSMModelContext:
             block_tables=block_tables,
             block_table_ptrs=_cuda_i64_ptrs(block_tables),
             block_table_strides=_cuda_i64_slot_strides(block_tables),
-            ring_start_ptrs=_cuda_i64_ptrs(
-                [group[0]._replayssm_ring_start for group, _, _ in grouped]
+            tracker_ptrs=_cuda_i64_ptrs([m.kv_cache[-1] for m in mixers]),
+            tracker_slot_strides=_cuda_i64_slot_strides(
+                [m.kv_cache[-1] for m in mixers]
             ),
-            num_committed_ptrs=_cuda_i64_ptrs(
-                [group[0]._replayssm_prev_num_accepted for group, _, _ in grouped]
+            layer_offsets=torch.tensor(
+                layer_offsets[:-1], dtype=torch.int32, device=device
             ),
             src_slots_ptrs=_cuda_i64_ptrs(
                 [src_slots[offset] for offset in layer_offsets[:-1]]
-            ),
-            ring_slots_ptrs=_cuda_i64_ptrs(
-                [ring_slots[offset] for offset in layer_offsets[:-1]]
             ),
             dst_slots_ptrs=_cuda_i64_ptrs(
                 [dst_slots[offset] for offset in layer_offsets[:-1]]
@@ -535,8 +528,9 @@ class ReplaySSMModelContext:
                 dtype=torch.int32,
                 device=device,
             ),
+            materializer=factory(grouped) if factory and materialize_prefixes else None,
             materialize_tables=None
-            if not mamba2_tables
+            if factory
             else _ReplaySSMMaterializeTables(
                 state_ptrs=_cuda_i64_ptrs([m.kv_cache[1] for m in mixers]),
                 state_slot_strides=_cuda_i64_slot_strides(
@@ -546,21 +540,19 @@ class ReplaySSMModelContext:
                 x_cache_slot_strides=_cuda_i64_slot_strides(
                     [m.kv_cache[2] for m in mixers]
                 ),
-                B_cache_ptrs=_cuda_i64_ptrs([m.kv_cache[4] for m in mixers]),
+                B_cache_ptrs=_cuda_i64_ptrs([m.kv_cache[3] for m in mixers]),
                 B_cache_slot_strides=_cuda_i64_slot_strides(
-                    [m.kv_cache[4] for m in mixers]
-                ),
-                dt_cache_ptrs=_cuda_i64_ptrs([m.kv_cache[3] for m in mixers]),
-                dt_cache_slot_strides=_cuda_i64_slot_strides(
                     [m.kv_cache[3] for m in mixers]
+                ),
+                dt_cache_ptrs=_cuda_i64_ptrs([m.kv_cache[4] for m in mixers]),
+                dt_cache_slot_strides=_cuda_i64_slot_strides(
+                    [m.kv_cache[4] for m in mixers]
                 ),
                 A_ptrs=_cuda_i64_ptrs([m.A for m in mixers]),
                 state_scale_ptrs=zero_table,
                 state_scale_slot_strides=zero_table,
             ),
-            materializer=None if materializer is None else materializer(mixers),
             src_slots=src_slots,
-            ring_slots=ring_slots,
             dst_slots=dst_slots,
             plan_ring_start=torch.zeros(max_num_reqs, dtype=torch.int32, device=device),
             plan_flush_count=torch.full(
@@ -574,11 +566,15 @@ class ReplaySSMModelContext:
             logical_window=int(first.replayssm_buffer_len),
             ring_buffer_len=first.kv_cache[2].size(2),
             materialize_prefixes=materialize_prefixes,
-            ring_col=ring_col,
         )
 
-    def _materialize(self, num_reqs: int) -> None:
-        """Publish all canonical prefix snapshots in one kernel launch."""
+    def materialize(
+        self,
+        idx_mapping: torch.Tensor | None,
+        live_cols: torch.Tensor | None,
+        num_reqs: int,
+    ) -> None:
+        """Apply the current flush plan to its active requests."""
         _compact_replayssm_requests_kernel[(1,)](
             self.plan_flush_count,
             self.active_request_indices,
@@ -587,19 +583,11 @@ class ReplaySSMModelContext:
             BLOCK_SIZE=triton.next_power_of_2(self.max_num_reqs),
         )
         if self.materializer is not None:
-            self.materializer(
-                self.src_slots,
-                self.ring_slots,
-                self.dst_slots,
-                self.plan_ring_start,
-                self.plan_flush_count,
-                self.active_request_indices,
-                num_reqs,
-            )
+            self.materializer(self, idx_mapping, live_cols, num_reqs)
             return
+        assert self.materialize_tables is not None
         first = self.mixers[0]
         mamba_config = first.mamba_config
-        assert self.materialize_tables is not None
         if not first.use_flashinfer_replayssm:
             replayssm_materialize(
                 *self.materialize_tables[:9],
@@ -616,7 +604,7 @@ class ReplaySSMModelContext:
                 dim=first.kv_cache[1].size(2),
                 dstate=first.kv_cache[1].size(3),
                 heads_per_group=(
-                    first.kv_cache[1].size(1) // first.kv_cache[4].size(1)
+                    first.kv_cache[1].size(1) // first.kv_cache[3].size(1)
                 ),
                 ring_buffer_len=self.ring_buffer_len,
             )
@@ -641,7 +629,7 @@ class ReplaySSMModelContext:
             dim=first.kv_cache[1].size(2),
             dstate=first.kv_cache[1].size(3),
             num_heads=first.kv_cache[1].size(1),
-            heads_per_group=(first.kv_cache[1].size(1) // first.kv_cache[4].size(1)),
+            heads_per_group=(first.kv_cache[1].size(1) // first.kv_cache[3].size(1)),
             max_window=self.logical_window,
             ring_buffer_len=self.ring_buffer_len,
             pad_slot_id=NULL_BLOCK_ID,
@@ -657,7 +645,10 @@ class ReplaySSMModelContext:
         dst_cols: torch.Tensor,
         num_reqs: int,
     ) -> None:
-        """Migrate live cursors and reset fresh physical slots in all groups."""
+        """Reset the trackers of fresh physical slots in all groups.
+
+        Run after the align pre-copy, which copies continuing slots' pages.
+        """
         if num_reqs == 0:
             return
         _reset_new_replayssm_slots_kernel[(num_reqs, len(self.block_tables))](
@@ -665,23 +656,14 @@ class ReplaySSMModelContext:
             src_cols,
             dst_cols,
             self.block_table_ptrs,
-            self.ring_start_ptrs,
-            self.num_committed_ptrs,
-            self.block_table_strides,
-            self.src_slots_ptrs,
-            self.ring_slots_ptrs,
-            self.dst_slots_ptrs,
-            self.plan_ring_start,
-            self.plan_flush_count,
+            self.tracker_ptrs,
+            self.tracker_slot_strides,
+            self.layer_offsets,
             self.num_layers,
+            self.block_table_strides,
             PAD_SLOT_ID=NULL_BLOCK_ID,
             HAS_IDX_MAPPING=idx_mapping is not None,
-            MAX_NUM_REQS=self.max_num_reqs,
-            RING_BUFFER_LEN=self.ring_buffer_len,
-            RING_COL=self.ring_col,
         )
-        if self.ring_col:
-            self._materialize(num_reqs)
 
     def postprocess(
         self,
@@ -707,8 +689,9 @@ class ReplaySSMModelContext:
             is_prefilling,
             live_cols,
             self.block_table_ptrs,
-            self.ring_start_ptrs,
-            self.num_committed_ptrs,
+            self.tracker_ptrs,
+            self.tracker_slot_strides,
+            self.layer_offsets,
             self.src_slots_ptrs,
             self.dst_slots_ptrs,
             self.plan_ring_start,
@@ -725,12 +708,10 @@ class ReplaySSMModelContext:
             HAS_IDX_MAPPING=idx_mapping is not None,
             MATERIALIZE_PREFIXES=self.materialize_prefixes,
             LIVE_COL_IS_ZERO=live_cols is None,
-            ring_slots_ptrs=self.ring_slots_ptrs,
-            RING_COL=self.ring_col,
         )
         if not self.materialize_prefixes:
             return
-        self._materialize(num_reqs)
+        self.materialize(idx_mapping, live_cols, num_reqs)
 
 
 def _cuda_i64_ptrs(tensors: list[torch.Tensor]) -> torch.Tensor:

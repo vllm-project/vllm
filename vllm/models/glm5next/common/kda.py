@@ -9,7 +9,7 @@ from torch import nn
 from transformers import Glm5NextTextConfig
 
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.config import VllmConfig, get_current_vllm_config
+from vllm.config import CacheConfig, ModelConfig, VllmConfig, get_current_vllm_config
 from vllm.distributed import divide
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
@@ -69,10 +69,11 @@ from vllm.utils.flashinfer import (
     has_flashinfer_packed_fused_kda_decode,
     has_flashinfer_recurrent_kda,
 )
+from vllm.utils.math_utils import round_up
 from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
-from vllm.v1.kv_cache_interface import KVCacheLayerConfig
+from vllm.v1.kv_cache_interface import KVCacheLayerConfig, MambaSpec
 from vllm.v1.worker.workspace import current_workspace_manager
 
 logger = init_logger(__name__)
@@ -413,6 +414,34 @@ def _resolve_kda_decode_backend(
     return "triton"
 
 
+def kda_state_dtypes(
+    model_config: ModelConfig, cache_config: CacheConfig
+) -> tuple[torch.dtype, ...]:
+    dtypes = MambaStateDtypeCalculator.kda_state_dtype(
+        model_config.dtype,
+        cache_config.mamba_cache_dtype,
+        cache_config.mamba_ssm_cache_dtype,
+    )
+    return (*dtypes, torch.int32) if cache_config.use_replayssm else dtypes
+
+
+def kda_state_shapes(
+    tp_size: int,
+    heads: int,
+    dim: int,
+    conv_size: int,
+    num_spec: int,
+    cache_config: CacheConfig,
+) -> (
+    tuple[tuple[int, int], tuple[int, int, int]]
+    | tuple[tuple[int, int], tuple[int, int, int], tuple[int]]
+):
+    shapes = MambaStateShapeCalculator.kda_state_shape(
+        tp_size, heads, dim, conv_kernel_size=conv_size, num_spec=num_spec
+    )
+    return (*shapes, (2,)) if cache_config.use_replayssm else shapes
+
+
 class Glm5NextLinearAttention(GatedDeltaNetAttention):
     head_dim: int
     num_heads: int
@@ -426,9 +455,15 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         layer_config = super().get_kv_cache_config(vllm_config)
         if not self.use_replayssm:
             return layer_config
-        assert layer_config is not None
+        assert layer_config is not None and isinstance(layer_config.spec, MambaSpec)
         return replace(
             layer_config,
+            # Vector ring loads require aligned layer starts as well as block strides.
+            spec=replace(
+                layer_config.spec,
+                page_size_padded=round_up(layer_config.spec.page_size_bytes, 16),
+                block_stride_alignment=16,
+            ),
             manager_config=layer_config.manager_config.replace_params(
                 num_speculative_blocks=1
             ),
@@ -437,39 +472,30 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
     def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
         super().bind_kv_cache(kv_cache)
         if self.use_replayssm:
-            self.kv_cache += kda_replayssm.ring_views(
+            conv, state, trackers = self.kv_cache
+            rings = kda_replayssm.ring_views(
                 kv_cache.squeeze(dim=(1, 2)), self.local_num_heads, self.head_dim
             )
+            self.kv_cache = (conv, state, *rings, trackers)
 
     def get_attn_backend(self) -> type[AttentionBackend]:
         if self.use_replayssm:
             return kda_replayssm.KDAReplaySSMVerifyBackend
         return super().get_attn_backend()
 
-    def get_state_dtype(
-        self,
-    ) -> tuple[torch.dtype, torch.dtype]:
+    def get_state_dtype(self) -> tuple[torch.dtype, ...]:
         if self.model_config is None or self.cache_config is None:
             raise ValueError("model_config and cache_config must be set")
-        return MambaStateDtypeCalculator.kda_state_dtype(
-            self.model_config.dtype,
-            self.cache_config.mamba_cache_dtype,
-            self.cache_config.mamba_ssm_cache_dtype,
-        )
+        return kda_state_dtypes(self.model_config, self.cache_config)
 
-    def get_state_shape(
-        self,
-    ) -> tuple[tuple[int, ...], tuple[int, ...]]:
-        # conv_state width must include num_spec so the spec-decode conv update
-        # (causal_conv1d_update with num_accepted_tokens + max_query_len) can
-        # slide the window across the draft-verify tokens without reading past
-        # the allocated width. Matches qwen_gdn_linear_attn.get_state_shape.
-        return MambaStateShapeCalculator.kda_state_shape(
+    def get_state_shape(self) -> tuple[tuple[int, ...], ...]:
+        return kda_state_shapes(
             self.tp_size,
             self.num_heads,
             self.head_dim,
-            conv_kernel_size=self.conv_size,
-            num_spec=self.num_spec,
+            self.conv_size,
+            self.num_spec,
+            self.cache_config,
         )
 
     def __init__(
@@ -489,8 +515,8 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         projection_size = self.head_dim * self.num_heads
         self.local_projection_size = divide(projection_size, self.tp_size)
 
-        _, recurrent_state_shape = self.get_state_shape()
-        _, recurrent_state_dtype = self.get_state_dtype()
+        recurrent_state_shape = self.get_state_shape()[1]
+        recurrent_state_dtype = self.get_state_dtype()[1]
         scatter_states.register_warmup(
             state_shape=recurrent_state_shape,
             state_dtype=recurrent_state_dtype,
@@ -586,7 +612,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         self._conv_state_dim_first = is_conv_state_dim_first()
 
         additional_config = vllm_config.additional_config
-        conv_state_dtype, recurrent_state_dtype = self.get_state_dtype()
+        conv_state_dtype, recurrent_state_dtype = self.get_state_dtype()[:2]
         self.kda_prefill_backend = _resolve_kda_prefill_backend(
             additional_config.get("kda_prefill_backend", "auto")
             if isinstance(additional_config, dict)
@@ -610,19 +636,14 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                 self.local_num_heads,
                 self.head_dim,
                 self.conv_size,
-                self.get_state_dtype(),
+                (conv_state_dtype, recurrent_state_dtype),
                 self.kda_lower_bound,
                 (self.f_b_proj, self.g_b_proj),
             )
             self.use_replayssm_trackers = vllm_config.use_replayssm_trackers
             self.replayssm_buffer_len = kda_replayssm.WINDOW
-            self.replayssm_materializer = kda_replayssm.replayssm_materializer
-            self._replayssm_ring_start = torch.empty(0, dtype=torch.int32)
-            self._replayssm_prev_num_accepted = torch.empty(0, dtype=torch.int32)
+            self.replayssm_materializer = kda_replayssm.KDAMaterializer
         else:
-            # One option (`--kda-decode-backend`) for every decode row: with
-            # speculative decoding they are draft-verify rows of 1 + num_spec
-            # tokens, otherwise single-token rows.
             self.kda_decode_backend = _resolve_kda_decode_backend(
                 additional_config.get("kda_decode_backend", "auto")
                 if isinstance(additional_config, dict)
@@ -891,7 +912,6 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         # / spec-verify steps then skip the _cast_sigmoid kernel and its fp32
         # intermediate entirely.
         beta = beta_raw.unsqueeze(0)
-        # The ReplaySSM kernel projects f_a and g_a itself.
         g1, g2 = (None, None) if self.use_replayssm else self._gates(f_a, g_a)
 
         core_attn_out = torch.empty(
@@ -928,10 +948,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
 
     @property
     def _norm_in_forward(self) -> bool:
-        """FlashInfer's fused decode and the ReplaySSM kernel apply o_norm
-        themselves, so with them `_forward` returns normed output for every step
-        type: a breakable CUDA graph replays the code after `_forward` as
-        captured, whatever the live step."""
+        """Breakable graphs replay the same outer norm branch for every step type."""
         return self.kda_decode_backend in ("flashinfer", "replayssm")
 
     def process_weights_after_loading(self) -> None:
@@ -1172,7 +1189,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             )
             out = out.new_empty(1, qkv.size(0), *out.shape[2:])
         assert self._fi_conv_weight is not None and self._fi_norm_weight is not None
-        checkpoint, u_ring, k_ring, g_ring = self.kv_cache[1:]
+        _, checkpoint, u_ring, k_ring, g_ring, _ = self.kv_cache
         kda_replayssm.kda_replayssm_step(
             qkv.unflatten(-1, (3, self.local_num_heads, self.head_dim)),
             beta,

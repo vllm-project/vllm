@@ -48,8 +48,6 @@ from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateCopyFunc,
     MambaStateCopyFuncCalculator,
-    MambaStateDtypeCalculator,
-    MambaStateShapeCalculator,
 )
 from vllm.model_executor.layers.mhc import (
     MHCFusedPostPreOp,
@@ -76,6 +74,7 @@ from vllm.model_executor.models.interfaces import (
     EagleModelMixin,
     HasInnerState,
     IsHybrid,
+    MambaStateShapes,
     MixtureOfExperts,
     SupportsEagle3,
     SupportsPP,
@@ -106,7 +105,7 @@ from vllm.utils.math_utils import cdiv, round_up
 
 from ..nvidia.specialized_decode.runtime import specialized_decode_config
 from .attention import Glm5NextMLAAttention
-from .kda import Glm5NextLinearAttention
+from .kda import Glm5NextLinearAttention, kda_state_dtypes, kda_state_shapes
 from .multimodal import (
     Glm5NextProcessingInfo,
     Glm5NextProfilingInputsBuilder,
@@ -1307,31 +1306,23 @@ class Glm5NextForCausalLM(
     def get_mamba_state_dtype_from_config(
         cls,
         vllm_config: "VllmConfig",
-    ) -> tuple[torch.dtype, torch.dtype]:
-        return MambaStateDtypeCalculator.kda_state_dtype(
-            vllm_config.model_config.dtype,
-            vllm_config.cache_config.mamba_cache_dtype,
-            vllm_config.cache_config.mamba_ssm_cache_dtype,
-        )
+    ) -> tuple[torch.dtype, ...]:
+        return kda_state_dtypes(vllm_config.model_config, vllm_config.cache_config)
 
     @classmethod
     def get_mamba_state_shape_from_config(
         cls, vllm_config: "VllmConfig"
-    ) -> tuple[tuple[int, int], tuple[int, int, int]]:
+    ) -> MambaStateShapes:
         parallel_config = vllm_config.parallel_config
         hf_config = vllm_config.model_config.hf_text_config
         tp_size = parallel_config.tensor_parallel_size
-        num_spec = (
-            vllm_config.speculative_config.num_speculative_tokens
-            if vllm_config.speculative_config
-            else 0
-        )
-        return MambaStateShapeCalculator.kda_state_shape(
+        return kda_state_shapes(
             tp_size,
             hf_config.linear_num_heads,
             hf_config.linear_head_dim,
-            conv_kernel_size=hf_config.linear_conv_kernel_dim,
-            num_spec=num_spec,
+            hf_config.linear_conv_kernel_dim,
+            vllm_config.num_speculative_tokens,
+            vllm_config.cache_config,
         )
 
     @classmethod

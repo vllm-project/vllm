@@ -15,7 +15,6 @@ from typing import Any
 
 import pytest
 import torch
-from transformers import Glm5NextTextConfig
 
 from tests.v1.attention.utils import create_vllm_config
 from vllm.config import SpeculativeConfig, VllmConfig, set_current_vllm_config
@@ -40,18 +39,6 @@ HIDDEN = 256
 D, W = 128, 4
 NUM_SLOTS = 24
 PREFIX = "model.layers.0.self_attn"
-
-
-@pytest.fixture(scope="module")
-def model_dir(tmp_path_factory) -> str:
-    """A one-layer GLM-5.3-Flash config; the layer needs no checkpoint."""
-    path = tmp_path_factory.mktemp("glm5next")
-    config = Glm5NextTextConfig(
-        hidden_size=HIDDEN, num_hidden_layers=1, layer_types=["linear_attention"]
-    )
-    config.architectures = ["Glm5NextForCausalLM"]
-    config.save_pretrained(path)
-    return str(path)
 
 
 @pytest.fixture
