@@ -207,20 +207,30 @@ class MuseSparkDecodeMoE:
 
 
 def _stage_kernels(
-    num_tokens: int, top_k: int, local_experts: int, hidden: int, inter: int
+    num_tokens: int,
+    top_k: int,
+    local_experts: int,
+    hidden: int,
+    inter: int,
+    is_ep: bool = True,
 ) -> StageKernels | None:
     """The expert stages AITER picks for `[T, top_k]` routes when this path
     can launch them, else None."""
     from aiter.fused_moe import get_padded_M
 
     return _stage_kernels_for(
-        get_padded_M(num_tokens), top_k, local_experts, hidden, inter
+        get_padded_M(num_tokens), top_k, local_experts, hidden, inter, is_ep
     )
 
 
 @functools.cache
 def _stage_kernels_for(
-    padded_tokens: int, top_k: int, local_experts: int, hidden: int, inter: int
+    padded_tokens: int,
+    top_k: int,
+    local_experts: int,
+    hidden: int,
+    inter: int,
+    is_ep: bool = True,
 ) -> StageKernels | None:
     from aiter import ActivationType, QuantType, dtypes
     from aiter.fused_moe import get_2stage_cfgs
@@ -244,7 +254,7 @@ def _stage_kernels_for(
             intermediate_pad=0,
             is_shuffled=True,
             gate_mode=GateMode.SEPARATED,
-            is_ep=True,
+            is_ep=is_ep,
             opus_weights_shuffled=True,
             # Stage 1 reads rows quantized here, with their scales: rules out
             # configs that quantize their own bf16 input.
@@ -397,6 +407,17 @@ def prequant_routes_experts(
         prequant_scale=a1_scale,
     )
     return routes, local_index
+
+
+def prequant_input_supported(moe: "MuseSparkMoE", num_tokens: int) -> bool:
+    """Whether AITER's expert stages for `num_tokens` tokens of `moe` take MXFP4
+    rows quantized before the experts."""
+    routed = moe.experts.routed_experts
+    local, inter2 = routed.w13_weight.shape[:2]
+    use_ep = routed.moe_config.moe_parallel_config.use_ep
+    hidden = routed.moe_config.hidden_dim
+    kernels = _stage_kernels(num_tokens, moe.top_k, local, hidden, inter2 // 2, use_ep)
+    return kernels is not None
 
 
 def native_routes_token_counts(moe: "MuseSparkMoE", first: int, last: int) -> list[int]:
