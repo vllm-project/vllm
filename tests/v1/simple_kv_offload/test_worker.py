@@ -317,6 +317,22 @@ class _RecordingBackend:
         self.calls.append({"is_store": is_store, "wait_event": wait_event})
 
 
+def test_load_completion_reported_after_metadata_cleared():
+    """Loads that finish between steps, after the metadata is cleared, are still
+    reported, e.g. to a transfer poll."""
+    worker = _make_worker(kv_cache_config=None, cpu_capacity_bytes=0)
+    worker.bind_connector_metadata(
+        SimpleCPUOffloadMetadata(load_event=0, load_event_to_reqs={0: ["req"]})
+    )
+    worker.clear_connector_metadata()
+    done = MagicMock()
+    done.query.return_value = True
+    worker._load_events.append((0, done))
+
+    assert worker.get_finished(set()) == (None, {"req"})
+    assert worker.get_finished(set()) == (None, None)
+
+
 def test_transfer_hooks_pass_wait_event_for_store_only():
     """wait_for_save gates stores on a compute-done event; start_load_kv does not."""
     worker = _make_worker(
@@ -668,9 +684,7 @@ def test_register_mixed_page_sizes_in_one_cache_group(monkeypatch):
 
     pages = [spec.page_size_bytes for spec in specs.values()]
     num_blocks = 4
-    kv_cache_config = get_kv_cache_config_from_groups(
-        vllm_config, [group], sum(pages) * num_blocks
-    )
+    kv_cache_config = get_kv_cache_config_from_groups(vllm_config, [group], num_blocks)
     assert kv_cache_config.num_blocks == num_blocks
     assert len(set(pages)) > 1, "the mixed page sizes are what this test covers"
 
@@ -723,9 +737,7 @@ def test_register_mixed_page_sizes_odd_block_counts(monkeypatch, rank_blocks):
     vllm_config.kv_transfer_config = None
 
     pages = [spec.page_size_bytes for spec in specs.values()]
-    kv_cache_config = get_kv_cache_config_from_groups(
-        vllm_config, [group], sum(pages) * rank_blocks
-    )
+    kv_cache_config = get_kv_cache_config_from_groups(vllm_config, [group], rank_blocks)
     assert kv_cache_config.num_blocks == rank_blocks
 
     kv_caches = allocate_kv_cache(kv_cache_config, torch.device("cuda"), layout)
@@ -769,8 +781,7 @@ def test_mixed_page_byte_placement_is_dcp_invariant():
         vllm_config.attention_config.hisparse_config = None
         vllm_config.kv_transfer_config = None
 
-        page_bytes = sum(spec.page_size_bytes for spec in specs.values())
-        config = get_kv_cache_config_from_groups(vllm_config, [group], page_bytes * 4)
+        config = get_kv_cache_config_from_groups(vllm_config, [group], num_blocks=4)
         scheduler_block_size, _ = resolve_kv_cache_block_sizes(config, vllm_config)
         assert scheduler_block_size == 128 * dcp_size
         placements.append(
