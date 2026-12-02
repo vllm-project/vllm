@@ -597,7 +597,12 @@ class NixlBaseConnectorScheduler:
             now = time.perf_counter()
             if now - self._last_heartbeat_time >= self._heartbeat_interval:
                 self._last_heartbeat_time = now
-                meta.heartbeat_by_engine = self._heartbeat_by_engine
+                meta.heartbeat_by_engine = {
+                    engine_id: replace(
+                        info, req_ids=set(info.req_ids), leases=dict(info.leases)
+                    )
+                    for engine_id, info in self._heartbeat_by_engine.items()
+                }
             elif self._new_heartbeat_reqs:
                 # Renew new requests' leases now rather than at the next round:
                 # a router may have held the request for most of its lease.

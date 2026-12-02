@@ -7,6 +7,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import HeartbeatInfo
 from vllm.v1.outputs import KVConnectorOutput
 
 from .utils import create_request, make_nixl_scheduler
@@ -112,6 +113,49 @@ def test_build_connector_meta_heartbeat_throttling():
     # Immediate second call is throttled (< 5s since last).
     meta2 = s.build_connector_meta(MagicMock())
     assert len(meta2.heartbeat_by_engine) == 0
+
+
+@pytest.mark.parametrize("engine_id", [_ENGINE_A, "engine-b"])
+def test_periodic_heartbeat_metadata_is_a_snapshot(engine_id):
+    s = _sched()
+    r1 = _req(1)
+    r1.kv_transfer_params.update(
+        tp_size=4,
+        dcp_size=2,
+        pp_size=3,
+        remote_blocks_expiry_time=1234.5,
+        remote_lease_extension=20,
+    )
+    s.on_new_request(r1)
+    s.build_connector_meta(MagicMock())  # Drain the new-request heartbeats.
+    s._last_heartbeat_time = time.perf_counter() - 10
+    meta = s.build_connector_meta(MagicMock())
+    expected = {
+        _ENGINE_A: HeartbeatInfo(
+            req_ids={"prefill-1"},
+            host="my-host",
+            port=1234,
+            tp_size=4,
+            dcp_size=2,
+            pp_size=3,
+            leases={"prefill-1": (1234.5, 20)},
+        )
+    }
+
+    r2 = _req(2)
+    r2.kv_transfer_params.update(
+        remote_engine_id=engine_id,
+        remote_blocks_expiry_time=2345.0,
+        remote_lease_extension=30,
+    )
+    s.on_new_request(r2)
+    assert meta.heartbeat_by_engine == expected
+
+    s._stop_heartbeat(r1.request_id)
+    assert meta.heartbeat_by_engine == expected
+
+    s._stop_heartbeat(r2.request_id)
+    assert meta.heartbeat_by_engine == expected
 
 
 def test_new_request_is_heartbeated_without_waiting_for_the_round():
