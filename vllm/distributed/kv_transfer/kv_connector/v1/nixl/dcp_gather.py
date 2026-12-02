@@ -146,8 +146,6 @@ class GatherRemoteGeometry:
     region_num_blocks: list[int]
     device_id: int
     kv_cache_layout: str
-    # The prefill's block size; the engine itself is registered with ours.
-    block_size: int
 
     @classmethod
     def of(cls, meta: NixlAgentMetadata) -> GatherRemoteGeometry:
@@ -161,7 +159,6 @@ class GatherRemoteGeometry:
             ),
             device_id=meta.device_id,
             kv_cache_layout=meta.kv_cache_layout,
-            block_size=meta.block_size,
         )
 
 
@@ -709,6 +706,8 @@ class DcpGather:
         tp_ratio = (
             self.worker.transfer_topo.tp_ratio(1) if self.worker.transfer_topo else 1
         )
+        # The regions the reserved staging buffer was sized for.
+        staged = set(self._staged_local_regions())
         regions: list[GatherRegion] = []
         direct: list[DirectRegion] = []
         staging_offset = 0
@@ -757,10 +756,10 @@ class DcpGather:
                     )
                 )
                 continue
-            if sharded != {True}:
+            if local not in staged:
                 raise NotImplementedError(
-                    f"Region {self.worker.region_names[local]} mixes DCP-sharded and "
-                    "unsharded cache groups"
+                    f"Region {self.worker.region_names[local]} is in no cache group "
+                    "or mixes DCP-sharded and unsharded ones"
                 )
             if remote_len != local_len * self.worker.dcp_size:
                 raise NotImplementedError(

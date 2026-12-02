@@ -151,6 +151,11 @@ class _FakeWorker:
         self.kv_caches_base_addr = {"decode": [[0]]}
         self.block_stride_per_layer = self.block_len_per_layer = [1]
         self.region_num_blocks = [1]
+        self.block_size, self.pcp_size, self.use_host_buffer = 64, 1, False
+        self._physical_blocks_per_logical_kv_block = 1
+        self._head_sharded_draft_regions = self._dcp_replicated_groups = ()
+        self.vllm_config = MagicMock()
+        self.vllm_config.parallel_config.cp_kv_cache_interleave_size = 1
         self.nixl_wrapper = MagicMock()
         self._recving_metadata: dict[str, object] = {}
         self._recving_transfers: dict[str, list[int]] = {}
@@ -270,3 +275,36 @@ def test_failed_write_to_a_peer_spares_the_prefill_and_holds_the_request():
     assert _advance(gather) == {"req"}
     assert worker.failed == [("req", False)]
     assert not gather.jobs and not gather._gather_push_rounds
+
+
+def _pairing(remote_tp=1, remote_pp=1, prefill_block=128, interleave=1):
+    """Pair a DCP-2 decode of block size 64 with a prefill."""
+    worker = _FakeWorker()
+    worker.vllm_config.parallel_config.cp_kv_cache_interleave_size = interleave
+    gather = DcpGather(worker, DcpGatherConfig(enabled=True))  # type: ignore[arg-type]
+    meta = MagicMock(
+        engine_id="prefill",
+        block_size=prefill_block,
+        physical_blocks_per_logical_kv_block=1,
+    )
+    return gather.pairs_with(meta, remote_tp, 1, remote_pp)
+
+
+@pytest.mark.cpu_test
+def test_pairs_with_a_tp1_prefill_of_dcp_blocks():
+    assert _pairing()
+    assert not _pairing(remote_tp=2)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "kwargs, reason",
+    [
+        ({"remote_pp": 2}, "prefill PP size 2"),
+        ({"prefill_block": 64}, "prefill block size 64 != local 64 x DCP 2"),
+        ({"interleave": 64}, "cp_kv_cache_interleave_size != 1"),
+    ],
+)
+def test_pairs_with_rejects_an_unsupported_prefill(kwargs, reason):
+    with pytest.raises(NotImplementedError, match=reason):
+        _pairing(**kwargs)

@@ -2736,10 +2736,10 @@ class NixlBaseConnectorWorker:
             nixl_agent_meta, remote_tp_size, remote_dcp_size, remote_pp_size
         ):
             # Attention pages are read whole through the staging buffer, at
-            # the prefill's page geometry (`gather_geometry`, which keeps its
-            # block size). The engine is registered with the local block size:
-            # the regular path (state pages) pairs prefill block j with local
-            # block j, and skips the block-size checks of DCP and hybrid pulls.
+            # the prefill's page geometry (`gather_geometry`). The engine is
+            # registered with the local block size: the regular path (state
+            # pages) pairs prefill block j with local block j, and skips the
+            # block-size checks of DCP and hybrid pulls.
             gather_geometry = GatherRemoteGeometry.of(nixl_agent_meta)
             nixl_agent_meta.block_size = self.block_size
             self._dcp_gather.add_engine(engine_id)
