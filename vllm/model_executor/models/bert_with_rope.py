@@ -587,8 +587,7 @@ class BertWithRope(nn.Module, SupportsQuant):
 class NomicBertModel(BertWithRope, SupportsLoRA):
     # for https://huggingface.co/nomic-ai/nomic-bert-2048
 
-    # Adapters from the native Transformers model target the split q/k/v_proj;
-    # remote-code adapters target the fused Wqkv, which LoRA splits on load.
+    # LoRA adapters use the native Transformers module names (split q/k/v_proj).
     packed_modules_mapping = {
         "qkv_proj": ["q_proj", "k_proj", "v_proj"],
         "gate_up_proj": ["gate_proj", "up_proj"],

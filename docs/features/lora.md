@@ -482,8 +482,6 @@ vllm serve model --enable-lora --lora-target-modules o_proj qkv_proj down_proj
 
 `--lora-target-modules` is an explicit allowlist for module names or suffixes such as `o_proj`, `qkv_proj`, and `gate_proj`. When set, this list takes precedence over `--enable-lora-embedding-modules`.
 
-A packed layer such as `qkv_proj` accepts an adapter trained either on its split modules (`q_proj`, `k_proj`, `v_proj`) or on the fused module itself; a LoRA on the fused module is split across the slices when the adapter loads.
-
 ### Embedding Modules
 
 By default, LoRA skips embedding modules (input embeddings and `lm_head`), so vLLM allocates no LoRA buffers for them.
