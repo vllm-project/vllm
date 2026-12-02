@@ -8,6 +8,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.kernels.linear.nvfp4.base import NvFp4LinearLayerConfig
 from vllm.model_executor.kernels.linear.nvfp4.marlin import MarlinNvFp4LinearKernel
 from vllm.model_executor.layers.fusion.quant_activation import expose_input_quant_key
+from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.layers.quantization.modelopt import ModelOptLinearMethod
 from vllm.model_executor.layers.quantization.utils.quant_utils import kNvfp4Static
 from vllm.model_executor.utils import is_weights_pre_processed
@@ -33,7 +34,11 @@ def select_mamba_marlin_kernels(layer, config) -> None:
     supported, _ = MarlinNvFp4LinearKernel.is_supported(capability.to_int())
     if not supported:
         return
-    for projection in (layer.in_proj, layer.out_proj):
+    # Every projection linear of the mixer: in_proj/out_proj, or their per-slice
+    # groups and low-rank factors. conv1d is a linear layer too, but not a GEMM.
+    for name, projection in layer.named_children():
+        if name == "conv1d" or not isinstance(projection, LinearBase):
+            continue
         method = projection.quant_method
         previous_kernel = getattr(method, "kernel", None)
         if type(previous_kernel) is MarlinNvFp4LinearKernel:
