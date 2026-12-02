@@ -358,7 +358,7 @@ def fused_rope_ssmax_scaling_(
     td = td and exact
     if num_heads <= 16 and num_tokens <= 64:
         # FIXME(triton-xpu): with 16 heads and up to 64 tokens the descriptor
-        # path measured 1.05-1.22x slower than the pointer path on an Arc Pro
+        # path measured 1.16-1.20x slower than the pointer path on an Arc Pro
         # B70; opt-in there until it is no slower.
         td = td_opt_in(td, use_td)
     args = (

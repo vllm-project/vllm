@@ -181,8 +181,6 @@ class MistralLarge4ForCausalLM(VerifyAndUpdateConfig):
                     "pass --language-model-only or "
                     "--limit-mm-per-prompt '{\"image\": 0}'."
                 )
-            # The compressed-tensors (MXFP4xFP8) checkpoint quantizes the DSpark
-            # draft weights, while the Mistral Large 4 draft is built in bfloat16.
             spec_config = vllm_config.speculative_config
             if (
                 spec_config is not None
@@ -195,6 +193,8 @@ class MistralLarge4ForCausalLM(VerifyAndUpdateConfig):
                     "bfloat16 latent cache); leave speculative_config.kv_cache_dtype "
                     "unset or use auto or bfloat16."
                 )
+            # The compressed-tensors (MXFP4xFP8) checkpoint quantizes the DSpark
+            # draft weights, while the Mistral Large 4 draft is built in bfloat16.
             if (
                 spec_config is not None
                 and spec_config.method == "dspark"
