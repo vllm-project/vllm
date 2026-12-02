@@ -14,6 +14,7 @@ from vllm.transformers_utils.model_arch_config_convertor import (
     ModelArchConfigConvertorBase,
 )
 from vllm.triton_utils import HAS_TRITON
+from vllm.utils.flashinfer import has_flashinfer_batch_invariant_attention
 from vllm.v1.attention.backends.fa_utils import flash_attn_supports_mla
 
 
@@ -27,9 +28,9 @@ DEVICE_BACKENDS: dict[str, DeviceConfig] = {
     "cuda": DeviceConfig(
         available=current_platform.is_cuda()
         and current_platform.has_device_capability(80),
-        # FlashInfer backend temporarily disabled due to invariant CTA sizes.
-        # See FlashInfer issue #2424
-        backends=["FLASH_ATTN", "TRITON_ATTN", "FLEX_ATTENTION"],
+        # FLASHINFER needs FlashInfer's batch-invariant attention wrappers.
+        backends=["FLASH_ATTN", "TRITON_ATTN", "FLEX_ATTENTION"]
+        + (["FLASHINFER"] if has_flashinfer_batch_invariant_attention() else []),
     ),
     "xpu": DeviceConfig(
         available=current_platform.is_xpu() and HAS_TRITON,
@@ -65,6 +66,13 @@ if os.getenv("VLLM_TEST_MODEL"):
 # Only include backends for devices that are actually available.
 BACKENDS: list[str] = sorted(
     {b for cfg in DEVICE_BACKENDS.values() if cfg.available for b in cfg.backends}
+)
+
+# Backends whose prefill and decode compute the same bits.
+DECODE_MATCHES_PREFILL_BACKENDS: list[str] = (
+    ["TRITON_ATTN"]
+    if current_platform.is_rocm()
+    else [b for b in ("FLASH_ATTN", "FLASHINFER") if b in BACKENDS] or ["FLASH_ATTN"]
 )
 
 skip_unsupported = pytest.mark.skipif(

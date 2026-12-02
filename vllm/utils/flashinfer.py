@@ -172,6 +172,26 @@ def has_flashinfer_bf16_gemm() -> bool:
 
 
 @functools.cache
+def has_flashinfer_batch_invariant_attention() -> bool:
+    """Return whether FlashInfer's batch-invariant attention can serve
+    `VLLM_BATCH_INVARIANT=1` here: SM100, SM103 or SM107, and paged wrappers that
+    take `batch_invariant=True` together with `use_cuda_graph=True`."""
+    if not current_platform.is_cuda() or not has_flashinfer():
+        return False
+    capability = current_platform.get_device_capability()
+    if capability is None or capability.to_int() not in (100, 103, 107):
+        return False
+    try:
+        from flashinfer.batch_invariant import ATTENTION_CUDA_GRAPH_WRAPPERS
+    except ImportError:
+        return False
+    return {
+        "BatchDecodeWithPagedKVCacheWrapper",
+        "BatchPrefillWithPagedKVCacheWrapper",
+    }.issubset(ATTENTION_CUDA_GRAPH_WRAPPERS)
+
+
+@functools.cache
 def has_flashinfer_concat_mla_kv_quant_fp8() -> bool:
     """Return whether FlashInfer exposes the MLA K/V pack + fp8 cast API."""
     if not has_flashinfer():
