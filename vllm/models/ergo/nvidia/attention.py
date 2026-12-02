@@ -85,29 +85,22 @@ class ErgoAttention(nn.Module):
             prefix=f"{prefix}.attn",
         )
 
-    def _norm_heads(self, heads: torch.Tensor, norm: RMSNorm) -> torch.Tensor:
-        rows = heads.unflatten(-1, (-1, self.head_dim)).float()
-        return norm(rows).flatten(-2).to(heads.dtype)
-
     def forward(self, positions: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
         qkv, _ = self.wqkv(x)
-        if self.rotary_emb is not None:
-            ops.fused_qk_norm_rope(
-                qkv,
-                self.wqkv.num_heads,
-                self.wqkv.num_kv_heads,
-                self.wqkv.num_kv_heads,
-                self.head_dim,
-                self.eps,
-                self.q_norm.weight,
-                self.k_norm.weight,
-                self.rotary_emb.cos_sin_cache,
-                False,
-                positions,
-            )
+        rope = self.rotary_emb
+        ops.fused_qk_norm_rope(
+            qkv,
+            self.wqkv.num_heads,
+            self.wqkv.num_kv_heads,
+            self.wqkv.num_kv_heads,
+            self.head_dim,
+            self.eps,
+            self.q_norm.weight,
+            self.k_norm.weight,
+            None if rope is None else rope.cos_sin_cache,
+            False,
+            None if rope is None else positions,
+        )
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
-        if self.rotary_emb is None:
-            q = self._norm_heads(q, self.q_norm)
-            k = self._norm_heads(k, self.k_norm)
         output, _ = self.wo(self.attn(q, k, v))
         return output
