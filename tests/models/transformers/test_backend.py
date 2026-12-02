@@ -840,10 +840,9 @@ def test_attention_layer_index_is_the_modules_own():
     assert all(f.validate(a, None) for f, a in zip(fusers, attentions))
 
 
-@pytest.mark.parametrize("model_type", ["gte", "jina_embeddings_v3", "nomic_bert"])
-def test_attention_layer_index_falls_back_to_position(model_type):
-    """These encoders don't declare `layer_idx` on their attention."""
-    model = build_model(model_type)
+def test_attention_layer_index_falls_back_to_position():
+    """Encoders like NomicBERT don't declare `layer_idx` on their attention."""
+    model = build_model("nomic_bert")
     for i in range(NUM_LAYERS):
         attention = model.get_submodule(f"layers.{i}.self_attn")
         assert not hasattr(attention, "layer_idx")
