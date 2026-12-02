@@ -78,11 +78,8 @@ from vllm.v1.attention.backend import (
     MultipleOf,
     max_decode_query_len,
 )
-from vllm.v1.attention.backends.doc_range_segments import (
-    DocRangeSegments,
-    build_doc_range_segments,
-)
 from vllm.v1.attention.backends.utils import (
+    build_doc_range_segments,
     fill_mm_prefix_query_ranges,
     get_dcp_local_seq_lens,
     get_flashinfer_kv_cache_layouts,
@@ -1285,7 +1282,12 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
             )
         layers = vllm_config.compilation_config.static_forward_context
         self.use_doc_segments = any(
-            getattr(layers[name], "doc_range_segments", False) for name in layer_names
+            getattr(layers.get(name), "doc_range_segments", False)
+            for name in layer_names
+        )
+        # Rows of the prefill buffers below: a request, or one of its segments.
+        max_num_rows = (
+            self.max_num_batched_tokens if self.use_doc_segments else max_num_reqs
         )
         capability = current_platform.get_device_capability()
         arch = f"sm{capability.major}{capability.minor}" if capability else "unknown"
@@ -1305,7 +1307,7 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         )
         # Preparing persistent buffers
         self.paged_kv_indptr = CpuGpuBuffer(
-            max_num_reqs + 1, dtype=torch.int32, device=self.device, pin_memory=False
+            max_num_rows + 1, dtype=torch.int32, device=self.device, pin_memory=False
         )
         self.paged_kv_indices = torch.zeros(
             max_num_pages, dtype=torch.int32, device=self.device
@@ -1318,11 +1320,11 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         # uniform query length exceeds reorder_batch_threshold) and keeps the
         # address it saw at capture time.
         self.qo_indptr_prefill = torch.zeros(
-            max_num_reqs + 1, dtype=torch.int32, device=self.device
+            max_num_rows + 1, dtype=torch.int32, device=self.device
         )
         # Fixed-address mixed-causal metadata for FULL CUDA graph replay. Only
-        # block-diffusion models send per-request causal flags.
-        mixed_causal = vllm_config.diffusion_config is not None
+        # block-diffusion models and document-range segments send per-row flags.
+        mixed_causal = vllm_config.diffusion_config is not None or self.use_doc_segments
         self.variable_window_bounds_buf = {
             w: torch.zeros(
                 2, self.max_num_batched_tokens, dtype=torch.int32, device=self.device
@@ -1790,47 +1792,6 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         self.paged_kv_last_page_len.copy_to_gpu(num_reqs)
         return paged_kv_indices
 
-    def _build_doc_segments(
-        self, common_attn_metadata: CommonAttentionMetadata, segments: DocRangeSegments
-    ) -> FlashInferMetadata:
-        """The step as one trtllm-gen context prefill over its segments."""
-        num_tokens = common_attn_metadata.num_actual_tokens
-        # trtllm-gen reads cum_seq_lens_kv in pages, as paged_kv_indptr.
-        cum_pages = torch.zeros(
-            segments.seq_lens.shape[0] + 1, dtype=torch.int32, device=self.device
-        )
-        torch.cumsum(cdiv(segments.seq_lens, self.page_size), 0, out=cum_pages[1:])
-        token_causal = None
-        if isinstance(segments.causal, torch.Tensor):
-            # A causal and a dense call, picked per token in forward().
-            token_causal = torch.repeat_interleave(
-                segments.causal.bool(),
-                segments.query_start_loc.diff(),
-                output_size=num_tokens,
-            )
-        return FlashInferMetadata(
-            kv_cache_layout=self.kv_cache_layout,
-            num_actual_tokens=num_tokens,
-            slot_mapping=common_attn_metadata.slot_mapping,
-            q_data_type_prefill=self.q_data_type_prefill,
-            q_data_type_decode=self.q_data_type_decode,
-            num_decodes=0,
-            num_decode_tokens=0,
-            num_prefills=segments.seq_lens.shape[0],
-            num_prefill_tokens=num_tokens,
-            causal=segments.causal,
-            prefill=TRTLLMPrefill(
-                block_tables=segments.block_table,
-                seq_lens=segments.seq_lens,
-                cum_seq_lens_q=segments.query_start_loc,
-                cum_seq_lens_kv=cum_pages,
-                max_q_len=segments.max_query_len,
-                max_seq_len=segments.max_seq_len,
-                token_causal=token_causal,
-            ),
-            decode=None,
-        )
-
     def build(
         self,
         common_prefix_len: int,
@@ -1840,12 +1801,14 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         num_reqs = common_attn_metadata.num_reqs
         num_actual_tokens = common_attn_metadata.num_actual_tokens
         causal = common_attn_metadata.causal
+        dynamic_causal = isinstance(causal, torch.Tensor)
+        assert not dynamic_causal or self.vllm_config.diffusion_config is not None
         if self.use_doc_segments and (
             segments := build_doc_range_segments(common_attn_metadata)
         ):
-            return self._build_doc_segments(common_attn_metadata, segments)
-        dynamic_causal = isinstance(causal, torch.Tensor)
-        assert not dynamic_causal or self.vllm_config.diffusion_config is not None
+            # Even a single-query segment needs the TRTLLM context path.
+            common_attn_metadata, dynamic_causal = segments, True
+            num_reqs, causal = segments.num_reqs, segments.causal
         # Defensive: no mixed-causal model passes multimodal ranges yet.
         if (
             dynamic_causal

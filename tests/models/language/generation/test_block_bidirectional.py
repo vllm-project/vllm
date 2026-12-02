@@ -225,7 +225,9 @@ def test_gemma4_segments_block_attention_matches_transformers(vllm_runner, tmp_p
     prefix, questions, expected, wrong = block_attention_references(
         checkpoint, build, gemma4_hf_logprobs
     )
-    reads = partial(vllm_reads, vllm_runner, checkpoint, False, prefix, questions)
+    reads = partial(
+        vllm_reads, vllm_runner, checkpoint, False, prefix, questions, max_num_seqs=4
+    )
     segments = reads("float16")
     triton = reads("float16", attention_backend="TRITON_ATTN")
     for name, got in segments.items():
@@ -389,7 +391,7 @@ def new_request(req_id, prompt_len, prefix_len=None, image=False):
     )
 
 
-def new_input_batch(req_ids, prefilling, scheduled, computed) -> InputBatch:
+def new_input_batch(req_ids, scheduled, computed) -> InputBatch:
     n, num_tokens = len(req_ids), sum(scheduled)
     batch = InputBatch.make_dummy(n, num_tokens, InputBuffers(n, num_tokens, DEVICE))
     query_start_loc = np.concatenate([[0], np.cumsum(scheduled)]).astype(np.int32)
@@ -403,28 +405,23 @@ def new_input_batch(req_ids, prefilling, scheduled, computed) -> InputBatch:
         seq_lens=seq_lens,
         seq_lens_cpu_upper_bound=seq_lens,
         num_computed_prefill_tokens_np=np.array(computed, dtype=np.int32),
-        is_prefilling_np=np.array(prefilling),
+        is_prefilling_np=np.ones(n, dtype=bool),
     )
 
 
 @pytest.mark.parametrize(
-    "req_ids,prefilling,scheduled,computed,mode,full,sliding",
+    "req_ids,scheduled,computed,mode,full,sliding",
     [
-        # PrefixLM, image and causal prefills: the blocks reach the full layers
-        # only, and the image ranges the sliding layers only.
         (
             ["plm", "img", "causal"],
-            [True] * 3,
             [10, 12, 4],
             [0, 0, 0],
             CUDAGraphMode.PIECEWISE,
             {0: [(0, 5), (6, 9)]},
             {0: [], 1: [(2, 5)], 2: []},
         ),
-        # Without a PrefixLM request the full layers stay causal.
         (
             ["img", "causal"],
-            [True, True],
             [12, 4],
             [0, 0],
             CUDAGraphMode.PIECEWISE,
@@ -434,7 +431,6 @@ def new_input_batch(req_ids, prefilling, scheduled, computed) -> InputBatch:
         # A FULL graph may run a PrefixLM prompt's last token, without ranges.
         (
             ["plm"],
-            [True],
             [1],
             [9],
             CUDAGraphMode.FULL,
@@ -444,9 +440,8 @@ def new_input_batch(req_ids, prefilling, scheduled, computed) -> InputBatch:
     ],
 )
 def test_prepare_attn_gives_the_blocks_to_full_attention_groups_only(
-    tmp_path, req_ids, prefilling, scheduled, computed, mode, full, sliding
+    tmp_path, req_ids, scheduled, computed, mode, full, sliding
 ):
-    """A PrefixLM, an image and a causal request; checks each layer's ranges."""
     config = make_vllm_config(tmp_path)
     state = Gemma4SlotDecisionModelState(config, torch.nn.Module(), None, DEVICE)
     groups = KV_CACHE_CONFIG.kv_cache_groups
@@ -468,7 +463,7 @@ def test_prepare_attn_gives_the_blocks_to_full_attention_groups_only(
     state.add_request(1, new_request("img", 12, image=True))
     state.add_request(2, new_request("causal", 4))
 
-    batch = new_input_batch(req_ids, prefilling, scheduled, computed)
+    batch = new_input_batch(req_ids, scheduled, computed)
     metadata = state.prepare_attn(
         batch,
         mode,

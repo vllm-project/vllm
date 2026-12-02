@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""PrefixLM blocks as varlen segments (doc_range_segments.py), against a
+"""PrefixLM blocks as varlen segments (`build_doc_range_segments`), against a
 dense reference of the Triton mask `causal OR same block`."""
 
 import numpy as np
@@ -9,7 +9,7 @@ import torch
 
 from vllm.platforms import current_platform
 from vllm.v1.attention.backend import CommonAttentionMetadata
-from vllm.v1.attention.backends.doc_range_segments import build_doc_range_segments
+from vllm.v1.attention.backends.utils import build_doc_range_segments
 
 
 def _metadata(ranges, q_lens, seq_lens, block_table) -> CommonAttentionMetadata:
@@ -45,10 +45,18 @@ def _metadata(ranges, q_lens, seq_lens, block_table) -> CommonAttentionMetadata:
         ({0: [(0, 6), (7, 9)]}, [6], [10], ([0, 3, 6], [0, 0], [7, 10], False, 10)),
         # A step that ends at the prefix.
         ({0: [(0, 6), (7, 9)]}, [7], [7], ([0, 7], [0], [7], False, 7)),
+        # Queries past the last block are causal; a row past all of its
+        # blocks is one causal segment.
+        (
+            {0: [(0, 6), (7, 9)], 1: [(0, 3)]},
+            [5, 2],
+            [13, 8],
+            ([0, 2, 5, 7], [0, 0, 1], [10, 13, 8], [0, 1, 1], 13),
+        ),
         # No blocks in the step.
         ({}, [1, 5], [30, 12], None),
     ],
-    ids=["mixed_batch", "cache_hit", "ends_at_prefix", "no_blocks"],
+    ids=["mixed_batch", "cache_hit", "ends_at_prefix", "past_blocks", "no_blocks"],
 )
 def test_split(ranges, q_lens, seq_lens, expected):
     # Row i of the block table names request i.
@@ -60,11 +68,30 @@ def test_split(ranges, q_lens, seq_lens, expected):
     assert seg is not None
     q_starts, reqs, k_lens, causal, max_seq_len = expected
     assert seg.query_start_loc.tolist() == q_starts
-    assert seg.block_table[:, 0].tolist() == reqs
+    assert seg.block_table_tensor[:, 0].tolist() == reqs
     assert seg.seq_lens.tolist() == k_lens
     assert torch.as_tensor(seg.causal).tolist() == causal
     assert seg.max_query_len == max(np.diff(q_starts))
     assert seg.max_seq_len == max_seq_len
+
+
+def test_no_ranges_without_cpu_bound():
+    common = _metadata({0: []}, [1], [1], torch.tensor([[0]], dtype=torch.int32))
+    assert (
+        build_doc_range_segments(common.replace(seq_lens_cpu_upper_bound=None)) is None
+    )
+
+
+def test_unordered_ranges_with_gap_and_int64_offsets():
+    table = torch.tensor([[0]], dtype=torch.int32)
+    common = _metadata({0: [(5, 6), (0, 2)]}, [7], [7], table)
+    seg = build_doc_range_segments(
+        common.replace(query_start_loc_cpu=common.query_start_loc_cpu.long())
+    )
+    assert seg is not None
+    torch.testing.assert_close(seg.seq_lens, torch.tensor([3, 5, 7], dtype=torch.int32))
+    assert seg.query_start_loc.tolist() == [0, 3, 5, 7]
+    assert torch.as_tensor(seg.causal).tolist() == [0, 1, 0]
 
 
 def _reference(q, k, v, q_pos, ranges, scale):
@@ -99,7 +126,7 @@ def _fa4(q, k_cache, v_cache, seg, scale):
         max_seqlen_k=seg.max_seq_len,
         softmax_scale=scale,
         causal=dynamic is not None or seg.causal is True,
-        block_table=seg.block_table,
+        block_table=seg.block_table_tensor,
         dynamic_causal=dynamic,
         fa_version=4,
     )
@@ -125,7 +152,7 @@ def _trtllm(q, k_cache, v_cache, seg, scale):
             query=q,
             kv_cache=kv_cache,
             workspace_buffer=workspace,
-            block_tables=seg.block_table,
+            block_tables=seg.block_table_tensor,
             seq_lens=seg.seq_lens,
             max_q_len=seg.max_query_len,
             max_kv_len=seg.max_seq_len,

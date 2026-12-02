@@ -1717,8 +1717,12 @@ class D3ForSequenceClassificationConfig(Qwen3_5ForConditionalGenerationConfig):
 
 
 def _verify_slot_overrides(
-    model_config: "ModelConfig", key: str, served: dict, trained_len: int
+    model_config: "ModelConfig", key: str, causal_layer: str, trained_len: int
 ) -> None:
+    served = {
+        "attention": {"full_attention": "block_bidirectional", causal_layer: "causal"},
+        "readout": "slot_lm",
+    }
     hf_config = model_config.hf_config
     overrides = getattr(hf_config, key, None)
     found = dict(overrides) if isinstance(overrides, dict) else {}
@@ -1818,14 +1822,9 @@ def _verify_prefix_lm_serving(
 class Qwen3_5ForSlotDecisionConfig(Qwen3_5ForConditionalGenerationConfig):
     @staticmethod
     def verify_and_update_model_config(model_config: "ModelConfig") -> None:
-        served = {
-            "attention": {
-                "full_attention": "block_bidirectional",
-                "linear_attention": "causal",
-            },
-            "readout": "slot_lm",
-        }
-        _verify_slot_overrides(model_config, "modeling_overrides", served, 16384)
+        _verify_slot_overrides(
+            model_config, "modeling_overrides", "linear_attention", 16384
+        )
 
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
@@ -1852,7 +1851,6 @@ def _doc_segments_backend(vllm_config: "VllmConfig") -> "AttentionBackendEnum | 
     """The backend that runs the full layers' PrefixLM blocks as varlen segments."""
     import torch
 
-    from vllm import envs
     from vllm.utils.flashinfer import has_flashinfer, supports_trtllm_attention
     from vllm.v1.attention.backends.fa_utils import is_fa_version_supported
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
@@ -1884,17 +1882,9 @@ def _doc_segments_backend(vllm_config: "VllmConfig") -> "AttentionBackendEnum | 
 class Gemma4ForSlotDecisionConfig(Gemma4Config):
     @staticmethod
     def verify_and_update_model_config(model_config: "ModelConfig") -> None:
-        served = {
-            "attention": {
-                "full_attention": "block_bidirectional",
-                "sliding_attention": "causal",
-            },
-            "readout": "slot_lm",
-        }
         _verify_slot_overrides(
-            model_config, "baseten_modeling_overrides", served, 131072
+            model_config, "baseten_modeling_overrides", "sliding_attention", 131072
         )
-        # The inner language model is built from the text config.
         hf_config = model_config.hf_config
         text_config = hf_config.get_text_config()
         if getattr(text_config, "head_dtype", None) is None:

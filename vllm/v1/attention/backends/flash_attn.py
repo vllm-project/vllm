@@ -4,7 +4,7 @@
 
 import copy
 import functools
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Any, ClassVar
 
 import numpy as np
@@ -27,7 +27,6 @@ from vllm.v1.attention.backend import (
     AttentionType,
     MultipleOf,
 )
-from vllm.v1.attention.backends.doc_range_segments import build_doc_range_segments
 from vllm.v1.attention.backends.fa_utils import (
     flash_attn_supports_kv_cache_dtype,
     flash_attn_supports_quant_query_input,
@@ -36,6 +35,7 @@ from vllm.v1.attention.backends.fa_utils import (
     is_flash_attn_varlen_func_available,
 )
 from vllm.v1.attention.backends.utils import (
+    build_doc_range_segments,
     fill_mm_prefix_query_ranges,
     get_dcp_local_seq_lens,
     get_num_attention_heads_from_layers,
@@ -829,10 +829,7 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
 
         if vllm_config.kernel_config.enable_jit_warmup and fa_version == 4:
             window_sizes = {
-                getattr(layer.impl, "sliding_window", None)
-                for layer in get_layers_from_vllm_config(
-                    vllm_config, Attention, layer_names
-                ).values()
+                getattr(layer.impl, "sliding_window", None) for layer in layers.values()
             }
             if len(window_sizes) == 1:
                 _FA4_DENSE_ATTENTION_KERNEL.register_warmup(
@@ -935,6 +932,10 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
         """fast_build disables AOT scheduling, used when there will be few
         iterations i.e. spec-decode
         """
+        if self.use_doc_segments and (
+            segments := build_doc_range_segments(common_attn_metadata)
+        ):
+            common_attn_metadata = segments
         num_reqs = common_attn_metadata.num_reqs
         num_actual_tokens = common_attn_metadata.num_actual_tokens
         max_query_len = common_attn_metadata.max_query_len
@@ -1097,11 +1098,7 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
         # multimodal tokens with bidirectional ranges.  Built for every FA
         # group; Gemma4 nulls the field for its non-sliding layers.
         mm_ranges = common_attn_metadata.mm_req_doc_ranges
-        if self.use_doc_segments and (
-            segments := build_doc_range_segments(common_attn_metadata)
-        ):
-            attn_metadata = replace(attn_metadata, **segments._asdict())
-        elif mm_ranges is not None and self.mm_prefix_query_ranges_np is not None:
+        if mm_ranges is not None and self.mm_prefix_query_ranges_np is not None:
             # The upper bound is exact for prefill rows, which is where
             # mm_prefix ranges live; decode rows only ever get an optimistic
             # (larger) context, moving them further past every range.
