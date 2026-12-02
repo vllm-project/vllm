@@ -567,6 +567,9 @@ Socket paths are derived from the GPU UUID, so they are stable regardless of
   CUTLASS block-FP8 kernel. Online `mxfp8` linear layers can reuse weights
   with an MXFP8 kernel that supports pre-processed weights, including
   FlashInfer CUTLASS on Blackwell.
+  Serialized AutoRound MXFP8 dense linear layers can also reuse weights with
+  an MXFP8 kernel that supports pre-processed weights. Select matching kernels
+  for the daemon and engine.
   The engine reuses the quantized weights and scales without running online
   quantization again. This does not enable online MoE quantization or
   conversion from an already quantized checkpoint.
