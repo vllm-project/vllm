@@ -9,6 +9,7 @@ import pytest
 import torch
 import torch.multiprocessing as mp
 
+from vllm.models.inkling2.amd import is_supported_rocm_arch
 from vllm.platforms import current_platform
 
 _is_rocm = current_platform.is_rocm()
@@ -16,13 +17,7 @@ if not (
     current_platform.is_device_capability_family(100)
     or current_platform.is_device_capability(90)
     or current_platform.is_device_capability_family(120)
-    or (
-        _is_rocm
-        and (
-            current_platform.is_device_capability(94)
-            or current_platform.is_device_capability(95)
-        )
-    )
+    or (_is_rocm and is_supported_rocm_arch())
 ):
     pytest.skip(
         "Inkling2 requires Hopper, Blackwell, gfx942 or gfx950", allow_module_level=True
@@ -203,7 +198,7 @@ def _all_reduce_norm_worker(rank: int, world: int, port: int, queue) -> None:
 
 
 @pytest.mark.skipif(
-    _is_rocm,
+    not current_platform.is_cuda(),
     reason="FlashInfer's fused all-reduce + RMSNorm is CUDA-only (ROCm runs "
     "all_reduce_add_rmsnorm unfused)",
 )

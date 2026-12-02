@@ -2,13 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Inkling2 MoE kernels vs. dequantized torch references."""
 
-from importlib import import_module
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING
 
 import pytest
 import torch
 
+from vllm.models.inkling2.amd import is_supported_rocm_arch
 from vllm.platforms import current_platform
 
 _is_rocm = current_platform.is_rocm()
@@ -16,13 +16,7 @@ if not (
     current_platform.is_device_capability_family(100)
     or current_platform.is_device_capability(90)
     or current_platform.is_device_capability_family(120)
-    or (
-        _is_rocm
-        and (
-            current_platform.is_device_capability(94)
-            or current_platform.is_device_capability(95)
-        )
-    )
+    or (_is_rocm and is_supported_rocm_arch())
 ):
     pytest.skip(
         "Inkling2 MoE requires Hopper, Blackwell, gfx942 or gfx950",
@@ -47,18 +41,28 @@ if TYPE_CHECKING:
     from vllm.models.inkling2.nvidia.ops.trtllm_bmm import ExpertPlan
 
 # The platform's MoE: under `amd/` on ROCm, with a Triton expert GEMM.
-_PACKAGE = "vllm.models.inkling2.amd" if _is_rocm else "vllm.models.inkling2.nvidia"
-moe_module = import_module(f"{_PACKAGE}.moe")
-bmm_module = import_module(
-    f"{_PACKAGE}.ops.triton_bmm" if _is_rocm else f"{_PACKAGE}.ops.trtllm_bmm"
-)
-_activation = import_module(f"{_PACKAGE}.ops.activation")
+moe_module: ModuleType
+_activation: ModuleType
+route_module: ModuleType
+bmm_module: ModuleType
+if _is_rocm:
+    import vllm.models.inkling2.amd.moe as moe_module
+    import vllm.models.inkling2.amd.ops.activation as _activation
+    import vllm.models.inkling2.amd.ops.moe as route_module
+    import vllm.models.inkling2.amd.ops.triton_bmm as bmm_module
+    from vllm.models.inkling2.amd.ops.linear import linear_k_groups
+    from vllm.models.inkling2.amd.ops.mxfp8 import mxfp8_quantize
+else:
+    import vllm.models.inkling2.nvidia.moe as moe_module
+    import vllm.models.inkling2.nvidia.ops.activation as _activation
+    import vllm.models.inkling2.nvidia.ops.moe as route_module
+    import vllm.models.inkling2.nvidia.ops.trtllm_bmm as bmm_module
+    from vllm.models.inkling2.nvidia.ops.linear import linear_k_groups
+    from vllm.models.inkling2.nvidia.ops.mxfp8 import mxfp8_quantize
 _div_rn = _activation._div_rn
 _sigmoid_approx = _activation._sigmoid_approx
 swiglu_quantize = _activation.swiglu_quantize
-linear_k_groups = import_module(f"{_PACKAGE}.ops.linear").linear_k_groups
-route = import_module(f"{_PACKAGE}.ops.moe").route
-mxfp8_quantize = import_module(f"{_PACKAGE}.ops.mxfp8").mxfp8_quantize
+route = route_module.route
 
 # ROCm runs MXFP8 experts only, in the checkpoint's layout (rows not shuffled,
 # weight scales not swizzled), on token tiles of 16 rows or more.
@@ -69,7 +73,8 @@ TILES = [tile for tile in (8, 16, 32, 64, 128, 256) if tile >= MIN_TILE]
 COUNTS = [[3, 0, 17, 1], [257, 0, 129, 1]] if _is_rocm else [[3, 0, 17, 1]]
 _IS_ROCM = tl.constexpr(_is_rocm)
 requires_nvfp4 = pytest.mark.skipif(
-    _is_rocm, reason="NVFP4 experts and their shuffled rows are CUDA-only"
+    not current_platform.is_cuda(),
+    reason="NVFP4 experts and their shuffled rows are CUDA-only",
 )
 
 E2M1 = [0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6]
@@ -416,7 +421,9 @@ def test_routing_matches_torch_and_breaks_ties_low(dist_init, tokens: int):
     torch.testing.assert_close(weights, ref_weights)
 
 
-@pytest.mark.skipif(_is_rocm, reason="the Hopper router is CUDA's")
+@pytest.mark.skipif(
+    not current_platform.is_cuda(), reason="the Hopper router is CUDA's"
+)
 @pytest.mark.parametrize("tokens", [5, 12, 64, 200, 2100])
 def test_select_experts_matches_torch(dist_init, tokens: int):
     """The Hopper router: each (token, slot) has its expert's index among
@@ -440,11 +447,13 @@ def test_select_experts_matches_torch(dist_init, tokens: int):
 
 
 @pytest.mark.parametrize("tokens", [5, 200, 1100])
-def test_routing_is_deterministic(dist_init, tokens: int):
+def test_routing_is_deterministic(dist_init, monkeypatch, tokens: int):
     """Rows are placed within their experts by atomics, so their order may
     change between runs; the selected experts, routing weights and the output
     (combined in slot order) must not. The second run competes with a side
-    stream for the GPU to perturb the placement order."""
+    stream for the GPU to perturb the placement order. On ROCm, routing a few
+    tokens with the separate kernels instead of the fused one must not change
+    them either."""
     moe = _build_moe(FORMATS[0], _random_moe_weights(FORMATS[0]))
     x = torch.randn(tokens, 512, device="cuda").bfloat16()
     plan = moe.experts.plan(tokens)
@@ -465,6 +474,10 @@ def test_routing_is_deterministic(dist_init, tokens: int):
     torch.accelerator.synchronize()
     for a, b in zip(actual, expected):
         torch.testing.assert_close(a, b, atol=0, rtol=0)
+    if _is_rocm and tokens <= route_module.FUSED_ROUTING_MAX_TOKENS:
+        monkeypatch.setattr(route_module, "FUSED_ROUTING_MAX_TOKENS", 0)
+        for a, b in zip(run(), expected):
+            torch.testing.assert_close(a, b, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("fmt", FORMATS)
@@ -809,6 +822,34 @@ def test_padding_tokens_route_to_no_expert(
     out = moe(x)
     assert (out[tokens:] == 0).all()
     torch.testing.assert_close(out[:tokens], expected, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not _is_rocm, reason="ROCm routing and expert kernels")
+def test_new_token_counts_reuse_compiled_kernels(dist_init):
+    """Batches of new sizes within one token tile run the routing and expert
+    kernels compiled for the first: no per-batch value is a constexpr or a
+    specialized argument (each new size would compile kernels, up to a
+    second per prefill)."""
+    moe = _build_moe("mxfp8", _random_moe_weights("mxfp8"))
+    kernels = [
+        route_module._fused_route_kernel,
+        route_module._route_tokens_kernel,
+        bmm_module._mxfp8_bmm_kernel,
+        _activation._situ_quantize_kernel,
+    ]
+
+    def compiled() -> int:
+        return sum(len(cache[0]) for k in kernels for cache in k.device_caches.values())
+
+    # Within each tile: the fused (up to 16 tokens) and the separate routing.
+    for sizes in ([3, 7, 16], [70, 97, 113], [200, 233, 301], [900, 1500, 2047]):
+        moe(torch.randn(sizes[0], 512, device="cuda").bfloat16())
+        torch.accelerator.synchronize()
+        before = compiled()
+        for tokens in sizes[1:]:
+            moe(torch.randn(tokens, 512, device="cuda").bfloat16())
+        torch.accelerator.synchronize()
+        assert compiled() == before, f"recompiled for token counts {sizes[1:]}"
 
 
 @pytest.mark.skipif(_is_rocm, reason="ROCm runs no looped checkpoints")

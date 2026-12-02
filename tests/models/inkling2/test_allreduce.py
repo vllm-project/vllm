@@ -15,7 +15,7 @@ import torch.multiprocessing as mp
 from vllm.platforms import current_platform
 
 pytestmark = pytest.mark.skipif(
-    current_platform.is_rocm(),
+    not current_platform.is_cuda(),
     reason="the fused all-reduce and sequence parallelism run on NVLink "
     "multicast (ROCm all-reduces over the TP group)",
 )

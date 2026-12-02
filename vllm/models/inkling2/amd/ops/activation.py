@@ -81,7 +81,7 @@ def _row_inputs(Rows, Gammas, r, num_rows):
     return row, tl.load(Gammas + row, mask=valid)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["NumRows"])
 def _situ_quantize_kernel(
     X,
     Gammas,

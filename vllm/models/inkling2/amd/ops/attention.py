@@ -269,6 +269,12 @@ def gated_rel_attention(
     gate_sink(out, gate, lse.t(), sinks, result, cu_seqlens_q=cu_seqlens_q)
 
 
+def max_split_query_len(num_heads: int, num_kv_heads: int) -> int:
+    """Return the most query tokens per request that split-KV decode takes;
+    batches with longer requests run `gated_rel_attention` (unsplit)."""
+    return _DECODE_BLOCK_M // triton.next_power_of_2(num_heads // num_kv_heads)
+
+
 def plan_decode_attention(
     is_local: bool,
     num_reqs: int,
@@ -286,8 +292,7 @@ def plan_decode_attention(
     programs per compute unit. The count depends only on the batch, not the
     KV lengths, so it holds for every replay of a CUDA graph.
     """
-    block_h = triton.next_power_of_2(num_heads // num_kv_heads)
-    if max_query_len * block_h > _DECODE_BLOCK_M:
+    if max_query_len > max_split_query_len(num_heads, num_kv_heads):
         return 0
     work = max(1, num_reqs * num_kv_heads)
     num_cus = num_compute_units()
@@ -373,6 +378,9 @@ def block_decode_attention(
     assert out.is_contiguous()
     single = num_splits == 1
     out_3d = out.view(num_tokens, num_heads, head_dim)
+    # Draft launches read no bias, so `q` stands in for it. A single split
+    # writes `out` directly; as a draft launch it stores no LSE, so `out_3d`
+    # stands in for the LSE buffer too.
     o_part, lse_part = _launch(
         q,
         key_cache,
@@ -390,6 +398,7 @@ def block_decode_attention(
         num_splits=num_splits,
     )
     if not single:
+        # Ungated: `out` stands in for the gate and sinks.
         _combine(o_part, lse_part, out, out, out, cu_seqlens_q, num_splits, False)
 
 
@@ -430,6 +439,8 @@ def _launch(
     block_q = max(1, block_m // block_h)
     num_reqs = cache_seqlens.shape[0]
     split = out is None or lse is None
+    # Only draft launches store no LSE, so only they may pass `out` for it.
+    assert split or draft or lse is not out
     if split:
         assert max_seqlen_q <= block_q and num_splits > 0
         out = q.new_empty((num_splits * num_tokens, *q.shape[1:]), dtype=torch.float32)
@@ -661,6 +672,7 @@ def gate_sink(
         lse,
         sinks,
         result,
+        # Read only if `padded`; `sinks` stands in otherwise.
         sinks if cu_seqlens_q is None else cu_seqlens_q,
         num_reqs,
         output.stride(0),

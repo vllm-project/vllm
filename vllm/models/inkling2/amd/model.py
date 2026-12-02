@@ -48,6 +48,7 @@ from ..processing import (
     Inkling2ProcessingInfo,
 )
 from ..quant_config import Inkling2QuantConfig
+from . import is_supported_rocm_arch
 from .attention import Inkling2Attention
 from .moe import Inkling2MoE
 from .ops.attention import compute_log_scaling_tau
@@ -325,9 +326,7 @@ class Inkling2ForConditionalGeneration(
         quant_config = vllm_config.quant_config
         assert quant_config is None or isinstance(quant_config, Inkling2QuantConfig)
         assert vllm_config.parallel_config.pipeline_parallel_size == 1
-        from vllm.platforms.rocm import on_gfx942, on_gfx950
-
-        if not (on_gfx942() or on_gfx950()):
+        if not is_supported_rocm_arch():
             raise ValueError(
                 "Inkling2 on ROCm requires gfx942 (CDNA3, MI300 series) or "
                 "gfx950 (CDNA4, MI350 series)"

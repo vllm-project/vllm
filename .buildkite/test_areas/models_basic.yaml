@@ -300,7 +300,7 @@ steps:
   - image-build-amd
   source_file_dependencies:
   - vllm/models/inkling2/
-  - vllm/models/inkling/amd/sconv_swa_attn.py
+  - vllm/models/inkling/
   - vllm/platforms/rocm.py
   - tests/models/inkling2/
   commands:
@@ -317,7 +317,7 @@ steps:
   - image-build-amd
   source_file_dependencies:
   - vllm/models/inkling2/
-  - vllm/models/inkling/amd/sconv_swa_attn.py
+  - vllm/models/inkling/
   - vllm/platforms/rocm.py
   - tests/models/inkling2/
   commands:

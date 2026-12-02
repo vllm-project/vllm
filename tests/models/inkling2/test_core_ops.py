@@ -18,20 +18,14 @@ from vllm.models.inkling2 import (
     shift_rel_proj,
     short_conv,
 )
+from vllm.models.inkling2.amd import is_supported_rocm_arch
 from vllm.models.inkling2.nvidia.ops.conv_mix import conv_mix
 from vllm.platforms import current_platform
 
 _is_rocm = current_platform.is_rocm()
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available()
-    or (
-        _is_rocm
-        and not (
-            current_platform.is_device_capability(94)
-            or current_platform.is_device_capability(95)
-        )
-    ),
+    not torch.cuda.is_available() or (_is_rocm and not is_supported_rocm_arch()),
     reason="needs CUDA, gfx942 or gfx950",
 )
 
@@ -427,7 +421,8 @@ def test_short_conv_chunked_matches_full_sequence(fused_residual, steps):
 
 
 @pytest.mark.skipif(
-    _is_rocm, reason="conv_mix is a CUDA op (ROCm runs short_conv, then attn_res)"
+    not current_platform.is_cuda(),
+    reason="conv_mix is a CUDA op (ROCm runs short_conv, then attn_res)",
 )
 @pytest.mark.parametrize(
     "num_stack,num_q,with_last,with_residual",
@@ -693,7 +688,7 @@ def test_sm12x_ll_gemm_projection_and_graph(tokens, shape, dtype):
         check()
 
 
-@pytest.mark.skipif(_is_rocm, reason="CUDA's linear")
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA's linear")
 def test_sm12x_linear_large_batch_fallback():
     """Rows beyond the GEMV tile must retain the complete cuBLAS output."""
     from vllm.models.inkling2.nvidia.ops.linear import linear

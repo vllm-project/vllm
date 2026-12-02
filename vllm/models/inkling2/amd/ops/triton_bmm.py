@@ -25,10 +25,16 @@ _TILES = ((128, 16), (384, 32), (768, 64), (4096, 128), (1 << 31, 256))
 
 @dataclass(frozen=True)
 class ExpertPlan:
-    """Token tile and launched tiles (an upper bound) for a batch."""
+    """Token tile and launched tiles (an upper bound) for a batch.
+
+    `max_ctas` varies with the batch, so kernels take it at runtime: as a
+    constexpr, every new token count would compile new kernels (about a
+    second per prefill). `ctas_pow2` bounds it with a power of two that
+    depends only on the tile (the largest batch the tile serves)."""
 
     tile: int
     max_ctas: int
+    ctas_pow2: int = 0
 
     @property
     def rows(self) -> int:
@@ -43,13 +49,20 @@ def expert_plan(
     of them local."""
     if tile is None:
         tile = next(t for max_tokens, t in _TILES if tokens <= max_tokens)
+    max_ctas = _max_ctas(tokens * topk, num_experts, tile)
+    bound = max_ctas
+    max_tokens = next((m for m, t in _TILES if t == tile), None)
+    if max_tokens is not None and max_tokens < 1 << 31:
+        bound = max(bound, _max_ctas(max_tokens * topk, num_experts, tile))
+    return ExpertPlan(tile, max_ctas, triton.next_power_of_2(bound))
+
+
+def _max_ctas(rows: int, num_experts: int, tile: int) -> int:
     # Tiles if the local rows fill as many experts as possible, then pile up.
-    rows = tokens * topk
-    max_ctas = min(num_experts, rows) + (rows - min(num_experts, rows)) // tile
-    return ExpertPlan(tile, max_ctas)
+    return min(num_experts, rows) + (rows - min(num_experts, rows)) // tile
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["max_ctas"])
 def _mxfp8_bmm_kernel(
     A,
     AScale,
@@ -99,6 +112,7 @@ def _mxfp8_bmm_kernel(
     tl.store(out_ptrs, acc.to(tl.bfloat16), row_mask)
 
 
+@functools.cache
 def _gfx950_lds() -> bool:
     from vllm.platforms.rocm import on_gfx950
 
@@ -147,8 +161,9 @@ def bmm(
         BN=bn,
         BK=bk,
         num_warps=8 if bm == 128 and bk == 256 else 4,
-        # Two stages of these tiles need 66,560 B of LDS. gfx950 has 160 KB;
-        # gfx942 has 64 KB, so it pipelines one stage.
+        # Two stages of the 128 x 128 x 256 block need 66,560 B of LDS: gfx950
+        # has 160 KB, gfx942 64 KB. gfx942's smaller blocks fit two stages,
+        # but they slowed decode by 4-13% from 16 requests up on MI300X.
         num_stages=2 if _gfx950_lds() else 1,
     )
     return out

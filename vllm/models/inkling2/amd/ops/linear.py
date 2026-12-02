@@ -127,7 +127,8 @@ def k_group_partials(
         block_n,
         split,
         num_warps=4 if block_n <= 64 else 8,
-        # gfx950's 160 KB of LDS fits two stages of the largest tiles.
+        # Two stages of the largest tiles fit in the LDS of gfx942 (64 KB) and
+        # gfx950 (160 KB).
         num_stages=2,
         enable_fp_fusion=False,
     )

@@ -10,6 +10,7 @@ import torch
 
 from vllm import LLM, SamplingParams
 from vllm.distributed import cleanup_dist_env_and_memory
+from vllm.models.inkling2.amd import is_supported_rocm_arch
 from vllm.models.inkling2.configs import (
     Inkling2DSparkConfig,
     Inkling2LoopMMConfig,
@@ -24,13 +25,7 @@ if not (
     current_platform.is_device_capability_family(100)
     or current_platform.is_device_capability(90)
     or current_platform.is_device_capability_family(120)
-    or (
-        _is_rocm
-        and (
-            current_platform.is_device_capability(94)
-            or current_platform.is_device_capability(95)
-        )
-    )
+    or (_is_rocm and is_supported_rocm_arch())
 ):
     pytest.skip(
         "Inkling2 requires Hopper, Blackwell, gfx942 or gfx950", allow_module_level=True
@@ -539,7 +534,7 @@ def test_released_checkpoint_quant_config(tmp_path, quant_algo):
     ]
 
 
-@pytest.mark.skipif(_is_rocm, reason="the low-M head is CUDA's")
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="the low-M head is CUDA's")
 @pytest.mark.parametrize("tokens", [1, 8, 17])
 def test_sm12x_logits_preserve_softcap_and_vocabulary(tmp_path, dist_init, tokens):
     """The low-M head still applies softcaps and excludes padded vocabulary."""

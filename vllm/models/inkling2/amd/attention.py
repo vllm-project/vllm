@@ -16,6 +16,7 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
 )
 from vllm.forward_context import get_forward_context
+from vllm.logger import init_logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
@@ -43,12 +44,16 @@ from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig
 
 from ..configs import Inkling2ModelConfig
 from .ops.attention import (
+    gate_sink,
     gated_rel_attention,
+    max_split_query_len,
     plan_decode_attention,
     rel_decode_attention,
 )
 from .ops.sconv import attention_prologue, shift_rel_proj
 from .sconv import K_STREAM, V_STREAM, Inkling2ShortConv, conv_metadata
+
+logger = init_logger(__name__)
 
 
 class Inkling2AttentionMetadataBuilder(FlashAttentionMetadataBuilder):
@@ -193,6 +198,15 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
         if vllm_config.cache_config.cache_dtype not in supported:
             raise ValueError(f"Inkling2 KV cache dtype must be one of {supported}")
         self.max_decode_query_len = max_decode_query_len(vllm_config)
+        split_query_len = max_split_query_len(self.num_heads, self.num_kv_heads)
+        if self.max_decode_query_len > split_query_len:
+            logger.warning_once(
+                "Inkling2's split-KV decode takes at most %d query tokens per "
+                "request, but decode requests take up to %d: batches with wider "
+                "ones run unsplit attention, several times slower at long context.",
+                split_query_len,
+                self.max_decode_query_len,
+            )
         self.kv_cache = torch.tensor([])
         forward_context = vllm_config.compilation_config.static_forward_context
         if prefix in forward_context:
@@ -303,21 +317,25 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
         captured on a dummy batch and replayed for any batch of the same
         token count.
         """
-        attn_metadata = get_forward_context().attn_metadata
-        if not isinstance(attn_metadata, dict) or self.kv_cache.numel() == 0:
-            output.zero_()
-            return
-        md = cast(FlashAttentionMetadata, attn_metadata[self.prefix])
-        conv_md = conv_metadata(self.conv_state)
-        assert conv_md is not None
         num_tokens = q.shape[0]
         q = q.view(num_tokens, self.num_heads, self.head_dim)
-        key_cache, value_cache = self._split_kv_cache()
+        attn_metadata = get_forward_context().attn_metadata
+        # Allocated before the metadata check: the memory profile's dummy run
+        # has none and must still count these and `gated_rel_attention`'s.
         clipped_q = q.new_empty(q.shape)
         # Sheared as `rel_attention` reads it (see attention_prologue).
         rel_logits = q.new_empty(
             (num_tokens + 128, self.num_heads, self.rel_extent + 256)
         )
+        if not isinstance(attn_metadata, dict) or self.kv_cache.numel() == 0:
+            out = q.new_zeros(q.shape, dtype=torch.float32)
+            lse = q.new_zeros((self.num_heads, num_tokens), dtype=torch.float32)
+            gate_sink(out, gate, lse.t(), sinks, output)
+            return
+        md = cast(FlashAttentionMetadata, attn_metadata[self.prefix])
+        conv_md = conv_metadata(self.conv_state)
+        assert conv_md is not None
+        key_cache, value_cache = self._split_kv_cache()
         attention_prologue(
             q,
             r.view(num_tokens, self.num_heads, self.d_rel),
