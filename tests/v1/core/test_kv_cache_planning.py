@@ -2390,7 +2390,7 @@ def test_kv_tp_replicas(monkeypatch, specs, expected):
     mem = sum(lc.spec.page_size_bytes for lc in specs.values()) * 10
     kv_cache_config = get_kv_cache_config(vllm_config, [specs], [mem])
     assert kv_cache_config.kv_tp_replicas == expected
-    assert kv_cache_config.for_stage(0).kv_tp_replicas == expected
+    assert kv_cache_config.for_workers([specs])[0].kv_tp_replicas == expected
 
 
 @pytest.mark.parametrize(
@@ -2445,11 +2445,11 @@ def test_shrink_kv_cache_config_keeps_tensors_and_checks_fit():
         )
     )
     assert config.num_blocks == 16
-    reserved = config.for_stage(0).kv_cache_tensors
+    pipeline = config.pipeline
 
     kv_cache_planning.shrink_kv_cache_config(vllm_config, config, 10)
     assert config.num_blocks == 10
-    assert config.for_stage(0).kv_cache_tensors == reserved
+    assert config.pipeline == pipeline
 
     # 4 blocks are needed for max_model_len plus the null block.
     with pytest.raises(ValueError, match="max seq len"):

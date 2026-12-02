@@ -13,11 +13,5 @@ if TYPE_CHECKING:
 def num_offload_blocks(kv_cache_config: KVCacheConfig, capacity_bytes: int) -> int:
     """How many blocks of the pipeline stage with the largest blocks fit in
     `capacity_bytes`."""
-    return max(1, capacity_bytes // gpu_bytes_per_block(kv_cache_config))
-
-
-def gpu_bytes_per_block(gpu_config: KVCacheConfig) -> int:
-    """GPU KV cache bytes per block of the pipeline stage with the largest
-    blocks."""
-    assert gpu_config.pipeline is not None
-    return max(stage.bytes_per_block for stage in gpu_config.pipeline.stages)
+    assert kv_cache_config.pipeline is not None
+    return max(1, capacity_bytes // kv_cache_config.pipeline.max_bytes_per_block)

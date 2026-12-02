@@ -850,6 +850,11 @@ class KVCachePipeline:
         """The KV cache groups holding only the layers of `stage`."""
         return [group.for_layers(stage.layers) for group in self.kv_cache_groups]
 
+    @property
+    def max_bytes_per_block(self) -> int:
+        """Bytes per block of the stage with the largest blocks."""
+        return max(stage.bytes_per_block for stage in self.stages)
+
 
 @dataclass
 class KVCacheConfig:
@@ -896,14 +901,13 @@ class KVCacheConfig:
     """Whether newly allocated attention blocks must be zeroed before use,
     resolved by planning across every pipeline stage."""
 
-    def for_stage(self, stage: int) -> KVCacheConfig:
+    def for_stage(self, stage: KVCacheStage) -> KVCacheConfig:
         """The configuration of the workers of pipeline stage `stage`."""
         assert self.pipeline is not None
-        kv_cache_stage = self.pipeline.stages[stage]
         return replace(
             self,
-            kv_cache_tensors=list(kv_cache_stage.kv_cache_tensors),
-            kv_cache_groups=self.pipeline.stage_groups(kv_cache_stage),
+            kv_cache_tensors=list(stage.kv_cache_tensors),
+            kv_cache_groups=self.pipeline.stage_groups(stage),
         )
 
     def for_workers(
@@ -911,7 +915,7 @@ class KVCacheConfig:
     ) -> list[KVCacheConfig]:
         """The configuration of each worker, given the layers it holds."""
         assert self.pipeline is not None
-        stages = {stage.layers: i for i, stage in enumerate(self.pipeline.stages)}
+        stages = {stage.layers: stage for stage in self.pipeline.stages}
         return [self.for_stage(stages[frozenset(layers)]) for layers in worker_layers]
 
     @cached_property

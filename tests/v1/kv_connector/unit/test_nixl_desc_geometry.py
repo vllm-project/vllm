@@ -1064,7 +1064,7 @@ def _pp_stage_kv_cache_config(
         kv_cache_tensors=tuple(tensors),
     )
     pipeline = KVCachePipeline(tuple(groups), (stage,))
-    return KVCacheConfig(num_blocks, [], groups, pipeline=pipeline).for_stage(0)
+    return KVCacheConfig(num_blocks, [], groups, pipeline=pipeline).for_stage(stage)
 
 
 # Kimi K3 with a FLASH_ATTN DSpark draft, scaled down: the MLA target takes
@@ -2763,7 +2763,7 @@ def _real_model_side(model, layout):
     )
     kv_cache_config = get_kv_cache_config(
         vllm_config, [layer_configs], [1 << 40], groups
-    ).for_stage(0)
+    ).for_workers([layer_configs])[0]
     kv_cache_config.kv_cache_layout = vllm_config.cache_config.kv_cache_layout
     caches = allocate_kv_cache(
         kv_cache_config,

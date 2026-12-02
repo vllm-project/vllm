@@ -54,7 +54,6 @@ from vllm.v1.simple_kv_offload.metrics import (
     MetricName,
     SimpleCPUOffloadStats,
 )
-from vllm.v1.simple_kv_offload.sizing import gpu_bytes_per_block
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
@@ -286,7 +285,8 @@ class SimpleCPUOffloadScheduler:
         pipeline stage with the largest blocks.
 
         An explicit `num_cpu_blocks` is checked against that capacity."""
-        local_capacity = cpu_capacity_bytes // gpu_bytes_per_block(gpu_config)
+        assert gpu_config.pipeline is not None
+        local_capacity = cpu_capacity_bytes // gpu_config.pipeline.max_bytes_per_block
         if num_cpu_blocks is None:
             num_cpu_blocks = max(1, local_capacity)
         elif (
