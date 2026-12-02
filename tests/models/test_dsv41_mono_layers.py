@@ -362,7 +362,7 @@ class MonoProbe:
     def compare_merged_replays(self) -> None:
         worker: Any = self
         mr = worker.model_runner
-        tensors = list(mr.kv_caches)
+        tensors = list(mr.kv_caches_by_layer.values())
         for m in mr.vllm_config.compilation_config.static_forward_context.values():
             kv = getattr(m, "kv_cache", None)
             tensors += kv if isinstance(kv, list | tuple) else [kv]

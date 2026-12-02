@@ -141,7 +141,6 @@ def region_pull_worker():
     worker.source_ranks = {"P": [(0,), (0,)]}
     worker._mixed_mem_types = True
     stage.local_descs = _LocalDescs(1, {}, dram_handle=2)
-    worker.dst_num_blocks = {"P": 100, "D": 100}
     stage.region_num_blocks = [100, 100]
     stage.xfer_side_handles = {0: 3}
     # The MLA regions move whole blocks.
@@ -1394,7 +1393,7 @@ def test_failed_load_rezeroes_unwritten_skipped_blocks():
 
     # Attention blocks covering tokens >= 48 are re-recorded for zeroing
     # and flow into the next step's zero list; Mamba blocks are not.
-    assert scheduler._get_new_block_ids_to_zero() == [13, 14, 15]
+    assert scheduler._get_new_block_ids_to_zero() == ([13, 14, 15], [])
 
 
 # ── Mamba N-1 prefill tests ──────────────────────────────────────────────
@@ -1726,7 +1725,6 @@ def test_nixl_keeps_device_block_count_with_hisparse_host_pool(kernel_block_size
         worker.nixl_wrapper.get_agent_metadata.return_value = b"metadata"
         worker.register_kv_caches({"mla.host": host_cache, "mla.device": device_cache})
 
-    assert worker.num_blocks == gpu_num_blocks * physical_per_logical
     assert dict(zip(worker.region_group_ids, worker.region_num_blocks)) == {
         0: host_num_blocks * physical_per_logical,
         1: gpu_num_blocks * physical_per_logical,
@@ -1762,8 +1760,12 @@ def _make_host_buffer_worker(copy_op):
         [[1, 2], []],
     ],
 )
-def test_sync_recved_kv_copies_each_group_own_layers(group_block_ids):
-    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import ReqMeta
+@pytest.mark.parametrize("direction", ["h2d", "d2h"])
+def test_host_buffer_copies_each_group_own_layers(group_block_ids, direction):
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+        NixlConnectorMetadata,
+        ReqMeta,
+    )
 
     calls = []
     worker = _make_host_buffer_worker(
@@ -1784,10 +1786,17 @@ def test_sync_recved_kv_copies_each_group_own_layers(group_block_ids):
         local_physical_block_ids=group_block_ids,
         tp_size=1,
     )
-    worker.sync_recved_kv_to_device("req", meta)
+    if direction == "h2d":
+        worker.sync_recved_kv_to_device("req", meta)
+    else:
+        worker._physical_blocks_per_logical_kv_block = 1
+        metadata = NixlConnectorMetadata()
+        metadata.reqs_to_save["req"] = meta
+        worker.save_kv_to_host(metadata)
 
     assert calls == [
-        ([name], [name], ids, ids, "h2d") for name, ids in zip(names, group_block_ids)
+        ([name], [name], ids, ids, direction)
+        for name, ids in zip(names, group_block_ids)
     ]
 
 

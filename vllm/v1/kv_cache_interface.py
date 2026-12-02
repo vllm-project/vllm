@@ -752,7 +752,8 @@ class KVCacheTensor:
     block of all layers' pages (`layer_stride = page`, `block_stride` =
     the packed block). Tensors whose address ranges overlap
     alias the same bytes: cache groups overlay each other, which is sound
-    because a block ID is owned by one group at a time.
+    because a slab is owned by one group at a time. The layers hold
+    `blocks_per_slab` blocks for every slab of the pool.
     """
 
     size: int  # total size of the backing allocation in bytes
@@ -761,6 +762,7 @@ class KVCacheTensor:
     block_stride: int
     offset: int = 0  # byte offset of layers[0]'s block 0
     host_resident: bool = False
+    blocks_per_slab: int = 1
 
 
 class KVCacheGroupRole(StrEnum):
@@ -817,6 +819,9 @@ class KVCacheGroup:
     # The whole group's distinct specs, set on a group projected onto a
     # pipeline stage.
     unprojected_specs: tuple[KVCacheSpec, ...] = field(default=(), compare=False)
+    # Blocks of the group in one slab, which one request takes together. They
+    # have consecutive ids: slab `s` holds blocks `s * blocks_per_slab` onwards.
+    blocks_per_slab: int = 1
 
     @classmethod
     def from_layers(
@@ -893,8 +898,16 @@ class KVCacheGroup:
         for `max_len` tokens (default: `max_model_len`)."""
         if max_len is None:
             max_len = vllm_config.model_config.max_model_len
-        return self.manager_cls.max_num_blocks_per_req(
-            self.manager_config, self.block_size, self.dcp_sharded, vllm_config, max_len
+        # A request holds whole slabs.
+        return round_up(
+            self.manager_cls.max_num_blocks_per_req(
+                self.manager_config,
+                self.block_size,
+                self.dcp_sharded,
+                vllm_config,
+                max_len,
+            ),
+            self.blocks_per_slab,
         )
 
     def block_table_width(self, vllm_config: VllmConfig, max_len: int) -> int:
@@ -960,7 +973,7 @@ class KVCacheConfig:
     For models with only one type of attention, there is only one group that
     contains all layers.
     For models with multiple types of attention, there will be multiple groups,
-    see `_get_kv_cache_groups_uniform_page_size` for more details.
+    see `get_kv_cache_groups` for more details.
     """
     prefix_cache_retention_interval: int | None = None
     """Resolved retention policy for local prefix-cache checkpoints."""
@@ -1073,17 +1086,23 @@ class KVCacheConfig:
         assert self.hisparse_host_num_blocks is not None
         return self.hisparse_host_num_blocks
 
-    def num_blocks_per_group(self, pool0_num_blocks: int) -> tuple[int, ...]:
-        """Blocks addressable by each cache group: its pool's size, with pool 0
-        limited to `pool0_num_blocks`."""
-        return tuple(
-            pool0_num_blocks if pool_id == 0 else self.pool_num_blocks(pool_id)
-            for pool_id in self.block_pool_ids
-        )
+    def num_blocks_per_group(self, num_slabs: int | None = None) -> list[int]:
+        """Number of blocks in each group's cache, with pool 0 limited to its
+        first `num_slabs` slabs if given."""
+        num_slabs = self.num_blocks if num_slabs is None else num_slabs
+        host_num_blocks = self.hisparse_host_num_blocks
+        return [
+            host_num_blocks
+            if group.host_resident and host_num_blocks is not None
+            else num_slabs * group.blocks_per_slab
+            for group in self.kv_cache_groups
+        ]
 
     def num_blocks_of(self, tensor: KVCacheTensor) -> int:
         """Number of blocks addressable by the pool backing `tensor`."""
-        return self.pool_num_blocks(int(tensor.host_resident))
+        if not tensor.host_resident:
+            return self.num_blocks * tensor.blocks_per_slab
+        return self.pool_num_blocks(1)
 
     @property
     def has_mamba_layers(self) -> bool:

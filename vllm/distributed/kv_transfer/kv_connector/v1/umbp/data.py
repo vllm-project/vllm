@@ -459,7 +459,10 @@ class KVLayoutPlanner:
                     ()
                     if layout is None
                     else _page_segments(
-                        spec, tensor, config.num_blocks, KVCacheLayout[layout]
+                        spec,
+                        tensor,
+                        config.num_blocks_of(tensor),
+                        KVCacheLayout[layout],
                     )
                 )
                 if not segments and (

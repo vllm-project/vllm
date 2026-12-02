@@ -642,6 +642,11 @@ class MoRIIOConnectorScheduler:
             kv_cache_config
         )
         self._has_mamba = bool(self._mamba_group_ids)
+        # KV cache group of each group in READ metadata.
+        self._read_group_ids = [
+            kv_cache_config.transfer_group_ids[g]
+            for g in (*self._attn_group_ids, *self._mamba_group_ids)
+        ]
         mamba_spec = None
         if self._has_mamba:
             # READ drafters must share the target's attention groups (e.g. MTP).
@@ -813,7 +818,8 @@ class MoRIIOConnectorScheduler:
         # the scheduler. Used to make metadata passed to Worker.
         self._reqs_need_recv: dict[ReqId, tuple[Request, BlockIds]] = {}
         self._reqs_need_save: dict[ReqId, tuple[Request, BlockIds]] = {}
-        self._failed_read_block_ids_to_zero: set[int] = set()
+        # (KV cache group, block id) pairs.
+        self._failed_read_block_ids_to_zero: set[tuple[int, int]] = set()
         self._reqs_need_abort: dict[ReqId, ReqMeta] = {}
         # Snapshot of kv_transfer_params for chunked prefill recovery.
         self._req_kv_params: dict[ReqId, dict] = {}
@@ -1519,9 +1525,9 @@ class MoRIIOConnectorScheduler:
         self, scheduler_output: SchedulerOutput
     ) -> bool:
         read_dst_block_ids = {
-            block_id
+            (group_id, block_id)
             for _, block_ids in self._reqs_need_recv.values()
-            for group in block_ids
+            for group_id, group in zip(self._read_group_ids, block_ids)
             for block_id in group
         }
         if not read_dst_block_ids:
@@ -1529,9 +1535,11 @@ class MoRIIOConnectorScheduler:
         if not scheduler_output.has_sync_kv_loads:
             return False
         stream_written_block_ids = {
-            *(scheduler_output.new_block_ids_to_zero or ()),
-            *(c.dst_block_id for c in scheduler_output.kv_cache_block_copies or ()),
+            (c.kv_cache_group_id, c.dst_block_id)
+            for c in scheduler_output.kv_cache_block_copies or ()
         }
+        for group_id, ids in enumerate(scheduler_output.new_block_ids_to_zero or ()):
+            stream_written_block_ids.update((group_id, b) for b in ids)
         if not read_dst_block_ids.isdisjoint(stream_written_block_ids):
             return True
         return any(
@@ -1615,27 +1623,35 @@ class MoRIIOConnectorScheduler:
             if self._failed_read_block_ids_to_zero:
                 # Failed reads left these destinations unzeroed, and the
                 # scheduler may recompute into them.
-                new_block_ids_to_zero = [
-                    *(new_block_ids_to_zero or ()),
-                    *sorted(self._failed_read_block_ids_to_zero),
-                ]
+                failed = self._failed_read_block_ids_to_zero
+                new_block_ids_to_zero = tuple(
+                    [*ids, *sorted(b for g, b in failed if g == group_id)]
+                    for group_id, ids in enumerate(
+                        new_block_ids_to_zero
+                        or [[]] * len(self.kv_cache_config.kv_cache_groups)
+                    )
+                )
                 self._failed_read_block_ids_to_zero.clear()
             if new_block_ids_to_zero:
                 # A READ writes every byte of its destination pages, so zeroing
                 # them first adds nothing and races the host-posted reads.
                 # Hybrid READ metadata puts the aligned attention groups first.
+                attn_group_ids = self._read_group_ids[: len(self._attn_group_ids)]
                 read_dst_block_ids = {
-                    b
+                    (group_id, b)
                     for _, block_ids in self._reqs_need_recv.values()
-                    for group in block_ids[: len(self._attn_group_ids)]
+                    for group_id, group in zip(attn_group_ids, block_ids)
                     for b in group
                 }
                 meta.unzeroed_read_block_ids = read_dst_block_ids.intersection(
-                    new_block_ids_to_zero
+                    (group_id, b)
+                    for group_id, ids in enumerate(new_block_ids_to_zero)
+                    for b in ids
                 )
-                new_block_ids_to_zero = [
-                    b for b in new_block_ids_to_zero if b not in read_dst_block_ids
-                ]
+                new_block_ids_to_zero = tuple(
+                    [b for b in ids if (group_id, b) not in read_dst_block_ids]
+                    for group_id, ids in enumerate(new_block_ids_to_zero)
+                )
             scheduler_output.new_block_ids_to_zero = new_block_ids_to_zero
         meta.order_reads_after_compute_stream = (
             self._compute_stream_writes_read_destinations(scheduler_output)
@@ -2097,6 +2113,10 @@ class MoRIIOConnectorWorker:
         )
         self._num_attn_transfer_groups = len(attn_transfer_group_ids)
         self._num_mamba_transfer_groups = len(mamba_transfer_group_ids)
+        # KV cache group of each attention group in READ metadata.
+        self._read_attn_group_ids = [
+            kv_cache_config.transfer_group_ids[g] for g in attn_transfer_group_ids
+        ]
         # Hybrid READ payload order: attention groups, then Mamba groups.
         self._hybrid_payload_index_by_layer = {
             layer_name: group_id if self.mode == MoRIIOMode.WRITE else payload_index
@@ -2262,9 +2282,8 @@ class MoRIIOConnectorWorker:
         self.num_regions = 0
         self.num_layers = 0
 
-        # Map of engine_id -> num_blocks. All ranks in the same deployment will
-        # have the same number of blocks.
-        self.dst_num_blocks: dict[EngineId, int] = {}
+        # Blocks in each attention layer's cache.
+        self.num_blocks: dict[str, int] = {}
         # In-progress READ transfers: req_id -> {layer_name: [statuses]}.
         # A KDA layer posts two reads (conv + ssm), so a layer maps to a list.
         self._recving_transfers: defaultdict[ReqId, dict] = defaultdict(dict)
@@ -2276,13 +2295,14 @@ class MoRIIOConnectorWorker:
         # Used by _pop_done_transfers to abort transfers whose RDMA
         # completion is lost, instead of hanging forever.
         self._recving_transfers_start: dict[str, float] = {}
-        # Destination attention blocks per in-flight recv. Failed non-HMA reads
-        # report these to the scheduler's single-group recovery path.
-        self._recving_local_blocks: dict[ReqId, list[int]] = {}
+        # Destination attention (KV cache group, block id) pairs per in-flight
+        # recv. Failed non-HMA reads report these to the scheduler's
+        # single-group recovery path.
+        self._recving_local_blocks: dict[ReqId, list[tuple[int, int]]] = {}
         # Drained by get_block_ids_with_load_errors.
         self._invalid_block_ids: set[int] = set()
-        self._unzeroed_read_block_ids: set[int] = set()
-        self._failed_read_block_ids_to_zero: set[int] = set()
+        self._unzeroed_read_block_ids: set[tuple[int, int]] = set()
+        self._failed_read_block_ids_to_zero: set[tuple[int, int]] = set()
         # This step's posted reads, awaited in start_load_kv before the forward.
         self._reads_issued_this_step: list = []
 
@@ -2961,7 +2981,6 @@ class MoRIIOConnectorWorker:
             # [2, num_blocks, ...] or [num_blocks, 2, ...]
             block_rank = 3  # [block_size, kv_heads, head_dim]
             block_shape = first_kv_cache.shape[-block_rank:]
-        self.num_blocks = first_geometry.num_blocks
         self.slot_size_bytes = first_geometry.slot_size_bytes
         if first_geometry.block_size != self.block_size:
             # DeepSeek-V3 / MLA backends (e.g. FlashMLA) override the
@@ -2982,7 +3001,6 @@ class MoRIIOConnectorWorker:
         self.block_shape = block_shape
         self.kv_element_size = kv_elem_size
 
-        self.dst_num_blocks[self.engine_id] = self.num_blocks
         kv_caches_base_addr = []
         caches_data = []
         self.layer_base_addr_index = {}
@@ -3036,13 +3054,7 @@ class MoRIIOConnectorWorker:
                     geometry.block_len,
                     self.block_len,
                 )
-            # num_blocks is advertised as a single scalar to the peer, so must it
-            # be uniform
-            if geometry.num_blocks != self.num_blocks:
-                raise ValueError(
-                    "MoRIIO KV cache num_blocks mismatch for layer "
-                    f"{layer_name}: {geometry.num_blocks} != {self.num_blocks}"
-                )
+            self.num_blocks[layer_name] = geometry.num_blocks
             self.block_lens[layer_name] = geometry.block_len
             for cache, region_len in self._iter_layer_registration_regions(layer_name):
                 base_addr = cache.data_ptr()
@@ -3461,7 +3473,7 @@ class MoRIIOConnectorWorker:
         if not self._block_load_errors_supported:
             return
         dst_block_ids = self._recving_local_blocks.get(req_id, ())
-        self._invalid_block_ids.update(dst_block_ids)
+        self._invalid_block_ids.update(b for _, b in dst_block_ids)
         self._failed_read_block_ids_to_zero.update(
             self._unzeroed_read_block_ids.intersection(dst_block_ids)
         )
@@ -4163,7 +4175,7 @@ class MoRIIOConnectorWorker:
             layer_to_spec=self.layer_to_spec,
             local_block_ids=local_block_ids,
             remote_block_ids=remote_block_ids,
-            remote_num_blocks=remote_moriio_meta.num_blocks,
+            remote_num_blocks=remote_moriio_meta.num_blocks[layer_name],
             merge_fn=lambda local, remote, sizes: self.merge_contiguous_blocks(
                 local, remote, sizes, assume_sorted=False
             ),
@@ -4188,7 +4200,7 @@ class MoRIIOConnectorWorker:
             self.layer_to_spec,
             runs,
             run_tokens,
-            remote_moriio_meta.num_blocks,
+            remote_moriio_meta.num_blocks[layer_name],
             self._mla_latent_size,
             merge_fn=lambda local, remote, sizes: self.merge_contiguous_blocks(
                 local, remote, sizes, assume_sorted=False
@@ -4324,8 +4336,8 @@ class MoRIIOConnectorWorker:
         validate_transfer_block_ids(
             local_block_ids,
             remote_block_ids,
-            self.num_blocks,
-            remote_moriio_meta.num_blocks,
+            self.num_blocks[layer_name],
+            remote_moriio_meta.num_blocks[layer_name],
         )
         # The prefill side is the source: compute its offsets as local and swap.
         source_offsets, local_offsets, sizes = compute_head_slice_offsets(
@@ -4761,14 +4773,15 @@ class MoRIIOConnectorWorker:
                 self._recving_transfers[request_id][layer_name] = statuses
                 self._recving_transfers_start.setdefault(request_id, time.monotonic())
                 # Destination blocks, kept for _record_failed_recv.
-                if self._has_mamba:
-                    failed_recv_blocks = local_attn
-                else:
-                    failed_recv_blocks = [
-                        block_id for group in local_block_ids for block_id in group
-                    ]
                 self._recving_local_blocks.setdefault(
-                    request_id, list(failed_recv_blocks)
+                    request_id,
+                    [
+                        (group_id, block_id)
+                        for group_id, group in zip(
+                            self._read_attn_group_ids, local_block_ids
+                        )
+                        for block_id in group
+                    ],
                 )
                 self._reads_issued_this_step.extend(statuses)
                 self._recving_transfers_callback_addr[request_id] = (

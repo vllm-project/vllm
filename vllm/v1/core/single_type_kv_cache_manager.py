@@ -221,6 +221,7 @@ class SingleTypeKVCacheManager(ABC):
         self.group_block_size = kv_cache_group.block_size
         self.block_size = kv_cache_group.block_size * self.dcp_world_size
         self.block_pool = block_pool
+        self.kv_cache_group = kv_cache_group
         self.enable_caching = enable_caching
         self.retention_interval = retention_interval
         self.max_admission_blocks_per_request = max_admission_blocks_per_request
@@ -263,10 +264,6 @@ class SingleTypeKVCacheManager(ABC):
         self._pending_boundary_state_offloads: list[
             tuple[str, int, KVCacheBlock, int]
         ] = []
-
-    @classmethod
-    def _get_num_evictable_blocks(cls, blocks: Sequence[KVCacheBlock]):
-        return sum(blk.ref_cnt == 0 and not blk.is_null for blk in blocks)
 
     def _has_partial_local_hit(
         self,
@@ -345,8 +342,9 @@ class SingleTypeKVCacheManager(ABC):
             # NOTE: With speculative decoding, request's blocks may be allocated
             # for draft tokens which are later rejected. In this case,
             # num_required_blocks may be smaller than num_req_blocks.
-            return max(
-                num_required_blocks - max(num_req_blocks, num_unbacked_blocks), 0
+            return cdiv(
+                max(num_required_blocks - max(num_req_blocks, num_unbacked_blocks), 0),
+                self.kv_cache_group.blocks_per_slab,
             )
 
         num_skipped_tokens = self.get_num_skipped_tokens(total_computed_tokens)
@@ -371,14 +369,18 @@ class SingleTypeKVCacheManager(ABC):
         # If a computed block is an eviction candidate (in the free queue and
         # ref_cnt == 0), it will be removed from the free queue when touched by
         # the allocated request, so we must count it in the free-capacity check.
-        num_evictable_blocks = self._get_num_evictable_blocks(
+        num_evictable_blocks = self.block_pool.get_num_free_slabs_of(
             new_computed_blocks[num_skipped_new_computed_blocks:]
         )
         if self._has_partial_local_hit(new_computed_blocks, num_local_computed_tokens):
             # Reserve the extra block that allocate_new_blocks pulls for the
             # partial-hit CoW redirect.
             num_new_blocks += 1
-        return num_new_blocks + num_evictable_blocks
+        # A request takes whole slabs and holds the blocks it has yet to use.
+        return (
+            cdiv(num_new_blocks, self.kv_cache_group.blocks_per_slab)
+            + num_evictable_blocks
+        )
 
     def add_local_computed_blocks(
         self,
@@ -485,7 +487,9 @@ class SingleTypeKVCacheManager(ABC):
         ) - len(req_blocks)
         req_blocks.extend([self._null_block] * max(num_null_blocks, 0))
         num_new_blocks = max(0, num_computed_blocks - len(req_blocks))
-        allocated_blocks = self.block_pool.get_new_blocks(num_new_blocks)
+        allocated_blocks = self.block_pool.get_new_blocks(
+            num_new_blocks, self.kv_cache_group
+        )
         req_blocks.extend(allocated_blocks)
         if self._record_new_block_ids and record_for_zeroing:
             self.new_block_ids.extend(b.block_id for b in allocated_blocks)
@@ -532,7 +536,9 @@ class SingleTypeKVCacheManager(ABC):
         if num_new_blocks <= 0:
             return null_blocks + cow_blocks
         else:
-            new_blocks = self.block_pool.get_new_blocks(num_new_blocks)
+            new_blocks = self.block_pool.get_new_blocks(
+                num_new_blocks, self.kv_cache_group
+            )
             req_blocks.extend(new_blocks)
             if self._record_new_block_ids:
                 self.new_block_ids.extend(b.block_id for b in new_blocks)
@@ -1457,7 +1463,10 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
         num_required_blocks = min(
             cdiv(num_tokens, self.block_size), self.max_admission_blocks_per_request
         )
-        return max(num_required_blocks - num_held_blocks, 0)
+        return cdiv(
+            max(num_required_blocks - num_held_blocks, 0),
+            self.kv_cache_group.blocks_per_slab,
+        )
 
     @classmethod
     def find_longest_cache_hit(
@@ -2328,7 +2337,7 @@ class MambaManager(SingleTypeKVCacheManager):
                 + int(has_partial_hit)
                 + int(checkpoint_position > 0)
             )
-            num_evictable_computed_blocks = self._get_num_evictable_blocks(
+            num_evictable_computed_blocks = self.block_pool.get_num_free_slabs_of(
                 new_computed_blocks
             )
             return num_new_blocks + num_evictable_computed_blocks

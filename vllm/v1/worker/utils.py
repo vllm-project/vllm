@@ -116,10 +116,11 @@ class KVBlockZeroer:
         attn_groups_iter: Iterable["AttentionGroup"],
         kernel_block_sizes: list[int],
         static_forward_context: dict[str, Any],
-        num_blocks: int,
+        num_blocks: Sequence[int],
         runner_only_attn_layers: set[str] | None = None,
     ) -> None:
-        """Precompute the absolute-address table for the Triton zeroing kernel.
+        """Precompute the absolute-address tables for the Triton zeroing kernel,
+        one per KV cache group (`num_blocks` holds each group's block count).
 
         Each entry is the absolute byte address of a segment start on the
         GPU, so segments in different CUDA allocations work correctly.
@@ -138,19 +139,20 @@ class KVBlockZeroer:
         Only AttentionSpec layers are processed; Mamba layers are skipped.
         """
         self.device = device
-        self._meta: (
+        self.num_blocks = num_blocks
+        self._meta: list[
             tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, int, int] | None
-        ) = None
+        ] = [None] * len(num_blocks)
 
         if runner_only_attn_layers is None:
             runner_only_attn_layers = set()
+        # Segments per KV cache group, whose block ids address only its layers.
         # Overlaid layers (packed layouts) share a base address but may have
         # different page sizes; keep the widest span per address so newly
-        # allocated blocks are fully zeroed for every overlaying group.
-        seen_ptrs: dict[int, int] = {}
-        seg_addrs: list[int] = []
-        seg_block_strides: list[int] = []
-        seg_page_sizes: list[int] = []
+        # allocated blocks are fully zeroed for every overlaying layer.
+        segments: defaultdict[
+            int, tuple[dict[int, int], list[int], list[int], list[int]]
+        ] = defaultdict(lambda: ({}, [], [], []))
 
         for group in attn_groups_iter:
             spec = group.kv_cache_spec
@@ -160,6 +162,10 @@ class KVBlockZeroer:
                 continue
             kernel_bs = kernel_block_sizes[group.kv_cache_group_id]
             assert spec.block_size % kernel_bs == 0
+            group_num_blocks = num_blocks[group.kv_cache_group_id]
+            seen_ptrs, seg_addrs, seg_block_strides, seg_page_sizes = segments[
+                group.kv_cache_group_id
+            ]
             for layer_name in group.layer_names:
                 if layer_name in runner_only_attn_layers:
                     continue
@@ -168,16 +174,16 @@ class KVBlockZeroer:
                     continue
                 if group.kernel_block_stride:
                     # Bound views address kernel blocks; zero by manager block.
-                    kv = group.map_kv_cache_to_manager_blocks(kv, num_blocks)
+                    kv = group.map_kv_cache_to_manager_blocks(kv, group_num_blocks)
                 if kv.device.type != self.device.type:
                     continue
                 dp = kv.data_ptr()
 
-                assert kv.shape[0] % num_blocks == 0, (
+                assert kv.shape[0] % group_num_blocks == 0, (
                     f"{layer_name}: {kv.shape[0]} kernel blocks is not a "
-                    f"multiple of {num_blocks} logical blocks"
+                    f"multiple of {group_num_blocks} logical blocks"
                 )
-                ratio = kv.shape[0] // num_blocks
+                ratio = kv.shape[0] // group_num_blocks
 
                 el = kv.element_size()
                 block_stride_bytes = kv.stride(0) * el
@@ -214,48 +220,50 @@ class KVBlockZeroer:
                         seg_block_strides.append(logical_block_stride_bytes // 4)
                         seg_page_sizes.append(kernel_page_bytes // 4)
 
-        if not seg_addrs:
-            self._meta = None
-            return
-
-        max_page_size_el = max(seg_page_sizes)
-        blk_size = min(1 << (max_page_size_el - 1).bit_length(), 1024)
-        self._meta = (
-            torch.tensor(seg_addrs, dtype=torch.uint64, device=self.device),
-            torch.tensor(seg_block_strides, dtype=torch.int64, device=self.device),
-            torch.tensor(seg_page_sizes, dtype=torch.int64, device=self.device),
-            (max_page_size_el + blk_size - 1) // blk_size,
-            blk_size,
-            len(seg_addrs),
-        )
-
-    def zero_block_ids(self, block_ids: list[int]) -> None:
-        """Zero the KV cache memory for the given block IDs."""
-        if not block_ids or self._meta is None:
-            return
-        (
+        for group_id, (
+            _,
             seg_addrs,
             seg_block_strides,
             seg_page_sizes,
-            max_chunks,
-            blk_size,
-            n_segs,
-        ) = self._meta
-        n_blocks = len(block_ids)
-        idx = async_tensor_h2d(block_ids, device=self.device, dtype=torch.int64)
-        grid = (n_blocks, n_segs, max_chunks)
-        _zero_kv_blocks_kernel[grid](
-            seg_addrs,
-            seg_block_strides,
-            seg_page_sizes,
-            idx,
-            BLOCK_SIZE=blk_size,
-        )
+        ) in segments.items():
+            max_page_size_el = max(seg_page_sizes)
+            blk_size = min(1 << (max_page_size_el - 1).bit_length(), 1024)
+            self._meta[group_id] = (
+                torch.tensor(seg_addrs, dtype=torch.uint64, device=self.device),
+                torch.tensor(seg_block_strides, dtype=torch.int64, device=self.device),
+                torch.tensor(seg_page_sizes, dtype=torch.int64, device=self.device),
+                (max_page_size_el + blk_size - 1) // blk_size,
+                blk_size,
+                len(seg_addrs),
+            )
+
+    def zero_block_ids(self, block_ids: Sequence[list[int]]) -> None:
+        """Zero the KV cache memory for the given block IDs of each group."""
+        for ids, meta in zip(block_ids, self._meta, strict=True):
+            if not ids or meta is None:
+                continue
+            (
+                seg_addrs,
+                seg_block_strides,
+                seg_page_sizes,
+                max_chunks,
+                blk_size,
+                n_segs,
+            ) = meta
+            idx = async_tensor_h2d(ids, device=self.device, dtype=torch.int64)
+            grid = (len(ids), n_segs, max_chunks)
+            _zero_kv_blocks_kernel[grid](
+                seg_addrs,
+                seg_block_strides,
+                seg_page_sizes,
+                idx,
+                BLOCK_SIZE=blk_size,
+            )
 
     def warmup(self, num_kv_blocks: int) -> None:
         """JIT-compile the zeroing kernel before the first real request."""
         if num_kv_blocks > 0:
-            self.zero_block_ids([0])
+            self.zero_block_ids([[0]] * len(self.num_blocks))
 
 
 @dataclass(eq=False, slots=True)
@@ -1017,6 +1025,25 @@ def _copy_runs_kernel(runs_ptr, num_runs, WORD: tl.constexpr, BLOCK: tl.constexp
     tl.store(dst + offsets, tl.load(src + offsets, mask=mask), mask=mask)
 
 
+def copy_kv_cache_group_blocks(
+    kv_cache_config: KVCacheConfig,
+    kv_caches: Mapping[str, torch.Tensor],
+    device: torch.device,
+    kv_cache_block_copies: Sequence[KVCacheBlockCopy],
+) -> None:
+    """Apply each KV cache group's block copies to its layer caches on `device`."""
+    for group_id, group in enumerate(kv_cache_config.kv_cache_groups):
+        copy_kv_cache_blocks_inplace(
+            [
+                kv_caches[name]
+                for name in group.layer_names
+                if name in kv_caches and kv_caches[name].device == device
+            ],
+            kv_cache_config.num_blocks_per_group()[group_id],
+            [c for c in kv_cache_block_copies if c.kv_cache_group_id == group_id],
+        )
+
+
 def copy_kv_cache_blocks_inplace(
     kv_caches: Iterable[torch.Tensor],
     num_blocks: int,
@@ -1025,7 +1052,7 @@ def copy_kv_cache_blocks_inplace(
     if not kv_cache_block_copies:
         return
 
-    indices_np = np.array(kv_cache_block_copies, dtype=np.int64)
+    indices_np = np.array(kv_cache_block_copies, dtype=np.int64)[:, :2]
     block_views: list[torch.Tensor] = []
     seen: set[tuple[Any, ...]] = set()
     copied_storages: set[tuple[torch.device, int]] = set()

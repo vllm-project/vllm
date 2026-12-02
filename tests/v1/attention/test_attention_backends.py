@@ -366,6 +366,10 @@ def run_attention_backend(
                 FlexAttentionMetadataBuilder,
             )
 
+            for name in layer_names:
+                forward_context = vllm_config.compilation_config.static_forward_context
+                forward_context[name].kv_cache = kv_cache
+
             builder = builder_cls(kv_cache_spec, layer_names, vllm_config, device)
             assert isinstance(builder, FlexAttentionMetadataBuilder)
             builder.direct_build = use_direct_block_mask

@@ -201,7 +201,7 @@ from vllm.v1.worker.lora_model_runner_mixin import LoRAModelRunnerMixin
 from vllm.v1.worker.utils import (
     KVBlockZeroer,
     clear_layer_kv_caches,
-    copy_kv_cache_blocks_inplace,
+    copy_kv_cache_group_blocks,
     get_uniform_decode_token_count,
 )
 from vllm.v1.worker.workspace import lock_workspace, use_workspace_lane
@@ -873,9 +873,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 ),
                 allocate=allocate_fn,
             )
-        self.kv_caches = [
-            cache for cache in kv_caches_dict.values() if cache.device == self.device
-        ]
         self.model_state.initialize_kv_cache(self.kv_cache_config, self.block_tables)
 
         if is_profiling:
@@ -899,7 +896,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             attn_groups_iter=(g for groups in self.attn_groups for g in groups),
             kernel_block_sizes=self.kernel_block_sizes,
             static_forward_context=self.compilation_config.static_forward_context,
-            num_blocks=self.kv_cache_config.num_blocks,
+            num_blocks=self.kv_cache_config.num_blocks_per_group(),
         )
 
     @torch.inference_mode()
@@ -1400,9 +1397,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Apply copy-on-write block copies for partial prefix-cache hits, after
         # zeroing new blocks and before the forward pass reads them.
         if scheduler_output.kv_cache_block_copies:
-            copy_kv_cache_blocks_inplace(
-                self.kv_caches,
-                self.kv_cache_config.num_blocks,
+            copy_kv_cache_group_blocks(
+                self.kv_cache_config,
+                self.kv_caches_by_layer,
+                self.device,
                 scheduler_output.kv_cache_block_copies,
             )
 
@@ -2580,8 +2578,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.cudagraph_manager = None
         self.fast_prefill = None
         self.pooling_runner = None
-        if hasattr(self, "kv_caches"):
-            self.kv_caches.clear()
         if hasattr(self, "kv_caches_by_layer"):
             self.kv_caches_by_layer.clear()
         if hasattr(self, "attn_groups"):

@@ -151,6 +151,9 @@ class Platform:
     # empty string means the device does not support ray
     ray_device_key: str = ""
 
+    # Block size preferred when the backends allow it; None for the default.
+    default_block_size: int | None = None
+
     @classmethod
     def log_warnings(cls) -> None:
         """Log platform-specific diagnostics after logging is configured."""
@@ -795,31 +798,27 @@ class Platform:
 
     @classmethod
     def update_block_size_for_backend(cls, vllm_config: "VllmConfig") -> None:
-        """Ensure block_size is compatible with the attention backend.
-        For hybrid models, also aligns block_size with mamba page sizes.
-        """
+        """Ensure block_size is compatible with the attention backend."""
         from vllm.config.cache import CacheConfig
 
         cache_config = vllm_config.cache_config
-        model_config = vllm_config.model_config
-
         # model_config may be None during testing.
-        if not model_config:
+        if not vllm_config.model_config:
             return
 
         backend_classes = cls._find_non_ssm_backends(vllm_config)
         if not backend_classes:
             return
 
-        # Phase 1: Pick a block size every attention backend supports (skip if
-        # user set --block-size). Models can mix backends with disjoint
-        # preferences, and a size from the first alone later fails
-        # select_common_block_size().
+        # Pick a block size every attention backend supports (skip if user set
+        # --block-size). Models can mix backends with disjoint preferences, and
+        # a size from the first alone later fails select_common_block_size().
         if not cache_config.user_specified_block_size:
+            default = cls.default_block_size or CacheConfig.DEFAULT_BLOCK_SIZE
             preferred = cls._preferred_block_size_for_backends(
-                backend_classes, CacheConfig.DEFAULT_BLOCK_SIZE, vllm_config
+                backend_classes, default, vllm_config
             )
-            if preferred != CacheConfig.DEFAULT_BLOCK_SIZE:
+            if preferred != default:
                 logger.info(
                     "Setting kv cache block size to %d for %s backend(s).",
                     preferred,
@@ -827,424 +826,18 @@ class Platform:
                 )
             cache_config.block_size = preferred
 
-        # Phase 2: Align block/mamba sizes for hybrid models
-        # (may override user settings).
-        pre_block_size = cache_config.block_size
-        if model_config.is_hybrid:
-            cls._align_hybrid_block_size(vllm_config, backend_classes[0])
-
-        # Phase 3: Align block/page sizes when multiple KV dtypes share the
-        # block pool (e.g. nvfp4 primary + unquantized skip layers).
-        # May override the user's --block-size.
-        if cache_config.kv_cache_dtype_skip_layers:
-            cls._align_heterogeneous_kv_block_size(vllm_config, backend_classes[0])
-        cls._check_aligned_block_size(vllm_config, backend_classes, pre_block_size)
-
-    @classmethod
-    def _check_aligned_block_size(
-        cls,
-        vllm_config: "VllmConfig",
-        backend_classes: "list[type[AttentionBackend]]",
-        pre_block_size: int,
-    ) -> None:
-        """Fail now, not at worker setup, if alignment left a rejected size.
-
-        Alignment rounds by the first backend's kernel block only, so it can
-        land on a size a sibling backend rejects.
-        """
-        from vllm.config.vllm import set_current_vllm_config
-
-        block_size = vllm_config.cache_config.block_size
-        if block_size == pre_block_size:
-            return
-        with set_current_vllm_config(vllm_config):
-            rejecting = [
-                b.get_name()
-                for b in backend_classes
-                if not b.supports_block_size(block_size)
-            ]
-        if rejecting:
-            raise ValueError(
-                f"Aligned KV cache block size {block_size} is not supported by "
-                f"attention backend(s): {', '.join(rejecting)}."
+        if vllm_config.model_config.is_hybrid and cache_config.enable_prefix_caching:
+            from vllm.model_executor.layers.mamba.abstract import (
+                get_mamba_prefill_checkpoint_alignment,
             )
 
-    @classmethod
-    def _align_heterogeneous_kv_block_size(
-        cls,
-        vllm_config: "VllmConfig",
-        backend_cls: "type[AttentionBackend]",
-    ) -> None:
-        """Align block size when several KV dtypes share one block pool.
-
-        A quantized primary (e.g. nvfp4) shares the block pool with one or more
-        higher-precision "padded specs" (skip layers today; the first/last-N
-        sibling in the future). A padded spec's per-token page is larger than
-        the primary's *and not an integer multiple of it*, so the trivial
-        `unify_kv_cache_spec_page_size` cannot reconcile them. We do it here
-        instead, before the specs are built:
-
-        1. Bump the primary `block_size` (kernel-aligned) until the primary
-           page is large enough to cover the largest padded-spec page.
-        2. Record that shared page in each padded spec's `*_page_size_padded`
-           hint, so it pads up to the shared page.
-
-        `unify` then sees equal pages and stays trivial.
-
-        To add a padded-spec type: append its per-token page to `padded_pages`
-        and set its `*_page_size_padded` hint below.
-        """
-        from vllm.config.vllm import set_current_vllm_config
-        from vllm.utils.math_utils import cdiv
-        from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
-        from vllm.v1.attention.backend import MultipleOf
-        from vllm.v1.kv_cache_interface import AttentionSpec, get_kv_quant_mode
-
-        cache_config = vllm_config.cache_config
-        model_config = vllm_config.model_config
-        parallel_config = vllm_config.parallel_config
-        if not model_config:
-            return
-
-        def per_token_page_bytes(dtype: "torch.dtype", cache_dtype: str) -> int:
-            """Bytes one token occupies in one layer, for the given dtype."""
-            spec = AttentionSpec(
-                block_size=1,
-                num_kv_heads=model_config.get_num_kv_heads(parallel_config),
-                head_size=model_config.get_head_size(),
-                dtype=dtype,
-                kv_quant_mode=get_kv_quant_mode(cache_dtype),
-            )
-            # The backend owns its packing
-            with set_current_vllm_config(vllm_config):
-                return backend_cls.customize_spec(spec).page_size_bytes
-
-        primary_dtype = (
-            STR_DTYPE_TO_TORCH_DTYPE[cache_config.cache_dtype]
-            if cache_config.cache_dtype != "auto"
-            else model_config.dtype
-        )
-        primary_page = per_token_page_bytes(primary_dtype, cache_config.cache_dtype)
-
-        # Per-token page of every higher-precision padded spec sharing the pool.
-        padded_pages: list[int] = []
-        if cache_config.kv_cache_dtype_skip_layers:
-            padded_pages.append(per_token_page_bytes(model_config.dtype, "auto"))
-        # To add the first/last-N sibling:
-        #   padded_pages.append(per_token_page_bytes(<sibling_dtype>, "auto"))
-        if not padded_pages:
-            return
-
-        largest_padded_page = max(padded_pages)
-        assert largest_padded_page >= primary_page, (
-            f"padded-spec per-token page ({largest_padded_page}B) < primary "
-            f"({primary_page}B); a higher-precision padded spec must not be "
-            "smaller than the quantized primary."
-        )
-        if largest_padded_page == primary_page:
-            # Pages already match per token; ``unify`` reconciles the differing
-            # block sizes by integer scaling, so no bump or padding is needed.
-            return
-
-        # Smallest block the kernel supports, and the granularity the primary
-        # block is rounded up to (never below the already-chosen block_size).
-        with set_current_vllm_config(vllm_config):
-            supported = backend_cls.get_supported_kernel_block_sizes()
-        smallest_kernel_block = min(
-            s.base if isinstance(s, MultipleOf) else s for s in supported
-        )
-        block_alignment = max(smallest_kernel_block, cache_config.block_size)
-
-        # Bytes one padded-spec page spans at its own smallest kernel block;
-        # also cover any mamba page a hybrid model already padded.
-        required_page = max(
-            largest_padded_page * smallest_kernel_block,
-            cache_config.mamba_page_size_padded or 0,
-        )
-
-        # Smallest kernel-aligned primary block whose page covers required_page.
-        primary_block_size = block_alignment * cdiv(
-            required_page, block_alignment * primary_page
-        )
-        if cache_config.block_size < primary_block_size:
-            cache_config.block_size = primary_block_size
-            logger.info(
-                "Setting attention block size to %d tokens so the quantized "
-                "primary KV page covers the higher-precision padded-spec page.",
-                primary_block_size,
-            )
-
-        # The shared page that every padded spec (and mamba) pads up to.
-        shared_page = cache_config.block_size * primary_page
-        if cache_config.kv_cache_dtype_skip_layers:
-            cache_config.skip_page_size_padded = shared_page
-        # To add the first/last-N sibling:
-        #   cache_config.sibling_page_size_padded = shared_page
-        if cache_config.mamba_page_size_padded is not None:
-            cache_config.mamba_page_size_padded = shared_page
-
-    @classmethod
-    def _align_hybrid_block_size(
-        cls,
-        vllm_config: "VllmConfig",
-        backend_cls: "type[AttentionBackend]",
-    ) -> None:
-        """For hybrid attention/mamba models, ensure that the attention page
-        size is >= the mamba page size, and pad the mamba page size to match.
-        """
-        from math import lcm
-
-        from vllm.config.vllm import set_current_vllm_config
-        from vllm.model_executor.layers.mamba.abstract import (
-            get_mamba_prefill_checkpoint_alignment,
-        )
-        from vllm.model_executor.models import ModelRegistry
-        from vllm.utils.math_utils import cdiv
-        from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
-        from vllm.v1.attention.backend import MultipleOf
-        from vllm.v1.kv_cache_interface import (
-            AttentionSpec,
-            MambaSpec,
-            MLAAttentionSpec,
-            get_kv_quant_mode,
-        )
-
-        cache_config = vllm_config.cache_config
-        model_config = vllm_config.model_config
-        parallel_config = vllm_config.parallel_config
-
-        if cache_config.cache_dtype == "auto":
-            kv_cache_dtype = model_config.dtype
-        else:
-            kv_cache_dtype = STR_DTYPE_TO_TORCH_DTYPE[cache_config.cache_dtype]
-
-        kv_quant_mode = get_kv_quant_mode(cache_config.cache_dtype)
-
-        # Compute attention page size for 1 token
-        if model_config.use_mla:
-            from vllm.v1.attention.ops.mxfp4_mla import row_bytes as mxfp4_row_bytes
-            from vllm.v1.kv_cache_interface import DS_MLA_STATE_CONTENT_BYTES
-
-            mla_spec = MLAAttentionSpec(
-                block_size=1,
-                num_kv_heads=model_config.get_num_kv_heads(parallel_config),
-                head_size=model_config.get_head_size(),
-                dtype=kv_cache_dtype,
-                cache_dtype_str=cache_config.cache_dtype,
-                kv_quant_mode=kv_quant_mode,
-                # Must match MLAAttention.get_kv_cache_config, else the mamba
-                # state no longer fits the real (smaller) MLA page.
-                # test_hybrid_block_size_matches_the_layer_page checks both.
-                state_content_bytes=(
-                    mxfp4_row_bytes(model_config.get_head_size())
-                    if cache_config.cache_dtype == "mxfp4_mla"
-                    else DS_MLA_STATE_CONTENT_BYTES.get(cache_config.cache_dtype)
-                ),
-            )
-            with set_current_vllm_config(vllm_config):
-                attn_page_size_1_token = backend_cls.customize_spec(
-                    mla_spec
-                ).page_size_bytes
-        elif (
-            cache_config.cache_dtype.startswith("turboquant_")
-            or cache_config.cache_dtype == "ultraquant_4bit"
-        ):
-            # TurboQuant and UltraQuant have packed K|V layouts; the standard
-            # AttentionSpec formula over-sizes them and trips
-            # unify_kv_cache_spec_page_size when all attention layers are
-            # packed. With mixed skip+packed the skip layers still use the
-            # standard layout — take max so mamba padding covers the largest
-            # actual page. Each dtype packs via its own backend.
-            _pack_backend: type[AttentionBackend]
-            if cache_config.cache_dtype == "ultraquant_4bit":
-                from vllm.v1.attention.backends.ultraquant_attn import (
-                    UltraQuantAttentionBackend,
-                )
-
-                _pack_backend = UltraQuantAttentionBackend
-            else:
-                from vllm.v1.attention.backends.turboquant_attn import (
-                    TurboQuantAttentionBackend,
-                )
-
-                _pack_backend = TurboQuantAttentionBackend
-
-            tq_spec = AttentionSpec(
-                block_size=1,
-                num_kv_heads=model_config.get_num_kv_heads(parallel_config),
-                head_size=model_config.get_head_size(),
-                dtype=kv_cache_dtype,
-                kv_quant_mode=kv_quant_mode,
-            )
-            tq_page = _pack_backend.customize_spec(tq_spec).page_size_bytes
-            if cache_config.kv_cache_dtype_skip_layers:
-                skip_page = AttentionSpec(
-                    block_size=1,
-                    num_kv_heads=model_config.get_num_kv_heads(parallel_config),
-                    head_size=model_config.get_head_size(),
-                    dtype=model_config.dtype,
-                ).page_size_bytes
-                # lcm, not max: skip_page is often not a multiple of
-                # tq_page, so max would leave per-layer page sizes
-                # un-unifiable downstream.
-                attn_page_size_1_token = lcm(tq_page, skip_page)
-            else:
-                attn_page_size_1_token = tq_page
-        else:
-            attn_spec = AttentionSpec(
-                block_size=1,
-                num_kv_heads=model_config.get_num_kv_heads(parallel_config),
-                head_size=model_config.get_head_size(),
-                dtype=kv_cache_dtype,
-                kv_quant_mode=kv_quant_mode,
-            )
-            # customize_spec may read the model config (e.g. Octave's rotary dim).
-            with set_current_vllm_config(vllm_config):
-                attn_page_size_1_token = backend_cls.customize_spec(
-                    attn_spec
-                ).page_size_bytes
-                # A drafter whose attention layers hold more KV per token than the
-                # target's (e.g. an EAGLE head with more KV heads) sets the common
-                # page; size the block for it too (lcm, as for the skip layers
-                # above), or every Mamba page is later padded up to the drafter's.
-                spec_config = vllm_config.speculative_config
-                if (
-                    spec_config is not None
-                    and (draft_config := spec_config.draft_model_config) is not None
-                    and not draft_config.use_mla
-                ):
-                    draft_parallel_config = (
-                        spec_config.draft_parallel_config or parallel_config
-                    )
-                    draft_spec = AttentionSpec(
-                        block_size=1,
-                        num_kv_heads=draft_config.get_num_kv_heads(
-                            draft_parallel_config
-                        ),
-                        head_size=draft_config.get_head_size(),
-                        dtype=kv_cache_dtype,
-                        kv_quant_mode=kv_quant_mode,
-                    )
-                    draft_page_size_1_token = backend_cls.customize_spec(
-                        draft_spec
-                    ).page_size_bytes
-                    if draft_page_size_1_token > attn_page_size_1_token:
-                        attn_page_size_1_token = lcm(
-                            attn_page_size_1_token, draft_page_size_1_token
-                        )
-
-        # Compute mamba page size
-        model_cls, _ = ModelRegistry.resolve_model_cls(
-            model_config.architecture,
-            model_config=model_config,
-        )
-        # Qwen4Exp has multiple Mamba state layouts with different sizes.
-        if hasattr(model_cls, "get_mamba_specs_from_config"):
-            mamba_page_size = max(
-                spec.page_size_bytes
-                for spec in model_cls.get_mamba_specs_from_config(vllm_config)
-            )
-        else:
-            mamba_page_size = MambaSpec(
-                shapes=model_cls.get_mamba_state_shape_from_config(vllm_config),
-                dtypes=model_cls.get_mamba_state_dtype_from_config(vllm_config),
-                block_size=-1,
-            ).page_size_bytes
-
-        if mamba_page_size == 0:
-            return
-
-        # Get kernel block alignment from the backend's supported sizes
-        with set_current_vllm_config(vllm_config):
-            kernel_block_alignment_size = max(
-                min(
-                    s.base if isinstance(s, MultipleOf) else s
-                    for s in backend_cls.get_supported_kernel_block_sizes()
-                ),
+            # Mamba states are cached on attention block boundaries, which
+            # internal prefill checkpoints land on.
+            cache_config.block_size = math.lcm(
                 cache_config.block_size,
+                get_mamba_prefill_checkpoint_alignment(vllm_config) or 1,
             )
-            # Also a multiple of every backend's smallest kernel block.
-            backend_block_alignment = lcm(
-                *(
-                    min(s.base if isinstance(s, MultipleOf) else s for s in sizes)
-                    for b in cls._find_non_ssm_backends(vllm_config)
-                    if (sizes := b.get_supported_kernel_block_sizes())
-                )
-            )
-            if model_config.use_mla:
-                # TRTLLM/FlashInfer MLA decode kernels require the physical
-                # number of kernel blocks to be aligned to 128 / kernel_block_size.
-                # For hybrid MLA/Mamba models, make the manager block size a
-                # multiple of 128 so split kernel blocks keep that invariant.
-                kernel_block_alignment_size = max(kernel_block_alignment_size, 128)
-        checkpoint_alignment = 1
-        if cache_config.enable_prefix_caching:
-            # Internal prefill checkpoints land on block boundaries.
-            checkpoint_alignment = (
-                get_mamba_prefill_checkpoint_alignment(vllm_config) or 1
-            )
-            kernel_block_alignment_size = lcm(
-                kernel_block_alignment_size, checkpoint_alignment
-            )
-
-        # Models that pack every layer's page into one block row (BLHNC) size
-        # the row themselves; no page is padded then.
-        packed_block_size = None
-        if hasattr(model_cls, "get_packed_hybrid_block_size"):
-            packed_block_size = model_cls.get_packed_hybrid_block_size(
-                vllm_config,
-                attn_page_size_1_token,
-                mamba_page_size,
-                lcm(backend_block_alignment, checkpoint_alignment),
-            )
-        if packed_block_size is not None:
-            attn_block_size = packed_block_size
-        else:
-            # Use minimum block size that satisfies both backend alignment and
-            # mamba page size compatibility
-            attn_block_size = kernel_block_alignment_size * cdiv(
-                mamba_page_size,
-                kernel_block_alignment_size * attn_page_size_1_token,
-            )
-            attn_block_size = backend_block_alignment * cdiv(
-                attn_block_size, backend_block_alignment
-            )
-
-        if cache_config.block_size < attn_block_size:
-            cache_config.block_size = attn_block_size
-            logger.info(
-                "Setting attention block size to %d tokens "
-                "to ensure that attention page size is >= mamba page size.",
-                attn_block_size,
-            )
-
-        if cache_config.enable_prefix_caching:
             cache_config.mamba_block_size = cache_config.block_size
-
-        if packed_block_size is not None:
-            return
-
-        # Pad mamba page size to exactly match attention page size
-        attn_page_size = cache_config.block_size * attn_page_size_1_token
-        assert attn_page_size >= mamba_page_size
-
-        if attn_page_size == mamba_page_size:
-            return
-
-        if (
-            cache_config.mamba_page_size_padded is None
-            or cache_config.mamba_page_size_padded != attn_page_size
-        ):
-            cache_config.mamba_page_size_padded = attn_page_size
-            mamba_padding_pct = (
-                100 * (attn_page_size - mamba_page_size) / mamba_page_size
-            )
-            logger.info(
-                "Padding mamba page size by %.2f%% to ensure "
-                "that mamba page size and attention page size are "
-                "exactly equal.",
-                mamba_padding_pct,
-            )
 
     @classmethod
     def verify_model_arch(cls, model_arch: str) -> None:

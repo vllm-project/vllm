@@ -256,11 +256,8 @@ def validate_remote_agent_handshake(
         worker.enable_heterogeneous_attn_post_process = True
 
     # Block lengths are checked against the specs in _tp_byte_ranges.
-    # TP workers that handhshake with same remote have same #blocks.
-    assert worker.dst_num_blocks[remote_engine_id] == nixl_agent_meta.num_blocks
     num_remote_regions = len(nixl_agent_meta.kv_caches_base_addr)
-    if nixl_agent_meta.region_num_blocks is not None:
-        assert len(nixl_agent_meta.region_num_blocks) == num_remote_regions
+    assert len(nixl_agent_meta.region_num_blocks) == num_remote_regions
     assert len(nixl_agent_meta.block_strides) == num_remote_regions
     if nixl_agent_meta.region_group_ids is not None:
         assert len(nixl_agent_meta.region_group_ids) == num_remote_regions

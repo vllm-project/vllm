@@ -157,7 +157,7 @@ def _remote_meta(
         agent_metadata=b"",
         kv_caches_base_addr=[0x10_000 * (i + 1) for i in range(len(block_lens))],
         device_id=0,
-        num_blocks=8,
+        region_num_blocks=[8] * len(block_lens),
         block_lens=block_lens,
         block_strides=block_lens,
         kv_cache_layout="LBHNC",

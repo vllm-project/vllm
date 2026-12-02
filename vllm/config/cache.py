@@ -297,14 +297,6 @@ class CacheConfig:
     kv_cache_dtype_skip_layers: list[str] = field(default_factory=list)
     """Layer patterns to skip KV cache quantization. Accepts layer indices
     (e.g., '0', '2', '4') or attention type names (e.g., 'sliding_window')."""
-    mamba_page_size_padded: int | None = None
-    """ Optional override for mamba page size; used by hybrid mamba/attention
-    models to ensure exact alignment with attention page size."""
-    skip_page_size_padded: int | None = None
-    """Optional override for the page size of layers skipped from KV cache
-    quantization (`--kv-cache-dtype-skip-layers`); set during block-size
-    alignment so unquantized skip layers pad up to the quantized primary's
-    page."""
     mamba_block_size: int | None = Field(default=None, gt=0)
     """Size of a contiguous cache block in number of tokens for mamba cache.
     Can be set only when prefix caching is enabled."""
@@ -437,8 +429,6 @@ class CacheConfig:
             # Prefix-caching implementation detail (doesn't affect compiled graph).
             "prefix_match_unit",
             "enable_mamba_shared_prefix_checkpoint",
-            "mamba_page_size_padded",
-            "skip_page_size_padded",
             "user_specified_block_size",
             "_block_size_resolved",
             "_extensible_kv_cache_resolved",
