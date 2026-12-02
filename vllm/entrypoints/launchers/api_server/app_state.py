@@ -12,7 +12,10 @@ from vllm.entrypoints.mcp.tool_server import init_tool_server
 from vllm.entrypoints.openai.models.protocol import BaseModelPath
 from vllm.entrypoints.openai.models.serving import OpenAIServingModels
 from vllm.entrypoints.serve.tokenize.serving import ServingTokenization
-from vllm.entrypoints.serve.utils.api_utils import process_lora_modules
+from vllm.entrypoints.serve.utils.api_utils import (
+    discover_lora_modules,
+    process_lora_modules,
+)
 from vllm.entrypoints.serve.utils.request_logger import RequestLogger
 from vllm.plugins.endpoint_plugins.interface import init_endpoint_plugins_state
 from vllm.renderers.chat_utils import load_chat_template
@@ -72,13 +75,15 @@ async def init_app_state(
         await init_tool_server(args) if "generate" in supported_tasks else None
     )
 
+    lora_config = vllm_config.lora_config
+    lora_modules = args.lora_modules
+    if lora_modules is None and lora_config is not None:
+        model_config = vllm_config.model_config
+        lora_modules = discover_lora_modules(model_config.model, model_config.revision)
+
     # Merge default_mm_loras into the static lora_modules
-    default_mm_loras = (
-        vllm_config.lora_config.default_mm_loras
-        if vllm_config.lora_config is not None
-        else {}
-    )
-    lora_modules = process_lora_modules(args.lora_modules, default_mm_loras)
+    default_mm_loras = lora_config.default_mm_loras if lora_config is not None else {}
+    lora_modules = process_lora_modules(lora_modules, default_mm_loras)
 
     state.openai_serving_models = OpenAIServingModels(
         engine_client=engine_client,

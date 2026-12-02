@@ -5,6 +5,7 @@ import asyncio
 import json
 import shutil
 from contextlib import suppress
+from pathlib import Path
 
 import openai  # use the official client for correctness check
 import pytest
@@ -65,6 +66,24 @@ def server_with_lora_modules_json(request, qwen3_lora_files):
 
     with RemoteOpenAIServer(MODEL_NAME, args, env_dict=envs) as remote_server:
         yield remote_server
+
+
+def test_discovered_lora_modules(tmp_path, qwen3_lora_files, qwen3_meowing_lora_files):
+    """`--enable-lora` alone serves the adapter folders of the model repo."""
+    from vllm.transformers_utils.repo_utils import hf_api
+
+    for file in Path(hf_api().snapshot_download(MODEL_NAME)).iterdir():
+        (tmp_path / file.name).symlink_to(file.resolve())
+    shutil.copytree(qwen3_lora_files, tmp_path / "adapters" / "alice")
+    shutil.copytree(qwen3_meowing_lora_files, tmp_path / "adapters" / "meow")
+
+    args = ["--max-model-len", "2048", "--enforce-eager"]
+    args += ["--enable-lora", "--max-lora-rank", "64"]
+    with RemoteOpenAIServer(str(tmp_path), args) as remote_server:
+        models = remote_server.get_client().models.list().data
+
+    assert [model.id for model in models[1:]] == ["alice", "meow"]
+    assert all(model.parent == str(tmp_path) for model in models[1:])
 
 
 @pytest_asyncio.fixture

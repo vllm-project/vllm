@@ -83,7 +83,8 @@ class BaseFrontendArgs:
     """LoRA modules configurations in either 'name=path' format or JSON format
     or JSON list format. Example (old format): `'name=path'` Example (new
     format): `{\"name\": \"name\", \"path\": \"lora_path\",
-    \"base_model_name\": \"id\"}`"""
+    \"base_model_name\": \"id\"}`. If omitted while LoRA is enabled, each
+    adapter folder in the model's repository is served under its folder name."""
     chat_template: str | None = None
     """The file path to the chat template, or the template in single-line form
     for the specified model."""

@@ -77,15 +77,11 @@ You can compute pairwise similarity scores to build a similarity matrix using th
     `jinaai/jina-embeddings-v5-text-small` and `jinaai/jina-embeddings-v5-text-nano` ship four
     task-specific LoRA adapters (`retrieval`, `text-matching`, `classification`, `clustering`).
     Either serve a pre-merged per-task repo, such as `jinaai/jina-embeddings-v5-text-small-retrieval`,
-    or serve the base repo with all four adapters and pick the task per request with the `model` field:
+    or serve the base repo, whose adapters are found automatically, and pick the task per request with the
+    `model` field:
 
     ```bash
-    hf download jinaai/jina-embeddings-v5-text-small --local-dir jina-v5-small
-    vllm serve jina-v5-small --enable-lora --max-lora-rank 32 \
-      --lora-modules retrieval=jina-v5-small/adapters/retrieval \
-                     text-matching=jina-v5-small/adapters/text-matching \
-                     classification=jina-v5-small/adapters/classification \
-                     clustering=jina-v5-small/adapters/clustering
+    vllm serve jinaai/jina-embeddings-v5-text-small --enable-lora --max-lora-rank 32
     ```
 
     For `-nano`, also pass `--pooler-config '{"seq_pooling_type": "LAST"}'`.
@@ -93,7 +89,7 @@ You can compute pairwise similarity scores to build a similarity matrix using th
     or `EuroBertModel` (`-nano`) in `architectures`. Until
     [jina-embeddings-v5-text-small#23](https://huggingface.co/jinaai/jina-embeddings-v5-text-small/discussions/23) and
     [jina-embeddings-v5-text-nano#14](https://huggingface.co/jinaai/jina-embeddings-v5-text-nano/discussions/14)
-    are merged, download the base repos from those PRs with `--revision refs/pr/23` (`-small`)
+    are merged, serve the base repos from those PRs with `--revision refs/pr/23` (`-small`)
     or `--revision refs/pr/14` (`-nano`).
 
 ### Multimodal Models

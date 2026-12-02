@@ -5,6 +5,7 @@ import asyncio
 import functools
 from collections.abc import Sequence
 from http import HTTPStatus
+from pathlib import Path
 from typing import Any
 
 import orjson
@@ -19,6 +20,7 @@ from vllm.entrypoints.openai.models.protocol import LoRAModulePath
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
+from vllm.transformers_utils.repo_utils import get_subfolder_path, list_repo_files
 
 logger = init_logger(__name__)
 
@@ -283,6 +285,16 @@ def should_include_usage(
     else:
         include_usage, include_continuous_usage = False, False
     return include_usage, include_continuous_usage
+
+
+def discover_lora_modules(model: str, revision: str | None) -> list[LoRAModulePath]:
+    """Find the adapter folders of a model repo, each served under its folder name."""
+    files = map(Path, list_repo_files(model, revision=revision))
+    configs = (f for f in files if f.name == "adapter_config.json")
+    # An adapter at the repo root has no folder name to be served under
+    folders = sorted(f.parent for f in configs if f.parent.name)
+    paths = (get_subfolder_path(model, f.as_posix(), revision) for f in folders)
+    return [LoRAModulePath(f.name, path) for f, path in zip(folders, paths)]
 
 
 def process_lora_modules(
