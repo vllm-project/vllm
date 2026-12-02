@@ -646,6 +646,7 @@ def test_unquantized_flashinfer_trtllm_weights_can_be_reprocessed(
 
 def _check_flashinfer_ipc_weights(entries, expected, device_index):
     from vllm.model_executor.model_loader.utils import _register_processed_tensors
+    from vllm.model_executor.model_loader.weight_cache.ipc_loader import IpcModelLoader
     from vllm.model_executor.model_loader.weight_cache.protocol import (
         WeightCacheState,
     )
@@ -656,12 +657,11 @@ def _check_flashinfer_ipc_weights(entries, expected, device_index):
         method, layer = _make_unquantized_flashinfer_test_layer(
             monkeypatch, 192, is_gated=True, device="meta"
         )
-        state = WeightCacheState(entries, {}, {})
-        tensors = {
-            name: entry.rebuild(device_index) for name, entry in state.entries.items()
-        }
-        kinds = {name: entry.kind for name, entry in state.entries.items()}
-        _register_processed_tensors(layer, tensors, kinds, {})
+        loader = object.__new__(IpcModelLoader)
+        storages, manifest = entries
+        records = [entry.rebuild(device_index) for entry in storages]
+        tensors = loader._rebuild_storages(WeightCacheState(manifest, records, {}, {}))
+        _register_processed_tensors(layer, tensors, manifest, {})
         pointers = (layer.w13_weight.data_ptr(), layer.w2_weight.data_ptr())
 
         # Like ipc_cache: a fresh method, only tensor metadata, no _setup_kernel.
@@ -690,7 +690,12 @@ def test_unquantized_flashinfer_trtllm_cached_weights_need_no_method_state(
     from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
         convert_moe_weights_to_flashinfer_trtllm_block_layout,
     )
-    from vllm.model_executor.model_loader.weight_cache.protocol import TensorEntry
+    from vllm.model_executor.model_loader.weight_cache.ipc_backends.torch_ipc import (
+        TensorEntry,
+    )
+    from vllm.model_executor.model_loader.weight_cache.weight_seed.utils import (
+        build_manifest,
+    )
 
     method, layer = _make_unquantized_flashinfer_test_layer(
         monkeypatch, 192, is_gated=True, device="meta"
@@ -701,10 +706,18 @@ def test_unquantized_flashinfer_trtllm_cached_weights_need_no_method_state(
         torch.randn_like(layer.w2_weight, device="cuda"),
     )
     expected = [weight.cpu() for weight in packed]
-    entries = {}
+    tensors = {}
     for name, weight in zip(("w13_weight", "w2_weight"), packed):
-        cached = weight.view_as(getattr(layer, name)) if cache_ndim == 3 else weight
-        entries[name] = TensorEntry.from_tensor(cached, kind="param")
+        tensors[name] = (
+            weight.view_as(getattr(layer, name)) if cache_ndim == 3 else weight
+        )
+    manifest, source_storages = build_manifest(
+        tensors, {name: "param" for name in tensors}
+    )
+    entries = (
+        [TensorEntry.from_storage(storage) for storage in source_storages],
+        manifest,
+    )
     consumer = multiprocessing.get_context("spawn").Process(
         target=_check_flashinfer_ipc_weights,
         args=(
@@ -835,7 +848,7 @@ def test_trtllm_fp8_block_moe_deferred_finalize(
                 e, n, k, quant_dtype=torch.float8_e4m3fn, block_shape=block_shape
             )
         w1, w2, w1_scale, w2_scale = convert_to_fp8_moe_kernel_format(
-            Fp8MoeBackend.FLASHINFER_TRTLLM,
+            TrtLlmFp8ExpertsMonolithic,
             SimpleNamespace(
                 weight_block_size=block_shape,
                 moe_config=SimpleNamespace(
@@ -971,7 +984,7 @@ def test_trtllm_fp8_moe_padding_robust(block_shape: list[int], workspace_init):
                 e, n, k, quant_dtype=torch.float8_e4m3fn, block_shape=block_shape
             )
         w1, w2, w1_scale, w2_scale = convert_to_fp8_moe_kernel_format(
-            Fp8MoeBackend.FLASHINFER_TRTLLM,
+            TrtLlmFp8ExpertsMonolithic,
             SimpleNamespace(
                 weight_block_size=block_shape,
                 moe_config=SimpleNamespace(
@@ -1096,7 +1109,7 @@ def test_trtllm_mxfp8_minimax2_routing_applies_routed_scale(m: int, workspace_in
     set_random_seed(7)
     with set_current_vllm_config(vllm_config):
         w1, w2, w1_scale, w2_scale = convert_to_fp8_moe_kernel_format(
-            Fp8MoeBackend.FLASHINFER_TRTLLM,
+            TrtLlmFp8ExpertsMonolithic,
             SimpleNamespace(
                 weight_block_size=block_shape,
                 moe_config=SimpleNamespace(
@@ -1211,7 +1224,7 @@ def test_trtllm_fp8_monolithic_routed_skips_padding(
             )
             weights = (w1, w2, w1_scale, w2_scale)
         w1, w2, w1_scale, w2_scale = convert_to_fp8_moe_kernel_format(
-            Fp8MoeBackend.FLASHINFER_TRTLLM,
+            TrtLlmFp8ExpertsMonolithic,
             SimpleNamespace(
                 weight_block_size=block_shape,
                 moe_config=SimpleNamespace(
@@ -1383,7 +1396,7 @@ def test_trtllm_mxfp8_moe_pads_intermediate(
             activation=activation,
         )
         w1, w2, w1_scale, w2_scale = convert_to_fp8_moe_kernel_format(
-            Fp8MoeBackend.FLASHINFER_TRTLLM,
+            TrtLlmFp8ExpertsMonolithic,
             layer,
             w1,
             w2,
