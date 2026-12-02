@@ -320,8 +320,6 @@ fn non_text_parts_are_rejected_by_type() {
 fn invalid_messages_are_request_errors() {
     let renderer = ErgoChatRenderer::new(tokenizer(), HashMap::new()).unwrap();
     let cases = [
-        ChatMessage::assistant_blocks(vec![tool_call("a", "f", "[1]")]),
-        ChatMessage::assistant_blocks(vec![tool_call("a", "f", "{")]),
         ChatMessage::user(vec![ChatContentPart::image_url(
             "https://example.com/a.png",
         )]),
@@ -331,11 +329,21 @@ fn invalid_messages_are_request_errors() {
         let error = renderer.render(&request(vec![message.clone()])).unwrap_err();
         assert!(error.kind().is_invalid_request(), "{message:?}: {error}");
     }
-    // An empty arguments string is an empty object, like an absent one.
-    let request = request(vec![ChatMessage::assistant_blocks(vec![tool_call(
-        "a", "f", " ",
-    )])]);
-    assert!(render_text(&request).contains(r#"<ctrl3>{"name":"f","arguments":{}}<ctrl4>"#));
+}
+
+/// Replayed tool-call arguments that are empty, not an object, or not JSON
+/// render as an empty object instead of failing the conversation.
+#[test]
+fn replayed_non_object_tool_arguments_render_as_empty_object() {
+    for arguments in [" ", "[1]", "{"] {
+        let request = request(vec![ChatMessage::assistant_blocks(vec![tool_call(
+            "a", "f", arguments,
+        )])]);
+        assert!(
+            render_text(&request).contains(r#"<ctrl3>{"name":"f","arguments":{}}<ctrl4>"#),
+            "{arguments:?}"
+        );
+    }
 }
 
 #[test]

@@ -18,7 +18,7 @@ use thiserror_ext::AsReport as _;
 use vllm_text::Prompt;
 use vllm_text::tokenizer::{DynTokenizer, Tokenizer};
 
-use super::{ChatRenderer, RenderedPrompt};
+use super::{ChatRenderer, RenderedPrompt, tool_call_arguments_or_empty};
 use crate::error::{Error, Result, bail_chat_template_render, chat_template_render};
 use crate::reasoning::ReasoningControl;
 use crate::request::{ChatContent, ChatContentPart, ChatMessage, ChatRequest, ChatTool};
@@ -317,21 +317,8 @@ fn tool_definition(tool: &ChatTool) -> Result<Value> {
 }
 
 /// The compact JSON payload of a tool call in the history.
-///
-/// Unlike most renderers (see `tool_call_arguments_or_empty`), arguments that
-/// are not a JSON object are rejected, as the reference encoder does.
 fn tool_call_payload(call: &AssistantToolCall) -> Result<String> {
-    let arguments = if call.arguments.trim().is_empty() {
-        Map::new()
-    } else {
-        match serde_json::from_str(&call.arguments) {
-            Ok(Value::Object(arguments)) => arguments,
-            Ok(_) => bail_chat_template_render!("Ergo tool-call arguments must be a JSON object"),
-            Err(error) => {
-                bail_chat_template_render!("Invalid Ergo chat request: {}", error.as_report())
-            }
-        }
-    };
+    let arguments = tool_call_arguments_or_empty(&call.arguments);
     serde_json::to_string(&json!({"name": call.name, "arguments": arguments}))
         .map_err(|error| chat_template_render!("{}", error.as_report()))
 }
