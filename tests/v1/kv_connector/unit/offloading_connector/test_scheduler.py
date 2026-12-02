@@ -2695,7 +2695,8 @@ def test_only_the_offer_of_a_finished_request_is_final(
     runner.run(decoded_tokens=[0, 0, 0, EOS_TOKEN_ID], expected_stored=(0, 1))
 
     finals = [
-        call.kwargs["final"] for call in runner.manager.prepare_store.call_args_list
+        call.kwargs.get("final", False)
+        for call in runner.manager.prepare_store.call_args_list
     ]
     assert finals[-1] is True
     assert not any(finals[:-1])
@@ -7704,6 +7705,47 @@ class TestMambaHybridOffloadServing:
 
     def test_stored_mamba_checkpoint_is_reusable(self):
         assert self._roundtrip_served_tokens(self._make_scheduler()) == 16
+
+    def test_finished_request_is_offered_before_running_ones(self):
+        """A finished request's blocks are freed right after its one offer, so
+        it claims capacity ahead of a running request and only it is final."""
+        scheduler = self._make_scheduler()
+        offers: list[tuple[str, bool]] = []
+
+        def prepare_store(keys, ctx, trigger, final=False):
+            offers.append((ctx.req_id, final))
+            return generate_store_output(list(keys))
+
+        _as_mock(scheduler.manager.prepare_store).side_effect = prepare_store
+        n_full = self.PROMPT_TOKENS // self.BLOCK
+        for req_id, finished in (("B", False), ("A", True)):
+            request = MagicMock()
+            request.request_id = req_id
+            request.kv_transfer_params = None
+            request.num_prompt_tokens = self.PROMPT_TOKENS
+            request.num_tokens = self.PROMPT_TOKENS
+            request.num_computed_tokens = self.PROMPT_TOKENS
+            request.block_hashes = [
+                BlockHash(f"{req_id}{i}".encode()) for i in range(n_full)
+            ]
+            request.all_token_ids = list(range(self.PROMPT_TOKENS))
+            request.lora_request = None
+            request.is_finished.return_value = finished
+            request.status = None
+            scheduler.on_new_request(request)
+            status = scheduler._req_status[req_id]
+            status.num_locally_computed_tokens = 0
+            status.update_offload_keys()
+            status.group_states[0].block_ids[:] = list(range(1, n_full + 1))
+            status.group_states[1].block_ids[:] = list(range(101, 103))
+
+        out = SimpleNamespace(
+            num_scheduled_tokens={"B": self.PROMPT_TOKENS},
+            finished_req_ids={"A"},
+            kv_connector_block_state=None,
+        )
+        _store_jobs(scheduler, out)
+        assert offers == [("A", True), ("B", False)]
 
 
 def _make_real_dcp_offload_scheduler(cache_hit_alignment=4, hash_size=4):

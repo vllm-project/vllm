@@ -192,8 +192,11 @@ class _StoreJobSink:
         *,
         final: bool = False,
     ) -> PrepareStoreOutput | None:
+        # Only a final offer passes `final`, so a manager that does not take it
+        # still serves running requests.
+        extra = {"final": True} if final else {}
         output = self._scheduler.manager.prepare_store(
-            keys, req_context, trigger=self._trigger, final=final
+            keys, req_context, trigger=self._trigger, **extra
         )
         if output is None:
             self.record_allocation_failure()

@@ -441,7 +441,7 @@ class OffloadingManager(ABC):
             req_context: per-request context (e.g. kv_transfer_params).
             trigger: why the connector asks for the store.
             final: the request ends after this step, so keys that are not
-                stored (keys_to_retry) are lost.
+                stored (keys_to_retry) are lost. Passed only when True.
 
         Returns:
             A PrepareStoreOutput indicating which blocks need storing,

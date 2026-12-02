@@ -18,7 +18,9 @@ Configuration via kv_connector_extra_config:
   - store_admission_policy: (optional) Bounds how much of the primary tier a
     store may take: "bounded", or the class name of an out-of-tree
     StoreAdmissionPolicy paired with store_admission_policy_module_path.
-    Stores that it holds back are retried on later steps. "bounded" takes
+    Stores that it holds back are retried on later steps. A request's final
+    offer ignores the limits and takes what the primary tier can allocate, in
+    whole aligned units. "bounded" takes
     store_batch_chunks (required), store_max_inflight_chunks (512),
     store_read_reserve_chunks (128) and store_max_request_chunks (none).
   - store_admission_policy_module_path: (optional) Python import path of that
