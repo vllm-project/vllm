@@ -9299,6 +9299,86 @@ async fn inference_abort_requests_aborts_a_chat_by_its_body_request_id() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
+async fn inference_abort_requests_ends_a_zero_token_chat_completion_with_abort() {
+    let (added_tx, added_rx) = tokio::sync::oneshot::channel::<()>();
+    let (app, engine_task) = test_admin_app_with_engine_script(move |dealer, _push| {
+        boxed_test_future(async move {
+            let add = recv_engine_message(dealer).await;
+            let request = decode_add_request(&add);
+            assert_eq!(
+                request.external_req_id.as_deref(),
+                Some("chatprefill-client-1")
+            );
+            added_tx.send(()).expect("signal add");
+            let abort = recv_engine_message(dealer).await;
+            assert!(matches!(
+                EngineCoreRequestType::from_frame(&abort[0]),
+                Some(EngineCoreRequestType::Abort)
+            ));
+        })
+    })
+    .await;
+
+    let prefill_app = app.clone();
+    let prefill = tokio::spawn(async move {
+        let response = prefill_app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "request_id": "client-1",
+                            "model": "Qwen/Qwen1.5-0.5B-Chat",
+                            "messages": [{"role": "user", "content": "hello"}],
+                            "max_completion_tokens": 0
+                        })
+                        .to_string(),
+                    ))
+                    .expect("build request"),
+            )
+            .await
+            .expect("call app");
+        let status = response.status();
+        let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+        (
+            status,
+            serde_json::from_slice::<serde_json::Value>(&body).expect("json body"),
+        )
+    });
+    tokio::time::timeout(Duration::from_secs(5), added_rx)
+        .await
+        .expect("add timeout")
+        .expect("request added");
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/inference/v1/abort_requests")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "request_ids": "chatprefill-client-1" }).to_string(),
+                ))
+                .expect("build request"),
+        )
+        .await
+        .expect("call app");
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let (status, json) = tokio::time::timeout(Duration::from_secs(5), prefill)
+        .await
+        .expect("prefill end timeout")
+        .expect("prefill task");
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json["choices"][0]["finish_reason"], "abort");
+    engine_task.abort_and_join().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
 async fn abort_requests_route_returns_ok_for_well_formed_body() {
     let (app, engine_task) =
         test_admin_app_with_engine_script(|_dealer, _push| boxed_test_future(async move {})).await;

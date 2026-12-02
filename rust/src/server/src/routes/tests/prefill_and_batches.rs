@@ -338,6 +338,30 @@ async fn zero_token_chat_completion_fails_when_the_engine_generates() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
+async fn zero_token_chat_completion_answers_an_abort_with_its_finish_reason() {
+    let (mut app, engine_task, _requests) = test_app_answering(1, |request| {
+        finished_output(request, Vec::new(), EngineCoreFinishReason::Abort, 0)
+    })
+    .await;
+    let (status, json) = post_json(
+        &mut app,
+        "/v1/chat/completions",
+        json!({
+            "model": "model",
+            "messages": [{"role": "user", "content": "hello"}],
+            "max_completion_tokens": 0,
+        }),
+    )
+    .await;
+    engine_task.await.expect("mock engine task");
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json["choices"][0]["finish_reason"], "abort");
+    assert_eq!(json["choices"][0]["message"]["content"], "");
+    assert_eq!(json["usage"]["completion_tokens"], 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
 async fn zero_token_chat_completion_rejects_output_features() {
     let mut app = test_app().await;
     for (extra, message) in [

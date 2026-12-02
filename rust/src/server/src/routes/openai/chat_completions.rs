@@ -199,7 +199,8 @@ async fn respond_chat_completions(
 
 /// Cache the prompt of a zero-token chat completion and answer with an empty
 /// assistant message, like the Mallow Python frontend's
-/// `_create_chat_prefill`.
+/// `_create_chat_prefill`. A prefill aborted before it completes answers the
+/// same way with `finish_reason: "abort"`, like an aborted chat completion.
 async fn chat_prefill(
     state: &AppState,
     prepared: convert::PreparedRequest,
@@ -222,10 +223,11 @@ async fn chat_prefill(
     let collected = stream.collect_output().await.map_err(|error| {
         server_error!("chat prefill stream failed: {}", error.to_report_string())
     })?;
-    if !collected.token_ids.is_empty() || !matches!(collected.finish_reason, FinishReason::Stop(_))
-    {
-        bail_server_error!("The engine did not complete a zero-output prefill.");
-    }
+    let finish_reason = match collected.finish_reason {
+        FinishReason::Stop(_) if collected.token_ids.is_empty() => "length",
+        FinishReason::Abort if collected.token_ids.is_empty() => "abort",
+        _ => bail_server_error!("The engine did not complete a zero-output prefill."),
+    };
     // Like Python, a prefill always reports its prompt-token details.
     let usage = Usage::from_token_usage(collected.usage, true, None);
     // Unlike Python, which reports no metrics for a prefill.
@@ -238,6 +240,7 @@ async fn chat_prefill(
         info!(
             model = %response_model,
             prompt_tokens = usage.prompt_tokens,
+            finish_reason,
             "chat prefill finished"
         );
     }
@@ -259,7 +262,7 @@ async fn chat_prefill(
                 reasoning: None,
             },
             logprobs: None,
-            finish_reason: Some("length".to_string()),
+            finish_reason: Some(finish_reason.to_string()),
             stop_reason: None,
             token_ids: options.return_token_ids.then(Vec::new),
             routed_experts: None,
