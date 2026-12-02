@@ -51,6 +51,7 @@ steps:
       - vllm/model_executor/layers/fused_moe/unquantized_fused_moe_method.py
       - tests/rocm/test_moe_weight_replay.py
       - tests/rocm/test_moe_padding.py
+      - tests/rocm/test_aiter_untuned_shapes.py
       - requirements/test/quantization_deps_rocm.txt
       commands:
       # torchao is installed off the default path (see docker/Dockerfile.rocm).
@@ -58,6 +59,7 @@ steps:
       - VLLM_TEST_FORCE_LOAD_FORMAT=auto pytest -v -s quantization/ --ignore quantization/test_blackwell_moe.py --ignore quantization/test_rocm_moe.py
       - pytest -v -s rocm/test_moe_weight_replay.py
       - VLLM_ROCM_USE_AITER=1 VLLM_ROCM_USE_AITER_MOE=1 pytest -v -s rocm/test_moe_padding.py
+      - pytest -v -s rocm/test_aiter_untuned_shapes.py
 
 - label: ":nvidia: (H200 MIG 35GB) Quantized Fusions"
   device: h200_35gb

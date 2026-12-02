@@ -8,6 +8,7 @@ import torch
 
 from tests.utils import ensure_current_vllm_config, multi_gpu_test
 from vllm import _custom_ops as ops
+from vllm import envs
 from vllm.distributed import (
     init_distributed_environment,
     initialize_model_parallel,
@@ -267,6 +268,77 @@ DEVICE_TYPE = current_platform.device_type
 DTYPES = [torch.float16, torch.bfloat16]
 DEVICES = [f"{DEVICE_TYPE}:{0}"]
 SEED = [42]
+
+
+@pytest.mark.parametrize(
+    "naive,top_k_num,max_lora_rank", [(False, 2, 16), (True, 1, 8)]
+)
+@pytest.mark.parametrize("mul_routed_weight", [False, True])
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("device", DEVICES)
+def test_fused_moe_lora_batch_invariant_residual(
+    monkeypatch, naive, top_k_num, max_lora_rank, mul_routed_weight, dtype, device
+):
+    """Appending a token must not change existing rows across the fused threshold."""
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+    torch.set_default_device(device)
+    set_random_seed(0)
+
+    num_tokens = FUSED_MOE_LORA_TWO_KERNEL_MAX_TOKENS + 1
+    num_experts, max_loras, N, K = 4, 2, 256, 512
+    num_slices = 1 if mul_routed_weight else 2
+    input_rows_per_token = top_k_num if mul_routed_weight else 1
+    token_ids = torch.arange(num_tokens, dtype=torch.int32)
+    topk_ids = torch.stack(
+        [(token_ids + i) % num_experts for i in range(top_k_num)], dim=1
+    )
+    topk_weights = torch.full((num_tokens, top_k_num), 1 / top_k_num)
+    token_lora_mapping = token_ids % max_loras
+    lora_ids = torch.tensor([0, 1, -1], dtype=torch.int32)
+    lora_a = [
+        torch.randn((max_loras, num_experts, max_lora_rank, K), dtype=dtype) * 0.1
+        for _ in range(num_slices)
+    ]
+    lora_b = [
+        torch.randn(
+            (max_loras, num_experts, N // num_slices, max_lora_rank), dtype=dtype
+        )
+        * 0.1
+        for _ in range(num_slices)
+    ]
+    hidden_states = (
+        torch.randn((num_tokens * input_rows_per_token, K), dtype=dtype) * 0.1
+    )
+    residual = torch.randn((num_tokens, top_k_num, N), dtype=dtype) * 0.1
+
+    outputs = []
+    for batch in (num_tokens - 1, num_tokens):
+        output = residual[:batch].clone()
+        args = (
+            topk_ids[:batch],
+            topk_weights[:batch],
+            token_lora_mapping[:batch],
+            max_lora_rank,
+            top_k_num,
+            lora_ids,
+            lora_a,
+            lora_b,
+            hidden_states[: batch * input_rows_per_token],
+            output,
+            max_loras,
+        )
+        if naive:
+            use_fused_moe_lora_kernel_naive(
+                *args, 64, mul_routed_weight=mul_routed_weight
+            )
+        else:
+            use_fused_moe_lora_kernel(
+                *args, num_experts, 64, mul_routed_weight=mul_routed_weight
+            )
+        outputs.append(output)
+
+    torch.testing.assert_close(outputs[0], outputs[1][:-1], atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("num_tokens", [100])

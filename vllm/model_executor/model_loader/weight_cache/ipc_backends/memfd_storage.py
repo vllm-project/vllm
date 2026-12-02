@@ -5,10 +5,13 @@
 from __future__ import annotations
 
 import ctypes
+import fcntl
 import mmap
 import os
 import weakref
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from typing import Any
 
 import torch
 
@@ -53,6 +56,31 @@ class MemfdStorageEntry:
         finalizer.atexit = False  # type: ignore[misc]
         tensor = torch.frombuffer(buffer, dtype=torch.uint8)
         return StorageRecord(owner=tensor, storage=tensor.untyped_storage())
+
+
+def collect_shared_host_entries(
+    tensors: Mapping[str, torch.Tensor],
+    manifest: Mapping[str, Any],
+    storages: Sequence[torch.UntypedStorage],
+) -> dict[int, MemfdStorageEntry]:
+    """Adopt backing FDs for shared host tensors carrying `shared_host_file`."""
+    entries: dict[int, MemfdStorageEntry] = {}
+    try:
+        for name, tensor in tensors.items():
+            if (backing := getattr(tensor, "shared_host_file", None)) is None:
+                continue
+            index = manifest["tensors"][name]["storage"]
+            if index in entries:
+                continue
+            shared_fd = SharedFileDescriptor(
+                fcntl.fcntl(backing.fileno(), fcntl.F_DUPFD_CLOEXEC, 0)
+            )
+            entries[index] = MemfdStorageEntry(shared_fd, storages[index].nbytes())
+    except BaseException:
+        for entry in entries.values():
+            entry.fd.close()
+        raise
+    return entries
 
 
 def materialize_pinned_cpu_storages(

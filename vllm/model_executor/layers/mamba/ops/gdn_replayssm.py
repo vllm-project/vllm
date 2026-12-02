@@ -63,6 +63,8 @@ def _gdn_replayssm_verify_kernel(
     cu_seqlens,
     out,
     stride_slot_indices,
+    stride_ring_start,
+    stride_num_committed,
     stride_qkv_row,
     stride_b_row,
     stride_a_row,
@@ -116,8 +118,10 @@ def _gdn_replayssm_verify_kernel(
         )
         return
 
-    start = tl.load(ring_start + slot)
-    committed = tl.load(num_committed + slot)
+    # The trackers are page-strided views (the in-page ring trackers); `slot`
+    # is int64, so the offsets are too.
+    start = tl.load(ring_start + slot * stride_ring_start)
+    committed = tl.load(num_committed + slot * stride_num_committed)
     flush = (committed + n_tok) > LOGICAL_WINDOW
     is_hist = o_hist < committed
     hist_rows = ((start + o_hist) % R).to(tl.int64)
@@ -313,9 +317,10 @@ def gdn_replayssm_verify(
             fp32 for an fp32 state.
         k_cache: `[slots, H, R, K]` normalized keys, same dtype as `d_cache`.
         g_cache: `[slots, HV, R]` fp32 cumulative log-decay.
-        ring_start: `[slots]` int32 oldest live ring row (read only).
+        ring_start: `[slots]` int32 oldest live ring row (read only); may be a
+            strided view (the in-page ring trackers).
         num_committed: `[slots]` int32 accepted rows since the checkpoint
-            (read only).
+            (read only); may be a strided view like `ring_start`.
         slot_indices: `[N]` live state slot of each row (`NULL_BLOCK_ID` skips).
         cu_seqlens: `[N + 1]` token offsets of the rows.
         out: `[tokens, HV, V]` core output before the gated RMSNorm.
@@ -341,6 +346,7 @@ def gdn_replayssm_verify(
     assert k_cache.shape[1:] == (H, R, K) and k_cache.stride()[1:] == (R * K, K, 1)
     assert g_cache.shape[1:] == (HV, R) and g_cache.stride()[1:] == (R, 1)
     assert d_cache.dtype == k_cache.dtype and g_cache.dtype == torch.float32
+    assert ring_start.dim() == 1 and num_committed.dim() == 1
 
     # Value-tile width measured on H200 with Qwen3.5/3.6 heads. Wider tiles win
     # once the grid fills the GPU; fp32 states keep lo tiles and fp32 rings in
@@ -372,6 +378,8 @@ def gdn_replayssm_verify(
         cu_seqlens,
         out,
         slot_indices.stride(0),
+        ring_start.stride(0),
+        num_committed.stride(0),
         mixed_qkv.stride(0),
         b.stride(0),
         a.stride(0),
