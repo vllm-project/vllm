@@ -34,6 +34,8 @@ from .ops.norm import residual_norm
 
 
 class ErgoDecoderLayer(nn.Module):
+    moe_cls = ErgoMoE
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -61,7 +63,7 @@ class ErgoDecoderLayer(nn.Module):
         if not config.num_experts:
             raise NotImplementedError("Dense Ergo models are not supported yet")
         if config.is_moe_layer(layer_id):
-            self.feed_forward = ErgoMoE(
+            self.feed_forward = self.moe_cls(
                 vllm_config,
                 config,
                 prefix=f"{prefix}.feed_forward",
@@ -113,6 +115,8 @@ class ErgoDecoderLayer(nn.Module):
 
 
 class ErgoModel(nn.Module, EagleModelMixin):
+    decoder_layer_cls = ErgoDecoderLayer
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
         config: ErgoConfig = vllm_config.model_config.hf_config
@@ -127,7 +131,7 @@ class ErgoModel(nn.Module, EagleModelMixin):
             prefix=f"{prefix}.embed_tokens",
         )
         self.layers = nn.ModuleList(
-            ErgoDecoderLayer(
+            self.decoder_layer_cls(
                 vllm_config,
                 layer_id,
                 prefix=f"{prefix}.layers.{layer_id}",
@@ -171,6 +175,8 @@ class ErgoModel(nn.Module, EagleModelMixin):
 
 
 class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
+    model_cls = ErgoModel
+
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_prefix={
             "tok_embeddings.": "model.embed_tokens.",
@@ -192,7 +198,7 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
         super().__init__()
         config: ErgoConfig = vllm_config.model_config.hf_config
         self.config = config
-        self.model = ErgoModel(vllm_config=vllm_config, prefix=f"{prefix}model")
+        self.model = self.model_cls(vllm_config=vllm_config, prefix=f"{prefix}model")
         self.lm_head = ParallelLMHead(
             config.vocab_size,
             config.hidden_size,
