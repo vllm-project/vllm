@@ -298,7 +298,7 @@ class PassConfig:
 
     # AMD Zen CPU (zentorch) specific fusions
     fuse_zentorch_gated_act: bool = RuntimeDefault()
-    """Fuse a zentorch gate/up linear with SiluAndMul into
+    """Fuse a zentorch gate/up linear with SiluAndMul or GeluAndMul into
     zentorch_linear_gated_act. Auto-enabled at O1+ on Zen CPUs whose zentorch
     provides the op."""
 

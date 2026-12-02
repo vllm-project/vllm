@@ -17,7 +17,7 @@ from vllm.config import (
     set_current_vllm_config,
 )
 from vllm.model_executor.kernels.linear.zentorch_utils import has_zentorch_op
-from vllm.model_executor.layers.activation import SiluAndMul
+from vllm.model_executor.layers.activation import GeluAndMul, SiluAndMul
 from vllm.model_executor.layers.utils import dispatch_cpu_unquantized_gemm
 from vllm.platforms import current_platform
 
@@ -28,6 +28,17 @@ pytestmark = pytest.mark.skipif(
 )
 
 HIDDEN, INTER = 256, 128
+# activation -> (vLLM activation module, its kwargs, its custom op name)
+ACTIVATIONS = {
+    "silu": (SiluAndMul, {}, "silu_and_mul"),
+    "gelu": (GeluAndMul, {"approximate": "none"}, "gelu_and_mul"),
+    "gelu_tanh": (GeluAndMul, {"approximate": "tanh"}, "gelu_and_mul"),
+}
+
+
+def _act(activation: str) -> torch.nn.Module:
+    cls, kwargs, _ = ACTIVATIONS[activation]
+    return cls(**kwargs)
 
 
 @pytest.fixture(autouse=True)
@@ -40,12 +51,12 @@ def _clear_zendnn_weight_cache():
     yield
 
 
-class GateUpSiluMulModel(torch.nn.Module):
+class GateUpActModel(torch.nn.Module):
     """bf16 gate/up projection through vLLM's zentorch CPU linear."""
 
     gate_up_op = torch.ops.zentorch.zentorch_linear_unary.default
 
-    def __init__(self) -> None:
+    def __init__(self, activation: str) -> None:
         super().__init__()
         self.gate_up = torch.nn.Module()
         self.gate_up.weight = torch.nn.Parameter(
@@ -53,25 +64,25 @@ class GateUpSiluMulModel(torch.nn.Module):
             requires_grad=False,
         )
         dispatch_cpu_unquantized_gemm(self.gate_up, remove_weight=False)
-        self.act = SiluAndMul()
+        self.act = _act(activation)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         gate_up = self.gate_up.cpu_linear(x, self.gate_up.weight, None)
         return self.act(gate_up)
 
 
-class QGateUpSiluMulModel(torch.nn.Module):
+class QGateUpActModel(torch.nn.Module):
     """DA8W8 gate/up projection, called as ZentorchInt8ScaledMMLinearKernel
     (with zentorch_op_name) or ZentorchWNA16LinearKernel (without) does."""
 
     gate_up_op = torch.ops.zentorch.zentorch_dynamic_qlinear.default
 
-    def __init__(self, zentorch_op_name: str | None) -> None:
+    def __init__(self, activation: str, zentorch_op_name: str | None) -> None:
         super().__init__()
         self.weight = torch.randint(-8, 8, (2 * INTER, HIDDEN), dtype=torch.int8)
         self.weight_scales = torch.rand(2 * INTER) / (8 * HIDDEN**0.5)
         self.kwargs = {"zentorch_op_name": zentorch_op_name} if zentorch_op_name else {}
-        self.act = SiluAndMul()
+        self.act = _act(activation)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         gate_up = torch.ops.zentorch.zentorch_dynamic_qlinear(
@@ -81,31 +92,31 @@ class QGateUpSiluMulModel(torch.nn.Module):
 
 
 MODELS = [
-    pytest.param(GateUpSiluMulModel, {}, id="bf16"),
+    pytest.param(GateUpActModel, {}, id="bf16"),
     pytest.param(
-        QGateUpSiluMulModel,
+        QGateUpActModel,
         {"zentorch_op_name": "zentorch::zentorch_dynamic_qlinear"},
         id="qlinear-w8a8-call",
     ),
-    pytest.param(
-        QGateUpSiluMulModel, {"zentorch_op_name": None}, id="qlinear-wna16-call"
-    ),
+    pytest.param(QGateUpActModel, {"zentorch_op_name": None}, id="qlinear-wna16-call"),
 ]
 
 
 @pytest.mark.parametrize("num_tokens", [7, 256])
 @pytest.mark.parametrize("model_class,model_kwargs", MODELS)
+@pytest.mark.parametrize("activation", list(ACTIVATIONS))
 @pytest.mark.parametrize("weight_prepack", [True, False])
-@pytest.mark.parametrize("enable_silu_mul_custom_op", [True, False])
+@pytest.mark.parametrize("enable_act_custom_op", [True, False])
 def test_zentorch_gated_act_fusion(
     num_tokens: int,
     model_class: type[torch.nn.Module],
     model_kwargs: dict,
+    activation: str,
     weight_prepack: bool,
-    enable_silu_mul_custom_op: bool,
+    enable_act_custom_op: bool,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    if model_class is QGateUpSiluMulModel and weight_prepack:
+    if model_class is QGateUpActModel and weight_prepack:
         pytest.skip("VLLM_ZENTORCH_WEIGHT_PREPACK only affects bf16 linears")
     from vllm.compilation.passes.fusion.zentorch_gated_act_fusion import (
         GATED_ACT_OP,
@@ -118,8 +129,8 @@ def test_zentorch_gated_act_fusion(
     x = torch.rand(num_tokens, HIDDEN)
 
     custom_ops = ["none"]
-    if enable_silu_mul_custom_op:
-        custom_ops.append("+silu_and_mul")
+    if enable_act_custom_op:
+        custom_ops.append(f"+{ACTIVATIONS[activation][2]}")
     config = VllmConfig(
         compilation_config=CompilationConfig(
             mode=CompilationMode.VLLM_COMPILE,
@@ -133,7 +144,7 @@ def test_zentorch_gated_act_fusion(
         backend = TestBackend(
             NoOpEliminationPass(config), fusion_pass, PostCleanupPass(config)
         )
-        model = model_class(**model_kwargs)
+        model = model_class(activation, **model_kwargs)
 
         torch._dynamo.mark_dynamic(x, 0)
         result = model(x)
@@ -178,7 +189,7 @@ def test_zen_cpu_platform_installs_pass(enable_fusion: bool):
         assert post_pass is None
 
     with set_current_vllm_config(config):
-        model = GateUpSiluMulModel()
+        model = GateUpActModel("silu")
     x = torch.rand(16, HIDDEN)
     result = model(x)
 
