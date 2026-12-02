@@ -158,12 +158,13 @@ def _rename_scale(layer):  # (h): Humming-like renames, by name
     replace_parameter(layer, "amax", layer.weight.float().abs().amax().reshape(1))
     amax = kernel_parameters(layer)["amax"]  # created here, live while processing
     replace_parameter(layer, "weight", (layer.weight * inv / amax).to(torch.bfloat16))
-    move_parameter(layer, "weight_scale_inv", "weight_scale")
+    if "weight_scale" not in layer._parameters:  # guarded, as Humming kernels
+        move_parameter(layer, "weight_scale_inv", "weight_scale")
     set_kernel_parameter(layer, "weight_scale", 1.0 / inv)
     replace_parameter(layer, "act_scale", amax / 448)  # created here
-    if "input_scale" not in layer._parameters:  # as Humming NVFP4 linear
+    if "input_scale" not in layer._parameters:
         move_parameter(layer, "act_scale", "input_scale")
-    kernel_parameters(layer)["input_scale"]
+    assert {"weight_scale", "input_scale"} <= kernel_parameters(layer).keys()
     retire_parameter(layer, "amax")
 
 

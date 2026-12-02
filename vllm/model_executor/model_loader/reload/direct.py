@@ -305,8 +305,8 @@ def _owned(model: torch.nn.Module, t: torch.Tensor) -> bool:
 
 
 def _undo_renames(model: torch.nn.Module) -> None:
-    """Unregister the aliases cold-start post-load processing gave checkpoint
-    tensors and clear the retired flags it set."""
+    """Clear the retired flags cold-start post-load processing set, and the
+    aliases and runtime names it gave checkpoint tensors."""
     # cold-start modules: LoRA wraps them afterwards, which renames their params
     for prefix, module in model._ckpt_modules:
         for name, p in list(module._parameters.items()):
