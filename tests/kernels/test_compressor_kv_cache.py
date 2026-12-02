@@ -2026,6 +2026,85 @@ def test_cp_gather_despecialized_kernel_is_gfx950_only(monkeypatch):
     assert legacy_args[-4:] == (5, 2, 7, 4)
 
 
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm-only dispatch")
+@pytest.mark.parametrize("gfx950_variant", [False, True])
+@pytest.mark.parametrize("layout", ["NORMAL", "SHUFFLE"])
+@torch.inference_mode()
+def test_cp_gather_compiles_once_across_chunk_shapes(
+    monkeypatch, layout, gfx950_variant
+):
+    from vllm.v1.attention.ops import rocm_aiter_mla_sparse as mod
+
+    # Both variants are plain Triton, so either runs on gfx942 or gfx950.
+    monkeypatch.setattr(mod, "_ON_GFX950", gfx950_variant)
+    kernel = (
+        mod._cp_gather_indexer_quant_cache_gfx950_kernel
+        if gfx950_variant
+        else mod._cp_gather_indexer_quant_cache_kernel
+    )
+    kernel_cache = kernel.device_caches[torch.accelerator.current_device_index()][0]
+    kernel_cache.clear()
+
+    torch.manual_seed(0)
+    head_dim, block_size, num_blocks, width = 128, 64, 64, 32
+    k_cache = torch.randint(
+        0, 256, (num_blocks, block_size, head_dim + 4), dtype=torch.uint8
+    ).cuda()
+    flat = k_cache.view(num_blocks, -1)
+    values = flat[:, : block_size * head_dim]
+    if layout == "SHUFFLE":
+        values = mod._unshuffle_indexer_k_values(values, block_size, head_dim)
+    values = values.reshape(num_blocks, block_size, head_dim)
+    scales = flat[:, block_size * head_dim :].reshape(num_blocks, block_size, 4)
+
+    # (num_tokens, num_batches, cache blocks) covering Triton's ==1 / %16 / other
+    # integer classes, with a cache that grows between steps.
+    for num_tokens, num_batches, n_blk in [
+        (1, 1, 64),
+        (16, 1, 63),
+        (16, 16, 64),
+        (17, 2, 63),
+        (100, 17, 64),
+        (257, 3, 63),
+    ]:
+        lens = [num_tokens // num_batches] * num_batches
+        lens[-1] += num_tokens - sum(lens)
+        lens_t = torch.tensor(lens, device="cuda")
+        cu_seqlen = torch.zeros(num_batches + 1, dtype=torch.int32, device="cuda")
+        cu_seqlen[1:] = lens_t.cumsum(0)
+        token_to_seq = torch.repeat_interleave(
+            torch.arange(num_batches, dtype=torch.int32, device="cuda"), lens_t
+        )
+        block_table = torch.randint(
+            0, n_blk, (num_batches, width), dtype=torch.int32, device="cuda"
+        )
+        k_fp8 = torch.empty(
+            num_tokens, head_dim, dtype=current_platform.fp8_dtype(), device="cuda"
+        )
+        k_scale = torch.empty(num_tokens, 4, dtype=torch.uint8, device="cuda")
+        mod.cp_gather_indexer_k_quant_cache_triton(
+            k_cache[:n_blk],
+            k_fp8,
+            k_scale,
+            block_table,
+            cu_seqlen,
+            token_to_seq,
+            cache_layout=layout,
+        )
+
+        pos = torch.cat([torch.arange(n, device="cuda") for n in lens])
+        blocks = block_table[token_to_seq.long(), pos // block_size].long()
+        torch.testing.assert_close(
+            k_fp8.view(torch.uint8), values[blocks, pos % block_size], rtol=0, atol=0
+        )
+        torch.testing.assert_close(
+            k_scale, scales[blocks, pos % block_size], rtol=0, atol=0
+        )
+        assert len(kernel_cache) == 1, (
+            f"recompiled at {num_tokens=} {num_batches=} {n_blk=}"
+        )
+
+
 @pytest.mark.parametrize(
     ("window_size", "num_speculative_tokens", "expected"),
     [(128, 5, 192), (512, 5, 576), (1024, 0, 1024)],
