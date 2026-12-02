@@ -202,6 +202,24 @@ class KVConnectorBase_V1(ABC):
         return False
 
     @property
+    def wants_settled_allocation(self) -> bool:
+        """Whether this connector writes the blocks of a new load outside the
+        GPU stream order while an earlier step may still be in flight (e.g. a
+        load issued from `schedule()` as soon as its blocks are allocated).
+
+        If True, and the engine keeps at most two batches in flight, the
+        scheduler installs a `BlockFreeClock` on its block pools
+        (`BlockPool.free_clock`): every block return is stamped, frees whose
+        last GPU user has completed are fenced, and allocations for async or
+        same-step loads prefer blocks that no in-flight step may still use.
+        The connector then asks `BlockPool.freed_recently(block)` whether it
+        may write a block before the in-flight step completes. Block contents
+        and scheduling are unchanged; only which free blocks are picked.
+        Defaults to False (no clock, stock allocation order).
+        """
+        return False
+
+    @property
     def supports_divergent_local_hybrid_hits(self) -> bool:
         """Whether external hits can complete divergent local hybrid hits.
 
@@ -711,12 +729,80 @@ class KVConnectorBase_V1(ABC):
         """
         pass
 
+    def on_request_arrival(self, request: "Request") -> None:
+        """Called when a new request arrives at the engine core, before the
+        scheduler has it (`EngineCore.preprocess_add_request`).
+
+        In a multiprocess engine this runs on the engine core's input thread,
+        concurrently with `schedule()` and every other scheduler-side method,
+        so an override must be thread-safe, must not block, and must not touch
+        scheduler state; it may mutate `request` itself (the scheduler does not
+        have it yet). It lets a connector start work for the request (e.g. a
+        cache lookup, or a rewrite of the prompt that later lookups key on)
+        while the engine core is busy. Every call is followed on the scheduler
+        thread by `on_new_request` if the scheduler takes the request in, and
+        then always by `on_request_arrival_handled`. Raising rejects the
+        request (`on_request_arrival_handled` is still called, on the thread
+        that called this hook). The default implementation is a no-op.
+        """
+        return
+
+    def on_request_arrival_handled(self, request: "Request") -> None:
+        """Called on the scheduler thread once an arrived request was handled:
+        added (`on_new_request` ran first), rejected, or merged into an
+        existing request. A connector releases here whatever
+        `on_request_arrival` set up for a request that `on_new_request` never
+        saw. The default implementation is a no-op.
+        """
+        return
+
     def on_new_request(self, request: "Request") -> None:
         """Called by the scheduler when a new request is added.
 
         Connectors can override this to inspect the request and perform
         bookkeeping. The default implementation is a no-op.
         """
+        return
+
+    def peek_external_hit(self, request: "Request") -> int | None:
+        """External-hit tokens of `request`'s finished lookup, if one is at
+        hand. Never starts, consumes or drops a lookup: a scheduling hint for
+        admission ordering. Default: None (unknown)."""
+        return None
+
+    def lookup_in_flight(self, request: "Request") -> bool:
+        """Whether a lookup for `request` was started (e.g. at arrival) and has
+        not finished yet. A scheduling hint only. Default: False."""
+        return False
+
+    def load_lands_before_step(self, request: "Request") -> bool:
+        """Whether the synchronous load that `get_num_new_matched_tokens` just
+        reported for `request` (`load_kv_async=False` with external tokens)
+        starts at admission and lands before the forward of the request's
+        admission step, written outside the GPU stream order (the worker waits
+        for it before the forward).
+
+        If True, the scheduler either computes `request` in that step and calls
+        `confirm_load_before_step` before `update_state_after_alloc`, or, if it
+        cannot (the request decodes, its prompt does not finish in the step,
+        or no compute budget is left), schedules the load as an async one
+        instead, without confirming. Such a load's blocks are allocated like an
+        async load's (settled blocks, loaded groups not zeroed, cached once
+        the step's output arrives).
+
+        The connector reports a confirmed load in `finished_recving` (or
+        `failed_recving`) of the output of the step that waited for it, not
+        earlier; the scheduler skips that `finished_recving` entry. A failed
+        confirmed load drops the step's output and, under the recompute
+        policy, preempts the request. Default: False (stock synchronous load
+        semantics).
+        """
+        return False
+
+    def confirm_load_before_step(self, request: "Request") -> None:
+        """`request` computes in its admission step over the load
+        `load_lands_before_step` described. Called before
+        `update_state_after_alloc`. Default: no-op."""
         return
 
     def may_load_async(self, request: "Request") -> bool:

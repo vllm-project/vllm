@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import weakref
-from collections.abc import Callable, Iterable, Sequence
+from collections import deque
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from contextlib import contextmanager
 from typing import Any
 
 from vllm.distributed.kv_events import (
@@ -33,6 +35,96 @@ from vllm.v1.core.kv_cache_utils import (
 from vllm.v1.request import Request
 
 logger = init_logger(__name__)
+
+
+class BlockFreeClock:
+    """When KV cache blocks were last returned to their pool.
+
+    A KV connector that writes a newly allocated block outside the GPU stream
+    order (e.g. a load issued from `schedule()` while earlier steps still run)
+    needs the block to be unused by every step still in flight. With at most
+    `depth` batches in flight, the steps in flight during `schedule()` are the
+    last `depth - 1` non-empty steps built before it, and the frees they may
+    still read or write are those made since the oldest of them was built:
+
+    - a block freed while a step was being scheduled is not read by that
+      step's forward (the invariant connector loads already rely on), and
+      every step built before the oldest in-flight one has completed;
+    - fenced frees (the scheduler's deferred frees, and frees of requests
+      whose last step has been processed) have no GPU user left.
+
+    The scheduler ticks the clock when `schedule()` starts, calls
+    `step_built()` when a non-empty `schedule()` returns, and wraps fenced
+    frees in `fenced()`. `freed_recently(block)` is then True for a block
+    returned by an unfenced free since the oldest in-flight step was built
+    (including during the current `schedule()`). Allocations inside
+    `settled()` prefer blocks that are not `freed_recently`.
+
+    Owned by one scheduler (one engine) and installed on its block pools
+    (`BlockPool.free_clock`) only when its KV connector asks for it
+    (`KVConnectorBase_V1.wants_settled_allocation`); never process-global.
+    The soundness argument has been reviewed for `depth <= 2` only (no
+    pipeline parallelism; async scheduling depth 2), so the scheduler refuses
+    to install it for deeper pipelines.
+    """
+
+    FENCED = -1
+    MAX_PROVEN_DEPTH = 2
+
+    def __init__(self, depth: int = 2) -> None:
+        if not 1 <= depth <= self.MAX_PROVEN_DEPTH:
+            raise ValueError(
+                f"BlockFreeClock supports at most {self.MAX_PROVEN_DEPTH} "
+                f"batches in flight, got {depth}"
+            )
+        self.depth = depth
+        self.epoch = 0
+        # Epochs at which the last `depth - 1` non-empty steps were built: a
+        # free at or after the oldest may still be in use by an in-flight step.
+        self._boundaries: deque[int] = deque(maxlen=depth - 1)
+        self._fenced = 0
+        self._settled = 0
+
+    def tick(self) -> None:
+        self.epoch += 1
+
+    def step_built(self) -> None:
+        self.epoch += 1
+        if self._boundaries.maxlen:
+            self._boundaries.append(self.epoch)
+
+    def stamp(self) -> int:
+        return self.FENCED if self._fenced else self.epoch
+
+    @contextmanager
+    def fenced(self) -> Iterator[None]:
+        """Frees inside are of blocks whose last GPU user has completed."""
+        self._fenced += 1
+        try:
+            yield
+        finally:
+            self._fenced -= 1
+
+    @contextmanager
+    def settled(self) -> Iterator[None]:
+        """Allocations inside prefer blocks not `freed_recently` (for a load
+        the connector writes outside the GPU stream order)."""
+        self._settled += 1
+        try:
+            yield
+        finally:
+            self._settled -= 1
+
+    @property
+    def wants_settled(self) -> bool:
+        return self._settled > 0
+
+    def is_recent(self, free_epoch: int) -> bool:
+        return (
+            free_epoch != self.FENCED
+            and bool(self._boundaries)
+            and free_epoch >= self._boundaries[0]
+        )
 
 
 class BlockHashToBlockMap:
@@ -175,6 +267,9 @@ class BlockPool:
         # Callbacks for blocks released with ``unpin_blocks`` whose contents
         # are still being read until the pool reuses them.
         self._reuse_watchers: dict[int, Callable[[KVCacheBlock], None]] = {}
+        # Installed by the scheduler when its KV connector asks for settled
+        # allocation (see BlockFreeClock); None keeps the stock free order.
+        self.free_clock: BlockFreeClock | None = None
 
     def get_cached_block(
         self, block_hash: BlockHash, kv_cache_group_ids: list[int]
@@ -714,7 +809,12 @@ class BlockPool:
         if num_blocks > self.get_num_free_blocks():
             raise ValueError(f"Cannot get {num_blocks} free blocks from the pool")
 
-        ret: list[KVCacheBlock] = self.free_block_queue.popleft_n(num_blocks)
+        clock = self.free_clock
+        ret: list[KVCacheBlock] = (
+            self._pop_settled(num_blocks)
+            if clock is not None and clock.wants_settled
+            else self.free_block_queue.popleft_n(num_blocks)
+        )
 
         if self._reuse_watchers:
             self._notify_reuse(ret)
@@ -742,6 +842,36 @@ class BlockPool:
                     self.metrics_collector.on_block_allocated(block)
         return ret
 
+    def freed_recently(self, block: KVCacheBlock) -> bool:
+        """Whether a step still in flight may use `block`: it was returned by
+        an unfenced free since the oldest in-flight step was built. Always
+        False without a `free_clock` (no connector asked for one)."""
+        clock = self.free_clock
+        return clock is not None and clock.is_recent(block.free_epoch)
+
+    def _pop_settled(self, num_blocks: int) -> list[KVCacheBlock]:
+        """Pop `num_blocks` free blocks in queue order, passing over blocks
+        `freed_recently` (they sit at the front: uncached frees are reused
+        LIFO). Takes recent blocks only when too few others are free; the
+        connector then waits for the in-flight step before writing them."""
+        queue = self.free_block_queue
+        tail = queue.fake_free_list_tail
+        ret: list[KVCacheBlock] = []
+        recent: list[KVCacheBlock] = []
+        block = queue.fake_free_list_head.next_free_block
+        while len(ret) < num_blocks and block is not None and block is not tail:
+            nxt = block.next_free_block
+            if self.freed_recently(block):
+                recent.append(block)
+            else:
+                queue.remove(block)
+                ret.append(block)
+            block = nxt
+        for block in recent[: num_blocks - len(ret)]:
+            queue.remove(block)
+            ret.append(block)
+        return ret
+
     def _notify_reuse(self, blocks: Iterable[KVCacheBlock]) -> None:
         for block in blocks:
             watcher = self._reuse_watchers.pop(block.block_id, None)
@@ -766,6 +896,8 @@ class BlockPool:
             block.ref_cnt -= 1
             self._reuse_watchers[block.block_id] = on_reuse
             if block.ref_cnt == 0:
+                if self.free_clock is not None:
+                    block.free_epoch = self.free_clock.stamp()
                 released.append(block)
         self.free_block_queue.append_n(released)
 
@@ -848,6 +980,7 @@ class BlockPool:
         blocks_to_evict_last = []
         blocks_to_evict_first = []
         other_pools: dict[BlockPool, list[KVCacheBlock]] = {}
+        clock = self.free_clock
         for block in ordered_blocks:
             if block.is_null:  # never pooled; its ref_cnt is not maintained
                 continue
@@ -858,6 +991,8 @@ class BlockPool:
                 continue
             block.ref_cnt -= 1
             if block.ref_cnt == 0:
+                if clock is not None:
+                    block.free_epoch = clock.stamp()
                 if block.block_hash is None or not self.enable_caching or evict_first:
                     # LIFO reuse of non-cached blocks for better GPU locality,
                     # and of cached ones when asked to evict them first.

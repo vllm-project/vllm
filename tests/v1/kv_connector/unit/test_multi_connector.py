@@ -1642,3 +1642,74 @@ def test_multi_connector_mixed_hma_disables_hybrid_kv_cache(monkeypatch):
             assert mc._all_support_hma is False
         finally:
             llm.llm_engine.engine_core.shutdown()
+
+
+def _multi_with_mocks(n: int = 2) -> tuple[MultiConnector, list[MagicMock]]:
+    connector = object.__new__(MultiConnector)
+    subs = [MagicMock(spec_set=KVConnectorBase_V1) for _ in range(n)]
+    connector._connectors = subs
+    connector._requests_to_connector = {}
+    return connector, subs
+
+
+def test_arrival_hooks_reach_every_connector_in_order():
+    connector, (first, second) = _multi_with_mocks()
+    order: list[str] = []
+    first.on_request_arrival.side_effect = lambda r: order.append("first")
+    second.on_request_arrival.side_effect = lambda r: order.append("second")
+    request = MagicMock()
+    connector.on_request_arrival(request)
+    connector.on_request_arrival_handled(request)
+    assert order == ["first", "second"]
+    first.on_request_arrival_handled.assert_called_once_with(request)
+    second.on_request_arrival_handled.assert_called_once_with(request)
+
+
+def test_same_step_hooks_route_to_the_chosen_connector():
+    connector, (first, second) = _multi_with_mocks()
+    request = MagicMock(request_id="r")
+    # No connector chosen for the request: no same-step load.
+    assert connector.load_lands_before_step(request) is False
+    first.load_lands_before_step.assert_not_called()
+
+    connector._requests_to_connector["r"] = 1
+    second.load_lands_before_step.return_value = True
+    assert connector.load_lands_before_step(request) is True
+    connector.confirm_load_before_step(request)
+    second.confirm_load_before_step.assert_called_once_with(request)
+    first.confirm_load_before_step.assert_not_called()
+
+
+def test_scheduler_hints_aggregate():
+    connector, (first, second) = _multi_with_mocks()
+    request = MagicMock(request_id="r")
+    first.peek_external_hit.return_value = None
+    second.peek_external_hit.return_value = 64
+    assert connector.peek_external_hit(request) == 64
+    first.lookup_in_flight.return_value = False
+    second.lookup_in_flight.return_value = True
+    assert connector.lookup_in_flight(request) is True
+
+
+def test_settled_allocation_capability_is_any():
+    from types import SimpleNamespace
+
+    connector = object.__new__(MultiConnector)
+    connector._connectors = [
+        SimpleNamespace(wants_settled_allocation=False),
+        SimpleNamespace(wants_settled_allocation=False),
+    ]
+    assert connector.wants_settled_allocation is False
+    connector._connectors[1].wants_settled_allocation = True
+    assert connector.wants_settled_allocation is True
+
+
+def test_base_connector_hooks_default_to_stock():
+    base = object.__new__(MockConnector)
+    request = MagicMock()
+    assert base.wants_settled_allocation is False
+    assert base.peek_external_hit(request) is None
+    assert base.lookup_in_flight(request) is False
+    assert base.load_lands_before_step(request) is False
+    assert base.on_request_arrival(request) is None
+    assert base.on_request_arrival_handled(request) is None

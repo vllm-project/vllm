@@ -4,6 +4,7 @@
 "align") models: scheduler chunk splitting, partial tail registration, CoW
 on partial hits, and same-step deferral."""
 
+import contextlib
 from math import lcm
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -2039,6 +2040,7 @@ def test_free_cow_retained_blocks_defers_until_copy_step_processed():
         deferred_frees=deque(),
         defer_block_free=True,
         processed_step_seq=2,
+        _fenced_free=lambda fenced=True: contextlib.nullcontext(),
     )
     free = Scheduler._free_cow_retained_blocks
 

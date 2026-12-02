@@ -1799,3 +1799,47 @@ def test_logical_to_kernel_block_ids_expands_each_group_by_its_pages():
         [0, 1, 2, 6, 7, 8],
         [3],
     ]
+
+
+@pytest.mark.parametrize("push", [False, True], ids=["pull", "push"])
+@pytest.mark.parametrize(
+    "checkpoint_backoff", [False, True], ids=["default", "backoff"]
+)
+@pytest.mark.parametrize("backoff,num_tokens", [(1, 50), (1, 49), (3, 50), (1, 10)])
+def test_p_side_truncation_at_arrival(checkpoint_backoff, backoff, num_tokens, push):
+    """P truncates as the request arrives (on the engine input thread), to
+    exactly the count `on_new_request` would cut to, including the
+    `mamba_checkpoint_backoff` widening; the later `on_new_request` is then a
+    no-op. Without the widening the cut is the plain backoff."""
+    make = make_nixl_push_scheduler if push else make_nixl_scheduler
+    arrival_sched, new_sched = make(has_mamba=True), make(has_mamba=True)
+    for sched in (arrival_sched, new_sched):
+        _bind_mamba_checkpoints(sched, checkpoint_backoff)
+        sched.vllm_config.num_reprefillable_tokens = backoff
+
+    # Token ids derive from the request id: give both requests the same one.
+    expected_req = create_request(
+        request_id=7, num_tokens=num_tokens, do_remote_decode=True
+    )
+    new_sched.on_new_request(expected_req)
+
+    req = create_request(request_id=7, num_tokens=num_tokens, do_remote_decode=True)
+    arrival_sched.on_request_arrival(req)
+    assert req.kv_transfer_params["_p_side_truncated"] is True
+    assert req.num_prompt_tokens == expected_req.num_prompt_tokens
+    assert req.prompt_token_ids == expected_req.prompt_token_ids
+    assert req.block_hashes == expected_req.block_hashes
+    if not checkpoint_backoff:
+        assert req.num_prompt_tokens == num_tokens - backoff
+
+    arrival_sched.on_new_request(req)
+    assert req.num_prompt_tokens == expected_req.num_prompt_tokens
+
+
+@pytest.mark.cpu_test
+def test_arrival_leaves_decode_side_requests_alone():
+    sched = make_nixl_scheduler(has_mamba=True, is_hma_required=True)
+    req = create_request(num_tokens=10, do_remote_prefill=True)
+    sched.on_request_arrival(req)
+    assert req.num_prompt_tokens == 10
+    assert "_p_side_truncated" not in (req.kv_transfer_params or {})

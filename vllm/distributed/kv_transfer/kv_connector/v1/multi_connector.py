@@ -231,6 +231,10 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             c.supports_transfer_polling for c in self._connectors
         )
 
+    @property
+    def wants_settled_allocation(self) -> bool:
+        return any(c.wants_settled_allocation for c in self._connectors)
+
     @classmethod
     def supports_lookahead_block_hashes(
         cls, kv_transfer_config: "KVTransferConfig"
@@ -575,9 +579,37 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                 # Other connectors still receive the request's real blocks
                 c.update_state_after_alloc(request, blocks, 0)
 
+    def on_request_arrival(self, request: "Request") -> None:
+        # In connector order: a connector that rewrites the request at arrival
+        # (NIXL P-side prefill truncation) must come before one that keys work
+        # on it (e.g. a cache lookup started at arrival).
+        for c in self._connectors:
+            c.on_request_arrival(request)
+
+    def on_request_arrival_handled(self, request: "Request") -> None:
+        for c in self._connectors:
+            c.on_request_arrival_handled(request)
+
     def on_new_request(self, request: "Request") -> None:
         for c in self._connectors:
             c.on_new_request(request)
+
+    def peek_external_hit(self, request: "Request") -> int | None:
+        hits = [h for c in self._connectors if (h := c.peek_external_hit(request))]
+        return max(hits) if hits else None
+
+    def lookup_in_flight(self, request: "Request") -> bool:
+        return any(c.lookup_in_flight(request) for c in self._connectors)
+
+    def load_lands_before_step(self, request: "Request") -> bool:
+        idx = self._requests_to_connector.get(request.request_id)
+        return idx is not None and self._connectors[idx].load_lands_before_step(
+            request
+        )
+
+    def confirm_load_before_step(self, request: "Request") -> None:
+        idx = self._requests_to_connector[request.request_id]
+        self._connectors[idx].confirm_load_before_step(request)
 
     def may_load_async(self, request: "Request") -> bool:
         return any(c.may_load_async(request) for c in self._connectors)

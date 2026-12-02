@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import contextlib
 import itertools
 import time
 from collections import defaultdict, deque
@@ -40,6 +41,7 @@ from vllm.multimodal.inputs import MultiModalKwargsItem
 from vllm.multimodal.utils import get_mm_features_in_window
 from vllm.outputs import RequestError
 from vllm.utils.math_utils import cdiv
+from vllm.v1.core.block_pool import BlockFreeClock
 from vllm.v1.core.encoder_cache_manager import (
     EncoderCacheManager,
     EncoderDecoderCacheManager,
@@ -292,6 +294,20 @@ class Scheduler(SchedulerInterface):
 
         # KV Connector: requests in process of async KV loading or recving
         self.finished_recving_kv_req_ids: set[str] = set()
+        # Same-step loads (KVConnectorBase_V1.load_lands_before_step): requests
+        # computing in their admission step over a connector load that lands
+        # before the forward, until that step's output arrives.
+        self._same_step_loads: set[str] = set()
+        # Same-step loads whose step output arrived, or whose request finished
+        # or failed first: the workers also list them in finished_recving,
+        # which skips them once.
+        self._same_step_landed: set[str] = set()
+        # Same-step loads a worker reported finished before their step's
+        # output arrived: that output must not expect another report.
+        self._same_step_reported: set[str] = set()
+        # Requests preempted by a failed same-step load since the last
+        # schedule(): admitted again only after their workers drop them.
+        self._same_step_preempted: set[str] = set()
         self.failed_recving_kv_req_ids: set[str] = set()
         # Bounded connector lookup wait (connector_lookup_timeout_s): when each
         # waiting request's lookup first came back pending, and the requests
@@ -441,6 +457,28 @@ class Scheduler(SchedulerInterface):
         self.kv_checksum = KVChecksumScheduler.create(
             self.vllm_config, self.kv_cache_manager, self.connector
         )
+        # Settled allocation for connectors that write a new load's blocks
+        # outside the GPU stream order (BlockFreeClock). Off unless the
+        # connector asks for it: no clock, stock free order.
+        self.block_free_clock: BlockFreeClock | None = None
+        if self.connector is not None and self.connector.wants_settled_allocation:
+            depth = self.vllm_config.max_concurrent_batches
+            if depth > BlockFreeClock.MAX_PROVEN_DEPTH:
+                logger.warning(
+                    "KV connector %s asks for settled block allocation, which "
+                    "is only supported with at most %d batches in flight (got "
+                    "%d: pipeline parallelism or async scheduling depth > 2); "
+                    "settled allocation is disabled and the connector must "
+                    "order every load after the in-flight steps.",
+                    type(self.connector).__name__,
+                    BlockFreeClock.MAX_PROVEN_DEPTH,
+                    depth,
+                )
+            else:
+                self.block_free_clock = BlockFreeClock(depth)
+                managers = self.kv_cache_manager.coordinator.single_type_managers
+                for pool in dict.fromkeys(m.block_pool for m in managers):
+                    pool.free_clock = self.block_free_clock
 
         self.use_pp = self.parallel_config.pipeline_parallel_size > 1
         # PP, not with DP, whose busy loop runs a dummy batch on idle steps.
@@ -790,6 +828,10 @@ class Scheduler(SchedulerInterface):
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         self.current_step += 1
+        if self.block_free_clock is not None:
+            # Frees from here until this call returns are recent for connector
+            # loads issued during the next call (BlockFreeClock).
+            self.block_free_clock.tick()
         # NOTE(woosuk) on the scheduling algorithm:
         # There's no "decoding phase" nor "prefill phase" in the scheduler.
         # Each request just has the num_computed_tokens and
@@ -1208,8 +1250,12 @@ class Scheduler(SchedulerInterface):
                 # Paused streaming sessions (WAITING_FOR_STREAMING_REQ) are not
                 # in `running` but still hold a model-runner request slot.
                 num_running = len(self.running) + self.num_waiting_for_streaming_input
+                # An exhausted input budget (spec-decode draft slots) admits no
+                # compute either; async loads need none of it.
                 loads_only = (
-                    num_running >= self.max_num_active_reqs or token_budget <= 0
+                    num_running >= self.max_num_active_reqs
+                    or token_budget <= 0
+                    or input_budget <= draft_slots
                 )
                 if not loads_only:
                     # Requests holding KV blocks are always drained first, and are
@@ -1227,9 +1273,7 @@ class Scheduler(SchedulerInterface):
                     request_queue = self.async_kv_waiting
                 else:
                     break
-                if not request_queue or (
-                    not loads_only and input_budget <= draft_slots
-                ):
+                if not request_queue:
                     break
                 if (
                     kv_blocked_head is not None
@@ -1251,6 +1295,12 @@ class Scheduler(SchedulerInterface):
                     # Deliverable stale output still in flight: resuming now
                     # could resample a position that output later delivers.
                     # It drains within the pipeline depth.
+                    skip_request(request_queue)
+                    continue
+
+                if request_id in self._same_step_preempted:
+                    # Preempted by a failed same-step load: this step's
+                    # preempted_req_ids drops it from the workers first.
                     skip_request(request_queue)
                     continue
 
@@ -1463,6 +1513,28 @@ class Scheduler(SchedulerInterface):
                 # has arrived (_update_waiting_for_remote_kv).
                 num_replay_tokens = 0
 
+                # A synchronous connector load that lands before this step's
+                # forward lets the request compute now (same-step load). Only a
+                # prefill-only request (max_tokens 1) that finishes its prompt
+                # in this step does, so a failed load costs only this step's
+                # output (_handle_failed_recving); any other candidate, or one
+                # met without compute budget, loads async instead.
+                same_step_load = (
+                    not load_kv_async
+                    and num_external_computed_tokens > 0
+                    and self.connector is not None
+                    and self.connector.load_lands_before_step(request)
+                )
+                if same_step_load and (
+                    request.max_tokens != 1
+                    or request.has_encoder_inputs
+                    or self.prefix_replay_tokens
+                    or loads_only
+                    or defer_prefills
+                ):
+                    load_kv_async, same_step_load = True, False
+                    self._set_kv_fetch_stage(request, KV_FETCH_WAITING_TO_START)
+
                 if (
                     load_kv_async
                     and (
@@ -1616,6 +1688,24 @@ class Scheduler(SchedulerInterface):
                         # Requeue it so it does not stall the requests behind it.
                         skip_request(request_queue)
                         continue
+                    if (
+                        same_step_load
+                        and num_computed_tokens + num_new_tokens < request.num_tokens
+                    ):
+                        # The prompt does not finish in this step: load async.
+                        same_step_load = False
+                        if num_async_kv_loads >= max_async_kv_loads or (
+                            not self._admits_inflight_kv_load()
+                        ):
+                            # Past an async KV load limit, as above.
+                            if request_queue is not self.async_kv_waiting:
+                                break
+                            take_async_kv = False
+                            continue
+                        load_kv_async = True
+                        self._set_kv_fetch_stage(request, KV_FETCH_WAITING_TO_START)
+                        num_new_tokens = 0
+                        pad_spec_decode = False
 
                 # During async KV load, no forward pass is run yet.
                 # Allocate speculative lookahead slots later to avoid
@@ -1661,25 +1751,36 @@ class Scheduler(SchedulerInterface):
                 # Replayed tokens are already counted in the adopted hit; a
                 # chunk that ends inside the replayed range needs no new slots.
                 num_tokens_past_hit = max(num_new_tokens - num_replay_tokens, 0)
-                new_blocks = self.kv_cache_manager.allocate_slots(
-                    request,
-                    num_tokens_past_hit,
-                    num_new_computed_tokens=num_new_local_computed_tokens,
-                    new_computed_blocks=new_computed_blocks,
-                    num_lookahead_tokens=effective_lookahead_tokens,
-                    num_external_computed_tokens=num_external_computed_tokens,
-                    delay_cache_blocks=load_kv_async,
-                    skip_zeroing_group_ids=(
-                        self.connector.get_loaded_kv_cache_group_ids(request)
-                        if load_kv_async and self.connector is not None
-                        else ()
-                    ),
-                    num_encoder_tokens=num_encoder_tokens,
-                    full_sequence_must_fit=full_sequence_must_fit,
-                    reserved_blocks=reserved_blocks,
-                    has_scheduled_reqs=bool(self.running),
-                    reserve_full_sequence=fresh_admission,
-                )
+                # A load written outside the GPU stream order (async, or
+                # same-step) takes settled free blocks, so the connector need
+                # not wait for the step still in flight (BlockFreeClock).
+                loads_outside_stream = load_kv_async or same_step_load
+                with (
+                    self.block_free_clock.settled()
+                    if loads_outside_stream and self.block_free_clock is not None
+                    else contextlib.nullcontext()
+                ):
+                    new_blocks = self.kv_cache_manager.allocate_slots(
+                        request,
+                        num_tokens_past_hit,
+                        num_new_computed_tokens=num_new_local_computed_tokens,
+                        new_computed_blocks=new_computed_blocks,
+                        num_lookahead_tokens=effective_lookahead_tokens,
+                        num_external_computed_tokens=num_external_computed_tokens,
+                        # A same-step load's blocks are cached once its step's
+                        # output arrives (update_from_output).
+                        delay_cache_blocks=loads_outside_stream,
+                        skip_zeroing_group_ids=(
+                            self.connector.get_loaded_kv_cache_group_ids(request)
+                            if loads_outside_stream and self.connector is not None
+                            else ()
+                        ),
+                        num_encoder_tokens=num_encoder_tokens,
+                        full_sequence_must_fit=full_sequence_must_fit,
+                        reserved_blocks=reserved_blocks,
+                        has_scheduled_reqs=bool(self.running),
+                        reserve_full_sequence=fresh_admission,
+                    )
 
                 if new_blocks is None:
                     # The request cannot be scheduled.
@@ -1723,6 +1824,9 @@ class Scheduler(SchedulerInterface):
                             connector_prefix_cache_hits,
                         )
                     else:
+                        if same_step_load:
+                            self.connector.confirm_load_before_step(request)
+                            self._same_step_loads.add(request_id)
                         self.connector.update_state_after_alloc(
                             request,
                             self.kv_cache_manager.get_blocks(request_id),
@@ -2074,6 +2178,9 @@ class Scheduler(SchedulerInterface):
             hold.on_scheduled(scheduler_output, self.requests)
         with record_function_or_nullcontext("schedule: update_after_schedule"):
             self._update_after_schedule(scheduler_output)
+        if self.block_free_clock is not None and total_num_scheduled_tokens > 0:
+            # This step may now be in flight: later frees are recent.
+            self.block_free_clock.step_built()
         if (
             self.skip_idle_steps
             and not total_num_scheduled_tokens
@@ -2233,6 +2340,7 @@ class Scheduler(SchedulerInterface):
         # the scheduler output.
         self.finished_req_ids = set()
         self.reset_preempted_req_ids = set()
+        self._same_step_preempted.clear()
 
     def _update_request_as_session(
         self, session: Request, update: StreamingUpdate
@@ -2796,6 +2904,8 @@ class Scheduler(SchedulerInterface):
                     num_scheduled_tokens,
                 )
             )
+        if self._same_step_loads:
+            self._settle_same_step_loads(num_scheduled_tokens, failed_kv_load_req_ids)
         if kv_connector_output and kv_connector_output.mrope_position_deltas:
             # Record before the loop below can finish (and free) a request.
             for req_id, delta in kv_connector_output.mrope_position_deltas.items():
@@ -3752,6 +3862,9 @@ class Scheduler(SchedulerInterface):
         self, request: Request, delay_free_blocks: bool = False
     ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
         assert request.is_finished()
+        if request.request_id in self._same_step_loads:
+            self._same_step_loads.discard(request.request_id)
+            self._mark_same_step_landed(request.request_id)
 
         if self.aux_output_connector is not None:
             self.aux_output_connector.request_finished(request)
@@ -3812,7 +3925,10 @@ class Scheduler(SchedulerInterface):
         pool when an in-flight GPU step may still write them.
         """
         if self._request_blocks_can_be_freed(request):
-            self.kv_cache_manager.free(request)
+            # With deferred frees, its last step has been processed: no GPU
+            # user is left.
+            with self._fenced_free(self.defer_block_free):
+                self.kv_cache_manager.free(request)
             return
         blocks = self.kv_cache_manager.pop_blocks_for_free(request)
         if blocks:
@@ -3825,8 +3941,12 @@ class Scheduler(SchedulerInterface):
         checkpoints), deferring their return to the block pool while the step
         that writes them may still be in flight.
         """
-        if not self.defer_block_free or fence_seq <= self.processed_step_seq:
+        if not self.defer_block_free:
             self.kv_cache_manager.block_pool.free_blocks(blocks)
+            return
+        if fence_seq <= self.processed_step_seq:
+            with self._fenced_free():
+                self.kv_cache_manager.block_pool.free_blocks(blocks)
             return
         self.deferred_frees.append((fence_seq, blocks[::-1]))
 
@@ -3843,7 +3963,15 @@ class Scheduler(SchedulerInterface):
                 break
             _, blocks = self.deferred_frees.popleft()
             # Free in reverse order so that the tail blocks are evicted first.
-            self.kv_cache_manager.block_pool.free_blocks(reversed(blocks))
+            with self._fenced_free():
+                self.kv_cache_manager.block_pool.free_blocks(reversed(blocks))
+
+    def _fenced_free(self, fenced: bool = True) -> contextlib.AbstractContextManager:
+        """Frees inside return blocks whose last GPU user has completed
+        (BlockFreeClock); a no-op without a clock."""
+        if fenced and self.block_free_clock is not None:
+            return self.block_free_clock.fenced()
+        return contextlib.nullcontext()
 
     def _drain_deferred_loads(self) -> None:
         """Start deferred async loads whose fence step has completed."""
@@ -4240,6 +4368,7 @@ class Scheduler(SchedulerInterface):
             and r.status in (RequestStatus.WAITING, RequestStatus.PREEMPTED)
             and r.num_computed_tokens > 0
             and r.num_in_flight_tokens == 0
+            and r.request_id not in self._same_step_preempted
         ]
         candidates.sort(key=lambda r: r.arrival_time, reverse=True)
         skipped_ids = {id(r) for r in skipped_kv_holding}
@@ -4456,6 +4585,14 @@ class Scheduler(SchedulerInterface):
 
         # KV Connector:: update recv and send status from last step.
         for req_id in kv_connector_output.finished_recving or ():
+            if req_id in self._same_step_landed:
+                # A same-step load: its request already computed over it.
+                self._same_step_landed.discard(req_id)
+                continue
+            if req_id in self._same_step_loads:
+                # Reported before its step's output: nothing else to expect.
+                self._same_step_reported.add(req_id)
+                continue
             logger.debug("Finished recving KV transfer for request %s", req_id)
             assert req_id in self.requests
             self._kv_transfer_req_ids.discard(req_id)
@@ -4580,7 +4717,30 @@ class Scheduler(SchedulerInterface):
     def _handle_failed_recving(self, failed_req_ids: set[str]) -> set[str]:
         """Fail closed for layouts whose block IDs are not globally unique."""
         affected_req_ids: set[str] = set()
-        for req_id in failed_req_ids:
+        # A request computed in its admission step over a same-step load that
+        # failed: drop that step's output; with recompute, preempt it. Its
+        # workers already hold it at the end of its prompt (num_computed_tokens,
+        # recurrent state and token ids past the hit), so it cannot continue
+        # from its local hit as a running request: like a failed async load,
+        # it is admitted again, as a new request.
+        same_step_failed: set[str] = set()
+        for req_id in failed_req_ids & self._same_step_loads:
+            self._same_step_loads.discard(req_id)
+            request = self.requests.get(req_id)
+            if request is None or request.status != RequestStatus.RUNNING:
+                continue
+            same_step_failed.add(req_id)
+            self._mark_same_step_landed(req_id)
+            if self.recompute_kv_load_failures:
+                logger.warning(
+                    "Same-step KV load of request %s failed: preempting it to "
+                    "recompute",
+                    req_id,
+                )
+                self.running.remove(request)
+                self._preempt_request(request, time.monotonic(), drop_stale_output=True)
+                self._same_step_preempted.add(req_id)
+        for req_id in failed_req_ids - same_step_failed:
             request = self.requests.get(req_id)
             if (
                 request is not None
@@ -4591,7 +4751,37 @@ class Scheduler(SchedulerInterface):
                     request.num_computed_tokens = 0
                     self._refresh_queued_workload(request)
                     self.failed_recving_kv_req_ids.add(req_id)
-        return set() if self.recompute_kv_load_failures else affected_req_ids
+        if self.recompute_kv_load_failures:
+            return same_step_failed
+        return affected_req_ids | same_step_failed
+
+    def _mark_same_step_landed(self, req_id: str) -> None:
+        """A same-step load's step output arrived or its request ended: skip
+        its one finished_recving entry, unless a worker already reported it."""
+        if req_id in self._same_step_reported:
+            self._same_step_reported.discard(req_id)
+        else:
+            self._same_step_landed.add(req_id)
+
+    def _settle_same_step_loads(
+        self, num_scheduled_tokens: dict[str, int], failed_req_ids: set[str]
+    ) -> None:
+        """This step's same-step loads that did not fail have landed: cache the
+        blocks they were allocated uncached (delay_cache_blocks), as the
+        request's next allocation would. A prefill-only request finishes in
+        this step and never allocates again."""
+        for req_id in [r for r in self._same_step_loads if r in num_scheduled_tokens]:
+            self._same_step_loads.discard(req_id)
+            self._mark_same_step_landed(req_id)
+            request = self.requests.get(req_id)
+            if (
+                req_id not in failed_req_ids
+                and request is not None
+                and request.status == RequestStatus.RUNNING
+            ):
+                self.kv_cache_manager.cache_blocks(
+                    request, min(request.num_computed_tokens, request.num_tokens)
+                )
 
     def _handle_invalid_blocks(
         self, invalid_block_ids: set[int], num_scheduled_tokens: dict[str, int]

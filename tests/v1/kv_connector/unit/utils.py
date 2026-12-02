@@ -90,6 +90,12 @@ EOS_TOKEN_ID = 50256
 
 def create_mock_connector() -> Mock:
     connector = Mock()
+    # Groups a load outside the step stream fills (none unless a test sets them).
+    connector.get_loaded_kv_cache_group_ids.return_value = ()
+    # Stock load semantics (KVConnectorBase_V1 defaults): a Mock attribute would be
+    # truthy and turn every load into a land-before-step / settled-allocation one.
+    connector.load_lands_before_step.return_value = False
+    connector.wants_settled_allocation = False
     connector.get_external_cache_hit_sources.side_effect = lambda request, num_tokens: (
         {CacheHitSource.EXTERNAL_UNSPECIFIED: num_tokens} if num_tokens else {}
     )

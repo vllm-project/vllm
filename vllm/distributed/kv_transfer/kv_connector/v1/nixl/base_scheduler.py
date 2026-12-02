@@ -263,6 +263,24 @@ class NixlBaseConnectorScheduler:
                     )
                 self.side_channel_host = routable[0]
         self._stop_event.clear()
+    def on_request_arrival(self, request: "Request") -> None:
+        """P side: apply the prefill truncation as the request arrives, so a
+        later connector of a MultiConnector that keys work on the prompt at
+        arrival (e.g. a cache lookup) sees the truncated prompt that every
+        schedule-time lookup uses. Truncating only at `on_new_request` made
+        such an arrival lookup stale by the backoff, so it was redone at the
+        first schedule (one extra engine step per request).
+
+        Runs on the engine core input thread before the scheduler has the
+        request, and only mutates the request. The cut is
+        `_num_prefill_backoff_tokens`, which depends on configuration only
+        (`get_state_checkpoint_tokens` reads no scheduler state), so it equals
+        the cut `on_new_request` would make; that call stays and is a no-op
+        once `_p_side_truncated` is set.
+        """
+        params = request.kv_transfer_params
+        if params is not None and params.get("do_remote_decode"):
+            self._truncate_request_for_prefill(request)
 
     def on_new_request(self, request: "Request") -> None:
         """Track a request that may need heartbeats."""

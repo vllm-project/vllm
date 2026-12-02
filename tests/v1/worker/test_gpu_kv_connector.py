@@ -724,3 +724,44 @@ def test_runner_drains_preempted_saves_before_reusing_pages(
     handle_preemptions = connector.kv_connector.handle_preemptions
     assert isinstance(handle_preemptions, Mock)
     assert handle_preemptions.call_count == int(not disabled)
+def test_execute_model_launches_the_state_precopy_after_sync_loads():
+    """The Mamba "align" pre-copy reads blocks a same-step load writes outside
+    the CUDA streams; pre_forward returns once those loads landed, so
+    execute_model launches the staged pre-copy right after every pre_forward,
+    before the forward, and nowhere before."""
+    import ast
+    import inspect
+    import textwrap
+
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+    tree = ast.parse(textwrap.dedent(inspect.getsource(GPUModelRunner.execute_model)))
+    calls = sorted(
+        (node.lineno, node.func.value.attr, node.func.attr)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and isinstance(node.func.value, ast.Attribute)
+        and (node.func.value.attr, node.func.attr)
+        in (
+            ("kv_connector", "pre_forward"),
+            ("model_state", "launch_state_precopy"),
+            ("model_state", "preprocess_state"),
+        )
+    )
+    assert [(owner, name) for _, owner, name in calls] == [
+        ("model_state", "preprocess_state"),
+        ("kv_connector", "pre_forward"),
+        ("model_state", "launch_state_precopy"),
+        ("kv_connector", "pre_forward"),
+        ("model_state", "launch_state_precopy"),
+    ]
+    forward_lines = [
+        node.lineno
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr in ("run_fullgraph", "run_pw_graph", "run")
+    ]
+    launches = [line for line, _, name in calls if name == "launch_state_precopy"]
+    assert all(any(f > line for f in forward_lines) for line in launches)

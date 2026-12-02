@@ -118,6 +118,9 @@ class MambaHybridModelState(DefaultModelState):
         if self.prefix_caching or self._use_replayssm_trackers:
             self._mamba_ctx: MambaSpecDecodeGPUContext | None = None
             self._mamba_state_copy_funcs: MambaStateCopyFuncsByType | None = None
+        # num_reqs and idx_mapping of the pre-copy staged by preprocess_state
+        # for launch_state_precopy.
+        self._pending_precopy: tuple[int, torch.Tensor] | None = None
         if self.prefix_caching:
             self._mamba_state_idx_gpu = torch.zeros(
                 self.max_num_reqs, dtype=torch.int32, device=self.device
@@ -204,7 +207,6 @@ class MambaHybridModelState(DefaultModelState):
         ctx = self._mamba_ctx
         assert ctx is not None
 
-        replayssm = ctx.replayssm
         # This decision kernel fast-exits per request when no block boundary is
         # crossed. Avoiding the launch would require a CPU sync under async
         # scheduling.
@@ -223,18 +225,33 @@ class MambaHybridModelState(DefaultModelState):
             MAMBA_BLOCK_SIZE=ctx.block_size,
         )
 
+        # Only stage the copy: it reads the hit's state block, which a
+        # synchronous (same-step) connector load writes outside the CUDA
+        # streams, so it is launched after the connector's pre_forward
+        # (launch_state_precopy). The index kernel above still runs here, so
+        # prepare_attn sees the boundary reset.
+        self._pending_precopy = (num_reqs, input_batch.idx_mapping)
+
+    def launch_state_precopy(self) -> None:
+        pending, self._pending_precopy = self._pending_precopy, None
+        if pending is None:
+            return
+        ctx = self._mamba_ctx
+        assert ctx is not None
+        replayssm = ctx.replayssm
+        num_reqs, idx_mapping = pending
         ctx.run_fused_precopy(
             num_reqs,
             self._mamba_state_idx_gpu,
             self._mamba_src_col_gpu,
             self._mamba_src_off_gpu,
-            input_batch.idx_mapping,
+            idx_mapping,
         )
         if replayssm is not None:
             # After the pre-copy, which also reads the null block for a missing
             # source: resetting fresh slots last wins.
             replayssm.reset_new_slots(
-                idx_mapping=input_batch.idx_mapping,
+                idx_mapping=idx_mapping,
                 src_cols=self._mamba_src_col_gpu,
                 dst_cols=self._mamba_state_idx_gpu,
                 num_reqs=num_reqs,

@@ -749,6 +749,8 @@ def test_replayssm_precopy_moves_packed_state_and_trackers(
         query_start_loc=query_start,
     )
     model_state.preprocess_state(batch, (batch_table,), kv_config, computed_gpu)
+    # The copy itself is staged until after the KV connector's pre-forward.
+    model_state.launch_state_precopy()
     moved = previous_column >= 0 and previous_column != destination_column
     assert accepted[-1].item() == (1 if moved else initial_accepted)
     for name, mixer in forward_context.items():

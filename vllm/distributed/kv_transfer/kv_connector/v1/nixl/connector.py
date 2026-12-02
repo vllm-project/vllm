@@ -246,6 +246,10 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
         if self.connector_scheduler is not None:
             self.connector_scheduler.bind_kv_cache_manager(kv_cache_manager)
 
+    def on_request_arrival(self, request: "Request") -> None:
+        if self.connector_scheduler is not None:
+            self.connector_scheduler.on_request_arrival(request)
+
     def on_new_request(self, request: "Request") -> None:
         assert self.connector_scheduler is not None
         self.connector_scheduler.on_new_request(request)
