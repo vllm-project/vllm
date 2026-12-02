@@ -3258,7 +3258,7 @@ def test_hybrid_gdn_workers_share_group_aware_store_tp_namespace(
                     ),
                 )
             )
-        store_worker = worker.MooncakeStoreWorker(config, kv_cache_config)
+        store_worker = worker.MooncakeStoreWorker(config, as_single_stage(kv_cache_config))
         assert len(store_worker.token_dbs) == 2
         assert [group.layer_names for group in store_worker._kv_cache_groups] == [
             ["full"],
@@ -3311,7 +3311,7 @@ def test_hybrid_gdn_falls_back_from_incompatible_store_config(
         prefix_match_unit=prefix_match_unit,
     )
     kv_cache_config = _make_hybrid_gdn_kv_cache_config(tp_size=2)
-    store_worker = worker.MooncakeStoreWorker(config, kv_cache_config)
+    store_worker = worker.MooncakeStoreWorker(config, as_single_stage(kv_cache_config))
 
     assert store_worker.store_tp_size is None
     assert all(
@@ -3637,7 +3637,7 @@ def test_hybrid_lookup_uses_each_pp_stage_schema(
                         tensor_parallel_size=tp_size,
                         prefix_match_unit=16,
                     ),
-                    kv_config,
+                    as_single_stage(kv_config),
                 )
             )
 
@@ -3794,7 +3794,7 @@ def test_worker_scales_uniform_attention_group_under_dcp(tmp_path, monkeypatch):
 
     w = worker.MooncakeStoreWorker(
         _make_vllm_config(decode_context_parallel_size=4),
-        kv_cache_config,
+        as_single_stage(kv_cache_config),
     )
 
     assert w._kv_cache_groups[0].block_size == 64
@@ -4623,7 +4623,11 @@ def _refresh_group_tp_replication_factors(
     worker: mooncake_store_worker.MooncakeStoreWorker,
 ) -> None:
     worker._kv_cache_config = as_single_stage(
-        replace(worker._kv_cache_config, kv_cache_groups=list(worker._kv_cache_groups))
+        replace(
+            worker._kv_cache_config,
+            kv_cache_groups=list(worker._kv_cache_groups),
+            pipeline=None,
+        )
     )
     worker._group_tp_replication_factors = (
         worker._compute_group_tp_replication_factors()
@@ -5809,7 +5813,7 @@ def test_register_kv_caches_uses_transfer_group_memory_domain(extra_config):
         hisparse_host_num_blocks=host_num_blocks,
     )
     worker = _make_bare_worker(num_gpu_blocks=gpu_num_blocks)
-    worker._kv_cache_config = config
+    worker._kv_cache_config = as_single_stage(config)
     worker._kv_cache_groups = list(config.transfer_groups)
     worker.cache_config.prefix_match_unit = None
     assert isinstance(worker.cache_config.get_resolved_kv_cache_layout, MagicMock)
