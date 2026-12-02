@@ -43,10 +43,11 @@ use vllm_engine_core_client::protocol::multimodal::{
     MmBatchedField, MmField, MmFieldElem, MmKwargValue,
 };
 use vllm_engine_core_client::protocol::output::{
-    EngineCoreFinishReason, EngineCoreOutput, EngineCoreOutputs, RequestBatchOutputs,
+    EngineCoreFinishReason, EngineCoreOutput, EngineCoreOutputs, RequestBatchOutputs, RequestError,
     UtilityCallOutput,
 };
 use vllm_engine_core_client::protocol::request::EngineCoreRequest;
+use vllm_engine_core_client::protocol::stats::PrefillStats;
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsParams;
 use vllm_engine_core_client::protocol::tensor::WireTensor;
 use vllm_engine_core_client::protocol::utility::{UtilityOutput, UtilityResultEnvelope};
@@ -54,7 +55,7 @@ use vllm_engine_core_client::test_utils::{
     IpcNamespace, decode_add_request, decode_prompt_token_ids, spawn_mock_engine_task_with_ready,
 };
 use vllm_engine_core_client::{EngineCoreClient, EngineCoreClientConfig, EngineId, TransportMode};
-use vllm_llm::EngineCoreLlm;
+use vllm_llm::{EngineCoreLlm, PoolingTask};
 use vllm_metrics::METRICS;
 use vllm_text::tokenizer::DynTokenizer;
 use vllm_text::{Prompt, SamplingHints, TextBackend, TextRequestProcessor};
@@ -909,6 +910,192 @@ async fn engine_error_finish_returns_internal_for_unary_and_streaming() {
             server_task.abort();
         }
     }
+}
+
+/// Start a gRPC server for a model that supports `embed`, backed by a mock
+/// engine running `script`.
+async fn embed_test_server<F>(
+    engine_id: impl Into<EngineId>,
+    script: F,
+) -> (
+    InferenceClient<Channel>,
+    tokio::task::JoinHandle<()>,
+    MockEngineTask,
+)
+where
+    F: for<'a> FnOnce(&'a mut DealerSocket, &'a mut PushSocket) -> TestFuture<'a> + Send + 'static,
+{
+    let ready = EngineCoreReadyResponse {
+        supported_tasks: vec![PoolingTask::Embed.into()],
+        pooling_task: Some(PoolingTask::Embed),
+        ..default_ready_response()
+    };
+    let (inference, control, health, engine_task) = setup_grpc_service_with_engine_script(
+        engine_id,
+        ready,
+        Arc::new(FakeTextBackend::default()),
+        None,
+        script,
+    )
+    .await;
+    let (channel, server_task) =
+        start_grpc_test_server(inference, control, health, Default::default()).await;
+    (InferenceClient::new(channel), server_task, engine_task)
+}
+
+/// Send the terminal pooling output of one request.
+async fn send_pooling_output(push: &mut PushSocket, output: EngineCoreOutput) {
+    let request_id = output.request_id.clone();
+    let batch = RequestBatchOutputs {
+        outputs: vec![output],
+        finished_requests: Some([request_id].into()),
+        ..Default::default()
+    };
+    send_outputs(push, batch.into()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn embed_forwards_pooling_params_and_returns_the_vector() {
+    let (mut client, server_task, engine_task) =
+        embed_test_server(b"engine-grpc-embed", |dealer, push| {
+            boxed_test_future(async move {
+                let request = decode_add_request(&recv_engine_message(dealer).await);
+                assert!(request.sampling_params.is_none());
+                let pooling = request.pooling_params.as_ref().expect("pooling params");
+                assert_eq!(
+                    (pooling.task, pooling.dimensions, pooling.use_activation),
+                    (PoolingTask::Embed, Some(2), Some(false))
+                );
+                // Truncation keeps the start of the prompt, as over HTTP.
+                assert_eq!(
+                    decode_prompt_token_ids(&request),
+                    Some(b"hel".map(u32::from).to_vec())
+                );
+                assert_eq!(request.priority, 3);
+                assert_eq!(request.cache_salt.as_deref(), Some("salt"));
+                send_pooling_output(
+                    push,
+                    EngineCoreOutput {
+                        request_id: request.request_id.clone(),
+                        pooling_output: Some(Box::new(
+                            WireTensor::from_f32(vec![2], vec![0.25, -0.5]).expect("tensor"),
+                        )),
+                        finish_reason: Some(EngineCoreFinishReason::Stop),
+                        prefill_stats: Some(Box::new(PrefillStats {
+                            num_prompt_tokens: 3,
+                            num_cached_tokens: 1,
+                            ..Default::default()
+                        })),
+                        ..Default::default()
+                    },
+                )
+                .await;
+            })
+        })
+        .await;
+
+    let response = client
+        .embed(pb::EmbedRequest {
+            request_id: "test-embed".to_string(),
+            model: "test-model".to_string(),
+            prompt: Some(pb::embed_request::Prompt::Text("hello".to_string())),
+            dimensions: Some(2),
+            use_activation: Some(false),
+            truncate_prompt_tokens: 3,
+            priority: 3,
+            cache_salt: "salt".to_string(),
+            ..Default::default()
+        })
+        .await
+        .expect("embed")
+        .into_inner();
+
+    expect_test::expect![[r#"
+        EmbedResponse {
+            embedding: [
+                0.25,
+                -0.5,
+            ],
+            num_prompt_tokens: 3,
+            num_cached_tokens: 1,
+        }
+    "#]]
+    .assert_debug_eq(&response);
+
+    engine_task.await.expect("mock engine task");
+    server_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn embed_without_embed_task_returns_unimplemented() {
+    let (mut client, server_task, _engine_task) = grpc_test_server(
+        b"engine-grpc-embed-generate-model",
+        default_stream_output_specs(),
+    )
+    .await;
+
+    let status = client
+        .embed(pb::EmbedRequest {
+            prompt: Some(pb::embed_request::Prompt::Text("hello".to_string())),
+            ..Default::default()
+        })
+        .await
+        .expect_err("a generation model cannot embed");
+
+    assert_eq!(status.code(), tonic::Code::Unimplemented);
+
+    server_task.abort();
+}
+
+/// Engine-core validates the pooling parameters against the model, and its
+/// message reaches the client, as for HTTP embeddings.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn embed_engine_validation_error_returns_invalid_argument_with_message() {
+    let (mut client, server_task, engine_task) =
+        embed_test_server(b"engine-grpc-embed-invalid", |dealer, push| {
+            boxed_test_future(async move {
+                let request = decode_add_request(&recv_engine_message(dealer).await);
+                send_pooling_output(
+                    push,
+                    EngineCoreOutput {
+                        request_id: request.request_id.clone(),
+                        finish_reason: Some(EngineCoreFinishReason::Error),
+                        error: Some(Box::new(RequestError {
+                            code: RequestError::VALIDATION_ERROR.to_string(),
+                            message: "Model 'test-model' does not support Matryoshka embeddings"
+                                .to_string(),
+                            retryable: false,
+                        })),
+                        ..Default::default()
+                    },
+                )
+                .await;
+            })
+        })
+        .await;
+
+    let status = client
+        .embed(pb::EmbedRequest {
+            prompt: Some(pb::embed_request::Prompt::TokenIds(pb::TokenIds {
+                ids: vec![1, 2],
+            })),
+            dimensions: Some(2),
+            ..Default::default()
+        })
+        .await
+        .expect_err("engine rejects the dimensions");
+
+    assert_eq!(status.code(), tonic::Code::InvalidArgument);
+    assert_eq!(
+        status.message(),
+        "Model 'test-model' does not support Matryoshka embeddings"
+    );
+
+    engine_task.await.expect("mock engine task");
+    server_task.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

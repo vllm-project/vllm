@@ -458,7 +458,7 @@ vLLM provides optional gRPC `Inference`, `Control`, and `Render` services on a s
 
 An attacker who can reach the gRPC port can:
 
-1. **Run arbitrary inference** via the `Generate` and `GenerateStream` RPCs without any credentials
+1. **Run arbitrary inference** via the `Generate`, `GenerateStream`, and `Embed` RPCs without any credentials
 2. **Mutate engine state** by pausing generation, sleeping the engine, or initiating configured RL weight updates through the `Control` service
 3. **Consume GPU and compute resources** by submitting unbounded generation requests
 4. **Stop a managed engine** through `Control.Shutdown`, or cause denial of service by exploiting bugs in the gRPC interface.

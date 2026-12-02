@@ -16,8 +16,9 @@ use vllm_engine_core_client::protocol::structured_outputs::{
     StructuredOutputConstraint, StructuredOutputsParams,
 };
 use vllm_text::{
-    DecodedLogprobs, DecodedPromptLogprobs, FinishReason, Finished, Prompt, PromptTruncation,
-    PromptTruncationLimit, SamplingParams, TextDecodeOptions, TextRequest, TruncationSide,
+    DecodedLogprobs, DecodedPromptLogprobs, EmbeddingParams, EmbeddingRequest, FinishReason,
+    Finished, Prompt, PromptTruncation, PromptTruncationLimit, SamplingParams, TextDecodeOptions,
+    TextRequest, TruncationSide,
 };
 
 use super::pb;
@@ -63,19 +64,9 @@ pub fn to_text_request(
     stream: bool,
     served_model_names: &ServedModelNames,
 ) -> Result<TextRequest, Status> {
-    if !served_model_names.accepts(Some(&req.model)) {
-        return Err(Status::not_found(format!(
-            "model `{}` not found",
-            req.model
-        )));
-    }
+    check_model(&req.model, served_model_names)?;
 
-    // Proto3 uses zero as unset; positive values select fixed left truncation.
-    // The -1 input-budget sentinel is outside the uint32 field domain.
-    let prompt_truncation = (req.truncate_prompt_tokens != 0).then_some(PromptTruncation {
-        limit: PromptTruncationLimit::Fixed(u64::from(req.truncate_prompt_tokens)),
-        side: TruncationSide::Left,
-    });
+    let prompt_truncation = prompt_truncation(req.truncate_prompt_tokens, TruncationSide::Left);
 
     let prompt = match req.prompt {
         Some(pb::generate_request::Prompt::Text(text)) => Prompt::Text(text),
@@ -159,6 +150,60 @@ pub fn to_text_request(
         reasoning_ended: reasoning_gate.reasoning_ended,
         lora_request: None,
         arrival_time: None,
+    })
+}
+
+/// Convert a gRPC `EmbedRequest` into the internal `EmbeddingRequest`, with
+/// the same `model` rule as [`to_text_request`]. The caller sets the fields
+/// the server resolves: LoRA, data-parallel rank and arrival time.
+pub fn to_embedding_request(
+    req: pb::EmbedRequest,
+    served_model_names: &ServedModelNames,
+) -> Result<EmbeddingRequest, Status> {
+    check_model(&req.model, served_model_names)?;
+
+    let prompt = match req.prompt {
+        Some(pb::embed_request::Prompt::Text(text)) => Prompt::Text(text),
+        Some(pb::embed_request::Prompt::TokenIds(ids)) => Prompt::TokenIds(ids.ids),
+        None => return Err(Status::invalid_argument("prompt is required")),
+    };
+
+    Ok(EmbeddingRequest {
+        request_id: req.request_id,
+        prompt,
+        params: EmbeddingParams {
+            dimensions: req.dimensions,
+            use_activation: req.use_activation,
+        },
+        prompt_truncation: prompt_truncation(req.truncate_prompt_tokens, TruncationSide::Right),
+        add_special_tokens: true,
+        priority: req.priority,
+        cache_salt: Some(req.cache_salt).filter(|s| !s.is_empty()),
+        trace_headers: None,
+        data_parallel_rank: None,
+        session_id: req.session_id.filter(|s| !s.is_empty()),
+        lora_request: None,
+        arrival_time: None,
+    })
+}
+
+fn check_model(model: &str, served_model_names: &ServedModelNames) -> Result<(), Status> {
+    if served_model_names.accepts(Some(model)) {
+        Ok(())
+    } else {
+        Err(Status::not_found(format!("model `{model}` not found")))
+    }
+}
+
+/// Proto3 uses zero as unset; positive values select fixed truncation from
+/// `side`. The -1 input-budget sentinel is outside the uint32 field domain.
+fn prompt_truncation(
+    truncate_prompt_tokens: u32,
+    side: TruncationSide,
+) -> Option<PromptTruncation> {
+    (truncate_prompt_tokens != 0).then_some(PromptTruncation {
+        limit: PromptTruncationLimit::Fixed(u64::from(truncate_prompt_tokens)),
+        side,
     })
 }
 

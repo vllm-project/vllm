@@ -36,6 +36,7 @@ const OFFLOADED_PATHS: &[&str] = &[
     // gRPC routes:
     "/vllm.Inference/Generate",
     "/vllm.Inference/GenerateStream",
+    "/vllm.Inference/Embed",
 ];
 
 /// Return a Tower layer that runs selected data-plane requests on the request runtime,
@@ -134,6 +135,7 @@ mod tests {
         assert!(should_offload("/v1/systemone"));
         assert!(should_offload("/vllm.Inference/Generate"));
         assert!(should_offload("/vllm.Inference/GenerateStream"));
+        assert!(should_offload("/vllm.Inference/Embed"));
     }
 
     #[test]
