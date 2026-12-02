@@ -510,8 +510,11 @@ a peer fault (the all2all kernel timeout, `--cpu-distributed-timeout-seconds`,
 `engine_recovery_timeout_sec`, or when a kernel or CPU timeout is not shorter
 than `VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS`. Set
 `--cpu-distributed-timeout-seconds` explicitly; the gloo default is 1800 s.
-NCCL-based EPLB communicators (`torch_nccl`, `pynccl`) abort the process on a
-failed collective and cannot be used with fault tolerance.
+The `torch_nccl` EPLB communicator uses a torch NCCL process group; the NCCL
+watchdog aborts the process on a failed collective, so it cannot be used with
+fault tolerance. Use `nixl` instead. `pynccl` uses a raw NCCL communicator and
+is not subject to that watchdog. Elastic EP rejects `torch_gloo` and promotes
+`torch_nccl` to `pynccl`.
 
 ### Coordinating recovery
 
