@@ -103,6 +103,10 @@ async def client(server: RemoteOpenAIServer):
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(
+    envs.VLLM_USE_RUST_FRONTEND,
+    reason="render_fingerprint is not served by the Rust frontend yet",
+)
 async def test_worker_serves_its_render_fingerprint(client):
     """A worker must report the fingerprint a render server is compared with."""
     response = await client.get("/inference/v1/render_fingerprint")
