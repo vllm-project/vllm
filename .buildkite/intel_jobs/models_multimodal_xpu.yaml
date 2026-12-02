@@ -380,6 +380,5 @@ steps:
   commands:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'pip install av matplotlib ftfy &&
-    cd tests &&
+    'cd tests &&
     pytest --continue-on-collection-errors -v -s models/multimodal/pooling -m not core_model --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT --shard-id=$$BUILDKITE_PARALLEL_JOB || true'
