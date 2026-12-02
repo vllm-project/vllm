@@ -108,6 +108,8 @@ class SingleTypeKVCacheManager(ABC):
         block_size: int,
         max_in_flight_tokens: int,
         max_model_len: int,
+        *,
+        num_lookahead_tokens: int = 0,
     ) -> int | None:
         """Per-request admission cap in blocks, for managers that recycle blocks.
 
@@ -115,6 +117,9 @@ class SingleTypeKVCacheManager(ABC):
         (`max_allocated_blocks_per_request`) and the runtime admission gate, so requests
         admitted by startup can also be admitted at runtime. `None` means no
         cap: the request holds every block until it finishes.
+        `num_lookahead_tokens` is the configured KV-slot margin beyond
+        target scheduled tokens, separate from hash lookahead. Managers
+        whose Params already include that margin must count it only once.
         """
         return None
 
@@ -133,6 +138,7 @@ class SingleTypeKVCacheManager(ABC):
             block_size,
             max_in_flight_tokens=vllm_config.max_in_flight_tokens,
             max_model_len=max_model_len,
+            num_lookahead_tokens=vllm_config.num_lookahead_tokens,
         )
         if max_blocks is not None:
             return max_blocks
@@ -1111,13 +1117,15 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         block_size: int,
         max_in_flight_tokens: int,
         max_model_len: int,
+        *,
+        num_lookahead_tokens: int = 0,
     ) -> int | None:
         # Per-request real-held blocks plateau at this bound because
         # `remove_skipped_blocks` runs from `allocate_slots` before each chunk's
         # `get_num_blocks_to_allocate`. During chunked prefill, we hold KV for
-        # the last `sliding_window-1` computed tokens plus the in-flight tokens
-        # (frees happen on the processed-token basis); never more than
-        # `max_model_len`. An additional `extra_retained_tokens` trailing tokens
+        # the last `sliding_window-1` processed tokens plus the in-flight tokens
+        # and draft lookahead slots, capped at `max_model_len`. An additional
+        # `extra_retained_tokens` trailing tokens
         # are kept alive below the window for multi-module spec decoding.
         params = config.params
         assert isinstance(params, SlidingWindowManager.Params)
@@ -1125,12 +1133,13 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
             params.sliding_window
             - 1
             + params.extra_retained_tokens
-            + max_in_flight_tokens,
+            + max_in_flight_tokens
+            + num_lookahead_tokens,
             max_model_len,
         )
         # +1 because the sliding window may not start from the beginning of
         # the block. E.g. block size 4 and num_token 4 needs two blocks
-        # [XXCD][EF] to store the 6-token window [CDEF].
+        # [XXCD][EF] to store the 4-token window [CDEF].
         return cdiv(num_tokens, block_size) + 1
 
     @classmethod
@@ -1391,10 +1400,14 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
         block_size: int,
         max_in_flight_tokens: int,
         max_model_len: int,
+        *,
+        num_lookahead_tokens: int = 0,
     ) -> int | None:
         # The processed prefix's window plus one tail per in-flight step: steps
         # back only their own trailing tail, however long their chunk. Both
         # bounds cover the lookahead slots past the last allocation's tokens.
+        # This policy already owns the margin in Params. Do not add the
+        # global num_lookahead_tokens to it a second time.
         params = config.params
         assert isinstance(params, DFlashSlidingWindowManager.Params)
         window_blocks = super().max_admission_blocks(
@@ -1693,12 +1706,18 @@ class ChunkedLocalAttentionManager(SingleTypeKVCacheManager):
         block_size: int,
         max_in_flight_tokens: int,
         max_model_len: int,
+        *,
+        num_lookahead_tokens: int = 0,
     ) -> int | None:
         # During chunked prefill, we hold KV for at most one chunk window plus
-        # the in-flight tokens, since frees happen on the processed-token basis.
+        # the in-flight tokens and draft lookahead slots, since frees happen on
+        # the processed-token basis.
         assert isinstance(config.params, ChunkedLocalAttentionManager.Params)
         num_tokens = min(
-            config.params.attention_chunk_size + max_in_flight_tokens, max_model_len
+            config.params.attention_chunk_size
+            + max_in_flight_tokens
+            + num_lookahead_tokens,
+            max_model_len,
         )
         return cdiv(num_tokens, block_size)
 
@@ -3287,6 +3306,8 @@ class HiSparseResidentManager(_HiSparseAuxiliaryManager):
         block_size: int,
         max_in_flight_tokens: int,
         max_model_len: int,
+        *,
+        num_lookahead_tokens: int = 0,
     ) -> int | None:
         return cdiv(min(max_in_flight_tokens, max_model_len), block_size)
 
@@ -3488,6 +3509,8 @@ def create_single_type_manager(
     kv_cache_group: KVCacheGroup,
     max_in_flight_tokens: int,
     max_model_len: int,
+    *,
+    num_lookahead_tokens: int = 0,
     **kwargs,
 ) -> SingleTypeKVCacheManager:
     """Get the appropriate manager for a given KV cache group.
@@ -3497,6 +3520,7 @@ def create_single_type_manager(
         max_in_flight_tokens: The max tokens scheduled but not yet settled
             (one batch per concurrent step); see `VllmConfig.max_in_flight_tokens`
         max_model_len: The maximum context length the model could serve
+        num_lookahead_tokens: Draft slots reserved beyond scheduled tokens
     Returns:
         An instance of the appropriate SingleTypeKVCacheManager subclass
 
@@ -3513,6 +3537,7 @@ def create_single_type_manager(
         kv_cache_group.block_size,
         max_in_flight_tokens=max_in_flight_tokens,
         max_model_len=max_model_len,
+        num_lookahead_tokens=num_lookahead_tokens,
     )
     if max_admission_blocks is not None:
         kwargs["max_admission_blocks_per_request"] = max_admission_blocks

@@ -9,15 +9,21 @@ back), so `allocate_slots` frees on the processed-token basis:
 `num_computed_tokens - num_in_flight_tokens`.
 """
 
+from typing import cast
+
+import pytest
 import torch
 
+from vllm.config import ModelConfig, ParallelConfig, SpeculativeConfig
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import (
     ChunkedLocalAttentionManager,
+    DFlashSlidingWindowManager,
     SlidingWindowManager,
 )
 from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.outputs import ModelRunnerOutput
+from vllm.v1.request import RequestStatus
 
 from .utils import create_requests, create_scheduler, mock_kv
 
@@ -36,11 +42,17 @@ NUM_OUT_OF_CHUNK_BLOCKS = (NUM_PROMPT_TOKENS // CHUNK_SIZE) * CHUNK_SIZE // BLOC
 def _make_model_runner_output(
     scheduler_output: SchedulerOutput,
     token_id: int = 0,
+    *,
+    sampled_token_ids: list[list[int]] | None = None,
 ) -> ModelRunnerOutput:
     req_ids = list(scheduler_output.num_scheduled_tokens.keys())
     return ModelRunnerOutput(
         req_ids=req_ids,
-        sampled_token_ids=[[token_id] for _ in req_ids],
+        sampled_token_ids=(
+            [[token_id] for _ in req_ids]
+            if sampled_token_ids is None
+            else sampled_token_ids
+        ),
         logprobs=None,
         prompt_logprobs_dict={},
         pooler_output=[],
@@ -245,3 +257,149 @@ def test_connector_finish_frees_on_settled_basis():
     scheduler.update_from_output(out0, _make_model_runner_output(out0))
     scheduler._connector_finished(request)
     assert _num_null_blocks(scheduler, req_id) == NUM_OUT_OF_WINDOW_BLOCKS
+
+
+def _create_local_lookahead_scheduler(
+    manager_cls=SlidingWindowManager,
+    *,
+    lookahead=True,
+    async_scheduling=False,
+    budget=128,
+):
+    spec = None
+    if lookahead:
+        model = ModelConfig(
+            model="facebook/opt-125m",
+            dtype="float16",
+            seed=42,
+            max_model_len=1024,
+            skip_tokenizer_init=True,
+        )
+        spec = SpeculativeConfig(
+            method="draft_model",
+            model=model.model,
+            num_speculative_tokens=8,
+            target_model_config=model,
+            target_parallel_config=ParallelConfig(),
+        )
+    tensor = AttentionSpec(
+        block_size=16,
+        num_kv_heads=1,
+        head_size=1,
+        dtype=torch.float32,
+    )
+    params = (
+        {"attention_chunk_size": 16}
+        if manager_cls is ChunkedLocalAttentionManager
+        else {"sliding_window": 16}
+    )
+    if manager_cls is DFlashSlidingWindowManager:
+        params.update(
+            num_speculative_tokens=8, num_lookahead_tokens=8, max_in_flight_steps=1
+        )
+    return create_scheduler(
+        max_model_len=1024,
+        max_num_batched_tokens=budget,
+        max_num_seqs=2,
+        block_size=16,
+        num_blocks=128,
+        enable_prefix_caching=False,
+        skip_tokenizer_init=True,
+        speculative_config=spec,
+        async_scheduling=async_scheduling,
+        kv_cache_layer_config=manager_cls.layer_config(tensor, **params),
+    )
+
+
+@pytest.mark.parametrize(
+    "manager_cls,depth,lookahead",
+    [
+        pytest.param(SlidingWindowManager, 1, True, id="swa-sync"),
+        pytest.param(SlidingWindowManager, 2, True, id="swa-two-pending"),
+        pytest.param(ChunkedLocalAttentionManager, 1, True, id="chunked-local"),
+        pytest.param(SlidingWindowManager, 1, False, id="swa-no-lookahead"),
+        pytest.param(ChunkedLocalAttentionManager, 1, False, id="chunked-no-lookahead"),
+    ],
+)
+def test_local_admission_cap_covers_allocated_lookahead(manager_cls, depth, lookahead):
+    scheduler = _create_local_lookahead_scheduler(
+        manager_cls,
+        lookahead=lookahead,
+        async_scheduling=depth == 2,
+    )
+    assert scheduler.num_lookahead_tokens == (8 if lookahead else 0)
+    assert scheduler.vllm_config.max_in_flight_tokens == depth * 128
+    # Standalone AR charges one drafting input slot per request in each batch.
+    chunk = 127 if lookahead else 128
+    warmup = 2 if manager_cls is SlidingWindowManager else 1
+    request = create_requests(
+        1,
+        num_tokens=(warmup + depth) * chunk,
+        max_tokens=4,
+        block_size=16,
+    )[0]
+    scheduler.add_request(request)
+    for _ in range(warmup):
+        output = scheduler.schedule()
+        assert output.num_scheduled_tokens == {request.request_id: chunk}
+        assert not output.preempted_req_ids
+        assert request.is_prefill_chunk
+        scheduler.update_from_output(
+            output,
+            _make_model_runner_output(output, sampled_token_ids=[[]]),
+        )
+    assert request.num_computed_tokens == warmup * chunk
+    assert request.num_in_flight_tokens == 0
+    manager = scheduler.kv_cache_manager.coordinator.single_type_managers[0]
+    pending, held = [], []
+    for _ in range(depth):
+        output = scheduler.schedule()
+        assert output.num_scheduled_tokens == {request.request_id: chunk}
+        assert not output.preempted_req_ids
+        table = manager.req_to_blocks[request.request_id]
+        held.append(sum(not block.is_null for block in table))
+        pending.append((output, [[]] if request.is_prefill_chunk else [[7]]))
+    assert not request.is_prefill_chunk
+    assert request.num_in_flight_tokens == depth * chunk
+    if lookahead:
+        assert not output.skip_drafts
+    endpoint = len(table) * manager.block_size
+    required = request.num_computed_tokens + scheduler.num_lookahead_tokens
+    endpoint_backed = (
+        endpoint >= required and not table[(required - 1) // manager.block_size].is_null
+    )
+    cap = manager.max_admission_blocks_per_request
+    startup = scheduler.kv_cache_config.kv_cache_groups[
+        0
+    ].max_allocated_blocks_per_request(scheduler.vllm_config)
+    for output, samples in pending:
+        scheduler.update_from_output(
+            output,
+            _make_model_runner_output(output, sampled_token_ids=samples),
+        )
+    assert request.num_in_flight_tokens == 0
+    scheduler.finish_requests([request.request_id], RequestStatus.FINISHED_ABORTED)
+    assert not scheduler.requests
+    assert scheduler.kv_cache_manager.block_pool.get_usage() == 0
+    assert request.request_id not in manager.req_to_blocks
+    assert endpoint >= required and endpoint_backed
+    assert startup == cap
+    if not lookahead:
+        assert cap == (10 if manager_cls is SlidingWindowManager else 9)
+    # The original caps are one block below the actual final-prefill holdings:
+    # SWA: 11/19 vs 10/18; aligned chunked-local: 10 vs 9.
+    assert max(held) <= cap
+
+
+def test_dflash_admission_counts_its_existing_lookahead_margin_once():
+    scheduler = _create_local_lookahead_scheduler(DFlashSlidingWindowManager, budget=24)
+    manager = scheduler.kv_cache_manager.coordinator.single_type_managers[0]
+    assert type(manager) is DFlashSlidingWindowManager
+    params = cast(DFlashSlidingWindowManager.Params, manager.manager_config.params)
+    assert params.num_lookahead_tokens == 8
+    assert scheduler.num_lookahead_tokens == 8
+    startup = scheduler.kv_cache_config.kv_cache_groups[
+        0
+    ].max_allocated_blocks_per_request(scheduler.vllm_config)
+    # This is the existing window-dominated bound; adding global L again gives 5.
+    assert startup == manager.max_admission_blocks_per_request == 4

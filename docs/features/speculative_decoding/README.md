@@ -42,6 +42,19 @@ For reproducible measurements in your environment, use
 [`examples/features/speculative_decoding/spec_decode_offline.py`](../../../examples/features/speculative_decoding/spec_decode_offline.py)
 or the [benchmark CLI guide](../../benchmarking/cli.md).
 
+## KV cache memory
+
+Speculative methods that reserve KV lookahead slots need cache space beyond
+the target tokens scheduled in a step. For sliding-window and chunked-local
+attention, vLLM automatically includes this lookahead in the per-request
+KV-cache bounds used for startup capacity estimates and request admission,
+together with the live attention window and in-flight tokens. No additional option is needed.
+
+For a fixed amount of KV cache memory, this can lower the reported maximum
+concurrency or require a larger cache to pass the startup memory check. See
+[GPU memory utilization](../../configuration/optimization.md#gpu-memory-utilization)
+for cache sizing controls.
+
 ## DSpine
 
 DSpine drafts tokens in parallel with adjacent causal injection and

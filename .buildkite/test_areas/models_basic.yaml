@@ -236,6 +236,24 @@ steps:
       - pytest -v -s models/hy_v4/test_flash_dp_config.py
       - pytest -v -s models/test_dsv4_mono_decode.py
 
+- label: ":nvidia: (B200) Inkling2 speculative cache bounds"
+  key: inkling2-speculative-cache-bounds
+  timeout_in_minutes: 20
+  device: b200-k8s
+  num_devices: 1
+  source_file_dependencies:
+  - vllm/models/inkling2/
+  - vllm/cute_utils/
+  - cmake/external_projects/tml_fa4.cmake
+  - tests/models/inkling2/test_model.py
+  - tests/conftest.py
+  - vllm/v1/core/single_type_kv_cache_manager.py
+  - vllm/v1/core/kv_cache_coordinator.py
+  - vllm/v1/core/kv_cache_manager.py
+  - vllm/v1/core/sched/scheduler.py
+  commands:
+    - pytest -v -s models/inkling2/test_model.py::test_dspark_prefill_cache_cap_covers_real_allocations
+
 - label: ":nvidia: (B200) Inkling"
   key: inkling-unit-tests-b200
   automatic_shard: true
@@ -254,6 +272,7 @@ steps:
       pytest -v -s
       models/inkling
       models/inkling2
+      --deselect models/inkling2/test_model.py::test_dspark_prefill_cache_cap_covers_real_allocations
   mirror:
     amd:
       automatic_shard: true

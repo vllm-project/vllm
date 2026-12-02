@@ -255,6 +255,7 @@ def test_hisparse_sparse_full_attention_owns_rank_local_complete_kv(monkeypatch)
         scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
         speculative_config=None,
         max_in_flight_tokens=128,
+        num_lookahead_tokens=0,
         kv_transfer_config=KVTransferConfig(
             kv_connector="HiSparseConnector",
             kv_role="kv_both",
