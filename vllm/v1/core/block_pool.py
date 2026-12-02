@@ -803,6 +803,31 @@ class BlockPool:
         self._emit_block_removed_events(evicted_hashes)
         return True
 
+    def drop_cached_blocks(
+        self, blocks: Iterable[tuple[KVCacheBlock, BlockHashWithGroupId]]
+    ) -> int:
+        """Drop the cache entries of free blocks no request will read again and
+        put them first in the free queue, so they are reused before any cached
+        block. A block is skipped when a request holds it, when the pool reused
+        it since (its hash changed), or when it belongs to another pool.
+        Returns the blocks dropped.
+        """
+        dropped = []
+        for block, block_hash in blocks:
+            if (
+                block.is_null
+                or block.ref_cnt != 0
+                or block.block_hash != block_hash
+                or block.prev_free_block is None
+                or (block.pool is not None and block.pool is not self._weak_self)
+            ):
+                continue
+            self._maybe_evict_cached_block(block)
+            self.free_block_queue.remove(block)
+            dropped.append(block)
+        self.free_block_queue.prepend_n(dropped)
+        return len(dropped)
+
     def touch(self, blocks: Sequence[KVCacheBlock]) -> None:
         """Touch a block increases its reference count by 1, and may remove
         the block from the free queue. This is used when a block is hit by

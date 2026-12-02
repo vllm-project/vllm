@@ -95,6 +95,9 @@ STEP_COLUMNS = (
     # group during scheduling, usage from the scheduler stats.
     "kv_free_blocks",
     "kv_evicted",
+    # Blocks of rewritten prompt tails dropped since the previous step (see
+    # `vllm.v1.core.sched.dead_branches`).
+    "kv_dead_dropped",
     "kv_usage",
     # Speculative decoding results processed with this step's output.
     "spec_drafts",
@@ -114,6 +117,7 @@ STEP_COLUMNS = (
 
 REQUEST_COLUMNS = (
     "request_id",
+    "session_id",
     "kind",
     "status",
     "prompt_tokens",
@@ -281,6 +285,7 @@ class FlightRecorder:
         # byte so the eviction hook can't index out of range.
         self.evictions = [0] * 256
         self._num_kv_groups = 1
+        self._dead_dropped = 0
 
         # Engine-thread accumulators between a step's wait and its update.
         self._in_wait = False
@@ -557,6 +562,10 @@ class FlightRecorder:
         row[_S["kv_free_blocks"]] = (
             scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
         )
+        dead = getattr(scheduler, "dead_branches", None)
+        dropped = dead.dropped_blocks if dead is not None else 0
+        row[_S["kv_dead_dropped"]] = dropped - self._dead_dropped
+        self._dead_dropped = dropped
         evictions = self.evictions
         num_groups = self._num_kv_groups
         row[_S["kv_evicted"]] = evictions[:num_groups]
@@ -734,6 +743,7 @@ class FlightRecorder:
             self._requests.append(
                 [
                     request.request_id,
+                    request.session_id,
                     _request_kind(request),
                     request.status.name,
                     request.num_prompt_tokens,

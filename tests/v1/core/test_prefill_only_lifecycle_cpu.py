@@ -276,6 +276,7 @@ def scheduler(engine, requests):
     result.reply_first = False
     result._flight = None
     result.prefill_graph_sizes = ()
+    result.dead_branches = None
     result.__dict__.update(
         requests={r.request_id: r for r in requests},
         running=list(requests),

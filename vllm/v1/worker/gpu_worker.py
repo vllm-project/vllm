@@ -1799,6 +1799,15 @@ class Worker(WorkerBase):
         """Pause or resume the flight recorder; None when it is off."""
         return flight_recorder.set_active(active)
 
+    def set_dead_branch_eviction(self, enabled: bool) -> bool:
+        """Switch dropping a session's rewritten prompt tails from the prefix
+        cache (`vllm.v1.core.sched.dead_branches`). The scheduler shares this
+        process with the single-GPU `UniProcExecutor`."""
+        from vllm.v1.core.sched import dead_branches
+
+        dead_branches.ENABLED = enabled
+        return enabled
+
     def flight_profile_python(
         self, seconds: float, rate: int = 50
     ) -> dict[str, Any] | None:

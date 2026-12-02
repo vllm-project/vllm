@@ -61,6 +61,7 @@ def use_fake_gpu(recorder, event_sets=3, copy_pairs=2):
 def make_request(req_id, prompt, computed, *, prefill_only=False, max_tokens=64):
     return SimpleNamespace(
         request_id=req_id,
+        session_id="session-1",
         prefill_only=prefill_only,
         max_tokens=max_tokens,
         num_prompt_tokens=prompt,

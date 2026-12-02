@@ -41,6 +41,7 @@ from vllm.v1.core.encoder_cache_manager import (
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
+from vllm.v1.core.sched.dead_branches import DeadBranches
 from vllm.v1.core.sched.graph_padding import graph_padding
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
 from vllm.v1.core.sched.output import (
@@ -438,6 +439,15 @@ class Scheduler(SchedulerInterface):
             enable_mamba_shared_prefix_checkpoint=(
                 self.cache_config.enable_mamba_shared_prefix_checkpoint
             ),
+        )
+        self.dead_branches: DeadBranches | None = (
+            DeadBranches(
+                self.kv_cache_manager.block_pool,
+                hash_block_size,
+                [g.kv_cache_spec.block_size for g in kv_cache_config.kv_cache_groups],
+            )
+            if self.cache_config.enable_prefix_caching
+            else None
         )
         # Mamba managers already account for their speculative state blocks.
         num_spec_decode_tokens = (
@@ -3421,6 +3431,8 @@ class Scheduler(SchedulerInterface):
                 self.connector.on_new_request(request)
             self._enqueue_waiting_request(request)
             self.requests[request.request_id] = request
+            if self.dead_branches is not None:
+                self.dead_branches.on_new_request(request)
             if self.spec_decode_metrics_level != "none":
                 request.spec_decode_metrics = RequestSpecDecodeMetrics.new(
                     self.num_spec_tokens
@@ -3566,6 +3578,11 @@ class Scheduler(SchedulerInterface):
         """Free the request's KV blocks, deferring the return to the block
         pool when an in-flight GPU step may still write them.
         """
+        if self.dead_branches is not None:
+            self.dead_branches.on_request_finished(
+                request,
+                self.kv_cache_manager.coordinator.get_blocks(request.request_id),
+            )
         if self._request_blocks_can_be_freed(request):
             self.kv_cache_manager.free(request)
             return
