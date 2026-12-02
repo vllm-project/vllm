@@ -21,6 +21,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
     SchedulerOffloadConfig,
 )
 from vllm.platforms import current_platform
+from vllm.utils.math_utils import round_up
 from vllm.v1.core.kv_cache_planning import kv_cache_groups_tp_replicas
 from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
 from vllm.v1.core.single_type_kv_cache_manager import (
@@ -49,6 +50,7 @@ from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
 def _make_vllm_config(
     *,
     extra_config: dict[str, Any] | None = None,
+    use_mla: bool = False,
     tensor_parallel_size: int = 1,
     pipeline_parallel_size: int = 1,
     prefill_context_parallel_size: int = 1,
@@ -63,7 +65,7 @@ def _make_vllm_config(
     config.cache_config.prefix_cache_retention_interval = None
     config.model_config.model = "test-model"
     config.model_config.max_model_len = 4096
-    config.model_config.use_mla = False
+    config.model_config.use_mla = use_mla
     # _full_attention_spec's heads at tp=1: the parallelism-agnostic gate
     # requires the head shard to cover the model's KV heads exactly
     config.model_config.get_total_num_kv_heads.return_value = 4
@@ -296,7 +298,7 @@ def _parallelism_agnostic(
     canonical: bool = False,
 ) -> bool:
     config = _make_vllm_config(
-        extra_config={"canonical_layout": True} if canonical else None
+        extra_config={"canonical_layout": True} if canonical else None,
     )
     kv_cache_config = KVCacheConfig(
         num_blocks=0,
@@ -311,6 +313,7 @@ def _parallelism_agnostic(
 def _replicated_layout(
     kv_cache_config: KVCacheConfig,
     *,
+    extra_config: dict[str, Any] | None = None,
     tensor_parallel_size: int = 4,
     pipeline_parallel_size: int = 1,
     prefill_context_parallel_size: int = 1,
@@ -321,12 +324,13 @@ def _replicated_layout(
     world_size: int | None = None,
 ) -> bool:
     config = _make_vllm_config(
+        extra_config=extra_config,
         tensor_parallel_size=tensor_parallel_size,
         pipeline_parallel_size=pipeline_parallel_size,
         prefill_context_parallel_size=prefill_context_parallel_size,
         decode_context_parallel_size=decode_context_parallel_size,
+        use_mla=use_mla,
     )
-    config.model_config.use_mla = use_mla
     config.parallel_config.distributed_executor_backend = distributed_executor_backend
     config.parallel_config.nnodes = nnodes
     if world_size is not None:
@@ -1108,7 +1112,7 @@ def test_replicated_layout_for_dsa_style_groups(
         ({"distributed_executor_backend": "ray"}, "ray"),
         ({"distributed_executor_backend": "uni"}, "uni"),
         ({"distributed_executor_backend": type("DummyExecutor", (), {})}, "class"),
-        ({"nnodes": 2}, "multi-node"),
+        ({"nnodes": 4}, "one-rank-per-node"),
     ],
     ids=[
         "tp1",
@@ -1120,11 +1124,17 @@ def test_replicated_layout_for_dsa_style_groups(
         "ray",
         "uni",
         "class",
-        "multi-node",
+        "one-rank-per-node",
     ],
 )
 def test_replicated_layout_parallel_gate(kwargs: dict[str, Any], case: str):
     assert not _replicated_layout(_make_mla_kv_cache_config(), **kwargs), case
+
+
+def test_multi_node_mla_replication_is_independent_of_backend():
+    assert _replicated_layout(
+        _make_mla_kv_cache_config(), nnodes=2, extra_config={"spec_name": "CustomSpec"}
+    )
 
 
 _SWA_SPEC = SlidingWindowManager.layer_config(
@@ -1202,8 +1212,8 @@ def test_uncertifiable_canonical_layout_resets_replication(
         config = _make_vllm_config(
             tensor_parallel_size=2,
             extra_config={"canonical_layout": True} if canonical else None,
+            use_mla=True,
         )
-        config.model_config.use_mla = True
 
         group = make_kv_cache_group(["layer"], spec)
         PAGE = group.page_size_bytes
@@ -1282,6 +1292,46 @@ def test_canonical_mla_dsa_rows_are_tp_independent(tp_size, scheduler):
     mapper = FileMapper.from_offloading_spec("/cache", spec, parallel_agnostic=True)
     assert mapper.get_run_config()["tp_size"] == 1
     assert mapper.get_run_config()["replicated_layout"] is True
+
+
+@pytest.mark.parametrize(
+    "total_kv_heads,tp_size,canonical",
+    [(4, 2, True), (1, 4, True), (2, 4, True), (1, 4, False)],
+    ids=["sharded", "fully-replicated", "partially-replicated", "noncanonical"],
+)
+def test_canonical_gqa_file_size_matches_across_tp(total_kv_heads, tp_size, canonical):
+    """A shared file namespace must not grow when TP replicates KV heads."""
+    config = _make_vllm_config(
+        tensor_parallel_size=tp_size,
+        extra_config={"canonical_layout": canonical, "cpu_bytes_to_use": 1 << 20},
+    )
+    get_kv_heads = config.model_config.get_total_num_kv_heads
+    assert isinstance(get_kv_heads, MagicMock)
+    get_kv_heads.return_value = total_kv_heads
+    config.cache_config.kv_cache_layout = "LBNHC"
+    config.parallel_config.distributed_executor_backend = "mp"
+    cache_spec = AttentionSpec(
+        block_size=16,
+        num_kv_heads=max(1, total_kv_heads // tp_size),
+        head_size=128,
+        dtype=torch.float16,
+    )
+    kv_config = KVCacheConfig(
+        num_blocks=16,
+        kv_cache_tensors=[],
+        kv_cache_groups=[make_kv_cache_group(["layer"], cache_spec)],
+    )
+    off_config = build_offloading_config(config, kv_config)
+    off = TieringOffloadingSpec(off_config)
+    replicas = max(1, tp_size // total_kv_heads) if canonical else 1
+    assert off_config.canonical_kv_replicas == replicas
+    expected_bytes = 8192 * (
+        total_kv_heads if canonical else max(total_kv_heads, tp_size)
+    )
+    expected_bytes = round_up(expected_bytes, off.BLOCK_SIZE_ALIGNMENT)
+    assert off.kv_bytes_per_chunk == expected_bytes
+    assert off.num_chunks == (1 << 20) // expected_bytes
+    assert off.cpu_page_size_per_worker == cache_spec.page_size_bytes
 
 
 def test_parallelism_agnostic_disabled_on_v2_model_runner():
