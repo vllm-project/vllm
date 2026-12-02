@@ -39,7 +39,7 @@ from vllm.models.muse_spark.common.ops.fused_finalize import (
     fused_post_expert_finalize,
 )
 
-from .muse_moe_runner import MuseSparkAiterExperts, MuseSparkQuarkOCPMXFusedMoE
+from .muse_moe_runner import MuseSparkAiterExperts, MuseSparkMXFP4Method
 from .ops.compact_moe import compact_moe_experts, supports_compact_moe
 from .ops.decode_moe import (
     decode_moe_prep,
@@ -118,7 +118,7 @@ class MuseSparkDecodeMoE:
             and isinstance(post_norm, MuseSparkRMSNorm)
             and post_norm.variance_size_override is None
             and moe.moe_router.router_score_normalization == "sigmoid"
-            and isinstance(routed.quant_method, MuseSparkQuarkOCPMXFusedMoE)
+            and isinstance(routed.quant_method, MuseSparkMXFP4Method)
             and parallel.use_ep
             and parallel.tp_size == 1
             and supports_decode_moe_prep(moe.num_experts, moe.top_k)
@@ -401,7 +401,7 @@ def native_routes_token_counts(moe: "MuseSparkMoE", first: int, last: int) -> li
     layer's experts do not take native routes."""
     routed = moe.experts.routed_experts
     if not (
-        isinstance(routed.quant_method, MuseSparkQuarkOCPMXFusedMoE)
+        isinstance(routed.quant_method, MuseSparkMXFP4Method)
         and routed.moe_config.moe_parallel_config.use_ep
         and _aiter_kernels_available()
     ):

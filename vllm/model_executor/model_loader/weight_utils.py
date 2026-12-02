@@ -167,6 +167,31 @@ def maybe_download_from_modelscope(
     return None
 
 
+def _uses_deprecated_fp8_moe_requant(checkpoint_config: QuantizationConfig) -> bool:
+    if not current_platform.is_rocm() or envs.VLLM_FP8_MOE_REQUANT != "mxfp4":
+        return False
+
+    from vllm.model_executor.layers.quantization.fp8 import Fp8Config
+
+    return (
+        isinstance(checkpoint_config, Fp8Config)
+        and checkpoint_config.weight_block_size is not None
+        and checkpoint_config.store_dtype != "mxfp4"
+    )
+
+
+def _deprecated_env_online_args(checkpoint_config: QuantizationConfig):
+    """`--quantization-config` equivalent of the deprecated FP8 MoE env vars."""
+    if not _uses_deprecated_fp8_moe_requant(checkpoint_config):
+        return None
+
+    from vllm.model_executor.layers.quantization.online.legacy_env import (
+        fp8_moe_requant_args,
+    )
+
+    return fp8_moe_requant_args()
+
+
 # TODO(woosuk): Move this to other place.
 def get_quant_config(
     model_config: ModelConfig, load_config: LoadConfig
@@ -195,7 +220,19 @@ def get_quant_config(
     def maybe_compose_online_quantization(
         checkpoint_config: QuantizationConfig,
     ) -> QuantizationConfig:
+        if online_args is not None and _uses_deprecated_fp8_moe_requant(
+            checkpoint_config
+        ):
+            raise ValueError(
+                "VLLM_FP8_MOE_REQUANT (deprecated) and --quantization-config "
+                "cannot be used together. Remove VLLM_FP8_MOE_REQUANT."
+            )
         if online_args is None:
+            env_args = _deprecated_env_online_args(checkpoint_config)
+            if env_args is not None:
+                checkpoint_config.online_quantization_config = OnlineQuantizationConfig(
+                    env_args
+                )
             return checkpoint_config
         assert isinstance(online_args, QuantizationConfigArgs)
 

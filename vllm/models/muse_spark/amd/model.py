@@ -82,7 +82,7 @@ from .decode_moe import MuseSparkDecodeMoE
 from .mono import MuseSparkMono, maybe_attach_mono
 from .muse_moe_runner import (
     MuseMoERunner,
-    MuseSparkQuarkOCPMXFusedMoE,
+    MuseSparkMXFP4Method,
     MuseSparkRoutedExperts,
     token_sharded_moe_output,
 )
@@ -408,7 +408,7 @@ class MuseSparkMoE(nn.Module):
             norm is not None
             and norm.variance_size_override is None
             and isinstance(
-                self.experts.routed_experts.quant_method, MuseSparkQuarkOCPMXFusedMoE
+                self.experts.routed_experts.quant_method, MuseSparkMXFP4Method
             )
         )
 

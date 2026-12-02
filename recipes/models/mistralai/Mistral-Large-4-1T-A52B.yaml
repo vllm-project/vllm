@@ -139,12 +139,11 @@ variants:
       # Requant stays on MI350 Series, where it was measured. The MI325X
       # run kept the block-FP8 experts.
       mi350x: &fp8_mxfp4_requant
-        extra_env:
-          # FP8 → MXFP4 routed experts, layer by layer at load (peak memory:
-          # the MXFP4 model plus one layer of FP8 experts). a8w4 = FP8
-          # activations; a4w4 (MXFP4 activations) measured level with it at TP4.
-          VLLM_FP8_MOE_REQUANT: "mxfp4"
-          VLLM_FP8_MOE_REQUANT_ACT: "a8w4"
+        docker_image: "vllm/vllm-openai-rocm:nightly"
+        extra_args:
+          # Requantize routed experts layer by layer, using MXFP8 activations.
+          - "--quantization-config.moe"
+          - '{"weight":"mxfp4","activation":"mxfp8"}'
       mi355x: *fp8_mxfp4_requant
   mxfp4:
     model_id: "amd/Mistral-Large-4-1T-A52B-Quark-MXFP4"
@@ -571,15 +570,15 @@ presets:
     strategy: single_node_tp
     variants: [fp8]
     workload: "1–4 concurrent requests"
-    description: "Runs every MoE layer of a 1-, 2- or 4-request decode step as one persistent FlyDSL kernel (attention, indexer, router, MXFP4 experts and both all-reduces in one launch). Larger batches and prefill run the standard path. Needs TP4 and a4w4 experts; refuses to start otherwise."
+    description: "Runs every MoE layer of a 1-, 2- or 4-request decode step as one persistent FlyDSL kernel (attention, indexer, router, MXFP4 experts and both all-reduces in one launch). Larger batches and prefill run the standard path. Needs TP4 and a4w4 experts; refuses to start otherwise (the experts are checked once the weights are loaded)."
     tp: 4
     args:
       - "--additional-config"
       - '{"decode_backend":"latency_specialized"}'
+      - "--quantization-config.moe"
+      - "mxfp4"
       - "--max-num-seqs"
       - "64"
-    env:
-      VLLM_FP8_MOE_REQUANT_ACT: "a4w4"
     runbook: |
       Measured on MI350X, TP4, a4w4 experts, FP8 KV cache, against the
       standard decode on the same GPUs.
@@ -608,7 +607,7 @@ presets:
     strategy: single_node_tp
     variants: [mxfp4]
     workload: "1–4 concurrent requests"
-    description: "Runs every MoE layer of a 1-, 2- or 4-request decode step as one persistent FlyDSL kernel (attention, indexer, router, MXFP4 experts and both all-reduces in one launch). Larger batches and prefill run the standard path. Needs TP4 and a4w4 experts; refuses to start otherwise."
+    description: "Runs every MoE layer of a 1-, 2- or 4-request decode step as one persistent FlyDSL kernel (attention, indexer, router, MXFP4 experts and both all-reduces in one launch). Larger batches and prefill run the standard path. Needs TP4 and a4w4 experts; refuses to start otherwise (the experts are checked once the weights are loaded)."
     tp: 4
     args:
       - "--additional-config"
@@ -635,13 +634,13 @@ presets:
     strategy: single_node_tp
     variants: [fp8]
     workload: "1–4 concurrent requests"
-    description: "Runs every MoE layer of a 1-, 2- or 4-request decode step as one persistent FlyDSL kernel (attention, indexer, router, MXFP4 experts and both all-reduces in one launch). Larger batches and prefill run the standard path. Needs TP4 and a4w4 experts; refuses to start otherwise."
+    description: "Runs every MoE layer of a 1-, 2- or 4-request decode step as one persistent FlyDSL kernel (attention, indexer, router, MXFP4 experts and both all-reduces in one launch). Larger batches and prefill run the standard path. Needs TP4 and a4w4 experts; refuses to start otherwise (the experts are checked once the weights are loaded)."
     tp: 4
     args:
       - "--additional-config"
       - '{"decode_backend":"latency_specialized"}'
-    env:
-      VLLM_FP8_MOE_REQUANT_ACT: "a4w4"
+      - "--quantization-config.moe"
+      - "mxfp4"
     runbook: |
       Measured on MI355X, a4w4 experts, FP8 KV cache, DSpark: c1 / c4 TPOT p50
       3.56 / 6.14 ms on real prompts (1.05x / 1.02x vs the TP4 preset).
@@ -665,7 +664,7 @@ presets:
     strategy: single_node_tp
     variants: [mxfp4]
     workload: "1–4 concurrent requests"
-    description: "Runs every MoE layer of a 1-, 2- or 4-request decode step as one persistent FlyDSL kernel (attention, indexer, router, MXFP4 experts and both all-reduces in one launch). Larger batches and prefill run the standard path. Needs TP4 and a4w4 experts; refuses to start otherwise."
+    description: "Runs every MoE layer of a 1-, 2- or 4-request decode step as one persistent FlyDSL kernel (attention, indexer, router, MXFP4 experts and both all-reduces in one launch). Larger batches and prefill run the standard path. Needs TP4 and a4w4 experts; refuses to start otherwise (the experts are checked once the weights are loaded)."
     tp: 4
     args:
       - "--additional-config"
@@ -750,10 +749,11 @@ notes:
       hardware: [mi350x, mi355x]
     body: |
       Serve the FP8 checkpoint, whose routed experts are re-quantized to OCP
-      MXFP4 at load (`VLLM_FP8_MOE_REQUANT=mxfp4`; expert weights drop from
-      ~125 to ~69 GiB per GPU at TP8), or the AMD Quark MXFP4 checkpoint.
-      `VLLM_FP8_MOE_REQUANT_ACT` picks the activation format: `a8w4` (FP8, the
-      default) or `a4w4` (MXFP4, required by the specialized decode).
+      MXFP4 at load (expert weights drop from ~125 to ~69 GiB per GPU at TP8),
+      or serve the AMD Quark MXFP4 checkpoint. Online quantization uses
+      `--quantization-config.moe='{"weight":"mxfp4","activation":"mxfp8"}'`
+      for a8w4 (the default on MI350 Series), or `--quantization-config.moe mxfp4`
+      for a4w4 (required by the specialized decode).
   - title: "MI300 Series (gfx942): block-FP8 experts, TP8"
     when:
       hardware: ["arch:gfx942"]
@@ -818,8 +818,7 @@ troubleshooting:
       hardware: [amd]
     body: |
       The specialized decode is default-deny: it starts only at TP4 on
-      gfx950, with MXFP4 a4w4 experts (`VLLM_FP8_MOE_REQUANT=mxfp4
-      VLLM_FP8_MOE_REQUANT_ACT=a4w4`), Model Runner V2, an FP8 (E4M3) or bf16
+      gfx950, with MXFP4 a4w4 experts (`--quantization-config.moe mxfp4`), Model Runner V2, an FP8 (E4M3) or bf16
       latent KV cache and no context, data, pipeline or expert parallelism.
       The error lists every reason; fix them or drop `--additional-config`.
 
@@ -850,7 +849,9 @@ guide: |
   ## Prerequisites
 
   - **vLLM**: v0.34.0 or later, e.g. the `vllm/vllm-openai:v0.34.0` image.
-  - **AMD**: the ROCm image `vllm/vllm-openai-rocm:v0.34.0`.
+  - **AMD**: the ROCm image `vllm/vllm-openai-rocm:v0.34.0`, except for FP8
+    expert requantization on MI350 Series, which needs a ROCm nightly build
+    with MXFP8 activation support in `--quantization-config`.
   - **mistral_common**: `mistral_common[image] >= 1.13.0` (included in both images).
   - **MegaMoE** (P/D presets only): the image does not include `nvshmem4py-cu13`;
     install it in the container, or drop the `--kernel-config` flag.
@@ -896,8 +897,8 @@ guide: |
 
   ## AMD (ROCm)
 
-  Mistral Large 4 runs on AMD Instinct with the ROCm build of vLLM (image
-  `vllm/vllm-openai-rocm:v0.34.0`). The latent KV cache is plain FP8 (E4M3) by
+  Mistral Large 4 runs on AMD Instinct with the ROCm build of vLLM. The latent
+  KV cache is plain FP8 (E4M3) by
   default, 1.86x the capacity of bf16. On AMD hardware the generated command
   sets `VLLM_ROCM_USE_AITER=1`, which runs the MoE, GEMMs, MLA decode, RMSNorm
   and TP all-reduce on AITER kernels, plus two AITER tuning variables
@@ -906,7 +907,7 @@ guide: |
 
   On MI350 Series (gfx950) the routed experts run as OCP MXFP4 on AITER's fused
   MoE, either from the AMD Quark MXFP4 checkpoint or from the FP8 checkpoint
-  re-quantized at load (`VLLM_FP8_MOE_REQUANT=mxfp4`, layer by layer, so peak
+  re-quantized at load with `--quantization-config.moe` (layer by layer, so peak
   load memory stays low). With MXFP4 experts the model fits four GPUs, so one
   8-GPU node serves two TP4 replicas. The sparse MLA runs on AITER's MLA decode
   kernels (`ROCM_AITER_MLA_SPARSE`), and the DSA indexer on AITER's gfx950
