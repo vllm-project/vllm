@@ -6,6 +6,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from vllm.model_executor.models.qwen3_amd.specialized_decode.caches import (
+    gather_kv_bindings,
+)
 from vllm.model_executor.models.qwen3_amd.specialized_decode.config import (
     DecodeConfig,
     specialized_decode_config,
@@ -276,3 +279,38 @@ def test_row_major_bf16_rejects_wrong_shape():
     tensor = torch.zeros((2, 8), dtype=torch.bfloat16)
     with pytest.raises(ValueError, match="does not match"):
         _row_major_bf16("weight", tensor, (4, 8), keep)
+
+
+def _make_kv_model(*kvs):
+    return SimpleNamespace(
+        layers=[
+            SimpleNamespace(
+                self_attn=SimpleNamespace(attn=SimpleNamespace(kv_cache=kv))
+            )
+            for kv in kvs
+        ]
+    )
+
+
+def test_gather_kv_bindings_accepts_native_rocm_layout():
+    kv0 = torch.zeros((2, 3, 16, 1024), dtype=torch.bfloat16).transpose(0, 1)
+    kv1 = torch.zeros((2, 3, 16, 1024), dtype=torch.bfloat16).transpose(0, 1)
+    binding = gather_kv_bindings(_make_kv_model(kv0, kv1), 8, 128)
+    assert binding is not None
+    assert binding.block_size == 16
+    assert binding.num_blocks == 3
+    assert len(binding.key_caches) == 2
+    assert len(binding.value_caches) == 2
+    assert binding.key_ptrs[0] == binding.key_caches[0].data_ptr()
+    assert binding.value_ptrs[0] == binding.value_caches[0].data_ptr()
+
+
+def test_gather_kv_bindings_rejects_mixed_block_sizes():
+    kv0 = torch.zeros((3, 2, 16, 1024), dtype=torch.bfloat16)
+    kv1 = torch.zeros((3, 2, 32, 1024), dtype=torch.bfloat16)
+    assert gather_kv_bindings(_make_kv_model(kv0, kv1), 8, 128) is None
+
+
+def test_gather_kv_bindings_rejects_invalid_layout():
+    kv = torch.zeros((3, 2, 16, 1024), dtype=torch.bfloat16)
+    assert gather_kv_bindings(_make_kv_model(kv), 8, 128) is None

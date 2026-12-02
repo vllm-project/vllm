@@ -119,13 +119,12 @@ class Qwen3DenseSpecializedDecode:
         if bindings is None:
             self._off_reason = "kv_cache_layout"
             return False
-        keys, values, block_size = bindings
-        n = len(keys)
+        n = len(bindings.key_ptrs)
         rc = self.lib.mk_vllm_dense_bind(
             self._handle,
-            (ctypes.c_void_p * n)(*keys),
-            (ctypes.c_void_p * n)(*values),
-            block_size,
+            (ctypes.c_void_p * n)(*bindings.key_ptrs),
+            (ctypes.c_void_p * n)(*bindings.value_ptrs),
+            bindings.block_size,
         )
         if rc:
             self._off_reason = f"bind_failed:{rc}"
