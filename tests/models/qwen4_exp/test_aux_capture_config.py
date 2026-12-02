@@ -304,5 +304,6 @@ def test_qwen4_exp_admits_hidden_state_drafters(tmp_path, method, wrapped):
     )
     configured = replace(target, speculative_config=speculative)
     Qwen4ExpForConditionalGenerationConfig.verify_and_update_config(configured)
+    assert configured.speculative_config is not None
     assert configured.speculative_config.method == method
     assert configured.speculative_config.target_model_config is target.model_config
