@@ -219,8 +219,8 @@ When dynamically loading LoRA adapters, you may need to replace an existing adap
 
 When `load_inplace=True`, vLLM will replace the existing adapter with the new one.
 For an absolute local path, the Python load endpoint hashes the adapter weights
-and configuration at load time. Overwriting the files at that path then produces
-a different prefix-cache key. The files must remain stable until loading
+and configuration at load time. If either changes, reloading from the same path
+produces a different prefix-cache key. The files must remain stable until loading
 completes and match the files visible to the workers. For other sources, or
 when the frontend cannot read the files, use a new path for each revision.
 

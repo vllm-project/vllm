@@ -21,9 +21,8 @@ class LoRARequest(
         with the same lora_int_id already exists in the cache. This replaces
         the existing adapter in-place. If False (default), only loads if the
         adapter is not already loaded.
-    lora_cache_key: Optional key identifying a loaded adapter instance for
-        prefix caching. This lets runtime reloads invalidate same-name LoRA
-        prefix-cache entries without flushing unrelated cache blocks.
+    lora_cache_key: Optional string appended to the LoRA prefix-cache key,
+        such as a digest of the adapter files.
     """
 
     lora_name: str
