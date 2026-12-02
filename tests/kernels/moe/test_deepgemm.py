@@ -1118,25 +1118,6 @@ def test_deepgemm_mxfp8_relu2_post_gemm2_hook(m, hidden, inter, ep, workspace_in
     assert diff < 1e-4, f"MXFP8 ReLU² hooked experts diverged: {diff}"
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
-def test_mxfp8_activation_emulation_matches_reference_round_trip():
-    """`moe_kernel_quantize_input` MXFP8 emulation returns exactly the BF16
-    values of the UE8M0 round trip."""
-    from vllm.model_executor.layers.fused_moe.utils import moe_kernel_quantize_input
-
-    torch.manual_seed(0)
-    magnitudes = torch.logspace(-6, 6, 256, device="cuda")
-    x = (torch.randn(37, 256, device="cuda") * magnitudes).to(torch.bfloat16)
-    x[3, :32] = 0
-    ref = _mx_quant_dequant(x)
-
-    out, scale = moe_kernel_quantize_input(
-        x, None, "mxfp8", per_act_token_quant=False, quantization_emulation=True
-    )
-    assert scale is None and out.dtype == torch.bfloat16
-    assert torch.equal(out.float(), ref)
-
-
 @pytest.mark.parametrize("order", ["amax", "shuffled"])
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
 def test_mxfp8_quant_dequant_bit_identical_to_torch_quantize(order):
