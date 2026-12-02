@@ -1612,6 +1612,9 @@ def test_gdn_runtime_states_alias_planned_pages(layout, runner, num_blocks):
     "backend_name,k_width,v_width,fp8",
     [
         ("FLASH_ATTN", 64, 64, False),
+        ("TRITON_ATTN", 64, 64, False),
+        ("TRITON_ATTN", 64, 64, True),
+        ("TRITON_FLASH_ATTN", 256, 256, True),
         ("FLASH_ATTN_DIFFKV", 192, 128, False),
         ("TRITON_ATTN_DIFFKV", 192, 128, False),
         ("FLASH_ATTN_DIFFKV", 64, 128, True),
@@ -1660,7 +1663,7 @@ def test_bound_packed_and_kv_views(
         (k_width, v_width), dim=-1
     )
     for bound, previous in zip((k, v), (expected_k, expected_v)):
-        if backend_name.startswith("FLASH_ATTN"):
+        if backend_name.startswith("FLASH_ATTN") or backend_name == "TRITON_FLASH_ATTN":
             previous = canonicalize_singleton_dim_strides(previous)
         assert bound.dtype == previous.dtype
         assert bound.shape == previous.shape

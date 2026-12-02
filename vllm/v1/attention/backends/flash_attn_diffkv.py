@@ -4,16 +4,13 @@
 
 import torch
 
-from vllm.utils.torch_utils import (
-    canonicalize_singleton_dim_strides,
-)
 from vllm.v1.attention.backend import AttentionType
 from vllm.v1.attention.backends.fa_utils import (
     flash_attn_supports_kv_cache_dtype,
     get_flash_attn_version,
     is_flash_attn_varlen_func_available,
 )
-from vllm.v1.attention.backends.utils import get_diffkv_cache_views
+from vllm.v1.attention.backends.utils import get_dense_kv_cache_views
 from vllm.v1.attention.ops.triton_reshape_and_cache_flash import (
     triton_reshape_and_cache_flash_diffkv,
 )
@@ -37,13 +34,7 @@ class FlashAttentionDiffKVBackend(FlashAttentionBackend):
     def get_runtime_views(
         cls, kv_cache: torch.Tensor, spec: KVCacheSpec, layout: KVCacheLayout
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        page, key, value = get_diffkv_cache_views(kv_cache, spec)
-        # FA3/4 TMA loads require aligned strides even on singleton axes.
-        return (
-            page,
-            canonicalize_singleton_dim_strides(key),
-            canonicalize_singleton_dim_strides(value),
-        )
+        return get_dense_kv_cache_views(kv_cache, spec, canonicalize_strides=True)
 
     @classmethod
     def supports_head_size_v(cls, head_size: int, head_size_v: int) -> bool:

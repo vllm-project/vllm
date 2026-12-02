@@ -22,7 +22,7 @@ from vllm.v1.attention.backends.triton_attn import (
     TritonAttentionMetadata,
     TritonAttentionMetadataBuilder,
 )
-from vllm.v1.attention.backends.utils import get_diffkv_cache_views
+from vllm.v1.attention.backends.utils import get_dense_kv_cache_views
 from vllm.v1.attention.ops.triton_reshape_and_cache_flash import (
     triton_reshape_and_cache_flash_diffkv,
 )
@@ -78,7 +78,7 @@ class TritonAttentionDiffKVBackend(TritonAttentionBackend):
     def get_runtime_views(
         cls, kv_cache: torch.Tensor, spec: KVCacheSpec, layout: KVCacheLayout
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        return get_diffkv_cache_views(kv_cache, spec)
+        return get_dense_kv_cache_views(kv_cache, spec)
 
     @classmethod
     def supports_head_size_v(cls, head_size: int, head_size_v: int) -> bool:

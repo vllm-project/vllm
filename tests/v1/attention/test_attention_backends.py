@@ -730,12 +730,11 @@ def _test_backend_correctness(
         vllm_config.cache_config.kv_cache_layout = backend_layout.name
 
         bound_cache: torch.Tensor | tuple[torch.Tensor, ...] = kv_cache_for_backend
-        if backend_name == AttentionBackendEnum.FLASH_ATTN and kv_cache_dtype == "auto":
-            views = backend_cls.get_runtime_views(
-                kv_cache_for_backend, kv_cache_spec, backend_layout
-            )
-            if views is not None:
-                bound_cache = views
+        views = backend_cls.get_runtime_views(
+            kv_cache_for_backend, kv_cache_spec, backend_layout
+        )
+        if views is not None:
+            bound_cache = views
 
         backend_output = run_attention_backend(
             backend_name,

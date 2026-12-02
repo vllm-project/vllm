@@ -26,6 +26,7 @@ from vllm.utils.math_utils import cdiv, round_down
 from vllm.utils.torch_utils import (
     PIN_MEMORY,
     async_tensor_h2d,
+    canonicalize_singleton_dim_strides,
     np_to_pinned_tensor,
 )
 from vllm.v1.kv_cache_interface import (
@@ -62,8 +63,8 @@ PAD_SLOT_ID = -1
 NULL_BLOCK_ID = 0
 
 
-def get_diffkv_cache_views(
-    page: torch.Tensor, spec: KVCacheSpec
+def get_dense_kv_cache_views(
+    page: torch.Tensor, spec: KVCacheSpec, *, canonicalize_strides: bool = False
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Keep the packed writer page and bind token-major views for the reader."""
     assert isinstance(spec, AttentionSpec)
@@ -71,6 +72,10 @@ def get_diffkv_cache_views(
     if spec.kv_quant_mode == KVQuantMode.FP8_PER_TENSOR:
         reader = reader.view(current_platform.fp8_dtype())
     key, value = reader.split((spec.head_size, spec.head_size_v), dim=-1)
+    if canonicalize_strides:
+        # TMA requires aligned strides even on singleton axes.
+        key = canonicalize_singleton_dim_strides(key)
+        value = canonicalize_singleton_dim_strides(value)
     return page, key, value
 
 

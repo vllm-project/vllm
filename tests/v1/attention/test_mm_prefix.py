@@ -805,6 +805,8 @@ def test_composite_shared_cache_across_image_and_causal_steps(
             dtype=storage_dtype,
             device=DEVICE,
         )
+        layer.bind_kv_cache(cache, spec=spec, layout=KVCacheLayout.LBHNC)
+        cache = layer.kv_cache
         keys = torch.randn(209, 16, head_size, dtype=DTYPE, device=DEVICE)
         values = torch.randn_like(keys)
         if cache_dtype == "fp8_e4m3":

@@ -453,7 +453,7 @@ class DASHAttention(nn.Module):
         assert roles is not None
         assert isinstance(context.slot_mapping, dict)
         slots = context.slot_mapping[self.attn.layer_name]
-        cache = self.attn.kv_cache
+        cache = self.attn.kv_cache[0]
         if metadata.max_query_len == 1:
             result.copy_(
                 paged_dash_decode(

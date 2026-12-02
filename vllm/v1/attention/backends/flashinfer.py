@@ -2666,8 +2666,10 @@ class FlashInferImpl(AttentionImpl):
         nvfp4_kv_data = None
         nvfp4_kv_block_scales = None
         if isinstance(kv_cache, tuple):
-            kv_cache, k, ks, v, vs = kv_cache
-            nvfp4_kv_data, nvfp4_kv_block_scales = (k, v), (ks, vs)
+            if self.is_kvcache_nvfp4:
+                _, k, ks, v, vs = kv_cache
+                nvfp4_kv_data, nvfp4_kv_block_scales = (k, v), (ks, vs)
+            kv_cache = kv_cache[0]
         elif self.is_kvcache_nvfp4:
             nvfp4_kv_data, nvfp4_kv_block_scales, _ = _nvfp4_kv_views(
                 kv_cache, self.num_kv_heads
