@@ -13,6 +13,14 @@ the DP axis. Both default to 1 and must divide the DP size. For example,
 places one quarter of the padded embedding table and one eighth of the padded
 LM head on each device. Tied weights require equal factors.
 
+These are upstream engine options, including when running with a hardware
+plugin. Offline, pass `embedding_tensor_parallel_size` and
+`lmhead_tensor_parallel_size` directly to `LLM(...)`. For vLLM Ascend builds
+integrating this feature, remove both keys from
+`additional_config.finegrained_tp_config`: the legacy keys are rejected, even
+with values `0` or `1`. Use the upstream options only; no downstream config
+synchronization is needed.
+
 Embedding gathers token IDs, looks up the local vocabulary shard and
 reduce-scatters the vectors to their request owners. The LM head gathers
 sampled hidden states and exchanges projected vocabulary columns by all-to-all.
