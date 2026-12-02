@@ -90,6 +90,10 @@ class EvictionDiagnostics:
         primary = block.block_hash
         if primary is None:
             return
+        # Consume the block's offload-selection mark on every observed
+        # eviction (any reason, with or without a CPU copy), so it never
+        # outlives the hash lifetime it was taken for.
+        selected = self.selected_fn(block)
         group = get_group_id(primary)
         if group not in self.group_labels:
             return  # not prefix-cacheable
@@ -106,9 +110,9 @@ class EvictionDiagnostics:
         if present:
             c[3] += 1
         if self.events_enabled and reason != "reset":
-            self._record(block, reason, group, keys, present)
+            self._record(block, reason, group, keys, present, selected)
 
-    def _record(self, block, reason, group, keys, present) -> None:
+    def _record(self, block, reason, group, keys, present, selected) -> None:
         ev = {
             "event": EVENT_NAME,
             "ts": time.time(),
@@ -121,7 +125,7 @@ class EvictionDiagnostics:
             "num_keys": len(keys),
             "num_keys_on_cpu": present,
             "cpu_copy": False,
-            "selected_for_offload": self.selected_fn(block),
+            "selected_for_offload": selected,
             "reason": reason,
         }
         ev.update(self.context_fn())
@@ -168,10 +172,12 @@ class EvictionDiagnostics:
             "pct_without_cpu_copy": round(100.0 * c[2] / c[0], 3) if c[0] else 0.0,
         }
 
-    def maybe_log(self, force: bool = False) -> None:
+    def maybe_log(self, force: bool = False) -> bool:
+        """Log the counters once per interval (or now with force); returns
+        whether it logged."""
         now = time.monotonic()
         if not force and now - self._last_log < self.log_interval_s:
-            return
+            return False
         self._last_log = now
         s = self.summary("alloc")
         t = s["total"]
@@ -189,3 +195,4 @@ class EvictionDiagnostics:
             },
         )
         self.flush()
+        return True

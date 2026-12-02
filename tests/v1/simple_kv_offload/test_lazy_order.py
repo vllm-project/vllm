@@ -11,6 +11,7 @@ Queue notation in comments: head (evicted first) on the left.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import random
 
@@ -278,7 +279,7 @@ def test_b5_b4_reinsertion(ordered: bool) -> None:
     simulate_store_completion(sched, m.store_event)
     if ordered:
         assert queue_ids(pool)[:5] == [b5, b4, b3, b2, b1]
-        assert pool.release_order_stats["after"] == 1
+        assert pool.release_order_stats["own_batch_after"] == 1
     else:
         # Baseline: evict_first prepends B4 in front of B5.
         assert queue_ids(pool)[:5] == [b4, b5, b3, b2, b1]
@@ -371,8 +372,8 @@ def test_whole_batch_in_flight_falls_back_to_head() -> None:
     # No member left in the queue for the first block: prepended (evict_first
     # semantics), the others follow it in eviction order.
     assert queue_ids(pool)[:3] == t.release_order
-    assert pool.release_order_stats["fallback"] == 1
-    assert pool.release_order_stats["after"] == 2
+    assert pool.release_order_stats["fallback_head"] == 1
+    assert pool.release_order_stats["own_batch_after"] == 2
     check_integrity(pool)
     pool.free_blocks(fillers[4:])
 
@@ -613,6 +614,9 @@ def test_random_ops_keep_queue_integrity(seed: int, ordering) -> None:
             held.append(pool.get_new_blocks(n))
         check_integrity(pool)
         check_integrity(sched.cpu_block_pool)
+        assert sched.store_pressure_stats["store_blocks_pinned_now"] == sum(
+            len(t.gpu_block_ids) for t in sched._store_event_to_blocks.values()
+        )
     for ev in pending:
         simulate_store_completion(sched, ev)
     for blocks in held:
@@ -623,3 +627,282 @@ def test_random_ops_keep_queue_integrity(seed: int, ordering) -> None:
     assert pool.get_num_free_blocks() == pool.num_gpu_blocks - 1
     s = sched.get_evict_diag_summary()["total"]
     assert s["cached_evictions"] == s["with_cpu_copy"] + s["without_cpu_copy"]
+
+
+# ---------------------------------------------------------------------------
+# Review fixes (PR #71306)
+# ---------------------------------------------------------------------------
+def _two_batches(fix: SchedulerFixture):
+    pool = fix.gpu_block_pool
+    a = release(pool, 3)
+    b = release(pool, 3)
+    fillers = to_head(pool)
+    order = ids(reversed(a)) + ids(reversed(b))  # A3 A2 A1 B3 B2 B1
+    assert queue_ids(pool)[:6] == order
+    return a, b, fillers, order
+
+
+def test_order_between_batches_same_store_event() -> None:
+    fix = _fix(target=8)
+    pool, sched = fix.gpu_block_pool, fix.scheduler
+    _, _, fillers, order = _two_batches(fix)
+    m, t = scan(fix)
+    assert t.release_order == order
+    simulate_store_completion(sched, m.store_event)
+    assert queue_ids(pool)[:6] == order  # not B3 B2 B1 A3 A2 A1
+    assert pool.release_order_stats["older_batch_after"] == 1
+    check_integrity(pool)
+    pool.free_blocks(fillers)
+
+
+@pytest.mark.parametrize("first", ["A", "B"])
+def test_order_between_batches_separate_store_events(first: str) -> None:
+    fix = _fix(target=3)
+    pool, sched = fix.gpu_block_pool, fix.scheduler
+    a, b, fillers, order = _two_batches(fix)
+    ma, ta = scan(fix)  # window A3 A2 A1 -> batch A
+    mb, tb = scan(fix)  # then batch B
+    assert ta.release_order == order[:3] and tb.release_order == order[3:]
+    events = [ma, mb] if first == "A" else [mb, ma]
+    for m in events:
+        simulate_store_completion(sched, m.store_event)
+        check_integrity(pool)
+    assert queue_ids(pool)[:6] == order
+    pool.free_blocks(fillers)
+
+
+def test_reinsertion_after_older_queued_batch() -> None:
+    fix = _fix(target=8)
+    pool, sched = fix.gpu_block_pool, fix.scheduler
+    c = release(pool, 2)
+    a = release(pool, 3)
+    fillers = to_head(pool)
+    # C is already on the CPU, so only A is stored; C stays queued at the head.
+    cpu = sched.cpu_block_pool
+    cblks = cpu.get_new_blocks(2)
+    for g, cb in zip(c, cblks):
+        cpu._insert_block_hash(g.block_hash, cb, num_tokens=None)
+    cpu.free_blocks(cblks)
+    m, t = scan(fix)
+    assert t.release_order == ids(reversed(a))
+    pool.free_blocks(fillers[:3])  # unrelated uncached blocks to the head
+    simulate_store_completion(sched, m.store_event)
+    q = queue_ids(pool)
+    # A goes right after C1 (older batch), not to the head of the queue.
+    i = q.index(c[0].block_id)
+    assert q[i - 1 : i + 4] == [c[1].block_id, c[0].block_id] + ids(reversed(a))
+    check_integrity(pool)
+    pool.free_blocks(fillers[3:])
+
+
+def test_batch_walk_limit_falls_back() -> None:
+    fix = _fix(target=16)
+    pool, sched = fix.gpu_block_pool, fix.scheduler
+    pool.RELEASE_BATCH_WALK_LIMIT = 1
+    a = release(pool, 1)
+    release(pool, 1)
+    c = release(pool, 1)
+    fillers = to_head(pool)
+    m, t = scan(fix)
+    assert t.release_order == ids(a) + t.release_order[1:2] + ids(c)
+    simulate_store_completion(sched, m.store_event)
+    # First block: no queued anchor; the others anchor on the previous batch.
+    assert queue_ids(pool)[:3] == t.release_order
+    assert pool.release_order_stats["fallback_head"] == 1
+    assert pool.release_order_stats["batch_walk_capped"] == 1
+    check_integrity(pool)
+    pool.free_blocks(fillers)
+
+
+def test_offload_selection_mark_dies_with_the_evicted_hash() -> None:
+    """Same physical block, same hash, new lifetime: not 'selected'."""
+    fix = _fix(num_gpu_blocks=8, target=8, diag=EvictDiagConfig("events"))
+    pool, sched = fix.gpu_block_pool, fix.scheduler
+    req = make_request(num_blocks=1)
+    (blk,) = _allocate_gpu_blocks(pool, req, 1)
+    pool.free_blocks([blk])
+    fillers = to_head(pool)
+    m, _ = scan(fix)  # selected + stored
+    simulate_store_completion(sched, m.store_event)
+    (again,) = pool.get_new_blocks(1)  # evicted WITH a CPU copy
+    assert again is blk and not sched.evict_diag.events
+    assert blk.block_id not in sched._offload_selected
+    # Same physical block re-cached with the same hash, never selected again.
+    pool.cache_full_blocks(req, [blk], 0, 1, BLOCK_SIZE, 0)
+    pool.free_blocks([blk])
+    cpu = sched.cpu_block_pool
+    cpu_map = cpu.cached_block_hash_to_block
+    cpu_map.pop(blk.block_hash, cpu_map.get_one_block(blk.block_hash).block_id)
+    pool.free_blocks(fillers)
+    to_head(pool)
+    (evicted,) = pool.get_new_blocks(1)
+    assert evicted is blk
+    (ev,) = sched.evict_diag.events
+    assert ev["selected_for_offload"] is False
+
+
+def test_offload_selection_not_tracked_without_diagnostics() -> None:
+    fix = _fix(target=8, diag=EvictDiagConfig("off"))
+    pool = fix.gpu_block_pool
+    release(pool, 3)
+    to_head(pool)
+    scan(fix)
+    assert not fix.scheduler._offload_selected
+
+
+def test_selection_mark_cleared_by_invalidate_and_reset() -> None:
+    fix = _fix(target=8, diag=EvictDiagConfig("counters"))
+    pool, sched = fix.gpu_block_pool, fix.scheduler
+    b = release(pool, 2)
+    fillers = to_head(pool)
+    m, _ = scan(fix)
+    simulate_store_completion(sched, m.store_event)
+    assert set(sched._offload_selected) == set(ids(b))
+    pool.evict_blocks({b[0].block_id})
+    assert set(sched._offload_selected) == {b[1].block_id}
+    pool.free_blocks(fillers)
+    assert pool.reset_prefix_cache()
+    assert not sched._offload_selected
+
+
+@pytest.mark.parametrize("ordering", [None, OFF])
+def test_store_pressure_counters(ordering) -> None:
+    fix = _fix(target=8, ordering=ordering)
+    pool, sched = fix.gpu_block_pool, fix.scheduler
+    release(pool, 5)
+    fillers = to_head(pool)
+    free0 = pool.get_num_free_blocks()
+    m, _ = scan(fix)
+    sp = sched.get_store_pressure_stats()
+    assert sp["store_events"] == 1 and sp["store_blocks_pinned_now"] == 5
+    assert sp["store_blocks_pinned_max"] == 5
+    assert sp["store_batch_size_hist"] == {"5-8": 1}
+    assert sp["gpu_free_before_pin_mean"] == free0
+    assert sp["gpu_free_after_pin_min"] == free0 - 5
+    assert sp["gpu_free_min"] == 0  # all fillers held: nothing else free
+    obs = pool.allocation_failure_observer
+    obs(4, 3)  # fits if the 5 pinned store blocks were free
+    obs(9, 8)  # does not
+    obs(pool.num_gpu_blocks + 1, pool.num_gpu_blocks)  # Mamba deferral
+    sched.build_connector_meta(
+        dataclasses.replace(make_scheduler_output({}), preempted_req_ids={"r1"})
+    )
+    sp = sched.get_store_pressure_stats()
+    assert sp["alloc_failures"] == 3
+    assert sp["alloc_failures_non_capacity"] == 1
+    assert sp["alloc_failures_while_store_pinned"] == 2
+    assert sp["alloc_failures_store_pressure_confirmed"] == 1
+    assert sp["preemptions"] == 1
+    assert sp["preemptions_while_store_pinned"] == 1
+    assert sp["preemptions_with_confirmed_store_pressure"] == 1
+    simulate_store_completion(sched, m.store_event)
+    assert sched.get_store_pressure_stats()["store_blocks_pinned_now"] == 0
+    pool.free_blocks(fillers)
+
+
+def test_allocate_slots_reports_allocation_failure() -> None:
+    from tests.v1.core.test_prefix_caching import make_kv_cache_config
+    from tests.v1.core.test_prefix_caching import make_request as make_core_request
+    from vllm.utils.hashing import sha256
+    from vllm.v1.core.kv_cache_manager import KVCacheManager
+
+    manager = KVCacheManager(
+        make_kv_cache_config(BLOCK_SIZE, 11),
+        max_model_len=8192,
+        enable_caching=True,
+        hash_block_size=BLOCK_SIZE,
+        scheduler_block_size=BLOCK_SIZE,
+    )
+    calls = []
+    manager.block_pool.allocation_failure_observer = lambda r, d: calls.append((r, d))
+    req = make_core_request("r", list(range(BLOCK_SIZE * 20)), BLOCK_SIZE, sha256)
+    assert manager.allocate_slots(req, BLOCK_SIZE * 20) is None
+    assert calls
+    required, deficit = calls[-1]
+    assert required >= 20 and deficit == required - 10  # 10 usable blocks
+
+
+def _cpu_copy(sched, gpu_blocks, n_copies: int = 1) -> None:
+    cpu = sched.cpu_block_pool
+    for _ in range(n_copies):
+        cblks = cpu.get_new_blocks(len(gpu_blocks))
+        for g, cb in zip(gpu_blocks, cblks):
+            cpu._insert_block_hash(g.block_hash, cb, num_tokens=None)
+        cpu.free_blocks(cblks)
+
+
+@pytest.mark.parametrize("copies", [1, 2])
+def test_cpu_copy_lost_to_store_destination_allocation(copies: int) -> None:
+    #           B1 B2 B3
+    #   GPU:     Y  Y  Y
+    #   CPU:     Y  N  N     B1 is skipped; storing B2 B3 evicts a CPU copy of B1.
+    # CPU room: `copies` copies of B1 + 1 free block; the store needs 2.
+    fix = _fix(num_cpu_blocks=2 + copies, target=8, diag=EvictDiagConfig("counters"))
+    pool, sched = fix.gpu_block_pool, fix.scheduler
+    b = release(pool, 3)
+    fillers = to_head(pool)
+    _cpu_copy(sched, [b[0]], n_copies=copies)
+    m, t = scan(fix)
+    assert t.release_order == [b[2].block_id, b[1].block_id]
+    cpu_map = sched.cpu_block_pool.cached_block_hash_to_block
+    sp = sched.get_store_pressure_stats()
+    if copies == 1:
+        # The only CPU copy of B1 was taken as a destination.
+        assert cpu_map.get_one_block(b[0].block_hash) is None
+        assert sp["cpu_copies_lost_keys"] == 1
+        assert sp["cpu_copies_lost_blocks"] == 1
+        assert sp["cpu_copies_lost_store_events"] == 1
+        assert sp["cpu_copies_lost_keys_per_group"] == {0: 1}
+    else:
+        # One duplicate was taken, the other still protects B1.
+        assert cpu_map.get_one_block(b[0].block_hash) is not None
+        assert sp["cpu_copies_lost_keys"] == 0
+    simulate_store_completion(sched, m.store_event)
+    check_integrity(pool)
+    check_integrity(sched.cpu_block_pool)
+    pool.free_blocks(fillers)
+
+
+@pytest.mark.parametrize("seed", [0, 1, 2])
+def test_ordering_off_matches_upstream_queue_behaviour(seed: int) -> None:
+    """With the three optimizations off, the GPU and CPU free queues evolve
+    exactly as with plain upstream semantics (completion = prepend in
+    selection order), with or without diagnostics."""
+    runs = []
+    for diag in ("off", "events"):
+        rng = random.Random(seed)
+        fix = _fix(
+            num_gpu_blocks=40,
+            num_cpu_blocks=20,
+            target=4,
+            ordering=OFF,
+            diag=EvictDiagConfig(diag),
+        )
+        pool, sched = fix.gpu_block_pool, fix.scheduler
+        assert not pool._track_release_batches
+        trace = []
+        held, pending = [], []
+        for _ in range(300):
+            op = rng.random()
+            if op < 0.35 and pool.get_num_free_blocks() >= 4:
+                n = rng.randint(1, 4)
+                held.append(_allocate_gpu_blocks(pool, make_request(num_blocks=n), n))
+            elif op < 0.6 and held:
+                pool.free_blocks(reversed(held.pop(rng.randrange(len(held)))))
+            elif op < 0.8:
+                m = sched.build_connector_meta(make_scheduler_output({}))
+                if m.store_event >= 0:
+                    t = sched._store_event_to_blocks[m.store_event]
+                    assert list(m.store_gpu_blocks) == t.release_order
+                    pending.append(m.store_event)
+            elif pending:
+                ev = pending.pop(rng.randrange(len(pending)))
+                gids = list(sched._store_event_to_blocks[ev].gpu_block_ids)
+                expected = gids + [b for b in queue_ids(pool) if b not in gids]
+                simulate_store_completion(sched, ev)
+                # upstream: free_blocks(evict_first=True) prepends in order
+                if all(pool.blocks[g].ref_cnt == 0 for g in gids):
+                    assert queue_ids(pool) == expected
+            trace.append((queue_ids(pool), queue_ids(sched.cpu_block_pool)))
+        runs.append(trace)
+    assert runs[0] == runs[1]
