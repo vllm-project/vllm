@@ -810,12 +810,7 @@ def _make_gscale(num_experts: int) -> torch.Tensor:
     )
 
 
-def make_modular_kernel(
-    config: Config,
-    vllm_config: VllmConfig,
-    quant_config: FusedMoEQuantConfig,
-) -> mk.FusedMoEKernel:
-    # make moe config
+def make_moe_config(config: Config, vllm_config: VllmConfig) -> FusedMoEConfig:
     moe_parallel_config: FusedMoEParallelConfig = FusedMoEParallelConfig.make(
         tp_size_=get_tensor_model_parallel_world_size(),
         pcp_size_=get_pcp_group().world_size,
@@ -824,7 +819,7 @@ def make_modular_kernel(
         vllm_parallel_config=vllm_config.parallel_config,
     )
 
-    moe = FusedMoEConfig(
+    return FusedMoEConfig(
         num_experts=config.E,
         experts_per_token=config.topk,
         hidden_dim=config.K,
@@ -848,6 +843,13 @@ def make_modular_kernel(
         swiglu_beta=config.swiglu_beta,
     )
 
+
+def make_modular_kernel(
+    config: Config,
+    vllm_config: VllmConfig,
+    quant_config: FusedMoEQuantConfig,
+) -> mk.FusedMoEKernel:
+    moe = make_moe_config(config, vllm_config)
     prepare_finalize = maybe_make_prepare_finalize(
         moe=moe,
         quant_config=quant_config,
@@ -888,6 +890,7 @@ def _shuffle_weights_for_aiter(rank_weights: WeightTensors) -> WeightTensors:
 
 def _maybe_convert_weights_for_experts(
     config: Config,
+    vllm_config: VllmConfig,
     rank_weights: WeightTensors,
 ) -> WeightTensors:
     """Convert weights to expert-specific format (e.g., TrtLLM BlockMajorK)."""
@@ -921,16 +924,17 @@ def _maybe_convert_weights_for_experts(
                 convert_weight_to_mxfp4_moe_kernel_format,
             )
 
+            layer = torch.nn.Module()
+            layer.moe_config = make_moe_config(config, vllm_config)
+            assert layer.moe_config.use_mxfp4_w4a4_dsv4
             w1, w2, w1_scale, w2_scale, _, _ = (
                 convert_weight_to_mxfp4_moe_kernel_format(
                     mxfp4_backend=config.mxfp4_backend,
-                    layer=torch.nn.Module(),
+                    layer=layer,
                     w13_weight=rank_weights.w1.clone(),
                     w2_weight=rank_weights.w2.clone(),
                     w13_weight_scale=rank_weights.w1_scale.clone(),
                     w2_weight_scale=rank_weights.w2_scale.clone(),
-                    activation=config.activation,
-                    use_separated_a4w4=True,
                 )
             )
             return WeightTensors(w1=w1, w2=w2, w1_scale=w1_scale, w2_scale=w2_scale)
@@ -1018,7 +1022,7 @@ def run_modular_kernel(
 
     # weights for rank
     rank_weights = weights.slice_weights(pgi.rank, config.num_local_experts)
-    rank_weights = _maybe_convert_weights_for_experts(config, rank_weights)
+    rank_weights = _maybe_convert_weights_for_experts(config, vllm_config, rank_weights)
 
     if config.quant_dtype == "nvfp4":
         gscale = _make_gscale(config.num_local_experts)

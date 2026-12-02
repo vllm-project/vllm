@@ -233,6 +233,17 @@ PrepareMonolithicResultType = tuple[
 
 ReceiverType = Callable[[], PrepareResultType]
 
+# (w13, w2, w13_scale, w2_scale, w13_bias, w2_bias) returned by
+# `prepare_mxfp4_weights`. Triton backends return `PrecisionConfig` scales.
+Mxfp4MoEWeights = tuple[
+    torch.Tensor,
+    torch.Tensor,
+    Any,
+    Any,
+    torch.Tensor | None,
+    torch.Tensor | None,
+]
+
 ################################################################################
 # Prepare/Finalize
 ################################################################################
@@ -611,6 +622,10 @@ class FusedMoEExperts(ABC):
     # `prepare_fp8_weights(layer, w13, w2, w13_scale, w2_scale, w13_input_scale,
     # w2_input_scale) -> (w13, w2, w13_scale, w2_scale)` as a static method.
     # It is optional: without it, the loaded weights are used as is.
+    # Experts that run MXFP4 weights must define `prepare_mxfp4_weights(layer,
+    # w13, w2, w13_scale, w2_scale, w13_bias, w2_bias, activation_key) ->
+    # Mxfp4MoEWeights`. `activation_key` is the activation the experts run.
+    # Anything else they need comes from `layer.moe_config`.
 
     # Tensors this object allocates that its kernels read.
     kept_constants: tuple[str, ...] = ()

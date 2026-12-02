@@ -550,9 +550,13 @@ def test_mxfp4_kernel_format_passes_megakernel_weights_through_on_sm107(monkeypa
     w13_scale[0, 0, 0] = 128
     tensors = (w13, w2, w13_scale, w2_scale)
 
+    layer = torch.nn.Module()
+    layer.moe_config = make_dummy_moe_config()
+    layer.moe_config.moe_backend = FLASHINFER_MOE_EP_CUTEDSL
+
     def convert():
         return convert_weight_to_mxfp4_moe_kernel_format(
-            Mxfp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL, torch.nn.Module(), *tensors
+            Mxfp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL, layer, *tensors
         )
 
     monkeypatch.setattr(fi_ep, "_current_capability", lambda: (10, 7))
