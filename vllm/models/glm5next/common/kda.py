@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """GLM-5.3-Flash KDA layer with separate convolutions and a bounded safe gate."""
 
+from dataclasses import replace
+
 import torch
 from torch import nn
 from transformers import Glm5NextTextConfig
@@ -50,6 +52,7 @@ from vllm.model_executor.utils import (
     refill_derived,
     set_weight_attrs,
 )
+from vllm.models.glm5next.amd import kda_replayssm
 from vllm.models.glm5next.nvidia.ops.kda_prefill_conv import (
     causal_conv1d_planar,
     planar_conv_pays_off,
@@ -66,11 +69,14 @@ from vllm.utils.flashinfer import (
     has_flashinfer_packed_fused_kda_decode,
     has_flashinfer_recurrent_kda,
 )
+from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+from vllm.v1.kv_cache_interface import KVCacheLayerConfig
 from vllm.v1.worker.workspace import current_workspace_manager
 
 logger = init_logger(__name__)
+
 
 if current_platform.is_rocm():
     from vllm.models.glm5next.amd.ops.third_party.kda import (
@@ -417,6 +423,33 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
     def get_cache_checkpoint_alignment(self) -> int | None:
         return kda_prefill_checkpoint_alignment(self.kda_prefill_backend)
 
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig | None:
+        layer_config = super().get_kv_cache_config(vllm_config)
+        if not self.use_replayssm:
+            return layer_config
+        assert layer_config is not None
+        return replace(
+            layer_config,
+            manager_config=layer_config.manager_config.replace_params(
+                num_speculative_blocks=1
+            ),
+        )
+
+    def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
+        super().bind_kv_cache(kv_cache)
+        if self.use_replayssm:
+            self.kv_cache += kda_replayssm.ring_views(
+                kv_cache.squeeze(dim=(1, 2)),
+                self.local_num_heads,
+                self.head_dim,
+                self.get_state_dtype()[1],
+            )
+
+    def get_attn_backend(self) -> type[AttentionBackend]:
+        if self.use_replayssm:
+            return kda_replayssm.KDAReplaySSMVerifyBackend
+        return super().get_attn_backend()
+
     def get_state_dtype(
         self,
     ) -> tuple[torch.dtype, torch.dtype]:
@@ -573,22 +606,42 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                 dim=self.head_dim,
             )
 
-        # One option (`--kda-decode-backend`) for every decode row: with
-        # speculative decoding they are draft-verify rows of 1 + num_spec
-        # tokens, otherwise single-token rows.
-        self.kda_decode_backend = _resolve_kda_decode_backend(
-            additional_config.get("kda_decode_backend", "auto")
-            if isinstance(additional_config, dict)
-            else "auto",
-            self.local_num_heads,
-            self.head_dim,
-            self.conv_size,
-            1 + self.num_spec,
-            vllm_config.model_config.dtype,
-            conv_state_dtype,
-            recurrent_state_dtype,
-            self.kda_lower_bound,
-        )
+        self.use_replayssm = self.cache_config.use_replayssm
+        if self.use_replayssm:
+            if not current_platform.is_rocm():
+                raise ValueError(
+                    "GLM-5.3 KDA ReplaySSM in this build is only supported on ROCm"
+                )
+            self.kda_decode_backend = "replayssm"
+            kda_replayssm.check_supported(
+                vllm_config,
+                self.local_num_heads,
+                self.head_dim,
+                self.get_state_dtype(),
+                self.kda_lower_bound,
+            )
+            self.use_replayssm_trackers = vllm_config.use_replayssm_trackers
+            self.replayssm_buffer_len = self.cache_config.replayssm_buffer_len
+            self.replayssm_materializer = kda_replayssm.replayssm_materializer
+            self._replayssm_ring_start = torch.empty(0, dtype=torch.int32)
+            self._replayssm_prev_num_accepted = torch.empty(0, dtype=torch.int32)
+        else:
+            # One option (`--kda-decode-backend`) for every decode row: with
+            # speculative decoding they are draft-verify rows of 1 + num_spec
+            # tokens, otherwise single-token rows.
+            self.kda_decode_backend = _resolve_kda_decode_backend(
+                additional_config.get("kda_decode_backend", "auto")
+                if isinstance(additional_config, dict)
+                else "auto",
+                self.local_num_heads,
+                self.head_dim,
+                self.conv_size,
+                1 + self.num_spec,
+                vllm_config.model_config.dtype,
+                conv_state_dtype,
+                recurrent_state_dtype,
+                self.kda_lower_bound,
+            )
         # FlashInfer's [3, width, P] fp32 conv weight and fp32 norm weight,
         # built in process_weights_after_loading.
         self._fi_conv_weight: torch.Tensor | None = None
@@ -1139,7 +1192,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         g1 = g1[:, :num_actual_tokens]
         beta = beta[:, :num_actual_tokens]
 
-        (conv_state, recurrent_state) = constant_caches
+        conv_state, recurrent_state = constant_caches[:2]
         # conv_state must be (..., dim, width-1) for the conv kernels.
         # DS layout stores it that way directly; SD layout needs a transpose.
         # Layout is process-global and resolved once at init (see __init__).
@@ -1204,7 +1257,11 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             assert spec_state_indices_tensor is not None
             assert num_accepted_tokens is not None
             conv_idx = spec_state_indices_tensor[:, 0][:num_spec_decodes]
-            conv_mql = spec_state_indices_tensor.size(-1)
+            conv_mql = (
+                1 + self.num_spec
+                if self.use_replayssm
+                else spec_state_indices_tensor.size(-1)
+            )
             qkv_spec = causal_conv1d_update(
                 qkv_spec,
                 conv_state,
@@ -1274,7 +1331,33 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             if non_spec_token_indx is None or non_spec_token_indx.numel() == 0
             else None
         )
-        if use_spec:
+        if use_spec and self.use_replayssm:
+            cursors = kda_replayssm.step_cursors(self, attn_metadata_narrowed)
+            checkpoint, u_ring, k_ring, g_ring = constant_caches[1:]
+            assert lower_bound is not None
+            core_attn_out_spec = kda_replayssm.kda_replayssm_verify(
+                q=q_spec,
+                k=k_spec,
+                v=v_spec,
+                g=g1_spec,
+                beta=beta_spec,
+                a_log=self.A_log,
+                dt_bias=self.dt_bias,
+                query_start_loc=cursors.query_start_loc,
+                slot=cursors.slot,
+                ring_slot=cursors.ring_slot,
+                ring_start=cursors.ring_start,
+                num_committed=cursors.num_committed,
+                checkpoint=checkpoint,
+                u_ring=u_ring,
+                k_ring=k_ring,
+                g_ring=g_ring,
+                lower_bound=lower_bound,
+                scale=self.head_dim**-0.5,
+                window=self.replayssm_buffer_len,
+                out=spec_out,
+            )
+        elif use_spec:
             assert spec_state_indices_tensor is not None
             assert num_accepted_tokens is not None
             assert spec_query_start_loc is not None
