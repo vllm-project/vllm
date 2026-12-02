@@ -550,6 +550,20 @@ class CudaGraphManager:
             {desc.num_tokens for desc in self.graphs if desc.num_active_loras == 0}
         )
 
+    def captured_decode_shapes(self) -> list[tuple[int, int]]:
+        """Sorted (num_reqs, query_len) of the captured uniform-decode graphs,
+        ignoring LoRA and microbatch variants."""
+        return sorted(
+            {
+                (desc.num_reqs, desc.uniform_token_count)
+                for desc in self.graphs
+                if desc.num_active_loras == 0
+                and desc.num_ubatches == 1
+                and desc.num_reqs is not None
+                and desc.uniform_token_count is not None
+            }
+        )
+
     def dispatch(
         self,
         num_reqs: int,

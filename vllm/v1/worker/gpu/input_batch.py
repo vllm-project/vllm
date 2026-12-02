@@ -139,7 +139,11 @@ class InputBatch:
         input_buffers: InputBuffers,
         max_query_len: int | None = None,
         is_padding: bool = True,
+        num_scheduled_tokens: np.ndarray | None = None,
     ) -> "InputBatch":
+        """`num_scheduled_tokens` gives each request its token count; padding
+        up to `num_tokens` goes to the last request. Without it, tokens are
+        split evenly."""
         assert 0 < num_reqs <= num_tokens
         device = input_buffers.device
 
@@ -149,21 +153,37 @@ class InputBatch:
         expanded_idx_mapping = idx_mapping
         expanded_local_pos = torch.zeros(num_reqs, dtype=torch.int32, device=device)
 
-        # Distribute the remainder evenly so that no dummy request exceeds
-        # ceil(num_tokens / num_reqs) <= max_model_len tokens. Varlen graphs
-        # accept any split with non-empty slots, so this shape works for them
-        # too; attention metadata is built from the promised max_query_len.
-        base_tokens = num_tokens // num_reqs
-        num_extra = num_tokens % num_reqs
-        assert max_query_len is None or base_tokens + (num_extra > 0) <= max_query_len
-        num_scheduled_tokens = np.full(num_reqs, base_tokens, dtype=np.int32)
-        if num_extra > 0:
-            num_scheduled_tokens[-num_extra:] += 1
-        assert int(num_scheduled_tokens.sum()) == num_tokens
+        if num_scheduled_tokens is not None:
+            assert len(num_scheduled_tokens) == num_reqs
+            num_scheduled_tokens = num_scheduled_tokens.astype(np.int32)
+            num_scheduled_tokens[-1] += num_tokens - int(num_scheduled_tokens.sum())
+            assert int(num_scheduled_tokens.min()) > 0
+            assert max_query_len is None or (
+                int(num_scheduled_tokens.max()) <= max_query_len
+            )
+            # seq_len equals to query_len
+            input_buffers.seq_lens[:num_reqs].copy_(
+                torch.from_numpy(num_scheduled_tokens)
+            )
+        else:
+            # Distribute the remainder evenly so that no dummy request exceeds
+            # ceil(num_tokens / num_reqs) <= max_model_len tokens. Varlen graphs
+            # accept any split with non-empty slots, so this shape works for
+            # them too; attention metadata is built from the promised
+            # max_query_len.
+            base_tokens = num_tokens // num_reqs
+            num_extra = num_tokens % num_reqs
+            assert (
+                max_query_len is None or base_tokens + (num_extra > 0) <= max_query_len
+            )
+            num_scheduled_tokens = np.full(num_reqs, base_tokens, dtype=np.int32)
+            if num_extra > 0:
+                num_scheduled_tokens[-num_extra:] += 1
 
-        # seq_len equals to query_len
-        input_buffers.seq_lens[: num_reqs - num_extra] = base_tokens
-        input_buffers.seq_lens[num_reqs - num_extra : num_reqs] = base_tokens + 1
+            # seq_len equals to query_len
+            input_buffers.seq_lens[: num_reqs - num_extra] = base_tokens
+            input_buffers.seq_lens[num_reqs - num_extra : num_reqs] = base_tokens + 1
+        assert int(num_scheduled_tokens.sum()) == num_tokens
         # Pad for full CUDA graph mode.
         input_buffers.seq_lens[num_reqs:] = 0
         seq_lens = input_buffers.seq_lens[:num_reqs]
@@ -231,17 +251,27 @@ class InputBatch:
 def set_dummy_context(
     input_batch: InputBatch,
     block_tables: "BlockTables",
-    context_len: int,
+    context_len: int | np.ndarray,
     num_kv_blocks: int,
     max_model_len: int,
     input_block_tables: Sequence[torch.Tensor] | None = None,
 ) -> None:
     """Give each dummy request context_len of context, for profiling step cost
-    and for DCP FULL cudagraph capture."""
+    and for DCP FULL cudagraph capture. An array gives each request its own."""
     if input_block_tables is None:
         input_block_tables = block_tables.input_block_tables
     if not input_block_tables:
         # Attention-free models have no KV context to fabricate.
+        return
+    if isinstance(context_len, np.ndarray):
+        _set_dummy_contexts(
+            input_batch,
+            block_tables,
+            context_len,
+            num_kv_blocks,
+            max_model_len,
+            input_block_tables,
+        )
         return
     num_reqs = input_batch.num_reqs
     query_len = input_batch.max_query_len or int(input_batch.num_scheduled_tokens.max())
@@ -274,6 +304,49 @@ def set_dummy_context(
             % num_kv_blocks
         )
         block_table[:num_reqs, :num_blocks] = block_ids.view(num_reqs, num_blocks)
+
+
+def _set_dummy_contexts(
+    input_batch: InputBatch,
+    block_tables: "BlockTables",
+    context_lens: np.ndarray,
+    num_kv_blocks: int,
+    max_model_len: int,
+    input_block_tables: Sequence[torch.Tensor],
+) -> None:
+    num_reqs = input_batch.num_reqs
+    assert len(context_lens) == num_reqs
+    query_lens = input_batch.num_scheduled_tokens[:num_reqs]
+    context_lens = np.clip(context_lens, 0, np.maximum(max_model_len - query_lens, 0))
+    context_lens = context_lens.astype(np.int32)
+    if not context_lens.any():
+        return
+
+    context_lens_cpu = torch.from_numpy(context_lens)
+    input_batch.seq_lens += context_lens_cpu.to(input_batch.seq_lens.device)
+    input_batch.seq_lens_cpu_upper_bound += context_lens_cpu
+    input_batch.num_computed_tokens_np[:] = context_lens
+    input_batch.num_computed_prefill_tokens_np[:] = context_lens
+    local_pos = np.arange(input_batch.num_tokens, dtype=np.int64) - np.repeat(
+        input_batch.query_start_loc_np[:-1], query_lens
+    )
+    input_batch.positions.copy_(
+        torch.from_numpy(local_pos + np.repeat(context_lens, query_lens))
+    )
+
+    seq_lens = context_lens + query_lens
+    for block_table, block_size in zip(input_block_tables, block_tables.block_sizes):
+        num_blocks = np.minimum(-(-seq_lens // block_size), block_table.shape[1])
+        # Each request gets its own span of the pool, wrapping as in the
+        # uniform case.
+        starts = torch.from_numpy(np.cumsum(num_blocks) - num_blocks)
+        width = int(num_blocks.max())
+        block_ids = (
+            torch.arange(width, dtype=torch.int64).unsqueeze(0) + starts.unsqueeze(1)
+        ) % num_kv_blocks
+        block_table[:num_reqs, :width] = block_ids.to(
+            device=block_table.device, dtype=block_table.dtype
+        )
 
 
 @triton.jit

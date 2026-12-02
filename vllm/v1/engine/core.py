@@ -202,6 +202,14 @@ class EngineCore:
             kv_cache_config, vllm_config
         )
 
+        scheduler_kwargs: dict[str, Any] = {}
+        if getattr(Scheduler, "needs_step_costs", False):
+            # Timed by the workers once the KV cache has its final size.
+            tables: list[dict[str, Any] | None] = self.collective_rpc(
+                "get_step_cost_table"
+            )
+            scheduler_kwargs["step_costs"] = next((t for t in tables if t), None)
+
         self.scheduler: SchedulerInterface = Scheduler(
             vllm_config=vllm_config,
             kv_cache_config=kv_cache_config,
@@ -210,6 +218,7 @@ class EngineCore:
             collect_stats=self.collect_stats,
             block_size=scheduler_block_size,
             hash_block_size=hash_block_size,
+            **scheduler_kwargs,
         )
         self._initialize_effective_attention_block_size()
         self.use_spec_decode = vllm_config.speculative_config is not None

@@ -220,6 +220,10 @@ class SchedulerConfig:
     the default scheduler. Can be a class directly or the path to a class of
     form "mod.custom_class"."""
 
+    slo_config: dict[str, Any] | None = None
+    """TPOT and TTFT targets for the SLO scheduler, e.g. {"tpot_ms": 30,
+    "ttft_s": 2}. Setting it selects SLOScheduler unless scheduler_cls is set."""
+
     disable_hybrid_kv_cache_manager: bool | None = None
     """If set to True, KV cache manager will allocate the same size of KV cache
     for all attention layers even if there are multiple type of attention layers
@@ -303,6 +307,10 @@ class SchedulerConfig:
 
     def get_scheduler_cls(self) -> type["SchedulerInterface"]:
         if self.scheduler_cls is None:
+            if self.slo_config is not None:
+                from vllm.v1.core.sched.slo_scheduler import SLOScheduler
+
+                return SLOScheduler
             if self.async_scheduling:
                 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 
@@ -360,6 +368,7 @@ class SchedulerConfig:
             "policy",
             "disable_chunked_mm_input",
             "scheduler_cls",
+            "slo_config",
             "disable_hybrid_kv_cache_manager",
             "scheduler_reserve_full_isl",
             "watermark",
