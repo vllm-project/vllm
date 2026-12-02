@@ -604,7 +604,8 @@ def test_render_inkling_messages_direct_protocol():
 
 
 # ── Inkling2 ──────────────────────────────────────────────────────────────
-# Expected strings are the reference renderer's output for the same requests.
+# Expected strings match the reference renderer, except `tool_choice` directives
+# are intentionally emitted after history to preserve prefix caching.
 
 _INKLING2_VOCAB = {
     "<|endoftext|>": 199999,

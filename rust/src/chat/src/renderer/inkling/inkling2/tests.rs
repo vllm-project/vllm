@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-//! Expected prompts are the reference renderer's output for the same
-//! requests; they mirror `tests/renderers/test_inkling.py::TestInkling2Rendering`.
+//! Expected prompts match the reference renderer, except `tool_choice`
+//! directives are intentionally emitted after history to preserve prefix
+//! caching; they mirror `tests/renderers/test_inkling.py::TestInkling2Rendering`.
 
 use std::sync::Arc;
 
