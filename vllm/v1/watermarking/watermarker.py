@@ -63,6 +63,43 @@ class Watermarker(ABC):
     def context_width(self) -> int:
         raise NotImplementedError
 
+    @property
+    def supports_greedy(self) -> bool:
+        """Whether this watermarker can be applied to greedy (temperature=0) requests.
+
+        Logit-bias watermarkers (e.g. SBW) can watermark greedy decoding: the
+        bias shifts the argmax toward green tokens. Noise-based watermarkers
+        (e.g. Gumbel) cannot. Defaults to False (safe).
+        """
+        return False
+
+    def bias(
+        self,
+        logits: torch.Tensor,
+        contexts: torch.Tensor,
+        enabled_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        """Bias raw logits before top-k/top-p processing and sampling.
+
+        Called by the samplers before sampling-param processing for requests
+        with watermarking enabled when `supports_greedy` is True. Biasing
+        before top-k/top-p lets the bias promote a green token just outside
+        the candidate set.
+
+        Args:
+            logits: (B, V) raw logit tensor.
+            contexts: (B, context_width) PRF context per row (-1 padded).
+            enabled_mask: (B,) bool tensor, True for rows to watermark.
+
+        Returns:
+            The (possibly new) logits tensor; rows with enabled_mask False
+            must be left unchanged.
+
+        """
+        raise NotImplementedError(
+            "bias() must be implemented when supports_greedy is True"
+        )
+
     def sample(
         self,
         logits: torch.Tensor,
