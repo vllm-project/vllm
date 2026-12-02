@@ -7,6 +7,7 @@ import torch
 
 import vllm.envs as envs
 from vllm.config import get_current_vllm_config_or_none
+from vllm.distributed.parallel_state import in_tp_lane
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
@@ -51,8 +52,10 @@ class SharedExperts(torch.nn.Module):
         # an MK's finalize method.  We keep a list of outputs indexed by current
         # DBO ubatch id to handle this case.  If DBO is not enabled, the
         # index is always 0 and the second output list element is ignored.
+        # The prefill lane runs the same layers concurrently on another thread,
+        # so it gets its own pair of slots.
         self.enable_dbo = enable_dbo
-        self._output: list[torch.Tensor | None] = [None, None]
+        self._output: list[torch.Tensor | None] = [None] * 4
         self._layer = layer
         self._moe_config = moe_config
 
@@ -78,9 +81,9 @@ class SharedExperts(torch.nn.Module):
             self._stream = aux_stream()
             if self._stream is not None:
                 logger.debug_once("Enabled separate cuda stream for MoE shared_experts")
-                # One pair per DBO ubatch id to sync aux and main stream.
-                self._input_ready_event = [torch.cuda.Event(), torch.cuda.Event()]
-                self._output_ready_event = [torch.cuda.Event(), torch.cuda.Event()]
+                # One pair per output slot to sync aux and main stream.
+                self._input_ready_event = [torch.cuda.Event() for _ in range(4)]
+                self._output_ready_event = [torch.cuda.Event() for _ in range(4)]
 
     # TODO(bnell): Hack for elastic_ep. Get rid of this
     def _set_moe_config(self, new_moe_config: FusedMoEConfig):
@@ -167,7 +170,8 @@ class SharedExperts(torch.nn.Module):
 
     @property
     def _output_idx(self) -> int:
-        return dbo_current_ubatch_id() if self.enable_dbo else 0
+        ubatch = dbo_current_ubatch_id() if self.enable_dbo else 0
+        return ubatch + 2 * in_tp_lane()
 
     @property
     def output(self) -> torch.Tensor:
