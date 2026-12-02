@@ -67,8 +67,16 @@ def test_varlen_builders_pass_adaptive_gate(builder):
         layer_names=["layer"],
         kv_cache_spec=None,
         backend=SimpleNamespace(__name__=builder.__name__),
-        metadata_builders=[builder],
-        get_metadata_builder=lambda _: builder,
+        instances=[
+            SimpleNamespace(
+                get_cudagraph_support=lambda: builder.get_cudagraph_support(
+                    config, None
+                ),
+                get_varlen_cudagraph_max_query_len=lambda: (
+                    builder.get_varlen_cudagraph_max_query_len(config, None)
+                ),
+            )
+        ],
     )
     assert (
         get_varlen_cudagraph_unsupported_backend(

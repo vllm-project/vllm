@@ -78,12 +78,13 @@ def _prepare(state, batch):
     state.prepare_attn(
         batch, CUDAGraphMode.NONE, (), slot_mappings, [], KV_CACHE_CONFIG
     )
-    swa_builder = MagicMock(spec=DeepseekSparseSWAMetadataBuilder)
+    swa = SimpleNamespace(
+        metadata_builder=MagicMock(spec=DeepseekSparseSWAMetadataBuilder)
+    )
+    other = SimpleNamespace(metadata_builder=MagicMock())
     extra = state.seen["extra"]
-    replay_start = extra.get_extra_attn_kwargs(swa_builder, batch.num_reqs)[
-        "replay_start"
-    ]
-    assert extra.get_extra_attn_kwargs(MagicMock(), batch.num_reqs) == {}
+    replay_start = extra.get_extra_attn_kwargs(swa, batch.num_reqs)["replay_start"]
+    assert extra.get_extra_attn_kwargs(other, batch.num_reqs) == {}
     return replay_start.tolist(), state.seen["slot_mappings"]
 
 

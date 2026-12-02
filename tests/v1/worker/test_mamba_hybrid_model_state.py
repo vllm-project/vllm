@@ -15,6 +15,7 @@ from tests.v1.attention.test_gdn_metadata_builder import (
 )
 from tests.v1.attention.utils import (
     BatchSpec,
+    backend_instance,
     create_vllm_config,
     register_mamba_layers,
 )
@@ -46,8 +47,8 @@ from vllm.v1.worker.utils import AttentionGroup
 
 def _recoverssm_attn_groups(layer_name: str) -> list[list[AttentionGroup]]:
     """RecoverSSMState.record_step reads only each group's `layer_names` and
-    `metadata_builders`."""
-    group = SimpleNamespace(layer_names=[layer_name], metadata_builders=[object()])
+    `instances`."""
+    group = SimpleNamespace(layer_names=[layer_name], instances=[object()])
     return [[group]]  # type: ignore[list-item]  # stand-in group
 
 
@@ -91,11 +92,16 @@ def test_prepare_attn_binds_mrv2_inputs_per_mamba2_group(
     ]
     groups = [
         AttentionGroup(
-            Mamba2AttentionBackend,  # type: ignore[type-abstract]
+            Mamba2AttentionBackend,
             [name],
             spec,
             kv_cache_group_id=group_idx,
-            metadata_builders=[builders[group_idx]],
+            instances=[
+                backend_instance(
+                    Mamba2AttentionBackend,
+                    builders[group_idx],
+                )
+            ],
         )
         for group_idx, name in enumerate(layer_names)
     ]
@@ -490,18 +496,28 @@ def test_replayssm_uses_built_mamba_decode_split(
     # The groups use these backend types without instantiating them.
     groups = [
         AttentionGroup(
-            GDNAttentionBackend,  # type: ignore[type-abstract]
+            GDNAttentionBackend,
             ["gdn"],
             gdn_builder.kv_cache_spec,
             kv_cache_group_id=0,
-            metadata_builders=[gdn_builder],
+            instances=[
+                backend_instance(
+                    GDNAttentionBackend,
+                    gdn_builder,
+                )
+            ],
         ),
         AttentionGroup(
-            Mamba2AttentionBackend,  # type: ignore[type-abstract]
+            Mamba2AttentionBackend,
             ["mamba"],
             mamba_builder.kv_cache_spec,
             kv_cache_group_id=1,
-            metadata_builders=[mamba_builder],
+            instances=[
+                backend_instance(
+                    Mamba2AttentionBackend,
+                    mamba_builder,
+                )
+            ],
         ),
     ]
     kv_cache_config = KVCacheConfig(

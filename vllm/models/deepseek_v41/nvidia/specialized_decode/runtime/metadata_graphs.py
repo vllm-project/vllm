@@ -166,7 +166,7 @@ class AttnMetadataCudaGraphs:
         """Whether every metadata builder of `attn_groups` is recordable."""
         if self._recordable is None:
             self._recordable = all(
-                type(group.get_metadata_builder()) in _recordable_builders()
+                type(group.instances[0].metadata_builder) in _recordable_builders()
                 for groups in attn_groups
                 for group in groups
             )
@@ -231,7 +231,10 @@ class AttnMetadataCudaGraphs:
                 storage = block_tables[i].untyped_storage().data_ptr()
                 writers, readers = tables.setdefault(storage, ([], []))
                 for group in groups:
-                    reads = type(group.get_metadata_builder()) in _BLOCK_TABLE_READERS
+                    reads = (
+                        type(group.instances[0].metadata_builder)
+                        in _BLOCK_TABLE_READERS
+                    )
                     (readers if reads else writers).append((i, group))
         # Each branch with the index of the branch it starts after, if any.
         branches: list[tuple[Branch, int | None]] = []

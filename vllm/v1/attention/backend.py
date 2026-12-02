@@ -4,7 +4,7 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, replace
 from enum import Enum, StrEnum
-from typing import TYPE_CHECKING, Any, ClassVar, Generic, Protocol, TypeVar
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Generic, Protocol, TypeVar
 
 import numpy as np
 import torch
@@ -92,8 +92,9 @@ class AttentionBackend(ABC):
         raise NotImplementedError
 
     @staticmethod
-    @abstractmethod
     def get_impl_cls() -> type["AttentionImplBase"]:
+        """The per-layer object of backends whose layers call `forward`. Backends
+        whose layers compute themselves from the prepared state have none."""
         raise NotImplementedError
 
     @staticmethod
@@ -397,6 +398,113 @@ class AttentionBackend(ABC):
     @classmethod
     def is_ssm(cls) -> bool:
         return False
+
+    # The runner creates one instance per attention group and microbatch. The
+    # instance owns the group's persistent buffers and its per-step state:
+    # `prepare` rewrites the state every step and `forward` reads it. Attributes
+    # set in `__init__` are annotated `Final`; every other instance attribute is
+    # per-step state, which `prepare` must assign on every path.
+    #
+    # The implementations below drive the backend's metadata builder and its
+    # layers' impls. Backends implementing the interface natively override them.
+
+    def __init__(
+        self,
+        kv_cache_spec: "KVCacheSpec",
+        layer_names: list[str],
+        vllm_config: "VllmConfig",
+        device: torch.device,
+        block_table_width: int | None = None,
+    ) -> None:
+        builder_cls = self.get_builder_cls()
+        kwargs = {}
+        if builder_cls.requires_block_table_width:
+            kwargs["block_table_width"] = block_table_width
+        self.kv_cache_spec: Final = kv_cache_spec
+        self.vllm_config: Final = vllm_config
+        self.metadata_builder: Final[AttentionMetadataBuilder] = builder_cls(
+            kv_cache_spec, layer_names, vllm_config, device, **kwargs
+        )
+        self.attn_metadata: Any = None
+
+    def prepare(
+        self,
+        common_attn_metadata: "CommonAttentionMetadata",
+        for_cudagraph_capture: bool = False,
+        **kwargs: Any,
+    ) -> None:
+        """Build the group's state for this step. `kwargs` are backend-specific
+        inputs that model states supply."""
+        if for_cudagraph_capture:
+            self.attn_metadata = self.metadata_builder.build_for_cudagraph_capture(
+                common_attn_metadata
+            )
+        else:
+            self.attn_metadata = self.metadata_builder.build(
+                0, common_attn_metadata, **kwargs
+            )
+
+    @property
+    def supports_prepare_from(self) -> bool:
+        """Whether `prepare_from` can stand in for `prepare`."""
+        return self.metadata_builder.supports_update_block_table
+
+    def prepare_from(
+        self,
+        source: "AttentionBackend",
+        block_table: torch.Tensor,
+        slot_mapping: torch.Tensor,
+    ) -> None:
+        """Take this step's state from `source`, a group of the same backend and
+        spec that differs only in its block table and slot mapping."""
+        self.attn_metadata = self.metadata_builder.update_block_table(
+            source.attn_metadata, block_table, slot_mapping
+        )
+
+    def forward(
+        self,
+        layer: Any,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        output: torch.Tensor,
+        output_scale: torch.Tensor | None = None,
+        output_block_scale: torch.Tensor | None = None,
+    ) -> None:
+        """Run attention for `layer` on this step's state."""
+        raise NotImplementedError
+
+    @property
+    def supports_draft_decode_update(self) -> bool:
+        """Whether `update_draft_decode` regenerates all decode state from
+        persistent device buffers with capture-safe ops only, so a speculator can
+        record it inside its draft decode CUDA graph."""
+        return self.metadata_builder.supports_draft_decode_metadata_update
+
+    def update_draft_decode(self) -> None:
+        """Refresh the decode state in place for the next draft step."""
+        self.metadata_builder.update_draft_decode_metadata(self.attn_metadata)
+
+    def get_cudagraph_support(self) -> "AttentionCGSupport":
+        return self.metadata_builder.get_cudagraph_support(
+            self.vllm_config, self.kv_cache_spec
+        )
+
+    def get_varlen_cudagraph_max_query_len(self) -> int | None:
+        """See `AttentionMetadataBuilder.get_varlen_cudagraph_max_query_len`."""
+        return self.metadata_builder.get_varlen_cudagraph_max_query_len(
+            self.vllm_config, self.kv_cache_spec
+        )
+
+    def get_workspace_buffer(self) -> torch.Tensor | None:
+        """A workspace the runner shares with every other group's instance."""
+        get_buffer = getattr(self.metadata_builder, "_get_workspace_buffer", None)
+        return None if get_buffer is None else get_buffer()
+
+    def set_workspace_buffer(self, buffer: torch.Tensor) -> None:
+        set_buffer = getattr(self.metadata_builder, "set_workspace_buffer", None)
+        if set_buffer is not None:
+            set_buffer(buffer)
 
 
 class AttentionMetadata:

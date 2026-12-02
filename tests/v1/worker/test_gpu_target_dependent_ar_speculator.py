@@ -109,14 +109,13 @@ def test_pcp_draft_metadata_keeps_graph_padding_in_decode(cg_mode):
         slot_mappings=torch.tensor([[10, 20, -1, -1]]),
     )
     speculator.kv_cache_config = SimpleNamespace(kv_cache_groups=[object()])
-    builder = SimpleNamespace(build=build, supports_update_block_table=False)
+    instance = SimpleNamespace(supports_prepare_from=False)
     speculator.attn_groups = [
         [
             # Stand-in group: build_attn_metadata only reads these members.
             SimpleNamespace(  # type: ignore[list-item]  # stand-in group
-                metadata_builders=[builder],
-                get_metadata_builder=lambda _: builder,
-                build_metadata=lambda cm, ubatch_idx=0, **_: build(0, cm),
+                instances=[instance],
+                prepare=lambda cm, ubatch_idx=0, *_, **__: build(0, cm),
                 layer_names=["draft"],
             )
         ]
@@ -777,8 +776,8 @@ def test_decode_metadata_update_needs_draft_decode_steps(
     speculator.attn_groups = [
         [
             SimpleNamespace(  # type: ignore[list-item]  # stand-in group
-                metadata_builders=[object()],
-                supports_draft_decode_metadata_update=True,
+                instances=[object()],
+                supports_draft_decode_update=True,
                 backend=SimpleNamespace(get_name=lambda: "CAPABLE"),
             )
         ]

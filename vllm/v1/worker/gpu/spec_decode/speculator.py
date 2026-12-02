@@ -48,7 +48,7 @@ from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 from vllm.v1.worker.utils import (
     AttentionGroup,
     clear_layer_kv_caches,
-    groups_with_metadata_builders,
+    groups_with_instances,
 )
 
 if TYPE_CHECKING:
@@ -480,8 +480,8 @@ class DraftModelSpeculator(BaseSpeculator):
             {
                 attn_group.backend.get_name()
                 for attn_groups in self.attn_groups
-                for attn_group in groups_with_metadata_builders(attn_groups)
-                if not attn_group.supports_draft_decode_metadata_update
+                for attn_group in groups_with_instances(attn_groups)
+                if not attn_group.supports_draft_decode_update
             }
         )
         self.supports_decode_metadata_update = not unsupported_backends
@@ -785,9 +785,7 @@ class DraftModelSpeculator(BaseSpeculator):
             dcp_local_seq_lens=dcp_local_seq_lens,
         )
 
-    def _update_draft_decode_metadata(
-        self, attn_metadata: dict[str, Any], num_reqs: int
-    ) -> None:
+    def _update_draft_decode(self, num_reqs: int) -> None:
         if self.block_tables.cp_size > 1:
             prepare_dcp_local_seq_lens(
                 self.input_buffers.dcp_local_seq_lens,
@@ -798,8 +796,8 @@ class DraftModelSpeculator(BaseSpeculator):
                 self.block_tables.cp_interleave,
             )
         for groups in self.attn_groups:
-            for group in groups:
-                group.update_draft_decode_metadata(attn_metadata)
+            for group in groups_with_instances(groups):
+                group.update_draft_decode()
 
     def _map_kernel_block_tables(self) -> None:
         """Refresh the persistent kernel block tables a FULL graph reads."""

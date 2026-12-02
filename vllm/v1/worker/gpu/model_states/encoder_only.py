@@ -90,11 +90,11 @@ class EncoderOnlyModelState(DefaultModelState):
 
         self.encoder_attn_groups = list(groups.values())
         for group in self.encoder_attn_groups:
-            group.create_metadata_builders(vllm_config, device)
+            group.create_instances(vllm_config, device)
 
         # Encoder attention reads neither the block table nor the slot mapping
-        # (full varlen self-attention over the batch's q/k/v), but the metadata
-        # builder expects both tensors to be present.
+        # (full varlen self-attention over the batch's q/k/v), but `prepare`
+        # expects both tensors to be present.
         self._dummy_block_table = torch.zeros(
             self.max_num_reqs, 1, dtype=torch.int32, device=device
         )
@@ -157,10 +157,7 @@ class EncoderOnlyModelState(DefaultModelState):
         support = AttentionCGSupport.ALWAYS
         backend: str | None = None
         for group in self.encoder_attn_groups:
-            builder = group.get_metadata_builder(0)
-            cg_support = builder.get_cudagraph_support(
-                self.vllm_config, group.kv_cache_spec
-            )
+            cg_support = group.instances[0].get_cudagraph_support()
             if cg_support.value < support.value:
                 support = cg_support
                 backend = group.backend.__name__
@@ -229,13 +226,9 @@ class EncoderOnlyModelState(DefaultModelState):
 
         attn_metadata: dict[str, Any] = {}
         for group in self.encoder_attn_groups:
-            builder = group.get_metadata_builder(0)
-            if for_capture:
-                metadata = builder.build_for_cudagraph_capture(common_attn_metadata)
-            else:
-                metadata = builder.build(
-                    common_prefix_len=0, common_attn_metadata=common_attn_metadata
-                )
+            metadata = group.prepare(
+                common_attn_metadata, for_cudagraph_capture=for_capture
+            )
             for name in group.layer_names:
                 attn_metadata[name] = metadata
         return attn_metadata

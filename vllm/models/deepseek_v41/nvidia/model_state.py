@@ -20,6 +20,7 @@ from vllm.models.deepseek_v41.nvidia.decoder_replay_cudagraph import (
     DecoderReplayCudaGraphManager,
 )
 from vllm.triton_utils import tl, triton
+from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadataBuilder
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.core.sched.output import NewRequestData
@@ -159,9 +160,9 @@ class ReplayAttnMetadata(ModelSpecificAttnMetadata):
         self.replay_start = replay_start
 
     def get_extra_attn_kwargs(
-        self, attn_metadata_builder: Any, num_reqs: int
+        self, attn_backend: AttentionBackend, num_reqs: int
     ) -> dict[str, Any]:
-        if isinstance(attn_metadata_builder, DeepseekSparseSWAMetadataBuilder):
+        if isinstance(attn_backend.metadata_builder, DeepseekSparseSWAMetadataBuilder):
             return {"replay_start": self.replay_start[:num_reqs]}
         return {}
 
@@ -834,16 +835,16 @@ class DeepseekV41ModelState(DefaultModelState):
         kv_cache_config: KVCacheConfig,
         prefixes: set[str],
     ) -> list[list[AttentionGroup]]:
-        """Copies of the groups holding any of `prefixes`, with builders of their
-        own like a microbatch's: a builder keeps the metadata it built."""
+        """Copies of the groups holding any of `prefixes`, with instances of their
+        own like a microbatch's: an instance keeps the state it prepared."""
         own_groups = []
         for groups, kv_cache_group in zip(attn_groups, kv_cache_config.kv_cache_groups):
             copies = []
             for group in groups:
                 if prefixes.isdisjoint(group.layer_names):
                     continue
-                copy = replace(group, metadata_builders=[])
-                copy.create_metadata_builders(
+                copy = replace(group, instances=[])
+                copy.create_instances(
                     self.vllm_config,
                     self.device,
                     group.kernel_block_size,

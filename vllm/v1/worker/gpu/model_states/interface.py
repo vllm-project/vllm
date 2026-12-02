@@ -13,7 +13,7 @@ from vllm.model_executor.models.interfaces import (
     supports_encoder_cudagraph,
 )
 from vllm.tasks import GenerationTask
-from vllm.v1.attention.backend import AttentionCGSupport
+from vllm.v1.attention.backend import AttentionBackend, AttentionCGSupport
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.encoder_cudagraph import EncoderCudaGraphManager
@@ -34,7 +34,7 @@ class ModelSpecificAttnMetadata:
         return {}
 
     def get_extra_attn_kwargs(
-        self, attn_metadata_builder: Any, num_reqs: int
+        self, attn_backend: AttentionBackend, num_reqs: int
     ) -> dict[str, Any]:
         return {}
 

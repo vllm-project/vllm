@@ -14,6 +14,7 @@ import pytest
 import torch
 from torch import nn
 
+from tests.v1.attention.utils import backend_instance
 from vllm.config import CUDAGraphMode
 from vllm.forward_context import ForwardContext, override_forward_context
 from vllm.model_executor.kernels.linear.cute_dsl import ll_bf16
@@ -75,6 +76,7 @@ from vllm.models.deepseek_v41.nvidia.specialized_decode.sampling.sharded_markov 
     make_sharded_sampler,
 )
 from vllm.platforms import current_platform
+from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
 
 pytestmark = pytest.mark.skipif(
@@ -1230,6 +1232,12 @@ class _ReaderBuilder(_ChainBuilder):
         return {"out": out, "token_to_req": token_to_req}
 
 
+class _ChainBackend(AttentionBackend):
+    get_name = staticmethod(lambda: "CHAIN")
+    get_impl_cls = staticmethod(lambda: None)
+    get_builder_cls = staticmethod(lambda: _ChainBuilder)
+
+
 @pytest.mark.parametrize("readers", [False, True])
 def test_metadata_graph_replay_matches_eager_build(monkeypatch, readers):
     """A recorded metadata build of five KV-cache groups (two sharing a block
@@ -1266,7 +1274,7 @@ def test_metadata_graph_replay_matches_eager_build(monkeypatch, readers):
                 layer_names=[f"g{i}.l{j}" for j in range(2)],
                 kv_cache_spec=None,
                 kv_cache_group_id=i,
-                metadata_builders=[builder],  # type: ignore[list-item]
+                instances=[backend_instance(_ChainBackend, builder)],  # type: ignore[arg-type]
             )
         ]
         for i, builder in enumerate(builders)
@@ -1282,7 +1290,9 @@ def test_metadata_graph_replay_matches_eager_build(monkeypatch, readers):
                     layer_names=[f"g{i}.r{j}" for j in range(2)],
                     kv_cache_spec=None,
                     kv_cache_group_id=i,
-                    metadata_builders=[_ReaderBuilder(10 + i, 64)],  # type: ignore[list-item]
+                    instances=[
+                        backend_instance(_ChainBackend, _ReaderBuilder(10 + i, 64))  # type: ignore[arg-type]
+                    ],
                 )
             )
 

@@ -172,7 +172,7 @@ def init_attn_backend(
             layer_kv_cache_spec = kv_cache_group_spec.kv_cache_specs[layer_name]
 
             # Split on per-rank num_heads_q so layers with different Q-head
-            # counts get separate metadata builders.
+            # counts get separate backend instances.
             num_heads_q = getattr(attn_layers[layer_name], "num_heads", 0)
             key = (attn_backend.full_cls_name(), layer_kv_cache_spec, num_heads_q)
             if key not in group_map:
@@ -189,13 +189,13 @@ def init_attn_backend(
     # by all backends within that group.
     kernel_block_sizes = prepare_kernel_block_sizes(kv_cache_config, attn_groups)
 
-    # Phase 3: create metadata builders.
+    # Phase 3: create backend instances.
     for kv_cache_group_id, groups in enumerate(attn_groups):
         kernel_block_size: int | None = None
         if kv_cache_group_id < len(kernel_block_sizes):
             kernel_block_size = kernel_block_sizes[kv_cache_group_id]
         for group in groups:
-            group.create_metadata_builders(
+            group.create_instances(
                 vllm_config=vllm_config,
                 device=device,
                 kernel_block_size=kernel_block_size,
@@ -272,9 +272,9 @@ def build_attn_metadata(
 
     attn_metadata: dict[str, Any] = {}
     token_to_req_indices: torch.Tensor | None = None
-    # Mamba groups with the same spec and builder differ only in their state
-    # indices, so later groups re-gather those from the first group's metadata.
-    cached_metadata: dict[tuple[KVCacheSpec, type], Any] = {}
+    # Mamba groups with the same spec and backend differ only in their state
+    # indices, so later groups re-gather those from the first group's state.
+    sources: dict[tuple[KVCacheSpec, type], AttentionGroup] = {}
     num_kv_cache_groups = len(kv_cache_config.kv_cache_groups)
     for i in range(num_kv_cache_groups):
         if not attn_groups[i]:
@@ -319,30 +319,27 @@ def build_attn_metadata(
         )
 
         for attn_group in attn_groups[i]:
-            attn_metadata_builder = attn_group.get_metadata_builder()
+            instance = attn_group.instances[0]
             reuse_key = None
-            if attn_metadata_builder.supports_update_block_table and isinstance(
+            if instance.supports_prepare_from and isinstance(
                 attn_group.kv_cache_spec, MambaSpec
             ):
-                reuse_key = (attn_group.kv_cache_spec, type(attn_metadata_builder))
-            if reuse_key in cached_metadata:
-                metadata = attn_metadata_builder.update_block_table(
-                    cached_metadata[reuse_key], block_table, slot_mapping
+                reuse_key = (attn_group.kv_cache_spec, type(instance))
+            if reuse_key in sources:
+                metadata = attn_group.prepare_from(
+                    sources[reuse_key], block_table, slot_mapping
                 )
             else:
-                attn_metadata_extra_kwargs = (
+                kwargs = (
                     model_specific_attn_metadata.get_extra_attn_kwargs(
-                        attn_metadata_builder,
-                        num_reqs,
+                        instance, num_reqs
                     )
                     if model_specific_attn_metadata is not None
                     else {}
                 )
-                metadata = attn_group.build_metadata(
-                    common_attn_metadata, **attn_metadata_extra_kwargs
-                )
-            if reuse_key is not None and reuse_key not in cached_metadata:
-                cached_metadata[reuse_key] = metadata
+                metadata = attn_group.prepare(common_attn_metadata, **kwargs)
+                if reuse_key is not None:
+                    sources[reuse_key] = attn_group
             for layer_name in attn_group.layer_names:
                 attn_metadata[layer_name] = metadata
         token_to_req_indices = common_attn_metadata._token_to_req_indices_cache

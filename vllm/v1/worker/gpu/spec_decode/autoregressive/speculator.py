@@ -342,7 +342,7 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
                     positions,
                     num_tokens_padded,
                 )
-                self._update_draft_decode_metadata(attn_metadata, num_reqs)
+                self._update_draft_decode(num_reqs)
 
             self.current_draft_step.fill_(step)
             self._decode(

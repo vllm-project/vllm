@@ -7,6 +7,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import torch
@@ -24,6 +25,7 @@ from vllm.config import (
 from vllm.config.model import ModelDType
 from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.v1.attention.backend import (
+    AttentionBackend,
     AttentionImplBase,
     AttentionMetadataBuilder,
     AttentionType,
@@ -130,6 +132,21 @@ def create_common_attn_metadata(
         slot_mapping=slot_mapping,
         causal=True,
     )
+
+
+def backend_instance(
+    backend: type[AttentionBackend],
+    builder: AttentionMetadataBuilder,
+    kv_cache_spec: Any = None,
+    vllm_config: Any = None,
+) -> AttentionBackend:
+    """An instance of `backend` driving `builder`, without running `__init__`."""
+    instance: Any = object.__new__(backend)
+    instance.metadata_builder = builder
+    instance.kv_cache_spec = kv_cache_spec or getattr(builder, "kv_cache_spec", None)
+    instance.vllm_config = vllm_config or getattr(builder, "vllm_config", None)
+    instance.attn_metadata = None
+    return instance
 
 
 def try_get_attention_backend(

@@ -32,7 +32,7 @@ from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
 )
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 from vllm.v1.worker.gpu.spec_decode.utils import get_parallel_drafting_token_id
-from vllm.v1.worker.utils import AttentionGroup, groups_with_metadata_builders
+from vllm.v1.worker.utils import AttentionGroup, groups_with_instances
 
 logger = init_logger(__name__)
 
@@ -203,7 +203,7 @@ class DFlashSpeculator(DraftModelSpeculator):
         self._precompute_context_kv(0, num_context)
         # Recorded in the FULL graph so replays skip the eager metadata build.
         if attn_metadata is not None and self.supports_decode_metadata_update:
-            self._update_draft_decode_metadata(attn_metadata, num_reqs)
+            self._update_draft_decode(num_reqs)
 
     def _prepare_graph_replay(
         self,
@@ -308,8 +308,8 @@ class DFlashSpeculator(DraftModelSpeculator):
         # and `_get_sliding_window_configs` leaves it on or off depending on
         # whether the target also runs FlashAttention. Decide it here instead.
         for groups in self.attn_groups:
-            for group in groups_with_metadata_builders(groups):
-                builder = group.get_metadata_builder()
+            for group in groups_with_instances(groups):
+                builder = group.instances[0].metadata_builder
                 kv_group = kv_cache_config.kv_cache_groups[group.kv_cache_group_id]
                 if getattr(builder, "aot_schedule", False) and issubclass(
                     kv_group.manager_cls, SlidingWindowManager

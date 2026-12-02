@@ -12,6 +12,7 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.mamba.mamba_utils import MambaStateCopyFuncsByType
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import async_tensor_h2d
+from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadataBuilder
 from vllm.v1.attention.backends.mamba2_attn import (
     Mamba2AttentionMetadata,
@@ -52,10 +53,10 @@ class MambaHybridAttnMetadata(ModelSpecificAttnMetadata):
         return {"is_prefilling": self.is_prefilling[:num_reqs]}
 
     def get_extra_attn_kwargs(
-        self, attn_metadata_builder: Any, num_reqs: int
+        self, attn_backend: AttentionBackend, num_reqs: int
     ) -> dict[str, Any]:
         if not isinstance(
-            attn_metadata_builder,
+            attn_backend.metadata_builder,
             (
                 Mamba2AttentionMetadataBuilder,
                 GDNAttentionMetadataBuilder,
@@ -316,7 +317,7 @@ class MambaHybridModelState(DefaultModelState):
             aligned_index_builders = []
             for group_idx, group_id in enumerate(ctx.mamba_group_ids):
                 for group in attn_groups[group_id]:
-                    builder = group.get_metadata_builder(0)
+                    builder = group.instances[0].metadata_builder
                     if hasattr(builder, "mamba_aligned_state_indices"):
                         aligned_index_builders.append((group_idx, builder))
             if aligned_index_builders:
