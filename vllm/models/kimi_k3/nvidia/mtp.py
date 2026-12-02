@@ -27,6 +27,7 @@ from vllm.model_executor.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_kv_scale_name,
 )
+from vllm.model_executor.models.interfaces import MixtureOfExperts
 from vllm.model_executor.models.utils import get_pp_missing_layer_names, maybe_prefix
 from vllm.models.common.ops.sequence_parallel import (
     sp_all_gather,
@@ -102,7 +103,14 @@ class KimiK3MultiTokenPredictorLayer(nn.Module):
         # convention: the MTP block creates its own stream).
         aux_stream = torch.cuda.Stream()
         self.mtp_block = KimiDecoderLayer(
-            block_config, vllm_config, prefix=prefix, aux_stream=aux_stream
+            block_config,
+            vllm_config,
+            prefix=prefix,
+            aux_stream=aux_stream,
+            # With draft EPLB (the default mirrors the target) the MTP block's
+            # MegaMoE layer holds the redundant physical slots and registers
+            # with the drafter's EPLB model state.
+            register_with_eplb=vllm_config.parallel_config.enable_eplb,
         )
 
     def forward(
@@ -211,7 +219,7 @@ class KimiK3MultiTokenPredictor(nn.Module):
         return logits
 
 
-class KimiK3MTP(nn.Module):
+class KimiK3MTP(nn.Module, MixtureOfExperts):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
         self.config = vllm_config.model_config.hf_text_config
@@ -220,6 +228,64 @@ class KimiK3MTP(nn.Module):
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
         )
         enable_kimi_k3_low_latency_gemm(self, vllm_config.model_config.dtype)
+        self.set_moe_parameters(vllm_config)
+
+    def set_moe_parameters(self, vllm_config: VllmConfig) -> None:
+        """Register the MTP block's MegaMoE layer with EPLB (`MixtureOfExperts`).
+
+        Only with draft EPLB (`--enable-eplb` and `draft_enable_eplb`, which
+        defaults to the target's setting): without it the drafter reports no
+        MoE layers, so `maybe_register_speculator` skips it and the MTP block
+        keeps only its logical experts.
+        """
+        parallel_config = vllm_config.parallel_config
+        self.num_expert_groups = 1
+        self.moe_layers = []
+        self.moe_mlp_layers = []
+        example: KimiMoE | None = None
+        if parallel_config.enable_eplb:
+            for layer in self.model.layers.values():
+                mlp = getattr(layer.mtp_block, "mlp", None)
+                if isinstance(mlp, KimiMoE) and mlp.registers_with_eplb:
+                    example = mlp
+                    self.moe_mlp_layers.append(mlp)
+                    self.moe_layers.append(mlp.experts)
+        self.num_moe_layers = len(self.moe_layers)
+        if parallel_config.enable_eplb and example is None:
+            logger.warning_once(
+                "draft EPLB has no effect on the Kimi K3 MTP drafter without "
+                "MegaMoE layers (--moe-backend deep_gemm_mega_moe)."
+            )
+        if example is not None and parallel_config.enable_elastic_ep:
+            raise NotImplementedError(
+                "Kimi K3 MegaMoE does not support elastic EP: a MegaMoE layer sizes "
+                "its expert slots and symmetric buffer once, at construction."
+            )
+        if example is None:
+            self.num_logical_experts = 0
+            self.num_physical_experts = 0
+            self.num_local_physical_experts = 0
+            self.num_routed_experts = 0
+            self.num_shared_experts = 0
+            self.num_redundant_experts = 0
+            return
+        self.num_logical_experts = example.n_logical_experts
+        self.num_physical_experts = example.n_physical_experts
+        self.num_local_physical_experts = example.n_local_physical_experts
+        self.num_routed_experts = example.n_routed_experts
+        self.num_shared_experts = example.n_shared_experts
+        self.num_redundant_experts = example.n_redundant_experts
+
+    def update_physical_experts_metadata(
+        self,
+        num_physical_experts: int,
+        num_local_physical_experts: int,
+    ) -> None:
+        # Only elastic EP changes the physical expert count, and set_moe_parameters
+        # rejects it.
+        raise NotImplementedError(
+            "Kimi K3 MegaMoE layers cannot change their physical expert count."
+        )
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
