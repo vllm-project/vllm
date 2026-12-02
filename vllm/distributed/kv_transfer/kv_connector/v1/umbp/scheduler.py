@@ -7,7 +7,7 @@ from __future__ import annotations
 import logging
 import math
 import time
-from collections.abc import Callable, Mapping, Sequence, Set
+from collections.abc import Callable, Iterable, Mapping, Sequence, Set
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
@@ -116,6 +116,12 @@ def _free_to_cached_front(pool: BlockPool, block_ids: Sequence[int]) -> None:
     queue.prepend_n(front)
 
 
+def _plan_group_keys(plans: Sequence[BlockTransferPlan]) -> Iterable[str]:
+    if isinstance(plans, BlockStoreBatch):
+        return plans.keys
+    return (plan.key for plan in plans)
+
+
 @dataclass(slots=True)
 class _StoreEvent:
     plan_groups: tuple[Sequence[BlockTransferPlan], ...]
@@ -132,10 +138,7 @@ class _StoreEvent:
 
     def iter_keys(self):
         for plans in self.plan_groups:
-            if isinstance(plans, BlockStoreBatch):
-                yield from plans.keys
-            else:
-                yield from (plan.key for plan in plans)
+            yield from _plan_group_keys(plans)
 
     def block_ids(self):
         for plans in self.plan_groups:
@@ -394,9 +397,9 @@ class UMBPStoreConnectorScheduler:
         # Keys a lookup or a completed store showed resident: the block and
         # hash they were seen on, and when, oldest first. A confirmation
         # outlives the window, so blocks moving between requests and the free
-        # queue are not looked up each time they return, until it expires after
-        # this, to notice a copy the pool evicted. It applies only to the block
-        # and hash seen.
+        # queue are not looked up each time they return. It expires after
+        # lazy_offload_confirm_ttl_s, so a copy the pool evicted is noticed,
+        # and applies only to the block and hash seen.
         self._lazy_confirmed: dict[str, tuple[int, bytes, float]] = {}
         ttl = extra.get("lazy_offload_confirm_ttl_s", 5.0)
         if type(ttl) not in (int, float) or not 0 <= ttl < math.inf:
@@ -406,7 +409,8 @@ class UMBPStoreConnectorScheduler:
         self._lazy_confirm_ttl_s = float(ttl)
         # Free-queue blocks whose keys and prefix chain are all confirmed: the
         # block hash they had then, and when the earliest of those
-        # confirmations expires. A scan skips them until then.
+        # confirmations expires. A scan skips them until then, except where
+        # the recheck forces the derived window.
         self._lazy_settled: dict[int, tuple[BlockHashWithGroupId, float]] = {}
         self._lazy_prefix_chains_by_block: dict[
             int,
@@ -992,6 +996,7 @@ class UMBPStoreConnectorScheduler:
             meta.store_plans.extend(plans)
         lazy_plans: list[BlockTransferPlan] = []
         lazy_window: tuple[int, ...] = ()
+        meta_keys: set[str] = set()
         if self.lazy_offload:
             self._lazy_alloc_peak = max(
                 float(
@@ -1014,20 +1019,15 @@ class UMBPStoreConnectorScheduler:
                 )
             ):
                 self._lazy_scan_pending = True
+            meta_keys = {
+                key
+                for plans in meta.store_plan_groups()
+                for key in _plan_group_keys(plans)
+            }
             now = time.monotonic()
             if now >= self._lazy_retry_at and now >= self._lazy_store_retry_at:
                 lazy_plans, lazy_window, lookup_succeeded = (
-                    self._prepare_lazy_store_plans(
-                        {
-                            key
-                            for plans in meta.store_plan_groups()
-                            for key in (
-                                plans.keys
-                                if isinstance(plans, BlockStoreBatch)
-                                else (plan.key for plan in plans)
-                            )
-                        }
-                    )
+                    self._prepare_lazy_store_plans(meta_keys)
                 )
                 meta.store_plans.extend(lazy_plans)
                 self._record_lazy_lookup(lookup_succeeded)
@@ -1038,7 +1038,12 @@ class UMBPStoreConnectorScheduler:
         # next to be evicted first, so they lead the window.
         deferred_block_ids = self._lazy_deferred_block_ids
         if self._lazy_deferred_plans:
-            meta.store_plans.extend(self._lazy_deferred_plans)
+            # A boundary or finished-tail plan of this step may already carry
+            # a deferred key. The deferred block still counts as lazy, so its
+            # pin is released with the event.
+            meta.store_plans.extend(
+                plan for plan in self._lazy_deferred_plans if plan.key not in meta_keys
+            )
             lazy_plans = self._lazy_deferred_plans + lazy_plans
             lazy_window = (*self._lazy_deferred_window, *lazy_window)
             self._lazy_deferred_plans = []
@@ -1152,6 +1157,8 @@ class UMBPStoreConnectorScheduler:
         only then does the next schedule() allocate from the head of the free
         queue. build_connector_meta scans after that allocation, so without
         this scan freed blocks could be evicted before any scan saw them.
+        Requests aborted between steps are freed with no call in between, so
+        their blocks wait for the scan after the allocation.
         """
         pool = self._gpu_block_pool
         now = time.monotonic()
@@ -1257,7 +1264,15 @@ class UMBPStoreConnectorScheduler:
         for covered, block in enumerate(pool.free_block_queue.iter_blocks_after(None)):
             if covered >= target_blocks:
                 break
-            if pin_budget is not None and len(candidate_block_ids) >= 2 * pin_budget:
+            # The recheck looks up only the derived window, the blocks next to
+            # be evicted, again; the rest of a widened window keeps its
+            # confirmations.
+            force = recheck and covered < self._lazy_target_blocks
+            if (
+                not force
+                and pin_budget is not None
+                and len(candidate_block_ids) >= 2 * pin_budget
+            ):
                 # Leave the rest for a scan after stores release pins, instead
                 # of looking it up now and again then. Some candidates turn out
                 # to be resident, so twice the budget still fills the pins.
@@ -1267,10 +1282,6 @@ class UMBPStoreConnectorScheduler:
                 unhashed += 1
                 continue
             window_position[block.block_id] = covered
-            # The recheck looks up only the derived window, the blocks next to
-            # be evicted, again; the rest of a widened window keeps its
-            # confirmations.
-            force = recheck and covered < self._lazy_target_blocks
             # Allocation moves this window nearly every step under load, so
             # most blocks were already resolved by an earlier scan.
             settled_entry = settled.get(block.block_id)

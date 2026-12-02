@@ -27,6 +27,7 @@ from tests.v1.kv_connector.unit.utils import create_vllm_config, set_mtp_config
 from vllm import SamplingParams
 from vllm.distributed.kv_transfer.kv_connector.v1.umbp.data import (
     BlockIdentityCodec,
+    BlockTransferPlan,
     RankTopology,
     UMBPNamespace,
 )
@@ -727,6 +728,65 @@ def test_lazy_offload_does_not_replan_a_deferred_key(lazy_scheduler):
     assert head.ref_cnt == 1 and tail.ref_cnt == 0
 
 
+def _plan_finished_store(scheduler, request: Request, block: KVCacheBlock) -> str:
+    """Stand in for a boundary or finished-tail plan of `request`'s first block."""
+    key = _key(scheduler, request)
+    scheduler._pending_finished_stores[request.request_id] = [
+        BlockTransferPlan(
+            key=key,
+            block_id=block.block_id,
+            group_id=0,
+            block_hash=request.block_hashes[0],
+            block_size=_BLOCK_SIZE,
+        )
+    ]
+    return key
+
+
+def test_lazy_scan_skips_keys_the_metadata_already_stores(lazy_scheduler):
+    scheduler, pool = lazy_scheduler()
+    request = _request("r", 1)
+    _finish(scheduler, pool, request)
+    [pinned] = pool.get_new_blocks(1)
+    key = _plan_finished_store(scheduler, request, pinned)
+
+    assert _planned(_build(scheduler)) == [(pinned.block_id, key)]
+
+
+def test_lazy_deferred_key_already_in_the_metadata_is_stored_once(lazy_scheduler):
+    scheduler, pool = lazy_scheduler()
+    request = _request("r", 1)
+    [block] = _finish(scheduler, pool, request)
+    _after_free(scheduler)
+    [pinned] = pool.get_new_blocks(1)
+    key = _plan_finished_store(scheduler, request, pinned)
+
+    metadata = _build(scheduler)
+    assert _planned(metadata) == [(pinned.block_id, key)]
+    complete_store(scheduler, metadata.store_event)
+    assert block.ref_cnt == pinned.ref_cnt == 0
+
+
+def test_lazy_offload_pins_a_deferred_block_once(lazy_scheduler):
+    """A deferred block reached again through another prefix chain."""
+    scheduler, pool = lazy_scheduler()
+    [head] = _finish(scheduler, pool, _request("first", 1))
+    _after_free(scheduler)
+    # Another prompt extends the pinned head, which core cached under its hash
+    # too.
+    other = _request("other", 2, first_token=100)
+    _alias(pool, head, _request("other", 1, first_token=100))
+    pool.touch([head])
+    [tail] = pool.get_new_blocks(1)
+    _finish(scheduler, pool, other, [head, tail], num_cached=1)
+
+    _after_free(scheduler)
+    assert head.ref_cnt == 1
+
+    complete_store(scheduler, _build(scheduler).store_event)
+    assert head.ref_cnt == tail.ref_cnt == 0
+
+
 def test_lazy_offload_holds_reset_until_deferred_plans_go_out(lazy_scheduler):
     scheduler, pool = lazy_scheduler()
     _finish(scheduler, pool, _request("r", 1))
@@ -825,6 +885,20 @@ def test_lazy_window_widens_to_the_allocation_peak(lazy_scheduler, window_max, w
     assert len(_build(scheduler, step).store_plans) == widened
 
 
+def test_lazy_window_shrinks_back_after_a_burst(lazy_scheduler):
+    scheduler, pool = lazy_scheduler(num_gpu_blocks=64)
+    _free_cached_blocks(pool, 48)
+    _take_empty_blocks(pool)
+    _build(scheduler, make_scheduler_output(scheduled_tokens={"r": 20 * _BLOCK_SIZE}))
+    assert scheduler._lazy_window_blocks() == 40
+
+    for _ in range(200):
+        _build(scheduler)
+
+    # The peak decays by 0.999 a step: 2 * 20 * 0.999**200 = 32.7.
+    assert scheduler._lazy_window_blocks() == 33
+
+
 def test_lazy_configured_scan_size_does_not_widen(lazy_scheduler):
     scheduler, pool = lazy_scheduler(
         num_gpu_blocks=64, lazy_offload_max_blocks=_DERIVED_WINDOW
@@ -919,11 +993,13 @@ def test_lazy_scan_stops_at_the_pin_budget(lazy_scheduler):
     scheduler, pool = lazy_scheduler(
         handle, num_gpu_blocks=16, lazy_offload_max_pinned_blocks=3
     )
+    # The first scan is a recheck, which looks up the whole derived window.
+    _build(scheduler)
     blocks = [block.block_id for block in _free_cached_blocks(pool, 12)]
     _take_empty_blocks(pool)
 
     # Twice the budget is looked up; the misses past the budget wait.
-    first = _build(scheduler)
+    first = _build(scheduler, make_scheduler_output(preempted=["other"]))
     assert [block_id for block_id, _ in _planned(first)] == blocks[:3]
     assert [len(keys) for keys in handle.queries] == [6]
 
@@ -931,6 +1007,22 @@ def test_lazy_scan_stops_at_the_pin_budget(lazy_scheduler):
     complete_store(scheduler, first.store_event)
     assert [len(keys) for keys in handle.queries] == [6, 5]
     assert [block_id for block_id, _ in _planned(_build(scheduler))] == blocks[3:6]
+
+
+def test_lazy_recheck_looks_up_the_derived_window_past_the_pin_budget(
+    lazy_scheduler,
+):
+    handle = _SchedulerHandle({})
+    scheduler, pool = lazy_scheduler(
+        handle, num_gpu_blocks=16, lazy_offload_max_pinned_blocks=3
+    )
+    blocks = [block.block_id for block in _free_cached_blocks(pool, 12)]
+    _take_empty_blocks(pool)
+
+    first = _build(scheduler)
+
+    assert [len(keys) for keys in handle.queries] == [_DERIVED_WINDOW]
+    assert [block_id for block_id, _ in _planned(first)] == blocks[:3]
 
 
 class _ResidentHandle(_SchedulerHandle):
