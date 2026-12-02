@@ -131,7 +131,7 @@ def test_prompt_embeds_decode_budget_is_shared(monkeypatch):
     tensor_bytes = tensor.numel() * tensor.element_size()
     monkeypatch.setattr(
         "vllm.envs.VLLM_MAX_EMBED_DECODE_BYTES",
-        archive_bytes + 2 * tensor_bytes - 1,
+        archive_bytes + tensor_bytes,
     )
     budget = TensorDecodeBudget()
 
@@ -171,7 +171,7 @@ async def test_chat_prompt_embeds_decode_budget_is_request_scoped(
     tensor_bytes = tensor.numel() * tensor.element_size()
     monkeypatch.setattr(
         "vllm.envs.VLLM_MAX_EMBED_DECODE_BYTES",
-        archive_bytes + 2 * tensor_bytes - 1,
+        archive_bytes + tensor_bytes,
     )
     messages = [
         {
@@ -191,9 +191,15 @@ async def test_chat_prompt_embeds_decode_budget_is_request_scoped(
             content_format="openai",
         )
 
+    single_message = [
+        {
+            "role": "user",
+            "content": [{"type": "prompt_embeds", "data": payload}],
+        }
+    ]
     await _maybe_await(
         parse_chat_messages_async if is_async else parse_chat_messages,
-        messages[:],
+        single_message,
         _make_mock_model_config(),
         content_format="openai",
     )
