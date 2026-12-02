@@ -13,7 +13,11 @@ from vllm.model_executor.models.qwen3_amd.specialized_decode.config import (
     DecodeConfig,
     specialized_decode_config,
 )
+from vllm.model_executor.models.qwen3_amd.specialized_decode.executor import (
+    Qwen3DenseSpecializedDecode,
+)
 from vllm.model_executor.models.qwen3_amd.specialized_decode.planning import (
+    StepDecision,
     decide_step,
 )
 from vllm.model_executor.models.qwen3_amd.specialized_decode.weights import (
@@ -314,3 +318,59 @@ def test_gather_kv_bindings_rejects_mixed_block_sizes():
 def test_gather_kv_bindings_rejects_invalid_layout():
     kv = torch.zeros((3, 2, 16, 1024), dtype=torch.bfloat16)
     assert gather_kv_bindings(_make_kv_model(kv), 8, 128) is None
+
+
+def _executor_stub(off_reason: str):
+    executor = object.__new__(Qwen3DenseSpecializedDecode)
+    executor.owner = SimpleNamespace(
+        model=SimpleNamespace(
+            layers=[SimpleNamespace(self_attn=SimpleNamespace(attn=SimpleNamespace(layer_name=None)))]
+        )
+    )
+    executor._off_reason = off_reason
+    executor._warned = False
+    executor._steps = 0
+    executor._setup = lambda: False
+    return executor
+
+
+def test_maybe_forward_allows_stock_before_kv_cache_bind(monkeypatch):
+    executor = _executor_stub("kv_cache_unallocated")
+    monkeypatch.setattr(
+        "vllm.model_executor.models.qwen3_amd.specialized_decode.executor.get_forward_context",
+        lambda: SimpleNamespace(attn_metadata=object()),
+    )
+    monkeypatch.setattr(
+        "vllm.model_executor.models.qwen3_amd.specialized_decode.executor.decide_step",
+        lambda **_: StepDecision(True),
+    )
+    result = executor.maybe_forward(
+        input_ids=torch.zeros((1,), dtype=torch.int32),
+        positions=torch.zeros((1,), dtype=torch.int64),
+    )
+    assert result is None
+
+
+def test_maybe_forward_raises_on_native_setup_failure(monkeypatch):
+    executor = _executor_stub("bind_failed:7")
+    executor._setup = lambda: (_ for _ in ()).throw(
+        RuntimeError(
+            "Qwen3 RDNA dense specialized decode initialization failed: bind_failed:7"
+        )
+    )
+    monkeypatch.setattr(
+        "vllm.model_executor.models.qwen3_amd.specialized_decode.executor.get_forward_context",
+        lambda: SimpleNamespace(attn_metadata=object()),
+    )
+    monkeypatch.setattr(
+        "vllm.model_executor.models.qwen3_amd.specialized_decode.executor.decide_step",
+        lambda **_: StepDecision(True),
+    )
+    with pytest.raises(
+        RuntimeError,
+        match="Qwen3 RDNA dense specialized decode initialization failed: bind_failed:7",
+    ):
+        executor.maybe_forward(
+            input_ids=torch.zeros((1,), dtype=torch.int32),
+            positions=torch.zeros((1,), dtype=torch.int64),
+        )

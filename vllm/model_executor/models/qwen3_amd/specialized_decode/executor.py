@@ -142,13 +142,17 @@ class Qwen3DenseSpecializedDecode:
         if torch.cuda.is_current_stream_capturing():
             self._off_reason = "graph_capture_before_bind"
             return False
-        try:
-            if self._handle is None and not self._create():
-                return False
-            return self._bind(kv0)
-        except Exception as err:
-            self._off_reason = f"setup_exception:{err!r}"
-            return False
+        if self._handle is None and not self._create():
+            raise RuntimeError(
+                "Qwen3 RDNA dense specialized decode initialization failed: "
+                f"{self._off_reason}"
+            )
+        if not self._bind(kv0):
+            raise RuntimeError(
+                "Qwen3 RDNA dense specialized decode initialization failed: "
+                f"{self._off_reason}"
+            )
+        return True
 
     def maybe_forward(
         self,
@@ -171,15 +175,6 @@ class Qwen3DenseSpecializedDecode:
         if not decision.use_specialized:
             return None
         if not self._setup():
-            if not self._warned and self._off_reason not in (
-                "kv_cache_unallocated",
-                "graph_capture_before_bind",
-            ):
-                self._warned = True
-                log.warning(
-                    "Qwen3 RDNA dense specialized decode fell back to stock: %s",
-                    self._off_reason,
-                )
             return None
         assert input_ids.dtype == torch.int32 and positions.dtype == torch.int64
         rc = self.lib.mk_vllm_dense_launch(
