@@ -9,6 +9,7 @@ import vllm.model_executor.layers.sparse_attn_indexer as sparse_indexer
 from vllm.distributed.parallel_state import GroupCoordinator
 from vllm.platforms import current_platform
 from vllm.utils.import_utils import has_cutedsl
+from vllm.utils.platform_utils import is_uva_available
 from vllm.v1.attention.backends.mla.indexer import build_prefill_chunk_metadata
 from vllm.v1.attention.backends.mla.sparse_utils import (
     triton_filter_and_convert_dcp_index,
@@ -1265,3 +1266,77 @@ def test_pcp_plan_deinterleave_restores_global_order(
             restored[row_start[row] : row_start[row] + g, 0],
             torch.arange(starts[i], starts[i] + g, dtype=torch.float32),
         )
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not is_uva_available(),
+    reason="Requires CUDA with coherent UVA",
+)
+@pytest.mark.parametrize("interleave", [1, 64])
+@pytest.mark.parametrize("num_reqs", [1, 129])
+def test_pcp_dcp_chunk_uploads_avoid_copy_engine(tmp_path, interleave, num_reqs):
+    """Both chunk offsets and gather indices must bypass DMA and survive reuse."""
+    import json
+
+    from vllm.v1.attention.backends.mla.indexer import build_pcp_global_chunk_plan
+    from vllm.v1.worker.gpu.buffer_utils import SmMetadataCopy
+
+    device = torch.device("cuda")
+    copies = [
+        (SmMetadataCopy(1, torch.int32, 2), SmMetadataCopy(1, torch.int64, 2))
+        for _ in range(3)
+    ]
+    reqs = np.arange(num_reqs, dtype=np.int64)
+    cases = [rows + step for step in range(5) for rows in (64, 65, 129)]
+    expected = []
+    for rows in cases:
+        plan = build_pcp_global_chunk_plan(
+            reqs, np.full(num_reqs, rows), 2, torch.device("cpu"), interleave
+        )
+        expected.append(
+            (
+                plan.row_start_cu,
+                plan.global_cu,
+                plan.padded_local_cu,
+                plan.deinterleave_idx,
+            )
+        )
+    for pair in copies:
+        build_pcp_global_chunk_plan(
+            reqs, np.full(num_reqs, max(cases)), 2, device, interleave, pair
+        )
+    torch.accelerator.synchronize()
+    plans = []
+    with torch.profiler.profile(
+        activities=[
+            torch.profiler.ProfilerActivity.CPU,
+            torch.profiler.ProfilerActivity.CUDA,
+        ]
+    ) as prof:
+        for i, rows in enumerate(cases):
+            plans.append(
+                build_pcp_global_chunk_plan(
+                    reqs,
+                    np.full(num_reqs, rows),
+                    2,
+                    device,
+                    interleave,
+                    copies[i % len(copies)],
+                )
+            )
+        torch.accelerator.synchronize()
+    for i, plan in enumerate(plans):
+        actual = (
+            plan.row_start_cu,
+            plan.global_cu,
+            plan.padded_local_cu,
+            plan.deinterleave_idx,
+        )
+        for got, want in zip(actual, expected[i]):
+            torch.testing.assert_close(got.cpu(), want, rtol=0, atol=0)
+    trace = tmp_path / "chunk-uploads.json"
+    prof.export_chrome_trace(str(trace))
+    events = json.loads(trace.read_text())["traceEvents"]
+    assert not [
+        e for e in events if e.get("cat") == "gpu_memcpy" and "HtoD" in e["name"]
+    ]
