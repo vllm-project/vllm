@@ -622,6 +622,23 @@ offload, like eager offload, can serve a CPU hit up to the prompt's last
 `prefix_match_unit` boundary, even when that boundary is not a multiple of the
 scheduler block size.
 
+## `expandable_segments` with `SimpleCPUOffloadConnector`
+
+vLLM rejects any KV connector when `PYTORCH_CUDA_ALLOC_CONF` contains
+`expandable_segments:True` and the cumem allocator is off, because the CUDA VMM
+allocator can remap the KV cache to other physical pages and invalidate memory
+that a connector registered. `SimpleCPUOffloadConnector` is exempt, with either
+`kv_offload_backend`: it copies blocks by the KV tensors' virtual addresses and
+pins only host memory. For example:
+
+```bash
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True VLLM_USE_SIMPLE_KV_OFFLOAD=1 vllm serve <model> --kv-offloading-backend native --kv-offloading-size 8
+```
+
+The exemption covers only the built-in connector configured directly. A
+`MultiConnector`, or a connector loaded through `kv_connector_module_path`, is
+still rejected.
+
 ## Core dumps
 
 On Linux, `SimpleCPUOffloadConnector` and `OffloadingConnector` leave their CPU

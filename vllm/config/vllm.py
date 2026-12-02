@@ -1380,7 +1380,8 @@ class VllmConfig:
         # NIXL_ERR_REMOTE_DISCONNECT at the first inter-node KV transfer.
         # We can't enumerate every in-tree and out-of-tree connector that
         # pins memory, so we conservatively reject the combination whenever
-        # any KV connector is configured.
+        # any KV connector is configured, except the built-in
+        # SimpleCPUOffloadConnector below.
         #
         # CuMem allocator is exempt: CuMemAllocator.use_memory_pool toggles
         # expandable_segments off around its pool (see #40812), so the KV
@@ -1391,6 +1392,16 @@ class VllmConfig:
         ):
             return
         if self.model_config is not None and (self.model_config.enable_cumem_allocator):
+            return
+        # SimpleCPUOffloadConnector copies blocks with cuMemcpyBatchAsync on the
+        # KV tensors' virtual addresses, for both its CPU and disk backends, and
+        # pins only host memory. A VMM remap of the device pages is invisible to
+        # it. Only the built-in class is exempt: MultiConnector and connectors
+        # loaded through kv_connector_module_path are still rejected.
+        if (
+            self.kv_transfer_config.kv_connector == "SimpleCPUOffloadConnector"
+            and self.kv_transfer_config.kv_connector_module_path is None
+        ):
             return
 
         raise ValueError(
