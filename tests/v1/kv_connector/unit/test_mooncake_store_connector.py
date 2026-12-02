@@ -15,6 +15,7 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
     mamba_layer,
 )
 from tests.v1.kv_connector.unit.test_multi_connector import _lookahead_connector_config
+from tests.v1.kv_connector.unit.utils import as_single_stage
 from vllm import SamplingParams
 from vllm.config import KVEventsConfig, set_current_vllm_config
 from vllm.distributed.kv_events import BlockStored
@@ -101,7 +102,7 @@ def _make_kv_cache_config() -> KVCacheConfig:
     """Single-group full-attention KVCacheConfig — enough for the connector
     constructor's validate() pass."""
     spec = AttentionSpec(block_size=16, num_kv_heads=8, head_size=64, dtype=None)
-    return KVCacheConfig(
+    return as_single_stage(KVCacheConfig(
         num_blocks=4,
         kv_cache_tensors=[
             KVCacheTensor(
@@ -112,7 +113,7 @@ def _make_kv_cache_config() -> KVCacheConfig:
             )
         ],
         kv_cache_groups=[make_kv_cache_group(["layer0"], spec)],
-    )
+    ))
 
 
 def _make_qsa_hybrid_kv_cache_config(enable_prefix_caching: bool):
@@ -130,7 +131,7 @@ def _make_qsa_hybrid_kv_cache_config(enable_prefix_caching: bool):
         dtypes=(torch.float32,),
         enable_prefix_caching=enable_prefix_caching,
     )
-    return KVCacheConfig(
+    return as_single_stage(KVCacheConfig(
         num_blocks=4,
         kv_cache_tensors=[],
         kv_cache_groups=[
@@ -138,7 +139,7 @@ def _make_qsa_hybrid_kv_cache_config(enable_prefix_caching: bool):
             make_kv_cache_group(["qsa"], qsa_spec),
             make_kv_cache_group(["mamba"], mamba_spec),
         ],
-    )
+    ))
 
 
 def test_validation_accepts_aligned_mamba_after_block_size_rewrite():
@@ -188,7 +189,7 @@ def _make_mamba_no_prefix_caching_kv_cache_config(
                 ),
             ),
         )
-    return KVCacheConfig(num_blocks=4, kv_cache_tensors=[], kv_cache_groups=groups)
+    return as_single_stage(KVCacheConfig(num_blocks=4, kv_cache_tensors=[], kv_cache_groups=groups))
 
 
 def _make_role_vllm_config(kv_role: str, enable_lookup: bool, save_decode_cache: bool):
@@ -1533,7 +1534,7 @@ def test_finish_preserves_both_store_jobs_and_releases_their_own_blocks(
     config = _make_vllm_config()
     config.cache_config.prefix_match_unit = 4
     set_mtp_config(config)
-    kv_config = KVCacheConfig(
+    kv_config = as_single_stage(KVCacheConfig(
         num_blocks=32,
         kv_cache_tensors=[],
         cache_hit_alignment_tokens=4,
@@ -1557,7 +1558,7 @@ def test_finish_preserves_both_store_jobs_and_releases_their_own_blocks(
                 ),
             ),
         ],
-    )
+    ))
     with patch.object(scheduler, "LookupKeyClient"):
         connector = mooncake_store_connector.MooncakeStoreConnector(
             config,

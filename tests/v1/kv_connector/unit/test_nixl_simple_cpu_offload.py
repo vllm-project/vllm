@@ -15,6 +15,7 @@ import torch
 
 from tests.v1.kv_connector.unit.offloading_connector.utils import make_kv_cache_group
 from tests.v1.kv_connector.unit.utils import (
+    as_single_stage,
     create_model_runner_output,
     create_request,
     create_scheduler,
@@ -185,11 +186,11 @@ def _make_kv_cache_config(
                 block_stride=_BYTES_PER_BLOCK,
             )
         )
-    return KVCacheConfig(
+    return as_single_stage(KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=tensors,
         kv_cache_groups=groups,
-    )
+    ))
 
 
 def _multi_connector_config(swa_enabled: bool = False):

@@ -1311,7 +1311,9 @@ def combine_kv_cache_configs(
     layers, and the stages come in PP rank order, as the workers do."""
     stages: dict[frozenset[str], KVCacheConfig] = {}
     for config in kv_cache_configs:
-        layers = (name for group in config.kv_cache_groups for name in group.layer_names)
+        layers = (
+            name for group in config.kv_cache_groups for name in group.layer_names
+        )
         stages.setdefault(frozenset(layers), config)
     stage_configs = list(stages.values())
     groups = [

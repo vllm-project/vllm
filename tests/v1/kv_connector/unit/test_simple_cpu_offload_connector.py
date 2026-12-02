@@ -8,7 +8,7 @@ import pytest
 
 from tests.v1.kv_connector.unit.offloading_connector.utils import make_kv_cache_group
 from tests.v1.kv_connector.unit.test_multi_connector import _lookahead_connector_config
-from tests.v1.kv_connector.unit.utils import create_vllm_config
+from tests.v1.kv_connector.unit.utils import as_single_stage, create_vllm_config
 from tests.v1.simple_kv_offload.test_scheduler import (
     _BYTES_PER_BLOCK,
     BLOCK_SIZE,
@@ -51,11 +51,11 @@ def _make_kv_cache_config(num_blocks: int = 16) -> KVCacheConfig:
             block_stride=_BYTES_PER_BLOCK,
         )
     ]
-    return KVCacheConfig(
+    return as_single_stage(KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=tensors,
         kv_cache_groups=groups,
-    )
+    ))
 
 
 def _make_connector(
@@ -156,7 +156,7 @@ def _make_ring_kv_cache_config(num_blocks: int = 16) -> KVCacheConfig:
     ring = AttentionSpec(
         block_size=6, num_kv_heads=1, head_size=32, head_size_v=0, dtype=DTYPE
     )
-    return KVCacheConfig(
+    return as_single_stage(KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=[
             KVCacheTensor(
@@ -176,7 +176,7 @@ def _make_ring_kv_cache_config(num_blocks: int = 16) -> KVCacheConfig:
             make_kv_cache_group(["attn"], full),
             make_kv_cache_group(["ring"], ring, CircularBufferManager),
         ],
-    )
+    ))
 
 
 def test_ring_scratch_group_is_accepted_and_never_offloaded() -> None:

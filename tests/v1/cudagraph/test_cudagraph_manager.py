@@ -10,6 +10,7 @@ import pytest
 import torch
 from transformers import Gemma3Config
 
+from tests.v1.kv_connector.unit.utils import as_single_stage
 from vllm.config import (
     CompilationConfig,
     CUDAGraphMode,
@@ -163,11 +164,11 @@ def test_piecewise_capture_uses_pcp_dummy_slot_mappings():
     )
     model_state = MagicMock()
     model_state.prepare_attn.return_value = {}
-    kv_cache_config = KVCacheConfig(
+    kv_cache_config = as_single_stage(KVCacheConfig(
         num_blocks=0,
         kv_cache_tensors=[],
         kv_cache_groups=[],
-    )
+    ))
 
     gpu_cudagraph_utils.prepare_inputs_to_capture(
         num_reqs,
@@ -209,9 +210,9 @@ def test_dcp_full_capture_has_kv_context(
     )
     model_state = MagicMock()
     model_state.max_model_len = 1024
-    kv_cache_config = KVCacheConfig(
+    kv_cache_config = as_single_stage(KVCacheConfig(
         num_blocks=8, kv_cache_tensors=[], kv_cache_groups=[]
-    )
+    ))
 
     gpu_cudagraph_utils.prepare_inputs_to_capture(
         num_reqs,
@@ -249,9 +250,9 @@ def test_capture_query_length_covers_replay_batches(
         0, num_tokens, dtype=torch.int64
     )
     model_state = MagicMock()
-    kv_cache_config = KVCacheConfig(
+    kv_cache_config = as_single_stage(KVCacheConfig(
         num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[]
-    )
+    ))
 
     gpu_cudagraph_utils.prepare_inputs_to_capture(
         num_reqs,
@@ -301,9 +302,9 @@ def test_speculator_capture_preserves_decode_query_bounds(
         0, num_tokens, dtype=torch.int64
     )
     model_state = MagicMock()
-    kv_cache_config = KVCacheConfig(
+    kv_cache_config = as_single_stage(KVCacheConfig(
         num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[]
-    )
+    ))
 
     def capture(self, create_forward_fn, progress_bar_desc):
         for mode in (CUDAGraphMode.NONE, desc.cg_mode):
@@ -423,7 +424,7 @@ def test_capture_inputs_match_execute_model(
         intermediate,
         MagicMock(),
         [],
-        KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[]),
+        as_single_stage(KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[])),
     )
 
     assert len(calls) == 1
@@ -526,7 +527,7 @@ def test_capture_default_model_state_clears_input_ids(monkeypatch, tmp_path):
         None,
         MagicMock(),
         [],
-        KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[]),
+        as_single_stage(KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[])),
     )
 
     assert len(calls) == 1

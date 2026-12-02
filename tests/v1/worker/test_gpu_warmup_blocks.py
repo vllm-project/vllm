@@ -16,6 +16,7 @@ import torch
 
 from tests.v1.core.test_prefix_caching import make_kv_cache_manager
 from tests.v1.core.utils import create_requests, new_kv_cache_group
+from tests.v1.kv_connector.unit.utils import as_single_stage
 from vllm.config.speculative import SpeculativeConfig
 from vllm.config.vllm import VllmConfig
 from vllm.platforms import current_platform
@@ -407,7 +408,7 @@ def test_warmup_reserves_mamba_speculative_blocks(enable_prefix_caching):
 
 def _hybrid_kv_cache_config(num_blocks: int) -> KVCacheConfig:
     """Attention, circular, and Mamba groups exercise every reservation branch."""
-    return KVCacheConfig(
+    return as_single_stage(KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=[],
         kv_cache_groups=[
@@ -416,7 +417,7 @@ def _hybrid_kv_cache_config(num_blocks: int) -> KVCacheConfig:
             _mamba_group(False),
             _mamba_group(True),
         ],
-    )
+    ))
 
 
 def _row_length_config(dcp_world_size: int = 1) -> SimpleNamespace:
@@ -508,9 +509,9 @@ def test_reserved_block_count_scales_dcp_sharded_blocks():
     """Under DCP the scheduler's block of a sharded group spans every rank, so
     a long prompt holds `dcp_world_size` times fewer blocks than locally."""
     dcp_world_size = 4
-    kv_cache_config = KVCacheConfig(
+    kv_cache_config = as_single_stage(KVCacheConfig(
         num_blocks=256, kv_cache_tensors=[], kv_cache_groups=[_attention_group()]
-    )
+    ))
     (group,) = kv_cache_config.kv_cache_groups
     manager = make_kv_cache_manager(
         kv_cache_config,

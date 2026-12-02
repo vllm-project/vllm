@@ -14,6 +14,7 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
     make_kv_cache_group,
     sliding_window_layer,
 )
+from tests.v1.kv_connector.unit.utils import as_single_stage
 from vllm import SamplingParams
 from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorRole
 
@@ -258,14 +259,14 @@ def test_decode_bench_connector_fills_each_hma_group():
         head_size=1,
         dtype=torch.float32,
     )
-    kv_cache_config = KVCacheConfig(
+    kv_cache_config = as_single_stage(KVCacheConfig(
         num_blocks=num_gpu_blocks,
         kv_cache_tensors=[],
         kv_cache_groups=[
             make_kv_cache_group(["group_0_layer"], kv_cache_spec),
             make_kv_cache_group(["group_1_layer"], kv_cache_spec),
         ],
-    )
+    ))
     connector = DecodeBenchConnector(
         vllm_config,
         KVConnectorRole.WORKER,
@@ -301,7 +302,7 @@ def test_decode_bench_connector_zero_fills_circular_buffer_groups():
         max_num_batched_tokens=1000,
         kv_connector="DecodeBenchConnector",
     )
-    kv_cache_config = KVCacheConfig(
+    kv_cache_config = as_single_stage(KVCacheConfig(
         num_blocks=num_gpu_blocks,
         kv_cache_tensors=[],
         kv_cache_groups=[
@@ -316,7 +317,7 @@ def test_decode_bench_connector_zero_fills_circular_buffer_groups():
                 ),
             ),
         ],
-    )
+    ))
     connector = DecodeBenchConnector(
         vllm_config,
         KVConnectorRole.WORKER,
@@ -367,11 +368,11 @@ def test_decode_bench_connector_selects_external_blocks_per_group():
     connector = DecodeBenchConnector(
         vllm_config,
         KVConnectorRole.SCHEDULER,
-        KVCacheConfig(
+        as_single_stage(KVCacheConfig(
             num_blocks=8,
             kv_cache_tensors=[],
             kv_cache_groups=kv_cache_groups,
-        ),
+        )),
     )
     num_local_tokens = 32
     num_external_tokens = 17
@@ -421,7 +422,7 @@ def test_decode_bench_connector_skips_non_transfer_groups():
         max_num_batched_tokens=1000,
         kv_connector="DecodeBenchConnector",
     )
-    kv_cache_config = KVCacheConfig(
+    kv_cache_config = as_single_stage(KVCacheConfig(
         num_blocks=8,
         kv_cache_tensors=[],
         kv_cache_groups=[
@@ -440,7 +441,7 @@ def test_decode_bench_connector_skips_non_transfer_groups():
                 enable_kv_transfer=False,
             ),
         ],
-    )
+    ))
     scheduler_connector = DecodeBenchConnector(
         vllm_config, KVConnectorRole.SCHEDULER, kv_cache_config
     )
@@ -483,11 +484,11 @@ def test_decode_bench_connector_selects_unaligned_external_block():
     connector = DecodeBenchConnector(
         vllm_config,
         KVConnectorRole.SCHEDULER,
-        KVCacheConfig(
+        as_single_stage(KVCacheConfig(
             num_blocks=4,
             kv_cache_tensors=[],
             kv_cache_groups=[make_kv_cache_group(["layer"], kv_cache_spec)],
-        ),
+        )),
     )
     num_local_tokens = 23
     num_external_tokens = 17
@@ -526,11 +527,11 @@ def test_decode_bench_connector_skips_null_padding():
     connector = DecodeBenchConnector(
         vllm_config,
         KVConnectorRole.SCHEDULER,
-        KVCacheConfig(
+        as_single_stage(KVCacheConfig(
             num_blocks=8,
             kv_cache_tensors=[],
             kv_cache_groups=[make_kv_cache_group(["layer"], kv_cache_layer)],
-        ),
+        )),
     )
     num_external_tokens = 4 * block_size
     request = create_request(
@@ -587,14 +588,14 @@ def test_decode_bench_connector_uses_per_group_dcp_block_sizes():
     connector = DecodeBenchConnector(
         vllm_config,
         KVConnectorRole.SCHEDULER,
-        KVCacheConfig(
+        as_single_stage(KVCacheConfig(
             num_blocks=8,
             kv_cache_tensors=[],
             kv_cache_groups=[
                 make_kv_cache_group(["full_attention"], full_attention),
                 make_kv_cache_group(["sliding_window"], sliding_window),
             ],
-        ),
+        )),
     )
     num_external_tokens = block_size * dcp_world_size + 1
     request = create_request(
@@ -870,11 +871,11 @@ def _fill_single_block(cache_dtype, spec_dtype, kv_quant_mode, cache, fill_std=0
     connector = DecodeBenchConnector(
         vllm_config,
         KVConnectorRole.WORKER,
-        KVCacheConfig(
+        as_single_stage(KVCacheConfig(
             num_blocks=cache.shape[0],
             kv_cache_tensors=[],
             kv_cache_groups=[make_kv_cache_group(["layer"], kv_cache_spec)],
-        ),
+        )),
     )
     connector.register_kv_caches({"layer": cache})
     connector.bind_connector_metadata(
@@ -934,7 +935,7 @@ def test_decode_bench_connector_startup_fill_fills_registered_caches(fill_std):
         kv_connector="DecodeBenchConnector",
         kv_connector_extra_config={"startup_fill": True, "fill_std": fill_std},
     )
-    kv_cache_config = KVCacheConfig(
+    kv_cache_config = as_single_stage(KVCacheConfig(
         num_blocks=4,
         kv_cache_tensors=[],
         kv_cache_groups=[
@@ -945,7 +946,7 @@ def test_decode_bench_connector_startup_fill_fills_registered_caches(fill_std):
                 ),
             ),
         ],
-    )
+    ))
     connector = DecodeBenchConnector(
         vllm_config, KVConnectorRole.WORKER, kv_cache_config
     )
@@ -980,11 +981,11 @@ def test_decode_bench_connector_startup_fill_encodes_fp8_caches(fill_std):
     connector = DecodeBenchConnector(
         vllm_config,
         KVConnectorRole.WORKER,
-        KVCacheConfig(
+        as_single_stage(KVCacheConfig(
             num_blocks=4,
             kv_cache_tensors=[],
             kv_cache_groups=[make_kv_cache_group(["layer"], kv_cache_spec)],
-        ),
+        )),
     )
     cache = torch.zeros(4, 16, 8, dtype=torch.uint8)
     connector.register_kv_caches({"layer": cache})
@@ -1006,10 +1007,11 @@ def test_decode_bench_connector_startup_fill_keeps_zeroed_groups_per_request():
         kv_connector="DecodeBenchConnector",
         kv_connector_extra_config={"startup_fill": True},
     )
-    # Mamba layers make the engine zero newly allocated attention blocks.
-    kv_cache_config = KVCacheConfig(
+    # Mamba layers make planning require zeroing new attention blocks.
+    kv_cache_config = as_single_stage(KVCacheConfig(
         num_blocks=4,
         kv_cache_tensors=[],
+        needs_kv_cache_zeroing=True,
         kv_cache_groups=[
             make_kv_cache_group(
                 ["attention"],
@@ -1026,8 +1028,7 @@ def test_decode_bench_connector_startup_fill_keeps_zeroed_groups_per_request():
                 ),
             ),
         ],
-    )
-    assert kv_cache_config.needs_kv_cache_zeroing
+    ))
     scheduler_connector = DecodeBenchConnector(
         vllm_config, KVConnectorRole.SCHEDULER, kv_cache_config
     )
@@ -1109,7 +1110,7 @@ def test_decode_bench_connector_startup_fill_keeps_circular_buffer_zero_fill():
         kv_connector="DecodeBenchConnector",
         kv_connector_extra_config={"startup_fill": True},
     )
-    kv_cache_config = KVCacheConfig(
+    kv_cache_config = as_single_stage(KVCacheConfig(
         num_blocks=8,
         kv_cache_tensors=[],
         kv_cache_groups=[
@@ -1126,7 +1127,7 @@ def test_decode_bench_connector_startup_fill_keeps_circular_buffer_zero_fill():
                 ),
             ),
         ],
-    )
+    ))
     scheduler_connector = DecodeBenchConnector(
         vllm_config, KVConnectorRole.SCHEDULER, kv_cache_config
     )

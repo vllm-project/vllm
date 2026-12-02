@@ -27,6 +27,7 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
 )
 from tests.v1.kv_connector.unit.utils import (
     EOS_TOKEN_ID,
+    as_single_stage,
     create_model_runner_output,
     create_request,
     create_scheduler,
@@ -273,8 +274,7 @@ def test_swa_offload_window_covers_unaligned_hit(
     sched = OffloadingConnectorScheduler(
         spec,
         config,
-        KVCacheConfig(num_blocks=256, kv_cache_tensors=[], kv_cache_groups=groups),
-    )
+        KVCacheConfig(num_blocks=256, kv_cache_tensors=[], kv_cache_groups=groups),)
     request = MagicMock()
     request.request_id = "unaligned"
     request.kv_transfer_params = None
@@ -358,11 +358,11 @@ def _make_partial_tail_scheduler(
     kv_cache_config.cache_hit_alignment_tokens = 4
     if recurrent_only:
         kv_cache_config.kv_cache_groups = kv_cache_config.kv_cache_groups[1:]
-    spec = MockOffloadingSpec(build_offloading_config(vllm_config, kv_cache_config))
+    spec = MockOffloadingSpec(build_offloading_config(vllm_config, as_single_stage(kv_cache_config)))
     if manager is not None:
         spec.manager = manager
     if change_config is None:
-        return OffloadingConnectorScheduler(spec, vllm_config, kv_cache_config)
+        return OffloadingConnectorScheduler(spec, vllm_config, as_single_stage(kv_cache_config))
     # Change the config before the scheduler gives it to its handlers.
     from_spec = SchedulerOffloadConfig.from_spec
     with patch.object(
@@ -370,7 +370,7 @@ def _make_partial_tail_scheduler(
         "from_spec",
         lambda *args: change_config(from_spec(*args)),
     ):
-        return OffloadingConnectorScheduler(spec, vllm_config, kv_cache_config)
+        return OffloadingConnectorScheduler(spec, vllm_config, as_single_stage(kv_cache_config))
 
 
 def _make_partial_tail_request(
@@ -456,8 +456,8 @@ def _make_final_swa_tail_scheduler(
             ),
         ],
     )
-    spec = MockOffloadingSpec(build_offloading_config(vllm_config, kv_cache_config))
-    scheduler = OffloadingConnectorScheduler(spec, vllm_config, kv_cache_config)
+    spec = MockOffloadingSpec(build_offloading_config(vllm_config, as_single_stage(kv_cache_config)))
+    scheduler = OffloadingConnectorScheduler(spec, vllm_config, as_single_stage(kv_cache_config))
     _as_mock(scheduler.manager.prepare_store).side_effect = (
         lambda keys, req_context, trigger: generate_store_output(keys)
     )
@@ -855,8 +855,8 @@ def _make_dcp_shaped_hybrid_scheduler(
             },
             block_size=recurrent_block_size,
         )
-    spec = MockOffloadingSpec(build_offloading_config(vllm_config, kv_cache_config))
-    return OffloadingConnectorScheduler(spec, vllm_config, kv_cache_config)
+    spec = MockOffloadingSpec(build_offloading_config(vllm_config, as_single_stage(kv_cache_config)))
+    return OffloadingConnectorScheduler(spec, vllm_config, as_single_stage(kv_cache_config))
 
 
 def _make_dcp_shaped_request(
@@ -926,8 +926,8 @@ def test_handoff_partial_tail_excludes_sliding_window_groups(with_swa_group: boo
                 ),
             )
         )
-    spec = MockOffloadingSpec(build_offloading_config(vllm_config, kv_cache_config))
-    scheduler = OffloadingConnectorScheduler(spec, vllm_config, kv_cache_config)
+    spec = MockOffloadingSpec(build_offloading_config(vllm_config, as_single_stage(kv_cache_config)))
+    scheduler = OffloadingConnectorScheduler(spec, vllm_config, as_single_stage(kv_cache_config))
 
     assert scheduler.config.supports_handoff
     assert scheduler.config.supports_partial_tail == (not with_swa_group)
@@ -1526,8 +1526,8 @@ def test_pending_attention_outside_hit_keeps_shared_prefix_junction():
             ),
         ],
     )
-    spec = CPUOffloadingSpec(build_offloading_config(config, kv_config))
-    scheduler = OffloadingConnectorScheduler(spec, config, kv_config)
+    spec = CPUOffloadingSpec(build_offloading_config(config, as_single_stage(kv_config)))
+    scheduler = OffloadingConnectorScheduler(spec, config, as_single_stage(kv_config))
     request = create_request(num_tokens=49, block_size=16)
     scheduler.on_new_request(request)
     keys = [
@@ -1565,8 +1565,8 @@ def test_unconfirmed_attention_does_not_register_junction():
     kv_config = _make_mamba_hybrid_kv_cache_config()
     full = kv_config.kv_cache_groups[0].kv_cache_specs["full_layer"]
     kv_config.kv_cache_groups.insert(1, make_kv_cache_group(["other_full"], full))
-    spec = CPUOffloadingSpec(build_offloading_config(config, kv_config))
-    scheduler = OffloadingConnectorScheduler(spec, config, kv_config)
+    spec = CPUOffloadingSpec(build_offloading_config(config, as_single_stage(kv_config)))
+    scheduler = OffloadingConnectorScheduler(spec, config, as_single_stage(kv_config))
     request = create_request(num_tokens=49, block_size=16)
     scheduler.on_new_request(request)
     first_hash = request.block_hashes[0]
@@ -1946,8 +1946,8 @@ def test_external_cache_hit_sources_use_loaded_attention_ranges(
         kv_cache_tensors=[],
         kv_cache_groups=groups,
     )
-    spec = MockOffloadingSpec(build_offloading_config(vllm_config, kv_cache_config))
-    scheduler = OffloadingConnectorScheduler(spec, vllm_config, kv_cache_config)
+    spec = MockOffloadingSpec(build_offloading_config(vllm_config, as_single_stage(kv_cache_config)))
+    scheduler = OffloadingConnectorScheduler(spec, vllm_config, as_single_stage(kv_cache_config))
     request = MagicMock(request_id="sparse")
     req_status = RequestOffloadState(
         config=scheduler.config,
@@ -2250,8 +2250,8 @@ def test_partial_lookup_keeps_tail_below_longer_attention_prefix(
     config.cache_config.prefix_match_unit = 4
     kv_config = _make_mamba_hybrid_kv_cache_config()
     kv_config.cache_hit_alignment_tokens = 4
-    spec = CPUOffloadingSpec(build_offloading_config(config, kv_config))
-    scheduler = OffloadingConnectorScheduler(spec, config, kv_config)
+    spec = CPUOffloadingSpec(build_offloading_config(config, as_single_stage(kv_config)))
+    scheduler = OffloadingConnectorScheduler(spec, config, as_single_stage(kv_config))
     request = create_request(num_tokens=num_tokens, block_size=4)
     scheduler.on_new_request(request)
     context = scheduler._req_status[request.request_id].req_context
@@ -5502,9 +5502,9 @@ def _make_access_mode_scheduler(
 ) -> tuple[OffloadingConnectorScheduler, MockOffloadingSpec]:
     vllm_config = _make_vllm_config(extra_config={"access_mode": access_mode})
     kv_cache_config = _make_kv_cache_config()
-    spec = MockOffloadingSpec(build_offloading_config(vllm_config, kv_cache_config))
+    spec = MockOffloadingSpec(build_offloading_config(vllm_config, as_single_stage(kv_cache_config)))
     return (
-        OffloadingConnectorScheduler(spec, vllm_config, kv_cache_config),
+        OffloadingConnectorScheduler(spec, vllm_config, as_single_stage(kv_cache_config)),
         spec,
     )
 
@@ -7210,8 +7210,8 @@ class TestMambaHybridOffloadServing:
                 ),
             ],
         )
-        spec = MockOffloadingSpec(build_offloading_config(vllm_config, kv_cache_config))
-        return OffloadingConnectorScheduler(spec, vllm_config, kv_cache_config)
+        spec = MockOffloadingSpec(build_offloading_config(vllm_config, as_single_stage(kv_cache_config)))
+        return OffloadingConnectorScheduler(spec, vllm_config, as_single_stage(kv_cache_config))
 
     def _roundtrip_served_tokens(self, scheduler) -> int:
         """Request A: prompt-only store, finish; request A2: served tokens."""
@@ -7310,8 +7310,8 @@ def _make_real_dcp_offload_scheduler(cache_hit_alignment=4, hash_size=4):
     )
     kv_config = _make_mamba_hybrid_kv_cache_config()
     kv_config.cache_hit_alignment_tokens = cache_hit_alignment
-    spec = CPUOffloadingSpec(build_offloading_config(config, kv_config))
-    return OffloadingConnectorScheduler(spec, config, kv_config)
+    spec = CPUOffloadingSpec(build_offloading_config(config, as_single_stage(kv_config)))
+    return OffloadingConnectorScheduler(spec, config, as_single_stage(kv_config))
 
 
 @pytest.mark.parametrize("alignment,enabled", [(4, True), (32, False), (None, False)])

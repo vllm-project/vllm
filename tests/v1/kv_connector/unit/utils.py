@@ -230,11 +230,15 @@ def make_kv_cache_group(
 
 
 def as_single_stage(kv_cache_config: KVCacheConfig) -> KVCacheConfig:
-    """`kv_cache_config` as the only pipeline stage of its model, its groups'
-    pages packed into each block."""
+    """`kv_cache_config` as the only pipeline stage of its model. A block takes
+    the bytes its device tensors place per block, or its groups' pages when it
+    places none."""
     groups = kv_cache_config.kv_cache_groups
+    tensors = [t for t in kv_cache_config.kv_cache_tensors if not t.host_resident]
     stage = KVCacheStage(
-        bytes_per_block=sum(group.page_size_bytes for group in groups),
+        bytes_per_block=tensors[0].size // kv_cache_config.num_blocks
+        if tensors and kv_cache_config.num_blocks
+        else sum(group.page_size_bytes for group in groups),
         layers=frozenset(name for group in groups for name in group.layer_names),
         kv_cache_tensors=tuple(kv_cache_config.kv_cache_tensors),
     )

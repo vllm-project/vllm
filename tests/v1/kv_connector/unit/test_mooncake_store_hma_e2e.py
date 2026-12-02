@@ -20,6 +20,7 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
     mamba_layer,
     sliding_window_layer,
 )
+from tests.v1.kv_connector.unit.utils import as_single_stage
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import (
     worker as mooncake_store_worker,
 )
@@ -207,7 +208,7 @@ def test_e2e_swa_plus_full_save_then_lookup_hits():
         dtype=None,
         sliding_window=32,
     )
-    cfg = KVCacheConfig(
+    cfg = as_single_stage(KVCacheConfig(
         num_blocks=4,
         kv_cache_tensors=[
             KVCacheTensor(
@@ -227,7 +228,7 @@ def test_e2e_swa_plus_full_save_then_lookup_hits():
             make_kv_cache_group(["L0"], full),
             make_kv_cache_group(["L1"], swa),
         ],
-    )
+    ))
     vllm_config = _minimal_vllm_config(cache_block_size=16)
     store = _DictStore()
 
@@ -339,14 +340,14 @@ def test_hybrid_mamba_values_hold_only_group_states():
             block_stride=page,
         )
 
-    cfg = KVCacheConfig(
+    cfg = as_single_stage(KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=[tensor(["A0", "A1", "A2"]), tensor(["M0", "M1"])],
         kv_cache_groups=[
             make_kv_cache_group(["A0", "A1", "A2"], attn),
             make_kv_cache_group(["M0", "M1"], mamba),
         ],
-    )
+    ))
     worker = _build_worker_with_dict_store(
         _minimal_vllm_config(cache_block_size=16), cfg, _DictStore()
     )
@@ -944,7 +945,7 @@ def test_worker_lookup_hits_sub_block_partial_tail(num_lookahead):
         dtypes=(torch.float32,),
         enable_prefix_caching=True,
     )
-    cfg = KVCacheConfig(
+    cfg = as_single_stage(KVCacheConfig(
         num_blocks=4,
         kv_cache_tensors=[
             KVCacheTensor(
@@ -966,7 +967,7 @@ def test_worker_lookup_hits_sub_block_partial_tail(num_lookahead):
         ],
         # The hit alignment the engine core resolves for this config.
         cache_hit_alignment_tokens=4,
-    )
+    ))
     vllm_config = _minimal_vllm_config(cache_block_size=16)
     vllm_config.num_hash_lookahead_tokens = num_lookahead
     # Hash unit 4 < mamba block 16 -> partial hash hits are enabled.
@@ -1044,7 +1045,7 @@ def test_worker_setup_tolerates_finer_scratch_group():
         head_size_v=0,
         dtype=torch.bfloat16,
     )
-    cfg = KVCacheConfig(
+    cfg = as_single_stage(KVCacheConfig(
         num_blocks=4,
         kv_cache_tensors=[
             KVCacheTensor(
@@ -1073,7 +1074,7 @@ def test_worker_setup_tolerates_finer_scratch_group():
         ],
         # The hit alignment the engine core resolves for this config.
         cache_hit_alignment_tokens=8,
-    )
+    ))
     vllm_config = _minimal_vllm_config(cache_block_size=16)
     # Hash unit 8 divides the participating groups (16) but not the scratch
     # group (4); mamba block 16 > 8 keeps partial hash hits on.
@@ -1137,7 +1138,7 @@ def test_ring_scratch_group_is_never_stored_and_does_not_block_hits():
     ring = circular_buffer_layer(
         block_size=8, num_kv_heads=1, head_size=64, head_size_v=0, dtype=torch.uint8
     )
-    cfg = KVCacheConfig(
+    cfg = as_single_stage(KVCacheConfig(
         num_blocks=4,
         kv_cache_tensors=[
             KVCacheTensor(
@@ -1157,7 +1158,7 @@ def test_ring_scratch_group_is_never_stored_and_does_not_block_hits():
             make_kv_cache_group(["L0"], full),
             make_kv_cache_group(["L1"], ring),
         ],
-    )
+    ))
     vllm_config = _minimal_vllm_config(cache_block_size=16)
     store = _DictStore()
 
@@ -1263,7 +1264,7 @@ def _full_plus_mamba_worker(store, *, partial_hash_hits=False):
         dtypes=(torch.float32,),
         enable_prefix_caching=True,
     )
-    cfg = KVCacheConfig(
+    cfg = as_single_stage(KVCacheConfig(
         num_blocks=8,
         kv_cache_tensors=[
             KVCacheTensor(
@@ -1285,7 +1286,7 @@ def _full_plus_mamba_worker(store, *, partial_hash_hits=False):
         ],
         # The hit alignment the engine core resolves for 4-token hash units.
         **({"cache_hit_alignment_tokens": 4} if partial_hash_hits else {}),
-    )
+    ))
     vllm_config = _minimal_vllm_config(cache_block_size=16)
     if partial_hash_hits:
         # Hash unit 4 < Mamba block 16 enables partial hash hits.

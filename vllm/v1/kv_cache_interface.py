@@ -905,7 +905,9 @@ class KVCacheConfig:
             kv_cache_groups=self.pipeline.stage_groups(kv_cache_stage),
         )
 
-    def for_workers(self, worker_layers: Iterable[Iterable[str]]) -> list[KVCacheConfig]:
+    def for_workers(
+        self, worker_layers: Iterable[Iterable[str]]
+    ) -> list[KVCacheConfig]:
         """The configuration of each worker, given the layers it holds."""
         assert self.pipeline is not None
         stages = {stage.layers: i for i, stage in enumerate(self.pipeline.stages)}
