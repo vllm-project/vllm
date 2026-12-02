@@ -192,12 +192,8 @@ fn build_sampling_params(
 
     // DecodingParameters
     if let Some(d) = decoding {
-        if d.presence_penalty != 0.0 {
-            params.presence_penalty = Some(d.presence_penalty);
-        }
-        if d.frequency_penalty != 0.0 {
-            params.frequency_penalty = Some(d.frequency_penalty);
-        }
+        params.presence_penalty = d.presence_penalty;
+        params.frequency_penalty = d.frequency_penalty;
         if d.repetition_penalty != 0.0 {
             params.repetition_penalty = Some(d.repetition_penalty);
         }
@@ -372,7 +368,6 @@ pub(super) fn check_generation_settings(sampling_params: &SamplingParams) -> Res
             "routed_experts_prompt_start",
             params.routed_experts_prompt_start.is_some(),
         ),
-        ("stream_interval", params.stream_interval.is_some()),
         (
             "prompt_logprob_token_ids",
             params.prompt_logprob_token_ids.is_some(),
@@ -392,7 +387,11 @@ pub(super) fn check_generation_settings(sampling_params: &SamplingParams) -> Res
     .collect::<Vec<_>>();
     unsupported.extend(
         (params.vllm_xargs.iter().flatten())
-            .filter(|(key, _)| !CARRIED_XARGS.contains(&key.as_str()))
+            // The session ID is read from a string only.
+            .filter(|(key, value)| {
+                !CARRIED_XARGS.contains(&key.as_str())
+                    || (key.as_str() == "session_id" && !value.is_string())
+            })
             .map(|(key, _)| format!("vllm_xargs.{key}")),
     );
     if unsupported.is_empty() {
@@ -409,7 +408,9 @@ pub(super) fn check_generation_settings(sampling_params: &SamplingParams) -> Res
 /// `GenerateRequest` with the returned fields lowers to the same sampling
 /// params and decode options. `bad_words_token_ids` holds the bad words
 /// already tokenized. A setting with no `GenerateRequest` field is rejected
-/// as by [`check_generation_settings`].
+/// as by [`check_generation_settings`]. Lowering has removed
+/// `prompt_logprob_token_ids` by then, so the caller also checks the request
+/// before it prepares it.
 pub(super) fn generation_to_proto(
     sampling_params: SamplingParams,
     decode_options: TextDecodeOptions,
@@ -447,7 +448,7 @@ pub(super) fn generation_to_proto(
         skip_reading_prefix_cache,
         routed_experts_prompt_start: _,
         vllm_xargs,
-        stream_interval: _,
+        stream_interval,
     } = sampling_params;
     let logprob_token_ids = logprob_token_ids.filter(|ids| !ids.is_empty());
 
@@ -473,8 +474,8 @@ pub(super) fn generation_to_proto(
         seed,
     };
     let decoding = pb::DecodingParameters {
-        presence_penalty: presence_penalty.unwrap_or_default(),
-        frequency_penalty: frequency_penalty.unwrap_or_default(),
+        presence_penalty,
+        frequency_penalty,
         repetition_penalty: repetition_penalty.unwrap_or_default(),
         logit_bias: logit_bias.unwrap_or_default(),
         allowed_token_ids: allowed_token_ids.unwrap_or_default(),
@@ -520,6 +521,7 @@ pub(super) fn generation_to_proto(
         response: set(response),
         kv: set(kv),
         watermarking,
+        stream_interval: stream_interval.map(NonZeroU32::get),
         ..Default::default()
     })
 }
@@ -836,7 +838,7 @@ mod tests {
     #[test]
     fn generation_to_proto_rejects_a_setting_without_a_field() {
         let sampling_params = super::SamplingParams {
-            stream_interval: std::num::NonZeroU32::new(4),
+            routed_experts_prompt_start: Some(1),
             ..Default::default()
         };
         let status = super::generation_to_proto(

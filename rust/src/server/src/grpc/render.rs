@@ -130,8 +130,7 @@ async fn render(
 
     let RenderedChat {
         prompt_token_ids,
-        // Carried in `generation.decoding`.
-        structured_output: _,
+        structured_output,
         engine_reasoning_gate,
         media,
         generation,
@@ -143,7 +142,7 @@ async fn render(
         engine_reasoning_gate,
         media,
         lora_name: lora_name.unwrap_or_default(),
-        ..generation
+        ..generation.into_proto(structured_output)?
     };
     if let Some(n) = n {
         generate_request.sampling.get_or_insert_default().num_sequences = n;
@@ -190,9 +189,37 @@ struct RenderedChat {
     structured_output: Option<pb::StructuredOutput>,
     engine_reasoning_gate: Option<pb::EngineReasoningGate>,
     media: Vec<pb::MediaItem>,
-    /// The request's generation settings, in the `GenerateRequest` fields that
-    /// carry them.
-    generation: pb::GenerateRequest,
+    generation: GenerationSettings,
+}
+
+/// The generation settings of a rendered request.
+struct GenerationSettings {
+    sampling_params: SamplingParams,
+    decode_options: TextDecodeOptions,
+    cache_salt: Option<String>,
+    bad_words_token_ids: Option<Vec<Vec<u32>>>,
+    priority: i32,
+    session_id: Option<String>,
+}
+
+impl GenerationSettings {
+    /// The `GenerateRequest` fields that carry the settings.
+    fn into_proto(
+        self,
+        structured_output: Option<pb::StructuredOutput>,
+    ) -> Result<pb::GenerateRequest, Status> {
+        Ok(pb::GenerateRequest {
+            priority: self.priority,
+            session_id: self.session_id,
+            ..convert::generation_to_proto(
+                self.sampling_params,
+                self.decode_options,
+                self.cache_salt,
+                self.bad_words_token_ids,
+                structured_output,
+            )?
+        })
+    }
 }
 
 async fn prepare_and_render_chat(
@@ -255,19 +282,16 @@ async fn prepare_and_render_chat(
             chat_template_kwargs.into_iter().collect(),
         )),
     });
-    let generation = pb::GenerateRequest {
+    let generation = GenerationSettings {
+        sampling_params: text_request.sampling_params,
+        decode_options: TextDecodeOptions {
+            skip_special_tokens,
+            ..text_request.decode_options
+        },
+        cache_salt: text_request.cache_salt,
+        bad_words_token_ids: prepared.generate_request.sampling_params.bad_words_token_ids,
         priority: text_request.priority,
         session_id: text_request.session_id,
-        ..convert::generation_to_proto(
-            text_request.sampling_params,
-            TextDecodeOptions {
-                skip_special_tokens,
-                ..text_request.decode_options
-            },
-            text_request.cache_salt,
-            prepared.generate_request.sampling_params.bad_words_token_ids,
-            structured_output.clone(),
-        )?
     };
 
     Ok(RenderedChat {

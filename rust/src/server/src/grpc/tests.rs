@@ -4173,7 +4173,11 @@ async fn render_raw_chat_returns_generation_settings_of_the_chat_route() {
             "logprobs": true,
             "logprob_token_ids": [1, 2],
             "prompt_logprobs": 2,
-            "ec_transfer_params": {"do_remote_encode": true}
+            "ec_transfer_params": {"do_remote_encode": true},
+            // An explicit zero is not the model default.
+            "presence_penalty": 0.0,
+            "frequency_penalty": 0.0,
+            "stream_interval": 4
         }),
     ] {
         let state = Arc::new(render_state_with(FakeRenderBackend {
@@ -4181,6 +4185,8 @@ async fn render_raw_chat_returns_generation_settings_of_the_chat_route() {
             // EOS token ID.
             sampling_hints: SamplingHints {
                 primary_eos_token_id: Some(99),
+                default_presence_penalty: Some(1.5),
+                default_frequency_penalty: Some(0.5),
                 ..Default::default()
             },
             ..Default::default()
@@ -4333,7 +4339,7 @@ async fn render_raw_chat_rejects_settings_without_a_generate_request_field() {
             serde_json::json!({"max_pattern_size": 4, "min_count": 2}),
         ),
         ("vllm_xargs", serde_json::json!({"custom": 1})),
-        ("stream_interval", serde_json::json!(4)),
+        ("vllm_xargs", serde_json::json!({"session_id": 7})),
         ("routed_experts_prompt_start", serde_json::json!(1)),
     ] {
         let mut body = serde_json::json!({
