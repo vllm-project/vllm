@@ -20,8 +20,7 @@ steps:
   - vllm/platforms/xpu.py
   - tests/models/language/generation/test_hybrid.py
   commands:
-    - cd tests
-    - pytest -v -s models/language/generation/test_hybrid.py -k apc
+    - pytest -v -s tests/models/language/generation/test_hybrid.py -k apc
 
 - label: ":intel: (BMG) Language Models (Pooling)"
   key: language-models-pooling
@@ -44,5 +43,4 @@ steps:
   commands:
     - >-
       bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-      'cd tests &&
-      pytest -v -s models/language/pooling/test_auto_prefix_cache_support.py'
+      'pytest -v -s tests/models/language/pooling/test_auto_prefix_cache_support.py'
