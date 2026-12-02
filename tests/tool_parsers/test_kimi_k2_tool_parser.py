@@ -6,14 +6,19 @@ import json
 from unittest.mock import MagicMock
 
 import pytest
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from transformers import TokenizersBackend
 
 from tests.tool_parsers.utils import (
+    StreamingToolReconstructor,
     run_tool_extraction,
     run_tool_extraction_streaming,
 )
 from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionRequest,
 )
+from vllm.parser.kimi_k2 import KimiK2Parser
 from vllm.tokenizers import get_tokenizer
 from vllm.tool_parsers.kimi_k2_tool_parser import KimiK2ToolParser
 
@@ -43,6 +48,59 @@ def _tool(tool_id: str, args: str) -> str:
 
 def _wrap(*tool_strs: str) -> str:
     return SECTION_BEGIN + "".join(tool_strs) + SECTION_END
+
+
+@pytest.mark.parametrize(
+    "truncated_header",
+    [
+        pytest.param(("functions.get_ti",), id="inside-tool-id"),
+        pytest.param(
+            ("functions.get_time:1", ARG_BEGIN[:16]), id="inside-argument-marker"
+        ),
+    ],
+)
+@pytest.mark.parametrize("streaming", [False, True], ids=["full", "streaming"])
+def test_truncated_tool_header_does_not_emit_call(truncated_header, streaming):
+    chunks = [
+        "Checking.",
+        SECTION_BEGIN,
+        TOOL_BEGIN,
+        "functions.get_weather:0",
+        ARG_BEGIN,
+        "{}",
+        TOOL_END,
+        TOOL_BEGIN,
+        *truncated_header,
+    ]
+    vocab = {text: i for i, text in enumerate(dict.fromkeys(["[UNK]", *chunks]))}
+    tokenizer = TokenizersBackend(
+        tokenizer_object=Tokenizer(WordLevel(vocab, unk_token="[UNK]"))
+    )
+    parser = KimiK2Parser(tokenizer, chat_template_kwargs={"thinking": False})
+    request = ChatCompletionRequest(messages=[], model="test-model")
+
+    if streaming:
+        result = StreamingToolReconstructor()
+        for chunk in chunks:
+            delta = parser.parse_delta(chunk, [vocab[chunk]], request, finished=False)
+            if delta is not None:
+                result.append_delta(delta)
+        final_delta = parser.parse_delta("", [], request, finished=True)
+        if final_delta is not None:
+            result.append_delta(final_delta)
+        content = result.other_content
+        calls = [call.function for call in result.tool_calls]
+    else:
+        _, content, calls = parser.parse(
+            "".join(chunks),
+            request,
+            enable_auto_tools=True,
+            model_output_token_ids=[vocab[chunk] for chunk in chunks],
+        )
+
+    assert content == "Checking."
+    assert calls is not None
+    assert [(call.name, call.arguments) for call in calls] == [("get_weather", "{}")]
 
 
 class TestExtractToolCalls:
