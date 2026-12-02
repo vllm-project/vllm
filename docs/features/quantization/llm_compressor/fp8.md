@@ -29,7 +29,11 @@ The FP8 types typically supported in hardware have two distinct representations,
     `--linear-backend cutlass`.
 
     `--linear-backend` only affects quantized linear layers; MoE experts
-    use the separate `--moe-backend`. An explicit backend that is not
+    use the separate `--moe-backend`. For block-FP8 experts, `auto` prefers
+    Triton on Hopper and the SM120 family (RTX PRO 6000 / DGX Spark) — with
+    FlashInfer CUTLASS first on expert-parallel Hopper — and the default
+    order elsewhere; on SM120, DeepGEMM would convert the scales to E8M0 to
+    run its MXFP8-shaped grouped GEMM. An explicit backend that is not
     supported on your hardware raises an error rather than falling back.
     The full list is documented under
     [`KernelConfig`](../../../cli/serve.md#kernelconfig) in the CLI
