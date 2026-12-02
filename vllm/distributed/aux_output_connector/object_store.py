@@ -222,6 +222,7 @@ def _drop_marker(key: str) -> str:
 
 
 _RETRY_INTERVAL_S = 0.2
+_FULL_WARNING_INTERVAL_S = 10.0
 _MAX_QUEUED_BATCHES = 256
 
 AuxObjects = list[tuple[str, dict[str, np.ndarray]]]
@@ -239,7 +240,9 @@ class AuxObjectWriter:
     the store refused it until then (refusals are retried every
     `_RETRY_INTERVAL_S`), or it was still queued behind a put that had not
     returned. A batch whose put fails otherwise is dropped at once. Each of
-    its objects gets a drop marker that readers stop at.
+    its objects gets a drop marker that readers stop at, which names the cause.
+    While the store refuses a batch, a warning every
+    `_FULL_WARNING_INTERVAL_S` says how long it has waited.
     Queuing waits while `_MAX_QUEUED_BATCHES` batches are queued or being
     written, at most until the first of them is written or misses its deadline.
     Once a batch has missed its deadline, until a put succeeds, queuing never
@@ -258,6 +261,7 @@ class AuxObjectWriter:
         self._unwritten_markers: dict[str, bytes] = {}
         self._marked: set[str] = set()
         self._dropped: list[str] = []
+        self._full_warned_at = float("-inf")
         self._thread = threading.Thread(
             target=self._run, daemon=True, name="vllm-aux-object-writer"
         )
@@ -293,7 +297,7 @@ class AuxObjectWriter:
             self._failing = True
         while self._pending and self._pending[0].deadline <= now:
             batch = self._pending.popleft()
-            self._drop(batch.objects, f"not written within {self._timeout_s:g} s")
+            self._drop(batch.objects, self._queued_too_long())
             self._failing = True
 
     def _run(self) -> None:
@@ -324,11 +328,11 @@ class AuxObjectWriter:
                         break
                     continue
                 self._clear_markers(batch.objects)
-                error: object = None
+                error: str | None = None
                 try:
                     error = self._write(batch.deadline, batch.objects)
                 except Exception as e:
-                    error = e
+                    error = f"the object store failed the write: {e!r}"
                 late = time.monotonic() >= batch.deadline
                 with self._cond:
                     self._active = None
@@ -389,18 +393,42 @@ class AuxObjectWriter:
             logger.error("Drop markers %s are not written yet: %s", list(markers), e)
             self._unwritten_markers.update(markers)
 
-    def _write(self, deadline: float, objects: AuxObjects) -> object:
+    def _queued_too_long(self) -> str:
+        return f"still queued behind another write {self._timeout_s:g} s after queuing"
+
+    def _write(self, deadline: float, objects: AuxObjects) -> str | None:
         keys = [key for key, _ in objects]
         values = [save(fields) for _, fields in objects]
-        error: object = "its deadline passed"
+        refusal: BlockObjectStoreError | None = None
         while (wait := deadline - time.monotonic()) > 0:
             try:
                 self._store.put_batch(keys, values)
                 return None
             except BlockObjectStoreError as e:
-                error = e
+                refusal = e
+                self._warn_full(keys, deadline)
                 time.sleep(min(_RETRY_INTERVAL_S, wait))
-        return error
+        if refusal is None:
+            return self._queued_too_long()
+        return (
+            f"the object store was full until {self._timeout_s:g} s after "
+            f"queuing ({refusal}); raise VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS to "
+            "wait longer, as writes wait 0.8 times it"
+        )
+
+    def _warn_full(self, keys: list[str], deadline: float) -> None:
+        now = time.monotonic()
+        if now - self._full_warned_at < _FULL_WARNING_INTERVAL_S:
+            return
+        self._full_warned_at = now
+        logger.warning(
+            "The auxiliary-output object store is full: %d objects from %r have "
+            "waited %.1f s of %g s to be written.",
+            len(keys),
+            keys[0],
+            now - deadline + self._timeout_s,
+            self._timeout_s,
+        )
 
     def close(self) -> None:
         """Write what is queued, waiting until the last deadline at most; the

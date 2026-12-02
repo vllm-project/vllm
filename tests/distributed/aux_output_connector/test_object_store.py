@@ -261,12 +261,58 @@ def test_writer_retry_drop_marker_and_close(monkeypatch):
     assert writer.take_dropped() == ["g/fail"] and writer.take_dropped() == []
     assert {"g/retry", "g/fail.dropped", "g/ok", "h/ok"} <= set(client.objects)
     assert len(read_aux_rows(store, ["g/ok"], "routed_experts", timeout_s=0)) == 1
-    with pytest.raises(BlockObjectStoreError, match="dropped it: boom"):
+    with pytest.raises(BlockObjectStoreError, match=r"write: RuntimeError\('boom'\)"):
         read_aux_rows(store, ["g/fail"], "routed_experts", timeout_s=1)
     assert logger.error.call_count == 1
     writer.close()
     writer._thread.join(10)
     assert client.closed
+
+
+@pytest.mark.parametrize(
+    "cause,expected",
+    [
+        ("full", r"full until 0\.4 s after queuing \(Mooncake .*: -200\); raise VLLM_"),
+        ("queued", r"still queued behind another write 0\.4 s after queuing"),
+        ("error", r"the object store failed the write: RuntimeError\(.Mooncake .*-900"),
+    ],
+    ids=["store-full", "queued-behind-a-write", "write-error"],
+)
+def test_writer_names_the_cause_of_a_drop(monkeypatch, cause, expected):
+    logger = Mock()
+    monkeypatch.setattr(object_store, "logger", logger)
+    monkeypatch.setattr(object_store, "_RETRY_INTERVAL_S", 0.01)
+    monkeypatch.setattr(object_store, "_FULL_WARNING_INTERVAL_S", 0.25)
+    release, attempts = threading.Event(), []
+
+    def put(keys):
+        attempts.append(keys)
+        if keys == ["g/hung"]:
+            release.wait(10)
+            return None
+        return {"full": -200, "error": -900}.get(cause) if keys == ["g/0"] else None
+
+    client, store, writer = _writer(put, timeout_s=0.4)
+    if cause == "queued":
+        writer.put(_objects("g/hung"))
+        threading.Timer(0.6, release.set).start()
+    writer.put(_objects("g/0"))
+    wait_for_writer(writer)
+    assert re.search(expected, client.objects["g/0.dropped"].decode())
+    assert re.search(expected, logger.error.call_args.args[-1])
+    with pytest.raises(BlockObjectStoreError, match=expected):
+        read_aux_rows(store, ["g/0"], "routed_experts", timeout_s=1)
+    # While the store is full, a warning at most every interval.
+    warnings = [call.args for call in logger.warning.call_args_list]
+    if cause == "full":
+        assert 1 <= len(warnings) <= 2 < attempts.count(["g/0"])
+        assert all("store is full" in w[0] and w[1:3] == (1, "g/0") for w in warnings)
+        assert warnings[0][3] < 0.1 and [w[3] for w in warnings] == sorted(
+            w[3] for w in warnings
+        )
+    else:
+        assert not warnings
+    writer.close()
 
 
 def test_writer_backpressure_hung_put_and_recovery(monkeypatch):
