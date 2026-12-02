@@ -22,9 +22,7 @@ use vllm_text::Prompt;
 use vllm_text::tokenizer::{DynTokenizer, Tokenizer};
 
 use super::{ChatRenderer, RenderedPrompt};
-use crate::error::{
-    Error, Result, bail_chat_template_render, bail_incompatible_model_files, chat_template_render,
-};
+use crate::error::{Error, Result, bail_chat_template_render, chat_template_render};
 use crate::reasoning::ReasoningControl;
 use crate::request::{ChatContent, ChatContentPart, ChatMessage, ChatRequest, ChatTool};
 use crate::{AssistantContentBlock, AssistantToolCall};
@@ -72,18 +70,6 @@ impl ErgoControlIds {
             interaction_end: control(INTERACTION_END)?,
         })
     }
-
-    /// Each framing piece with its token ID.
-    fn pieces(self) -> [(&'static str, u32); 6] {
-        [
-            (INTERACTION_START, self.interaction_start),
-            (REASONING_START, self.reasoning_start),
-            (REASONING_END, self.reasoning_end),
-            (FUNCTION_START, self.function_start),
-            (FUNCTION_END, self.function_end),
-            (INTERACTION_END, self.interaction_end),
-        ]
-    }
 }
 
 /// Native Ergo renderer that emits token IDs directly.
@@ -100,17 +86,6 @@ impl ErgoChatRenderer {
         default_template_kwargs: HashMap<String, Value>,
     ) -> Result<Self> {
         let control = ErgoControlIds::resolve(tokenizer.as_ref())?;
-        // `ErgoTokenizer` never encodes text to a CONTROL piece, but an HF tokenizer
-        // whose `tokenizer_config.json` sets `split_special_tokens: false` does,
-        // and then chat or `/v1/completions` text could open or end a turn.
-        for (piece, id) in control.pieces() {
-            if tokenizer.encode(piece, false)?.contains(&id) {
-                bail_incompatible_model_files!(
-                    "the Ergo tokenizer encodes the text `{piece}` to its CONTROL token; \
-                     tokenizer_config.json must not set `split_special_tokens: false`"
-                );
-            }
-        }
         Ok(Self {
             tokenizer,
             control,
@@ -227,9 +202,8 @@ impl ChatRenderer for ErgoChatRenderer {
 }
 
 /// Prompt token IDs built from CONTROL IDs and encoded text segments, each
-/// segment encoded on its own as the reference encoder does. Text keeps the
-/// non-special added pieces and never encodes to framing tokens, which
-/// [`ErgoChatRenderer::new`] checks.
+/// segment encoded on its own as the reference encoder does. Text never
+/// encodes to added tokens, so it cannot spell framing tokens.
 struct TokenWriter<'a> {
     tokenizer: &'a dyn Tokenizer,
     ids: Vec<u32>,
@@ -238,7 +212,9 @@ struct TokenWriter<'a> {
 impl TokenWriter<'_> {
     fn text(&mut self, text: &str) -> Result<()> {
         if !text.is_empty() {
-            self.ids.extend(self.tokenizer.encode(text, false)?);
+            // TODO: skip only special added tokens once the tokenizer supports it;
+            // `ErgoTokenizer` matches the non-special ones (tab runs, HTML tags).
+            self.ids.extend(self.tokenizer.encode_ordinary(text)?);
         }
         Ok(())
     }

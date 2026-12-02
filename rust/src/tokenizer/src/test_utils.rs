@@ -73,7 +73,6 @@ pub struct TestTokenizer {
     unknown_decode: UnknownDecode,
     vocab_size: Option<usize>,
     bos_token_id: Option<u32>,
-    split_special_tokens: bool,
 }
 
 impl Default for TestTokenizer {
@@ -92,7 +91,6 @@ impl TestTokenizer {
             unknown_decode: UnknownDecode::Error,
             vocab_size: None,
             bos_token_id: None,
-            split_special_tokens: false,
         }
     }
 
@@ -129,13 +127,6 @@ impl TestTokenizer {
     /// Set decode behavior for unknown non-byte ids.
     pub fn with_unknown_decode(mut self, behavior: UnknownDecode) -> Self {
         self.unknown_decode = behavior;
-        self
-    }
-
-    /// Encode the spelling of a special token as ordinary text, like an HF
-    /// tokenizer with `split_special_tokens`.
-    pub fn with_split_special_tokens(mut self) -> Self {
-        self.split_special_tokens = true;
         self
     }
 
@@ -196,9 +187,6 @@ impl TestTokenizer {
     fn configured_token_prefix(&self, text: &str) -> Option<(&str, u32)> {
         self.token_to_id
             .iter()
-            .filter(|(_, id)| {
-                !(self.split_special_tokens && self.id_to_token[id].kind.is_special())
-            })
             .filter_map(|(token, &id)| text.starts_with(token).then_some((token.as_str(), id)))
             .max_by_key(|(token, _)| token.len())
     }

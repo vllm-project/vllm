@@ -27,18 +27,16 @@ const C3: u32 = 259;
 const C4: u32 = 260;
 const C100: u32 = 261;
 
-fn control_tokens() -> TestTokenizer {
-    TestTokenizer::new()
-        .with_special_token(INTERACTION_START, C0)
-        .with_special_token(REASONING_START, C1)
-        .with_special_token(REASONING_END, C2)
-        .with_special_token(FUNCTION_START, C3)
-        .with_special_token(FUNCTION_END, C4)
-        .with_special_token(INTERACTION_END, C100)
-}
-
 fn tokenizer() -> Arc<TestTokenizer> {
-    Arc::new(control_tokens().with_split_special_tokens())
+    Arc::new(
+        TestTokenizer::new()
+            .with_special_token(INTERACTION_START, C0)
+            .with_special_token(REASONING_START, C1)
+            .with_special_token(REASONING_END, C2)
+            .with_special_token(FUNCTION_START, C3)
+            .with_special_token(FUNCTION_END, C4)
+            .with_special_token(INTERACTION_END, C100),
+    )
 }
 
 fn render_ids(tokenizer: DynTokenizer, request: &ChatRequest) -> Vec<u32> {
@@ -405,8 +403,8 @@ fn real_tokenizer_never_encodes_text_to_control_tokens() {
     };
     let path = std::path::Path::new(&dir).join("tokenizer.json");
     for tokenizer in [
-        HuggingFaceTokenizer::new_hf(&path, true).unwrap(),
-        HuggingFaceTokenizer::new_fastokens(&path, true).unwrap(),
+        HuggingFaceTokenizer::new_hf(&path).unwrap(),
+        HuggingFaceTokenizer::new_fastokens(&path).unwrap(),
     ] {
         let tokenizer: DynTokenizer = Arc::new(tokenizer);
         let request = request(vec![ChatMessage::user(

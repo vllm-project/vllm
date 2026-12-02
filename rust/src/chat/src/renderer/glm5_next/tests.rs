@@ -580,7 +580,7 @@ fn tokenizers(dir: &std::path::Path) -> [DynTokenizer; 2] {
         HuggingFaceTokenizer::new_hf,
         HuggingFaceTokenizer::new_fastokens,
     ]
-    .map(|constructor| Arc::new(constructor(&path, false).unwrap()) as DynTokenizer)
+    .map(|constructor| Arc::new(constructor(&path).unwrap()) as DynTokenizer)
 }
 
 #[test]
@@ -687,6 +687,6 @@ fn tokenizer_without_control_tokens_is_rejected() {
     config["added_tokens"].as_array_mut().unwrap().pop();
     let path = dir.path().join("tokenizer.json");
     std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
-    let tokenizer: DynTokenizer = Arc::new(HuggingFaceTokenizer::new_hf(&path, false).unwrap());
+    let tokenizer: DynTokenizer = Arc::new(HuggingFaceTokenizer::new_hf(&path).unwrap());
     assert!(Glm5NextChatRenderer::default().with_tokenizer(tokenizer).is_err());
 }

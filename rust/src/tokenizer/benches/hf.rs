@@ -30,8 +30,8 @@ impl BenchFixture {
     fn load() -> Self {
         let path = tokenizer_json();
         let fastokens =
-            HuggingFaceTokenizer::new_fastokens(&path, false).expect("load fastokens tokenizer");
-        let hf = HuggingFaceTokenizer::new_hf(&path, false).expect("load huggingface tokenizer");
+            HuggingFaceTokenizer::new_fastokens(&path).expect("load fastokens tokenizer");
+        let hf = HuggingFaceTokenizer::new_hf(&path).expect("load huggingface tokenizer");
 
         let text = SAMPLE_TEXT.repeat(32);
         let hf_token_ids =
