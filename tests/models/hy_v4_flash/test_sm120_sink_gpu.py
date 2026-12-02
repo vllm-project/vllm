@@ -90,6 +90,7 @@ def _sm120_layer(
         prefix=prefix,
     )
     assert isinstance(layer.impl, FlashSM120Impl)
+    assert not layer.impl.supports_dense_mha_prefill
     return layer
 
 

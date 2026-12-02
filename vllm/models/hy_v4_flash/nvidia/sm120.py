@@ -43,6 +43,8 @@ class FlashSM120Impl(FlashInferMLASparseSM120Impl):
             num_heads, head_size, scale, num_kv_heads, alibi_slopes, sliding_window,
             *args, **mla_args,
         )  # fmt: skip
+        # Dense-MHA prefill knows neither the learnable sink nor the indexed window.
+        self.supports_dense_mha_prefill = False
         if sinks is not None and (
             sinks.dtype != torch.float32 or tuple(sinks.shape) != (num_heads,)
         ):
