@@ -6,8 +6,8 @@ from __future__ import annotations
 
 import uuid
 from abc import ABC, abstractmethod
-from collections import OrderedDict
-from collections.abc import Iterable, Iterator, Sequence
+from collections import OrderedDict, defaultdict
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from itertools import chain, islice
 from typing import TYPE_CHECKING, Any
@@ -27,9 +27,12 @@ from vllm.v1.core.kv_cache_utils import (
     maybe_convert_block_hash,
     resolve_kv_cache_block_sizes,
 )
+from vllm.v1.engine import EngineCoreOutput, EngineCoreOutputs, FinishReason
 from vllm.v1.request import RequestStatus
 
 if TYPE_CHECKING:
+    from queue import Queue
+
     from vllm.config import VllmConfig
     from vllm.distributed.kv_events import ExternalBlockHash
     from vllm.v1.core.kv_cache_manager import KVCacheManager
@@ -39,17 +42,31 @@ if TYPE_CHECKING:
     from vllm.v1.request import Request
 
 
-def finished_aux_objects(
-    requests: Iterable[Request],
-) -> dict[str, list[tuple[str, int, int]]] | None:
-    """Object listings of the finished requests that have one, for their final
-    outputs."""
-    listing = {
-        request.request_id: request.aux_objects
-        for request in requests
-        if request.aux_objects is not None
-    }
-    return listing or None
+def send_listed_abort_outputs(
+    requests: list[Request],
+    output_queue: Queue[tuple[int, EngineCoreOutputs] | bytes],
+) -> list[Request]:
+    """Send the final outputs of the aborted requests that have an object
+    listing, with it, and return the other requests."""
+    outputs: defaultdict[int, list[EngineCoreOutput]] = defaultdict(list)
+    unlisted = []
+    for request in requests:
+        if request.aux_objects is None:
+            unlisted.append(request)
+            continue
+        outputs[request.client_index].append(
+            EngineCoreOutput(
+                request.request_id,
+                [],
+                finish_reason=FinishReason.ABORT,
+                aux_objects=request.aux_objects,
+            )
+        )
+    for client_index, client_outputs in outputs.items():
+        finished = {output.request_id for output in client_outputs}
+        eco = EngineCoreOutputs(finished_requests=finished, outputs=client_outputs)
+        output_queue.put_nowait((client_index, eco))
+    return unlisted
 
 
 def object_put_timeout_s() -> float:

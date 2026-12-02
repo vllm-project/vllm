@@ -30,7 +30,7 @@ from vllm.distributed import (
     cleanup_dist_env_and_memory,
     stateless_destroy_torch_distributed_process_group,
 )
-from vllm.distributed.aux_output_connector.connector import finished_aux_objects
+from vllm.distributed.aux_output_connector.connector import send_listed_abort_outputs
 from vllm.distributed.aux_output_connector.params import prepare_object_request
 from vllm.distributed.ec_transfer.ec_connector.encoder_output_width import (
     measure_encoder_output_widths,
@@ -2592,15 +2592,11 @@ class EngineCoreProc(EngineCore):
         client_index: int,
         finish_reason: FinishReason,
         error: RequestError | None = None,
-        aux_objects: dict[str, list[tuple[str, int, int]]] | None = None,
     ) -> None:
         outputs = [
             EngineCoreOutput(req_id, [], finish_reason=finish_reason, error=error)
             for req_id in req_ids
         ]
-        if aux_objects is not None:
-            for output in outputs:
-                output.aux_objects = aux_objects.get(output.request_id)
         eco = EngineCoreOutputs(finished_requests=req_ids, outputs=outputs)
         self.output_queue.put_nowait((client_index, eco))
 
@@ -2615,22 +2611,16 @@ class EngineCoreProc(EngineCore):
         self._send_finish_outputs_to_client(req_ids, client_index, FinishReason.ERROR)
 
     def _send_abort_outputs(self, aborted_reqs: list[Request]) -> None:
+        if self.vllm_config.aux_output_config.enabled:
+            aborted_reqs = send_listed_abort_outputs(aborted_reqs, self.output_queue)
         # TODO(nick) this will be moved inside the scheduler
         if aborted_reqs:
             # Map client_index to list of request_ids that belong to that client.
             by_client = defaultdict[int, set[str]](set)
             for request in aborted_reqs:
                 by_client[request.client_index].add(request.request_id)
-            aux_objects = None
-            if self.vllm_config.aux_output_config.enabled:
-                aux_objects = finished_aux_objects(aborted_reqs)
             for client_index, req_ids in by_client.items():
-                self._send_finish_outputs_to_client(
-                    list(req_ids),
-                    client_index,
-                    FinishReason.ABORT,
-                    aux_objects=aux_objects,
-                )
+                self._send_abort_outputs_to_client(list(req_ids), client_index)
 
 
 class DPEngineCoreProc(EngineCoreProc):

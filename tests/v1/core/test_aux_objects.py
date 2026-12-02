@@ -24,6 +24,7 @@ from vllm.distributed.aux_output_connector.connector import (
     InlineAuxOutputSchedulerConnector,
     ObjectAuxOutputSchedulerConnector,
     create_aux_output_scheduler_connector,
+    send_listed_abort_outputs,
 )
 from vllm.distributed.aux_output_connector.object_store import (
     AuxObjectWriter,
@@ -830,3 +831,35 @@ def test_frontend_rejects_parallel_sampling_on_objects_engine(key_prefix):
         return
     with pytest.raises(VLLMValidationError, match="object_key_prefix .* n > 1"):
         InputProcessor.process_inputs(*args)
+
+
+def test_abort_outputs_carry_listings_per_client():
+    def request(request_id, client_index, listing):
+        return SimpleNamespace(
+            request_id=request_id, client_index=client_index, aux_objects=listing
+        )
+
+    listed = [
+        request("a", 0, [("job/@none/k0", 0, 4)]),
+        request("b", 1, [("job/@none/k1", 0, 2)]),
+        request("c", 0, [("job/@none/k2", 4, 8)]),
+    ]
+    unlisted = [request("d", 0, None), request("e", 2, None)]
+    output_queue: queue.Queue = queue.Queue()
+    requests = [listed[0], unlisted[0], listed[1], unlisted[1], listed[2]]
+
+    assert send_listed_abort_outputs(requests, output_queue) == unlisted
+
+    sent = dict(output_queue.queue)
+    assert {client: eco.finished_requests for client, eco in sent.items()} == {
+        0: {"a", "c"},
+        1: {"b"},
+    }
+    assert [
+        (output.request_id, output.finish_reason, output.aux_objects)
+        for eco in sent.values()
+        for output in eco.outputs
+    ] == [
+        (request.request_id, FinishReason.ABORT, request.aux_objects)
+        for request in (listed[0], listed[2], listed[1])
+    ]
