@@ -4896,64 +4896,57 @@ class rocm_aiter_ops:
         )
 
     @staticmethod
-    def do_qk_norm_mrope_gated_kvcache_update(
+    def qk_norm_rope_gated_kv_insert(
         qkv: torch.Tensor,
         q_weight: torch.Tensor,
         k_weight: torch.Tensor,
-        cos_sin_cache: torch.Tensor,
+        eps: float,
         positions: torch.Tensor,
-        num_heads_q: int,
-        num_heads_k: int,
-        head_dim: int,
+        cos_sin_cache: torch.Tensor,
+        rotary_dim: int,
         is_neox: bool,
-        mrope_section: list[int] | None,
-        is_interleaved: bool,
-        rms_norm_eps: float,
-        q_out: torch.Tensor,
+        mrope_section: tuple[int, int, int] | None,
+        mrope_interleaved: bool,
+        num_heads: int,
+        num_kv_heads: int,
+        head_dim: int,
         key_cache: torch.Tensor,
         value_cache: torch.Tensor,
         slot_mapping: torch.Tensor,
-        rotary_dim: int,
-        use_shuffle_layout: bool,
-    ) -> torch.Tensor:
-        """Gated ([q | gate] heads, GemmaRMSNorm) QK-norm + MRoPE from packed qkv
-        on AITER's Triton kernel: Q to q_out, K/V to the cache. Returns the gate."""
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Gated ([q | gate] heads, GemmaRMSNorm) QK-norm + RoPE/MRoPE from packed
+        qkv; K/V go to the HND caches. Returns (q, gate), each [T, heads * head_dim]."""
         from aiter.ops.triton.rope.fused_qkv_split_qk_norm_rope_cache import (
             fused_qkv_split_qk_norm_rope_cache,
         )
 
         num_tokens = qkv.shape[0]
-        half = (rotary_dim or cos_sin_cache.shape[-1]) // 2
-        _, gate, _, _ = fused_qkv_split_qk_norm_rope_cache(
+        half = rotary_dim // 2
+        q, gate, _, _ = fused_qkv_split_qk_norm_rope_cache(
             qkv,
             q_weight,
             k_weight,
             cos_sin_cache[:, :half],
-            cos_sin_cache[:, half : 2 * half],
+            cos_sin_cache[:, half:rotary_dim],
             positions,
             key_cache,
             value_cache,
             slot_mapping,
-            num_heads_q,
-            num_heads_k,
+            num_heads,
+            num_kv_heads,
             head_dim,
             is_neox=is_neox,
             reuse_freqs_front_part=True,
             attn_output_gate=True,
-            eps=rms_norm_eps,
+            eps=eps,
             gated_qkv_layout="interleaved",
-            kv_cache_layout="SHUFFLE" if use_shuffle_layout else "NHD",
-            mrope_section=(
-                tuple(mrope_section)
-                if mrope_section is not None and positions.ndim == 2
-                else None
-            ),
-            mrope_interleaved=is_interleaved,
+            kv_cache_layout="HND",
+            mrope_section=mrope_section,
+            mrope_interleaved=mrope_interleaved,
             return_gate=True,
             return_v=False,
-            q_out=q_out.view(num_tokens, num_heads_q, head_dim),
         )
-        return gate.view(num_tokens, -1)
+        return q.view(num_tokens, -1), gate.view(num_tokens, -1)
 
     @staticmethod
     def triton_rope_and_cache(

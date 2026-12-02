@@ -61,9 +61,7 @@ def test_models(
 
 
 def _num_fused_prologue_layers(model) -> int:
-    return sum(
-        getattr(m, "use_fused_qk_norm_rope_kvcache", False) for m in model.modules()
-    )
+    return sum(getattr(m, "fuse_kv_insert", False) for m in model.modules())
 
 
 def test_fused_qk_norm_rope_kvcache(
@@ -77,6 +75,8 @@ def test_fused_qk_norm_rope_kvcache(
     if not rocm_aiter_ops.is_triton_qk_norm_mrope_cache_supported():
         pytest.skip("AITER lacks the gated QK-norm + MRoPE + KV-cache kernel")
     monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
+    # apply_model ships a function to the engine process.
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
     max_tokens, num_logprobs = 32, 5
 
     with hf_runner(MODEL, auto_cls=AutoModelForImageTextToText) as hf_model:
