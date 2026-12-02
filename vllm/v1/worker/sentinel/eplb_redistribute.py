@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from vllm.config import VllmConfig
+from vllm.distributed.eplb.policy_process import EplbPolicyProcessError
 from vllm.logger import init_logger
 from vllm.v1.worker.sentinel.expert_reload import _placement_weight_loader
 
@@ -287,21 +288,29 @@ def reset_eplb_async_state(model_runner: GPUModelRunner) -> None:
         ms.expert_load_pass.zero_()
         ms.expert_load_window.zero_()
 
+    # A policy process failure ends the worker thread, and nothing restarts
+    # it. The thread is still alive while it closes the policy process.
+    def worker_ended() -> bool:
+        worker = eplb_state.async_worker
+        return isinstance(eplb_state.async_worker_error, EplbPolicyProcessError) or (
+            worker is not None and not worker.is_alive()
+        )
+
     # A cycle blocked on a peer ends within the cpu group timeout. The caller
-    # must not rebuild the groups under it, and its error is stale.
-    timeout = eplb_state.parallel_config.cpu_distributed_timeout_seconds
-    with eplb_state.async_cycle_done:
-        if not eplb_state.async_cycle_done.wait_for(
-            lambda: eplb_state.async_cycles_pending == 0, timeout
-        ):
-            raise RuntimeError(
-                f"Async EPLB worker still in a transfer cycle after {timeout}s."
-            )
-    # A worker that a policy process failure ended stays dead, because
-    # start_async_loop() does not restart a non-None async_worker. Keep its
-    # error so step() keeps failing instead of reporting a healthy EPLB.
-    worker = eplb_state.async_worker
-    if worker is None or worker.is_alive():
+    # must not rebuild the groups under it, and its error is stale. An ended
+    # worker runs no cycle.
+    if not worker_ended():
+        timeout = eplb_state.parallel_config.cpu_distributed_timeout_seconds
+        with eplb_state.async_cycle_done:
+            if not eplb_state.async_cycle_done.wait_for(
+                lambda: eplb_state.async_cycles_pending == 0, timeout
+            ):
+                raise RuntimeError(
+                    f"Async EPLB worker still in a transfer cycle after {timeout}s."
+                )
+    # The cycle may have ended the worker. Its error stays, so step() keeps
+    # raising it.
+    if not worker_ended():
         eplb_state.async_worker_error = None
 
     eplb_state.expert_rearrangement_step = 0

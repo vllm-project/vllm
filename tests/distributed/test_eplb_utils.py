@@ -777,26 +777,47 @@ def test_fault_tolerance_reset_refuses_a_running_async_eplb_cycle(
     assert run.state.async_worker_error is None
 
 
-def test_fault_tolerance_reset_keeps_error_when_async_eplb_worker_died(
-    ft_async_eplb, monkeypatch
+@pytest.mark.parametrize("worker_exited", [True, False])
+def test_fault_tolerance_reset_keeps_the_error_of_a_failed_policy_process(
+    ft_async_eplb, monkeypatch, worker_exited
 ):
     """A policy process failure ends the worker thread even under fault
-    tolerance, and start_async_loop() does not restart it. The FT reset must
-    keep the error, so a retry does not report a healthy EPLB with no worker.
+    tolerance, and nothing restarts it. Every FT reset must still succeed and
+    keep the error, so step() raises it at each rearrangement instead of
+    reporting a healthy EPLB with no worker. The thread is still alive while
+    it closes the policy process.
     """
     run = ft_async_eplb
+    run.state.parallel_config.cpu_distributed_timeout_seconds = 0
+    worker = run.state.async_worker
     failure = EplbPolicyProcessError("injected policy failure")
+    monkeypatch.setattr(
+        async_worker, "run_rebalance_experts", Mock(side_effect=failure)
+    )
+    closing, release = threading.Event(), threading.Event()
 
-    def failing_rebalance(*args, **kwargs):
-        raise failure
+    def blocked_close() -> None:
+        closing.set()
+        release.wait()
 
-    monkeypatch.setattr(async_worker, "run_rebalance_experts", failing_rebalance)
-    _signal_rearrangement(run.state)
-    run.state.async_worker.join(_WorkerProbe.HANG_TIMEOUT_S)
-    assert not run.state.async_worker.is_alive()
+    run.state.policy_process.close.side_effect = blocked_close
+    runner = SimpleNamespace(eplb_state=run.state)
+    try:
+        for _ in range(2):
+            _signal_rearrangement(run.state)
+            assert closing.wait(_WorkerProbe.HANG_TIMEOUT_S)
+            if worker_exited:
+                release.set()
+                worker.join(_WorkerProbe.HANG_TIMEOUT_S)
+            assert worker.is_alive() != worker_exited
+            with pytest.raises(RuntimeError) as exc_info:
+                run.state.step()
+            assert exc_info.value.__cause__.__cause__ is failure
 
-    reset_eplb_async_state(SimpleNamespace(eplb_state=run.state))
-    assert isinstance(run.state.async_worker_error, EplbPolicyProcessError)
+            reset_eplb_async_state(runner)
+            assert run.state.async_worker_error is exc_info.value.__cause__
+    finally:
+        release.set()
 
 
 def test_fault_tolerance_reset_succeeds_after_failed_rearrange_signal(

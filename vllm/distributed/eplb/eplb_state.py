@@ -432,7 +432,8 @@ class EplbState:
         self.async_worker_error: Exception | None = None
         """
         Exception raised by the async worker, if any. Under fault tolerance
-        the thread keeps running and FT recovery clears it.
+        the thread keeps running and FT recovery clears it, except after a
+        policy process failure, which ends the thread.
         """
         self.async_cycles_pending = 0
         """

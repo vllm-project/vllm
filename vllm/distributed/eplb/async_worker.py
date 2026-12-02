@@ -104,12 +104,13 @@ def transfer_run_periodically(
         except Exception as exc:
             if state.async_worker_stop.is_set():
                 return
+            # step() raises this on every rank. FT recovery waits for the
+            # cycle to end, so set it before the cycle counts as finished.
+            state.async_worker_error = exc
             if isinstance(exc, EplbPolicyProcessError) or not (
                 state.parallel_config.enable_fault_tolerance
             ):
                 raise
-            # step() raises this on every rank; the thread stays up for retry.
-            state.async_worker_error = exc
             logger.exception(
                 "async loop error (Rank %d); continuing under fault tolerance",
                 rank,
