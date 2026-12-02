@@ -301,6 +301,61 @@ async fn messages_forwards_watermarking_and_custom_args_to_engine() {
     engine_task.await.unwrap();
 }
 
+/// A P/D prefill leg as proxies send it: `max_tokens` 1 under the thinking
+/// budget, transfer params forwarded to the engine, and the engine's KV
+/// params returned for the decode leg.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn messages_forward_transfer_params_for_disaggregated_prefill() {
+    let kv_params = json!({"do_remote_prefill": true, "remote_block_ids": [1, 2]});
+    let returned_kv_params = kv_params.clone();
+    let (chat, engine_task) = test_models_with_engine_outputs_and_backend_inner(
+        b"engine-openai",
+        move |request_id| {
+            RequestBatchOutputs {
+                outputs: vec![request_output_with_logprobs_and_kv(
+                    request_id,
+                    vec![b'h' as u32],
+                    Some(EngineCoreFinishReason::Length),
+                    None,
+                    None,
+                    None,
+                    Some(returned_kv_params),
+                    None,
+                )],
+                ..Default::default()
+            }
+            .into()
+        },
+        |request| {
+            let sampling_params = request.sampling_params.as_ref().unwrap();
+            assert_eq!(
+                json!(sampling_params.extra_args),
+                json!({
+                    "kv_transfer_params": {"do_remote_decode": true},
+                    "ec_transfer_params": {"do_remote_encode": true},
+                })
+            );
+        },
+        Arc::new(FakeChatBackend::new()),
+    )
+    .await;
+    let mut app = build_router(Arc::new(AppState::new(
+        vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()],
+        chat,
+    )));
+    let mut body = messages_request();
+    body["max_tokens"] = json!(1);
+    body["stream"] = json!(false);
+    body["thinking"] = json!({"type": "enabled", "budget_tokens": 1024});
+    body["kv_transfer_params"] = json!({"do_remote_decode": true});
+    body["ec_transfer_params"] = json!({"do_remote_encode": true});
+    let (status, response) = post_json(&mut app, "/v1/messages", body).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    engine_task.await.unwrap();
+    assert_eq!(response["kv_transfer_params"], kv_params);
+}
+
 /// Like Python, every endpoint takes only strings, numbers, or booleans, or
 /// lists of those, as `vllm_xargs` values.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
