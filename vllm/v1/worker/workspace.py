@@ -187,20 +187,15 @@ class WorkspaceManager:
             )
         return workspace
 
-    def reserve_ubatch_workspaces(self) -> None:
-        """Grow each lane's other microbatch slots to microbatch 0's capacity.
+    def reserve_ubatch_workspaces(self, *, lane: int) -> None:
+        """Grow a lane's peer microbatch slots to microbatch 0's current size.
 
-        Call after profiling, before measuring memory usage or capturing CUDA
-        graphs. Only scratch capacity is reserved; persistent resources still
-        need to be initialized separately in each execution slot.
+        Take a one-time snapshot of scratch capacity after profiling and before
+        memory accounting and graph capture. Later growth stays slot-local.
         """
-        for lane in range(self._num_lanes):
-            required_bytes = self._workspace_size_bytes(self._current_workspaces[lane])
-            for ubatch in range(1, self._num_ubatches):
-                if required_bytes:
-                    self._ensure_workspace_size(
-                        required_bytes, ubatch * self._num_lanes + lane
-                    )
+        required_bytes = self._workspace_size_bytes(self._current_workspaces[lane])
+        for ubatch in range(1, self._num_ubatches):
+            self._ensure_workspace_size(required_bytes, ubatch * self._num_lanes + lane)
 
     def get_simultaneous(
         self, *shapes_and_dtypes: tuple[tuple[int, ...], torch.dtype]
