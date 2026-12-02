@@ -684,6 +684,15 @@ class Base(
                         "layer cannot serve."
                     )
                 self.attention_fusers[index] = (prefix, fuser)
+                arch_config = self.model_config.model_arch_config
+                layer_types = getattr(self.text_config, "layer_types", None)
+                layers_differ = arch_config.per_layer_overrides or layer_types
+                if layers_differ and not hasattr(module, "layer_idx"):
+                    logger.warning_once(
+                        "%s does not declare `layer_idx`, so the layer each one "
+                        "is configured as is inferred from its name.",
+                        type(module).__name__,
+                    )
 
             orig_to_new_stacked.update(fuser.orig_to_new_stacked(prefix))
 

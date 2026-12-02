@@ -13,15 +13,12 @@ from typing import TYPE_CHECKING, ClassVar
 import torch
 from torch import fx, nn
 
-from vllm.logger import init_logger
 from vllm.model_executor.model_loader.weight_utils import sharded_weight_loader
 from vllm.model_executor.models.transformers.fusers.base import BaseFuser
 from vllm.model_executor.utils import set_weight_attrs
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
-
-logger = init_logger(__name__)
 
 VLLM_ATTN_IMPL = "vllm"
 VLLM_MLA_ATTN_IMPL = "vllm_mla"
@@ -142,14 +139,7 @@ class AttentionFuser(BaseFuser):
         if isinstance(layer_idx := getattr(module, "layer_idx", None), int):
             return layer_idx
         indices = [int(part) for part in prefix.split(".") if part.isdigit()]
-        if len(indices) != 1:
-            return None
-        logger.warning_once(
-            "%s does not declare `layer_idx`, so the layer of each attention "
-            "module is inferred from its name.",
-            type(module).__name__,
-        )
-        return indices[0]
+        return indices[0] if len(indices) == 1 else None
 
     def scale(self, module: nn.Module) -> float | None:
         """The softmax scale `module` passes to the interface, or `None`."""
