@@ -386,7 +386,10 @@ def test_same_path_reload_misses_old_prefix(
         RemoteOpenAIServer(
             MODEL_NAME,
             args,
-            env_dict={"VLLM_ALLOW_RUNTIME_LORA_UPDATING": "True"},
+            env_dict={
+                "VLLM_ALLOW_RUNTIME_LORA_UPDATING": "True",
+                "VLLM_USE_RUST_FRONTEND": "0",
+            },
         ) as server,
         server.get_client() as client,
     ):
