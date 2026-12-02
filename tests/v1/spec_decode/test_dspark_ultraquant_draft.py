@@ -12,17 +12,21 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from tests.v1.attention.utils import BatchSpec, create_common_attn_metadata
 from vllm.model_executor.models.qwen3_dspark import Qwen3DSparkDecoderLayer
+from vllm.v1.attention.backend import max_decode_query_len
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.attention.backends.rocm_aiter_fa import AiterFlashAttentionBackend
 from vllm.v1.attention.backends.rocm_aiter_fa_dspark import (
     AiterFlashAttentionDSparkBackend,
     AiterFlashAttentionDSparkImpl,
 )
+from vllm.v1.attention.backends.utils import split_decodes_prefills_and_extends
 from vllm.v1.attention.ops.dspark_draft_window import (
     DSPARK_DRAFT_SINK,
     DSPARK_DRAFT_WINDOW,
 )
+from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.dspark.utils import (
     _resolve_draft_kv_cache_dtype,
     _resolve_dspark_attention_backend,
@@ -168,12 +172,16 @@ def _metadata(num_decodes, num_prefills=0, num_extends=0):
     )
 
 
-@pytest.mark.parametrize(("prefills", "extends"), [(1, 0), (0, 1), (2, 3)])
-def test_windowed_draft_refuses_prefill_and_extend_rows(prefills, extends):
+@pytest.mark.parametrize(
+    ("decodes", "prefills", "extends"),
+    [(2, 1, 0), (2, 0, 1), (2, 2, 3), (0, 1, 0), (0, 0, 2)],
+)
+def test_windowed_draft_refuses_prefill_and_extend_rows(decodes, prefills, extends):
     """The window gather rewrites only decode rows, and the cache manager frees
     the middle of the draft's pages, so a prefill or extend row would read
     freed blocks. The draft layers never receive them (a stress run with
-    chunked 32k prefills saw only decode rows), so say so loudly."""
+    chunked 32k prefills saw only decode rows), so say so loudly. That holds
+    for a batch with no decode rows too."""
     impl = _impl(2048, DSPARK_DRAFT_SINK)
     with pytest.raises(AssertionError, match="prefill/extend rows"):
         impl.forward(
@@ -182,7 +190,7 @@ def test_windowed_draft_refuses_prefill_and_extend_rows(prefills, extends):
             key=None,
             value=None,
             kv_cache=None,
-            attn_metadata=_metadata(2, prefills, extends),
+            attn_metadata=_metadata(decodes, prefills, extends),
             output=None,
         )
 
@@ -192,3 +200,56 @@ def test_only_the_dspark_backend_declares_a_kv_sink_window():
     # the backend's name, so the declaration has to live on the backend.
     assert AiterFlashAttentionDSparkBackend.supports_kv_sink_window() is True
     assert AiterFlashAttentionBackend.supports_kv_sink_window() is False
+
+
+def _split_draft_batch(query_len, seq_len, threshold, num_reqs=3):
+    metadata = create_common_attn_metadata(
+        BatchSpec(seq_lens=[seq_len] * num_reqs, query_lens=[query_len] * num_reqs),
+        block_size=16,
+        device=torch.device("cpu"),
+    )
+    return split_decodes_prefills_and_extends(metadata, threshold)
+
+
+def _decode_threshold(num_speculative_tokens):
+    # The AITER FA builder takes its decode threshold from this. DSpark adds
+    # no drafting slots of its own.
+    extra_slots = DSparkSpeculatorConfig.max_num_new_slots_for_drafting.fget(None)
+    spec = SimpleNamespace(
+        num_speculative_tokens=num_speculative_tokens,
+        max_num_new_slots_for_drafting=extra_slots,
+    )
+    return max_decode_query_len(SimpleNamespace(speculative_config=spec))
+
+
+@pytest.mark.parametrize("seq_len", [1_000, DSPARK_DRAFT_WINDOW + 784 + 8, 200_000])
+@pytest.mark.parametrize("query_len", [7, 8])
+def test_draft_step_rows_are_decodes_at_any_context(query_len, seq_len):
+    """A DSpark draft step is N = num_speculative_tokens query tokens per request
+    (1 + N for a speculators-format checkpoint). The builder's decode threshold
+    is 1 + N, so no draft row is a prefill or extend, whatever its context. That
+    is why the windowed draft can assert it never sees one."""
+    threshold = _decode_threshold(7)
+    assert threshold == 8
+    assert _split_draft_batch(query_len, seq_len, threshold) == (
+        3,
+        0,
+        0,
+        3 * query_len,
+        0,
+        0,
+    )
+
+
+def test_a_query_longer_than_the_threshold_is_an_extend():
+    # The other side of the rule: past the threshold a row with context is an
+    # extend, which the windowed draft would refuse.
+    threshold = _decode_threshold(7)
+    assert _split_draft_batch(threshold + 1, 200_000, threshold) == (
+        0,
+        3,
+        0,
+        0,
+        3 * (threshold + 1),
+        0,
+    )

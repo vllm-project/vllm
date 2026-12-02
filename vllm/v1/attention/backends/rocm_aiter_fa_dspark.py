@@ -125,15 +125,21 @@ class AiterFlashAttentionDSparkImpl(AiterFlashAttentionImpl):
         output_block_scale: torch.Tensor | None = None,
     ) -> torch.Tensor:
         num_decodes = int(getattr(attn_metadata, "num_decodes", 0) or 0)
-        if attn_metadata is not None and self.draft_window and num_decodes > 0:
+        if attn_metadata is not None and self.draft_window:
             # The window gather rewrites decode rows only, and the cache manager
             # frees the middle of this draft's pages. A prefill or extend row
-            # would read freed blocks, so it must never reach this layer.
+            # would read freed blocks, so it must never reach this layer, even
+            # in a batch that has no decode rows. It cannot: the builder treats
+            # a row as a decode when its query is at most
+            # ``max_decode_query_len`` (1 + num_speculative_tokens), and a draft
+            # step is N (or 1 + N for a speculators-format checkpoint) query
+            # tokens per request, whatever the context length.
             assert attn_metadata.num_prefills == 0 and attn_metadata.num_extends == 0, (
                 "windowed DSpark draft got prefill/extend rows: "
                 f"prefills={attn_metadata.num_prefills}, "
                 f"extends={attn_metadata.num_extends}"
             )
+        if attn_metadata is not None and self.draft_window and num_decodes > 0:
             # kv_cache: [num_blocks, 2, block_size, ...]
             block_size = int(kv_cache.shape[2])
             page_win, seq_win = build_draft_window_sink_tables(
