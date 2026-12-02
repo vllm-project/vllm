@@ -35,6 +35,7 @@ def _make_base_renderer_with(tokenizer):
             from vllm.utils.async_utils import make_async
 
             self.tokenizer = tok
+            self._prefix_token_cache = None
             self._executor = None
             # Mirror BaseRenderer.__init__: the async path offloads the sync
             # `_tokenize_text_prompt` to a thread pool.
