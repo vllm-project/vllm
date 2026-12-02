@@ -45,6 +45,7 @@ from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheLayout,
+    get_kv_quant_mode,
 )
 
 VLLM_UNIFIED_KV_CACHE_UPDATE_OP = torch.ops.vllm.unified_kv_cache_update
@@ -163,6 +164,7 @@ class QKRoPEKVCacheTestModel(torch.nn.Module):
                 num_kv_heads=self.num_kv_heads,
                 head_size=self.head_size,
                 dtype=self.kv_cache_dtype,
+                kv_quant_mode=get_kv_quant_mode(kv_cache_dtype_str),
             )
         )
 
@@ -197,13 +199,17 @@ class QKRoPEKVCacheTestModel(torch.nn.Module):
             dtype=torch.int8,
             device=self.device,
         )
-        self.attn.kv_cache = dense_kv_cache_views(
+        self.packed_cache = dense_kv_cache_views(
             raw_tensor,
             self.kv_cache_spec,
             num_blocks,
             num_layers=1,
             layout=layout,
         )[0]
+
+        self.attn.bind_kv_cache(
+            self.packed_cache, spec=self.kv_cache_spec, layout=layout
+        )
 
         # Build attn metadata
         attn_metadata = self.builder.build(
@@ -399,8 +405,7 @@ def test_rope_kvcache_fusion(
                 model.layer_name: attn_metadata.slot_mapping
             }
             q_unfused, k_unfused, v_unfused, dummy = model(qkv_unfused, pos_unfused)
-            attn_layer = forward_context.no_compile_layers[model.layer_name]
-            kv_cache_unfused = attn_layer.kv_cache
+            kv_cache_unfused = model.packed_cache
         del dummy
 
         torch._dynamo.mark_dynamic(qkv, 0)
@@ -413,8 +418,7 @@ def test_rope_kvcache_fusion(
                 model.layer_name: attn_metadata.slot_mapping
             }
             q_fused, k_fused, v_fused, dummy = model_fused(qkv, pos)
-            attn_layer = forward_context.no_compile_layers[model.layer_name]
-            kv_cache_fused = attn_layer.kv_cache
+            kv_cache_fused = model.packed_cache
         del dummy
 
         if rotary_ratio < 1.0:
@@ -551,8 +555,7 @@ def test_rope_static_qquant_kvcache_fusion(
                 model.layer_name: attn_metadata.slot_mapping
             }
             q_unfused, k_unfused, v_unfused, dummy = model(qkv_unfused, pos_unfused)
-            attn_layer = forward_context.no_compile_layers[model.layer_name]
-            kv_cache_unfused = attn_layer.kv_cache
+            kv_cache_unfused = model.packed_cache
         del dummy
 
         torch._dynamo.mark_dynamic(qkv, 0)
@@ -565,8 +568,7 @@ def test_rope_static_qquant_kvcache_fusion(
                 model.layer_name: attn_metadata.slot_mapping
             }
             q_fused, k_fused, v_fused, dummy = model_fused(qkv, pos)
-            attn_layer = forward_context.no_compile_layers[model.layer_name]
-            kv_cache_fused = attn_layer.kv_cache
+            kv_cache_fused = model.packed_cache
         del dummy
 
         assert fusion_pass.matched_count == 1

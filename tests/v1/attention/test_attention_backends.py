@@ -310,7 +310,7 @@ def run_attention_backend(
     query: torch.Tensor,
     key: torch.Tensor,
     value: torch.Tensor,
-    kv_cache: torch.Tensor,
+    kv_cache: torch.Tensor | tuple[torch.Tensor, ...],
     attn_type: AttentionType = AttentionType.DECODER,
     sliding_window: int | None = None,
     kv_cache_dtype: str = "auto",
@@ -729,6 +729,13 @@ def _test_backend_correctness(
         # the physical order of the test cache.
         vllm_config.cache_config.kv_cache_layout = backend_layout.name
 
+        bound_cache: torch.Tensor | tuple[torch.Tensor, ...] = kv_cache_for_backend
+        views = backend_cls.get_runtime_views(
+            kv_cache_for_backend, kv_cache_spec, backend_layout
+        )
+        if views is not None:
+            bound_cache = views
+
         backend_output = run_attention_backend(
             backend_name,
             kv_cache_spec,
@@ -739,7 +746,7 @@ def _test_backend_correctness(
             query_vllm,
             key_vllm,
             value_vllm,
-            kv_cache_for_backend,
+            bound_cache,
             sliding_window=sliding_window,
             attn_type=attn_type,
             kv_cache_dtype=kv_cache_dtype,

@@ -51,6 +51,8 @@ class DSparkContextKVWriter:
             raise ValueError(f"unsupported DSpark context-KV layout: {error}")
         self._layers = layers
         cache = layers[0].kv_cache
+        if isinstance(cache, tuple):
+            cache = cache[0]
         self._num_layers = len(layers)
         self._num_kv_heads = cache.shape[1]
         self._kv_cache_dtype = "fp8" if cache.dtype == torch.uint8 else "auto"
@@ -68,6 +70,8 @@ class DSparkContextKVWriter:
             if kv_dtype not in _SUPPORTED_KV_DTYPES:
                 return f"kv_cache_dtype {kv_dtype!r}"
             cache = getattr(a, "kv_cache", None)
+            if isinstance(cache, tuple):
+                cache = cache[0]
             if not isinstance(cache, torch.Tensor) or cache.numel() == 0:
                 return "KV cache not bound"
             if cache.dim() != 4 or cache.shape[3] != 2 * _HEAD_DIM:
@@ -93,10 +97,11 @@ class DSparkContextKVWriter:
             key = (cache.shape, cache.stride(), cache.dtype, kv_dtype)
             if ref is None:
                 ref = key
+                base_ptr = cache.data_ptr()
             elif key != ref:
                 return "layers do not share cache shape/stride/dtype"
             # Caches are addressed from layer 0's as 16-element aligned offsets.
-            delta = cache.data_ptr() - layers[0].kv_cache.data_ptr()
+            delta = cache.data_ptr() - base_ptr
             if delta % (16 * cache.element_size()):
                 return "layer caches are not 16-element aligned to each other"
         return None
@@ -110,23 +115,32 @@ class DSparkContextKVWriter:
             return False
         return DSparkContextKVWriter._validate(list(attn_layers)) is None
 
-    def _ensure_tables(self) -> None:
+    def _ensure_tables(self) -> torch.Tensor:
         layers = self._layers
-        key = tuple(
-            (a.kv_cache.data_ptr(), a._k_scale.data_ptr(), a._v_scale.data_ptr())
+        caches = [
+            a.kv_cache[0] if isinstance(a.kv_cache, tuple) else a.kv_cache
             for a in layers
+        ]
+        cache0 = caches[0]
+        key = tuple(
+            (
+                cache.data_ptr(),
+                a._k_scale.data_ptr(),
+                a._v_scale.data_ptr(),
+            )
+            for a, cache in zip(layers, caches)
         )
         if key == self._table_key:
-            return
-        cache0, scale0 = layers[0].kv_cache, layers[0]._k_scale
+            return cache0
+        scale0 = layers[0]._k_scale
 
         def table(offsets: list[int]) -> torch.Tensor:
             return torch.tensor(offsets, dtype=torch.int64, device=cache0.device)
 
         self._cache_offsets = table(
             [
-                (a.kv_cache.data_ptr() - cache0.data_ptr()) // cache0.element_size()
-                for a in layers
+                (cache.data_ptr() - cache0.data_ptr()) // cache0.element_size()
+                for cache in caches
             ]
         )
         # [2, L]: k scales, then v scales, as float offsets from layer 0's k.
@@ -138,6 +152,7 @@ class DSparkContextKVWriter:
             ]
         )
         self._table_key = key
+        return cache0
 
     def __call__(
         self,
@@ -153,14 +168,14 @@ class DSparkContextKVWriter:
         assert self._num_layers == L and self._num_kv_heads == nkv
         if num_ctx == 0:
             return
-        self._ensure_tables()
+        cache0 = self._ensure_tables()
         ops.fused_minimax_m3_dspark_context_kv(
             all_kv,
             k_norm_weight,
             cos_sin_cache,
             positions,
             slot_mapping,
-            self._layers[0].kv_cache,
+            cache0,
             self._cache_offsets,
             self._layers[0]._k_scale,
             self._scale_offsets,

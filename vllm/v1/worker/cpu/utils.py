@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from collections.abc import Iterable
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import torch
 
@@ -36,7 +36,7 @@ class CPUKVBlockZeroer(KVBlockZeroer):
         device: torch.device,
         attn_groups_iter: Iterable["AttentionGroup"],
         kernel_block_sizes: list[int],
-        static_forward_context: dict[str, Any],
+        kv_caches: dict[str, torch.Tensor],
         num_blocks: int,
         runner_only_attn_layers: set[str] | None = None,
     ) -> None:
@@ -56,13 +56,11 @@ class CPUKVBlockZeroer(KVBlockZeroer):
             for layer_name in group.layer_names:
                 if layer_name in runner_only_attn_layers:
                     continue
-                kv_cache = static_forward_context[layer_name].kv_cache
+                kv_cache = kv_caches[layer_name]
                 if not isinstance(kv_cache, torch.Tensor):
                     continue
                 if group.kernel_block_stride:
-                    kv_cache = group.map_kv_cache_to_manager_blocks(
-                        kv_cache, num_blocks
-                    )
+                    kv_cache = group.padded_manager_page_view(kv_cache)
                 if kv_cache.device.type != self.device.type:
                     continue
                 assert kv_cache.shape[0] % num_blocks == 0, (

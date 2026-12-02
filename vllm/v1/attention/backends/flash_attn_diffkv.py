@@ -4,21 +4,17 @@
 
 import torch
 
-from vllm.logger import init_logger
-from vllm.platforms import current_platform
-from vllm.utils.torch_utils import (
-    canonicalize_singleton_dim_strides,
-)
 from vllm.v1.attention.backend import AttentionType
 from vllm.v1.attention.backends.fa_utils import (
     flash_attn_supports_kv_cache_dtype,
     get_flash_attn_version,
     is_flash_attn_varlen_func_available,
 )
+from vllm.v1.attention.backends.utils import get_dense_kv_cache_views
 from vllm.v1.attention.ops.triton_reshape_and_cache_flash import (
     triton_reshape_and_cache_flash_diffkv,
 )
-from vllm.v1.kv_cache_interface import is_quantized_kv_cache
+from vllm.v1.kv_cache_interface import KVCacheLayout, KVCacheSpec, is_quantized_kv_cache
 
 if is_flash_attn_varlen_func_available():
     from vllm.v1.attention.backends.fa_utils import flash_attn_varlen_func
@@ -29,12 +25,16 @@ from .flash_attn import (
     FlashAttentionMetadata,
 )
 
-logger = init_logger(__name__)
-
 
 class FlashAttentionDiffKVBackend(FlashAttentionBackend):
     # Default to 128 for this backend
     head_size_v: int = 128
+
+    @classmethod
+    def get_runtime_views(
+        cls, kv_cache: torch.Tensor, spec: KVCacheSpec, layout: KVCacheLayout
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return get_dense_kv_cache_views(kv_cache, spec, canonicalize_strides=True)
 
     @classmethod
     def supports_head_size_v(cls, head_size: int, head_size_v: int) -> bool:
@@ -110,7 +110,7 @@ class FlashAttentionDiffKVImpl(FlashAttentionImpl):
         layer: torch.nn.Module,
         key: torch.Tensor,
         value: torch.Tensor,
-        kv_cache: torch.Tensor,
+        kv_cache: torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor],
         slot_mapping: torch.Tensor,
     ) -> None:
         if self.attn_type in (AttentionType.ENCODER_ONLY, AttentionType.ENCODER):
@@ -118,14 +118,10 @@ class FlashAttentionDiffKVImpl(FlashAttentionImpl):
             # we use direct Q, K, V tensors without caching
             return
 
-        # DiffKV packs K and V into a single tensor along the last dim:
-        #   kv_cache shape: [num_blocks, block_size, num_kv_heads,
-        #                    head_size_k + head_size_v]
-        # (B, H, N, C) -> (B, N, H, C) for kernel compatibility.
         triton_reshape_and_cache_flash_diffkv(
             key,
             value,
-            kv_cache.transpose(1, 2),
+            kv_cache[0],
             slot_mapping,
             self.kv_cache_dtype,
             layer._k_scale,
@@ -138,7 +134,7 @@ class FlashAttentionDiffKVImpl(FlashAttentionImpl):
         query: torch.Tensor,
         key: torch.Tensor,
         value: torch.Tensor,
-        kv_cache: torch.Tensor,
+        kv_cache: torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor],
         attn_metadata: FlashAttentionMetadata,
         output: torch.Tensor,
         output_scale: torch.Tensor | None = None,
@@ -151,8 +147,7 @@ class FlashAttentionDiffKVImpl(FlashAttentionImpl):
             query: shape = [num_tokens, num_heads, head_size]
             key: shape = [num_tokens, num_kv_heads, head_size]
             value: shape = [num_tokens, num_kv_heads, head_size_v]
-            kv_cache: shape =
-                [num_blocks, block_size, num_kv_heads, head_size + head_size_v]
+            kv_cache: packed writer page and bound K/V reader views.
             attn_metadata: Metadata for attention.
             output: Tensor that the attention result is written into.
             output_scale: Scale for fused output quantization; not supported
@@ -206,30 +201,7 @@ class FlashAttentionDiffKVImpl(FlashAttentionImpl):
                 layer,
             )
 
-        # (B, H, N, 2*hs) -> ((B, N, H, hs), (B, N, H, hs))
-        key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
-        # Fix degenerate strides on size-1 dims (e.g. num_kv_heads=1 with TP).
-        # FA3/4 on H100+ uses TMA, which requires ≥16-byte stride alignment.
-        # See vllm.utils.torch_utils.canonicalize_singleton_dim_strides.
-        fixed_k = canonicalize_singleton_dim_strides(key_cache)
-        fixed_v = canonicalize_singleton_dim_strides(value_cache)
-        if fixed_k is not key_cache or fixed_v is not value_cache:
-            logger.debug(
-                "Canonicalized degenerate KV cache strides (FlashAttentionDiffKV): "
-                "shape=%s, key strides before=%s after=%s, "
-                "value strides before=%s after=%s",
-                key_cache.shape,
-                key_cache.stride(),
-                fixed_k.stride(),
-                value_cache.stride(),
-                fixed_v.stride(),
-            )
-        key_cache, value_cache = fixed_k, fixed_v
-
-        if is_quantized_kv_cache(self.kv_cache_dtype):
-            # queries are quantized in the attention layer
-            key_cache = key_cache.view(current_platform.fp8_dtype())
-            value_cache = value_cache.view(current_platform.fp8_dtype())
+        _, key_cache, value_cache = kv_cache
 
         cu_seqlens_q = attn_metadata.query_start_loc
         seqused_k = attn_metadata.seq_lens

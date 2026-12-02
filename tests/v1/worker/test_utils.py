@@ -40,6 +40,7 @@ from vllm.v1.hisparse.types import SparseKVPageTransfer, SparseKVRowMirror
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheLayout,
+    KVCacheTensor,
     MambaSpec,
 )
 from vllm.v1.worker.replayssm_utils import (
@@ -1534,6 +1535,278 @@ def test_hisparse_worker_shutdown_releases_pinned_state(monkeypatch):
     new_pool = hisparse_runtime_module.get_hisparse_host_pool(worker.vllm_config, None)
     assert new_pool is not pool
     hisparse_runtime_module.drop_hisparse_host_pool(worker.vllm_config)
+
+
+@pytest.mark.parametrize("layout", [KVCacheLayout.LBNHC, KVCacheLayout.BLHNC])
+@pytest.mark.parametrize("runner", ["cpu", "gpu"])
+@pytest.mark.parametrize("num_blocks", [1, 3])
+def test_gdn_runtime_states_alias_planned_pages(layout, runner, num_blocks):
+    from tests.v1.attention.utils import CheckpointingMambaLayer
+    from vllm.config import DeviceConfig, VllmConfig
+    from vllm.v1.attention.backends.gdn_attn import GDNAttentionBackend
+    from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+    from vllm.v1.worker.cpu import attn_utils as cpu_attn_utils
+    from vllm.v1.worker.gpu import attn_utils as gpu_attn_utils
+    from vllm.v1.worker.utils import AttentionGroup
+
+    spec = MambaSpec(
+        block_size=16,
+        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+        shapes=((3, 2), (2, 2, 2)),
+        dtypes=(torch.bfloat16, torch.float32),
+        state_alignment=16,
+        page_size_padded=64,
+    )
+    page_size = spec.page_size_bytes
+    layer_stride, block_stride = (
+        (num_blocks * page_size, page_size)
+        if layout.is_layer_compact
+        else (page_size, 2 * page_size)
+    )
+    tensor = KVCacheTensor(
+        size=16 + 2 * num_blocks * page_size,
+        layers=["a", "b"],
+        offset=16,
+        layer_stride=layer_stride,
+        block_stride=block_stride,
+    )
+    config = VllmConfig(device_config=DeviceConfig(device="cpu"))
+    config.cache_config.kv_cache_layout = layout.name
+    layer = CheckpointingMambaLayer(None)
+    kv_config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[tensor],
+        kv_cache_groups=[new_kv_cache_group(tensor.layers, spec)],
+    )
+    attn_utils = cpu_attn_utils if runner == "cpu" else gpu_attn_utils
+    caches = attn_utils.init_kv_cache(
+        {"b": layer},
+        kv_config,
+        torch.device("cpu"),
+        [],
+        config,
+        attn_groups=[AttentionGroup(GDNAttentionBackend, ["b"], spec, 0)],
+    )
+    raw = torch.empty(0, dtype=torch.int8).set_(caches["b"].untyped_storage())
+    assert caches["b"].data_ptr() == raw.data_ptr() + tensor.offset + layer_stride
+    conv, recurrent = layer.kv_cache
+
+    expected = torch.zeros_like(raw)
+    for state, shape, dtype, offset in zip(
+        (conv, recurrent), spec.shapes, spec.dtypes, (0, 16), strict=True
+    ):
+        assert state.stride(0) * state.element_size() == block_stride
+        assert state.shape == (num_blocks, *shape)
+        assert state.dtype == dtype
+        for block in range(num_blocks):
+            state[block].fill_(block + 1)
+            start = tensor.offset + layer_stride + block * block_stride + offset
+            payload = torch.full(shape, block + 1, dtype=dtype).view(torch.int8)
+            expected[start : start + payload.numel()] = payload.flatten()
+    assert torch.equal(raw, expected)
+
+
+@pytest.mark.parametrize("layout", list(KVCacheLayout))
+@pytest.mark.parametrize("blocks,heads", [(1, 1), (3, 2)])
+@pytest.mark.parametrize(
+    "backend_name,k_width,v_width,fp8",
+    [
+        ("FLASH_ATTN", 64, 64, False),
+        ("FLASHINFER", 64, 64, False),
+        ("FLASHINFER", 64, 64, True),
+        ("TRITON_ATTN", 64, 64, False),
+        ("TRITON_ATTN", 64, 64, True),
+        ("TRITON_FLASH_ATTN", 256, 256, True),
+        ("FLASH_ATTN_DIFFKV", 192, 128, False),
+        ("TRITON_ATTN_DIFFKV", 192, 128, False),
+        ("FLASH_ATTN_DIFFKV", 64, 128, True),
+        ("TRITON_ATTN_DIFFKV", 64, 128, True),
+    ],
+)
+def test_bound_packed_and_kv_views(
+    layout, blocks, heads, backend_name, k_width, v_width, fp8
+):
+    from vllm.forward_context import ForwardContext, override_forward_context
+    from vllm.model_executor.layers.attention import Attention
+    from vllm.model_executor.layers.attention.attention import get_attention_context
+    from vllm.utils.torch_utils import canonicalize_singleton_dim_strides
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVQuantMode
+
+    rows = 16
+    spec = AttentionSpec(
+        block_size=rows,
+        num_kv_heads=heads,
+        head_size=k_width,
+        head_size_v=v_width,
+        dtype=torch.uint8 if fp8 else torch.bfloat16,
+        kv_quant_mode=KVQuantMode.FP8_PER_TENSOR if fp8 else KVQuantMode.NONE,
+    )
+    shape = (2, blocks, heads, rows, k_width + v_width)
+    order = layout.stride_order
+    raw = torch.zeros(
+        16 + 2 * blocks * heads * rows * (k_width + v_width), dtype=spec.dtype
+    )
+    pages = (
+        raw[16:]
+        .view(tuple(shape[i] for i in order))
+        .permute(tuple(order.index(i) for i in range(5)))
+    )
+    layer = Attention.__new__(Attention)
+    torch.nn.Module.__init__(layer)
+    if backend_name == "FLASHINFER":
+        pytest.importorskip("flashinfer")
+    layer.attn_backend = AttentionBackendEnum[backend_name].get_class()
+    page = pages[1]
+    layer.bind_kv_cache(page, spec=spec, layout=layout)
+    assert isinstance(layer.kv_cache, tuple)
+    packed, k, v = layer.kv_cache
+    assert packed is page
+    typed_page = (
+        page.view(current_platform.fp8_dtype())
+        if fp8 and backend_name != "FLASHINFER"
+        else page
+    )
+    expected_k, expected_v = typed_page.transpose(1, 2).split(
+        (k_width, v_width), dim=-1
+    )
+    for bound, previous in zip((k, v), (expected_k, expected_v)):
+        if backend_name.startswith("FLASH_ATTN") or backend_name == "TRITON_FLASH_ATTN":
+            previous = canonicalize_singleton_dim_strides(previous)
+        assert bound.dtype == previous.dtype
+        assert bound.shape == previous.shape
+        assert bound.stride() == previous.stride()
+        assert bound.data_ptr() == previous.data_ptr()
+
+    payload = (
+        torch.arange(page.numel()).reshape(page.shape).remainder(97).to(spec.dtype)
+    )
+    packed.copy_(payload)
+    ctx = ForwardContext(
+        no_compile_layers={"layer": layer},
+        attn_metadata={"layer": None},
+        slot_mapping={},
+    )
+    with override_forward_context(ctx):
+        _, _, bound_cache, _ = get_attention_context("layer")
+    assert bound_cache is layer.kv_cache
+    assert torch.equal(k.view(spec.dtype), payload[..., :k_width].transpose(1, 2))
+    assert torch.equal(v.view(spec.dtype), payload[..., k_width:].transpose(1, 2))
+    assert not pages[0].any()
+
+
+@pytest.mark.parametrize("layout", [KVCacheLayout.BLHNC, KVCacheLayout.BLNHC])
+@pytest.mark.parametrize(
+    "mode_name", ["int4_per_token_head", "int8_per_token_head", "fp8_per_token_head"]
+)
+def test_triton_per_token_head_binding(layout, mode_name):
+    from vllm.model_executor.layers.attention import Attention
+    from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
+    from vllm.v1.attention.backends.triton_attn import TritonAttentionBackend
+    from vllm.v1.kv_cache_interface import AttentionSpec, get_kv_quant_mode
+
+    heads, rows, head_size, blocks = 2, 16, 64, 3
+    mode = get_kv_quant_mode(mode_name)
+    dtype = STR_DTYPE_TO_TORCH_DTYPE[mode_name]
+    spec = TritonAttentionBackend.customize_spec(
+        AttentionSpec(
+            block_size=rows,
+            head_size=head_size,
+            num_kv_heads=heads,
+            dtype=dtype,
+            kv_quant_mode=mode,
+        )
+    )
+    payload = head_size // 2 if mode_name == "int4_per_token_head" else head_size
+    half = payload + 4
+    page = heads * rows * 2 * half
+    placement = KVCacheTensor(
+        size=2 * blocks * page,
+        layers=["a", "b"],
+        layer_stride=page,
+        block_stride=2 * page,
+    )
+    config = KVCacheConfig(
+        num_blocks=blocks,
+        kv_cache_tensors=[placement],
+        kv_cache_groups=[new_kv_cache_group(placement.layers, spec)],
+    )
+    layer = Attention.__new__(Attention)
+    torch.nn.Module.__init__(layer)
+    layer.attn_backend = TritonAttentionBackend
+    for scale in (2.0, 3.0):
+        caches = allocate_kv_cache(config, torch.device("cpu"), layout, [rows])
+        packed = caches["b"]
+        layer.bind_kv_cache(packed, spec=spec, layout=layout)
+        assert isinstance(layer.kv_cache, tuple)
+        source, key, key_scale, value, value_scale = layer.kv_cache
+        assert source is packed
+        for side, (data, scales) in enumerate(((key, key_scale), (value, value_scale))):
+            assert data.shape == (blocks, rows, heads, half)
+            assert data.dtype == (
+                current_platform.fp8_dtype()
+                if mode_name == "fp8_per_token_head"
+                else dtype
+            )
+            assert data.data_ptr() == packed.data_ptr() + side * half
+            assert data.stride() == (
+                packed.stride(0),
+                packed.stride(2),
+                packed.stride(1),
+                1,
+            )
+            assert scales.dtype == torch.float32
+            assert scales.shape == (blocks, rows, heads)
+            assert tuple(s * 4 for s in scales.stride()) == data.stride()[:3]
+            assert scales.data_ptr() == data.data_ptr() + payload
+            scales.fill_(scale + side)
+            scale_bytes = packed[..., side * half + payload : (side + 1) * half]
+            assert torch.all(scale_bytes.view(torch.float32) == scale + side)
+        assert not caches["a"].any()
+
+
+@pytest.mark.parametrize("layout", ["LBHNC", "BLHNC", "LBNHC", "BLNHC"])
+@pytest.mark.parametrize("num_blocks,num_heads", [(1, 1), (3, 2)])
+def test_flashinfer_nvfp4_components_alias_planned_pages(layout, num_blocks, num_heads):
+    pytest.importorskip("flashinfer")
+    from vllm.utils.torch_utils import nvfp4_split_data_scale
+    from vllm.v1.attention.backends.flashinfer import FlashInferBackend
+    from vllm.v1.attention.backends.utils import get_flashinfer_layout_string
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVQuantMode
+
+    layout = KVCacheLayout[layout]
+    rows, width = 16, 72
+    logical = (2, num_blocks, 2 * num_heads, rows, width)
+    order = layout.stride_order
+    raw = torch.zeros(
+        16 + 2 * num_blocks * 2 * num_heads * rows * width, dtype=torch.uint8
+    )
+    layers = raw[16:].view(tuple(logical[i] for i in order))
+    cache = layers.permute(tuple(order.index(i) for i in range(5)))[1]
+    pages = cache.permute(layout.layer_view_order)
+    kv_layout = get_flashinfer_layout_string(layout)
+    spec = AttentionSpec(
+        block_size=rows,
+        num_kv_heads=num_heads,
+        head_size=128,
+        dtype=torch.uint8,
+        kv_quant_mode=KVQuantMode.NVFP4,
+    )
+    bound = FlashInferBackend.get_runtime_views(cache, spec, layout)
+    assert bound is not None
+    packed, *actual = bound
+    assert packed is cache
+
+    dims = (num_heads, rows) if kv_layout == "HND" else (rows, num_heads)
+    expected = []
+    for side in pages.view(num_blocks, 2, *dims, width).unbind(1):
+        side = side.as_strided(side.shape, (cache.stride(0), *side.stride()[1:]))
+        expected.extend(nvfp4_split_data_scale(side))
+    for view, reference in zip(actual, expected, strict=True):
+        assert view.dtype == reference.dtype
+        assert view.shape == reference.shape
+        assert view.stride() == reference.stride()
+        assert view.data_ptr() == reference.data_ptr()
 
 
 class _TestReplaySSMMixer(MambaMixer2):

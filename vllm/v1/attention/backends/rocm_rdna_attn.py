@@ -487,7 +487,7 @@ class RocmRdnaAttentionImpl(TritonAttentionImpl):
         query: torch.Tensor,
         key: torch.Tensor,
         value: torch.Tensor,
-        kv_cache: torch.Tensor,
+        kv_cache: torch.Tensor | tuple[torch.Tensor, ...],
         attn_metadata: TritonAttentionMetadata,
         output: torch.Tensor,
         output_scale: torch.Tensor | None = None,
@@ -534,17 +534,18 @@ class RocmRdnaAttentionImpl(TritonAttentionImpl):
             "chunk_lookback": self.chunk_lookback,
             "kv_quant_mode": self._kv_quant_mode,
         }
+        packed = kv_cache[0]
         nseq = attn_metadata.seq_lens.shape[0]
         max_query_len = attn_metadata.max_query_len
         if max_query_len <= MAX_M and n == nseq * max_query_len:
             # Decode: every sequence the same M.
-            built = self._prepare(kv_cache, **args)
+            built = self._prepare(packed, **args)
             if built is not None:
                 self.kernel_calls += 1
-                self._launch(built, kv_cache, args)
+                self._launch(built, packed, args)
                 return output
-        elif self._serve_mixed(kv_cache, attn_metadata, args) or self._serve_prefill(
-            kv_cache, attn_metadata, args
+        elif self._serve_mixed(packed, attn_metadata, args) or self._serve_prefill(
+            packed, attn_metadata, args
         ):
             self.kernel_calls += 1
             self.prefill_calls += 1

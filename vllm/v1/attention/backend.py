@@ -70,6 +70,20 @@ class AttentionBackend(ABC):
     # Can forward() run with key/value omitted after a fused op wrote the cache?
     supports_kv_cache_update_bypass: bool = False
 
+    @classmethod
+    def get_runtime_views(
+        cls,
+        kv_cache: torch.Tensor,
+        spec: "KVCacheSpec",
+        layout: KVCacheLayout,
+    ) -> tuple[torch.Tensor, ...] | None:
+        """Return kernel-facing views, or None to use default binding.
+
+        Attention backends that bind component views include the original
+        packed page as the first entry for model-side cache writers.
+        """
+        return None
+
     @staticmethod
     def get_supported_kernel_block_sizes(
         kv_cache_spec: "KVCacheSpec | None" = None,

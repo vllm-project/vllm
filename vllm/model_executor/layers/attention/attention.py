@@ -13,7 +13,10 @@ from vllm.config import (
     get_current_vllm_config,
 )
 from vllm.config.vllm import VllmConfig
-from vllm.forward_context import ForwardContext, get_forward_context
+from vllm.forward_context import (
+    get_forward_context,
+    get_layer_attn_metadata,
+)
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention.kv_transfer_utils import (
     maybe_transfer_kv_layer,
@@ -40,7 +43,6 @@ from vllm.utils.torch_utils import (
 )
 from vllm.v1.attention.backend import (
     AttentionBackend,
-    AttentionMetadata,
     AttentionType,
 )
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
@@ -53,6 +55,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheLayerConfig,
+    KVCacheLayout,
     KVCacheSpec,
     get_kv_quant_mode,
 )
@@ -504,7 +507,7 @@ class Attention(nn.Module, AttentionLayerBase):
         # use a placeholder kv cache tensor during init, which will be replaced
         # by bind_kv_cache
         # this variable will not be accessed if use_direct_call is True
-        self.kv_cache = torch.tensor([])
+        self.kv_cache: torch.Tensor | tuple[torch.Tensor, ...] = torch.tensor([])
 
         # Initialize KV cache quantization attributes
         _init_kv_cache_quant(self, quant_config, prefix)
@@ -652,6 +655,20 @@ class Attention(nn.Module, AttentionLayerBase):
         if not should_load_quant_weights(quant_method):
             set_default_quant_scales(self, register_buffer=False)
 
+    def bind_kv_cache(
+        self,
+        kv_cache: torch.Tensor,
+        *,
+        spec: KVCacheSpec | None = None,
+        layout: KVCacheLayout | None = None,
+    ) -> None:
+        if isinstance(spec, AttentionSpec) and layout is not None:
+            views = self.get_attn_backend().get_runtime_views(kv_cache, spec, layout)
+            if views is not None:
+                self.kv_cache = views
+                return
+        self.kv_cache = kv_cache
+
     def get_attn_backend(self) -> type[AttentionBackend]:
         return self.attn_backend
 
@@ -752,46 +769,22 @@ class Attention(nn.Module, AttentionLayerBase):
 
 def get_attention_context(
     layer_name: str,
-) -> tuple[Any, "Attention | MLAAttention", torch.Tensor, torch.Tensor]:
-    """Extract attention context for a given layer.
-
-    This helper function extracts the attention metadata, attention layer
-    instance, KV cache tensor, and slot mapping for a specific layer.
-
-    Args:
-        layer_name: The name/identifier of the attention layer.
-
-    Returns:
-        A tuple containing:
-        - attn_metadata: Attention metadata for this specific layer, or None if
-            no metadata available
-        - attn_layer: The attention layer instance (Attention or MLAAttention)
-        - kv_cache: The KV cache tensor for current forward pass
-        - slot_mapping: The slot mapping for this specific layer
-
-        Note: attn_metadata may be None, but attn_layer and kv_cache are always
-        extracted from the forward context.
-
-    """
-    forward_context: ForwardContext = get_forward_context()
-    attn_metadata_raw = forward_context.attn_metadata
-    attn_metadata: AttentionMetadata
-    if isinstance(attn_metadata_raw, dict):
-        attn_metadata = attn_metadata_raw[layer_name]
-    elif isinstance(attn_metadata_raw, list):
-        # list[dict[str, AttentionMetadata]]: used in speculative decoding
-        # where [0] is the base-model (non-speculative) metadata dict.
-        attn_metadata = attn_metadata_raw[0][layer_name]
-    else:
-        attn_metadata = attn_metadata_raw
-    attn_layer: Attention | MLAAttention = forward_context.no_compile_layers[layer_name]
-    kv_cache = attn_layer.kv_cache
-    slot_mapping = forward_context.slot_mapping
-    assert isinstance(slot_mapping, dict), (
-        f"Expected slot_mapping to be a dict, got {type(slot_mapping)}. "
+) -> tuple[
+    Any,
+    "Attention | MLAAttention",
+    torch.Tensor | tuple[torch.Tensor, ...],
+    torch.Tensor | None,
+]:
+    """Look up the layer, its bound runtime cache, and the current step metadata."""
+    context = get_forward_context()
+    layer = context.no_compile_layers[layer_name]
+    assert isinstance(context.slot_mapping, dict)
+    return (
+        get_layer_attn_metadata(context, layer_name),
+        layer,
+        layer.kv_cache,
+        context.slot_mapping.get(layer_name),
     )
-    layer_slot_mapping = slot_mapping.get(layer_name)
-    return attn_metadata, attn_layer, kv_cache, layer_slot_mapping
 
 
 def unified_kv_cache_update(

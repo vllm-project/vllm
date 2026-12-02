@@ -132,17 +132,17 @@ class DFlash2BeamAttention(nn.Module):
         if self.v_scale is not None:
             v = v * self.v_scale
         cache, slots = None, None
+        bound = self.attn.kv_cache
+        packed_cache = bound[0] if isinstance(bound, tuple) else bound
         mapping = get_forward_context().slot_mapping
         assert isinstance(mapping, dict)
         if (
             self.fuse_kv_insert
             and mapping
-            and self.attn.kv_cache.dtype == q.dtype == torch.bfloat16
+            and packed_cache.dtype == q.dtype == torch.bfloat16
         ):
             slots = mapping[self.attn.layer_name]
-            cache = self.attn.kv_cache
-            assert cache.dtype == q.dtype == torch.bfloat16
-            assert cache.ndim == 4
+            cache = packed_cache
         rope = self.rotary_emb
         q, k = beam_qk_norm_rope(
             q,

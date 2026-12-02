@@ -210,6 +210,18 @@ def get_forward_context() -> ForwardContext:
     return _forward_context
 
 
+def get_layer_attn_metadata(
+    forward_context: ForwardContext, layer_name: str
+) -> AttentionMetadata | None:
+    metadata = forward_context.attn_metadata
+    if isinstance(metadata, list):
+        # The first entry holds the base model's metadata during speculative decoding.
+        metadata = metadata[0]
+    if isinstance(metadata, dict):
+        return metadata[layer_name]
+    return metadata
+
+
 def is_forward_context_available() -> bool:
     return _forward_context is not None
 

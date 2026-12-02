@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import math
-from types import SimpleNamespace
 
 import pytest
 import torch
@@ -36,8 +35,8 @@ def test_attention_blocks_are_zeroed():
         device,
         attn_groups_iter=[AttentionGroup(None, [layer_name], spec, 0)],
         kernel_block_sizes=[2],
-        static_forward_context={
-            layer_name: SimpleNamespace(kv_cache=storage),
+        kv_caches={
+            layer_name: storage,
         },
         num_blocks=4,
     )
@@ -83,9 +82,9 @@ def test_layers_in_one_group_may_use_different_kernel_pages_per_block():
             )
         ],
         kernel_block_sizes=[1],
-        static_forward_context={
-            "wide": SimpleNamespace(kv_cache=wide),
-            "narrow": SimpleNamespace(kv_cache=narrow),
+        kv_caches={
+            "wide": wide,
+            "narrow": narrow,
         },
         num_blocks=num_blocks,
     )
@@ -250,10 +249,7 @@ def test_large_dsv4_launch_geometry(monkeypatch):
             for group_id, name in enumerate(layer_names)
         ],
         kernel_block_sizes=[1] * n_segs,
-        static_forward_context={
-            name: SimpleNamespace(kv_cache=storage)
-            for name, storage in storages.items()
-        },
+        kv_caches=storages,
         num_blocks=1,
     )
 
@@ -381,12 +377,12 @@ def test_zeroes_exactly_one_block_per_layer(layout: KVCacheLayout):
             kv_cache_group_id=0,
         )
     ]
-    ctx = {f"layer.{i}": SimpleNamespace(kv_cache=views[i]) for i in range(num_layers)}
+    ctx = {f"layer.{i}": views[i] for i in range(num_layers)}
     zeroer = KVBlockZeroer(
         device,
         attn_groups_iter=iter(groups),
         kernel_block_sizes=[spec.block_size],
-        static_forward_context=ctx,
+        kv_caches=ctx,
         num_blocks=num_blocks,
     )
     zeroer.zero_block_ids([2])

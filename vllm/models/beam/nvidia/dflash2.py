@@ -120,16 +120,16 @@ class DFlash2BeamAttention(nn.Module):
         qkv, _ = self.qkv_proj(hidden_states)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
         cache, slots = None, None
+        bound = self.attn.kv_cache
+        packed_cache = bound[0] if isinstance(bound, tuple) else bound
         mapping = get_forward_context().slot_mapping
         assert isinstance(mapping, dict)
-        if mapping and self.attn.kv_cache.dtype == q.dtype == torch.bfloat16:
+        if mapping and packed_cache.dtype == q.dtype == torch.bfloat16:
             slots = mapping[self.attn.layer_name]
-            cache = self.attn.kv_cache
+            cache = packed_cache
             assert self.attn.attn_backend.get_name() in ("FLASH_ATTN", "FLASHINFER")
             assert self.attn.impl.dcp_world_size == 1
             assert self.attn.kv_sharing_target_layer_name is None
-            assert cache.dtype == q.dtype == torch.bfloat16
-            assert cache.ndim == 4
         rope = self.rotary_emb
         q, k = beam_qk_norm_rope(
             q,
@@ -459,7 +459,10 @@ class DFlash2BeamModel(nn.Module):
         assert rotary.cos_sin_cache.dtype == kv.dtype
         assert slots.stride(0) == 1
         attns = [layer.self_attn.attn for layer in self.layers]
-        caches = [attn.kv_cache for attn in attns]
+        caches = [
+            attn.kv_cache[0] if isinstance(attn.kv_cache, tuple) else attn.kv_cache
+            for attn in attns
+        ]
         cache = caches[0]
         cache_dtype = attns[0].kv_cache_dtype
         fp8_dtype = {

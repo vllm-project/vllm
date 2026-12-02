@@ -181,7 +181,10 @@ class Inkling2DraftSelfAttention(nn.Module):
 
     def _metadata(self) -> FlashAttentionMetadata | None:
         attn_metadata = get_forward_context().attn_metadata
-        if not isinstance(attn_metadata, dict) or self.attn.kv_cache.numel() == 0:
+        if not isinstance(attn_metadata, dict) or (
+            isinstance(self.attn.kv_cache, torch.Tensor)
+            and not self.attn.kv_cache.numel()
+        ):
             return None
         return cast(FlashAttentionMetadata, attn_metadata[self.attn.layer_name])
 
@@ -214,9 +217,13 @@ class Inkling2DraftSelfAttention(nn.Module):
                 v.view(-1, self.num_kv_heads, self.head_dim),
                 md.slot_mapping[: q.shape[0]],
             )
-            key_cache, value_cache = self.attn.kv_cache.transpose(1, 2).split(
-                self.head_dim, dim=-1
-            )
+            cache = self.attn.kv_cache
+            if isinstance(cache, tuple):
+                key_cache, value_cache = cache
+            else:
+                key_cache, value_cache = cache.transpose(1, 2).split(
+                    self.head_dim, dim=-1
+                )
             num_reqs = min(q.shape[0] // self.block, md.seq_lens.shape[0])
             num_tokens = num_reqs * self.block
             # The plan's 0 (FA4, for very large target batches) is one split
@@ -259,7 +266,9 @@ class Inkling2DraftSelfAttention(nn.Module):
         k = self.k_norm_ctx(k.reshape(-1, self.head_dim))
         k = k.view(-1, self.num_kv_heads, self.head_dim)
         rope_(k, positions, cos_sin_cache)
-        if slot_mapping is not None and self.attn.kv_cache.numel() > 0:
+        if slot_mapping is not None and (
+            isinstance(self.attn.kv_cache, tuple) or self.attn.kv_cache.numel() > 0
+        ):
             self._write_kv(
                 k, v.view(-1, self.num_kv_heads, self.head_dim), slot_mapping
             )

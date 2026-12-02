@@ -13,6 +13,7 @@ import torch
 from vllm.config import CacheConfig
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import Attention
+from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.model_executor.layers.utils import warmup_rocm_skinny_gemm_workspaces
 from vllm.model_executor.models.interfaces import MultiModalEmbeddings
 from vllm.model_executor.models.utils import extract_layer_index
@@ -115,7 +116,7 @@ class KVBlockZeroer:
         device: torch.device,
         attn_groups_iter: Iterable["AttentionGroup"],
         kernel_block_sizes: list[int],
-        static_forward_context: dict[str, Any],
+        kv_caches: dict[str, torch.Tensor],
         num_blocks: int,
         runner_only_attn_layers: set[str] | None = None,
     ) -> None:
@@ -163,12 +164,11 @@ class KVBlockZeroer:
             for layer_name in group.layer_names:
                 if layer_name in runner_only_attn_layers:
                     continue
-                kv = static_forward_context[layer_name].kv_cache
+                kv = kv_caches[layer_name]
                 if not isinstance(kv, torch.Tensor):
                     continue
                 if group.kernel_block_stride:
-                    # Bound views address kernel blocks; zero by manager block.
-                    kv = group.map_kv_cache_to_manager_blocks(kv, num_blocks)
+                    kv = group.padded_manager_page_view(kv)
                 if kv.device.type != self.device.type:
                     continue
                 dp = kv.data_ptr()
@@ -429,18 +429,16 @@ class AttentionGroup:
             (page_stride, *kv_cache.stride()[1:]),
         )
 
-    def map_kv_cache_to_manager_blocks(
-        self, kv_cache: torch.Tensor, num_blocks: int
-    ) -> torch.Tensor:
-        """Views a packed cache in kernel blocks as manager blocks."""
+    def padded_manager_page_view(self, kv_cache: torch.Tensor) -> torch.Tensor:
+        """Include padding between virtual kernel blocks in the manager page span."""
         assert self.kernel_block_stride
         spec = self.kv_cache_spec
         rows = cdiv(
             spec.page_size_bytes, spec.num_heads * spec.state_content_size_bytes
         )
         return kv_cache.as_strided(
-            (num_blocks, *kv_cache.shape[1:-2], rows, kv_cache.shape[-1]),
-            (kv_cache.stride(0) * self.kernel_block_stride, *kv_cache.stride()[1:]),
+            (*kv_cache.shape[:-2], rows, kv_cache.shape[-1]),
+            kv_cache.stride(),
         )
 
     def get_metadata_builder(self, ubatch_id: int = 0) -> AttentionMetadataBuilder:
@@ -948,15 +946,30 @@ def bind_kv_cache(
 
 def bind_kv_cache_to_layers(
     kv_caches: dict[str, torch.Tensor],
-    forward_context: dict[str, Attention],
+    forward_context: Mapping[str, Any],
+    *,
+    attn_groups: Iterable[AttentionGroup] = (),
+    cache_config: CacheConfig | None = None,
 ) -> None:
-    """Bind layer cache views."""
-    # Bind kv_caches to forward context. Each layer's bind_kv_cache unpacks
-    # its raw allocation into the per-layer view(s) it needs (e.g. Mamba
-    # splits conv/ssm), so the kv_caches dict can hold a single tensor per
-    # layer for the KV connector to register.
-    for layer_name, kv_cache in kv_caches.items():
-        forward_context[layer_name].bind_kv_cache(kv_cache)
+    """Pass the planned geometry to layer binders that consume runtime shapes."""
+    specs = {
+        name: group.kv_cache_spec
+        for group in attn_groups
+        if group.kv_cache_spec.has_layer_views
+        for name in group.layer_names
+    }
+    for name, page in kv_caches.items():
+        bind = forward_context[name].bind_kv_cache
+        spec = specs.get(name)
+        # Custom layer binders may still accept only the cache tensor.
+        binder = getattr(bind, "__func__", None)
+        if binder is MambaBase.bind_kv_cache:
+            bind(page, spec=spec)
+        elif binder is Attention.bind_kv_cache and spec is not None:
+            assert cache_config is not None
+            bind(page, spec=spec, layout=cache_config.get_resolved_kv_cache_layout())
+        else:
+            bind(page)
 
 
 def clear_layer_kv_caches(layers: Iterable[Any]) -> None:
@@ -971,15 +984,8 @@ def clear_layer_kv_caches(layers: Iterable[Any]) -> None:
             continue
         kv_cache = layer.kv_cache
         layer.kv_cache = torch.tensor([]) if isinstance(kv_cache, torch.Tensor) else []
-        # Clean up quantized KV cache scale views
-        # (int8_per_token_head, fp8_per_token_head)
-        if hasattr(layer, "impl"):
-            if hasattr(layer.impl, "_k_scale_cache"):
-                layer.impl._k_scale_cache = None
-            if hasattr(layer.impl, "_v_scale_cache"):
-                layer.impl._v_scale_cache = None
-            if hasattr(layer.impl, "_kv_view_cache"):
-                layer.impl._kv_view_cache = None
+        if hasattr(layer, "impl") and hasattr(layer.impl, "_kv_view_cache"):
+            layer.impl._kv_view_cache = None
         for name in ("_replayssm_ring_start", "_replayssm_prev_num_accepted"):
             if hasattr(layer, name):
                 setattr(layer, name, torch.empty(0, dtype=torch.int32))

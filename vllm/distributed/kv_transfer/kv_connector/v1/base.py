@@ -279,6 +279,7 @@ class KVConnectorBase_V1(ABC):
             self._kv_transfer_config = vllm_config.kv_transfer_config
         else:
             raise ValueError("kv_transfer_config must be set for KVConnectorBase_V1")
+        self.registered_kv_caches: dict[str, torch.Tensor] = {}
         self._kv_cache_config = kv_cache_config
         self._kv_cache_manager: KVCacheManager | None = None
         self._role = role
@@ -349,7 +350,7 @@ class KVConnectorBase_V1(ABC):
             kv_caches: dictionary of layer names, kv cache
 
         """
-        return
+        self.registered_kv_caches = kv_caches
 
     def on_kv_cache_ready(self) -> None:
         """Finish deferred registration after final KV sizing.
@@ -438,8 +439,8 @@ class KVConnectorBase_V1(ABC):
 
         Args:
             layer_name (str): the name of the layer.
-            kv_layer (torch.Tensor): the paged KV buffer of the current
-                layer in vLLM.
+            kv_layer (torch.Tensor): the manager-block view registered for this
+                layer.
             attn_metadata (AttentionMetadata): the attention metadata.
             **kwargs: additional arguments for the save operation.
 

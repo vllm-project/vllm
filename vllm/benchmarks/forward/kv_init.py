@@ -38,13 +38,13 @@ def _block_dim(tensor: torch.Tensor, num_blocks: int) -> tuple[int, int]:
 
 
 def _group_tensors(
-    kv_caches: dict[str, Any], group: "AttentionGroup", num_blocks: int
+    kv_caches: dict[str, Any], group: "AttentionGroup"
 ) -> Iterator[torch.Tensor]:
     for name in group.layer_names:
         cache = kv_caches.get(name)
         if group.kernel_block_stride:
             assert isinstance(cache, torch.Tensor)
-            cache = group.map_kv_cache_to_manager_blocks(cache, num_blocks)
+            cache = group.padded_manager_page_view(cache)
         yield from _tensors(cache)
 
 
@@ -57,7 +57,7 @@ def zero_kv_blocks(
 ) -> None:
     for group in attn_groups:
         ranges = batch.group_block_ranges[group.kv_cache_group_id]
-        for tensor in _group_tensors(kv_caches, group, num_blocks):
+        for tensor in _group_tensors(kv_caches, group):
             dim, factor = _block_dim(tensor, num_blocks)
             for begin, end in ranges:
                 tensor.narrow(dim, begin * factor, (end - begin) * factor).zero_()
@@ -79,7 +79,7 @@ def touched_kv_views(
     for group in attn_groups:
         ranges = batch.group_block_ranges[group.kv_cache_group_id]
         block_size = kv_block_size(group.kv_cache_spec, dcp_size)
-        for tensor in _group_tensors(kv_caches, group, num_blocks):
+        for tensor in _group_tensors(kv_caches, group):
             dim, factor = _block_dim(tensor, num_blocks)
             for (begin, end), tokens in zip(ranges, scheduled_tokens):
                 first = (

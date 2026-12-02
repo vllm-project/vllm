@@ -563,7 +563,7 @@ def reshape_and_cache_kernel_flash_diffkv(
 def triton_reshape_and_cache_flash_diffkv(
     key: torch.Tensor,  # [num_tokens, num_heads, head_size]
     value: torch.Tensor,  # [num_tokens, num_heads, head_size_v]
-    # Strided [num_blocks, block_size, num_heads, head_size + head_size_v].
+    # Logical [num_blocks, num_heads, block_size, head_size + head_size_v].
     kv_cache: torch.Tensor,
     slot_mapping: torch.Tensor,  # [num_tokens]
     kv_cache_dtype: str,  # "auto", "fp8"
@@ -573,13 +573,11 @@ def triton_reshape_and_cache_flash_diffkv(
     num_heads = key.shape[1]
     head_size_k = key.shape[2]
     head_size_v = value.shape[2]
-    block_size = kv_cache.shape[1]
+    block_size = kv_cache.shape[2]
 
     k_stride = key.stride()[0]
     v_stride = value.stride()[0]
-    block_stride = kv_cache.stride()[0]
-    page_stride = kv_cache.stride()[1]
-    head_stride = kv_cache.stride()[2]
+    block_stride, head_stride, page_stride, _ = kv_cache.stride()
 
     kv_cache_torch_dtype = (
         current_platform.fp8_dtype()

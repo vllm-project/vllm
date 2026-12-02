@@ -177,7 +177,12 @@ def test_beam_fused_context_kv(rows, heads):
         expected[ids // page, layer, :, ids % page, dim:] = values[layer, :-1][valid]
     caches = storage.unbind(1)
     pointers = torch.tensor(
-        [c.data_ptr() for c in caches], device="cuda", dtype=torch.int64
+        [
+            [k.data_ptr(), v.data_ptr()]
+            for k, v in (c.split(dim, dim=-1) for c in caches)
+        ],
+        device="cuda",
+        dtype=torch.int64,
     )
     store_context_kv(kv, weight, positions, rope, pointers, slots, caches[0], 1e-6)
     torch.testing.assert_close(storage, expected, rtol=0.01, atol=0.015625)
@@ -356,7 +361,7 @@ def test_beam_draft_qk_norm_rope_cache(rows):
         128,
         128,
         value=v,
-        kv_cache=cache,
+        kv_cache=cache.transpose(1, 2).split(128, dim=-1),
         slot_mapping=slots,
     )
     torch.testing.assert_close(actual, (oq, ok), rtol=0.01, atol=0.015625)

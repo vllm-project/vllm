@@ -769,17 +769,6 @@ class LMCacheConnectorV1Impl:
         """
         return VLLM_VERSION
 
-    @_lmcache_nvtx_annotate
-    def _init_kv_caches_from_forward_context(self, forward_context: "ForwardContext"):
-        for layer_name in forward_context.no_compile_layers:
-            attn_layer = forward_context.no_compile_layers[layer_name]
-            if not hasattr(attn_layer, "kv_cache"):
-                logger.debug("The layer %s does not have kv_cache, skip it", layer_name)
-                continue
-
-            if layer_name not in self.kv_caches:
-                self.kv_caches[layer_name] = attn_layer.kv_cache
-
     ####################
     # Worker side APIs
     ####################
@@ -798,8 +787,6 @@ class LMCacheConnectorV1Impl:
     @_lmcache_nvtx_annotate
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
         logger.info("Registering KV caches")
-        # TODO(chunxiaozheng): `_init_kv_caches_from_forward_context` is
-        #  not called, we should consider removing it.
         assert len(self.kv_caches) == 0 and len(kv_caches) > 0
         self.kv_caches = kv_caches
         if self.lmcache_engine is not None:
@@ -819,9 +806,6 @@ class LMCacheConnectorV1Impl:
             the same.
 
         """
-        if len(self.kv_caches) == 0:
-            self._init_kv_caches_from_forward_context(forward_context)
-
         metadata = self._parent._get_connector_metadata()
         assert isinstance(metadata, LMCacheConnectorMetadata)
 

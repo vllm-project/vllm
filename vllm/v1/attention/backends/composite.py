@@ -16,7 +16,10 @@ from vllm.v1.attention.backend import (
     AttentionMetadataBuilder,
     CommonAttentionMetadata,
 )
-from vllm.v1.attention.backends.utils import get_supported_kv_cache_layouts
+from vllm.v1.attention.backends.utils import (
+    get_dense_kv_cache_views,
+    get_supported_kv_cache_layouts,
+)
 from vllm.v1.kv_cache_interface import KVCacheSpec
 
 
@@ -361,6 +364,11 @@ def create_composite_attention_backend(
         forward_includes_kv_cache_update = False
         general_backend_cls = general_backend
         causal_backend_cls = causal_backend
+
+        @classmethod
+        def get_runtime_views(cls, kv_cache, spec, layout):
+            # Either route can read the packed page or its token-major K/V views.
+            return get_dense_kv_cache_views(kv_cache, spec, canonicalize_strides=True)
 
         @staticmethod
         def get_name():

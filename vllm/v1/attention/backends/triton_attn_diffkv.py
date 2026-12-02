@@ -22,13 +22,19 @@ from vllm.v1.attention.backends.triton_attn import (
     TritonAttentionMetadata,
     TritonAttentionMetadataBuilder,
 )
+from vllm.v1.attention.backends.utils import get_dense_kv_cache_views
 from vllm.v1.attention.ops.triton_reshape_and_cache_flash import (
     triton_reshape_and_cache_flash_diffkv,
 )
 from vllm.v1.attention.ops.triton_unified_attention_diffkv import (
     unified_attention_diffkv,
 )
-from vllm.v1.kv_cache_interface import AttentionSpec, is_quantized_kv_cache
+from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    KVCacheLayout,
+    KVCacheSpec,
+    is_quantized_kv_cache,
+)
 
 logger = init_logger(__name__)
 
@@ -51,8 +57,7 @@ class TritonAttentionDiffKVMetadataBuilder(TritonAttentionMetadataBuilder):
     ):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
 
-        head_size_v = TritonAttentionDiffKVBackend.head_size_v
-        head_size_v_padded = next_power_of_2(head_size_v)
+        head_size_v_padded = next_power_of_2(kv_cache_spec.head_size_v)
         self.softmax_segm_output = torch.empty(
             (
                 self.softmax_segm_max.shape[0],
@@ -68,6 +73,12 @@ class TritonAttentionDiffKVMetadataBuilder(TritonAttentionMetadataBuilder):
 class TritonAttentionDiffKVBackend(TritonAttentionBackend):
     # V head dim — set per layer via ``set_head_size_v`` before instantiation.
     head_size_v: int = 128
+
+    @classmethod
+    def get_runtime_views(
+        cls, kv_cache: torch.Tensor, spec: KVCacheSpec, layout: KVCacheLayout
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return get_dense_kv_cache_views(kv_cache, spec)
 
     @classmethod
     def supports_head_size_v(cls, head_size: int, head_size_v: int) -> bool:
@@ -134,15 +145,13 @@ class TritonAttentionDiffKVImpl(TritonAttentionImpl):
         layer: AttentionLayer,
         key: torch.Tensor,
         value: torch.Tensor,
-        kv_cache: torch.Tensor,
+        kv_cache: torch.Tensor | tuple[torch.Tensor, ...],
         slot_mapping: torch.Tensor,
     ) -> None:
-        # Cache is logical (B, H, N, C); the diffkv reshape kernel expects
-        # (B, N, H, C).
         triton_reshape_and_cache_flash_diffkv(
             key,
             value,
-            kv_cache.transpose(1, 2),
+            kv_cache[0],
             slot_mapping,
             self.kv_cache_dtype,
             layer._k_scale,
@@ -159,7 +168,7 @@ class TritonAttentionDiffKVImpl(TritonAttentionImpl):
         query: torch.Tensor,
         key: torch.Tensor,
         value: torch.Tensor,
-        kv_cache: torch.Tensor,
+        kv_cache: torch.Tensor | tuple[torch.Tensor, ...],
         attn_metadata: TritonAttentionMetadata,
         output: torch.Tensor,
         output_scale: torch.Tensor | None = None,
@@ -171,8 +180,7 @@ class TritonAttentionDiffKVImpl(TritonAttentionImpl):
             query:    [num_tokens, num_heads, head_size_qk]
             key:      [num_tokens, num_kv_heads, head_size_qk]
             value:    [num_tokens, num_kv_heads, head_size_v]
-            kv_cache: [num_blocks, num_kv_heads, block_size,
-                       head_size_qk + head_size_v]
+            kv_cache: packed writer page and bound K/V reader views.
             output:   [num_tokens, num_heads, head_size_v]
         """
         if output_scale is not None or output_block_scale is not None:
@@ -185,16 +193,8 @@ class TritonAttentionDiffKVImpl(TritonAttentionImpl):
             return output.fill_(0)
 
         num_actual_tokens = attn_metadata.num_actual_tokens
-        head_size_qk = self.head_size
-        head_size_v = TritonAttentionDiffKVBackend.head_size_v
-
-        # Triton DiffKV kernels consume (B, N, H, D) cache views.
-        kv_cache = kv_cache.transpose(1, 2)
+        _, key_cache, value_cache = kv_cache
         quantized = is_quantized_kv_cache(self.kv_cache_dtype)
-        if quantized:
-            kv_cache = kv_cache.view(self.fp8_dtype)
-        key_cache = kv_cache[..., :head_size_qk]
-        value_cache = kv_cache[..., head_size_qk : head_size_qk + head_size_v]
 
         unified_attention_diffkv(
             q=query[:num_actual_tokens],
