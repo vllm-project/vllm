@@ -58,6 +58,7 @@ def _apply_qk_norm_rope(
 @pytest.mark.parametrize("seed", SEEDS)
 @pytest.mark.parametrize("rotary_ratio", [1.0, 0.5, 0.375, 0.25])
 @pytest.mark.parametrize("token_heads_per_warp", [1, 4])
+@pytest.mark.parametrize("weight_fp32", [False, True])
 @torch.inference_mode()
 def test_fused_qk_norm_rope_matches_reference(
     default_vllm_config,
@@ -68,6 +69,7 @@ def test_fused_qk_norm_rope_matches_reference(
     seed: int,
     rotary_ratio: float,
     token_heads_per_warp: int,
+    weight_fp32: bool,
 ):
     torch.set_default_device(device)
     set_random_seed(seed)
@@ -79,8 +81,9 @@ def test_fused_qk_norm_rope_matches_reference(
     qkv_fused = qkv_base.clone()
     positions = torch.arange(num_tokens, dtype=torch.long, device=device)
 
-    q_norm = RMSNorm(head_dim, eps=eps).to(device=device, dtype=dtype)
-    k_norm = RMSNorm(head_dim, eps=eps).to(device=device, dtype=dtype)
+    weight_dtype = torch.float32 if weight_fp32 else dtype
+    q_norm = RMSNorm(head_dim, eps=eps).to(device=device, dtype=weight_dtype)
+    k_norm = RMSNorm(head_dim, eps=eps).to(device=device, dtype=weight_dtype)
     q_norm.weight.data.normal_(mean=1.0, std=0.1)
     k_norm.weight.data.normal_(mean=1.0, std=0.1)
     q_weight = q_norm.weight.data

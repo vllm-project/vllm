@@ -5,19 +5,44 @@
 import pytest
 import torch
 
+from vllm import _custom_ops as ops
 from vllm.model_executor.layers.fused_moe.moe_output import (
     UnfinalizedMoEOutput,
     route_major_moe_output,
 )
+from vllm.model_executor.layers.fused_moe.post_expert_norm import (
+    fused_post_expert_finalize,
+)
 from vllm.model_executor.layers.rotary_embedding import RotaryEmbedding
-from vllm.models.ergo.nvidia.ops.attention import qk_norm_rope
-from vllm.models.ergo.nvidia.ops.moe import expert_rmsnorm_weighted_sum
 from vllm.models.ergo.nvidia.ops.norm import residual_norm
 from vllm.platforms import current_platform
 
 pytestmark = pytest.mark.skipif(
     not current_platform.is_cuda_alike(), reason="Triton kernel needs a GPU"
 )
+
+
+def expert_rmsnorm_weighted_sum(
+    unfinalized: UnfinalizedMoEOutput,
+    scales: torch.Tensor,
+    expert_map: torch.Tensor | None,
+    eps: float,
+    output: torch.Tensor,
+) -> None:
+    """Ergo's finalize: per-expert norm scales, routes rounded to bf16."""
+    fused_post_expert_finalize(
+        unfinalized.gemm2_permuted,
+        scales,
+        unfinalized.expert_weights,
+        eps,
+        0.0,
+        False,
+        output,
+        topk_ids=unfinalized.topk_ids,
+        expert_map=expert_map,
+        permuted_idx=unfinalized.expanded_idx_to_permuted_idx,
+        round_routes=True,
+    )
 
 
 def expert_rmsnorm_weighted_sum_reference(
@@ -212,8 +237,29 @@ def _inputs(num_tokens, head_dim, num_q_heads, num_kv_heads):
     )
 
 
+def qk_norm_rope(qkv, positions, q_weight, k_weight, eps, cos_sin_cache, hq, hkv):
+    """Ergo's sliding-window call of `fused_qk_norm_rope`, on a copy of `qkv`."""
+    head_dim = q_weight.shape[0]
+    qkv = qkv.clone(memory_format=torch.contiguous_format)
+    ops.fused_qk_norm_rope(
+        qkv,
+        hq,
+        hkv,
+        hkv,
+        head_dim,
+        eps,
+        q_weight,
+        k_weight,
+        cos_sin_cache,
+        False,
+        positions[: qkv.shape[0]],
+    )
+    q, k, _ = qkv.split([hq * head_dim, hkv * head_dim, hkv * head_dim], dim=-1)
+    return q, k
+
+
 def _unfused(qkv, positions, q_weight, k_weight, eps, cos_sin_cache, hq, hkv):
-    """The pre-fusion `ErgoAttention.forward` between `wqkv` and attention."""
+    """Per-head q/k RMSNorm then interleaved RoPE in fp32, rounded once."""
     head_dim = q_weight.shape[0]
     q_size, kv_size = hq * head_dim, hkv * head_dim
     q, k, _ = qkv.split([q_size, kv_size, kv_size], dim=-1)
@@ -221,13 +267,13 @@ def _unfused(qkv, positions, q_weight, k_weight, eps, cos_sin_cache, hq, hkv):
     def norm_heads(heads, weight):
         a = heads.reshape(-1, head_dim).float()
         a = a / torch.sqrt(a.square().mean(-1, keepdim=True) + eps) * weight
-        return a.to(heads.dtype).view(heads.shape)
+        return a.view(heads.shape)
 
     q, k = norm_heads(q, q_weight), norm_heads(k, k_weight)
     q, k = RotaryEmbedding.forward_static(
         positions[: qkv.shape[0]],
-        q.float(),
-        k.float(),
+        q,
+        k,
         head_dim,
         head_dim,
         cos_sin_cache,
@@ -238,9 +284,9 @@ def _unfused(qkv, positions, q_weight, k_weight, eps, cos_sin_cache, hq, hkv):
 
 
 def _assert_matches_unfused(outs, args):
-    """A few elements may move by one bf16 step of the normed value."""
+    """A few elements may move by one bf16 step."""
     for out, ref in zip(outs, _unfused(*args)):
-        assert out.shape == ref.shape and out.is_contiguous()
+        assert out.shape == ref.shape
         out, ref = out.float(), ref.float()
         diff = (out - ref).abs()
         flipped = diff > 0
@@ -260,7 +306,7 @@ def test_qk_norm_rope_matches_unfused_path(
 
 
 def test_qk_norm_rope_compiled_matches_unfused_path():
-    """The custom op traces under torch.compile (fake impl, mutated outputs)."""
+    """The in-place op traces under torch.compile."""
     args = _inputs(17, 128, 16, 2)
     compiled = torch.compile(qk_norm_rope, fullgraph=True, dynamic=True)
     _assert_matches_unfused(compiled(*args), args)

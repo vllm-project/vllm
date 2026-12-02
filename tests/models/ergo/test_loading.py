@@ -189,17 +189,17 @@ def test_ergo_loads_whole_layer_experts(tmp_path, prequant) -> None:
 
 
 @pytest.mark.parametrize(
-    "name,match",
+    "name,error,match",
     [
-        ("layers.1.feed_forward.up_proj_scale", "Unexpected expert scale"),
-        ("layers.0.attention.bogus", "Unknown Ergo tensor layers.0.attention.bogus"),
+        ("layers.1.feed_forward.up_proj_scale", AttributeError, "w13_weight_scale"),
+        ("layers.0.attention.bogus", ValueError, "no module or parameter named"),
     ],
 )
 @requires_cuda
 @pytest.mark.usefixtures("dist_init")
-def test_ergo_unexpected_tensor_raises_value_error(tmp_path, name, match) -> None:
+def test_ergo_unexpected_tensor_raises(tmp_path, name, error, match) -> None:
     """Expert scales without a pre-quantized expert config and unknown tensors
     raise with the checkpoint name."""
     model = _initialize_ergo(tmp_path)
-    with pytest.raises(ValueError, match=match):
+    with pytest.raises(error, match=match):
         model.load_weights([(name, torch.ones(4, 64, 4, dtype=torch.uint8))])

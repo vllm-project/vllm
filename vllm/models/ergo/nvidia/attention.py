@@ -6,6 +6,7 @@ interleaved RoPE, global layers use no position encoding."""
 import torch
 from torch import nn
 
+from vllm import _custom_ops as ops
 from vllm.config import CacheConfig
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.linear import (
@@ -17,7 +18,6 @@ from vllm.model_executor.layers.rotary_embedding import get_rope
 
 from ..configs import ErgoConfig
 from .norm import ErgoRMSNorm
-from .ops.attention import qk_norm_rope
 
 
 def _rms_norm_rows(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
@@ -100,23 +100,23 @@ class ErgoAttention(nn.Module):
 
     def forward(self, positions: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
         qkv, _ = self.wqkv(x)
-        if self.rotary_emb is None:
-            # NoPE layers keep the norms Inductor fuses: without RoPE the
-            # fused kernel is slower at large T.
-            q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
-            q = self._norm_heads(q, self.q_norm)
-            k = self._norm_heads(k, self.k_norm)
-        else:
-            q, k = qk_norm_rope(
+        if self.rotary_emb is not None:
+            ops.fused_qk_norm_rope(
                 qkv,
-                positions,
-                self.q_norm.weight,
-                self.k_norm.weight,
-                self.eps,
-                self.rotary_emb.cos_sin_cache,
                 self.wqkv.num_heads,
                 self.wqkv.num_kv_heads,
+                self.wqkv.num_kv_heads,
+                self.head_dim,
+                self.eps,
+                self.q_norm.weight,
+                self.k_norm.weight,
+                self.rotary_emb.cos_sin_cache,
+                False,
+                positions,
             )
-            v = qkv[:, self.q_size + self.kv_size :]
+        q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+        if self.rotary_emb is None:
+            q = self._norm_heads(q, self.q_norm)
+            k = self._norm_heads(k, self.k_norm)
         output, _ = self.wo(self.attn(q, k, v))
         return output

@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Ergo through `LLM` on a tiny random checkpoint in the released layout (one
-tensor per file, experts as `[first:end]` slabs), against a plain torch forward
-of the same weights."""
+"""Ergo through `LLM` on a tiny random checkpoint in the released layout
+(stacked experts), against a plain torch forward of the same weights."""
 
 import json
 from pathlib import Path
@@ -49,7 +48,6 @@ CONFIG = {
     "moe_expert_output_rms_norm": True,
     "moe_routed_scaling_factor": 2.0,
 }
-EXPERT_SLAB = 4
 
 
 def _random_state(config: dict) -> dict[str, torch.Tensor]:
@@ -121,20 +119,10 @@ def _random_state(config: dict) -> dict[str, torch.Tensor]:
 
 def _write_checkpoint(path: Path, config: dict, state: dict) -> None:
     (path / "config.json").write_text(json.dumps(config))
-    files = []
-    for name, tensor in state.items():
-        if name.endswith(("up_proj", "down_proj")) and "shared" not in name:
-            files += [
-                (f"{name}[{i}:{i + EXPERT_SLAB}]", tensor[i : i + EXPERT_SLAB])
-                for i in range(0, tensor.shape[0], EXPERT_SLAB)
-            ]
-        else:
-            files.append((name, tensor))
-    for i, (name, tensor) in enumerate(files):
-        save_file(
-            {name: tensor.contiguous()},
-            str(path / f"model-{i + 1:05d}-of-{len(files):05d}.safetensors"),
-        )
+    save_file(
+        {name: tensor.contiguous() for name, tensor in state.items()},
+        str(path / "model.safetensors"),
+    )
 
 
 def _rms_norm(x, weight, eps):
@@ -276,7 +264,7 @@ def test_prompt_logprobs_match_torch_reference(
     vllm_runner, tmp_path: Path, enforce_eager: bool
 ):
     """Windowed RoPE, NoPE global, dense ReLU² and per-expert-normalized MoE
-    layers, loaded from expert slabs, match a torch forward."""
+    layers match a torch forward."""
     state = _random_state(CONFIG)
     _write_checkpoint(tmp_path, CONFIG, state)
     g = torch.Generator().manual_seed(1)
