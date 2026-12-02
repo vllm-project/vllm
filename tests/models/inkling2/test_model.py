@@ -292,6 +292,19 @@ def test_batch_invariant_rejects_verify_wider_than_decode_kernel(tmp_path, monke
     cleanup_dist_env_and_memory()
 
 
+def test_batch_invariant_rejects_shared_loop_cache(tmp_path, monkeypatch):
+    """With one KV cache shared by the loop passes, tokens cached in earlier
+    steps keep the last pass's K/V, so a request's outputs follow chunked
+    prefill splits and prefix-cache hits; batch-invariant mode refuses it."""
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+    # In-process engine, so the model's error reaches the caller.
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    with pytest.raises(ValueError, match="not support Inkling2 loop_share_cache"):
+        _tiny_looped_llm(tmp_path, {"loop_share_cache": True})
+    cleanup_dist_env_and_memory()
+
+
 def test_loop_serving_options_validation(tmp_path):
     """The pass-count and shared-cache options need a variable-loop
     checkpoint, and DSpark the checkpoint's pass count; looped checkpoints

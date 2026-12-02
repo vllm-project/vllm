@@ -347,6 +347,13 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
 
         self.conv_state = conv_state
         self.conv_states = (conv_state, *pass_conv_states)
+        if envs.VLLM_BATCH_INVARIANT and config.loop_share_cache and pass_conv_states:
+            raise ValueError(
+                "VLLM_BATCH_INVARIANT does not support Inkling2 "
+                "loop_share_cache=True with more than one loop pass: outputs "
+                "would change with chunked-prefill splits and prefix-cache hits. "
+                "Set loop_share_cache=False to give each pass its own KV cache."
+            )
         self.pass_caches = nn.ModuleList(
             Inkling2AttentionPassCache(
                 f"{prefix}.pass{p}",
