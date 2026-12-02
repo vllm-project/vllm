@@ -33,10 +33,10 @@
 //! not match this shape, or a call the turn end interrupts, fails parsing;
 //! output that stops inside a call is an incomplete call.
 
+mod grammar;
 #[cfg(test)]
 mod tests;
 
-use serde_json::Value;
 use vllm_tokenizer::{DecodedText, DynTokenizer, Tokenizer};
 use winnow::ascii::multispace0 as ws0;
 use winnow::combinator::{alt, seq};
@@ -44,21 +44,14 @@ use winnow::error::{ContextError, ErrMode, ModalResult, StrContext};
 use winnow::prelude::*;
 use winnow::stream::{Partial, Stream};
 use winnow::token::{literal, rest};
-use xgrammar_structural_tag::NormalizedToolChoice;
-use xgrammar_structural_tag::format::{
-    AnyTokensFormat, Format, TagFormat, TokenBoundary, TokenTriggeredTagsFormat, TokenValue,
-};
-use xgrammar_structural_tag::tool::{BuilderToolChoice, FunctionToolParam};
 
 use super::{Result, UnifiedParser, UnifiedParserError, UnifiedParserOutput, special_token};
-use crate::output_grammar::{
-    self, BuiltOutputGrammar, OutputGrammarContext, ToolStrictLevel, normalize_tool_choice,
-};
-use crate::schema::{JsonType, narrow};
+use crate::output_grammar::{self, BuiltOutputGrammar, OutputGrammarContext, ToolStrictLevel};
 use crate::tool::{Tool, ToolCallDelta};
 use crate::utils::{
-    Attributed, AttributedExt as _, JsonObjectScanState, Marker, MarkerStream, Scan, SpecialToken,
-    json_str, parse_buffered_event_attributed, safe_text_len_mul, scan_markers, take_json_object,
+    Attributed, AttributedExt as _, JsonObjectScanState, Marker, MarkerLike as _, MarkerStream,
+    Scan, json_str, parse_buffered_event_attributed, safe_text_len_mul, scan_markers,
+    take_json_object,
 };
 
 const INTERACTION_START: &str = "<ctrl0>";
@@ -71,67 +64,50 @@ const EOS: &str = "<eos>";
 
 type ErgoInput<'i> = Attributed<'i, Markers>;
 
-/// The Ergo framing tokens, resolved once from the active tokenizer.
-#[derive(Debug)]
-struct ControlTokens {
-    interaction_start: SpecialToken,
-    reasoning_start: SpecialToken,
-    reasoning_end: SpecialToken,
-    function_start: SpecialToken,
-    function_end: SpecialToken,
-    interaction_end: SpecialToken,
-    eos: SpecialToken,
-}
-
-impl ControlTokens {
-    fn new(tokenizer: &dyn Tokenizer) -> Result<Self> {
-        Ok(Self {
-            interaction_start: special_token(tokenizer, INTERACTION_START)?,
-            reasoning_start: special_token(tokenizer, REASONING_START)?,
-            reasoning_end: special_token(tokenizer, REASONING_END)?,
-            function_start: special_token(tokenizer, FUNCTION_START)?,
-            function_end: special_token(tokenizer, FUNCTION_END)?,
-            interaction_end: special_token(tokenizer, INTERACTION_END)?,
-            eos: special_token(tokenizer, EOS)?,
-        })
-    }
-}
-
-/// Markers over the framing tokens, guarded by their token IDs.
+/// The Ergo framing tokens, resolved once from the active tokenizer and
+/// guarded by their token IDs.
 #[derive(Debug)]
 struct Markers {
+    interaction_start: Marker,
     reasoning_start: Marker,
     reasoning_end: Marker,
     function_start: Marker,
     function_end: Marker,
     interaction_end: Marker,
     eos: Marker,
-    /// Every framing token; none of them is call text.
-    framing: Vec<Marker>,
 }
 
 impl Markers {
-    fn new(tokens: &ControlTokens) -> Self {
-        Self {
-            reasoning_start: Marker::special(&tokens.reasoning_start),
-            reasoning_end: Marker::special(&tokens.reasoning_end),
-            function_start: Marker::special(&tokens.function_start),
-            function_end: Marker::special(&tokens.function_end),
-            interaction_end: Marker::special(&tokens.interaction_end),
-            eos: Marker::special(&tokens.eos),
-            framing: [
-                &tokens.interaction_start,
-                &tokens.reasoning_start,
-                &tokens.reasoning_end,
-                &tokens.function_start,
-                &tokens.function_end,
-                &tokens.interaction_end,
-                &tokens.eos,
-            ]
-            .map(Marker::special)
-            .into(),
-        }
+    fn new(tokenizer: &dyn Tokenizer) -> Result<Self> {
+        let marker = |text| special_token(tokenizer, text).map(|token| Marker::special(&token));
+        Ok(Self {
+            interaction_start: marker(INTERACTION_START)?,
+            reasoning_start: marker(REASONING_START)?,
+            reasoning_end: marker(REASONING_END)?,
+            function_start: marker(FUNCTION_START)?,
+            function_end: marker(FUNCTION_END)?,
+            interaction_end: marker(INTERACTION_END)?,
+            eos: marker(EOS)?,
+        })
     }
+
+    /// Every framing token; none of them is call text.
+    fn framing(&self) -> [&Marker; 7] {
+        [
+            &self.interaction_start,
+            &self.reasoning_start,
+            &self.reasoning_end,
+            &self.function_start,
+            &self.function_end,
+            &self.interaction_end,
+            &self.eos,
+        ]
+    }
+}
+
+/// The token ID of a framing marker, which is one special token.
+fn token_id(marker: &Marker) -> u32 {
+    marker.as_marker().first_token_id().expect("framing markers are special tokens")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -168,26 +144,32 @@ enum ErgoMode {
     /// Text around calls.
     #[default]
     Content,
-    /// After `<ctrl3>`, before the call's name.
-    CallName,
+    /// Inside a call, between `<ctrl3>` and `<ctrl4>`.
+    Call(CallState),
+    /// After `<ctrl100>` or `<eos>` ended the turn.
+    Done,
+}
+
+/// Where a call's JSON body has got to.
+#[derive(Debug)]
+enum CallState {
+    /// Before the call's name.
+    Name,
     /// After the name of call `tool_index`, before its `arguments` value.
-    CallArgumentsKey { tool_index: usize },
+    ArgumentsKey { tool_index: usize },
     /// Inside the `arguments` object of call `tool_index`.
-    CallArguments {
+    Arguments {
         tool_index: usize,
         scan: JsonObjectScanState,
     },
     /// After the `arguments` object, before the call JSON's `}` and `<ctrl4>`.
-    CallEnd,
-    /// After `<ctrl100>` or `<eos>` ended the turn.
-    Done,
+    End,
 }
 
 /// Unified parser for Ergo reasoning, text, and JSON tool calls.
 pub struct ErgoUnifiedParser {
     buffer: DecodedText,
     mode: ErgoMode,
-    tokens: ControlTokens,
     markers: Markers,
     /// Every special token ID of the tokenizer, sorted.
     special_ids: Vec<u32>,
@@ -198,7 +180,7 @@ pub struct ErgoUnifiedParser {
 impl ErgoUnifiedParser {
     /// Create an Ergo parser expecting token-attributed input.
     pub fn new(_tools: &[Tool], tokenizer: DynTokenizer) -> Result<Self> {
-        let tokens = ControlTokens::new(tokenizer.as_ref())?;
+        let markers = Markers::new(tokenizer.as_ref())?;
         let mut special_ids: Vec<u32> = tokenizer
             .added_vocab()
             .iter()
@@ -210,8 +192,7 @@ impl ErgoUnifiedParser {
         Ok(Self {
             buffer: DecodedText::default(),
             mode: ErgoMode::default(),
-            markers: Markers::new(&tokens),
-            tokens,
+            markers,
             special_ids,
             call_count: 0,
         })
@@ -229,7 +210,7 @@ impl ErgoUnifiedParser {
             // Framing tokens and call syntax are drained and dropped.
             ErgoEvent::ReasoningStart => self.mode = ErgoMode::Reasoning,
             ErgoEvent::ReasoningEnd | ErgoEvent::CallEnd => self.mode = ErgoMode::Content,
-            ErgoEvent::CallStart => self.mode = ErgoMode::CallName,
+            ErgoEvent::CallStart => self.mode = ErgoMode::Call(CallState::Name),
             ErgoEvent::CallName { name } => {
                 let tool_index = self.call_count;
                 self.call_count += 1;
@@ -238,13 +219,13 @@ impl ErgoUnifiedParser {
                     name: Some(name),
                     arguments: String::new(),
                 });
-                self.mode = ErgoMode::CallArgumentsKey { tool_index };
+                self.mode = ErgoMode::Call(CallState::ArgumentsKey { tool_index });
             }
             ErgoEvent::ArgumentsStart { tool_index } => {
-                self.mode = ErgoMode::CallArguments {
+                self.mode = ErgoMode::Call(CallState::Arguments {
                     tool_index,
                     scan: JsonObjectScanState::default(),
-                };
+                });
             }
             ErgoEvent::Arguments {
                 tool_index,
@@ -256,7 +237,7 @@ impl ErgoUnifiedParser {
                     arguments: piece.text,
                 });
                 if complete {
-                    self.mode = ErgoMode::CallEnd;
+                    self.mode = ErgoMode::Call(CallState::End);
                 }
             }
             ErgoEvent::TurnEnd => self.mode = ErgoMode::Done,
@@ -269,104 +250,6 @@ impl ErgoUnifiedParser {
         self.call_count = 0;
         self.buffer.take().text
     }
-
-    /// Text and calls under the normalized tool choice. Free text surrounds
-    /// calls only where the model may answer instead (`auto`), and the
-    /// request's answer constraint, if any, replaces that text.
-    fn calls(
-        &self,
-        NormalizedToolChoice {
-            function_tools,
-            choice,
-            ..
-        }: NormalizedToolChoice,
-        ctx: &OutputGrammarContext<'_>,
-    ) -> Format {
-        // An allowed-tools choice may leave no tool to call.
-        if function_tools.is_empty() {
-            return ctx.answer.cloned().unwrap_or_else(|| {
-                Format::AnyTokens(AnyTokensFormat {
-                    exclude_tokens: self.special_tokens_except(&[]),
-                    ..Default::default()
-                })
-            });
-        }
-        let single_call = choice.is_forced() || !ctx.parallel_tool_calls;
-        let tags = function_tools.iter().map(|tool| self.call_tag(tool)).collect();
-        match (choice, ctx.answer) {
-            (BuilderToolChoice::Auto, None) => {
-                Format::TokenTriggeredTags(TokenTriggeredTagsFormat {
-                    trigger_tokens: vec![token(&self.tokens.function_start)],
-                    tags,
-                    exclude_tokens: self.special_tokens_except(&[&self.tokens.function_start]),
-                    at_least_one: false,
-                    // Like the structural-tag builders, a single call ends the output.
-                    stop_after_first: single_call,
-                })
-            }
-            (BuilderToolChoice::Auto, Some(answer)) => Format::or(vec![
-                answer.clone(),
-                Format::tags_with_separator(tags, "", true, single_call),
-            ]),
-            (BuilderToolChoice::Required | BuilderToolChoice::Forced, _) => {
-                Format::tags_with_separator(tags, "", true, single_call)
-            }
-        }
-    }
-
-    /// `<ctrl3>{"name":NAME,"arguments":ARGUMENTS}<ctrl4>`, with the arguments
-    /// under the tool's schema when the tool or the strict level pins it.
-    fn call_tag(&self, tool: &FunctionToolParam) -> TagFormat {
-        let name = serde_json::to_string(&tool.function.name).expect("a string serializes");
-        // The parser requires an object, which the renderer always writes; a
-        // strict schema keeps its constraints under an object root.
-        let arguments = match (&tool.function.parameters, tool.function.strict) {
-            (Some(Value::Object(schema)), Some(true)) => {
-                Value::Object(narrow(schema, JsonType::Object).into_owned())
-            }
-            _ => JsonType::Object.any_schema(),
-        };
-        TagFormat::new(
-            TokenBoundary::new(token(&self.tokens.function_start)),
-            Format::sequence(vec![
-                Format::const_string(format!("{{\"name\":{name},\"arguments\":")),
-                // Properties follow the schema order (no `any_order`), like the
-                // structural-tag builders.
-                Format::json_schema(arguments),
-                Format::const_string("}"),
-            ]),
-            TokenBoundary::new(token(&self.tokens.function_end)),
-        )
-    }
-
-    /// The rest of the reasoning block the prompt opened, through `<ctrl2>`.
-    fn reasoning(&self) -> Format {
-        Format::Tag(TagFormat::new(
-            "",
-            Format::AnyTokens(AnyTokensFormat {
-                exclude_tokens: self.special_tokens_except(&[&self.tokens.reasoning_end]),
-                ..Default::default()
-            }),
-            TokenBoundary::new(token(&self.tokens.reasoning_end)),
-        ))
-    }
-
-    /// The special tokens that free text excludes: all but the channel's
-    /// `boundaries` and the stop tokens.
-    fn special_tokens_except(&self, boundaries: &[&SpecialToken]) -> Vec<TokenValue> {
-        let allowed = [&self.tokens.interaction_end, &self.tokens.eos];
-        self.special_ids
-            .iter()
-            .copied()
-            .filter(|&id| !boundaries.iter().chain(&allowed).any(|token| token.id == id))
-            .map(|id| TokenValue::Id(id.into()))
-            .collect()
-    }
-}
-
-/// A special token by ID.
-fn token(token: &SpecialToken) -> TokenValue {
-    TokenValue::Id(token.id.into())
 }
 
 impl UnifiedParser for ErgoUnifiedParser {
@@ -380,7 +263,7 @@ impl UnifiedParser for ErgoUnifiedParser {
     fn initialize(&mut self, prompt_token_ids: &[u32]) -> Result<()> {
         self.reset_state();
         // Only the thinking generation prompt ends with an open reasoning block.
-        if prompt_token_ids.last() == Some(&self.tokens.reasoning_start.id) {
+        if prompt_token_ids.last() == Some(&token_id(&self.markers.reasoning_start)) {
             self.mode = ErgoMode::Reasoning;
         }
         Ok(())
@@ -396,30 +279,11 @@ impl UnifiedParser for ErgoUnifiedParser {
         ToolStrictLevel::Function
     }
 
-    /// The grammar of the whole output: the rest of the reasoning block the
-    /// prompt opened, if any, then text and calls, or the answer constraint
-    /// when the request asks for no tool grammar.
     fn build_output_grammar(
         &self,
         ctx: &OutputGrammarContext<'_>,
     ) -> output_grammar::Result<Option<BuiltOutputGrammar>> {
-        let visible = match (normalize_tool_choice(ctx)?, ctx.answer) {
-            (Some(normalized), _) => self.calls(normalized, ctx),
-            (None, Some(answer)) => answer.clone(),
-            (None, None) => return Ok(None),
-        };
-        let format = match self.mode {
-            ErgoMode::Reasoning => Format::sequence(vec![self.reasoning(), visible]),
-            ErgoMode::Content => visible,
-            ErgoMode::CallName
-            | ErgoMode::CallArgumentsKey { .. }
-            | ErgoMode::CallArguments { .. }
-            | ErgoMode::CallEnd
-            | ErgoMode::Done => {
-                unreachable!("initialization leaves the parser in reasoning or content")
-            }
-        };
-        Ok(Some(BuiltOutputGrammar::from_token_zero(format)))
+        grammar::build_output_grammar(&self.mode, &self.markers, &self.special_ids, ctx)
     }
 
     fn parse_into(&mut self, delta: DecodedText, output: &mut UnifiedParserOutput) -> Result<()> {
@@ -442,10 +306,7 @@ impl UnifiedParser for ErgoUnifiedParser {
         match self.mode {
             ErgoMode::Reasoning => output.push_reasoning(self.buffer.take()),
             ErgoMode::Content => output.push_text(self.buffer.take().text),
-            ErgoMode::CallName
-            | ErgoMode::CallArgumentsKey { .. }
-            | ErgoMode::CallArguments { .. }
-            | ErgoMode::CallEnd => {
+            ErgoMode::Call(_) => {
                 return Err(UnifiedParserError::IncompleteToolCall { parser: "Ergo" });
             }
             ErgoMode::Done => {}
@@ -464,15 +325,15 @@ fn parse_next_ergo_event(input: &mut ErgoInput<'_>, mode: &mut ErgoMode) -> Moda
     match mode {
         ErgoMode::Reasoning => parse_reasoning_event(input),
         ErgoMode::Content => parse_content_event(input),
-        ErgoMode::CallName => call_text(input, call_name_event),
-        &mut ErgoMode::CallArgumentsKey { tool_index } => {
+        ErgoMode::Call(CallState::Name) => call_text(input, call_name_event),
+        &mut ErgoMode::Call(CallState::ArgumentsKey { tool_index }) => {
             call_text(input, |text| arguments_key_event(text, tool_index))
         }
-        ErgoMode::CallArguments { tool_index, scan } => {
+        ErgoMode::Call(CallState::Arguments { tool_index, scan }) => {
             let tool_index = *tool_index;
             call_text(input, |text| arguments_event(text, tool_index, scan))
         }
-        ErgoMode::CallEnd => call_end_event(input),
+        ErgoMode::Call(CallState::End) => call_end_event(input),
         ErgoMode::Done => rest.value(ErgoEvent::Skip).parse_next(input),
     }
 }
@@ -547,7 +408,7 @@ fn call_text(
 ) -> ModalResult<ErgoEvent> {
     let markers = input.markers();
     let start = input.offset();
-    let (end, cut_off) = match scan_markers(input, &markers.framing, start)? {
+    let (end, cut_off) = match scan_markers(input, &markers.framing(), start)? {
         Scan::Found { at, .. } => (at, true),
         Scan::Pending(at) | Scan::Clear(at) => (at, false),
     };
