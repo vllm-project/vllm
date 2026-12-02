@@ -984,6 +984,21 @@ def test_lazy_recheck_walks_only_the_derived_window_again(
     assert len(decoded) == 2 * _DERIVED_WINDOW
 
 
+def test_lazy_recheck_does_not_force_the_prefix_chain(lazy_scheduler, clock):
+    handle = _ResidentHandle()
+    scheduler, pool = lazy_scheduler(handle, lazy_offload_max_blocks=1)
+    request = _request("r", 2)
+    head, tail = _finish(scheduler, pool, request)
+    _take_empty_blocks(pool)
+    _build(scheduler)
+    assert len(handle.queries[-1]) == 2
+
+    clock.now += umbp_scheduler._LAZY_RECHECK_S
+    _build(scheduler, make_scheduler_output(preempted=["other"]))
+
+    assert handle.queries[-1] == [_key(scheduler, request, 1)]
+
+
 def test_lazy_settled_tail_expires_with_its_prefix(lazy_scheduler, clock, monkeypatch):
     """A settled tail is walked again when its prefix head's confirmation expires."""
     monkeypatch.setattr(umbp_scheduler, "_LAZY_RECHECK_S", 100.0)

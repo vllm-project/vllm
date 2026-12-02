@@ -1331,7 +1331,10 @@ class UMBPStoreConnectorScheduler:
                     and expected_hash not in aliases.get(block_id, ())
                 ):
                     continue
-                add_candidate(prefix_block, key, group_id, block_hash, force)
+                # The recheck forces only the blocks next to be evicted. A
+                # prefix block is forced when it reaches them itself, and is
+                # not at risk while a request uses it.
+                add_candidate(prefix_block, key, group_id, block_hash, False)
 
         logger.debug(
             "UMBP lazy scan target=%d free=%d unhashed=%d walked=%d "
