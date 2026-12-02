@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
+use futures::future::BoxFuture;
 use image::DynamicImage;
 use itertools::izip;
 use llm_multimodal::registry::{ModelRegistryError, RegistryResult};
@@ -21,7 +22,9 @@ use vllm_engine_core_client::protocol::multimodal::{
 };
 
 use crate::error::{Result, bail_multimodal, multimodal};
-use crate::multimodal::{MultimodalModelContext, PreparedItem};
+use crate::multimodal::{MultimodalConfigFiles, MultimodalModelContext, PreparedItem};
+
+use super::{PreparedVisionProcessor, PreparedVisionSpec};
 
 mod resize;
 #[cfg(test)]
@@ -42,8 +45,33 @@ fn video_resize_pool() -> Result<&'static rayon::ThreadPool> {
     .map_err(|error| multimodal!("could not create video resize workers: {error}"))
 }
 
-pub(in crate::multimodal) static SPEC: Spec = Spec;
-pub(in crate::multimodal) struct Spec;
+pub(super) static SPEC: Spec = Spec;
+pub(super) struct Spec;
+
+impl PreparedVisionSpec for Spec {
+    fn resolve_config(
+        &self,
+        context: &mut MultimodalModelContext,
+        files: MultimodalConfigFiles<'_>,
+    ) -> Result<()> {
+        let tokenizer_config =
+            files.config.and_then(|p| p.parent()).map(|p| p.join("tokenizer_config.json"));
+        resolve_media_tokens(
+            &mut context.config,
+            files.processor_config,
+            tokenizer_config.as_deref(),
+            context.tokenizer.0.as_ref(),
+        )
+    }
+
+    fn processor(
+        &self,
+        config: &Value,
+        preprocessor: &llm_multimodal::PreProcessorConfig,
+    ) -> Result<Arc<dyn PreparedVisionProcessor>> {
+        Ok(Arc::new(Processor::new(config, preprocessor)?))
+    }
+}
 
 /// Where the resolved media-token spellings live in the model config the spec reads.
 const MEDIA_TOKENS_KEY: &str = "__vllm_rs_nemotron4_media_tokens";
@@ -61,7 +89,7 @@ const VIDEO_TOKENS: [&str; 2] = ["<nemo:video>", "<video>"];
 /// config.json's `image_token_id`, unnamed break and end tokens keep their old names, and an
 /// video marker uses a dedicated video token when available, else an image-break
 /// sentinel that is replaced before the prompt reaches the engine.
-pub(in crate::multimodal) fn resolve_media_tokens(
+fn resolve_media_tokens(
     config: &mut Value,
     processor_config: Option<&std::path::Path>,
     tokenizer_config: Option<&std::path::Path>,
@@ -267,7 +295,7 @@ fn replacement(modality: Modality, marker: &str, tokens: Vec<TokenId>) -> Prompt
 }
 
 #[derive(Clone)]
-pub(in crate::multimodal) struct Processor {
+struct Processor {
     multiple: usize,
     longest_edge: usize,
     patch: usize,
@@ -310,10 +338,7 @@ impl Pixels {
 }
 
 impl Processor {
-    pub(in crate::multimodal) fn new(
-        config: &Value,
-        preprocessor: &llm_multimodal::PreProcessorConfig,
-    ) -> Result<Self> {
+    fn new(config: &Value, preprocessor: &llm_multimodal::PreProcessorConfig) -> Result<Self> {
         let patch = config
             .pointer("/vision_config/patch_size")
             .and_then(Value::as_u64)
@@ -490,27 +515,20 @@ impl Processor {
         })
     }
 
-    pub(in crate::multimodal) async fn prepare_images(
+    async fn prepare_images(
         &self,
         frames: Vec<Arc<ImageFrame>>,
         mm_hashes: Vec<String>,
         context: &MultimodalModelContext,
         dtype: ModelDtype,
     ) -> Result<(Vec<PromptReplacement>, Vec<PreparedItem>)> {
-        if frames.len() != mm_hashes.len() {
-            bail_multimodal!("Nemotron4 image hash count does not match the image count");
-        }
         let processor = self.clone();
         let processed = tokio::task::spawn_blocking(move || {
             frames
                 .into_iter()
                 .map(|frame| {
                     let pixels = processor.preprocess(frame.image()?, false)?;
-                    Ok((
-                        (pixels.height, pixels.width),
-                        pixels.into_wire(dtype)?,
-                        frame.hash.clone(),
-                    ))
+                    Ok(((pixels.height, pixels.width), pixels.into_wire(dtype)?))
                 })
                 .collect::<Result<Vec<_>>>()
         })
@@ -519,7 +537,7 @@ impl Processor {
         let tokens = ImageTokens::new(&context.metadata())?;
         let mut replacements = Vec::with_capacity(processed.len());
         let mut items = Vec::with_capacity(processed.len());
-        for (((height, width), pixels, _hash), mm_hash) in izip!(processed, mm_hashes) {
+        for (((height, width), pixels), mm_hash) in izip!(processed, mm_hashes) {
             replacements.push(replacement(
                 Modality::Image,
                 &tokens.marker,
@@ -530,7 +548,7 @@ impl Processor {
         Ok((replacements, items))
     }
 
-    pub(in crate::multimodal) async fn prepare_video(
+    async fn prepare_video(
         &self,
         clip: Arc<VideoClip>,
         mm_hash: String,
@@ -699,4 +717,38 @@ fn item(key: &str, value: MmKwargValue, mm_hash: String) -> PreparedItem {
         },
     )]);
     PreparedItem { data, mm_hash }
+}
+
+impl PreparedVisionProcessor for Processor {
+    fn prepare_images<'a>(
+        &'a self,
+        frames: Vec<Arc<ImageFrame>>,
+        hashes: Vec<String>,
+        context: &'a MultimodalModelContext,
+        dtype: ModelDtype,
+    ) -> BoxFuture<'a, Result<(Vec<PromptReplacement>, Vec<PreparedItem>)>> {
+        Box::pin(Processor::prepare_images(
+            self, frames, hashes, context, dtype,
+        ))
+    }
+
+    fn prepare_video<'a>(
+        &'a self,
+        clip: Arc<VideoClip>,
+        hash: String,
+        context: &'a MultimodalModelContext,
+        dtype: ModelDtype,
+    ) -> BoxFuture<'a, Result<(PromptReplacement, PreparedItem)>> {
+        Box::pin(Processor::prepare_video(self, clip, hash, context, dtype))
+    }
+
+    fn validate_video_count(&self, count: usize) -> Result<()> {
+        if count > 1 {
+            return Err(crate::error::Error::MmLimitExceeded {
+                modality: "video".to_owned(),
+                limit: 1,
+            });
+        }
+        Ok(())
+    }
 }

@@ -258,13 +258,13 @@ async fn images_preserve_ragged_shapes_and_checkpoint_resize() {
     std::fs::write(&config,json!({"model_type":"nemotron4","image_token_id":1000,"vision_config":{"patch_size":14},"spatial_merge_size":2}).to_string()).unwrap();
     std::fs::write(
         &processor,
-        json!({"image_processor":{"size":{"longest_edge":56}}}).to_string(),
+        json!({"image_processor":{"size":{"longest_edge":56}}, "image_token":"<vision>", "image_break_token":"<row>", "image_end_token":"<end>"}).to_string(),
     )
     .unwrap();
     let tokenizer = TestTokenizer::new()
-        .with_regular_token("<img>", 1000)
-        .with_regular_token("<image_break>", 1001)
-        .with_regular_token("</img>", 1002)
+        .with_regular_token("<vision>", 1000)
+        .with_regular_token("<row>", 1001)
+        .with_regular_token("<end>", 1002)
         .with_regular_token("<video>", 1003);
     let info = MultimodalModelInfo::from_paths(
         "shortcut".into(),

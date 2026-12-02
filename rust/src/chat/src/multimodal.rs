@@ -54,7 +54,6 @@ mod video;
 
 use self::expand::expand_prompt_token_ids;
 pub use self::input::MultimodalInput;
-use self::models::nemotron_shortcut;
 use self::timing::MM_STAGE_TARGET;
 pub use self::timing::{mm_request_span, mm_timing_layer};
 
@@ -159,10 +158,10 @@ impl MultimodalModelContext {
         preprocessor_config: &PreProcessorConfig,
         modality: Modality,
     ) -> Result<Option<VisionProcessor>> {
-        if nemotron_shortcut::SPEC.matches(&self.metadata()) {
-            return Ok(Some(VisionProcessor::NemotronShortcut(Arc::new(
-                nemotron_shortcut::Processor::new(&self.config, preprocessor_config)?,
-            ))));
+        if let Some(spec) = models::prepared_vision_spec(&self.metadata()) {
+            return Ok(Some(VisionProcessor::Prepared(
+                spec.processor(&self.config, preprocessor_config)?,
+            )));
         }
         match model_spec.vision_processor(&self.config, preprocessor_config, modality) {
             Ok(processor) => Ok(Some(VisionProcessor::Standard(Arc::from(processor)))),
@@ -335,11 +334,11 @@ struct VisionModalitySupport {
     config: PreProcessorConfig,
 }
 
-/// Nemotron Shortcut needs ragged CHW tensors and a list of frame tensors per video.
+/// Dense preprocessing or a model-owned processor that builds ragged wire payloads.
 #[derive(Clone)]
 enum VisionProcessor {
     Standard(Arc<dyn VisionPreProcessor>),
-    NemotronShortcut(Arc<nemotron_shortcut::Processor>),
+    Prepared(Arc<dyn models::PreparedVisionProcessor>),
 }
 
 /// Model-owned audio preprocessor plus the resolved model contract for its output.
@@ -540,7 +539,7 @@ impl MultimodalModelInfo {
         limit_mm_per_prompt: MmLimitPerPrompt,
         mm_processor_kwargs: &HashMap<String, serde_json::Value>,
     ) -> Result<Option<Self>> {
-        let mut config = match files.config {
+        let config = match files.config {
             Some(path) => {
                 let text = fs::read_to_string(path)
                     .map_err(|error| multimodal!("failed to read config.json: {error}"))?;
@@ -573,23 +572,15 @@ impl MultimodalModelInfo {
         let video_preprocessor_config = video_config.unwrap_or_else(|| preprocessor_config.clone());
         let audio_preprocessor_config = audio_config.unwrap_or_else(|| preprocessor_config.clone());
 
-        if config.get("model_type").and_then(Value::as_str) == Some("nemotron4") {
-            let tokenizer_config =
-                files.config.and_then(|p| p.parent()).map(|p| p.join("tokenizer_config.json"));
-            nemotron_shortcut::resolve_media_tokens(
-                &mut config,
-                files.processor_config,
-                tokenizer_config.as_deref(),
-                tokenizer.as_ref(),
-            )?;
-        }
-
-        let context = MultimodalModelContext {
+        let mut context = MultimodalModelContext {
             model_id,
             model_type,
             config,
             tokenizer: TokenizerResolver(tokenizer),
         };
+        if let Some(spec) = models::prepared_vision_spec(&context.metadata()) {
+            spec.resolve_config(&mut context, files)?;
+        }
 
         let Some(model_spec) = context.resolve_model_spec() else {
             // Every limit at 0 is Python's `--language-model-only`.

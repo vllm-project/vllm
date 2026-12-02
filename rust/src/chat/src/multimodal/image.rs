@@ -53,7 +53,7 @@ impl MultimodalModelInfo {
                             .await?;
                         support.spec.build_batch(&self.context, preprocessed, hashes, model_dtype)
                     }
-                    super::VisionProcessor::NemotronShortcut(processor) => {
+                    super::VisionProcessor::Prepared(processor) => {
                         processor.prepare_images(frames, hashes, &self.context, model_dtype).await
                     }
                 }

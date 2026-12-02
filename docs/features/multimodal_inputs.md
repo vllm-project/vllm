@@ -30,6 +30,29 @@ this checkpoint. For Python text-only inference, set
 `limit_mm_per_prompt={"image": 0, "video": 0}` in `LLM`, or pass
 `--limit-mm-per-prompt '{"image": 0, "video": 0}'` to `vllm serve`.
 
+## Nemotron Shortcut with the Rust frontend
+
+Nemotron Shortcut checkpoints with `model_type=nemotron4` support text, image,
+and video chat through the Rust frontend. The Python frontend is the default;
+enable the Rust frontend explicitly:
+
+```bash
+VLLM_USE_RUST_FRONTEND=1 vllm serve /path/to/checkpoint
+```
+
+Build the Rust binary with `./tools/build_rust.sh` when running from source,
+and install FFmpeg and FFprobe on the server for video decoding. The checkpoint's
+processor and tokenizer files must be available alongside its model config.
+
+Send requests to `/v1/chat/completions` using the standard
+[image](#image-inputs_1) and [video](#video-inputs_1) content parts below;
+text-only messages use the same endpoint. Images may have different sizes.
+Video supports the checkpoint's temporal patch size of 1 or 2, samples at most
+16 frames for the model, and pads short clips when temporal grouping requires it.
+Each request can contain **one video**; increasing `--limit-mm-per-prompt` does
+not raise this model limit. No extra setting is needed to select the temporal
+layout: it is read from the checkpoint.
+
 ## Offline Inference
 
 To input multi-modal data, follow this schema in [vllm.inputs.PromptType][]:

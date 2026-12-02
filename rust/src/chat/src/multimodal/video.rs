@@ -23,7 +23,7 @@ use super::{
     MmProcessorCache, MultimodalModelInfo, PreparedItem, PreparedMedia, VisionModalitySupport,
     tensor,
 };
-use crate::error::{Error, Result, bail_multimodal, multimodal};
+use crate::error::{Result, bail_multimodal, multimodal};
 
 /// Forward-kwargs name of the primary video encoder input.
 ///
@@ -55,19 +55,8 @@ impl MultimodalModelInfo {
             .video
             .as_ref()
             .ok_or_else(|| self.unsupported_modality(MmModality::Video))?;
-        if matches!(
-            support.processor,
-            super::VisionProcessor::NemotronShortcut(_)
-        ) {
-            if clips.len() > 1 {
-                return Err(Error::MmLimitExceeded {
-                    modality: "video".to_owned(),
-                    limit: 1,
-                });
-            }
-            if clips.is_empty() || uuids.len() != 1 {
-                bail_multimodal!("Nemotron4 requires one video and one UUID entry");
-            }
+        if let super::VisionProcessor::Prepared(processor) = &support.processor {
+            processor.validate_video_count(clips.len())?;
         }
 
         let sources = super::keyed_sources(clips, uuids, |clip| &clip.hash);
@@ -99,7 +88,7 @@ impl MultimodalModelInfo {
     ) -> Result<(PromptReplacement, PreparedItem)> {
         let processor = match &support.processor {
             super::VisionProcessor::Standard(processor) => processor,
-            super::VisionProcessor::NemotronShortcut(processor) => {
+            super::VisionProcessor::Prepared(processor) => {
                 return processor.prepare_video(clip, mm_hash, &self.context, model_dtype).await;
             }
         };
