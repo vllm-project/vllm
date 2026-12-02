@@ -15,9 +15,9 @@ a custom stat, etc.) pair this entry point with one registered under
 `endpoint_plugins` entry exposes it over HTTP. The two are registered and
 loaded independently where neither implies the other.
 
-Plugins are opt-in. See `load_endpoint_plugins` in `vllm/plugins/__init__.py`
-for the loading/gating rules and `docs/usage/security.md` for the security
-posture of exposing plugin defined routes.
+Out-of-tree plugins are opt-in via `load_endpoint_plugins`. Built-in plugins
+are enabled by default and can be disabled with `--disable-endpoint-plugins`.
+See `docs/usage/security.md` for the security posture of plugin routes.
 
 The CPU only render server (see `build_and_serve_renderer` in
 `vllm/entrypoints/launchers/render`) has no `EngineClient`. A plugin

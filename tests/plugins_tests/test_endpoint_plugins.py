@@ -78,12 +78,12 @@ class _FakeEngineClient:
         return self.rpc_result
 
 
-def _build_args() -> Namespace:
+def _build_args(*cli_args: str) -> Namespace:
     parser = FlexibleArgumentParser()
     subparsers = parser.add_subparsers()
     serve_parser = subparsers.add_parser("serve")
     make_arg_parser(serve_parser)
-    return serve_parser.parse_args([])
+    return serve_parser.parse_args(cli_args)
 
 
 def _fake_loader(factories: dict[str, Any]):
@@ -348,7 +348,10 @@ async def test_render_server_attaches_endpoint_plugins_with_no_engine_client(
     args = _build_args()
     app = build_app(args, ("render",))
 
-    assert len(app.state.endpoint_plugins) == 1
+    assert [plugin.name for plugin in app.state.endpoint_plugins] == [
+        "sagemaker",
+        "dummy_admin_endpoint_plugin",
+    ]
     assert any(
         getattr(route, "path", None) == "/v1/admin/scheduler_config"
         for route in app.routes
@@ -368,13 +371,15 @@ async def test_render_server_attaches_endpoint_plugins_with_no_engine_client(
 @pytest.mark.asyncio
 async def test_endpoint_plugin_end_to_end(monkeypatch: pytest.MonkeyPatch):
     """Phase A (attach) + Phase B (init) wired through `build_app` then
-    exercised with a real HTTP request against the worked example plugin."""
+    exercised against an allowlisted plugin with built-in plugins disabled."""
     monkeypatch.setenv("VLLM_PLUGINS", "dummy_admin_endpoint_plugin")
 
-    args = _build_args()
+    args = _build_args("--disable-endpoint-plugins", "all")
     app = build_app(args, supported_tasks=())
 
-    assert len(app.state.endpoint_plugins) == 1
+    assert [plugin.name for plugin in app.state.endpoint_plugins] == [
+        "dummy_admin_endpoint_plugin",
+    ]
     assert any(
         getattr(route, "path", None) == "/v1/admin/scheduler_config"
         for route in app.routes

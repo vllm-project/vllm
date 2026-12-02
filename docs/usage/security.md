@@ -443,7 +443,7 @@ vLLM supports dynamically loading and unloading LoRA adapters at runtime via the
 
 vLLM supports loading out-of-tree HTTP routes via the `vllm.endpoint_plugins` entry point group (see [Endpoint Plugins](../design/endpoint_plugins.md) for how to write one). An endpoint plugin can register arbitrary FastAPI routes, including routes that reach the engine via `EngineClient.collective_rpc`, so it must be treated as part of the server's trusted code base and not as sandboxed or reviewed input.
 
-**Endpoint plugins are not loaded by default.** Unlike other vLLM plugin groups (`vllm.general_plugins`, `vllm.platform_plugins`, etc.), which load every discovered plugin unless `VLLM_PLUGINS` narrows the set, endpoint plugins load **none** unless `VLLM_PLUGINS` is set and explicitly names them. This mirrors the "off by default in production" posture used for development endpoints gated behind `VLLM_SERVER_DEV_MODE`. Both surfaces are only present when an operator has explicitly opted in.
+**Out-of-tree endpoint plugins require explicit allowlisting.** Set `VLLM_PLUGINS` to the names of the plugins you want to load. The Python frontend enables built-in endpoint plugins by default. Use `--disable-endpoint-plugins` with a built-in plugin name or `all` to disable them.
 
 ### Recommended Security Practices
 
