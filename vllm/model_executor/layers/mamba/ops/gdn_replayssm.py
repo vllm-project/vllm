@@ -95,10 +95,11 @@ def _gdn_replayssm_verify_kernel(
     i_nh, i_v = tl.program_id(0) // NV, tl.program_id(0) % NV
     i_n, i_hv = i_nh // HV, i_nh % HV
     i_h = i_hv // (HV // H)
-    # Dots run in fp16 (the ring dtype for bf16 activations). With fp32 rings
-    # (an fp32 state), the dots that feed the stored rows and the checkpoint
-    # also add the fp16 residuals of both operands (hi*hi + hi*lo + lo*hi),
-    # close to fp32. q only reaches the output and takes one pass.
+    # Dots run in the 16-bit ring dtype (fp16 or bf16, the SSM state dtype).
+    # With fp32 rings (an fp32 state) they run in fp16, and the dots that feed
+    # the stored rows and the checkpoint also add the fp16 residuals of both
+    # operands (hi*hi + hi*lo + lo*hi), close to fp32. q only reaches the
+    # output and takes one pass.
 
     bos = tl.load(cu_seqlens + i_n).to(tl.int64)
     n_tok = tl.load(cu_seqlens + i_n + 1).to(tl.int64) - bos
@@ -313,8 +314,7 @@ def gdn_replayssm_verify(
         dt_bias: `[HV]` decay bias.
         state: `[slots, HV, V, K]` checkpoints (fp32, bf16 or fp16), updated in
             place on a checkpoint flush.
-        d_cache: `[slots, HV, R, V]` solved updates: fp16 for bf16 activations,
-            fp32 for an fp32 state.
+        d_cache: `[slots, HV, R, V]` solved updates in the SSM state dtype.
         k_cache: `[slots, H, R, K]` normalized keys, same dtype as `d_cache`.
         g_cache: `[slots, HV, R]` fp32 cumulative log-decay.
         ring_start: `[slots]` int32 oldest live ring row (read only); may be a
