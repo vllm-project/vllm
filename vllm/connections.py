@@ -42,7 +42,7 @@ class HTTPResponseSizeExceededError(VLLMValidationError):
         super().__init__(
             "Maximum file size exceeded: HTTP response exceeded maximum size "
             f"of {max_bytes} bytes (received at least {received_bytes} bytes)",
-            parameter="audio_filesize_mb",
+            parameter="max_filesize_mb",
             value=received_bytes / MiB_bytes,
         )
 
