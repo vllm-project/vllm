@@ -55,7 +55,7 @@ def vqa_ppl_test(
                     {"type": "text", "text": question},
                 ],
             },
-            {"role": "assistant", "content": answer},
+            {"role": "assistant", "content": [{"type": "text", "text": answer}]},
         ]
 
         prompt = processor.apply_chat_template(conversation, add_generation_prompt=True)
