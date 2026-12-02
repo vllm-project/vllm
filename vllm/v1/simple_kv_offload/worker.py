@@ -180,7 +180,7 @@ class SimpleCPUOffloadWorker:
         )
 
         # Use lowest priority so KV cache I/O yields to compute streams.
-        low_pri, _ = torch.cuda.Stream.priority_range()
+        low_pri = torch.cuda.Stream.priority_range()[0]
         self.load_stream = torch.cuda.Stream(priority=low_pri)
         self.store_stream = torch.cuda.Stream(priority=low_pri)
 
