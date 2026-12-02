@@ -1033,6 +1033,28 @@ def test_scheduler_rejects_circular_buffer_in_hybrid_write():
         )
 
 
+@pytest.mark.usefixtures("restore_moriio_role")
+def test_write_keeps_circular_buffer_block_without_mamba():
+    # DeepSeek-V4.1 shape: attention plus a ring group (its KV compressor).
+    tail = KVCacheGroup.from_layers(
+        {"tail": CircularBufferManager.layer_config(_tail_spec(block_size=8))}
+    )
+    config = SimpleNamespace(kv_cache_groups=[_attn_group(), tail])
+    config.transfer_groups = tuple(config.kv_cache_groups)
+    config.select_transfer_block_ids = lambda blocks: tuple(blocks)
+
+    sched = moriio_connector.MoRIIOConnectorScheduler(
+        _gate_vllm_config(read_mode=False), "engine", config
+    )
+
+    # Both the decode's notify and the prefill's save list come from this
+    # clamp: 20 prompt tokens keep two 16-token attention blocks and drop the
+    # lookahead block, while the ring keeps its single block.
+    assert sched._clamp_to_prompt_blocks(
+        SimpleNamespace(num_prompt_tokens=20), [[10, 11, 12], [42]]
+    ) == [[10, 11], [42]]
+
+
 def test_split_block_groups_rejects_non_hybrid_use():
     sched = _FakeScheduler(_has_mamba=False)
 
