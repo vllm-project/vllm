@@ -1758,3 +1758,142 @@ def test_request_memory_charges_external_weights():
         request_memory(
             _memory_snapshot(total_gib=100, free_gib=10), cache_config, 70 * GiB_bytes
         )
+
+
+def _hybrid_slot_views(num_blocks: int, page: int, slots: int, ratio: int):
+    """Per layer slot: Mamba conv + SSM views over a page prefix, and an
+    attention view over the whole page split into `ratio` kernel blocks."""
+    buf = (torch.arange(slots * num_blocks * page) % 251 + 1).to(torch.uint8)
+    attn, mamba, fulls = [], [], []
+    for s in range(slots):
+        full = buf[s * num_blocks * page : (s + 1) * num_blocks * page]
+        full = full.view(num_blocks, page)
+        mamba += [full[:, :40], full[:, 40:56]]
+        attn.append(full.view(num_blocks * ratio, page // ratio))
+        full[3].zero_()  # the CoW destination is a freshly zeroed block
+        fulls.append(full)
+    return attn, mamba, fulls
+
+
+@pytest.mark.parametrize(
+    "num_tokens,copied_bytes",
+    [
+        (0, 64),  # unbounded: the whole block, through every view
+        (8, 64),  # every position valid
+        (4, 32),  # 4 of 8 positions: 2 of 4 kernel blocks
+        (3, 32),  # a partly valid kernel block is copied whole
+        (1, 16),
+    ],
+)
+def test_copy_kv_cache_blocks_inplace_bounds_attention_cow_to_hit(
+    num_tokens, copied_bytes
+):
+    """A bounded attention copy moves only the hit prefix's kernel blocks,
+    through its group's views only; the rest keeps its alloc-time zeros."""
+    from vllm.v1.worker.utils import KVBlockCopyGroups
+
+    num_blocks, page, slots, ratio = 4, 64, 2, 4
+    attn, mamba, fulls = _hybrid_slot_views(num_blocks, page, slots, ratio)
+    groups = KVBlockCopyGroups(
+        views=[attn, mamba], block_sizes=[8, 8], dcp_sharded=[True, False]
+    )
+    copy = KVCacheBlockCopy(
+        1, 3, group_id=0 if num_tokens else -1, num_tokens=num_tokens
+    )
+    copy_kv_cache_blocks_inplace(attn + mamba, num_blocks, [copy], groups)
+    for full in fulls:
+        assert torch.equal(full[3, :copied_bytes], full[1, :copied_bytes])
+        assert not full[3, copied_bytes:].any()
+
+
+def test_copy_kv_cache_blocks_inplace_mixes_bounded_and_whole_copies():
+    from vllm.v1.worker.utils import KVBlockCopyGroups
+
+    num_blocks, page, slots, ratio = 4, 64, 2, 4
+    attn, mamba, fulls = _hybrid_slot_views(num_blocks, page, slots, ratio)
+    for full in fulls:
+        full[2].zero_()
+    groups = KVBlockCopyGroups(
+        views=[attn, mamba], block_sizes=[8, 8], dcp_sharded=[False, False]
+    )
+    copies = [
+        KVCacheBlockCopy(1, 3, group_id=0, num_tokens=2),
+        # A whole-block copy (e.g. a Mamba state CoW) names no group.
+        KVCacheBlockCopy(0, 2),
+    ]
+    copy_kv_cache_blocks_inplace(mamba + attn, num_blocks, copies, groups)
+    for full in fulls:
+        assert torch.equal(full[3, :16], full[1, :16])
+        assert not full[3, 16:].any()
+        assert torch.equal(full[2], full[0])
+
+
+def test_copy_kv_cache_blocks_inplace_without_groups_copies_whole_pages():
+    num_blocks, page, slots, ratio = 4, 64, 2, 4
+    attn, mamba, fulls = _hybrid_slot_views(num_blocks, page, slots, ratio)
+    copy = KVCacheBlockCopy(1, 3, group_id=0, num_tokens=2)
+    copy_kv_cache_blocks_inplace(mamba + attn, num_blocks, [copy])
+    for full in fulls:
+        assert torch.equal(full[3], full[1])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_copy_kv_cache_blocks_inplace_bounded_copy_on_cuda():
+    """The fused-run kernel path moves the same bytes as the CPU fallback."""
+    from vllm.v1.worker.utils import KVBlockCopyGroups
+
+    num_blocks, page, slots, ratio = 4, 64, 2, 4
+    _, _, cpu_fulls = _hybrid_slot_views(num_blocks, page, slots, ratio)
+    buf = torch.cat([full.flatten() for full in cpu_fulls]).to("cuda")
+    fulls = [
+        buf[s * num_blocks * page : (s + 1) * num_blocks * page].view(num_blocks, page)
+        for s in range(slots)
+    ]
+    attn = [full.view(num_blocks * ratio, page // ratio) for full in fulls]
+    mamba = [v for full in fulls for v in (full[:, :40], full[:, 40:56])]
+    groups = KVBlockCopyGroups(
+        views=[attn, mamba], block_sizes=[8, 8], dcp_sharded=[False, False]
+    )
+    copy = KVCacheBlockCopy(1, 3, group_id=0, num_tokens=4)
+    copy_kv_cache_blocks_inplace(attn + mamba, num_blocks, [copy], groups)
+    torch.accelerator.synchronize()
+    for full in fulls:
+        assert torch.equal(full[3, :32], full[1, :32])
+        assert not full[3, 32:].any()
+
+
+@pytest.mark.parametrize(
+    "cp_size,interleave,block_size,num_tokens,expected",
+    [
+        # Interleave 1: positions alternate ranks.
+        (2, 1, 4, 3, [2, 1]),
+        (2, 1, 4, 8, [4, 4]),
+        # Per-rank block equal to the interleave: a hit fills the first ranks,
+        # part of the next one and none after.
+        (16, 896, 896, 4855, [896] * 5 + [375] + [0] * 10),
+        # Interleave 128 over a 512-token per-rank block, 2 ranks.
+        (2, 128, 512, 300, [172, 128]),
+        (2, 128, 512, 640, [384, 256]),
+    ],
+)
+def test_kv_block_copy_groups_local_tokens_follow_dcp_slot_mapping(
+    cp_size, interleave, block_size, num_tokens, expected
+):
+    from vllm.v1.worker.utils import KVBlockCopyGroups
+
+    got = [
+        KVBlockCopyGroups(
+            views=[[]],
+            block_sizes=[block_size],
+            dcp_sharded=[True],
+            cp_size=cp_size,
+            cp_rank=rank,
+            cp_interleave=interleave,
+        ).local_tokens(0, num_tokens)
+        for rank in range(cp_size)
+    ]
+    assert got == expected
+    # Brute force against the slot mapping's position -> rank rule.
+    for rank in range(cp_size):
+        owned = sum((p // interleave) % cp_size == rank for p in range(num_tokens))
+        assert got[rank] == min(owned, block_size)

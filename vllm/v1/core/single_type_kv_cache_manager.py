@@ -252,7 +252,12 @@ class SingleTypeKVCacheManager(ABC):
         # Partial-hit copy-on-write bookkeeping. Populated only by fine-grained
         # managers (full attention, mamba); harmlessly empty elsewhere.
         self._partial_hit_reqs: dict[str, tuple[int, KVCacheBlock]] = {}
+        # Valid tokens of a local partial hit's shared tail block, so its CoW
+        # copies only the hit prefix (token-addressed managers only).
+        self._partial_hit_tokens: dict[str, int] = {}
         self._pending_cow_copies: list[tuple[KVCacheBlock, KVCacheBlock]] = []
+        # CoW destination block id -> valid tokens to copy (absent: whole).
+        self._cow_num_tokens: dict[int, int] = {}
         # Boundary-state offload hand-off for external KV connectors. A mamba
         # block table is not append-only (interior states are
         # nulled/freed and speculative blocks relocate in place), so a
@@ -451,6 +456,9 @@ class SingleTypeKVCacheManager(ABC):
             # cache_blocks() re-caches the private copy once full.
             block_idx = num_local_computed_tokens // self.block_size
             self._partial_hit_reqs[request_id] = (block_idx, new_computed_blocks[-1])
+            self._partial_hit_tokens[request_id] = (
+                num_local_computed_tokens - block_idx * self.block_size
+            )
             self.num_cached_block[request_id] = block_idx
 
     def allocate_external_computed_blocks(
@@ -530,7 +538,15 @@ class SingleTypeKVCacheManager(ABC):
             # get_num_blocks_to_allocate.
             block_idx, source_block = self._partial_hit_reqs.pop(request_id)
             cow_block = self.block_pool.get_new_blocks(1)[0]
-            self._apply_cow(request_id, block_idx, source_block, cow_block)
+            # Copy only the hit prefix: past it, the source holds another
+            # request's KV (or stale bytes), and the fresh copy stays clean.
+            self._apply_cow(
+                request_id,
+                block_idx,
+                source_block,
+                cow_block,
+                num_tokens=self._partial_hit_tokens.pop(request_id, 0),
+            )
             self.new_block_ids.append(cow_block.block_id)
             cow_blocks.append(cow_block)
 
@@ -582,6 +598,10 @@ class SingleTypeKVCacheManager(ABC):
             if block.block_hash_num_tokens:
                 return block.block_hash_num_tokens
         return 0
+    def take_cow_num_tokens(self, cow_block_id: int) -> int:
+        """Valid leading tokens a drained CoW copies into `cow_block_id`;
+        0 copies the whole block."""
+        return self._cow_num_tokens.pop(cow_block_id, 0)
 
     def take_pending_boundary_state_offloads(
         self,
@@ -613,13 +633,15 @@ class SingleTypeKVCacheManager(ABC):
         block_idx: int,
         source_block: KVCacheBlock,
         cow_block: KVCacheBlock,
+        num_tokens: int = 0,
     ) -> None:
         """Redirect a partial prefix-cache hit to a private CoW block.
 
         Both copy endpoints stay retained until the copy has run on the worker,
         so a same-step free cannot recycle them: `source_block` keeps its
         hit-ref, `cow_block` takes an extra ref beyond the one handed to the
-        request.
+        request. `num_tokens` > 0 limits the copy to the block's first
+        `num_tokens` positions.
         """
         req_blocks = self.req_to_blocks[request_id]
         assert block_idx < len(req_blocks)
@@ -630,6 +652,8 @@ class SingleTypeKVCacheManager(ABC):
         )
         req_blocks[block_idx] = cow_block
         self._pending_cow_copies.append((source_block, cow_block))
+        if num_tokens > 0:
+            self._cow_num_tokens[cow_block.block_id] = num_tokens
         cow_block.ref_cnt += 1
 
     def cache_blocks(
@@ -738,6 +762,7 @@ class SingleTypeKVCacheManager(ABC):
         req_blocks = self.req_to_blocks.pop(request_id, [])
         self.num_cached_block.pop(request_id, None)
         self._partial_hit_reqs.pop(request_id, None)
+        self._partial_hit_tokens.pop(request_id, None)
         return trim_null_head(req_blocks)
 
     def free(self, request_id: str) -> None:
@@ -2557,6 +2582,7 @@ class MambaManager(SingleTypeKVCacheManager):
             req_blocks.extend(new_blocks)
             self._allocated_block_reqs.add(request_id)
             self._partial_hit_reqs.pop(request_id, None)
+            self._partial_hit_tokens.pop(request_id, None)
             returned_blocks.extend(new_blocks)
             return returned_blocks
 
@@ -3055,6 +3081,9 @@ class HiSparseHostManager(FullAttentionManager):
         """Drain host copies for the coordinator to hand to the connector."""
         copies = self._pending_cow_copies
         self._pending_cow_copies = []
+        # Host copies move whole blocks.
+        for _, cow_block in copies:
+            self._cow_num_tokens.pop(cow_block.block_id, None)
         return copies
 
     def get_num_blocks_to_allocate(

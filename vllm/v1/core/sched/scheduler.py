@@ -293,6 +293,27 @@ class Scheduler(SchedulerInterface):
         # KV Connector: requests in process of async KV loading or recving
         self.finished_recving_kv_req_ids: set[str] = set()
         self.failed_recving_kv_req_ids: set[str] = set()
+        # Bounded connector lookup wait (connector_lookup_timeout_s): when each
+        # waiting request's lookup first came back pending, and the requests
+        # already admitted without their external hit (warned once).
+        self.connector_lookup_timeout_s = (
+            self.scheduler_config.connector_lookup_timeout_s
+        )
+        self._connector_lookup_pending_since: dict[str, float] = {}
+        self._connector_lookup_timed_out: set[str] = set()
+
+        # No-progress preemption (no_progress_preempt_s): start of the current
+        # run of steps that scheduled zero tokens with stuck partial prefills.
+        self.no_progress_preempt_s = self.scheduler_config.no_progress_preempt_s
+        self.no_progress_preempt_kv_usage = (
+            self.scheduler_config.no_progress_preempt_kv_usage
+        )
+        self._no_progress_since: float | None = None
+        self.num_no_progress_preemptions = 0
+        # Share of a step's token budget kept for ready KV-holding requests.
+        self.loaded_kv_admission_reserve = (
+            self.scheduler_config.loaded_kv_admission_reserve
+        )
 
         # Grammar compilation failures to finish as per-request errors in
         # update_from_output.
@@ -450,6 +471,13 @@ class Scheduler(SchedulerInterface):
         self.scheduler_reserve_full_isl = (
             self.scheduler_config.scheduler_reserve_full_isl
         )
+        # Prefill KV wedge guards (SchedulerConfig.prefill_admission_invariant
+        # and kv_holding_liveness).
+        self._admit_invariant = self.scheduler_config.prefill_admission_invariant
+        self._kv_liveness = self.scheduler_config.kv_holding_liveness
+        # Liveness releases so far (requests, blocks freed), for logs/tests.
+        self.num_liveness_released_reqs = 0
+        self.num_liveness_released_blocks = 0
         # Cache-aware admission needs a prefix cache to consult, and reorders by
         # position, which only a FCFS queue has.
         self.cache_aware_window = (
@@ -475,6 +503,21 @@ class Scheduler(SchedulerInterface):
             for group in kv_cache_config.kv_cache_groups
             if isinstance(group.manager_config.params, MambaManager.Params)
         ]
+        # The Mamba checkpoint unit is the Mamba groups' block, which the Mamba
+        # manager and the worker use. cache_config.block_size is the smallest
+        # prefix-cacheable group's block (EngineCore), which a smaller group
+        # (e.g. a sliding-window draft group) can drag below the Mamba block.
+        mamba_block_sizes = {
+            group.block_size
+            for group in kv_cache_config.kv_cache_groups
+            if isinstance(group.manager_config.params, MambaManager.Params)
+        }
+        # Mixed Mamba block sizes keep the engine minimum (unchanged behaviour).
+        self.mamba_block_size = (
+            mamba_block_sizes.pop()
+            if len(mamba_block_sizes) == 1
+            else self.cache_config.block_size
+        )
         self.mamba_has_prefill_checkpoint_blocks = bool(mamba_params) and all(
             p.num_prefill_checkpoint_blocks > 0 for p in mamba_params
         )
@@ -624,7 +667,7 @@ class Scheduler(SchedulerInterface):
         if start >= prefill_end:
             return num_new_tokens
 
-        block_size = self.cache_config.block_size
+        block_size = self.mamba_block_size
         ckpt_block_size = (
             self.hash_block_size if self.mamba_partial_cache_hit else self.block_size
         )
@@ -818,6 +861,10 @@ class Scheduler(SchedulerInterface):
             num_running + num_waiting
         )
 
+        # Budget the running prompt chunks leave for KV-holding waiting
+        # requests that are ready to admit (e.g. finished P/D KV loads).
+        loaded_kv_reserve = self._loaded_kv_admission_reserve(token_budget)
+
         # First, schedule the RUNNING requests.
         req_index = 0
         while req_index < len(self.running) and token_budget > 0:
@@ -860,6 +907,16 @@ class Scheduler(SchedulerInterface):
             num_new_tokens = min(
                 num_new_tokens, token_budget, input_budget - draft_slots
             )
+            if (
+                loaded_kv_reserve > 0
+                and request.num_computed_tokens < request.num_prompt_tokens
+            ):
+                # A prompt chunk (e.g. a recompute) must not take the budget of
+                # requests whose KV is already loaded: starved, their remote
+                # leases expire and they fall back to recompute too.
+                num_new_tokens = min(
+                    num_new_tokens, max(0, token_budget - loaded_kv_reserve)
+                )
 
             # Make sure the input position does not exceed the max model len.
             # This is necessary when using spec decoding.
@@ -1144,6 +1201,9 @@ class Scheduler(SchedulerInterface):
             )
             # Cleared once self.async_kv_waiting's head can't start a load.
             take_async_kv = True
+            # First KV-holding request of this pass that could not allocate
+            # (kv_holding_liveness: skipped, not a reason to end the pass).
+            kv_blocked_head: Request | None = None
             while True:
                 # Paused streaming sessions (WAITING_FOR_STREAMING_REQ) are not
                 # in `running` but still hold a model-runner request slot.
@@ -1170,6 +1230,13 @@ class Scheduler(SchedulerInterface):
                 if not request_queue or (
                     not loads_only and input_budget <= draft_slots
                 ):
+                    break
+                if (
+                    kv_blocked_head is not None
+                    and request_queue is not self.kv_holding_waiting
+                ):
+                    # A KV-holding request is short of blocks: requests that
+                    # hold none must not take blocks ahead of it.
                     break
 
                 request = request_queue.peek_request()
@@ -1240,11 +1307,17 @@ class Scheduler(SchedulerInterface):
                                 request, ext_tokens is None
                             )
                         if ext_tokens is None:
-                            # The request cannot be scheduled because
-                            # the KVConnector couldn't determine
-                            # the number of matched tokens.
-                            skip_request(request_queue)
-                            continue
+                            if not self._connector_lookup_expired(request_id):
+                                # The request cannot be scheduled because
+                                # the KVConnector couldn't determine
+                                # the number of matched tokens.
+                                skip_request(request_queue)
+                                continue
+                            # Bounded wait: admit without the external hit.
+                            ext_tokens, load_kv_async = 0, False
+                        elif self.connector_lookup_timeout_s is not None:
+                            self._connector_lookup_pending_since.pop(request_id, None)
+                            self._connector_lookup_timed_out.discard(request_id)
 
                         if self.prefix_replay_tokens and not (
                             ext_tokens and self._load_restores_replay_window(request)
@@ -1565,16 +1638,25 @@ class Scheduler(SchedulerInterface):
                     )
 
                 reserved_blocks = 0
-                if load_kv_async:
+                full_sequence_must_fit = self.scheduler_reserve_full_isl
+                # Admission invariant: a fresh admission (it holds no blocks
+                # yet), async or not, must leave room for its own full sequence
+                # beside every in-flight prefill's remainder.
+                fresh_admission = (
+                    self._admit_invariant and request.num_computed_tokens == 0
+                )
+                if load_kv_async or fresh_admission:
                     # An async load holds its blocks for the whole transfer with
                     # no forward progress and isn't preemptible here. Admit it
                     # only if it fits in (free - other in-flight reservations)
                     # plus its own spec decode step blocks, to avoid deadlock and
                     # predictable preemptions.
                     reserved_blocks = (
-                        self._inflight_prefill_reserved_blocks()
+                        self._inflight_prefill_reserved_blocks(exclude=request)
                         + self._spec_decode_step_blocks
                     )
+                    if fresh_admission:
+                        full_sequence_must_fit = True
 
                 # Replayed tokens are already counted in the adopted hit; a
                 # chunk that ends inside the replayed range needs no new slots.
@@ -1593,9 +1675,10 @@ class Scheduler(SchedulerInterface):
                         else ()
                     ),
                     num_encoder_tokens=num_encoder_tokens,
-                    full_sequence_must_fit=self.scheduler_reserve_full_isl,
+                    full_sequence_must_fit=full_sequence_must_fit,
                     reserved_blocks=reserved_blocks,
                     has_scheduled_reqs=bool(self.running),
+                    reserve_full_sequence=fresh_admission,
                 )
 
                 if new_blocks is None:
@@ -1606,6 +1689,15 @@ class Scheduler(SchedulerInterface):
                     if request.has_encoder_inputs and not self.is_encoder_decoder:
                         self.encoder_cache_manager.free(request)
                     stopped_on_kv = True
+                    if self._kv_liveness and self._holds_kv_blocks(request):
+                        # A KV-holding request short of blocks must not end the
+                        # pass: the requests behind it may fit (they hold their
+                        # reservations), and every remote load behind it must
+                        # still be checked for completion.
+                        if kv_blocked_head is None:
+                            kv_blocked_head = request
+                        skip_request(request_queue)
+                        continue
                     break
 
                 # KVTransfer: the connector uses this info to determine
@@ -1760,6 +1852,14 @@ class Scheduler(SchedulerInterface):
                         evictions,
                     )
 
+            liveness_released: list[Request] = []
+            if kv_blocked_head is not None and not self.running:
+                # Nothing runs and a KV-holding request cannot allocate: only
+                # a release frees blocks (waiting requests are not preempted).
+                liveness_released = self._release_loaded_for_liveness(
+                    kv_blocked_head, step_skipped_kv_holding
+                )
+
             # re-queue requests skipped in this pass ahead of older skipped items.
             if step_skipped_kv_holding:
                 self.kv_holding_waiting.prepend_requests(step_skipped_kv_holding)
@@ -1767,6 +1867,10 @@ class Scheduler(SchedulerInterface):
                 self.kv_holding_waiting.add_request(request)
             if step_skipped_waiting:
                 self.waiting.prepend_requests(step_skipped_waiting)
+            if liveness_released:
+                # Oldest first at the head of the waiting queue.
+                liveness_released.sort(key=lambda r: r.arrival_time, reverse=True)
+                self.waiting.prepend_requests(liveness_released)
             if step_skipped_async_kv:
                 self.async_kv_waiting.prepend_requests(step_skipped_async_kv)
 
@@ -1791,6 +1895,15 @@ class Scheduler(SchedulerInterface):
         # Check if the scheduling constraints are satisfied.
         total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
         assert total_num_scheduled_tokens <= self.max_num_scheduled_tokens
+        if (
+            self.no_progress_preempt_s is not None
+            and self._pause_state != PauseState.PAUSED_ALL
+        ):
+            # A paused engine schedules nothing on purpose.
+            if total_num_scheduled_tokens == 0:
+                self._no_progress_preempt(scheduled_timestamp, preempted_reqs)
+            else:
+                self._no_progress_since = None
 
         assert token_budget >= 0
         assert input_budget >= 0
@@ -1981,6 +2094,58 @@ class Scheduler(SchedulerInterface):
         if not self.needs_kv_cache_zeroing:
             return None
         return new_block_ids_to_zero or None
+
+    def _no_progress_preempt(
+        self, timestamp: float, preempted_reqs: list[Request]
+    ) -> None:
+        """Preempt the newest partial prefill after `no_progress_preempt_s`
+        of steps that scheduled zero tokens with the KV cache nearly full.
+
+        Every running prompt chunk can resolve to zero tokens without an
+        allocation failure (e.g. a chunk clamped to a block boundary that the
+        pool cannot extend), so the allocation-failure preemption never fires
+        and the engine would schedule nothing for good. The victim recomputes;
+        its blocks return to the pool. At most one preemption per interval.
+        """
+        assert self.no_progress_preempt_s is not None
+        stuck = [
+            r
+            for r in self.running
+            if r.status == RequestStatus.RUNNING
+            and 0 < r.num_computed_tokens < r.num_prompt_tokens
+            and r.num_output_placeholders == 0
+        ]
+        usage = self.kv_cache_manager.usage
+        if not stuck or usage < self.no_progress_preempt_kv_usage:
+            self._no_progress_since = None
+            return
+        since = self._no_progress_since
+        if since is None:
+            self._no_progress_since = timestamp
+            return
+        if timestamp - since < self.no_progress_preempt_s:
+            return
+        victim = stuck[-1]
+        num_computed = victim.num_computed_tokens
+        self.running.remove(victim)
+        self._preempt_request(
+            victim, timestamp, drop_stale_output=self.requires_kv_delivery
+        )
+        preempted_reqs.append(victim)
+        self.num_no_progress_preemptions += 1
+        logger.warning(
+            "No scheduling progress for %.1f s (%d partial prefills running, KV "
+            "cache usage %.3f): preempted request %s (%d of %d prompt tokens "
+            "computed; %d no-progress preemptions in total).",
+            timestamp - since,
+            len(stuck),
+            usage,
+            victim.request_id,
+            num_computed,
+            victim.num_prompt_tokens,
+            self.num_no_progress_preemptions,
+        )
+        self._no_progress_since = timestamp
 
     def _preempt_request(
         self, request: Request, timestamp: float, drop_stale_output: bool = False
@@ -3082,6 +3247,60 @@ class Scheduler(SchedulerInterface):
             )
         )
 
+    def _connector_lookup_expired(self, request_id: str) -> bool:
+        """Whether a pending KV connector lookup for `request_id` has waited
+        longer than `connector_lookup_timeout_s`. Starts the wait clock on the
+        first pending lookup; never expires when the bound is unset."""
+        timeout_s = self.connector_lookup_timeout_s
+        if timeout_s is None:
+            return False
+        now = time.monotonic()
+        waited = now - self._connector_lookup_pending_since.setdefault(request_id, now)
+        if waited < timeout_s:
+            return False
+        if request_id not in self._connector_lookup_timed_out:
+            # Keep the mark: until the lookup resolves, later admission
+            # attempts fall back at once and do not warn again.
+            self._connector_lookup_timed_out.add(request_id)
+            logger.warning(
+                "KV connector lookup for request %s pending for %.1f s; "
+                "computing it without the external hit.",
+                request_id,
+                waited,
+            )
+        return True
+
+    def _loaded_kv_admission_reserve(self, token_budget: int) -> int:
+        """Tokens that KV-holding waiting requests ready to admit need this
+        step (their KV is loaded or held, so usually one token each), up to the
+        free running slots and `loaded_kv_admission_reserve` of `token_budget`.
+
+        The waiting loop drains these requests first, but only with the budget
+        the running requests leave; running prompt chunks alone can take all of
+        it, step after step, so the loaded requests would wait until their
+        remote KV leases expire.
+        """
+        max_reserve = int(token_budget * self.loaded_kv_admission_reserve)
+        if max_reserve <= 0 or not self.kv_holding_waiting:
+            return 0
+        free_slots = (
+            self.max_num_active_reqs
+            - len(self.running)
+            - self.num_waiting_for_streaming_input
+        )
+        reserve = 0
+        for request in self.kv_holding_waiting:
+            if free_slots <= 0:
+                break
+            if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
+                if request.request_id not in self.finished_recving_kv_req_ids:
+                    continue
+            elif self._is_blocked_waiting_status(request.status):
+                continue
+            reserve += max(1, request.num_tokens - request.num_computed_tokens)
+            free_slots -= 1
+        return min(reserve, max_reserve)
+
     @staticmethod
     def _is_blocked_waiting_status(status: RequestStatus) -> bool:
         return status in (
@@ -3539,6 +3758,8 @@ class Scheduler(SchedulerInterface):
         self._inflight_prefills.discard(request)
         self._unreserve_parked(request)
         self._set_kv_fetch_stage(request, None)
+        self._connector_lookup_pending_since.pop(request.request_id, None)
+        self._connector_lookup_timed_out.discard(request.request_id)
         connector_delay_free_blocks, kv_xfer_params = self._connector_finished(request)
 
         # EC Connector: mirror the KV hook. The contract requires firing
@@ -3763,7 +3984,13 @@ class Scheduler(SchedulerInterface):
             )
             return True
 
-        if self.connector.reset_cache() is False:
+        reset_ok = self.connector.reset_cache()
+        # A connector reset may drop kept lookups (even when the reset itself
+        # fails): restart the bounded lookup wait of every waiting request
+        # from its next, fresh lookup.
+        self._connector_lookup_pending_since.clear()
+        self._connector_lookup_timed_out.clear()
+        if reset_ok is False:
             return False
 
         if self.collect_stats:
@@ -3976,11 +4203,92 @@ class Scheduler(SchedulerInterface):
                 kv_fetch_stages[request] = stage
                 self._kv_fetch_counts[stage] += 1
 
-    def _inflight_prefill_reserved_blocks(self) -> int:
-        """Num blocks in-flight prefills still need to finish (their reservation)."""
-        return self._parked_reserved_blocks + sum(
-            self._request_remaining_blocks(req) for req in self._inflight_prefills
+    def _inflight_prefill_reserved_blocks(self, exclude: Request | None = None) -> int:
+        """Num blocks in-flight prefills other than `exclude` still need to
+        finish (their reservation). A request being admitted must not reserve
+        blocks against itself."""
+        reserved = self._parked_reserved_blocks + sum(
+            self._request_remaining_blocks(req)
+            for req in self._inflight_prefills
+            if req is not exclude
         )
+        if exclude is not None:
+            reserved -= self._parked_reservations.get(exclude, 0)
+        return reserved
+
+    def _release_loaded_for_liveness(
+        self, head: Request, skipped_kv_holding: deque[Request]
+    ) -> list[Request]:
+        """Liveness backstop (`kv_holding_liveness`). Nothing runs and `head`
+        (KV-holding) cannot allocate: give the newest loaded waiting requests'
+        blocks back until `head`'s whole remainder fits. Their loaded KV was
+        cached when the load finished, so a later admission re-hits it (bitwise
+        the same KV). Requests still loading are never released (a late
+        transfer may write their blocks). Returns the released requests, removed
+        from both queues.
+        """
+        pool = self.kv_cache_manager.block_pool
+        # The modelled need can undercount (hybrid / slot groups): the head's
+        # failed allocation is the ground truth, so at least one request is
+        # released per stalled step even when the count says it should fit.
+        need = self._request_remaining_blocks(head) + self._spec_decode_step_blocks
+        free = pool.get_num_free_blocks()
+        candidates = [
+            r
+            for r in itertools.chain(skipped_kv_holding, self.kv_holding_waiting)
+            if r is not head
+            and r.status in (RequestStatus.WAITING, RequestStatus.PREEMPTED)
+            and r.num_computed_tokens > 0
+            and r.num_in_flight_tokens == 0
+        ]
+        candidates.sort(key=lambda r: r.arrival_time, reverse=True)
+        skipped_ids = {id(r) for r in skipped_kv_holding}
+        released: list[Request] = []
+        free_before = free
+        for r in candidates:
+            if released and free >= need:
+                break
+            if id(r) not in skipped_ids:
+                # Leave the queue before its counts change.
+                self.kv_holding_waiting.remove_request(r)
+            self._release_loaded_request(r)
+            released.append(r)
+            free = pool.get_num_free_blocks()
+        if not released:
+            return released
+        ids = {id(r) for r in released}
+        kept = [r for r in skipped_kv_holding if id(r) not in ids]
+        skipped_kv_holding.clear()
+        skipped_kv_holding.extend(kept)
+        self.num_liveness_released_reqs += len(released)
+        self.num_liveness_released_blocks += free - free_before
+        logger.warning(
+            "Released %d loaded waiting requests (%d blocks) so %s can run "
+            "(need %d, free %d -> %d, running 0).",
+            len(released),
+            free - free_before,
+            head.request_id,
+            need,
+            free_before,
+            free,
+        )
+        return released
+
+    def _release_loaded_request(self, request: Request) -> None:
+        """Free a loaded (not running) waiting request's blocks; it re-enters
+        as a fresh request (like a preemption, which only running requests get).
+        """
+        if self.aux_output_connector is not None:
+            self.aux_output_connector.request_finished(request)
+        self._free_request_blocks(request)
+        self.encoder_cache_manager.free(request)
+        self._pending_encoder_input_ids.pop(request.request_id, None)
+        self._inflight_prefills.discard(request)
+        self._unreserve_parked(request)
+        self.deferred_waiting.discard(request)
+        self._set_kv_fetch_stage(request, None)
+        request.num_computed_tokens = 0
+        request.replay_start = 0
 
     def _reserve_parked(self, request: Request) -> None:
         """Cache a parked async KV load's reservation. Set when parked and refreshed
@@ -4102,6 +4410,10 @@ class Scheduler(SchedulerInterface):
                 return False
             # Promote request to waiting or preempted.
             self._update_waiting_for_remote_kv(request)
+            # Refresh the reservation to what the request still needs. A failed
+            # load that freed its blocks still needs its full sequence, so later
+            # async loads must not be admitted into those blocks; its own retry
+            # is not held back by it (_inflight_prefill_reserved_blocks(exclude=)).
             self._reserve_parked(request)
             if request.num_preemptions:
                 request.status = RequestStatus.PREEMPTED

@@ -630,6 +630,9 @@ def extend_kv_cache(
             for cache in runner.kv_caches_by_layer.values()
             if cache.device == runner.device
         ]
+        runner.kv_block_copy_groups = runner._build_kv_block_copy_groups(
+            runner.kv_caches_by_layer
+        )
     runner.kv_connector = get_kv_connector(
         runner.vllm_config,
         runner.kv_cache_config,

@@ -1025,6 +1025,7 @@ def test_extensible_extend_keeps_layers_sharing_host_resident_kv_bound(
         speculator=None,
         device=torch.device("cpu"),
         output_copy_stream=None,
+        _build_kv_block_copy_groups=lambda kv_caches: None,
         kv_caches_by_layer={
             "host": host,
             "host_reader": host,

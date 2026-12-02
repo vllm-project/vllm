@@ -724,6 +724,14 @@ class EngineArgs:
     )
 
     watermark: float = SchedulerConfig.watermark
+    connector_lookup_timeout_s: float | None = (
+        SchedulerConfig.connector_lookup_timeout_s
+    )
+    no_progress_preempt_s: float | None = SchedulerConfig.no_progress_preempt_s
+    no_progress_preempt_kv_usage: float = SchedulerConfig.no_progress_preempt_kv_usage
+    prefill_admission_invariant: bool = SchedulerConfig.prefill_admission_invariant
+    kv_holding_liveness: bool = SchedulerConfig.kv_holding_liveness
+    loaded_kv_admission_reserve: float = SchedulerConfig.loaded_kv_admission_reserve
 
     disable_hybrid_kv_cache_manager: bool | None = (
         SchedulerConfig.disable_hybrid_kv_cache_manager
@@ -1882,6 +1890,28 @@ class EngineArgs:
             **scheduler_kwargs["cache_aware_admission_threshold"],
         )
         scheduler_group.add_argument(
+            "--connector-lookup-timeout-s",
+            **scheduler_kwargs["connector_lookup_timeout_s"],
+        )
+        scheduler_group.add_argument(
+            "--no-progress-preempt-s", **scheduler_kwargs["no_progress_preempt_s"]
+        )
+        scheduler_group.add_argument(
+            "--no-progress-preempt-kv-usage",
+            **scheduler_kwargs["no_progress_preempt_kv_usage"],
+        )
+        scheduler_group.add_argument(
+            "--prefill-admission-invariant",
+            **scheduler_kwargs["prefill_admission_invariant"],
+        )
+        scheduler_group.add_argument(
+            "--kv-holding-liveness", **scheduler_kwargs["kv_holding_liveness"]
+        )
+        scheduler_group.add_argument(
+            "--loaded-kv-admission-reserve",
+            **scheduler_kwargs["loaded_kv_admission_reserve"],
+        )
+        scheduler_group.add_argument(
             "--disable-hybrid-kv-cache-manager",
             **scheduler_kwargs["disable_hybrid_kv_cache_manager"],
         )
@@ -2782,6 +2812,12 @@ class EngineArgs:
             prefill_hold_max_wait=self.prefill_hold_max_wait,
             cache_aware_admission_window=self.cache_aware_admission_window,
             cache_aware_admission_threshold=self.cache_aware_admission_threshold,
+            connector_lookup_timeout_s=self.connector_lookup_timeout_s,
+            no_progress_preempt_s=self.no_progress_preempt_s,
+            no_progress_preempt_kv_usage=self.no_progress_preempt_kv_usage,
+            prefill_admission_invariant=self.prefill_admission_invariant,
+            kv_holding_liveness=self.kv_holding_liveness,
+            loaded_kv_admission_reserve=self.loaded_kv_admission_reserve,
             disable_hybrid_kv_cache_manager=self.disable_hybrid_kv_cache_manager,
             async_scheduling=self.async_scheduling,
             async_scheduling_depth=self.async_scheduling_depth,

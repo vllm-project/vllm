@@ -297,6 +297,55 @@ class SchedulerConfig:
     no benefit. It also means the per-request cache probe is skipped entirely
     while the cache is roomy. Set to 0.0 to reorder on every step."""
 
+    connector_lookup_timeout_s: float | None = Field(default=None, gt=0.0)
+    """Bound, in seconds, on how long a waiting request waits for its KV
+    connector lookup (`get_num_new_matched_tokens` returning `None`). After
+    this long the request is admitted without the external hit and computes
+    its prompt locally, so a stalled lookup (e.g. an unreachable store) cannot
+    hold it in the waiting queue forever. A connector cache reset restarts the
+    wait. `None` (default) waits for the lookup indefinitely."""
+
+    no_progress_preempt_s: float | None = Field(default=None, gt=0.0)
+    """Liveness guard for steps that schedule no tokens. When steps keep
+    scheduling zero tokens for this many seconds while partially prefilled
+    prompts are running and KV cache usage is at least
+    `no_progress_preempt_kv_usage`, the newest partial prefill is preempted
+    (its blocks return to the pool), at most once per interval. Without it,
+    every running prompt chunk can resolve to zero tokens without an
+    allocation failure, so ordinary preemption never fires and the engine
+    schedules nothing for good. `None` (default) disables the guard."""
+
+    no_progress_preempt_kv_usage: float = Field(default=0.85, ge=0.0, le=1.0)
+    """KV cache usage at or above which `no_progress_preempt_s` may preempt.
+    Ignored when `no_progress_preempt_s` is `None`."""
+
+    prefill_admission_invariant: bool = False
+    """Admit a fresh request (one that holds no KV blocks yet, async KV load
+    or not) only if its full sequence fits in the free blocks beside the
+    remaining blocks of every in-flight prefill. Admitted prefills can then
+    always finish, so a block undercount (e.g. hybrid or slot-packed groups)
+    cannot wedge the pool with half-done prefills. False (default) checks
+    only the first chunk (or the full sequence without the in-flight
+    reservations, with `scheduler_reserve_full_isl`)."""
+
+    kv_holding_liveness: bool = False
+    """A waiting request that already holds KV blocks (a finished KV load)
+    and cannot allocate its next chunk is skipped instead of ending the
+    scheduling pass, so loaded requests behind it run and every remote load
+    behind it is still checked for completion; fresh requests are not
+    admitted ahead of it. When nothing is running, the newest loaded waiting
+    requests give their blocks back to the prefix cache (they re-enter as
+    fresh requests and re-hit their cached KV) until it fits. False (default)
+    ends the pass at the first such request."""
+
+    loaded_kv_admission_reserve: float = Field(default=0.0, ge=0.0, le=1.0)
+    """Largest fraction of a step's token budget that running prompt chunks
+    leave for waiting requests which already hold their KV (e.g. a finished
+    P/D KV load) and are ready to be admitted. Such requests are admitted
+    only with the budget the running requests leave; running prompt chunks
+    can take all of it step after step, so a loaded request may wait until
+    its remote KV lease expires. 0.0 (default) reserves nothing."""
+
     async_scheduling: bool | None = None
     """If set to False, disable async scheduling. Async scheduling helps to
     avoid gaps in GPU utilization, leading to better latency and throughput.
@@ -392,6 +441,12 @@ class SchedulerConfig:
             "enable_prefill_hold",
             "prefill_hold_ttft_weight",
             "prefill_hold_max_wait",
+            "connector_lookup_timeout_s",
+            "no_progress_preempt_s",
+            "no_progress_preempt_kv_usage",
+            "prefill_admission_invariant",
+            "kv_holding_liveness",
+            "loaded_kv_admission_reserve",
             "async_scheduling",
             "stream_interval",
         }

@@ -414,13 +414,27 @@ class KVCacheManager:
         computed, per_group_hits = coordinator.find_longest_cache_hit_per_group(
             request.block_hashes, max_cache_hit_length, request.num_tokens
         )
-        if any(hit > per_group_hits[fa_group_id] for hit in per_group_hits):
+        num_local = per_group_hits[fa_group_id]
+        if any(hit > num_local for hit in per_group_hits):
             # A lagging group hit deeper than full attention means its
             # full-attention blocks were evicted; use the reconciled boundary
             # that every group agrees on.
             return *self.get_computed_blocks(request, max_cache_hit_length), False
+        if any(
+            hit < num_local
+            and group.prefix_cacheable
+            and not issubclass(group.manager_cls, MambaManager)
+            for hit, group in zip(
+                per_group_hits, self.kv_cache_config.kv_cache_groups, strict=True
+            )
+        ):
+            # Only the Mamba state may lag the full-attention hit: the
+            # connector transfers it unconditionally. Any other group short of
+            # it (e.g. a sliding-window draft group that caches window tails
+            # only at state boundaries) holds no KV for the gap, so its blocks
+            # cannot back that hit; use the reconciled boundary.
+            return *self.get_computed_blocks(request, max_cache_hit_length), False
 
-        num_local = per_group_hits[fa_group_id]
         blocks = self.create_kv_cache_blocks(computed)
         # Per-group lookups do not detect an uncached shared prefix (boundary 0).
         return blocks, num_local, 0, min(per_group_hits) < num_local
@@ -438,6 +452,7 @@ class KVCacheManager:
         full_sequence_must_fit: bool = False,
         reserved_blocks: int = 0,
         has_scheduled_reqs: bool = True,
+        reserve_full_sequence: bool = False,
         skip_zeroing_group_ids: tuple[int, ...] = (),
     ) -> KVCacheBlocks | None:
         """Add slots for a request with new tokens to append.
@@ -471,6 +486,10 @@ class KVCacheManager:
                 blocks an already in-flight (prefilling) sequence is relying on.
             has_scheduled_reqs: Whether any requests are already scheduled to run
                 this step, controls whether watermark is applied.
+            reserve_full_sequence: With `full_sequence_must_fit`, the full
+                sequence must fit within (free blocks - reserved_blocks) too
+                (the admission invariant); otherwise the reservations constrain
+                only this allocation.
             skip_zeroing_group_ids: Groups whose external-token blocks will be
                 written by an async load and must not be zeroed concurrently.
 
@@ -601,6 +620,11 @@ class KVCacheManager:
             full_sequence_shortfall = (
                 required_blocks - self.block_pool.get_num_free_blocks()
             )
+            if reserve_full_sequence:
+                # Admission invariant: the full sequence must fit beside every
+                # other in-flight sequence's reservation, so admitted prefills
+                # can always finish.
+                full_sequence_shortfall += reserved_blocks
             if full_sequence_shortfall > 0 and self.reclaim_blocks is None:
                 return None
 
@@ -930,18 +954,26 @@ class KVCacheManager:
     def take_kv_cache_block_copies(
         self,
     ) -> tuple[list[KVCacheBlockCopy], list[KVCacheBlock]]:
-        """Drain pending copies and return their retained endpoints."""
-        pending_copies: list[tuple[KVCacheBlock, KVCacheBlock]] = []
+        """Drain pending copies and return their retained endpoints.
+
+        A copy-on-write of a partial prefix hit is bounded to the hit prefix
+        and names its owning group (see `KVCacheBlockCopy`); other copies move
+        whole blocks.
+        """
+        copies: list[KVCacheBlockCopy] = []
+        retained_blocks: list[KVCacheBlock] = []
         for mgr in self.coordinator.single_type_managers:
-            pending_copies.extend(mgr.take_pending_cow_copies())
-        copies = [
-            KVCacheBlockCopy(
-                src_block_id=source_block.block_id,
-                dst_block_id=cow_block.block_id,
-            )
-            for source_block, cow_block in pending_copies
-        ]
-        retained_blocks = [block for pair in pending_copies for block in pair]
+            for source_block, cow_block in mgr.take_pending_cow_copies():
+                num_tokens = mgr.take_cow_num_tokens(cow_block.block_id)
+                copies.append(
+                    KVCacheBlockCopy(
+                        src_block_id=source_block.block_id,
+                        dst_block_id=cow_block.block_id,
+                        group_id=mgr.kv_cache_group_id if num_tokens > 0 else -1,
+                        num_tokens=num_tokens,
+                    )
+                )
+                retained_blocks += (source_block, cow_block)
         return copies, retained_blocks
 
     def get_state_checkpoint_tokens(self, num_tokens: int) -> int:

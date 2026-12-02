@@ -1017,70 +1017,189 @@ def _copy_runs_kernel(runs_ptr, num_runs, WORD: tl.constexpr, BLOCK: tl.constexp
     tl.store(dst + offsets, tl.load(src + offsets, mask=mask), mask=mask)
 
 
+@dataclass(frozen=True)
+class KVBlockCopyGroups:
+    """Per-KV-cache-group views and token geometry for bounded block copies.
+
+    `views[g]` holds the device views of group `g`'s layers, and
+    `block_sizes[g]` the tokens one rank holds per scheduler block.
+    `dcp_sharded[g]` says whether DCP interleaves the group's token positions
+    across ranks (`cp_size` ranks, `cp_interleave` tokens per chunk).
+    """
+
+    views: Sequence[Sequence[torch.Tensor]]
+    block_sizes: Sequence[int]
+    dcp_sharded: Sequence[bool]
+    cp_size: int = 1
+    cp_rank: int = 0
+    cp_interleave: int = 1
+
+    def local_tokens(self, group: int, num_tokens: int) -> int:
+        """This rank's valid slots in a block of `group` whose first
+        `num_tokens` positions (scheduler units, all DCP ranks) are valid."""
+        block_size = self.block_sizes[group]
+        if num_tokens <= 0:
+            return block_size
+        if self.cp_size == 1 or not self.dcp_sharded[group]:
+            return min(num_tokens, block_size)
+        interleave = self.cp_interleave
+        if block_size % interleave:
+            return block_size  # unexpected geometry: copy the whole block
+        # Same mapping as the slot mapping: offset o of the block lives on rank
+        # (o // interleave) % cp_size, which holds whole interleave chunks.
+        rounds, rem = divmod(num_tokens, interleave * self.cp_size)
+        partial = min(max(rem - self.cp_rank * interleave, 0), interleave)
+        return min(rounds * interleave + partial, block_size)
+
+
+def _view_key(cache: torch.Tensor) -> tuple[Any, ...]:
+    # Layers sharing KV (cross-layer sharing) alias the same view; copy it
+    # once. Hybrid models overlay layers of different kinds on one tensor,
+    # so views at the same address can differ in geometry (a Mamba state
+    # view spans only the leading bytes of a block that an attention view
+    # spans in full); each geometry must be copied, so the key covers the
+    # view's shape and strides and not just its address.
+    return (
+        cache.device,
+        cache.data_ptr(),
+        tuple(cache.shape),
+        tuple(cache.stride()),
+        cache.element_size(),
+    )
+
+
+def _kernel_blocks_per_block(cache: torch.Tensor, num_blocks: int) -> int:
+    kernel_blocks_per_block, remainder = divmod(cache.shape[0], num_blocks)
+    assert remainder == 0, (
+        f"{cache.shape[0]} kernel blocks not divisible by "
+        f"{num_blocks} scheduler blocks"
+    )
+    return kernel_blocks_per_block
+
+
+def _bounded_copy_views(
+    groups: KVBlockCopyGroups,
+    num_blocks: int,
+    copies: Sequence[KVCacheBlockCopy],
+) -> list[tuple[torch.Tensor, np.ndarray]]:
+    """(view, `[2, n]` source and destination block ids) pairs that copy each
+    bounded copy through its owning group's views only.
+
+    A view splits a scheduler block into `ratio` kernel blocks. A copy moves
+    the leading kernel blocks that hold any of this rank's valid positions;
+    later kernel blocks keep the destination's alloc-time contents.
+    """
+    by_group: dict[int, list[KVCacheBlockCopy]] = defaultdict(list)
+    for copy in copies:
+        by_group[copy.group_id].append(copy)
+    pairs: list[tuple[torch.Tensor, np.ndarray]] = []
+    for group, group_copies in by_group.items():
+        block_size = groups.block_sizes[group]
+        local = [groups.local_tokens(group, c.num_tokens) for c in group_copies]
+        seen: set[tuple[Any, ...]] = set()
+        for cache in groups.views[group]:
+            key = _view_key(cache)
+            if key in seen:
+                continue
+            seen.add(key)
+            ratio = _kernel_blocks_per_block(cache, num_blocks)
+            by_prefix: dict[int, list[tuple[int, int]]] = defaultdict(list)
+            for copy, num_local in zip(group_copies, local):
+                if block_size % ratio:
+                    # Kernel blocks do not split the block evenly.
+                    prefix = ratio
+                else:
+                    prefix = min(cdiv(num_local * ratio, block_size), ratio)
+                if prefix > 0:
+                    by_prefix[prefix].append((copy.src_block_id, copy.dst_block_id))
+            # Fold virtual block splitting into the shape so that dim 0 counts
+            # scheduler blocks; unflatten of dim 0 is always a view.
+            blocks = cache.unflatten(0, (num_blocks, ratio))
+            for prefix, block_pairs in by_prefix.items():
+                pairs.append(
+                    (blocks[:, :prefix], np.array(block_pairs, dtype=np.int64).T)
+                )
+    return pairs
+
+
 def copy_kv_cache_blocks_inplace(
     kv_caches: Iterable[torch.Tensor],
     num_blocks: int,
     kv_cache_block_copies: Sequence[KVCacheBlockCopy],
+    groups: KVBlockCopyGroups | None = None,
 ) -> None:
+    """Apply block copies (prefix-hit copy-on-write, host block copies).
+
+    With `groups`, a copy bounded to its valid prefix (`num_tokens` > 0)
+    moves only its owning group's views and only the kernel blocks holding
+    that prefix (see `KVCacheBlockCopy`). Every other copy moves the block's
+    whole page through every view of `kv_caches`.
+    """
     if not kv_cache_block_copies:
         return
 
-    indices_np = np.array(kv_cache_block_copies, dtype=np.int64)
-    block_views: list[torch.Tensor] = []
-    seen: set[tuple[Any, ...]] = set()
-    copied_storages: set[tuple[torch.device, int]] = set()
-    for cache in kv_caches:
-        # Layers sharing KV (cross-layer sharing) alias the same view; copy it
-        # once. Hybrid models overlay layers of different kinds on one tensor,
-        # so views at the same address can differ in geometry (a Mamba state
-        # view spans only the leading bytes of a block that an attention view
-        # spans in full); each geometry must be copied, so the key covers the
-        # view's shape and strides and not just its address.
-        key = (
-            cache.device,
-            cache.data_ptr(),
-            tuple(cache.shape),
-            tuple(cache.stride()),
-            cache.element_size(),
-        )
-        if key in seen:
-            continue
-        seen.add(key)
-
-        kernel_blocks_per_block, remainder = divmod(cache.shape[0], num_blocks)
-        assert remainder == 0, (
-            f"{cache.shape[0]} kernel blocks not divisible by "
-            f"{num_blocks} scheduler blocks"
-        )
-        storage = cache.untyped_storage()
-        storage_key = (cache.device, storage.data_ptr())
-        scheduler_block_stride = (
-            cache.stride(0) * cache.element_size() * kernel_blocks_per_block
-        )
-        if storage.nbytes() == num_blocks * scheduler_block_stride:
-            if storage_key in copied_storages:
-                continue
-            copied_storages.add(storage_key)
-            blocks = torch.empty(0, dtype=torch.uint8, device=cache.device)
-            blocks.set_(storage)
-            blocks = blocks.view(num_blocks, -1)
+    whole: list[KVCacheBlockCopy] = []
+    bounded: list[KVCacheBlockCopy] = []
+    for copy in kv_cache_block_copies:
+        copy = KVCacheBlockCopy(*copy)
+        if (
+            groups is not None
+            and copy.num_tokens > 0
+            and 0 <= copy.group_id < len(groups.views)
+            and groups.views[copy.group_id]
+        ):
+            bounded.append(copy)
         else:
-            # Fold virtual block splitting into the shape so that dim 0 counts
-            # scheduler blocks; unflatten of dim 0 is always a view.
-            blocks = cache.unflatten(0, (num_blocks, kernel_blocks_per_block))
-        block_views.append(blocks)
+            whole.append(copy)
 
-    if not block_views:
+    # (view whose dim 0 counts scheduler blocks, `[2, n]` block ids) pairs.
+    copy_views: list[tuple[torch.Tensor, np.ndarray]] = []
+    if bounded:
+        assert groups is not None
+        copy_views += _bounded_copy_views(groups, num_blocks, bounded)
+    if whole:
+        whole_ids = np.array([c[:2] for c in whole], dtype=np.int64).T
+        seen: set[tuple[Any, ...]] = set()
+        copied_storages: set[tuple[torch.device, int]] = set()
+        for cache in kv_caches:
+            key = _view_key(cache)
+            if key in seen:
+                continue
+            seen.add(key)
+
+            kernel_blocks_per_block = _kernel_blocks_per_block(cache, num_blocks)
+            storage = cache.untyped_storage()
+            storage_key = (cache.device, storage.data_ptr())
+            scheduler_block_stride = (
+                cache.stride(0) * cache.element_size() * kernel_blocks_per_block
+            )
+            if storage.nbytes() == num_blocks * scheduler_block_stride:
+                if storage_key in copied_storages:
+                    continue
+                copied_storages.add(storage_key)
+                blocks = torch.empty(0, dtype=torch.uint8, device=cache.device)
+                blocks.set_(storage)
+                blocks = blocks.view(num_blocks, -1)
+            else:
+                # Fold virtual block splitting into the shape so that dim 0
+                # counts scheduler blocks; unflatten of dim 0 is always a view.
+                blocks = cache.unflatten(0, (num_blocks, kernel_blocks_per_block))
+            copy_views.append((blocks, whole_ids))
+
+    if not copy_views:
         return
-    device = block_views[0].device
-    block_ids = indices_np.T
+    device = copy_views[0][0].device
     # Copy GPU blocks directly in one kernel: gathering the sources into a
     # temporary can take GiBs. The kernel copies runs concurrently, which is
     # safe because copy-on-write destinations are freshly allocated blocks.
     if device.type == "cuda":
-        assert not np.intersect1d(*block_ids).size, "Chained block copies"
+        all_ids = np.array(
+            [c[:2] for c in kv_cache_block_copies], dtype=np.int64
+        ).T
+        assert not np.intersect1d(*all_ids).size, "Chained block copies"
         runs = np.concatenate(
-            [_block_copy_runs(blocks, block_ids) for blocks in block_views], axis=1
+            [_block_copy_runs(blocks, block_ids) for blocks, block_ids in copy_views],
+            axis=1,
         )
         # Copy in the widest word that divides every address and size.
         bits = int(np.bitwise_or.reduce(runs, axis=None))
@@ -1095,8 +1214,10 @@ def copy_kv_cache_blocks_inplace(
         )
         return
 
-    src, dst = async_tensor_h2d(indices_np, device=device).unbind(dim=1)
-    for blocks in block_views:
+    for blocks, block_ids in copy_views:
+        src, dst = async_tensor_h2d(
+            np.ascontiguousarray(block_ids), device=blocks.device
+        )
         blocks[dst] = blocks[src]
 
 

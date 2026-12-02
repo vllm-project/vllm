@@ -149,11 +149,16 @@ def _split(
     num_prefill_checkpoint_blocks: int = 0,
     max_num_scheduled_tokens: int = 16384,
     num_hash_lookahead_tokens: int = 0,
+    cache_block_size: int | None = None,
 ) -> int:
     """Call the real `Scheduler._mamba_block_aligned_split` on a stub self."""
     stub = SimpleNamespace(
         block_size=MAMBA_BLOCK_SIZE,
-        cache_config=SimpleNamespace(block_size=MAMBA_BLOCK_SIZE),
+        # EngineCore sets cache_config.block_size to the smallest prefix-cacheable
+        # group block, which a smaller (e.g. sliding-window draft) group drags
+        # below the Mamba block; the split must not read it.
+        cache_config=SimpleNamespace(block_size=cache_block_size or MAMBA_BLOCK_SIZE),
+        mamba_block_size=MAMBA_BLOCK_SIZE,
         num_hash_lookahead_tokens=num_hash_lookahead_tokens,
         max_num_scheduled_tokens=max_num_scheduled_tokens,
         scheduler_config=SimpleNamespace(long_prefill_token_threshold=0),
@@ -1006,3 +1011,28 @@ def test_mamba_prefill_split_declarative_matrix(
                 < blk.block_hash_num_tokens
                 <= (slot + 1) * spec.block_size
             )
+@pytest.mark.parametrize("computed", [0, 900, 1600, 2000])
+@pytest.mark.parametrize("num_new", [700, 1700, 2000, 4000])
+@pytest.mark.parametrize("ckpt_blocks", [0, 1])
+def test_split_ignores_a_smaller_engine_block_size(
+    computed: int, num_new: int, ckpt_blocks: int
+) -> None:
+    """A group with blocks smaller than the Mamba block makes EngineCore's
+    cache_config.block_size smaller than the Mamba block. Chunk splits,
+    including resumes mid-block, must still follow the Mamba block: the same
+    split as with the Mamba-sized setting."""
+    splits = []
+    for cache_block_size in (None, ATTN_BLOCK_SIZE):
+        (request,) = create_requests(
+            1, num_tokens=8 * MAMBA_BLOCK_SIZE + 3, block_size=ATTN_BLOCK_SIZE
+        )
+        request.num_computed_tokens = computed
+        splits.append(
+            _split(
+                request,
+                num_new,
+                num_prefill_checkpoint_blocks=ckpt_blocks,
+                cache_block_size=cache_block_size,
+            )
+        )
+    assert splits[1] == splits[0]

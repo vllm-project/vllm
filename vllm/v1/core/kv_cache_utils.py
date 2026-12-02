@@ -241,8 +241,22 @@ def trim_null_head(blocks: _BlockSeq) -> _BlockSeq:
 
 
 class KVCacheBlockCopy(NamedTuple):
+    """Copy one KV cache block's contents into another before the forward.
+
+    By default (`num_tokens` 0) the whole block is copied, through every view
+    of the block's page. A copy with `num_tokens` > 0 is bounded to the
+    block's leading `num_tokens` positions (scheduler units, all DCP ranks
+    together) that hold valid KV, and `group_id` names the KV cache group
+    that owns the block: the worker then copies only that group's views, so
+    other groups' views overlaid on the same page cannot widen the copy, and
+    the rest of the destination keeps its alloc-time contents instead of the
+    source's later KV. A worker without per-group views copies whole blocks.
+    """
+
     src_block_id: int
     dst_block_id: int
+    group_id: int = -1
+    num_tokens: int = 0
 
 
 class FreeKVCacheBlockQueue:

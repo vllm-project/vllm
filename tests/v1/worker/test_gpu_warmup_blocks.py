@@ -903,3 +903,65 @@ def test_kernel_warmup_wraps_block_ids_in_pools_too_small_for_a_request(
     assert len(device_ids) > 3 and set(device_ids) == {1, 2, 3}
     assert len(host_ids) > 2 and set(host_ids) == {1, 2}
     assert cache.commits == [4]
+class _ZeroRecorder:
+    def __init__(self) -> None:
+        self.zeroed: set[int] = set()
+
+    def zero_block_ids(self, block_ids: list[int]) -> None:
+        self.zeroed.update(block_ids)
+
+    def warmup(self, num_kv_blocks: int) -> None:
+        pass
+
+
+class _BlockIdRecorder(_StepRecorder):
+    """Also collects every block id the warmup steps hand to the model."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.block_ids: set[int] = set()
+
+    def execute_model(self, scheduler_output) -> None:
+        for new_req in scheduler_output.scheduled_new_reqs:
+            for ids in new_req.block_ids:
+                self.block_ids.update(ids)
+        for new_block_ids in scheduler_output.scheduled_cached_reqs.new_block_ids:
+            for ids in new_block_ids or ():
+                self.block_ids.update(ids)
+        super().execute_model(scheduler_output)
+
+
+@pytest.mark.parametrize("entry_point", ["kernels", "mixed", "context"])
+def test_warmup_rezeroes_every_block_it_wrote(entry_point):
+    """Warmup fills blocks behind the scheduler's back, so it must zero them all.
+
+    A block reallocated for an async KV load skips alloc-time zeroing, and the
+    pages the load does not write would keep the dummy KV or Mamba states.
+    """
+    recorder = _BlockIdRecorder()
+    runner = _make_runner([_attention_group(), _mamba_group(False)], NUM_SPEC_STEPS)
+    runner.kv_block_zeroer = _ZeroRecorder()
+    if entry_point == "mixed":
+        assert run_mixed_prefill_decode_warmup(
+            runner,
+            worker_execute_model=recorder.execute_model,
+            worker_sample_tokens=recorder.sample_tokens,
+            num_tokens=128,
+        )
+    elif entry_point == "context":
+        runner = _make_runner([_attention_group()], NUM_SPEC_STEPS)
+        runner.kv_block_zeroer = _ZeroRecorder()
+        assert run_context_prefill_warmup(
+            runner,
+            recorder.execute_model,
+            recorder.sample_tokens,
+            num_context_tokens=MAX_MODEL_LEN,
+        )
+    else:
+        warmup_kernels(runner, recorder.execute_model, recorder.sample_tokens)
+    assert len(recorder.block_ids) > 1
+    written = recorder.block_ids - {0}
+    assert written <= runner.kv_block_zeroer.zeroed
+    if entry_point == "kernels":
+        # The null block too.
+        assert 0 in runner.kv_block_zeroer.zeroed

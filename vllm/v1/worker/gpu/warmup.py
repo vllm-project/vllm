@@ -184,6 +184,12 @@ class _WarmupBlockIds:
         num_blocks = 1 + num_reqs * self._blocks_per_pool(block_counts)[0]
         ensure_kv_cache_blocks(self._model_runner, min(num_blocks, self._capacities[0]))
 
+    def num_used_device_blocks(self) -> int:
+        """Device-pool block IDs handed out so far, plus the null block: IDs
+        0 .. n - 1 cover every device block warmup wrote."""
+        num_usable = self._capacities[0] - 1
+        return 1 + min(self._num_allocated[0], max(num_usable, 0))
+
     def alloc(self, block_counts: Sequence[int]) -> tuple[list[int], ...]:
         block_ids = []
         for pool_id, num_blocks in zip(self._pool_ids, block_counts):
@@ -229,6 +235,20 @@ def _pack_prefill_lens(num_tokens: int, num_prompts: int, max_len: int) -> list[
         1 + min(max_len - 1, max(num_extra - i * (max_len - 1), 0))
         for i in range(num_prompts)
     ]
+def _zero_warmup_blocks(model_runner: GPUModelRunner, blocks: _WarmupBlockIds) -> None:
+    """Re-zero every device block a warmup wrote, the null block included.
+
+    Warmup steps bypass the scheduler, so the blocks they fill are never
+    recorded for zeroing. Normal allocations zero them on reuse, but a block
+    an async KV load fills skips that zeroing, and the pages the load does not
+    write would keep the dummy KV and Mamba states (e.g. BF16 bytes that read
+    as FP8 NaN in attention). Only the device pool (pool 0) is zeroed: the
+    zeroer addresses device layers only.
+    """
+    if model_runner.kv_block_zeroer is not None:
+        model_runner.kv_block_zeroer.zero_block_ids(
+            list(range(blocks.num_used_device_blocks()))
+        )
 
 
 def run_mixed_prefill_decode_warmup(
@@ -458,6 +478,7 @@ def run_mixed_prefill_decode_warmup(
             _run_step(worker_execute_model, None, cleanup_output)
     finally:
         model_runner.kv_connector.set_disabled(False)
+    _zero_warmup_blocks(model_runner, blocks)
     return True
 
 
@@ -526,6 +547,7 @@ def run_context_prefill_warmup(
         _run_step(worker_execute_model, None, cleanup_output)
     finally:
         model_runner.kv_connector.set_disabled(False)
+    _zero_warmup_blocks(model_runner, blocks)
     return True
 
 
@@ -875,6 +897,6 @@ def _warmup_kernels(
         # Reset state for drafters that learn across requests.
         model_runner.speculator.reset_state()
     model_runner.kv_connector.set_disabled(False)
-    if model_runner.kv_block_zeroer is not None:
-        model_runner.kv_block_zeroer.zero_block_ids([0])
+    # Block 0 (the null block) included.
+    _zero_warmup_blocks(model_runner, blocks)
     torch.accelerator.synchronize()

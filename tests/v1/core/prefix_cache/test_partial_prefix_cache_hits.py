@@ -82,6 +82,65 @@ def test_capable_connector_uses_divergent_partial_hit_lookup():
     manager.get_computed_blocks.assert_not_called()
 
 
+def _connector_lookup(per_group_hits, draft_prefix_cacheable=True):
+    """Run KVCacheManager.get_computed_blocks_for_connector on stub groups
+    (full attention, Mamba, sliding-window draft) with these per-group hits."""
+    from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
+    from vllm.v1.core.kv_cache_manager import KVCacheManager
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+
+    groups = [
+        SimpleNamespace(prefix_cacheable=True, manager_cls=FullAttentionManager),
+        SimpleNamespace(prefix_cacheable=True, manager_cls=MambaManager),
+        SimpleNamespace(
+            prefix_cacheable=draft_prefix_cacheable, manager_cls=SlidingWindowManager
+        ),
+    ]
+    coordinator = MagicMock(spec=HybridKVCacheCoordinator)
+    coordinator.full_attention_group_id = 0
+    per_group_blocks = (MagicMock(), MagicMock(), MagicMock())
+    coordinator.find_longest_cache_hit_per_group.return_value = (
+        per_group_blocks,
+        per_group_hits,
+    )
+    reconciled = (MagicMock(), 4, 0)
+    manager = MagicMock()
+    manager.coordinator = coordinator
+    manager.kv_cache_config = SimpleNamespace(
+        has_mamba_layers=True, kv_cache_groups=groups
+    )
+    manager.prefix_cache_lookup_enabled.return_value = True
+    manager.get_computed_blocks.return_value = reconciled
+    request = MagicMock()
+    request.get_max_cache_hit_length.return_value = 64
+    result = KVCacheManager.get_computed_blocks_for_connector(manager, request)
+    return result, reconciled, manager
+
+
+def test_connector_lookup_reconciles_a_lagging_non_mamba_group():
+    # A sliding-window draft group can cache window tails only at state
+    # boundaries, so its hit (10) can stop short of full attention (16). Its
+    # block list cannot back the full-attention hit: reconcile instead of
+    # reporting 16 (which made truncate_computed_blocks overrun the draft list).
+    result, reconciled, manager = _connector_lookup((16, 8, 10))
+    assert result == (*reconciled, False)
+    manager.get_computed_blocks.assert_called_once()
+
+
+def test_connector_lookup_lets_only_mamba_lag():
+    result, _, manager = _connector_lookup((16, 8, 16))
+    assert result[1:] == (16, 0, True)
+    manager.get_computed_blocks.assert_not_called()
+
+
+def test_connector_lookup_ignores_non_prefix_cacheable_groups():
+    # A group that opts out of prefix caching reports no hit; it does not
+    # force the reconciled lookup.
+    result, _, manager = _connector_lookup((16, 16, 0), draft_prefix_cacheable=False)
+    assert result[1:3] == (16, 0)
+    manager.get_computed_blocks.assert_not_called()
+
+
 def drain_boundary_state_offloads(manager):
     """Drain exact boundary-state block ids offered to a connector."""
     return manager.take_boundary_state_offloads()
@@ -191,6 +250,7 @@ def test_dcp_fine_hit_retention_uses_hash_alignment(
     scheduler = SimpleNamespace(
         block_size=block_size * dcp_world_size,
         cache_config=SimpleNamespace(block_size=block_size),
+        mamba_block_size=block_size,
         hash_block_size=hash_block_size,
         max_num_scheduled_tokens=8192,
         scheduler_config=SimpleNamespace(long_prefill_token_threshold=0),
@@ -257,6 +317,7 @@ def test_mamba_align_split_partial_tail_schedule(dcp_world_size: int):
     mock = SimpleNamespace(
         block_size=scheduler_block_size,
         cache_config=SimpleNamespace(block_size=block_size),
+        mamba_block_size=block_size,
         max_num_scheduled_tokens=8192,
         scheduler_config=SimpleNamespace(long_prefill_token_threshold=0),
         num_hash_lookahead_tokens=0,
@@ -307,6 +368,7 @@ def test_mamba_align_split_when_block_exceeds_scheduling_budget():
     mock = SimpleNamespace(
         block_size=block_size,
         cache_config=SimpleNamespace(block_size=block_size),
+        mamba_block_size=block_size,
         max_num_scheduled_tokens=token_budget,
         scheduler_config=SimpleNamespace(long_prefill_token_threshold=0),
         num_hash_lookahead_tokens=0,
@@ -346,6 +408,7 @@ def test_mamba_align_split_when_block_exceeds_long_prefill_threshold():
     mock = SimpleNamespace(
         block_size=block_size,
         cache_config=SimpleNamespace(block_size=block_size),
+        mamba_block_size=block_size,
         max_num_scheduled_tokens=token_budget,
         scheduler_config=SimpleNamespace(
             long_prefill_token_threshold=long_prefill_threshold
@@ -654,6 +717,7 @@ def _mamba_split(request, num_new_tokens, num_local_computed_tokens):
     scheduler = SimpleNamespace(
         block_size=64,
         cache_config=SimpleNamespace(block_size=64),
+        mamba_block_size=64,
         hash_block_size=16,
         max_num_scheduled_tokens=8192,
         scheduler_config=SimpleNamespace(long_prefill_token_threshold=0),
@@ -979,6 +1043,7 @@ def test_mid_block_resume_running_past_block_end_does_not_cache_it(case):
     scheduler = SimpleNamespace(
         block_size=mamba_block_size,
         cache_config=SimpleNamespace(block_size=mamba_block_size),
+        mamba_block_size=mamba_block_size,
         hash_block_size=hash_block_size,
         max_num_scheduled_tokens=8192,
         scheduler_config=SimpleNamespace(long_prefill_token_threshold=0),
@@ -1736,10 +1801,14 @@ def test_hybrid_full_attention_partial_hash_hit_uses_cow():
     assert get_group_id(partial_full_block[0].block_hash) == 0
     assert partial_full_block[0].block_hash_num_tokens == 6
     copies, retained = manager.take_kv_cache_block_copies()
+    # The copy is bounded to the 2 hit tokens of the shared tail block and
+    # names its owning (full-attention) group.
     assert (
         KVCacheBlockCopy(
             src_block_id=partial_full_block[0].block_id,
             dst_block_id=full_new_block_ids[0],
+            group_id=0,
+            num_tokens=6 - block_size,
         )
         in copies
     )
@@ -2062,6 +2131,7 @@ def test_mamba_align_split_stops_at_hash_ready_boundary():
     hash_block_size = 128
     mock = SimpleNamespace(
         cache_config=SimpleNamespace(block_size=block_size),
+        mamba_block_size=block_size,
         max_num_scheduled_tokens=8192,
         scheduler_config=SimpleNamespace(long_prefill_token_threshold=0),
         num_hash_lookahead_tokens=1,
@@ -2503,7 +2573,17 @@ def test_hybrid_partial_hash_hit_uses_cow_under_dcp(dcp_world_size: int):
     full_new_block_id = new_blocks.get_block_ids()[0][0]
     mamba_new_block_id = new_blocks.get_block_ids()[1][0]
     copies, retained = manager.take_kv_cache_block_copies()
-    assert KVCacheBlockCopy(partial_full_block[0].block_id, full_new_block_id) in copies
+    # The token-addressed full-attention group copies only the hit's valid
+    # tokens of its shared tail block; the Mamba state is copied whole.
+    assert (
+        KVCacheBlockCopy(
+            partial_full_block[0].block_id,
+            full_new_block_id,
+            group_id=0,
+            num_tokens=num_computed % full_block_size,
+        )
+        in copies
+    )
     assert (
         KVCacheBlockCopy(partial_mamba_block[0].block_id, mamba_new_block_id) in copies
     )
@@ -2550,7 +2630,16 @@ def test_dcp_partial_hit_resumes_on_replicated_mamba_snapshot(
     assert new_blocks is not None
     full_new_block_id = new_blocks.get_block_ids()[0][0]
     copies, retained = manager.take_kv_cache_block_copies()
-    assert KVCacheBlockCopy(partial_full_block.block_id, full_new_block_id) in copies
+    # Bounded copy of the hit's valid tokens in the shared full-attention tail.
+    assert (
+        KVCacheBlockCopy(
+            partial_full_block.block_id,
+            full_new_block_id,
+            group_id=0,
+            num_tokens=num_computed % (block_size * dcp_world_size),
+        )
+        in copies
+    )
     assert all(
         copy.src_block_id != computed_blocks.blocks[1][-1].block_id for copy in copies
     )
