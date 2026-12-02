@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import weakref
 from collections.abc import Callable, Iterable, Sequence
-from itertools import chain
 from typing import Any
 
 from vllm.distributed.kv_events import (
@@ -32,7 +31,6 @@ from vllm.v1.core.kv_cache_utils import (
     resolve_block_hashes,
     to_event_extra_keys,
 )
-from vllm.v1.kv_cache_interface import KVCacheGroup
 from vllm.v1.request import Request
 
 logger = init_logger(__name__)
@@ -52,12 +50,12 @@ class BlockHashToBlockMap:
     if there is already an identical block in the cache. This is because
     we want to make sure the allocated block IDs won't change so that
     block tables are append-only.
-    NOTE #2: Entries hold block indices, not blocks: the cyclic GC does not track
-    a dict of only bytes and ints, so cached blocks add nothing to each collection.
+    NOTE #2: Entries hold block ids, not blocks: the cyclic GC does not track a
+    dict of only bytes and ints, so cached blocks add nothing to each collection.
     """
 
-    def __init__(self, get_block: Callable[[int], KVCacheBlock]):
-        self._get_block = get_block
+    def __init__(self, blocks: list[KVCacheBlock]):
+        self._blocks = blocks
         # Block id of one block per key.
         # Also untracked explicitly: Python 3.14+ no longer untracks dicts of
         # atomic values by itself.
@@ -69,7 +67,7 @@ class BlockHashToBlockMap:
     def get_one_block(self, key: BlockHashWithGroupId) -> KVCacheBlock | None:
         """Gets any block with the given block hash key."""
         block_id = self._cache.get(key)
-        return None if block_id is None else self._get_block(block_id)
+        return None if block_id is None else self._blocks[block_id]
 
     def contain(self, key: BlockHashWithGroupId, block_id: int) -> bool:
         """Checks whether the key maps to the given block ID."""
@@ -80,9 +78,9 @@ class BlockHashToBlockMap:
 
     def insert(self, key: BlockHashWithGroupId, block: KVCacheBlock) -> None:
         """Inserts the KVCacheBlock to the cache"""
-        block_id = self._cache.setdefault(key, block.index)
-        if block_id != block.index:
-            self._dup_ids.setdefault(key, {block_id: None})[block.index] = None
+        block_id = self._cache.setdefault(key, block.block_id)
+        if block_id != block.block_id:
+            self._dup_ids.setdefault(key, {block_id: None})[block.block_id] = None
 
     def pop(self, key: BlockHashWithGroupId, block_id: int) -> KVCacheBlock | None:
         """Pops block_id from the blocks cached under key, if it is there."""
@@ -97,7 +95,7 @@ class BlockHashToBlockMap:
             self._cache[key] = next(iter(dup_ids))
             if len(dup_ids) == 1:
                 del self._dup_ids[key]
-        return self._get_block(block_id)
+        return self._blocks[block_id]
 
     def __len__(self) -> int:
         return len(self._cache)
@@ -107,20 +105,94 @@ class BlockHashToBlockMap:
         self._dup_ids.clear()
 
 
+class SlabPool:
+    """Equal slabs of KV cache memory. A block pool takes slabs whole and cuts
+    them into its own number of blocks.
+
+    A slab is free once none of its blocks is referenced, and keeps its cached
+    blocks until it is taken again.
+    """
+
+    def __init__(self, num_slabs: int):
+        self.slabs = [KVCacheBlock(idx) for idx in range(num_slabs)]
+        # Number of referenced blocks and of cached blocks in each slab.
+        self.ref_counts = [0] * num_slabs
+        self.cached_counts = [0] * num_slabs
+        # The free slabs in eviction order.
+        self.free_slab_queue = FreeKVCacheBlockQueue(self.slabs)
+        # Slab 0 is never taken: every pool's block 0 is the null block.
+        self.free_slab_queue.popleft()
+        self.block_pools: dict[int, BlockPool] = {}
+        self.kv_event_queue: list[KVCacheEvent] = []
+
+    def take(self, num_slabs: int, refs_per_slab: int) -> list[KVCacheBlock]:
+        """Take free slabs, each with `refs_per_slab` of its blocks referenced."""
+        slabs = self.free_slab_queue.popleft_n(num_slabs)
+        # Whichever pool held a slab last, none of its blocks stay cached.
+        for pool in self.block_pools.values():
+            pool._drop_blocks(slabs)
+        ref_counts = self.ref_counts
+        for slab in slabs:
+            assert ref_counts[slab.block_id] == 0
+            ref_counts[slab.block_id] = refs_per_slab
+        return slabs
+
+    def hold(self, slab_id: int) -> None:
+        """Reference one more block of a slab, which is free no longer."""
+        if self.ref_counts[slab_id] == 0:
+            self.free_slab_queue.remove(self.slabs[slab_id])
+        self.ref_counts[slab_id] += 1
+
+    def release(
+        self,
+        slab_ids: Iterable[int],
+        evict_first: bool = False,
+        evict_last: bool = False,
+    ) -> None:
+        """Unreference one block of each slab. A slab left with none is free:
+        taken before the other free slabs (LIFO, for GPU locality), or after
+        them (LRU) if it has cached blocks, unless told which."""
+        first: list[KVCacheBlock] = []
+        last: list[KVCacheBlock] = []
+        ref_counts, cached_counts = self.ref_counts, self.cached_counts
+        for slab_id in slab_ids:
+            ref_counts[slab_id] -= 1
+            if ref_counts[slab_id] == 0:
+                if evict_last or (cached_counts[slab_id] and not evict_first):
+                    last.append(self.slabs[slab_id])
+                else:
+                    first.append(self.slabs[slab_id])
+        self.free_slab_queue.prepend_n(first)
+        self.free_slab_queue.append_n(last)
+
+    def get_block_pool(self, blocks_per_slab: int) -> "BlockPool":
+        """The pool of the KV cache groups that hold `blocks_per_slab` blocks
+        per slab."""
+        if blocks_per_slab not in self.block_pools:
+            pool = next(iter(self.block_pools.values()))
+            BlockPool(
+                len(self.slabs),
+                pool.enable_caching,
+                pool.hash_block_size,
+                pool.enable_kv_cache_events,
+                pool.metrics_collector,
+                pool.num_hash_lookahead_tokens,
+                pool.medium,
+                slab_pool=self,
+                blocks_per_slab=blocks_per_slab,
+            )
+        return self.block_pools[blocks_per_slab]
+
+
 class BlockPool:
     """BlockPool that manages KVCacheBlocks.
     It provides methods to allocate, free and cache the kv cache blocks. The
-    free_block_queue stores the free blocks in eviction order to enable
+    free_block_queue stores the free slabs in eviction order to enable
     allocation, free, and cache eviction. The cached_block_hash_to_block
     maps between block hash and cached block to support finding cached blocks
     by their block hash.
 
-    The pool is made of slabs, which are taken and freed whole. A slab holds
-    `blocks_per_slab` blocks of the KV cache group that takes it, cached one by
-    one. `blocks` holds a slab's first block, which stands for the slab: it is
-    the slab's entry in the free queue, and its `ref_cnt` counts the references
-    to all the slab's blocks. It is the only block when every group has one
-    block per slab.
+    Blocks are taken in whole slabs of `slab_pool`.
 
     Args:
         num_gpu_blocks: The number of slabs in the pool.
@@ -133,6 +205,8 @@ class BlockPool:
         metrics_collector: Optional metrics collector for tracking block residency.
         num_hash_lookahead_tokens: Tokens after each block covered by its hash.
         medium: Storage medium reported in KV cache events.
+        slab_pool: The slabs to take blocks from, its own by default.
+        blocks_per_slab: The number of blocks a slab holds.
 
     """
 
@@ -145,55 +219,57 @@ class BlockPool:
         metrics_collector: KVCacheMetricsCollector | None = None,
         num_hash_lookahead_tokens: int = 0,
         medium: str = MEDIUM_GPU,
+        *,
+        slab_pool: SlabPool | None = None,
+        blocks_per_slab: int = 1,
     ):
         assert isinstance(num_gpu_blocks, int) and num_gpu_blocks > 0
         self.num_gpu_blocks = num_gpu_blocks
+        self.blocks_per_slab = blocks_per_slab
+        self.slab_pool = slab_pool or SlabPool(num_gpu_blocks)
+        self.slab_pool.block_pools[blocks_per_slab] = self
         self.medium = medium
         self.enable_caching = enable_caching
         self.hash_block_size = hash_block_size
         self.num_hash_lookahead_tokens = num_hash_lookahead_tokens
         self._weak_self = weakref.ref(self)
-        # All kv-cache blocks.
-        self.blocks: list[KVCacheBlock] = [
-            KVCacheBlock(idx, pool=self._weak_self) for idx in range(num_gpu_blocks)
-        ]
-        # Free block queue that constructs and manipulates a doubly linked
-        # list of free blocks (including eviction candidates when caching is
-        # enabled).
-        self.free_block_queue = FreeKVCacheBlockQueue(self.blocks)
-        # The blocks of each slab after its first, made when a group needs them.
-        self._slab_blocks: dict[int, list[KVCacheBlock]] = {}
+        # All kv-cache blocks. With one block per slab they are the slabs, so
+        # the free queue holds blocks.
+        self.blocks: list[KVCacheBlock] = (
+            self.slab_pool.slabs
+            if blocks_per_slab == 1
+            else [KVCacheBlock(i) for i in range(num_gpu_blocks * blocks_per_slab)]
+        )
+        for block in self.blocks:
+            block.pool = self._weak_self
+        self.free_block_queue = self.slab_pool.free_slab_queue
 
         # Cache for block lookup
         self.cached_block_hash_to_block: BlockHashToBlockMap = BlockHashToBlockMap(
-            self._get_block
+            self.blocks
         )
         self.cached_block_hashes_by_block: dict[int, set[BlockHashWithGroupId]] = {}
 
         # To represent a placeholder block with block_id=0.
         # The ref_cnt of null_block is not maintained, needs special care to
         # avoid freeing it.
-        self.null_block = self.free_block_queue.popleft()
+        self.null_block = self.blocks[0]
         self.null_block.is_null = True
 
         self.enable_kv_cache_events = enable_kv_cache_events
-        self.kv_event_queue: list[KVCacheEvent] = []
 
         self.metrics_collector = metrics_collector
         # Callbacks for blocks released with ``unpin_blocks`` whose contents
         # are still being read until the pool reuses them.
         self._reuse_watchers: dict[int, Callable[[KVCacheBlock], None]] = {}
 
-    def _get_block(self, index: int) -> KVCacheBlock:
-        if index < self.num_gpu_blocks:
-            return self.blocks[index]
-        slab_id, position = index % self.num_gpu_blocks, index // self.num_gpu_blocks
-        return self._slab_blocks[slab_id][position - 1]
+    @property
+    def kv_event_queue(self) -> list[KVCacheEvent]:
+        return self.slab_pool.kv_event_queue
 
-    def _get_slab(self, block: KVCacheBlock) -> list[KVCacheBlock]:
-        """The blocks of `block`'s slab, the one in the free queue first."""
-        slab_id = block.index % self.num_gpu_blocks
-        return [self.blocks[slab_id], *self._slab_blocks.get(slab_id, ())]
+    @kv_event_queue.setter
+    def kv_event_queue(self, events: list[KVCacheEvent]) -> None:
+        self.slab_pool.kv_event_queue = events
 
     def get_cached_block(
         self, block_hash: BlockHash, kv_cache_group_ids: list[int]
@@ -530,7 +606,7 @@ class BlockPool:
         )
         already_cached = block.block_hash == block_hash_with_group_id or (
             self.cached_block_hash_to_block.contain(
-                block_hash_with_group_id, block.index
+                block_hash_with_group_id, block.block_id
             )
         )
         if (
@@ -626,13 +702,17 @@ class BlockPool:
             return []
 
         block_hashes = [block.block_hash]
-        block_hashes.extend(self.cached_block_hashes_by_block.pop(block.index, ()))
+        block_hashes.extend(self.cached_block_hashes_by_block.pop(block.block_id, ()))
 
         removed_hashes: list[BlockHashWithGroupId] = []
         for block_hash in block_hashes:
-            if self.cached_block_hash_to_block.pop(block_hash, block.index) is not None:
+            if (
+                self.cached_block_hash_to_block.pop(block_hash, block.block_id)
+                is not None
+            ):
                 removed_hashes.append(block_hash)
         block.reset_hash()
+        self.slab_pool.cached_counts[block.block_id // self.blocks_per_slab] -= 1
         return removed_hashes
 
     def _emit_block_removed_events(
@@ -659,15 +739,16 @@ class BlockPool:
         if block.block_hash is None:
             # A block without a hash has no entries in the cache yet.
             block.set_block_hash(block_hash_with_group_id, num_tokens=num_tokens)
+            self.slab_pool.cached_counts[block.block_id // self.blocks_per_slab] += 1
         elif (
             block.block_hash == block_hash_with_group_id
             or self.cached_block_hash_to_block.contain(
-                block_hash_with_group_id, block.index
+                block_hash_with_group_id, block.block_id
             )
         ):
             return
         else:
-            self.cached_block_hashes_by_block.setdefault(block.index, set()).add(
+            self.cached_block_hashes_by_block.setdefault(block.block_id, set()).add(
                 block_hash_with_group_id
             )
         self.cached_block_hash_to_block.insert(block_hash_with_group_id, block)
@@ -684,70 +765,63 @@ class BlockPool:
         under the same hashes instead. Entries stay live; no events emitted.
         """
         assert dst_block.block_hash is None
-        assert dst_block.index not in self.cached_block_hashes_by_block
+        assert dst_block.block_id not in self.cached_block_hashes_by_block
         num_tokens = src_block.block_hash_num_tokens
         for block_hash in self._remove_cached_block_hashes(src_block):
             # `num_tokens` only applies to the first (primary) insertion.
             self._insert_block_hash(block_hash, dst_block, num_tokens=num_tokens)
 
-    def get_new_blocks(
-        self, num_blocks: int, kv_cache_group: KVCacheGroup | None = None
-    ) -> list[KVCacheBlock]:
-        """Get new blocks from the free block pool, in whole slabs.
+    def get_new_blocks(self, num_blocks: int) -> list[KVCacheBlock]:
+        """Get new blocks from the free slabs.
 
         Note that we do not check block cache in this function.
 
         Args:
             num_blocks: The number of blocks to allocate.
-            kv_cache_group: The group that numbers the slabs' blocks. Without
-                it a slab is one block.
 
         Returns:
             Every block of the slabs taken, which is more than `num_blocks`
             when they do not fill the last slab. The caller holds them all.
 
         """
-        blocks_per_slab = kv_cache_group.blocks_per_slab if kv_cache_group else 1
-        if cdiv(num_blocks, blocks_per_slab) > self.get_num_free_blocks():
+        blocks_per_slab = self.blocks_per_slab
+        num_slabs = cdiv(num_blocks, blocks_per_slab)
+        if num_slabs > self.get_num_free_blocks():
             raise ValueError(f"Cannot get {num_blocks} free blocks from the pool")
 
+        slabs = self.slab_pool.take(num_slabs, blocks_per_slab)
         ret: list[KVCacheBlock] = []
-        for first_block in self.free_block_queue.popleft_n(
-            cdiv(num_blocks, blocks_per_slab)
-        ):
-            slab_id = first_block.index
-            slab = [first_block, *self._slab_blocks.get(slab_id, ())]
-            # Whichever group held the slab last, nothing in it stays cached.
-            if self._reuse_watchers:
-                self._notify_reuse(slab)
-            if self.enable_caching:
-                for block in slab:
-                    # Most blocks were never cached, so skip the call when possible.
-                    if block.block_hash is not None or self.metrics_collector:
-                        self._maybe_evict_cached_block(block)
-            if len(slab) < blocks_per_slab:
-                rest = self._slab_blocks.setdefault(slab_id, [])
-                rest += [
-                    KVCacheBlock(
-                        block_id=0,
-                        pool=self._weak_self,
-                        index=position * self.num_gpu_blocks + slab_id,
-                    )
-                    for position in range(len(slab), blocks_per_slab)
-                ]
-                slab = [first_block, *rest]
-            assert first_block.ref_cnt == 0
-            first_block.ref_cnt = blocks_per_slab
-            for position, block in enumerate(slab[:blocks_per_slab]):
-                block.block_id = slab_id * blocks_per_slab + position
-                if self.metrics_collector:
-                    self.metrics_collector.on_block_allocated(block)
-                ret.append(block)
+        for slab in slabs:
+            start = slab.block_id * blocks_per_slab
+            ret += self.blocks[start : start + blocks_per_slab]
+            if self.metrics_collector:
+                self.metrics_collector.on_block_allocated(slab)
+        for block in ret:
+            assert block.ref_cnt == 0
+            block.ref_cnt = 1
         return ret
+
+    def _drop_blocks(self, slabs: list[KVCacheBlock]) -> None:
+        """Stop caching and lending this pool's blocks in slabs being taken."""
+        blocks_per_slab = self.blocks_per_slab
+        cached_counts = self.slab_pool.cached_counts
+        for slab in slabs:
+            # Most slabs were never cached, so skip them when possible.
+            if not (
+                cached_counts[slab.block_id]
+                or self._reuse_watchers
+                or self.metrics_collector
+            ):
+                continue
+            start = slab.block_id * blocks_per_slab
+            blocks = self.blocks[start : start + blocks_per_slab]
+            self._notify_reuse(blocks)
+            for block in blocks:
+                self._maybe_evict_cached_block(block)
 
     def _notify_reuse(self, blocks: Iterable[KVCacheBlock]) -> None:
         for block in blocks:
-            watcher = self._reuse_watchers.pop(block.index, None)
+            watcher = self._reuse_watchers.pop(block.block_id, None)
             if watcher is not None:
                 watcher(block)
 
@@ -763,29 +837,27 @@ class BlockPool:
         `on_reuse` fires when `get_new_blocks` hands a block out (or the
         cache is reset), so the caller can stop reading it.
         """
-        released: list[KVCacheBlock] = []
+        released: list[int] = []
         for block in blocks:
-            self._reuse_watchers[block.index] = on_reuse
-            block = self.blocks[block.index % self.num_gpu_blocks]
             assert block.ref_cnt > 0 and not block.is_null
             block.ref_cnt -= 1
+            self._reuse_watchers[block.block_id] = on_reuse
             if block.ref_cnt == 0:
-                released.append(block)
-        self.free_block_queue.append_n(released)
+                released.append(block.block_id // self.blocks_per_slab)
+        self.slab_pool.release(released, evict_last=True)
 
     def deprioritize_blocks(self, blocks: Iterable[KVCacheBlock]) -> None:
-        """Deprioritize free blocks so they are evicted after uncached blocks
-        but before normal LRU-cached blocks, in FIFO order.
+        """Deprioritize the free slabs of blocks so they are evicted after
+        uncached slabs but before normal LRU-cached slabs, in FIFO order.
 
-        Blocks still referenced (`ref_cnt > 0`) or not in the free queue are
-        left unchanged.
+        Slabs not in the free queue are left unchanged.
         """
         moved: list[KVCacheBlock] = []
         for block in blocks:
-            block = self.blocks[block.index % self.num_gpu_blocks]
-            if block.ref_cnt == 0 and block.prev_free_block is not None:
-                self.free_block_queue.remove(block)
-                moved.append(block)
+            slab = self.slab_pool.slabs[block.block_id // self.blocks_per_slab]
+            if slab.prev_free_block is not None:
+                self.free_block_queue.remove(slab)
+                moved.append(slab)
         self.free_block_queue.insert_before_cached(moved)
 
     def _maybe_evict_cached_block(self, block: KVCacheBlock) -> bool:
@@ -801,7 +873,9 @@ class BlockPool:
         """
         # Clean up metrics tracking first to prevent leaks
         if self.metrics_collector:
-            self.metrics_collector.on_block_evicted(block)
+            self.metrics_collector.on_block_evicted(
+                self.slab_pool.slabs[block.block_id // self.blocks_per_slab]
+            )
 
         evicted_hashes = self._remove_cached_block_hashes(block)
         if not evicted_hashes:
@@ -820,22 +894,23 @@ class BlockPool:
             blocks: A list of blocks to touch.
 
         """
+        slab_pool, blocks_per_slab = self.slab_pool, self.blocks_per_slab
         for block in blocks:
             if block.is_null:
                 continue
-            # ref_cnt=0 means this slab is in the free list (i.e. eviction
-            # candidate), so remove it.
-            slab = self.blocks[block.index % self.num_gpu_blocks]
-            if slab.ref_cnt == 0:
-                self.free_block_queue.remove(slab)
-            slab.ref_cnt += 1
+            slab_id = block.block_id // blocks_per_slab
+            # ref_cnt=0 means its slab may be in the free list (i.e. eviction
+            # candidate), which holding it removes it from.
+            if block.ref_cnt == 0:
+                slab_pool.hold(slab_id)
+            block.ref_cnt += 1
             if self.metrics_collector:
-                self.metrics_collector.on_block_accessed(block)
+                self.metrics_collector.on_block_accessed(slab_pool.slabs[slab_id])
 
     def get_num_free_slabs_of(self, blocks: Iterable[KVCacheBlock]) -> int:
         """The free slabs that hold `blocks`, which `touch(blocks)` takes."""
-        slab_ids = {b.index % self.num_gpu_blocks for b in blocks if not b.is_null}
-        return sum(self.blocks[slab_id].ref_cnt == 0 for slab_id in slab_ids)
+        slab_ids = {b.block_id // self.blocks_per_slab for b in blocks if not b.is_null}
+        return sum(self.slab_pool.ref_counts[i] == 0 for i in slab_ids)
 
     def is_block_writable(self, block: KVCacheBlock) -> bool:
         """Return whether a block can be mutated by its sole owner."""
@@ -855,10 +930,9 @@ class BlockPool:
                 blocks whose contents another tier already holds.
 
         """
-        # Identify blocks with hash (LRU cache) and without it (never match APC)
-        blocks_to_evict_last = []
-        blocks_to_evict_first = []
+        released: list[int] = []
         other_pools: dict[BlockPool, list[KVCacheBlock]] = {}
+        blocks_per_slab = self.blocks_per_slab
         for block in ordered_blocks:
             if block.is_null:  # never pooled; its ref_cnt is not maintained
                 continue
@@ -867,25 +941,13 @@ class BlockPool:
                 if pool is not None:
                     other_pools.setdefault(pool, []).append(block)
                 continue
-            block = self.blocks[block.index % self.num_gpu_blocks]
             block.ref_cnt -= 1
             if block.ref_cnt == 0:
-                if (
-                    not self.enable_caching
-                    or evict_first
-                    or all(b.block_hash is None for b in self._get_slab(block))
-                ):
-                    # LIFO reuse of non-cached blocks for better GPU locality,
-                    # and of cached ones when asked to evict them first.
-                    blocks_to_evict_first.append(block)
-                else:
-                    # FIFO reuse of cached blocks for LRU eviction behavior.
-                    blocks_to_evict_last.append(block)
+                released.append(block.block_id // blocks_per_slab)
 
-        # Blocks to reuse first are prepended to the front of the free queue.
-        self.free_block_queue.prepend_n(blocks_to_evict_first)
-        # Blocks to reuse last are appended to the end of the free queue.
-        self.free_block_queue.append_n(blocks_to_evict_last)
+        self.slab_pool.release(
+            released, evict_first=evict_first or not self.enable_caching
+        )
         for pool, blocks in other_pools.items():
             pool.free_blocks(blocks, evict_first=evict_first)
 
@@ -897,12 +959,14 @@ class BlockPool:
         from the prefix cache hash table.
 
         Args:
-            block_ids: Set of block IDs to evict from cache: `KVCacheBlock.index`
-                where a slab holds several blocks.
+            block_ids: Set of block IDs to evict from cache.
 
         """
-        for block_id in block_ids:
-            self._maybe_evict_cached_block(self._get_block(block_id))
+        # The IDs come without their group, so every pool evicts the ones it has.
+        for pool in self.slab_pool.block_pools.values():
+            for block_id in block_ids:
+                if block_id < len(pool.blocks):
+                    pool._maybe_evict_cached_block(pool.blocks[block_id])
 
     def reset_prefix_cache(self) -> bool:
         """Reset prefix cache. This function may be used in RLHF
@@ -929,12 +993,15 @@ class BlockPool:
         self.cached_block_hashes_by_block.clear()
         if self._reuse_watchers:
             self._notify_reuse(
-                [self._get_block(index) for index in list(self._reuse_watchers)]
+                [self.blocks[block_id] for block_id in list(self._reuse_watchers)]
             )
 
         # Remove all hashes from all blocks.
-        for block in chain(self.blocks, *self._slab_blocks.values()):
-            block.reset_hash()
+        cached_counts = self.slab_pool.cached_counts
+        for block in self.blocks:
+            if block.block_hash is not None:
+                cached_counts[block.block_id // self.blocks_per_slab] -= 1
+                block.reset_hash()
         self.free_block_queue.reset_cached_head()
 
         if self.metrics_collector:
@@ -960,10 +1027,8 @@ class BlockPool:
         """Count, up to `limit`, the leading uncached free blocks that
         `get_new_blocks` hands out before any cached prefix block."""
         count = 0
-        for block in self.free_block_queue.iter_blocks_after(None):
-            if count >= limit or any(
-                b.block_hash is not None for b in self._get_slab(block)
-            ):
+        for slab in self.free_block_queue.iter_blocks_after(None):
+            if count >= limit or self.slab_pool.cached_counts[slab.block_id]:
                 break
             count += 1
         return count

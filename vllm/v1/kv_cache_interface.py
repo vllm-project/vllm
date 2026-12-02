@@ -888,7 +888,7 @@ def prefix_lookup_groups(
     for i, g in enumerate(groups):
         if not g.prefix_cacheable:
             continue
-        key = (g.manager_config, g.block_size, g.dcp_sharded)
+        key = (g.manager_config, g.block_size, g.dcp_sharded, g.blocks_per_slab)
         lookup = lookups.setdefault(
             key, PrefixLookupGroup(g.manager_config, g.block_size, [])
         )

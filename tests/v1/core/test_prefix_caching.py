@@ -5942,7 +5942,7 @@ def test_hybrid_mamba_retention_lookahead_keeps_last_prompt_boundary():
 
 def test_block_lookup_cache_single_block_per_key():
     block0, block1 = blocks = [KVCacheBlock(0), KVCacheBlock(1)]
-    cache = BlockHashToBlockMap(blocks.__getitem__)
+    cache = BlockHashToBlockMap(blocks)
     key0 = BlockHashWithGroupId(b"hash0")
     key1 = BlockHashWithGroupId(b"hash1")
     key2 = BlockHashWithGroupId(b"hash2")
@@ -5984,7 +5984,7 @@ def test_block_lookup_cache_single_block_per_key():
 
 def test_block_lookup_cache_multi_blocks_per_key():
     blocks = [KVCacheBlock(i) for i in range(12)]
-    cache = BlockHashToBlockMap(blocks.__getitem__)
+    cache = BlockHashToBlockMap(blocks)
     key0 = BlockHashWithGroupId(b"hash0")
     key1 = BlockHashWithGroupId(b"hash1")
     block00, block01, block10, block11 = blocks[0], blocks[1], blocks[10], blocks[11]
@@ -7641,12 +7641,11 @@ def test_slab_prefix_hit_holds_the_hit_blocks_slab():
     assert computed_blocks.get_block_ids() == ([4, 5, 6],)
     blocks = manager.allocate_slots(req_b, 5, num_computed_tokens, computed_blocks)
     assert blocks is not None and blocks.get_block_ids() == ([8, 9, 10, 11],)
-    # The slab's first block counts A's four blocks and B's three hits.
-    assert a_blocks[0].ref_cnt == 7
+    assert [block.ref_cnt for block in a_blocks] == [2, 2, 2, 1]
 
     manager.free(req_a)
     # A's slab stays held by the three blocks B hit.
-    assert a_blocks[0].ref_cnt == 3
+    assert [block.ref_cnt for block in a_blocks] == [1, 1, 1, 0]
     assert pool.get_num_free_blocks() == 1
     req_c = make_request("c", [5] * 16, 16, sha256)
     blocks = manager.allocate_slots(req_c, 16)
@@ -7661,8 +7660,7 @@ def test_slab_evict_blocks_evicts_one_block_of_a_slab():
     assert blocks is not None
     cached_blocks = blocks.blocks[0]
 
-    # A block is named by its index; its ID is only unique in its group.
-    manager.evict_blocks({cached_blocks[2].index})
+    manager.evict_blocks({cached_blocks[2].block_id})
 
     assert [block.block_hash is None for block in cached_blocks] == [
         False,
@@ -7692,6 +7690,16 @@ def test_slab_cached_slab_is_evicted_whole_when_reused():
     assert blocks is not None and blocks.get_block_ids() == ([4, 5, 6, 7],)
     assert all(block.block_hash is None for block in cached_blocks)
     assert pool.get_cached_block(req_a.block_hashes[3], [0]) is None
+
+
+def test_slab_cached_slab_is_not_counted_as_uncached():
+    manager = make_slab_kv_cache_manager(num_slabs=4)
+    req_a = make_request("a", [i for i in range(4) for _ in range(16)], 16, sha256)
+    assert manager.allocate_slots(req_a, 64) is not None
+    manager.free(req_a)
+
+    # Two never-used slabs come before the one whose blocks are cached.
+    assert manager.block_pool.get_num_uncached_free_blocks(limit=3) == 2
 
 
 def test_slab_admission_rejects_more_slabs_than_are_free():

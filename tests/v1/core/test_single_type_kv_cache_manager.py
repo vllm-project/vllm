@@ -1335,7 +1335,7 @@ def new_slab_managers(*groups, num_slabs=8):
     return [
         group.manager_cls(
             group,
-            block_pool=pool,
+            block_pool=pool.slab_pool.get_block_pool(group.blocks_per_slab),
             enable_caching=True,
             kv_cache_group_id=i,
             scheduler_block_size=2,
@@ -1389,8 +1389,7 @@ def test_slab_freeing_a_request_returns_its_slabs():
     manager.free("a")
 
     assert manager.block_pool.get_num_free_blocks() == num_free_slabs
-    # A slab's first block counts the references to all its blocks.
-    assert blocks[0].ref_cnt == blocks[4].ref_cnt == 0
+    assert not any(block.ref_cnt for block in blocks)
 
 
 def test_slab_groups_with_different_blocks_per_slab_share_slabs():
@@ -1427,7 +1426,7 @@ def test_slab_sliding_window_returns_slab_with_its_last_block():
 
     # Tokens 0-1 leave the window: block 2 is freed, its slab is still held.
     manager.remove_skipped_blocks("a", 5)
-    assert blocks[0].ref_cnt == 1
+    assert (blocks[0].ref_cnt, blocks[1].ref_cnt) == (0, 1)
     assert pool.get_num_free_blocks() == num_free_slabs
 
     # Tokens 2-3 leave too: block 3 was the slab's last referenced block.
@@ -1447,7 +1446,7 @@ def test_slab_admission_counts_slabs_beyond_the_blocks_held():
 def test_slab_admission_counts_hit_blocks_of_a_free_slab_once():
     (manager,) = new_slab_managers(new_slab_group(blocks_per_slab=4))
     pool = manager.block_pool
-    slab_blocks = pool.get_new_blocks(1, manager.kv_cache_group)
+    slab_blocks = pool.get_new_blocks(1)
     pool.free_blocks(slab_blocks)
 
     num_slabs = manager.get_num_blocks_to_allocate(
@@ -1461,3 +1460,29 @@ def test_slab_admission_counts_hit_blocks_of_a_free_slab_once():
 
     # One slab for the two new blocks, one for the free slab the hits are in.
     assert num_slabs == 2
+
+
+def test_slab_unpinned_blocks_are_watched_until_their_slab_is_reused():
+    (manager,) = new_slab_managers(new_slab_group(blocks_per_slab=4), num_slabs=2)
+    pool = manager.block_pool
+    blocks = pool.get_new_blocks(4)
+    reused: list[int] = []
+
+    pool.unpin_blocks(blocks, lambda block: reused.append(block.block_id))
+    assert pool.get_num_free_blocks() == 1 and not reused
+
+    pool.get_new_blocks(1)
+    assert reused == block_ids(blocks)
+
+
+def test_slab_deprioritized_slab_is_reused_before_other_unpinned_slabs():
+    (manager,) = new_slab_managers(new_slab_group(blocks_per_slab=4), num_slabs=4)
+    pool = manager.block_pool
+    first, second = pool.get_new_blocks(4), pool.get_new_blocks(4)
+    pool.unpin_blocks(first, lambda block: None)
+    pool.unpin_blocks(second, lambda block: None)
+
+    pool.deprioritize_blocks(second)
+
+    # The never-used slab goes first, then the deprioritized one.
+    assert block_ids(pool.get_new_blocks(8)) == [12, 13, 14, 15, *block_ids(second)]
