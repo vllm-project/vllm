@@ -106,10 +106,16 @@ def warn_ft_config_conflicts(parallel_config: "ParallelConfig") -> None:
             )
 
     communicator = parallel_config.eplb_config.communicator
-    if parallel_config.enable_eplb and communicator in ("torch_nccl", "pynccl"):
+    # pynccl is a raw NCCL communicator, so the torch NCCL watchdog does not
+    # monitor it. Elastic EP promotes torch_nccl to pynccl.
+    if (
+        parallel_config.enable_eplb
+        and communicator == "torch_nccl"
+        and not parallel_config.enable_elastic_ep
+    ):
         logger.warning(
-            "Fault tolerance: EPLB communicator '%s' is NCCL-based, and the "
-            "NCCL watchdog aborts the process when a collective fails. Use "
-            "the 'nixl' or 'torch_gloo' communicator.",
+            "Fault tolerance: EPLB communicator '%s' uses a torch NCCL process "
+            "group, and the NCCL watchdog aborts the process when a collective "
+            "fails. Use the 'nixl' communicator.",
             communicator,
         )
