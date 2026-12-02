@@ -33,7 +33,6 @@ from vllm.model_executor.models.transformers.multimodal import (
     MultiModalProcessor,
 )
 from vllm.model_executor.models.transformers.pooling import (
-    DebertaEncoderMixin,
     EmbeddingMixin,
     SequenceClassificationMixin,
 )
@@ -173,21 +172,6 @@ class TransformersMultiModalMoEForCausalLM(MoEMixin, MultiModalMixin, CausalMixi
 
 # Embedding models
 class TransformersEmbeddingModel(EmbeddingMixin, LegacyMixin): ...
-
-
-class TransformersPaddedEmbeddingModel(DebertaEncoderMixin, EmbeddingMixin):
-    def __init__(self, *, vllm_config, prefix: str = ""):
-        super().__init__(vllm_config=vllm_config, prefix=prefix)
-        # Don't load sibling .bin files (e.g. a tokenizer or pretraining generator).
-        pt = ["pytorch_model.bin", "pytorch_model-[0-9]*.bin", "*.pt"]
-        load_format = vllm_config.load_config.load_format
-        if load_format in ("auto", "hf"):
-            safe = ["model.safetensors", "model-*.safetensors", "*.safetensors"]
-            self.allow_patterns_overrides = safe + pt
-        elif load_format == "npcache":
-            self.allow_patterns_overrides = pt
-        self.ignore_unexpected_prefixes.extend(("lm_predictions.", "mask_predictions."))
-        self.ignore_unexpected_suffixes.append("embeddings.word_embeddings._weight")
 
 
 class TransformersMoEEmbeddingModel(EmbeddingMixin, MoEMixin): ...

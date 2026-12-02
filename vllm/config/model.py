@@ -739,8 +739,7 @@ class ModelConfig:
 
         architectures = self.architectures
         registry = self.registry
-        is_generative_model = registry.is_text_generation_model(architectures, self)
-        is_pooling_model = registry.is_pooling_model(architectures, self)
+        model_info, _ = registry.inspect_model_cls(architectures, self)
 
         self.runner_type = self._get_runner_type(
             architectures, self.runner, self.convert
@@ -754,20 +753,20 @@ class ModelConfig:
         )
 
         if (
-            is_pooling_model
-            and not is_generative_model
+            model_info.is_pooling_model
+            and not model_info.is_text_generation_model
             and self.runner_type in ("draft", "generate")
         ):
             raise ValueError(
                 f"Embedding models do not support `--runner {self.runner_type}`. "
                 "Use `--runner pooling` or `--runner auto` for embedding models."
             )
-        if self.runner_type == "generate" and not is_generative_model:
+        if self.runner_type == "generate" and not model_info.is_text_generation_model:
             generate_converts = _RUNNER_CONVERTS["generate"]
             if self.convert_type not in generate_converts:
                 # Currently we don't have any converters for generative models
                 raise ValueError("This model does not support `--runner generate`.")
-        if self.runner_type == "pooling" and not is_pooling_model:
+        if self.runner_type == "pooling" and not model_info.is_pooling_model:
             pooling_converts = _RUNNER_CONVERTS["pooling"]
             if self.convert_type not in pooling_converts:
                 convert_option = "<" + "|".join(pooling_converts) + ">"
@@ -793,6 +792,7 @@ class ModelConfig:
         if (
             model_info.is_pooling_model
             and not model_info.supports_multimodal
+            and model_info.attn_type != "encoder_only"
             and self._transformers_backend
         ):
             from vllm.model_executor.models.transformers.utils import (
@@ -1248,9 +1248,17 @@ class ModelConfig:
 
     def using_transformers_backend(self) -> bool:
         """Check if the model is using the Transformers modeling backend class."""
-        used_cls = self._model_info.architecture
-        transformers_backend_cls = self._get_transformers_backend_cls()
-        return used_cls == transformers_backend_cls
+        info = self._model_info
+        return (
+            info.transformers_encoder_attention is not None
+            or info.architecture == self._get_transformers_backend_cls()
+        )
+
+    @property
+    def packed_encoder_attention(self) -> str | None:
+        """Attention implementation selected for this packed encoder, if any."""
+        impl = self._model_info.transformers_encoder_attention
+        return None if self.is_submodel_config or impl == "vllm" else impl
 
     @property
     def registry(self):
@@ -2634,6 +2642,7 @@ _SUFFIX_TO_DEFAULTS: list[tuple[str, tuple[RunnerType, ConvertType]]] = [
     ("ForAudioClassification", ("pooling", "classify")),
     ("ForImageClassification", ("pooling", "classify")),
     ("ForVideoClassification", ("pooling", "classify")),
+    ("Gliner2ForSchemaExtraction", ("pooling", "none")),
     ("ClassificationModel", ("pooling", "classify")),
     ("ForRewardModeling", ("pooling", "embed")),
     ("RewardModel", ("pooling", "embed")),
