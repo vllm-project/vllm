@@ -44,6 +44,7 @@ from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.kv_cache_interface import (
     CircularBufferSpec,
     MambaSpec,
+    get_mamba_prefill_checkpoint_position,
     iter_layer_specs,
 )
 
@@ -94,6 +95,13 @@ class PrefillLaneConnector(KVConnectorBase_V1, SupportsHMA):
         self.min_tokens = int(extra.get("min_tokens", 2 * self.chunk_tokens))
         self.compute_units = int(extra.get("compute_units", 0))
         self.always = bool(extra.get("always", False))
+        self.mamba_align = vllm_config.cache_config.mamba_cache_mode == "align"
+        spec_config = vllm_config.speculative_config
+        self.drop_eagle_block = (
+            spec_config is not None
+            and spec_config.use_eagle_block_drop()
+            and not vllm_config.num_hash_lookahead_tokens
+        )
         # Scheduler side.
         self._pending: list[PrefillJob] = []
         # Whether the last step ran any request, i.e. someone would stall.
@@ -153,6 +161,31 @@ class PrefillLaneConnector(KVConnectorBase_V1, SupportsHMA):
     # Scheduler-side methods
     # ==============================
 
+    @property
+    def extends_local_hits(self) -> bool:
+        # The lane prefills from the hit's state, after the step's block copies.
+        return True
+
+    def _lane_end(self, request: "Request") -> int:
+        """Where the lane stops. The normal path computes the rest and samples,
+        as after a full prefix hit. With Mamba align caching the lane stops at
+        the prompt's last hash boundary, where the scheduler keys the state for
+        the next turn to hit; past it no state is cached."""
+        end = request.num_tokens - 1
+        if self.mamba_align and request.num_tokens == request.num_prompt_tokens:
+            end = min(
+                end,
+                get_mamba_prefill_checkpoint_position(
+                    request.num_prompt_tokens,
+                    self._kv_cache_config.hash_block_size or self.block_size,
+                    self.drop_eagle_block,
+                    num_hash_lookahead_tokens=(
+                        self._vllm_config.num_hash_lookahead_tokens
+                    ),
+                ),
+            )
+        return end
+
     def get_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int
     ) -> tuple[int, bool]:
@@ -166,9 +199,7 @@ class PrefillLaneConnector(KVConnectorBase_V1, SupportsHMA):
             or request.sampling_params.prompt_logprobs is not None
         ):
             return 0, False
-        # The lane stops one token short; the normal path computes that token
-        # and samples, as after a full prefix hit.
-        end = request.num_tokens - 1
+        end = self._lane_end(request)
         junction = request.shared_prefix_boundary
         if num_computed_tokens < junction < end and junction % self.block_size:
             # A sub-block shared-prefix state the lane would not materialize.
@@ -194,7 +225,7 @@ class PrefillLaneConnector(KVConnectorBase_V1, SupportsHMA):
             return
         from vllm.v1.worker.gpu.prefill_lane import PrefillJob
 
-        end = request.num_tokens - 1
+        end = self._lane_end(request)
         start = end - num_external_tokens
         new_req = NewRequestData.from_request(
             request, self._lane_block_ids(blocks, end), request._all_token_ids
@@ -239,7 +270,8 @@ class PrefillLaneConnector(KVConnectorBase_V1, SupportsHMA):
         self, blocks: "KVCacheBlocks", start: int, end: int
     ) -> list[int]:
         """Blocks the scheduler skipped zeroing because the load writes them;
-        the lane zeroes them itself before its first chunk."""
+        the lane zeroes them itself before its first chunk. A block the hit
+        ends inside is the request's copy-on-write block, already filled."""
         if not self._kv_cache_config.needs_kv_cache_zeroing:
             return []
         ids: list[int] = []
@@ -252,7 +284,7 @@ class PrefillLaneConnector(KVConnectorBase_V1, SupportsHMA):
             ):
                 continue
             block_size = group.kv_cache_spec.block_size
-            lo, hi = start // block_size, cdiv(end, block_size)
+            lo, hi = cdiv(start, block_size), cdiv(end, block_size)
             ids.extend(block.block_id for block in group_blocks[lo:hi])
         return ids
 

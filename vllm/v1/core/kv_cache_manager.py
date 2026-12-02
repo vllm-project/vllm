@@ -439,6 +439,7 @@ class KVCacheManager:
         reserved_blocks: int = 0,
         has_scheduled_reqs: bool = True,
         skip_zeroing_group_ids: tuple[int, ...] = (),
+        external_extends_local_hit: bool = False,
     ) -> KVCacheBlocks | None:
         """Add slots for a request with new tokens to append.
 
@@ -473,6 +474,9 @@ class KVCacheManager:
                 this step, controls whether watermark is applied.
             skip_zeroing_group_ids: Groups whose external-token blocks will be
                 written by an async load and must not be zeroed concurrently.
+            external_extends_local_hit: The external tokens are computed on top
+                of the local hit rather than loaded, so Mamba groups keep the
+                hit's state.
 
         Blocks layout:
         ```
@@ -663,6 +667,7 @@ class KVCacheManager:
                 num_external_computed_tokens=num_external_computed_tokens,
                 num_tokens_main_model=num_tokens_main_model,
                 skip_zeroing_group_ids=skip_zeroing_group_ids,
+                external_extends_local_hit=external_extends_local_hit,
             )
 
         new_blocks = self.coordinator.allocate_new_blocks(

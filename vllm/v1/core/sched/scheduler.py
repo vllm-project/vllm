@@ -1180,8 +1180,13 @@ class Scheduler(SchedulerInterface):
                     if self.connector is not None:
                         # Present a block-aligned local hit to the connector so
                         # a strictly longer remote hit can supersede a local
-                        # sub-block tail without racing its copy-on-write.
-                        partial_tail = num_new_local_computed_tokens % self.block_size
+                        # sub-block tail without racing its copy-on-write,
+                        # unless the connector orders its writes after it.
+                        partial_tail = (
+                            0
+                            if self.connector.extends_local_hits
+                            else num_new_local_computed_tokens % self.block_size
+                        )
                         block_aligned_local = (
                             num_new_local_computed_tokens - partial_tail
                         )
@@ -1522,6 +1527,11 @@ class Scheduler(SchedulerInterface):
                     num_lookahead_tokens=effective_lookahead_tokens,
                     num_external_computed_tokens=num_external_computed_tokens,
                     delay_cache_blocks=load_kv_async,
+                    external_extends_local_hit=(
+                        load_kv_async
+                        and self.connector is not None
+                        and self.connector.extends_local_hits
+                    ),
                     skip_zeroing_group_ids=(
                         self.connector.get_loaded_kv_cache_group_ids(request)
                         if load_kv_async and self.connector is not None

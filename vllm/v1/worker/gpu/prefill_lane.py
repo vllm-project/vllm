@@ -212,7 +212,7 @@ class PrefillLane:
         self.stream = _cu_masked_stream(self.device, num_units)
         with torch.cuda.stream(self.stream):
             self.runner = PrefillLaneRunner(main)
-        self.jobs: queue.Queue[PrefillJob] = queue.Queue()
+        self.jobs: queue.Queue[tuple[PrefillJob, torch.cuda.Event]] = queue.Queue()
         self.num_pending = 0
         self.done: list[str] = []
         self.failed: list[str] = []
@@ -229,9 +229,13 @@ class PrefillLane:
             job.new_req.num_computed_tokens,
             job.end,
         )
+        # The main stream zeroed the step's new blocks and filled the
+        # copy-on-write block of a sub-block hit; the lane starts after that.
+        ready = torch.cuda.Event()
+        ready.record()
         with self.cond:
             self.num_pending += 1
-        self.jobs.put(job)
+        self.jobs.put((job, ready))
 
     def take_finished(self, wait_s: float = 0.0) -> tuple[set[str], set[str]]:
         """Return the jobs finished so far and the subset that failed; with
@@ -249,10 +253,11 @@ class PrefillLane:
         use_thread_local_forward_context()
         with use_tp_lane(), torch.cuda.stream(self.stream), torch.inference_mode():
             while True:
-                job = self.jobs.get()
+                job, ready = self.jobs.get()
                 req_id = job.new_req.req_id
                 failed = False
                 try:
+                    self.stream.wait_event(ready)
                     self.runner.prefill(job, self.chunk_tokens)
                     self.stream.synchronize()
                 except Exception:
