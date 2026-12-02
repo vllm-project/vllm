@@ -4,12 +4,17 @@
 //! Conversion between gRPC protobuf types and internal `vllm-text`
 //! request/response types.
 
+use std::num::NonZeroU32;
+
 use tonic::Status;
 use uuid::Uuid;
 use vllm_engine_core_client::protocol::kv_hints::{KvHintAction, KvHintsEnvelope};
 use vllm_engine_core_client::protocol::output::StopReason;
 use vllm_engine_core_client::protocol::request::ReasoningParserKwargs;
-use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsParams;
+use vllm_engine_core_client::protocol::sampling_mask::SamplingMask;
+use vllm_engine_core_client::protocol::structured_outputs::{
+    StructuredOutputConstraint, StructuredOutputsParams,
+};
 use vllm_text::{
     DecodedLogprobs, DecodedPromptLogprobs, FinishReason, Finished, Prompt, PromptTruncation,
     PromptTruncationLimit, SamplingParams, TextDecodeOptions, TextRequest, TruncationSide,
@@ -96,6 +101,11 @@ pub fn to_text_request(
     let mut sampling_params =
         build_sampling_params(req.temperature, sampling, decoding, stopping, response)?;
     sampling_params.watermarking = req.watermarking;
+    sampling_params.stream_interval = req
+        .stream_interval
+        .map(NonZeroU32::try_from)
+        .transpose()
+        .map_err(|_| Status::invalid_argument("stream_interval must be at least 1"))?;
 
     // Thread KVCacheParameters → SamplingParams fields.
     if let Some(kv) = kv {
@@ -117,9 +127,7 @@ pub fn to_text_request(
     }
 
     let decode_options = TextDecodeOptions {
-        skip_special_tokens: response
-            .and_then(|options| options.skip_special_tokens)
-            .unwrap_or(true),
+        skip_special_tokens: response.and_then(|options| options.skip_special_tokens),
         include_stop_str_in_output: stopping.is_some_and(|s| s.include_stop_strings),
         stop_strings: stopping.map(|s| &s.stop_strings).filter(|ss| !ss.is_empty()).cloned(),
         min_tokens: stopping.map_or(0, |s| s.min_new_tokens),
@@ -161,17 +169,12 @@ fn build_sampling_params(
     stopping: Option<&pb::StoppingCriteria>,
     response: Option<&pb::ResponseOptions>,
 ) -> Result<SamplingParams, Status> {
-    // Temperature is a top-level GenerateRequest field. Default to greedy (0.0) for
-    // the gRPC API when the caller does not specify a value. This differs from
-    // the HTTP/OpenAI API (which defaults to 1.0) and matches the convention of
-    // programmatic generation APIs.
-    let temperature = temperature.or(Some(0.0));
+    // Preserve explicit values; omitted fields inherit model defaults during lowering.
     let mut params = SamplingParams {
         temperature,
         ..SamplingParams::default()
     };
 
-    // Preserve explicit values; omitted fields inherit model defaults during lowering.
     if let Some(s) = sampling {
         // num_sequences (n > 1) is not supported yet by the TextLlm layer; the response
         // path also hardcodes SequenceOutput.index = 0, so accepting >1 would silently
@@ -208,7 +211,14 @@ fn build_sampling_params(
             params.bad_words_token_ids =
                 Some(d.bad_words_token_ids.iter().map(|sequence| sequence.ids.clone()).collect());
         }
-        params.structured_outputs = convert_structured_output(d)?;
+        let legacy = d.legacy_structured_output.as_ref().map(legacy_structured_output);
+        if d.structured_output.is_some() && legacy.is_some() {
+            return Err(Status::invalid_argument(
+                "set decoding.structured_output or the legacy inline structured-output fields, not both",
+            ));
+        }
+        params.structured_outputs =
+            structured_output_from_proto(d.structured_output.as_ref().or(legacy.as_ref()))?;
     }
 
     // StoppingCriteria
@@ -276,32 +286,70 @@ fn candidate_logprob_spec(
     }
 }
 
-fn convert_structured_output(
-    d: &pb::DecodingParameters,
+/// Convert a proto structured-output constraint; `None` and
+/// `json_object = false` mean unconstrained.
+pub(super) fn structured_output_from_proto(
+    structured_output: Option<&pb::StructuredOutput>,
 ) -> Result<Option<StructuredOutputsParams>, Status> {
-    let so = match d.structured_output.as_ref() {
-        None => return Ok(None),
-        Some(so) => so,
+    use pb::structured_output::Kind;
+
+    let Some(kind) = structured_output.and_then(|output| output.kind.as_ref()) else {
+        return Ok(None);
     };
-    use pb::decoding_parameters::StructuredOutput;
-    let params = match so {
-        StructuredOutput::Json(schema) => {
+    let params = match kind {
+        Kind::Json(schema) => {
             let json: serde_json::Value = serde_json::from_str(schema)
                 .map_err(|e| Status::invalid_argument(format!("invalid json schema: {e}")))?;
             StructuredOutputsParams::json(json)
         }
-        StructuredOutput::Regex(regex) => StructuredOutputsParams::regex(regex.clone()),
-        StructuredOutput::Choice(choices) => {
-            StructuredOutputsParams::choice(choices.choices.clone())
-        }
-        StructuredOutput::Grammar(grammar) => StructuredOutputsParams::grammar(grammar.clone()),
-        StructuredOutput::JsonObject(true) => StructuredOutputsParams::json_object(),
-        StructuredOutput::JsonObject(false) => return Ok(None),
-        StructuredOutput::StructuralTag(tag) => {
-            StructuredOutputsParams::structural_tag(tag.clone())
-        }
+        Kind::Regex(regex) => StructuredOutputsParams::regex(regex.clone()),
+        Kind::Choice(choices) => StructuredOutputsParams::choice(choices.choices.clone()),
+        Kind::Grammar(grammar) => StructuredOutputsParams::grammar(grammar.clone()),
+        Kind::JsonObject(true) => StructuredOutputsParams::json_object(),
+        Kind::JsonObject(false) => return Ok(None),
+        Kind::StructuralTag(tag) => StructuredOutputsParams::structural_tag(tag.clone()),
     };
     Ok(Some(params))
+}
+
+/// Lift the legacy inline `DecodingParameters` constraint into the shared
+/// `StructuredOutput` message.
+fn legacy_structured_output(
+    legacy: &pb::decoding_parameters::LegacyStructuredOutput,
+) -> pb::StructuredOutput {
+    use pb::decoding_parameters::LegacyStructuredOutput as Legacy;
+    use pb::structured_output::Kind;
+
+    let kind = match legacy {
+        Legacy::Json(schema) => Kind::Json(schema.clone()),
+        Legacy::Regex(regex) => Kind::Regex(regex.clone()),
+        Legacy::Choice(choices) => Kind::Choice(choices.clone()),
+        Legacy::Grammar(grammar) => Kind::Grammar(grammar.clone()),
+        Legacy::JsonObject(json_object) => Kind::JsonObject(*json_object),
+        Legacy::StructuralTag(tag) => Kind::StructuralTag(tag.clone()),
+    };
+    pb::StructuredOutput { kind: Some(kind) }
+}
+
+/// The inverse of [`structured_output_from_proto`]. Constraint options are
+/// not carried: the engine reads them from its own config.
+pub(super) fn structured_output_to_proto(params: &StructuredOutputsParams) -> pb::StructuredOutput {
+    use pb::structured_output::{Kind, StringChoices};
+
+    let kind = match &params.constraint {
+        StructuredOutputConstraint::Json(serde_json::Value::String(schema)) => {
+            Kind::Json(schema.clone())
+        }
+        StructuredOutputConstraint::Json(schema) => Kind::Json(schema.to_string()),
+        StructuredOutputConstraint::Regex(regex) => Kind::Regex(regex.clone()),
+        StructuredOutputConstraint::Choice(choices) => Kind::Choice(StringChoices {
+            choices: choices.clone(),
+        }),
+        StructuredOutputConstraint::Grammar(grammar) => Kind::Grammar(grammar.clone()),
+        StructuredOutputConstraint::JsonObject => Kind::JsonObject(true),
+        StructuredOutputConstraint::StructuralTag(tag) => Kind::StructuralTag(tag.clone()),
+    };
+    pb::StructuredOutput { kind: Some(kind) }
 }
 
 // ========================================================================================
@@ -336,11 +384,15 @@ pub fn to_prompt_info(
 }
 
 /// Convert a `DecodedTextEvent::TextDelta` into a gRPC `SequenceOutput`.
+///
+/// `sampling_mask` holds the whole request's rows, which only the terminal
+/// output carries.
 pub fn to_sequence_output(
     delta: &str,
     token_ids: &[u32],
     logprobs: Option<&DecodedLogprobs>,
     finished: Option<&Finished>,
+    sampling_mask: Option<&SamplingMask>,
     opts: &ResponseOpts,
 ) -> Result<pb::SequenceOutput, Status> {
     let finish_info = finished.map(|f| to_finish_info(f, token_ids)).transpose()?;
@@ -349,8 +401,7 @@ pub fn to_sequence_output(
         _ => (vec![], vec![], vec![]),
     };
 
-    let sampling_mask = finished
-        .and_then(|finished| finished.sampling_mask.as_ref())
+    let sampling_mask = sampling_mask
         .map(|mask| mask.rows.iter().map(|row| pb::TokenIds { ids: row.clone() }).collect())
         .unwrap_or_default();
 
@@ -413,6 +464,16 @@ fn to_finish_info(finished: &Finished, token_ids: &[u32]) -> Result<pb::FinishIn
         kv_transfer_params: finished.kv_transfer_params.as_deref().and_then(json_to_proto_struct),
         ec_transfer_params: finished.ec_transfer_params.as_deref().and_then(json_to_proto_struct),
         num_cached_tokens: Some(finished.usage.prompt_cache_usage.cached_token_count as u32),
+        weight_versions: finished.weight_versions.as_ref().map(|spans| pb::WeightVersionSpans {
+            spans: spans
+                .iter()
+                .map(|span| pb::WeightVersionSpan {
+                    version: span.version.to_string(),
+                    start: span.start as u32,
+                    end: span.end as u32,
+                })
+                .collect(),
+        }),
     })
 }
 
@@ -491,7 +552,7 @@ pub(super) fn proto_struct_to_json(s: &prost_types::Struct) -> serde_json::Value
     )
 }
 
-fn proto_value_to_json(v: &prost_types::Value) -> serde_json::Value {
+pub(super) fn proto_value_to_json(v: &prost_types::Value) -> serde_json::Value {
     use prost_types::value::Kind;
     match v.kind.as_ref() {
         None | Some(Kind::NullValue(_)) => serde_json::Value::Null,
@@ -597,6 +658,19 @@ mod tests {
     }
 
     #[test]
+    fn grpc_rejects_zero_stream_interval() {
+        for stream in [false, true] {
+            let request = pb::GenerateRequest {
+                stream_interval: Some(0),
+                ..base_request()
+            };
+            let status = to_text_request(request, stream, &served()).unwrap_err();
+            assert_eq!(status.code(), tonic::Code::InvalidArgument);
+            assert!(status.message().contains("stream_interval"));
+        }
+    }
+
+    #[test]
     fn grpc_bad_words_token_ids_survive_protobuf_conversion_and_lowering() {
         let request = pb::GenerateRequest {
             decoding: Some(pb::DecodingParameters {
@@ -629,6 +703,105 @@ mod tests {
             .generate_request;
             let params = engine.sampling_params;
             assert_eq!(params.bad_words_token_ids, Some(vec![vec![5], vec![7, 11]]));
+        }
+    }
+
+    /// An omitted `skip_special_tokens` takes the generation-config default, as
+    /// on the HTTP routes; an explicit value wins.
+    #[test]
+    fn grpc_skip_special_tokens_defaults_to_generation_config() {
+        let mut resolved = Vec::new();
+        for skip_special_tokens in [None, Some(true)] {
+            let request = pb::GenerateRequest {
+                response: Some(pb::ResponseOptions {
+                    skip_special_tokens,
+                    ..Default::default()
+                }),
+                ..base_request()
+            };
+            let text = to_text_request(request, false, &served()).unwrap();
+            let prepared = vllm_text::lower_text_request(
+                text,
+                vec![1],
+                SamplingHints {
+                    default_skip_special_tokens: Some(false),
+                    ..Default::default()
+                },
+                SamplingLimits {
+                    max_model_len: 256,
+                    max_logprobs: 20,
+                    model_vocab_size: 512,
+                    tokenizer_vocab_size: 512,
+                },
+                StructuredOutputBackend::Xgrammar,
+                &TestTokenizer::new(),
+            )
+            .unwrap();
+            resolved.push(prepared.text_request.decode_options.skip_special_tokens);
+        }
+        assert_eq!(resolved, [Some(false), Some(true)]);
+    }
+
+    /// Clients built before `decoding.structured_output` still set the legacy
+    /// inline fields, which must keep constraining generation; setting both is
+    /// ambiguous and rejected.
+    #[test]
+    fn grpc_legacy_structured_output_fields_still_constrain() {
+        use pb::decoding_parameters::LegacyStructuredOutput as Legacy;
+        use pb::structured_output::{Kind, StringChoices};
+
+        let schema = r#"{"type":"object"}"#;
+        let request = |decoding| pb::GenerateRequest {
+            decoding: Some(decoding),
+            ..base_request()
+        };
+        let constraint = |decoding| {
+            let encoded = request(decoding).encode_to_vec();
+            let decoded = pb::GenerateRequest::decode(encoded.as_slice()).unwrap();
+            to_text_request(decoded, false, &served())
+                .map(|text| text.sampling_params.structured_outputs)
+        };
+        for (legacy, kind) in [
+            (
+                Legacy::Json(schema.to_string()),
+                Kind::Json(schema.to_string()),
+            ),
+            (
+                Legacy::Regex("a+".to_string()),
+                Kind::Regex("a+".to_string()),
+            ),
+            (
+                Legacy::Choice(StringChoices {
+                    choices: vec!["yes".to_string(), "no".to_string()],
+                }),
+                Kind::Choice(StringChoices {
+                    choices: vec!["yes".to_string(), "no".to_string()],
+                }),
+            ),
+            (Legacy::JsonObject(true), Kind::JsonObject(true)),
+        ] {
+            let from_legacy = constraint(pb::DecodingParameters {
+                legacy_structured_output: Some(legacy.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+            let from_current = constraint(pb::DecodingParameters {
+                structured_output: Some(pb::StructuredOutput {
+                    kind: Some(kind.clone()),
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+            assert!(from_legacy.is_some(), "{legacy:?}");
+            assert_eq!(from_legacy, from_current, "{legacy:?}");
+
+            let error = constraint(pb::DecodingParameters {
+                legacy_structured_output: Some(legacy),
+                structured_output: Some(pb::StructuredOutput { kind: Some(kind) }),
+                ..Default::default()
+            })
+            .unwrap_err();
+            assert_eq!(error.code(), tonic::Code::InvalidArgument);
         }
     }
 
@@ -757,13 +930,6 @@ mod tests {
             hints.actions[0].payload.get("source"),
             Some(&serde_json::json!("g2"))
         );
-    }
-
-    #[test]
-    fn unset_temperature_defaults_to_greedy() {
-        let text = to_text_request(base_request(), false, &served()).expect("convert ok");
-        // The gRPC API defaults to greedy (0.0) when temperature is not specified.
-        assert_eq!(text.sampling_params.temperature, Some(0.0));
     }
 
     #[test]
@@ -940,7 +1106,6 @@ mod tests {
             finish_reason: reason,
             kv_transfer_params: None,
             ec_transfer_params: None,
-            sampling_mask: None,
             spec_decode_metrics: None,
             weight_versions: None,
             routed_experts: None,
@@ -1053,7 +1218,7 @@ mod tests {
             ..Default::default()
         };
 
-        let out = to_sequence_output("hello", &[10, 20, 30], None, Some(&fin), &opts)
+        let out = to_sequence_output("hello", &[10, 20, 30], None, Some(&fin), None, &opts)
             .expect("sequence output");
         let out = pb::SequenceOutput::decode(out.encode_to_vec().as_slice()).unwrap();
 
@@ -1065,15 +1230,21 @@ mod tests {
 
     #[test]
     fn sequence_output_only_carries_sampling_mask_on_terminal_output() {
-        let mut fin = finished(FinishReason::Length);
-        fin.sampling_mask = Some(SamplingMask {
+        let fin = finished(FinishReason::Length);
+        let mask = SamplingMask {
             rows: vec![vec![1, 10], vec![2, 20]],
-        });
+        };
 
-        let terminal =
-            to_sequence_output("", &[10, 20], None, Some(&fin), &ResponseOpts::default())
-                .expect("terminal output");
-        let intermediate = to_sequence_output("", &[9], None, None, &ResponseOpts::default())
+        let terminal = to_sequence_output(
+            "",
+            &[10, 20],
+            None,
+            Some(&fin),
+            Some(&mask),
+            &ResponseOpts::default(),
+        )
+        .expect("terminal output");
+        let intermediate = to_sequence_output("", &[9], None, None, None, &ResponseOpts::default())
             .expect("intermediate output");
 
         assert_eq!(
