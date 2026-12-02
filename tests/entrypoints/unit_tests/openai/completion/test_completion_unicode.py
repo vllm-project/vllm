@@ -296,7 +296,8 @@ async def test_echo_unicode_offsets_preserve_trimmed_spaces(
 @pytest.fixture(scope="module")
 def unicode_eos_server_args(tmp_path_factory):
     tokenizer = cast(
-        TokenizersBackend, get_tokenizer("mistralai/Mistral-7B-Instruct-v0.3")
+        TokenizersBackend,
+        get_tokenizer("mistralai/Mistral-7B-Instruct-v0.3", tokenizer_mode="hf"),
     )
     backend = Tokenizer.from_str(tokenizer.backend_tokenizer.to_str())
     backend.post_processor = processors.TemplateProcessing(
