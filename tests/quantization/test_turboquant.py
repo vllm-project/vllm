@@ -675,7 +675,7 @@ class TestStoreDecodeRoundTrip:
 
     @pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA BF16 prefill")
     def test_bf16_continuation_prefill_casts_directly_into_kv_buffers(self, tmp_path):
-        """A partial cached page must not create separate BF16 K/V tensors."""
+        """Direct BF16 copies preserve output without allocating cast buffers."""
         from torch.utils._python_dispatch import TorchDispatchMode
         from transformers import Qwen2Config
 
@@ -750,28 +750,46 @@ class TestStoreDecodeRoundTrip:
             query_start_loc_cpu=offsets,
         )
 
-        class RejectPrefixCast(TorchDispatchMode):
+        prefix_shape = (cached, kv_heads, dim)
+
+        class PrefixCastMode(TorchDispatchMode):
+            def __init__(self, explicit_cast):
+                self.explicit_cast = explicit_cast
+                self.prefix_copies = 0
+
             def __torch_dispatch__(self, func, types, args=(), kwargs=None):
                 kwargs = kwargs or {}
                 if func is torch.ops.aten._to_copy.default:
                     tensor = args[0]
                     assert not (
-                        tensor.shape == (cached, kv_heads, dim)
+                        tensor.shape == prefix_shape
                         and tensor.dtype == torch.float16
                         and kwargs.get("dtype") == dtype
                     ), "TurboQuant materialized a BF16 copy of the cached prefix"
+                if func is torch.ops.aten.copy_.default:
+                    dst, src = args[:2]
+                    if (
+                        dst.shape == src.shape == prefix_shape
+                        and dst.dtype == dtype
+                        and src.dtype == torch.float16
+                    ):
+                        self.prefix_copies += 1
+                        if self.explicit_cast:
+                            # Reproduce the old FP16 -> BF16 cast before assignment.
+                            args = (dst, src.to(dtype), *args[2:])
                 return func(*args, **kwargs)
 
+        forward_args = (layer, query, key[cached:], value[cached:], cache, metadata)
         init_workspace_manager(device)
         try:
-            with RejectPrefixCast():
-                output = impl.forward(
-                    layer, query, key[cached:], value[cached:], cache, metadata
-                )
+            with PrefixCastMode(explicit_cast=False) as direct:
+                output = impl.forward(*forward_args).clone()
+            with PrefixCastMode(explicit_cast=True) as explicit:
+                expected = impl.forward(*forward_args)
         finally:
             reset_workspace_manager()
-        assert output.shape == (chunk, heads * dim)
-        assert torch.isfinite(output).all()
+        assert direct.prefix_copies == explicit.prefix_copies == 2
+        torch.testing.assert_close(output, expected, rtol=0, atol=0)
 
     @pytest.mark.parametrize(
         "preset",
