@@ -165,7 +165,7 @@ class SdsaFixture:
         ops.reshape_and_cache_flash(key, value, cache_k, cache_v, slots, *writer_args)
         keys, scales = prefill.indexer_pages(k_cache, self.sdsa.indexer_dtype)
         page, offset = slots // PAGE, slots % PAGE  # the page views are not flat
-        if scales is None:  # BF16 keys as they are, FP8 ones in E4M3 (exact here)
+        if scales is None:  # BF16 or FP8 keys (index_put_ lacks float8)
             key_bytes = index_key.to(keys.dtype).view(torch.uint8)
             keys.view(torch.uint8)[page, offset] = key_bytes
             return
@@ -544,3 +544,34 @@ def test_nvfp4_writer_and_conversion_roundtrip() -> None:
             / original.float().square().mean()
         ).sqrt()
         assert relative_rmse.item() < 0.14
+
+
+@torch.inference_mode()
+def test_write_index_qk_fp8_scaling_and_edge_cases() -> None:
+    """FP8 write saturates keys to +-448, scales each query row by the largest
+    power of two <= 448 / max(|row|), and emits no NaN on zero, tiny or inf
+    rows."""
+    key = torch.tensor(
+        [[600.0, -500.0, 1.5] + [0.0] * 125, [10.0] * 128],
+        dtype=torch.bfloat16,
+        device="cuda",
+    )
+    slots = torch.tensor([1, -1], dtype=torch.int64, device="cuda")
+    keys = torch.zeros(4, 128, dtype=E4M3, device="cuda")
+    query = torch.zeros(5, 128, dtype=torch.bfloat16, device="cuda")
+    query[0, :2] = torch.tensor([2.0, -0.5], dtype=torch.bfloat16)  # scale 128
+    query[1, :2] = torch.tensor([1024.0, -256.0], dtype=torch.bfloat16)  # scale 0.25
+    query[2, 0] = 2.0**-120  # 448 / largest overflows float32 without cap
+    query[3, 0] = float("inf")  # 448 / inf is 0; must not produce NaN
+    # query[4] stays all zeros
+    query_slots = torch.arange(len(query), dtype=torch.int64, device="cuda")
+    packed_query = torch.empty(len(query), 128, dtype=E4M3, device="cuda")
+    prefill.write_index_qk(key, slots, keys, query, query_slots, packed_query)
+    assert keys[1, :3].float().tolist() == [448.0, -448.0, 1.5]
+    assert bool((keys[0].float() == 0).all())  # slot -1 skipped
+    assert packed_query[0, :2].float().tolist() == [256.0, -64.0]
+    assert packed_query[1, :2].float().tolist() == [256.0, -64.0]
+    assert not bool(packed_query.isnan().any())
+    assert packed_query[2, 0].float().item() == 128.0
+    assert packed_query[3, 0].float().item() == 448.0
+    assert bool((packed_query[4].float() == 0).all())

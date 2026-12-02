@@ -28,14 +28,15 @@ import torch
 
 from vllm import _custom_ops as ops
 from vllm import envs
-from vllm.config import ModelConfig
+from vllm.config import CacheConfig
 from vllm.config.utils import config
 from vllm.distributed import get_tp_group
 from vllm.logger import init_logger
+from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.warmup.jit_warmup import VllmJitKernel
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv, round_up
-from vllm.utils.torch_utils import async_tensor_h2d, resolve_kv_cache_dtype_string
+from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.worker.workspace import current_workspace_manager
 
 logger = init_logger(__name__)
@@ -139,15 +140,17 @@ class SdsaConfig:
         return phase == "prefill" if rule == "auto" else rule
 
 
-def get_sdsa_config(text_config: Any, model_config: ModelConfig) -> SdsaConfig:
+def get_sdsa_config(
+    text_config: Any, cache_config: CacheConfig, k_proj: LinearBase
+) -> SdsaConfig:
     """The one place that builds an SDSA layer's config, from the model's text
     config: K is `index_topk`, and the `sdsa_*` fields set the others, each
     "auto" when the checkpoint's config does not have it.
     `--hf-overrides` sets any of them, for example
     `--hf-overrides '{"text_config": {"sdsa_prefill_core": "token"}}'`.
-    `sdsa_indexer_dtype` "auto" gives the format of the checkpoint's KV cache,
-    FP8 or NVFP4, and BF16 for a checkpoint that does not quantize its KV
-    cache. The config is frozen."""
+    `sdsa_indexer_dtype` "auto" follows the KV cache dtype: FP8 for an FP8 KV
+    cache, NVFP4 for an NVFP4 KV cache, and BF16 otherwise. The config is
+    frozen."""
     if text_config.index_topk not in RANK_AND_CAPACITY:
         raise ValueError(
             f"SDSA serves index_topk {list(RANK_AND_CAPACITY)}, "
@@ -158,18 +161,17 @@ def get_sdsa_config(text_config: Any, model_config: ModelConfig) -> SdsaConfig:
     )
     source = "config"
     if indexer_dtype == "auto":
-        kv_cache_format = resolve_kv_cache_dtype_string("auto", model_config)
-        source = "the checkpoint's KV cache format"
-        if kv_cache_format.startswith("fp8"):
-            indexer_dtype = "fp8"
-        elif kv_cache_format == "nvfp4":
-            indexer_dtype = "nvfp4"
-        elif model_config.dtype != torch.bfloat16:
-            raise ValueError(
-                f"SDSA's BF16 indexer needs a BF16 model, got {model_config.dtype}"
-            )
+        kv_cache_dtype = cache_config.cache_dtype
+        if kv_cache_dtype.startswith("fp8"):
+            indexer_dtype, source = "fp8", "KV cache dtype"
+        elif kv_cache_dtype == "nvfp4":
+            indexer_dtype, source = "nvfp4", "KV cache dtype"
         else:
             indexer_dtype, source = "bf16", "model dtype"
+    if indexer_dtype == "bf16" and k_proj.params_dtype != torch.bfloat16:
+        raise ValueError(
+            f"SDSA's BF16 indexer needs a BF16 model, got {k_proj.params_dtype}"
+        )
     sdsa_config = SdsaConfig(
         top_k=text_config.index_topk,
         indexer_dtype=indexer_dtype,
@@ -255,8 +257,8 @@ def indexer_pages(
     cache: torch.Tensor, indexer_dtype: str
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """The keys and scales of an indexer cache, as the SDSA kernels take them:
-    NVFP4 [pages, PAGE, 64] uint8 and [pages, PAGE, 8] E4M3 views, BF16
-    [pages, PAGE, 128] and no scales."""
+    NVFP4 [pages, PAGE, 64] uint8 and [pages, PAGE, 8] E4M3 views, or BF16 /
+    FP8 [pages, PAGE, 128] and no scales."""
     value_type, key_bytes, scale_bytes = INDEXER_FORMATS[indexer_dtype]
     pages = cache.view(torch.uint8).view(-1, PAGE * (key_bytes + scale_bytes))
     keys = pages[:, : PAGE * key_bytes].view(value_type).view(len(pages), PAGE, -1)
@@ -267,7 +269,7 @@ def indexer_pages(
 
 
 def _rows(scales: torch.Tensor | None, rows) -> torch.Tensor | None:
-    """Rows of the NVFP4 query scales; BF16 has none."""
+    """Rows of the NVFP4 query scales; BF16 and FP8 have none."""
     return None if scales is None else scales[rows]
 
 
@@ -392,10 +394,12 @@ def _write_index_qk_kernel(
         if FP8:  # times the power of two that brings its largest value nearest 448
             row = row.to(tl.float32)
             largest = tl.max(tl.abs(row))
-            # The exponent bits of 448 / largest alone: the power of two at or below.
-            exponent = (448.0 / largest).to(tl.int32, bitcast=True) >> 23
+            # Exponent bits of 448 / largest (capped at 2**127 so tiny rows do not
+            # overflow scale to inf and turn zeros into NaN).
+            ratio = tl.minimum(448.0 / largest, 2.0**127)
+            exponent = ratio.to(tl.int32, bitcast=True) >> 23
             scale = (exponent << 23).to(tl.float32, bitcast=True)
-            row *= tl.where(largest > 0, scale, 1.0)
+            row *= tl.where((largest > 0.0) & (largest < float("inf")), scale, 1.0)
             row = tl.clamp(row, -448.0, 448.0).to(tl.float8e4nv)
         tl.store(packed_query + slot * DIM + columns, row)
 

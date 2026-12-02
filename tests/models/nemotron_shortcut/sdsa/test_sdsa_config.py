@@ -20,49 +20,41 @@ from vllm.models.nemotron_shortcut.nvidia.sdsa.attention import (
 
 from ..configuration_nemotron4 import Nemotron4TextConfig as TextConfig
 
-# Stand-ins for the model config: a BF16 checkpoint, and ModelOpt ones whose KV
-# cache is FP8 or NVFP4.
-BF16 = SimpleNamespace(hf_config=SimpleNamespace(), dtype=torch.bfloat16)
-FP8_KV = SimpleNamespace(
-    hf_config=SimpleNamespace(
-        quantization_config={"quant_method": "modelopt", "kv_cache_quant_algo": "FP8"}
-    ),
-    dtype=torch.bfloat16,
-)
-NVFP4_KV = SimpleNamespace(
-    hf_config=SimpleNamespace(
-        quantization_config={"quant_method": "modelopt", "kv_cache_quant_algo": "NVFP4"}
-    ),
-    dtype=torch.bfloat16,
-)
+# Stand-ins for cache_config and k_proj.
+AUTO_KV = SimpleNamespace(cache_dtype="auto")
+FP8_KV = SimpleNamespace(cache_dtype="fp8_e4m3")
+NVFP4_KV = SimpleNamespace(cache_dtype="nvfp4")
+BF16_PROJ = SimpleNamespace(params_dtype=torch.bfloat16)
+FP16_PROJ = SimpleNamespace(params_dtype=torch.float16)
 
 
 def test_sdsa_config_comes_from_the_model_config() -> None:
     """K is index_topk and the sdsa_* fields set the rest, "auto" when the
     config does not have them, as checkpoints' configs do not. An "auto" k cache
-    dtype is the checkpoint's KV cache format, FP8 or NVFP4, and BF16 for a
-    checkpoint without one; a set one wins."""
+    dtype follows the KV cache dtype (FP8 or NVFP4, else BF16); a set one wins."""
     config = TextConfig(index_topk=512, sdsa_prefill_core="token")
     expected = SdsaConfig(top_k=512, indexer_dtype="bf16", prefill_core="token")
-    assert get_sdsa_config(config, BF16) == expected
+    assert get_sdsa_config(config, AUTO_KV, BF16_PROJ) == expected
     config = TextConfig(index_topk=2048)
-    assert get_sdsa_config(config, FP8_KV).indexer_dtype == "fp8"
-    assert get_sdsa_config(config, NVFP4_KV).indexer_dtype == "nvfp4"
+    assert get_sdsa_config(config, FP8_KV, BF16_PROJ).indexer_dtype == "fp8"
+    assert get_sdsa_config(config, NVFP4_KV, BF16_PROJ).indexer_dtype == "nvfp4"
     config = TextConfig(index_topk=2048, sdsa_indexer_dtype="bf16")
-    assert get_sdsa_config(config, NVFP4_KV).indexer_dtype == "bf16"
+    assert get_sdsa_config(config, NVFP4_KV, BF16_PROJ).indexer_dtype == "bf16"
 
 
 def test_sdsa_config_refuses_what_sdsa_does_not_have() -> None:
     """A K other than 512 or 2048, a core that SDSA does not have, and a BF16 k
-    cache for a model that is not BF16."""
+    cache for a model that is not BF16 (whether auto or set)."""
     with pytest.raises(ValueError, match="index_topk"):
-        get_sdsa_config(TextConfig(index_topk=1024), BF16)
+        get_sdsa_config(TextConfig(index_topk=1024), AUTO_KV, BF16_PROJ)
     config = TextConfig(index_topk=512, sdsa_prefill_core="fa5")
     with pytest.raises(ValueError, match="prefill_core"):
-        get_sdsa_config(config, BF16)
-    float16 = SimpleNamespace(hf_config=SimpleNamespace(), dtype=torch.float16)
+        get_sdsa_config(config, AUTO_KV, BF16_PROJ)
     with pytest.raises(ValueError, match="BF16 model"):
-        get_sdsa_config(TextConfig(index_topk=512), float16)
+        get_sdsa_config(TextConfig(index_topk=512), AUTO_KV, FP16_PROJ)
+    config = TextConfig(index_topk=512, sdsa_indexer_dtype="bf16")
+    with pytest.raises(ValueError, match="BF16 model"):
+        get_sdsa_config(config, FP8_KV, FP16_PROJ)
 
 
 def compilation(mode, splitting_ops, use_inductor_graph_partition=False):

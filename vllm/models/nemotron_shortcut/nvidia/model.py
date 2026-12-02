@@ -23,7 +23,7 @@ from torch import nn
 from transformers import PreTrainedConfig
 
 from vllm.compilation.decorators import support_torch_compile
-from vllm.config import CacheConfig, ModelConfig, VllmConfig, get_current_vllm_config
+from vllm.config import CacheConfig, ModelConfig, VllmConfig
 from vllm.config.parallel import ParallelConfig
 from vllm.distributed import get_pp_group, get_tensor_model_parallel_world_size
 from vllm.distributed.utils import divide
@@ -186,7 +186,7 @@ class NemotronShortcutSparseAttention(nn.Module):
         )
         self.attn = SdsaAttention(
             num_heads=self.num_heads,
-            sdsa_config=get_sdsa_config(config, get_current_vllm_config().model_config),
+            sdsa_config=get_sdsa_config(config, cache_config, self.indexer["k_proj"]),
             buffers=sdsa_buffers,
             cache_config=cache_config,
             quant_config=quant_config,
