@@ -26,6 +26,7 @@ from vllm.v1.attention.backend import (
     AttentionCGSupport,
     AttentionImpl,
     AttentionLayer,
+    AttentionMetadata,
     AttentionMetadataBuilder,
     AttentionType,
     CommonAttentionMetadata,
@@ -55,7 +56,7 @@ def _workspace(
 
 
 @dataclass
-class BeamDFlash2AttentionMetadata:
+class BeamDFlash2AttentionMetadata(AttentionMetadata):
     num_actual_tokens: int
     num_reqs: int
     max_query_len: int
