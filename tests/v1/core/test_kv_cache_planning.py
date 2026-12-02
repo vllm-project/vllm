@@ -2430,9 +2430,9 @@ def test_kv_cache_groups_tp_replicas(specs, tp_size, dcp_size, expected):
 
 
 def test_shrink_kv_cache_config_keeps_tensors_and_checks_fit():
-    """Shrinking to the measured block count lowers `num_blocks` and the
-    stages' tensors' sizes; their placements keep describing the reserved
-    capacity. A count too small for `max_model_len` is rejected."""
+    """Shrinking to the measured block count lowers `num_blocks`; the stages'
+    placements keep describing the reserved capacity. A count too small for
+    `max_model_len` is rejected."""
     spec = new_kv_cache_spec()
     vllm_config = VllmConfig(
         model_config=ModelConfig(max_model_len=spec.block_size * 4)
@@ -2449,9 +2449,7 @@ def test_shrink_kv_cache_config_keeps_tensors_and_checks_fit():
 
     kv_cache_planning.shrink_kv_cache_config(vllm_config, config, 10)
     assert config.num_blocks == 10
-    assert config.for_stage(0).kv_cache_tensors == [
-        replace(tensor, size=tensor.size * 10 // 16) for tensor in reserved
-    ]
+    assert config.for_stage(0).kv_cache_tensors == reserved
 
     # 4 blocks are needed for max_model_len plus the null block.
     with pytest.raises(ValueError, match="max seq len"):
@@ -2577,32 +2575,3 @@ def test_finalize_extensible_kv_cache_auto_max_model_len_no_room():
     measured = [CompilationTimes(0.0, 0.0, num_kv_blocks=1)]
     with pytest.raises(ValueError, match="gpu_memory_utilization"):
         kv_cache_planning.finalize_extensible_kv_cache(vllm_config, config, measured)
-
-
-def test_shrink_kv_cache_config_leaves_host_resident_tensors():
-    """HiSparse's host pool is sized by its own block count, not the device
-    pool's, so the measured shrink leaves host-resident tensors as is."""
-    spec = new_kv_cache_spec()
-    vllm_config = VllmConfig(
-        model_config=ModelConfig(max_model_len=spec.block_size * 4)
-    )
-    vllm_config.cache_config.kv_cache_layout = "LBNHC"
-    groups = [new_kv_cache_group(["layer.0", "layer.1"], spec)]
-    config = kv_cache_planning.get_kv_cache_config_from_groups(
-        vllm_config, groups, num_blocks=16
-    )
-    host_tensor = KVCacheTensor(
-        size=16 * 3000,
-        layers=["host.0"],
-        layer_stride=16 * 3000,
-        block_stride=3000,
-        host_resident=True,
-    )
-    config.kv_cache_tensors.insert(0, host_tensor)
-    as_single_stage(config)
-
-    kv_cache_planning.shrink_kv_cache_config(vllm_config, config, 10)
-    assert config.num_blocks == 10
-    tensors = config.for_stage(0).kv_cache_tensors
-    assert tensors[0] == host_tensor
-    assert tensors[1].size == 2 * spec.page_size_bytes * 10

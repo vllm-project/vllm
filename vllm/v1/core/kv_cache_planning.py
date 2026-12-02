@@ -1613,28 +1613,13 @@ class DefaultKVCacheConfigBuilder(KVCacheConfigBuilder):
 def shrink_kv_cache_config(
     vllm_config: VllmConfig, kv_cache_config: KVCacheConfig, num_blocks: int
 ) -> None:
-    """Lower the scheduler's num_blocks in place after measured sizing. The
-    stages' tensors' size follows (their strides and offsets keep describing
-    the reservation). Raises if max_model_len no longer fits.
+    """Lower the scheduler's num_blocks in place after measured sizing; the
+    stages' placements keep describing the reservation. Raises if
+    max_model_len no longer fits.
     """
     builder = get_kv_cache_config_builder(vllm_config)
-    reserved = kv_cache_config.num_blocks
-    assert num_blocks <= reserved and kv_cache_config.pipeline is not None
-    kv_cache_config.pipeline = replace(
-        kv_cache_config.pipeline,
-        stages=tuple(
-            replace(
-                stage,
-                kv_cache_tensors=tuple(
-                    tensor
-                    if tensor.host_resident
-                    else replace(tensor, size=num_blocks * tensor.size // reserved)
-                    for tensor in stage.kv_cache_tensors
-                ),
-            )
-            for stage in kv_cache_config.pipeline.stages
-        ),
-    )
+    assert num_blocks <= kv_cache_config.num_blocks
+    assert kv_cache_config.pipeline is not None
     for stage in kv_cache_config.pipeline.stages:
         groups = kv_cache_config.pipeline.stage_groups(stage)
         if groups:

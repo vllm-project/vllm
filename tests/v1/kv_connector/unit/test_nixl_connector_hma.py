@@ -24,6 +24,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl import base_worker as bw
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     NixlAgentMetadata,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import (
+    get_representative_spec_type,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.worker import (
     NixlConnectorWorker,
 )
@@ -681,6 +684,9 @@ def test_logical_to_kernel_block_ids_with_hma():
     worker._physical_blocks_per_logical_kv_block = 2
     # FA + SW groups (neither is MambaSpec, so both get expanded)
     worker.kv_cache_config = make_kv_cache_config(block_size=16, swa_enabled=True)
+    worker._group_spec_types = tuple(
+        get_representative_spec_type(g) for g in worker.kv_cache_config.transfer_groups
+    )
 
     # Test conversion: FA + SW group
     logical_block_ids = [[0, 1, 2], [3, 4]]
@@ -2173,6 +2179,9 @@ def test_logical_to_kernel_block_ids_with_remote_ratio(
         block_size=16,
         mamba_enabled=mamba_enabled,
         swa_enabled=swa_enabled,
+    )
+    worker._group_spec_types = tuple(
+        get_representative_spec_type(g) for g in worker.kv_cache_config.transfer_groups
     )
 
     result = worker._logical_to_kernel_block_ids(

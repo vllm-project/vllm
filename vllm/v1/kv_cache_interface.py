@@ -832,7 +832,8 @@ class KVCacheStage:
     layers: frozenset[str]
     """The stage's layers."""
     kv_cache_tensors: tuple[KVCacheTensor, ...]
-    """How each worker of the stage places its layers' KV cache."""
+    """How each worker of the stage places its layers' KV cache in the
+    allocation planned for it."""
 
 
 @dataclass(frozen=True, slots=True)

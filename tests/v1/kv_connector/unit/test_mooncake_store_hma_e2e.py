@@ -162,7 +162,7 @@ def _build_worker_with_dict_store(vllm_config, kv_cache_config, store):
             mock_pcp.return_value.world_size = 1
             mock_dcp.return_value.world_size = 1
             worker = mooncake_store_worker.MooncakeStoreWorker(
-                vllm_config, kv_cache_config=kv_cache_config
+                vllm_config, kv_cache_config=as_single_stage(kv_cache_config)
             )
     return worker
 

@@ -4618,8 +4618,8 @@ def _register_with_mocked_threads(
 def _refresh_group_tp_replication_factors(
     worker: mooncake_store_worker.MooncakeStoreWorker,
 ) -> None:
-    worker._kv_cache_config = replace(
-        worker._kv_cache_config, kv_cache_groups=list(worker._kv_cache_groups)
+    worker._kv_cache_config = as_single_stage(
+        replace(worker._kv_cache_config, kv_cache_groups=list(worker._kv_cache_groups))
     )
     worker._group_tp_replication_factors = (
         worker._compute_group_tp_replication_factors()
@@ -4772,13 +4772,13 @@ def test_mooncake_lookup_reuses_resolved_hash_checkpoint(
     ):
         scheduler = MooncakeStoreScheduler(
             config,
-            as_single_stage(KVCacheConfig(
+            KVCacheConfig(
                 num_blocks=128,
                 kv_cache_tensors=[],
                 kv_cache_groups=groups,
                 # The hit alignment the engine core resolves for this config.
                 cache_hit_alignment_tokens=prefix_match_unit or 16,
-            )),
+            ),
         )
     assert scheduler.enable_partial_hash_hits
     hash_block_size = prefix_match_unit or 16
@@ -4842,12 +4842,12 @@ def test_scheduler_follows_core_hit_alignment(alignment, expected):
     ):
         scheduler = MooncakeStoreScheduler(
             config,
-            as_single_stage(KVCacheConfig(
+            KVCacheConfig(
                 num_blocks=128,
                 kv_cache_tensors=[],
                 kv_cache_groups=groups,
                 cache_hit_alignment_tokens=alignment,
-            )),
+            ),
         )
 
     assert scheduler.enable_partial_hash_hits is expected
