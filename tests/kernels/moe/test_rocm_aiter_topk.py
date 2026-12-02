@@ -14,6 +14,7 @@ import importlib.util
 import pytest
 import torch
 
+import vllm.envs as envs
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_random_seed
 
@@ -435,6 +436,47 @@ def test_rocm_aiter_shared_routed_router(
     else:
         expected_shared = torch.ones_like(weights[:, topk:])
     torch.testing.assert_close(weights[:, topk:], expected_shared)
+
+
+@pytest.fixture
+def aiter_moe_batch_invariant(monkeypatch: pytest.MonkeyPatch):
+    for name in ("VLLM_ROCM_USE_AITER", "VLLM_ROCM_USE_AITER_MOE"):
+        monkeypatch.setenv(name, "1")
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+    rocm_aiter_ops.refresh_env_variables()
+    yield
+    monkeypatch.undo()
+    rocm_aiter_ops.refresh_env_variables()
+
+
+@pytest.mark.parametrize("num_tokens", [1024, 4097])
+def test_rocm_aiter_softmax_routing_is_batch_invariant(
+    aiter_moe_batch_invariant, num_tokens: int
+):
+    """Under VLLM_BATCH_INVARIANT a token's routing must not depend on how many
+    tokens share its launch. AITER's topk_gating rounds the weights differently
+    from 1024 tokens up, and launches above 4096 tokens go to topk_softmax.
+
+    DeepSeek-V2-Lite routing: 64 experts, top-6, no renormalization.
+    """
+    num_experts, topk, num_ref = 64, 6, 64
+    router = create_fused_moe_router(
+        top_k=topk, global_num_experts=num_experts, renormalize=False
+    )
+
+    set_random_seed(0)
+    logits = (torch.randn((num_tokens, num_experts), device="cuda") * 4).to(
+        torch.bfloat16
+    )
+    hidden_states = torch.empty((num_tokens, 16), dtype=torch.bfloat16, device="cuda")
+    weights, ids = router.select_experts(hidden_states, logits)
+    ref_weights, ref_ids = router.select_experts(
+        hidden_states[:num_ref], logits[:num_ref]
+    )
+
+    assert torch.equal(ids[:num_ref], ref_ids)
+    assert torch.equal(weights[:num_ref], ref_weights)
 
 
 def test_rocm_aiter_topk_gating_torch_compile_compatibility():

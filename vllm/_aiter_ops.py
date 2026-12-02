@@ -2529,7 +2529,14 @@ class rocm_aiter_ops:
         CDNA3 and CDNA4 only (gfx942, gfx950): those are the targets it was
         measured on. Other AITER targets keep the legacy `topk_softmax`
         launcher (softmax) or the native `vllm_topk_sigmoid` (sigmoid).
+
+        Off under `VLLM_BATCH_INVARIANT`: its routing weights round differently
+        from 1024 tokens up, and differently again from the `topk_softmax` that
+        serves the launches it does not take.
         """
+        if envs.VLLM_BATCH_INVARIANT:
+            return False
+
         from vllm.platforms.rocm import get_cdna_version
 
         return cls.is_fused_moe_enabled() and get_cdna_version() in (3, 4)
