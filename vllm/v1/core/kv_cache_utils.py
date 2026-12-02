@@ -163,7 +163,7 @@ class KVCacheBlock:
 
     # Block ID, ranging from 0 to num_gpu_blocks - 1.
     block_id: int
-    # Reference count. A slab's first block counts for all the slab's blocks.
+    # Reference count.
     ref_cnt: int = 0
     # Deferred frees may contain blocks from multiple pools. Weak to avoid ref cycles.
     pool: "weakref.ref[BlockPool] | None" = field(
@@ -183,14 +183,6 @@ class KVCacheBlock:
 
     # Whether the block is a null block that should never be cached.
     is_null: bool = False
-
-    # Position in its pool. It is the block ID unless the block's slab holds
-    # several blocks, whose IDs the group that holds the slab numbers.
-    index: int = field(default=-1, kw_only=True)
-
-    def __post_init__(self) -> None:
-        if self.index < 0:
-            self.index = self.block_id
 
     def set_block_hash(
         self,

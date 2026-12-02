@@ -138,7 +138,9 @@ class KVCacheCoordinator(ABC):
                 kv_cache_group,
                 max_in_flight_tokens=max_in_flight_tokens,
                 max_model_len=max_model_len,
-                block_pool=self.block_pool,
+                block_pool=self.block_pool.slab_pool.get_block_pool(
+                    kv_cache_group.blocks_per_slab
+                ),
                 enable_caching=enable_caching,
                 kv_cache_group_id=i,
                 dcp_world_size=dcp_world_size,
@@ -566,7 +568,7 @@ class UnitaryKVCacheCoordinator(KVCacheCoordinator):
             block_hashes=block_hashes,
             max_length=max_cache_hit_length,
             kv_cache_group_ids=[0],
-            block_pool=self.block_pool,
+            block_pool=self.single_type_managers[0].block_pool,
             block_size=self.group_block_size,
             manager_config=self.manager_config,
             alignment_tokens=self.block_size,

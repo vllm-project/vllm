@@ -2063,7 +2063,8 @@ def test_real_model_layout_pull_copies_every_page(model, p_layout, d_layout):
         ids: list[list[int]] = [[] for _ in side_groups]
         for i in order:
             n = _blocks_per_request(side_groups[i])
-            ids[i] = [b.block_id for b in pool.get_new_blocks(n, side_groups[i])[:n]]
+            group_pool = pool.slab_pool.get_block_pool(side_groups[i].blocks_per_slab)
+            ids[i] = [b.block_id for b in group_pool.get_new_blocks(n)[:n]]
         return ids
 
     p_ids = allocate(p_kv_config, range(len(groups)))

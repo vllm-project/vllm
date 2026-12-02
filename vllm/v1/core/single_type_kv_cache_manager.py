@@ -487,9 +487,7 @@ class SingleTypeKVCacheManager(ABC):
         ) - len(req_blocks)
         req_blocks.extend([self._null_block] * max(num_null_blocks, 0))
         num_new_blocks = max(0, num_computed_blocks - len(req_blocks))
-        allocated_blocks = self.block_pool.get_new_blocks(
-            num_new_blocks, self.kv_cache_group
-        )
+        allocated_blocks = self.block_pool.get_new_blocks(num_new_blocks)
         req_blocks.extend(allocated_blocks)
         if self._record_new_block_ids and record_for_zeroing:
             self.new_block_ids.extend(b.block_id for b in allocated_blocks)
@@ -536,9 +534,7 @@ class SingleTypeKVCacheManager(ABC):
         if num_new_blocks <= 0:
             return null_blocks + cow_blocks
         else:
-            new_blocks = self.block_pool.get_new_blocks(
-                num_new_blocks, self.kv_cache_group
-            )
+            new_blocks = self.block_pool.get_new_blocks(num_new_blocks)
             req_blocks.extend(new_blocks)
             if self._record_new_block_ids:
                 self.new_block_ids.extend(b.block_id for b in new_blocks)

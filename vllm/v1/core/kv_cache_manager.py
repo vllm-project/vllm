@@ -295,8 +295,12 @@ class KVCacheManager:
         # The last token is always recomputed.
         max_blocks = min(len(block_hashes), (request.num_tokens - 1) // block_size)
         num_blocks = num_tokens // block_size
-        while num_blocks < max_blocks and self.block_pool.get_cached_block(
-            block_hashes[num_blocks], self.prefix_probe_group_ids
+        managers = self.coordinator.single_type_managers
+        while num_blocks < max_blocks and all(
+            managers[group_id].block_pool.get_cached_block(
+                block_hashes[num_blocks], [group_id]
+            )
+            for group_id in self.prefix_probe_group_ids
         ):
             num_blocks += 1
         return num_blocks * block_size
