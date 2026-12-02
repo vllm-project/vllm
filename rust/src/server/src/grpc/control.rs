@@ -544,28 +544,6 @@ impl pb::control_server::Control for ControlServiceImpl {
         Ok(Response::new(pb::ResetPrefixCacheResponse { success }))
     }
 
-    async fn reset_mm_cache(
-        &self,
-        _request: Request<pb::ResetMmCacheRequest>,
-    ) -> Result<Response<pb::ResetMmCacheResponse>, Status> {
-        self.state
-            .reset_mm_cache()
-            .await
-            .map_err(|error| utility_status("reset_mm_cache", error))?;
-        Ok(Response::new(pb::ResetMmCacheResponse {}))
-    }
-
-    async fn reset_encoder_cache(
-        &self,
-        _request: Request<pb::ResetEncoderCacheRequest>,
-    ) -> Result<Response<pb::ResetEncoderCacheResponse>, Status> {
-        self.client()
-            .reset_encoder_cache()
-            .await
-            .map_err(|error| utility_status("reset_encoder_cache", error))?;
-        Ok(Response::new(pb::ResetEncoderCacheResponse {}))
-    }
-
     async fn start_profile(
         &self,
         request: Request<pb::StartProfileRequest>,

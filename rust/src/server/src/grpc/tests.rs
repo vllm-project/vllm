@@ -2815,7 +2815,7 @@ async fn control_forwards_weight_update_without_pause_guard() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn control_resets_engine_caches() {
+async fn control_resets_prefix_cache() {
     let (inference_service, control_service, engine_health, engine_task) =
         setup_grpc_service_with_engine_script(
             b"engine-grpc-cache-reset".to_vec(),
@@ -2832,8 +2832,6 @@ async fn control_resets_engine_caches() {
                         args,
                         Value::Array(vec![Value::Boolean(false), Value::Boolean(true)])
                     );
-                    reply_utility(dealer, push, "reset_mm_cache", Value::Nil).await;
-                    reply_utility(dealer, push, "reset_encoder_cache", Value::Nil).await;
                 })
             },
         )
@@ -2856,14 +2854,6 @@ async fn control_resets_engine_caches() {
         .expect("reset prefix cache")
         .into_inner();
     assert!(!response.success, "the engine's refusal reaches the caller");
-    client
-        .reset_mm_cache(pb::ResetMmCacheRequest {})
-        .await
-        .expect("reset multi-modal cache");
-    client
-        .reset_encoder_cache(pb::ResetEncoderCacheRequest {})
-        .await
-        .expect("reset encoder cache");
 
     engine_task.await.expect("mock engine task");
     server_task.abort();

@@ -39,10 +39,7 @@ service Control {
   rpc UpdateWeightVersion (UpdateWeightVersionRequest) returns (UpdateWeightVersionResponse) {}
   rpc GetWeightVersion (GetWeightVersionRequest) returns (GetWeightVersionResponse) {}
 
-  // Cache resets.
   rpc ResetPrefixCache (ResetPrefixCacheRequest) returns (ResetPrefixCacheResponse) {}
-  rpc ResetMmCache (ResetMmCacheRequest) returns (ResetMmCacheResponse) {}
-  rpc ResetEncoderCache (ResetEncoderCacheRequest) returns (ResetEncoderCacheResponse) {}
 
   // Engine profiling. Returns FAILED_PRECONDITION unless the server was started
   // with a profiler configured.
@@ -191,7 +188,7 @@ message GetWeightVersionRequest {}
 message GetWeightVersionResponse { string weight_version = 1; }
 
 // ======================================================================================
-// Cache resets and profiling
+// Prefix cache reset and profiling
 // ======================================================================================
 
 message ResetPrefixCacheRequest {
@@ -203,12 +200,6 @@ message ResetPrefixCacheRequest {
 }
 // `success` is true only when every engine reset its cache.
 message ResetPrefixCacheResponse { bool success = 1; }
-
-message ResetMmCacheRequest {}
-message ResetMmCacheResponse {}
-
-message ResetEncoderCacheRequest {}
-message ResetEncoderCacheResponse {}
 
 message StartProfileRequest {
   // Trace file name prefix: 1-128 ASCII letters, digits, '.', '_' or '-',

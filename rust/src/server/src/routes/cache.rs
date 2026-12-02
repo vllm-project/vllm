@@ -45,9 +45,15 @@ pub async fn reset_prefix_cache(
 /// Reset the multi-modal cache.
 pub async fn reset_mm_cache(State(state): State<Arc<AppState>>) -> Result<StatusCode, ApiError> {
     state
+        .engine_core_client()
         .reset_mm_cache()
         .await
         .map_err(|error| utility_call_error("reset_mm_cache", error))?;
+
+    // Also clear the frontend-side (P0) shm cache so both sides stay in sync.
+    if let Some(cache) = state.chat.mm_processor_cache() {
+        cache.clear();
+    }
 
     Ok(StatusCode::OK)
 }
