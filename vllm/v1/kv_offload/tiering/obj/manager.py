@@ -31,7 +31,10 @@ from vllm.v1.kv_offload.tiering.base import (
     SecondaryTierManager,
     TransferJob,
 )
-from vllm.v1.kv_offload.tiering.obj.config import ObjStoreConfig
+from vllm.v1.kv_offload.tiering.obj.config import (
+    InfiniaStoreConfig,
+    ObjStoreConfig,
+)
 
 if TYPE_CHECKING:
     from nixl._api import nixl_prepped_dlist_handle, nixl_xfer_handle
@@ -117,7 +120,9 @@ class ObjAsyncLookupManager(AsyncLookupManager):
             )
             for k in keys
         ]
-        results = self._tier._agent.query_memory(descriptors, "OBJ", "OBJ")
+        results = self._tier._agent.query_memory(
+            descriptors, self._tier._backend_name, self._tier._mem_type
+        )
         return (r is not None for r in results)
 
 
@@ -149,7 +154,8 @@ class ObjectStoreSecondaryTierManager(SecondaryTierManager):
         tier_type: Tier type identifier, set by SecondaryTierFactory.
         store_config: Object store connection parameters (see ObjStoreConfig).
         prefix: Key prefix prepended to all object keys.
-        io_threads: Number of NIXL I/O threads.
+        io_threads: Number of NIXL I/O threads. Only used by the OBJ
+            backend; the INFINIA backend does not accept this parameter.
         enable_kv_events: Emit BlockStored KV events for blocks
             successfully stored to this tier. Effective only when KV
             cache events are enabled globally (kv_events_config).
@@ -189,9 +195,37 @@ class ObjectStoreSecondaryTierManager(SecondaryTierManager):
 
         agent_config = nixl_agent_config(backends=[], capture_telemetry=True)
         self._agent = nixl_agent("ObjAgent", agent_config)
-        obj_config = ObjStoreConfig(**store_config)
-        params = {**obj_config.to_nixl_params(), "num_threads": str(io_threads)}
-        self._agent.create_backend("OBJ", params)
+
+        # Choose the NIXL backend and parameter mapping based on tier_type.
+        #
+        # - "obj"     -> generic S3-compatible object store via the "OBJ" plugin
+        # - "infinia" -> Infinia object-store backend via the "INFINIA" plugin
+        if tier_type == "obj":
+            backend_name = "OBJ"
+            cfg = ObjStoreConfig(**store_config)
+            params = cfg.to_nixl_params()
+            # The OBJ plugin sizes its internal I/O thread pool from this.
+            params["num_threads"] = str(io_threads)
+        elif tier_type == "infinia":
+            backend_name = "INFINIA"
+            cfg = InfiniaStoreConfig(**store_config)
+            params = cfg.to_nixl_params()
+            # The INFINIA plugin does not accept a num_threads parameter;
+            # its concurrency is tuned via sthreads/num_buffers/etc. instead.
+        else:
+            raise ValueError(
+                f"Unsupported tier_type {tier_type!r} for "
+                "ObjectStoreSecondaryTierManager"
+            )
+
+        # Remember which backend plugin this tier instance is bound to and
+        # the NIXL memory type used for object storage.  For all object-store
+        # plugins (including INFINIA), the mem_type is always "OBJ"; the
+        # backend_name distinguishes which plugin implementation is active.
+        self._backend_name: str = backend_name
+        self._mem_type: str = "OBJ"
+
+        self._agent.create_backend(self._backend_name, params)
         self._transfers: dict[int, TransferEntry] = {}
         # Buffered results awaiting the next get_finished_jobs() call:
         # submission-time failures + poll-time completions accumulated
@@ -256,7 +290,9 @@ class ObjectStoreSecondaryTierManager(SecondaryTierManager):
 
     def _exists(self, obj_key: str) -> bool:
         results = self._agent.query_memory(
-            [(_PROBE_ADDR, _PROBE_LEN, _PROBE_DEV_ID, obj_key)], "OBJ", "OBJ"
+            [(_PROBE_ADDR, _PROBE_LEN, _PROBE_DEV_ID, obj_key)],
+            self._backend_name,
+            self._mem_type,
         )
         return results[0] is not None
 
@@ -278,15 +314,19 @@ class ObjectStoreSecondaryTierManager(SecondaryTierManager):
         ]
         self._next_obj_dev_id += len(nixl_files)
 
-        files_desc = self._agent.register_memory(nixl_files, "OBJ")
+        files_desc = self._agent.register_memory(nixl_files, self._mem_type)
         if files_desc is None:
-            logger.warning("register_memory (OBJ) failed for job %d", job_id)
+            logger.warning(
+                "register_memory (%s) failed for job %d", self._mem_type, job_id
+            )
             self._pending_results.append(JobResult(job_id=job_id, success=False))
             return
 
         obj_handle = self._agent.prep_xfer_dlist("ObjAgent", files_desc.trim())
         if not obj_handle:
-            logger.warning("prep_xfer_dlist (OBJ) failed for job %d", job_id)
+            logger.warning(
+                "prep_xfer_dlist (%s) failed for job %d", self._mem_type, job_id
+            )
             self._agent.deregister_memory(files_desc)
             self._pending_results.append(JobResult(job_id=job_id, success=False))
             return

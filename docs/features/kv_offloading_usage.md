@@ -383,6 +383,21 @@ For example, to enable the accelerated (S3-over-RDMA) object-store engine of a s
 
 Object keys follow the same run-configuration digest scheme as the filesystem tier (see [On-Disk Layout](#on-disk-layout)) and are stored under the optional `prefix`. The [Cross-Process Sharing](#cross-process-sharing) behavior applies to shared buckets as well, so instances sharing a bucket produce identical keys for identical content; set a shared `PYTHONHASHSEED` if you want a custom seed. At startup the tier probes object store connectivity and fails fast with a configuration error if the bucket is unreachable.
 
+### Infinia
+
+The Infinia tier (`type: "infinia"`) offloads blocks to an Infinia object store through the NIXL INFINIA backend. It reuses the same `ObjectStoreSecondaryTierManager` as the `obj` tier, which shares the `prefix`, `io_threads`, `enable_kv_events`, `locality`, and `access_mode` fields, but identifies storage by cluster / tenant / subtenant / dataset instead of bucket / endpoint, and `store_config` takes `InfiniaStoreConfig` fields instead of `ObjStoreConfig` fields.
+
+`store_config` fields:
+
+| Key | Required | Example | Notes |
+| --- | --- | --- | --- |
+| `cluster` | no | `"cluster1"` | Infinia cluster identifier. |
+| `tenant` | no | `"red"` | Infinia tenant identifier. |
+| `subtenant` | no | `"red"` | Infinia subtenant identifier. |
+| `dataset` | no | `"red"` | Infinia dataset identifier. |
+
+The NIXL INFINIA plugin also accepts additional tuning parameters (thread counts, buffer/ring sizing, core masks, DMA-BUF, retries, batching, etc.) via `store_config`, a TOML config file, or environment variables. See the [NIXL INFINIA plugin README](https://github.com/ai-dynamo/nixl/blob/main/src/plugins/infinia/README.md) for the full, up-to-date parameter list and precedence rules across the three configuration methods.
+
 ### P2P (Including P/D)
 
 The P2P tier (`type: "p2p"`) shares completed KV blocks between vLLM instances over RDMA via NIXL. Each instance binds a control socket on `host:port` and exchanges blocks directly with peers — no shared filesystem required.
