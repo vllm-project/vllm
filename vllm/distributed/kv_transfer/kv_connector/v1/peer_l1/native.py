@@ -85,6 +85,7 @@ def library():
         "owner_absorb": [ptr, ptr, size, ptr, u64, ptr, size, u64],
         "owner_deferred_rows": [ptr, ptr, size],
         "owner_complete_absorb": [ptr, u64, ptr],
+        "owner_trim_reserve": [ptr, u64],
         **{
             f"owner_{name}": [ptr]
             for name in (
@@ -350,6 +351,10 @@ class NativeOwner:
 
     def admission_reserve(self) -> int:
         return self._lib.l1_owner_reserve(self._handle)
+
+    def trim_admission_reserve(self, max_reserve: int) -> int:
+        """Trim unused credits under the same lock as incoming acquires."""
+        return self._lib.l1_owner_trim_reserve(self._handle, max_reserve)
 
     def pending(self) -> bool:
         return bool(self._lib.l1_owner_pending(self._handle))

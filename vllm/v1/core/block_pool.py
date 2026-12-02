@@ -62,6 +62,10 @@ class BlockLeaseGuard(Protocol):
         """Free blocks reserved against new external pins during allocation."""
         ...
 
+    def trim_admission_reserve(self, max_reserve: int) -> None:
+        """Give unused external pin credits back to a pending allocation."""
+        ...
+
     def reset_scope(self) -> AbstractContextManager[bool]:
         """Freeze leases, yield reset readiness, and always unfreeze on exit."""
         ...
@@ -1036,6 +1040,15 @@ class BlockPool:
         free = self.free_block_queue.num_free_blocks
         if self.lease_guard is not None:
             free = max(0, free - self.lease_guard.admission_reserve())
+        return free
+
+    def get_num_free_blocks_for_admission(self, required: int) -> int:
+        """Try to return unused lease credits when physical free rows suffice."""
+        free = self.get_num_free_blocks()
+        physical_free = self.free_block_queue.num_free_blocks
+        if self.lease_guard is not None and free < required <= physical_free:
+            self.lease_guard.trim_admission_reserve(physical_free - required)
+            free = self.get_num_free_blocks()
         return free
 
     def get_num_uncached_free_blocks(self, limit: int) -> int:

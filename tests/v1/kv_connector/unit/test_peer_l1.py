@@ -3346,3 +3346,41 @@ def test_match_shares_rpc_deadline_and_keeps_authorized_hits(
         reader.finished(request.request_id)
         reader.close()
         assert winner.refs == 0
+
+
+@pytest.mark.parametrize(
+    "free,maximum,rows,watermark,reserved,full_input,chunk",
+    [
+        (9000, 16384, 8500, 0, 0, True, 1),
+        (90, 10, 80, 5, 0, True, 1),
+        (90, 10, 80, 0, 5, False, 80),
+    ],
+)
+def test_allocate_slots_reclaims_unused_peer_credits(
+    adaptive_peer, free, maximum, rows, watermark, reserved, full_input, chunk
+):
+    from tests.v1.core.test_prefix_caching import make_request
+    from vllm.utils.hashing import sha256
+
+    peer, pool, _ = adaptive_peer(
+        free, maximum, max_model_len=16 * rows, watermark=watermark / (free + 1)
+    )
+    manager = peer._manager
+    initial = min(maximum, free // 9)
+    assert manager.watermark_blocks == watermark
+    assert pool.get_num_free_blocks() == free - initial
+    assert peer.admission_reserve() == initial
+    request = make_request("trim-reserve", list(range(16 * rows)), 16, sha256)
+    allocated = manager.allocate_slots(
+        request,
+        chunk * 16,
+        reserved_blocks=reserved,
+        full_sequence_must_fit=full_input,
+    )
+    assert allocated is not None
+    assert len(allocated.blocks[0]) == chunk
+    assert peer.admission_reserve() == free - rows - watermark - reserved
+    assert peer._owner.admission_reserve() == peer.admission_reserve()
+    manager.free(request)
+    peer.build()
+    assert peer.admission_reserve() == initial

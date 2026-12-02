@@ -265,8 +265,9 @@ def adaptive_peer(scheduler_resources):
     base, _, _ = scheduler_resources
     with ExitStack() as stack:
 
-        def create(free, maximum, **options):
+        def create(free, maximum, *, max_model_len=1024, watermark=0.0, **options):
             config = deepcopy(base.config)
+            config.model_config.max_model_len = max_model_len
             config.kv_transfer_config.kv_connector_extra_config.update(options)
             cache = KVCacheConfig(
                 free + 1,
@@ -277,7 +278,8 @@ def adaptive_peer(scheduler_resources):
             )
             manager = KVCacheManager(
                 cache,
-                max_model_len=1024,
+                max_model_len=max_model_len,
+                watermark=watermark,
                 enable_caching=True,
                 scheduler_block_size=16,
                 hash_block_size=16,

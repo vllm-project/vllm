@@ -852,6 +852,16 @@ class Owner {
     std::lock_guard<std::mutex> lock(mutex_);
     return window_ - withheld_;
   }
+  uint64_t trim_reserve(uint64_t max_reserve) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto reserve = window_ - withheld_;
+    if (max_reserve < reserve && withheld_ + max_reserve >= new_pins_) {
+      window_ = withheld_ + max_reserve;
+      ++generation_;
+      budget_stats();
+    }
+    return window_ - withheld_;
+  }
   void complete_absorb(uint64_t free_blocks, uint64_t* stats) {
     std::lock_guard<std::mutex> lock(mutex_);
     for (auto id : budget_releases_) {

@@ -881,3 +881,43 @@ def test_decode_window_tail_budget_bounds_coordinator_calls(
         )
         assert lookups == [expected]
         assert source.refs == cap
+
+
+def test_decode_admission_trim_preserves_a_pin_acquired_after_absorb(adaptive_peer):
+    peer, pool, channel = adaptive_peer(
+        90, 10, max_model_len=80 * 16, role="decode", protected_cap_blocks=20
+    )
+    manager = peer._manager
+    blocks, keys = _publish_blocks(peer, pool, 6)
+    pool.free_blocks(blocks, evict_first=True)
+    peer.build()
+    assert pool.free_block_queue.num_free_blocks == 90
+    assert peer.admission_reserve() == 10
+    # The RPC runs after the reserve observed at absorb. Its six new pins make
+    # trimming to five unsafe even though the raw free list still has 90 rows.
+    raced = channel.acquire_exact(keys)
+    assert raced is not None
+    request = make_request("trim-racing-pin", list(range(80 * 16)), 16, sha256)
+    assert manager.allocate_slots(request, 80 * 16, reserved_blocks=5) is None
+    assert peer.admission_reserve() == peer._owner.admission_reserve() == 10
+    assert peer._owner.refs == 6
+
+    channel.cancel_unsubmitted(raced.sequence)
+    wait_until(lambda: not channel.cleanup.pending)
+    peer.build()
+    head = next(iter(pool.free_block_queue.iter_blocks_after(None)))
+    head_index = blocks.index(head)
+    pinned = channel.acquire_exact(keys[head_index : head_index + 1])
+    assert pinned is not None and pinned.rows == (head.block_id,)
+    allocated = manager.allocate_slots(request, 80 * 16, reserved_blocks=5)
+    assert allocated is not None and len(allocated.blocks[0]) == 80
+    assert head not in allocated.blocks[0]
+    assert head.block_hash is None and peer._owner.refs == 1
+    assert peer.admission_reserve() == peer._owner.admission_reserve() == 4
+
+    manager.free(request)
+    channel.cancel_unsubmitted(pinned.sequence)
+    wait_until(lambda: not channel.cleanup.pending)
+    peer.build()
+    assert pool.free_block_queue.num_free_blocks == 90
+    assert peer.admission_reserve() == 10

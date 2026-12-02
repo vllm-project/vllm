@@ -473,6 +473,10 @@ class PeerScheduler:
     def admission_reserve(self) -> int:
         return self._reserve
 
+    def trim_admission_reserve(self, max_reserve: int) -> None:
+        if self._owner is not None:
+            self._reserve = self._owner.trim_admission_reserve(max_reserve)
+
     @contextmanager
     def reset_scope(self):
         """Freeze new grants while the caller attempts a synchronous pool reset.

@@ -82,6 +82,10 @@ int64_t l1_owner_deferred_rows(void* owner, int64_t* out, size_t n) noexcept {
 int64_t l1_owner_reserve(void* owner) noexcept {
   return checked([&] { return handle<Owner>(owner)->reserve(); });
 }
+int64_t l1_owner_trim_reserve(void* owner, uint64_t max_reserve) noexcept {
+  return checked(
+      [&] { return handle<Owner>(owner)->trim_reserve(max_reserve); });
+}
 int64_t l1_owner_complete_absorb(void* owner, uint64_t free_blocks,
                                  uint64_t* stats) noexcept {
   return checked([&] {
