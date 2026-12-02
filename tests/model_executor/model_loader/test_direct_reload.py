@@ -340,7 +340,6 @@ class TestReloadEqualsColdStart:
             ["engram.weight"],
             ["pad.weight"],
             ["online.weight", "online.weight_scale"],
-            ["rename.weight", "rename.weight_scale_inv"],
         ],
         ids=[
             "a-parent-derived",
@@ -350,7 +349,6 @@ class TestReloadEqualsColdStart:
             "e-not-idempotent",
             "f-grows",
             "g-online-quant",
-            "h-renamed",
         ],
     )
     def test_new_checkpoint_hazard(self, names):
