@@ -12,8 +12,8 @@ import vllm.v1.core.kv_cache_utils as kv_cache_utils
 from tests.v1.core.utils import (
     chunked_local_layer,
     full_layer,
-    get_scheduler_kv_cache_config,
     get_kv_cache_configs,
+    get_scheduler_kv_cache_config,
     mamba_layer,
     new_kv_cache_group,
     new_kv_cache_layer,
