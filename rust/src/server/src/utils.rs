@@ -85,14 +85,12 @@ impl Event {
 /// The terminal SSE event of an OpenAI-style stream.
 pub(crate) const SSE_DONE_FRAME: &[u8] = b"data: [DONE]\n\n";
 
-/// Frame a JSON payload as one SSE `data:` event, the bytes the HTTP routes
-/// send for [`Event::json`].
-pub(crate) fn sse_data_frame(payload: &[u8]) -> Vec<u8> {
-    let mut frame = Vec::with_capacity(payload.len() + 8);
-    frame.extend_from_slice(b"data: ");
-    frame.extend_from_slice(payload);
-    frame.extend_from_slice(b"\n\n");
-    frame
+/// Append `payload` to `events` as one SSE `data:` event, the bytes the HTTP
+/// routes send for [`Event::json`].
+pub(crate) fn write_sse_data(events: &mut Vec<u8>, payload: &impl Serialize) {
+    events.extend_from_slice(b"data: ");
+    serde_json::to_writer(&mut *events, payload).expect("SSE payload must serialize to JSON");
+    events.extend_from_slice(b"\n\n");
 }
 
 /// Convert one chunk stream into OpenAI-style SSE events.

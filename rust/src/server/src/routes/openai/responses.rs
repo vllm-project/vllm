@@ -85,7 +85,7 @@ pub async fn create_responses(
     // Echo the values the engine uses, as Python does, rather than the request's.
     let response = build_response(
         prepared.meta,
-        chat_stream.sampling(),
+        chat_stream.sampling().expect("submitted requests have resolved sampling"),
         prepared.request_id,
         created_at,
     );

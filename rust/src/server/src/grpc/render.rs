@@ -14,7 +14,7 @@ use axum::http::HeaderMap;
 use futures::{Stream, StreamExt as _, stream};
 use itertools::Itertools as _;
 use llm_multimodal::ImageDetail;
-use thiserror_ext::AsReport as _;
+use serde::Serialize;
 use tokio::sync::oneshot;
 use tonic::{Request, Response, Status, Streaming};
 use tracing::{info_span, warn};
@@ -22,11 +22,12 @@ use tracing_futures::Instrument as _;
 use uuid::Uuid;
 use vllm_chat::{
     AssistantContentBlock, AssistantToolCall, ChatContent, ChatContentPart, ChatEvent, ChatMessage,
-    ChatOptions, ChatRequest, ChatTool, ChatToolChoice, DetokenizeChunk, GenerationPromptMode,
-    ResolvedToolContext, SamplingParams,
+    ChatOptions, ChatRequest, ChatTool, ChatToolChoice, GenerationPromptMode, ResolvedToolContext,
+    SamplingParams,
 };
 use vllm_engine_core_client::protocol::output::StopReason;
 use vllm_engine_core_client::protocol::request::ReasoningParserKwargs;
+use vllm_llm::{GenerateOutput, PromptCacheUsage};
 use vllm_text::{
     FinishReason, PromptTruncation, PromptTruncationLimit, TextDecodeOptions, TruncationSide,
 };
@@ -41,10 +42,10 @@ use crate::render::RenderContext;
 use crate::routes::openai::ChatCompletionRequest;
 use crate::routes::openai::chat_completions::convert::PreparedRequest;
 use crate::routes::openai::chat_completions::{
-    ChatOutputContext, chat_completion_chunk_json, collect_chat_completion_json,
+    ChatOutputContext, chat_completion_chunks, collect_chat_completion_json,
 };
 use crate::routes::render::{LoweredChatRender, lower_chat_render_request};
-use crate::utils::{SSE_DONE_FRAME, sse_data_frame, unix_timestamp};
+use crate::utils::{SSE_DONE_FRAME, unix_timestamp, write_sse_data};
 
 pub(crate) type RenderGrpcService<S> = RenderServer<RenderServiceImpl<S>>;
 
@@ -365,6 +366,7 @@ async fn derender_stream(
     let (end_tx, end_rx) = oneshot::channel();
     let inbound = DerenderInbound {
         messages: inbound,
+        request_id: chat_request.request_id.clone(),
         stop_strings: chat_request.decode_options.stop_strings.clone().unwrap_or_default(),
         requested_logprobs: options.requested_logprobs,
         end_tx: Some(end_tx),
@@ -380,7 +382,7 @@ async fn derender_stream(
     };
     let chunks = stream::unfold(Some(inbound), |inbound| async move {
         let mut inbound = inbound?;
-        match inbound.next_chunk().await {
+        match inbound.next_output().await {
             Ok(chunk) => {
                 let inbound = chunk.finish_reason.is_none().then_some(inbound);
                 Some((chunk, inbound))
@@ -427,7 +429,7 @@ async fn derender_stream(
     let mut end = DerenderEnd::new(end_rx, done_rx);
 
     if stream {
-        let chunks = chat_completion_chunk_json(events, context);
+        let chunks = chat_completion_chunks(events, context);
         Ok(derender_sse_responses(Box::pin(chunks), end).boxed())
     } else {
         Ok(stream::once(async move {
@@ -453,6 +455,7 @@ struct DecodedFinish {
 /// The request stream of a DerenderStream after its start message.
 struct DerenderInbound {
     messages: Streaming<pb::DerenderStreamRequest>,
+    request_id: String,
     /// The `stop` of the rendered request.
     stop_strings: Vec<String>,
     /// Whether the body sets `logprobs`, so each output with tokens must carry
@@ -468,7 +471,7 @@ impl DerenderInbound {
     /// Read the next output chunk. A stop string reported in the final chunk
     /// must be one of the request's, as text before it may have been sent
     /// already. A finished chunk reports its finish info through `end_tx`.
-    async fn next_chunk(&mut self) -> Result<DetokenizeChunk, Status> {
+    async fn next_output(&mut self) -> Result<GenerateOutput, Status> {
         use pb::derender_stream_request::Request as StreamRequest;
 
         // The first GenerateStream response carries only `prompt_info`.
@@ -513,7 +516,7 @@ impl DerenderInbound {
             )));
         }
         let finish_info = output.finish_info.clone();
-        let chunk = chunk_from_proto(output)?;
+        let chunk = output_from_proto(self.request_id.clone(), output)?;
         if self.requested_logprobs && chunk.logprobs.is_none() && !chunk.token_ids.is_empty() {
             return Err(Status::internal(
                 "the body requested logprobs but the output has none: set \
@@ -597,8 +600,8 @@ impl DerenderEnd {
 /// A failure after events went out is sent in-band, as the HTTP route does;
 /// errors of the request stream end the RPC with a status.
 #[try_stream]
-async fn derender_sse_responses(
-    chunks: Pin<Box<dyn Stream<Item = Result<Vec<u8>, ApiError>> + Send>>,
+async fn derender_sse_responses<T: Serialize>(
+    chunks: impl Stream<Item = Result<T, ApiError>> + Unpin,
     mut end: DerenderEnd,
     mut y: TryYielder<pb::DerenderStreamResponse, Status>,
 ) -> Result<(), Status> {
@@ -609,14 +612,12 @@ async fn derender_sse_responses(
         let mut events = Vec::new();
         for chunk in batch {
             match chunk {
-                Ok(json) => events.extend(sse_data_frame(&json)),
+                Ok(chunk) => write_sse_data(&mut events, &chunk),
                 Err(error) => {
                     if let Some(status) = end.input_error() {
                         return Err(status);
                     }
-                    let response = serde_json::to_vec(&error.to_error_response())
-                        .map_err(|error| Status::internal(error.to_report_string()))?;
-                    events.extend(sse_data_frame(&response));
+                    write_sse_data(&mut events, &error.to_error_response());
                     events.extend(SSE_DONE_FRAME);
                     y.yield_ok(events_response(events, Vec::new())).await;
                     return Ok(());
@@ -689,13 +690,22 @@ fn detokenized_finish_info(
     })
 }
 
-fn chunk_from_proto(output: pb::SequenceOutput) -> Result<DetokenizeChunk, Status> {
+fn output_from_proto(
+    request_id: String,
+    output: pb::SequenceOutput,
+) -> Result<GenerateOutput, Status> {
     let finish_info = output.finish_info.as_ref();
-    Ok(DetokenizeChunk {
+    Ok(GenerateOutput {
+        request_id,
+        prompt_info: None,
         logprobs: convert::output_logprobs_from_proto(&output)?,
         finish_reason: finish_info.and_then(finish_reason_from_proto),
-        num_cached_tokens: finish_info.and_then(|info| info.num_cached_tokens).unwrap_or_default()
-            as usize,
+        prompt_cache_usage: PromptCacheUsage {
+            cached_token_count: finish_info
+                .and_then(|info| info.num_cached_tokens)
+                .unwrap_or_default() as usize,
+            ..Default::default()
+        },
         kv_transfer_params: finish_info
             .and_then(|info| info.kv_transfer_params.as_ref())
             .map(|params| Box::new(convert::proto_struct_to_json(params))),
@@ -703,6 +713,11 @@ fn chunk_from_proto(output: pb::SequenceOutput) -> Result<DetokenizeChunk, Statu
             .and_then(|info| info.ec_transfer_params.as_ref())
             .map(|params| Box::new(convert::proto_struct_to_json(params))),
         token_ids: output.token_ids,
+        sampling_mask: None,
+        spec_decode_metrics: None,
+        weight_versions: Default::default(),
+        routed_experts: Default::default(),
+        timestamps: Default::default(),
     })
 }
 

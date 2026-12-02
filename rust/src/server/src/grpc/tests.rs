@@ -4864,6 +4864,12 @@ async fn derender_stream_rejects_unsupported_requests() {
             serde_json::json!({"return_weight_versions": true}),
             tonic::Code::Unimplemented,
         ),
+        (
+            "non-string `chat_template` kwarg",
+            pb::Api::Chat as i32,
+            serde_json::json!({"chat_template_kwargs": {"chat_template": 1}}),
+            tonic::Code::InvalidArgument,
+        ),
     ] {
         let mut start = derender_start_request(derender_body(serde_json::json!({}))).await;
         let Some(pb::derender_stream_request::Request::Start(inner)) = &mut start.request else {

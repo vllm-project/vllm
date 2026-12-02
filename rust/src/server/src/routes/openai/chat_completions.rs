@@ -15,6 +15,7 @@ use axum::extract::rejection::JsonRejection;
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use futures::{Stream, StreamExt as _, future};
+use serde::Serialize;
 use serde_json::Value;
 use thiserror_ext::AsReport as _;
 use tracing::{debug, error, info};
@@ -156,12 +157,12 @@ pub(crate) struct ChatOutputContext {
     pub count_reasoning_tokens: bool,
 }
 
-/// Serialize the chat-completion chunks of one event stream, in the order of
-/// the `chat_completions` SSE stream.
-pub(crate) fn chat_completion_chunk_json(
+/// Convert one event stream into chat-completion chunks, in the order of the
+/// `chat_completions` SSE stream.
+pub(crate) fn chat_completion_chunks(
     stream: impl ChatEventStreamTrait + Unpin,
     context: ChatOutputContext,
-) -> impl Stream<Item = Result<Vec<u8>, ApiError>> + Send {
+) -> impl Stream<Item = Result<impl Serialize + Send, ApiError>> + Send {
     chat_completion_chunk_stream(
         stream,
         None,
@@ -173,7 +174,6 @@ pub(crate) fn chat_completion_chunk_json(
         context.count_reasoning_tokens,
         context.options,
     )
-    .map(|chunk| chunk.and_then(|chunk| serialize_json(&chunk)))
 }
 
 /// Collect one event stream into the serialized `chat.completion` body.
@@ -192,11 +192,7 @@ pub(crate) async fn collect_chat_completion_json(
         context.options,
     )
     .await?;
-    serialize_json(&response)
-}
-
-fn serialize_json(value: &impl serde::Serialize) -> Result<Vec<u8>, ApiError> {
-    serde_json::to_vec(value).map_err(|error| {
+    serde_json::to_vec(&response).map_err(|error| {
         server_error!("failed to serialize response: {}", error.to_report_string())
     })
 }

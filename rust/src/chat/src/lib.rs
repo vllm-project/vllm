@@ -70,9 +70,11 @@ use tracing::warn;
 use vllm_engine_core_client::protocol::dtype::ModelDtype;
 use vllm_engine_core_client::protocol::request::ReasoningParserKwargs;
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputBackend;
-use vllm_llm::{GenerateOutput, GeneratePromptInfo, Llm, Logprobs, PromptCacheUsage};
+use vllm_llm::{GenerateOutput, GeneratePromptInfo, Llm};
 use vllm_metrics::{METRICS, RenderRequestType};
-use vllm_text::{EffectiveSampling, Prompt, TextLlm, TextRequest, TextRequestProcessor};
+use vllm_text::{
+    EffectiveSampling, Prompt, TextLlm, TextOutputStream, TextRequest, TextRequestProcessor,
+};
 
 /// Chat request preparation shared by inference and render-only frontends.
 pub struct ChatRequestProcessor {
@@ -98,23 +100,6 @@ pub struct ChatRequestProcessor {
 }
 
 static OUTPUT_GRAMMAR_SKIPPED_ONCE: Once = Once::new();
-
-/// One chunk of output generated elsewhere, for
-/// [`ChatRequestProcessor::detokenize_stream`].
-#[derive(Debug, Clone, Default)]
-pub struct DetokenizeChunk {
-    pub token_ids: Vec<u32>,
-    /// Logprobs aligned with `token_ids`, when generated.
-    pub logprobs: Option<Logprobs>,
-    /// Set on the final chunk only.
-    pub finish_reason: Option<FinishReason>,
-    /// Prompt tokens served from cache; set on the final chunk only.
-    pub num_cached_tokens: usize,
-    /// Set on the final chunk only.
-    pub kv_transfer_params: Option<Box<serde_json::Value>>,
-    /// Set on the final chunk only.
-    pub ec_transfer_params: Option<Box<serde_json::Value>>,
-}
 
 impl ChatRequestProcessor {
     /// Create a processor using the engine's effective model dtype and context
@@ -351,13 +336,7 @@ impl ChatRequestProcessor {
         text_processor: &TextRequestProcessor,
         mm_cache: Option<&multimodal::MmProcessorCache>,
     ) -> Result<PreparedChatRequest> {
-        request.validate()?;
-        self.map_reasoning_effort(&mut request);
-        request.chat_options.normalize_template_kwargs()?;
-
-        let mut output_processors = (0..n.get())
-            .map(|_| self.new_output_processor(&mut request))
-            .collect::<Result<Vec<_>>>()?;
+        let mut output_processors = self.new_output_processors(&mut request, n)?;
         let (mut text_request, prompt_text) = self.prepare_text_request(request, mm_cache).await?;
 
         // Initialize the output processors from the final prompt token IDs and
@@ -392,35 +371,35 @@ impl ChatRequestProcessor {
         })
     }
 
-    /// Parse output chunks generated elsewhere for a prepared request,
+    /// Parse outputs generated elsewhere for a prepared request,
     /// emitting deltas, without an engine.
     ///
     /// `request` must be the request passed to [`Self::prepare`] and
     /// `prompt_token_ids` the prompt it produced, so that parsers resolve and
     /// initialize the same way as they would during generation.
     ///
-    /// The stream ends at the first chunk with a finish reason, or earlier when
+    /// `outputs` need no `prompt_info`, which is set from `prompt_token_ids`.
+    /// The stream ends at the first output with a finish reason, or earlier when
     /// a stop string in `request.decode_options` matches, dropping `outputs`.
     /// It fails if `outputs` ends without a finish reason. With
     /// `request.intermediate` the events are incremental deltas, otherwise the
     /// output arrives whole at the end.
     ///
-    /// The returned stream's [`ChatEventStream::sampling`] holds only the
-    /// request's own values, as model defaults are resolved where generation
-    /// happens.
+    /// The returned stream has no [`ChatEventStream::sampling`], as the values
+    /// are resolved where generation happens.
     pub fn detokenize_stream(
         &self,
         mut request: ChatRequest,
         text_processor: &TextRequestProcessor,
         prompt_token_ids: Vec<u32>,
-        outputs: impl Stream<Item = DetokenizeChunk> + Send + Unpin + 'static,
+        outputs: impl Stream<Item = GenerateOutput> + Send + Unpin + 'static,
     ) -> Result<ChatEventStream> {
-        request.validate()?;
+        let mut output_processor = self
+            .new_output_processors(&mut request, NonZeroU32::MIN)?
+            .pop()
+            .expect("one output processor per sample");
         // Decoding skips the text request, which validates these in generation.
         request.decode_options.validate(&request.request_id)?;
-        self.map_reasoning_effort(&mut request);
-
-        let mut output_processor = self.new_output_processor(&mut request)?;
         output_processor.initialize(&prompt_token_ids)?;
         // Resolve the generation-config default like the text request would, so
         // that decoding matches the worker's.
@@ -429,38 +408,16 @@ impl ChatRequestProcessor {
             .skip_special_tokens
             .or(text_processor.default_skip_special_tokens()?);
 
-        let request_id = request.request_id.clone();
-        let sampling = EffectiveSampling {
-            temperature: request.sampling_params.temperature.unwrap_or(1.0),
-            top_p: request.sampling_params.top_p.unwrap_or(1.0),
-            max_tokens: request.sampling_params.max_tokens.unwrap_or(0),
-            presence_penalty: request.sampling_params.presence_penalty.unwrap_or(0.0),
-            frequency_penalty: request.sampling_params.frequency_penalty.unwrap_or(0.0),
-        };
         // The decoder reads the prompt from the first output.
         let mut prompt_info = Some(Box::new(GeneratePromptInfo {
             prompt_token_ids: prompt_token_ids.into(),
             prompt_logprobs: None,
             prompt_token_id_logprobs: None,
         }));
-        let outputs = outputs.map(move |chunk| {
+        let outputs = outputs.map(move |output| {
             Ok(GenerateOutput {
-                request_id: request_id.clone(),
                 prompt_info: prompt_info.take(),
-                token_ids: chunk.token_ids,
-                logprobs: chunk.logprobs,
-                finish_reason: chunk.finish_reason,
-                prompt_cache_usage: PromptCacheUsage {
-                    cached_token_count: chunk.num_cached_tokens,
-                    ..Default::default()
-                },
-                kv_transfer_params: chunk.kv_transfer_params,
-                ec_transfer_params: chunk.ec_transfer_params,
-                sampling_mask: None,
-                spec_decode_metrics: None,
-                weight_versions: Default::default(),
-                routed_experts: Default::default(),
-                timestamps: Default::default(),
+                ..output
             })
         });
         let decoded_stream = vllm_text::output::decoded_text_event_stream(
@@ -469,12 +426,8 @@ impl ChatRequestProcessor {
             outputs,
             request.decode_options,
             request.intermediate,
-        )
-        .map_err(Error::from)
-        .boxed();
-
-        let events = output_processor.process(decoded_stream)?;
-        Ok(ChatEventStream::new(request.request_id, sampling, events))
+        );
+        chat_event_stream(request.request_id, None, output_processor, decoded_stream)
     }
 
     /// Effective reasoning parser name, if parsing is enabled.
@@ -482,14 +435,39 @@ impl ChatRequestProcessor {
         self.backend.reasoning_parser_name()
     }
 
-    fn new_output_processor(&self, request: &mut ChatRequest) -> Result<DynChatOutputProcessor> {
-        self.backend.new_chat_output_processor(
-            request,
-            NewChatOutputProcessorOptions {
-                tool_strict_level: self.tool_strict_level,
-            },
-        )
+    /// Validate and normalize `request`, and build its output processors, one
+    /// per sample.
+    fn new_output_processors(
+        &self,
+        request: &mut ChatRequest,
+        n: NonZeroU32,
+    ) -> Result<Vec<DynChatOutputProcessor>> {
+        request.validate()?;
+        self.map_reasoning_effort(request);
+        request.chat_options.normalize_template_kwargs()?;
+
+        (0..n.get())
+            .map(|_| {
+                self.backend.new_chat_output_processor(
+                    request,
+                    NewChatOutputProcessorOptions {
+                        tool_strict_level: self.tool_strict_level,
+                    },
+                )
+            })
+            .collect()
     }
+}
+
+/// Parse one sample's decoded text into chat events.
+fn chat_event_stream(
+    request_id: String,
+    sampling: Option<EffectiveSampling>,
+    output_processor: DynChatOutputProcessor,
+    decoded_stream: impl TextOutputStream,
+) -> Result<ChatEventStream> {
+    let events = output_processor.process(decoded_stream.map_err(Error::from).boxed())?;
+    Ok(ChatEventStream::new(request_id, sampling, events))
 }
 
 /// One chat request rendered, tokenized, and ready for submission.
@@ -675,12 +653,13 @@ impl ChatLlm {
             .into_iter()
             .zip(decoded_streams)
             .map(|(output_processor, decoded_stream)| {
-                let structured_stream =
-                    output_processor.process(decoded_stream.map_err(Error::from).boxed())?;
-                Ok(
-                    ChatEventStream::new(request_id.clone(), sampling, structured_stream)
-                        .with_prompt_text(prompt_text.clone()),
-                )
+                let stream = chat_event_stream(
+                    request_id.clone(),
+                    Some(sampling),
+                    output_processor,
+                    decoded_stream,
+                )?;
+                Ok(stream.with_prompt_text(prompt_text.clone()))
             })
             .collect()
     }

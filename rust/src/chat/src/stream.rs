@@ -48,14 +48,14 @@ pub struct CollectedAssistantMessage {
 pub struct ChatEventStream {
     request_id: String,
     prompt_text: Option<String>,
-    sampling: EffectiveSampling,
+    sampling: Option<EffectiveSampling>,
     inner: Pin<Box<dyn Stream<Item = Result<ChatEvent>> + Send>>,
 }
 
 impl ChatEventStream {
     pub(crate) fn new(
         request_id: String,
-        sampling: EffectiveSampling,
+        sampling: Option<EffectiveSampling>,
         inner: impl crate::output::ChatEventStream,
     ) -> Self {
         Self {
@@ -100,8 +100,8 @@ impl ChatEventStream {
     }
 
     /// Return the sampling values the engine uses for this request, after
-    /// model defaults are applied.
-    pub fn sampling(&self) -> EffectiveSampling {
+    /// model defaults are applied, or `None` for output generated elsewhere.
+    pub fn sampling(&self) -> Option<EffectiveSampling> {
         self.sampling
     }
 
@@ -207,25 +207,15 @@ mod tests {
         DecodedLogprobs, DecodedPositionLogprobs, DecodedPromptLogprobs, DecodedTokenLogprob,
     };
 
-    use super::{ChatEventStream, CollectedAssistantMessage, EffectiveSampling};
+    use super::{ChatEventStream, CollectedAssistantMessage};
     use crate::error::Error;
     use crate::event::{ChatEvent, ChatTokenUsage};
-
-    fn test_sampling() -> EffectiveSampling {
-        EffectiveSampling {
-            temperature: 1.0,
-            top_p: 1.0,
-            max_tokens: 16,
-            presence_penalty: 0.0,
-            frequency_penalty: 0.0,
-        }
-    }
 
     #[tokio::test]
     async fn collect_message_requires_terminal_done_event() {
         let stream = ChatEventStream::new(
             "chat-missing-done".to_string(),
-            test_sampling(),
+            None,
             stream::iter([Ok(ChatEvent::Start {
                 prompt_token_ids: vec![].into(),
                 prompt_cache_usage: Default::default(),
@@ -245,7 +235,7 @@ mod tests {
     async fn collect_message_retains_prompt_and_sample_logprobs() {
         let stream = ChatEventStream::new(
             "chat-logprobs".to_string(),
-            test_sampling(),
+            None,
             stream::iter(vec![
                 Ok(ChatEvent::Start {
                     prompt_token_ids: vec![10, 11].into(),
