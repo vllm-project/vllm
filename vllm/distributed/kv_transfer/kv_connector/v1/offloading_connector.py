@@ -80,6 +80,19 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         return False
 
     @property
+    def supports_mrope_kv_cache_isolation(self) -> bool:
+        extra_config = self._kv_transfer_config.kv_connector_extra_config
+        spec_name = extra_config.get("spec_name", "CPUOffloadingSpec")
+        if spec_name in ("CPUOffloadingSpec", "FSOffloadingSpec"):
+            return True
+        # A P2P handoff uses the same keys as shared offloading, so it cannot
+        # proceed when the request bypasses offloading.
+        return spec_name == "TieringOffloadingSpec" and all(
+            tier["type"] in ("example", "fs", "obj", "kvcr")
+            for tier in extra_config.get("secondary_tiers", ())
+        )
+
+    @property
     def supports_transfer_polling(self) -> bool:
         return True
 
@@ -169,6 +182,8 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         self, request: "Request", num_computed_tokens: int
     ) -> tuple[int | None, bool]:
         assert self.connector_scheduler is not None
+        if request.skip_shared_kv_cache:
+            return 0, False
         return self.connector_scheduler.get_num_new_matched_tokens(
             request,
             num_computed_tokens,

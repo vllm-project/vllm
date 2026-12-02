@@ -323,6 +323,8 @@ class KVCacheCoordinator(ABC):
                 (including tokens that are already cached).
 
         """
+        if request.skip_shared_kv_cache:
+            return
         boundaries = replay_boundaries(
             request.num_prompt_tokens,
             num_hash_lookahead_tokens=self.block_pool.num_hash_lookahead_tokens,
@@ -370,7 +372,8 @@ class KVCacheCoordinator(ABC):
 
         """
         for manager in self.single_type_managers:
-            manager.cache_blocks_on_free(request)
+            if not request.skip_shared_kv_cache:
+                manager.cache_blocks_on_free(request)
             manager.free(request.request_id)
 
     def pop_blocks_for_free(self, request: Request) -> list[KVCacheBlock]:
@@ -389,7 +392,8 @@ class KVCacheCoordinator(ABC):
         """
         blocks: list[KVCacheBlock] = []
         for manager in self.single_type_managers:
-            manager.cache_blocks_on_free(request)
+            if not request.skip_shared_kv_cache:
+                manager.cache_blocks_on_free(request)
             blocks.extend(manager.pop_blocks_for_free(request.request_id))
         return blocks
 

@@ -137,6 +137,7 @@ def make_request(
     num_hash_lookahead_tokens: int = 0,
     session_id: str | None = None,
     sampling_params: SamplingParams | None = None,
+    transferred_mrope_position_delta: int | None = None,
 ):
     mm_features = []
     if mm_positions is not None:
@@ -166,6 +167,7 @@ def make_request(
             block_size, hash_fn, num_hash_lookahead_tokens
         ),
         session_id=session_id,
+        transferred_mrope_position_delta=transferred_mrope_position_delta,
     )
 
 
@@ -2631,6 +2633,51 @@ def test_extend_cached_prefix():
     assert manager.extend_cached_prefix(req, 48) == 64
     req_64 = make_request("req_64", prompt[:64], block_size, sha256)
     assert manager.extend_cached_prefix(req_64, 0) == 48
+
+
+@pytest.mark.parametrize("delay_cache_blocks", [False, True])
+def test_transferred_mrope_positions_skip_shared_prefix_cache(delay_cache_blocks):
+    block_size = 16
+    manager = make_kv_cache_manager(
+        make_kv_cache_config(block_size, 20),
+        max_model_len=8192,
+        enable_caching=True,
+        hash_block_size=block_size,
+    )
+    prefix = list(range(block_size))
+    writer = make_request(
+        "writer", prefix + [16], block_size, sha256, transferred_mrope_position_delta=0
+    )
+    assert manager.allocate_slots(writer, writer.num_tokens) is not None
+    manager.free(writer)
+    free_blocks = manager.block_pool.get_num_free_blocks()
+
+    prompt = prefix + [17] * (block_size + 1)
+    shifted = make_request(
+        "shifted", prompt, block_size, sha256, transferred_mrope_position_delta=1
+    )
+    ordinary = make_request("ordinary", prompt, block_size, sha256)
+    assert manager.get_num_cached_tokens(ordinary) == block_size
+    assert manager.get_num_cached_tokens(shifted) == 0
+    assert manager.extend_cached_prefix(shifted, 0) == 0
+    assert manager.get_computed_blocks(shifted)[1] == 0
+    assert manager.get_computed_blocks_for_connector(shifted)[1] == 0
+
+    external_tokens = block_size if delay_cache_blocks else 0
+    blocks = manager.allocate_slots(
+        shifted,
+        shifted.num_tokens - external_tokens,
+        num_external_computed_tokens=external_tokens,
+        delay_cache_blocks=delay_cache_blocks,
+    )
+    assert blocks is not None
+    assert len(manager.get_block_ids(shifted.request_id)[0]) == 3
+    assert manager.get_num_cached_tokens(ordinary) == block_size
+
+    manager.cache_blocks(shifted, shifted.num_tokens)
+    manager.free(shifted)
+    assert manager.block_pool.get_num_free_blocks() == free_blocks
+    assert manager.get_computed_blocks(ordinary)[1] == block_size
 
 
 def test_prefill_hybrid_model():
@@ -6713,9 +6760,15 @@ def test_mamba_shared_prefix_reuse_under_zero_retention():
 
 
 @pytest.mark.parametrize("lookahead", [0, 1])
-def test_mamba_sparse_retention_caches_decode_resume_state_on_free(lookahead):
+@pytest.mark.parametrize(
+    ("release", "transferred_mrope_position_delta"),
+    [("free", None), ("free", 1), ("pop", 1)],
+)
+def test_mamba_sparse_retention_caches_decode_resume_state_on_free(
+    lookahead, release, transferred_mrope_position_delta
+):
     """Sparse retention caches only the latest decode-crossed Mamba state, once
-    the request is freed, so the next turn replaying the output hits there."""
+    the request is freed, unless it skips shared caching."""
     block_size = 16
     kv_cache_config = _make_hybrid_kv_cache_config(block_size, 200, ["full", "mamba"])
     # Lookahead hashes come with MTP, which also reserves speculative blocks.
@@ -6730,21 +6783,30 @@ def test_mamba_sparse_retention_caches_decode_resume_state_on_free(lookahead):
     )
 
     prompt = [i for i in range(3) for _ in range(block_size)] + [3] * 4
+    isolated = transferred_mrope_position_delta is not None
     req0 = make_request(
-        "0", prompt, block_size, sha256, num_hash_lookahead_tokens=lookahead
+        "0",
+        prompt,
+        block_size,
+        sha256,
+        num_hash_lookahead_tokens=lookahead,
+        transferred_mrope_position_delta=transferred_mrope_position_delta,
     )
     for chunk_end in (16, 32, 48, 52):
         blocks = manager.allocate_slots(
             req0,
             chunk_end - req0.num_computed_tokens,
             num_lookahead_tokens=lookahead,
+            delay_cache_blocks=isolated,
         )
         assert blocks is not None
         req0.num_computed_tokens = chunk_end
     # Decode crosses boundaries 64, 80 and 96.
     for token in range(100, 156):
         req0.append_output_token_ids(token)
-        blocks = manager.allocate_slots(req0, 1, num_lookahead_tokens=lookahead)
+        blocks = manager.allocate_slots(
+            req0, 1, num_lookahead_tokens=lookahead, delay_cache_blocks=isolated
+        )
         assert blocks is not None
         req0.num_computed_tokens += 1
 
@@ -6758,9 +6820,12 @@ def test_mamba_sparse_retention_caches_decode_resume_state_on_free(lookahead):
         }
 
     # Block 2 holds the replay boundary (51 -> 48); block 5 the state at 96.
-    assert cached_mamba_blocks() == {2}
-    manager.free(req0)
-    assert cached_mamba_blocks() == {2, 5}
+    assert cached_mamba_blocks() == (set() if isolated else {2})
+    if release == "pop":
+        manager.block_pool.free_blocks(reversed(manager.pop_blocks_for_free(req0)))
+    else:
+        manager.free(req0)
+    assert cached_mamba_blocks() == (set() if isolated else {2, 5})
 
     req1 = make_request(
         "1",
@@ -6770,8 +6835,9 @@ def test_mamba_sparse_retention_caches_decode_resume_state_on_free(lookahead):
         num_hash_lookahead_tokens=lookahead,
     )
     computed_blocks, num_computed_tokens, _ = manager.get_computed_blocks(req1)
-    assert num_computed_tokens == 6 * block_size
-    assert [len(blocks) for blocks in computed_blocks.blocks] == [6, 6]
+    expected_blocks = 0 if isolated else 6
+    assert num_computed_tokens == expected_blocks * block_size
+    assert [len(blocks) for blocks in computed_blocks.blocks] == [expected_blocks] * 2
 
 
 @pytest.mark.parametrize("lookahead", [0, 1])

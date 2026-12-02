@@ -35,6 +35,10 @@ from vllm.distributed.aux_output_connector.params import prepare_object_request
 from vllm.distributed.ec_transfer.ec_connector.encoder_output_width import (
     measure_encoder_output_widths,
 )
+from vllm.distributed.kv_transfer.kv_connector.utils import (
+    MROPE_POSITION_DELTA_KEY,
+    get_transferred_mrope_position_delta,
+)
 from vllm.envs import enable_envs_cache
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import configure_logging, init_logger
@@ -1332,11 +1336,38 @@ class EngineCore:
                 warn_watermarking_override()
             params.watermarking = True
 
+        position_delta = None
+        if (
+            self.vllm_config.kv_transfer_config is not None
+            and self.vllm_config.model_config.uses_mrope
+            and self.vllm_config.device_config.device_type != "cpu"
+            and not request.abort_immediately
+            and not any(
+                feature.modality != "prompt_embeds"
+                for feature in request.mm_features or ()
+            )
+        ):
+            position_delta = get_transferred_mrope_position_delta(
+                self.vllm_config, params
+            )
+        if position_delta:
+            connector = self.scheduler.get_kv_connector()
+            if connector is None or not connector.supports_mrope_kv_cache_isolation:
+                raise VLLMValidationError(
+                    "The KV connector cannot isolate transferred M-RoPE positions "
+                    "from the shared KV cache.",
+                    parameter=f"kv_transfer_params.{MROPE_POSITION_DELTA_KEY}",
+                )
+
         if self.vllm_config.aux_output_config.object_key_prefix is not None:
             prepare_object_request(self.vllm_config, request)
+
         frontend_hashes = frontend_block_hashes(request, self.prefix_hash_config)
         req = Request.from_engine_core_request(
-            request, self.request_block_hasher, frontend_hashes
+            request,
+            self.request_block_hasher,
+            frontend_hashes,
+            transferred_mrope_position_delta=position_delta,
         )
         if req.use_structured_output:
             # Note on thread safety: no race condition.

@@ -96,6 +96,17 @@ decode = client.chat.completions.create(
 
 If `messages` has non-text content, or `echo` or `return_prompt_text` is set, the ids are ignored and `messages` is rendered instead, so it must match the prefill request. Otherwise `kv_transfer_params["prompt_token_ids"]` must be a non-empty list of non-negative integers, or the request fails with HTTP 400, as it always does on `/v1/chat/completions/batch`.
 
+## Transferred M-RoPE positions
+
+A decode request that applies a nonzero transferred M-RoPE position offset
+skips shared KV cache reads and writes. Supported connectors can still
+transfer KV explicitly for that request. A connector that cannot provide
+this isolation rejects requests that would apply such an offset.
+
+If you used a persistent KV offload store with an affected build, use a fresh
+cache namespace when upgrading. Entries written by an earlier build can
+persist across server restarts.
+
 ## Generate API output modes
 
 When the prefill and decode stages use the [Generate API](../serving/online_serving/token_in_token_out.md) (`/inference/v1/generate`), only the decode response reaches the client, so set `output_mode` on the decode request only. A proxy that reuses the client's request body for the prefill request must reset `output_mode` to `tokens` there. A prefill instance started with `--tokens-only` has no tokenizer and rejects `output_mode: "text"` with a 400.
