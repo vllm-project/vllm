@@ -802,14 +802,15 @@ class NixlBaseConnectorWorker:
         )
 
         self.kv_cache_config = kv_cache_config
-        # Every pipeline stage describes a group alike, whatever layers it holds.
-        transfer_groups = [
+        # The whole model's groups, so a group with no layer on this stage still
+        # has a spec type.
+        global_transfer_groups = [
             kv_cache_config.global_kv_cache_groups[group_id]
             for group_id in kv_cache_config.transfer_group_ids
         ]
         transfer_block_sizes = [
             group.block_size
-            for group in transfer_groups
+            for group in global_transfer_groups
             if get_representative_spec_type(group) is not MambaSpec
             and not issubclass(group.manager_cls, CircularBufferManager)
         ]
@@ -1188,11 +1189,13 @@ class NixlBaseConnectorWorker:
         self._sync_block_size_with_kernel()
 
         self._group_spec_types = tuple(
-            get_representative_spec_type(g) for g in transfer_groups
+            get_representative_spec_type(g) for g in global_transfer_groups
         )
         # MLA drafts running at DCP=1 under a DCP target: a DCP peer holds
         # them in full on every rank.
-        self._dcp_replicated_groups = get_dcp_replicated_group_ids(transfer_groups)
+        self._dcp_replicated_groups = get_dcp_replicated_group_ids(
+            global_transfer_groups
+        )
         # Per-region MLA flag, 1:1 with block_len_per_layer. True -> REPLICATE
         # (MLA), False -> SPLIT (head-sharded full-attn). Mixed only for models
         # combining both (e.g. GQA main + MLA Eagle-3 draft).

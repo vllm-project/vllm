@@ -2062,7 +2062,7 @@ class MooncakeStoreWorker:
         return min(factors, default=1)
 
     def _compute_group_tp_replication_factors(self) -> tuple[int, ...]:
-        # Every pipeline stage keys a group alike, whatever layers it holds.
+        # The whole model's groups, so every stage keys a group alike.
         groups = self._kv_cache_config.global_kv_cache_groups
         return tuple(
             self._group_tp_replication_factor(groups[group_id])
