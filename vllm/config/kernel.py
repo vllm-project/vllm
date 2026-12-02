@@ -394,7 +394,8 @@ class KernelConfig:
       on RDNA3/RDNA3.5 (ROCm gfx11) for up to 64 tokens, Triton WNA16
       otherwise; auto-selected for `quantization_config.moe.activation`
       `int8_per_group_32`
-    - "hpc": Use HPC kernels (FP8 and Hopper only)
+    - "hpc": Use HPC-Ops kernels (FP8 on Hopper; MXFP8 and MXFP4 x MXFP8 on
+      SM120, with 128-block FP8 checkpoints converted at load time)
     - "emulation": use BF16/FP16 GEMM, dequantizing weights and
                    running QDQ on activations.
     """
