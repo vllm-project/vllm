@@ -207,12 +207,19 @@ class KimiK2Parser(ParserEngine):
     def _handle_tool_end(self, event, deltas) -> None:
         idx = event.tool_index
         if 0 <= idx < len(self._tool_slots) and not self._tool_slots[idx].name_sent:
-            tool_id, tool_name = self._extract_tool_id_and_name(
-                self._tool_slots[idx].name
-            )
+            slot = self._tool_slots[idx]
+            # A synthetic close at EOF can follow a partially written header.
+            if (
+                not event.value
+                and not slot.args
+                and not _TOOL_ID_RE.fullmatch(slot.name.strip())
+            ):
+                slot.name = ""
+                return
+            tool_id, tool_name = self._extract_tool_id_and_name(slot.name)
             if tool_name:
-                self._tool_slots[idx].id = tool_id or ""
-                self._tool_slots[idx].name = tool_name
+                slot.id = tool_id or ""
+                slot.name = tool_name
         super()._handle_tool_end(event, deltas)
 
     def _handle_arg_chunk(self, event, deltas) -> None:
