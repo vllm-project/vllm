@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Final
 import pybase64
 import torch
 
+from vllm import envs
 from vllm.exceptions import VLLMValidationError
 from vllm.utils.async_utils import make_async
 from vllm.utils.sparse_utils import TensorDecodeBudget, load_torch_payload
@@ -74,15 +75,16 @@ def safe_load_prompt_embeds(
         cast_bytes = tensor.numel() * torch.empty(
             (), dtype=expected_dtype
         ).element_size()
-        if budget is not None:
+        accounting_enabled = envs.VLLM_MAX_EMBED_DECODE_BYTES > 0
+        if budget is not None and accounting_enabled:
             budget.reserve(cast_bytes, parameter="prompt_embeds")
         try:
             cast_tensor = tensor.to(expected_dtype)
         except BaseException:
-            if budget is not None:
+            if budget is not None and accounting_enabled:
                 budget.release(cast_bytes)
             raise
-        if budget is not None:
+        if budget is not None and accounting_enabled:
             budget.release(tensor.numel() * tensor.element_size())
         tensor = cast_tensor
 

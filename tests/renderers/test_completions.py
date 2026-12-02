@@ -839,7 +839,7 @@ class TestRenderEmbedPrompt:
         tensor_bytes = tensor.numel() * tensor.element_size()
         monkeypatch.setattr(
             "vllm.envs.VLLM_MAX_EMBED_DECODE_BYTES",
-            archive_bytes + 2 * tensor_bytes - 1,
+            archive_bytes + tensor_bytes,
         )
 
         with pytest.raises(VLLMValidationError, match="request limit"):
