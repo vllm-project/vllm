@@ -93,15 +93,22 @@ steps:
     VLLM_TEST_DEVICE: "xpu"
   source_file_dependencies:
     - vllm/models/mistral/common/
+    - vllm/models/mistral/nvidia/
     - vllm/models/mistral/xpu/
+    - vllm/models/common/ops/
+    - vllm/models/deepseek_v32/common/kernels.py
     - vllm/models/mistral/mistral_large4/__init__.py
     - vllm/models/mistral/mistral_large4/xpu/
     - vllm/model_executor/models/config.py
+    - vllm/model_executor/models/qwen3_dspark.py
+    - vllm/model_executor/kernels/linear/
     - vllm/model_executor/layers/fused_moe/
     - vllm/model_executor/layers/layernorm.py
     - vllm/model_executor/layers/quantization/kv_cache.py
     - vllm/model_executor/layers/quantization/modelopt.py
+    - vllm/model_executor/layers/quantization/online/requantization.py
     - vllm/model_executor/layers/quantization/utils/fp8_utils.py
+    - vllm/model_executor/layers/quantization/utils/quant_utils.py
     - vllm/model_executor/layers/quantization/utils/nvfp4_emulation_utils.py
     - vllm/model_executor/layers/rotary_embedding/
     - vllm/model_executor/layers/sparse_attn_indexer.py
@@ -110,20 +117,20 @@ steps:
     - vllm/utils/deep_gemm.py
     - vllm/v1/attention/backends/mla/
     - vllm/v1/kv_cache_interface.py
+    - vllm/v1/worker/gpu/spec_decode/dspark/
+    - vllm/config/multimodal.py
+    - vllm/_custom_ops.py
     - vllm/envs.py
+    - tests/models/mistral/test_fused_ops.py
+    - tests/v1/e2e/spec_decode/utils.py
     - tests/models/mistral/xpu/
   commands:
     - >-
       bash .buildkite/scripts/hardware_ci/run-intel-test.sh
       'cd tests &&
-      pytest -v -s models/mistral/xpu'
-    # The bitwise descriptor-vs-pointer tests of the NVFP4 GEMM need the
-    # fixed launch configs.
-    - >-
-      bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-      'cd tests &&
-      export VLLM_TRITON_FORCE_FIRST_CONFIG=1 &&
-      pytest -v -s models/mistral/xpu/test_xpu_nvfp4_moe.py -k bitwise'
+      pytest -v -s
+      models/mistral/test_fused_ops.py
+      models/mistral/xpu'
 
 - label: ":intel: (BMG) XPU Sparse MLA Tests"
   key: xpu-sparse-mla-tests

@@ -186,6 +186,17 @@ class MistralLarge4ForCausalLM(VerifyAndUpdateConfig):
             spec_config = vllm_config.speculative_config
             if (
                 spec_config is not None
+                and spec_config.kv_cache_dtype is not None
+                and is_quantized_kv_cache(spec_config.kv_cache_dtype)
+            ):
+                raise ValueError(
+                    "Mistral Large 4 on XPU does not support a draft kv_cache_dtype "
+                    f"{spec_config.kv_cache_dtype} yet (XPU_MLA_SPARSE reads a "
+                    "bfloat16 latent cache); leave speculative_config.kv_cache_dtype "
+                    "unset or use auto or bfloat16."
+                )
+            if (
+                spec_config is not None
                 and spec_config.method == "dspark"
                 and vllm_config.model_config.quantization == "compressed-tensors"
             ):

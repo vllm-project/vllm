@@ -54,3 +54,15 @@ def launch_path(
 
     tuned = use_kernel_autotune()
     return tuned and use_kernel_td() and tensor_descriptor_compatible(*tensors), tuned
+
+
+def td_opt_in(td: bool, use_td: bool | None) -> bool:
+    """`td` of a `launch_path` whose descriptor path is opt-in: for the model
+    (`use_td=None`) only with `VLLM_TRITON_USE_TD=1`. Used where the
+    descriptor path measured slower than the pointer path on XPU; an explicit
+    `use_td` (tests, benchmarks) still pins either path."""
+    if use_td is not None:
+        return td
+    from vllm import envs
+
+    return td and envs.VLLM_TRITON_USE_TD is True

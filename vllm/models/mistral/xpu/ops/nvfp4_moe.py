@@ -38,7 +38,7 @@ from vllm.triton_utils import tensor_descriptor_compatible, tl, triton
 from vllm.triton_utils.allocation import set_triton_allocator
 
 from .autotune import autotune
-from .platform import use_kernel_autotune, use_kernel_td
+from .platform import launch_path, use_kernel_autotune, use_kernel_td
 
 # NVFP4 block size along K: one e4m3 scale per 16 weights.
 GROUP_SIZE = 16
@@ -149,11 +149,12 @@ def default_config(num_tokens: int, num_local_experts: int) -> dict:
 
 
 def use_nvfp4_moe_td(weight: torch.Tensor, use_td: bool | None = None) -> bool:
-    """Whether `nvfp4_moe_w4a16` loads the packed tiles of `weight` through
-    a tensor descriptor: only when asked for (`use_td=True`, or
-    `VLLM_TRITON_USE_TD=1` when `use_td` is None), on the autotuned launches
-    (`use_kernel_td`), for a per-expert `[N, K // 2]` descriptor of 16-byte
-    aligned rows. Unlike the other kernels of this package, unset means off.
+    """Whether the autotuned launch of `nvfp4_moe_w4a16` loads the packed
+    tiles of `weight` through a tensor descriptor: only when asked for
+    (`use_td=True`, or `VLLM_TRITON_USE_TD=1` when `use_td` is None), on the
+    autotuned launches (`use_kernel_td`), for a per-expert `[N, K // 2]`
+    descriptor of 16-byte aligned rows. Unlike the other kernels of this
+    package, unset means off.
     """
     # FIXME(triton-xpu): the tensor-descriptor path is off by default here.
     # The descriptor load of the [BLOCK_N, BLOCK_K // 2] uint8 weight tile
@@ -608,11 +609,15 @@ def nvfp4_moe_w4a16(
     `config` holds `BLOCK_SIZE_M`, `BLOCK_SIZE_N`, `BLOCK_SIZE_K` (with
     `split_dots` a multiple of 16 and at least 32), `GROUP_SIZE_M` and
     optionally the launch options `num_warps`, `num_stages`, `grf_mode`
-    (see `nvfp4_moe_config`). With `use_kernel_autotune()` the weight tile,
-    warps and stages are autotuned per shape and path, starting from the
-    config's (the row block is the config's), and the packed weight tiles
-    load through a tensor descriptor where `use_nvfp4_moe_td(weight,
-    use_td)`. Otherwise the config launches as given, with pointer loads.
+    (see `nvfp4_moe_config`). With `use_td=None` (the model) and
+    `use_kernel_autotune()`, the weight tile, warps and stages are autotuned
+    per shape and path, starting from the config's (the row block is the
+    config's), and the packed weight tiles load through a tensor descriptor
+    where `use_nvfp4_moe_td(weight)`; without autotuning the config launches
+    as given, with pointer loads. An explicit `use_td` (tests, benchmarks)
+    pins that load path and launches the config as given, as
+    `platform.launch_path` does for the other kernels, so both load paths
+    run the same tile.
     `split_dots` selects the split-dots path; its rounding differs from the
     default path (exact dequantized weights, global scale on the fp32
     accumulator). Returns the launched kernel.
@@ -682,7 +687,17 @@ def nvfp4_moe_w4a16(
         group_size=GROUP_SIZE,
         SPLIT_DOTS=split_dots,
     )
-    if not use_kernel_autotune():
+    if use_td is None:
+        tuned = use_kernel_autotune()
+        td = tuned and use_nvfp4_moe_td(weight)
+    else:
+        td, tuned = launch_path(use_td, weight)
+        # The descriptor block is at least 16 packed bytes wide.
+        assert not td or config["BLOCK_SIZE_K"] >= 32, config
+    if td:
+        # On every launch: Triton's allocator is a per-thread ContextVar.
+        set_triton_allocator(a.device)
+    if not tuned:
         launch_options = {
             key: config[key] for key in _LAUNCH_OPTION_KEYS if key in config
         }
@@ -691,13 +706,9 @@ def nvfp4_moe_w4a16(
             **meta,
             BLOCK_SIZE_N=config["BLOCK_SIZE_N"],
             BLOCK_SIZE_K=config["BLOCK_SIZE_K"],
-            USE_TD=False,
+            USE_TD=td,
             **launch_options,
         )
-    td = use_nvfp4_moe_td(weight, use_td)
-    if td:
-        # On every launch: Triton's allocator is a per-thread ContextVar.
-        set_triton_allocator(a.device)
     fixed = (
         config["BLOCK_SIZE_N"],
         config["BLOCK_SIZE_K"],

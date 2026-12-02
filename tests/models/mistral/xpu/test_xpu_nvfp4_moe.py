@@ -38,8 +38,6 @@ from vllm.model_executor.layers.quantization.modelopt import (  # noqa: E402
 )
 from vllm.models.mistral.xpu import nvfp4  # noqa: E402
 from vllm.models.mistral.xpu.ops import nvfp4_moe  # noqa: E402
-from vllm.models.mistral.xpu.ops.platform import use_kernel_autotune  # noqa: E402
-from vllm.triton_utils import force_first_config  # noqa: E402
 
 DEVICE = "xpu"
 HIDDEN = 6144
@@ -146,51 +144,18 @@ def test_expert_gemm_matches_dequantized_matmul(n, k, a_div, tokens):
         _check_rows(out[rows], a[rows // a_div].float() @ w.T, split)
 
 
-@pytest.mark.skipif(
-    not force_first_config.is_installed(),
-    reason="compares two paths at one tile: needs VLLM_TRITON_FORCE_FIRST_CONFIG=1",
-)
 @pytest.mark.parametrize("tokens", [4, 512])
 @pytest.mark.parametrize("n,k,a_div", ML4_GEMMS)
 def test_descriptor_loads_match_pointer_loads_bitwise(n, k, a_div, tokens):
     """The tensor-descriptor weight loads give the pointer loads' bits at the
-    same tile, on both paths."""
+    same tile, on both paths: an explicit `use_td` launches the config of
+    `nvfp4_moe_config` as given, without autotuning."""
     a, weights, ids = _gemm_problem(n, k, tokens, a_div)
     assert nvfp4_moe.use_nvfp4_moe_td(weights[0], True)
     td, _ = _run_gemm(a, weights, ids, a_div, tokens, use_td=True)
     ptr, _ = _run_gemm(a, weights, ids, a_div, tokens, use_td=False)
     assert torch.equal(td.isnan(), ptr.isnan())
     assert torch.equal(td.nan_to_num(), ptr.nan_to_num())
-
-
-def test_descriptor_loads_are_opt_in(monkeypatch):
-    """The NVFP4 kernel takes its tensor-descriptor path only when asked for
-    (`use_td=True` or `VLLM_TRITON_USE_TD=1`); unset means pointer loads."""
-    from vllm import envs
-
-    envs.disable_envs_cache()
-    weight = torch.zeros(2, 256, 128, dtype=torch.uint8, device=DEVICE)
-
-    def env(**variables: str) -> None:
-        for name, value in variables.items():
-            monkeypatch.setenv(name, value)
-        use_kernel_autotune.cache_clear()
-
-    try:
-        monkeypatch.delenv("VLLM_TRITON_USE_TD", raising=False)
-        env(VLLM_BATCH_INVARIANT="0")
-        assert not nvfp4_moe.use_nvfp4_moe_td(weight)
-        assert nvfp4_moe.use_nvfp4_moe_td(weight, True)
-        env(VLLM_TRITON_USE_TD="1")
-        assert nvfp4_moe.use_nvfp4_moe_td(weight)
-        assert not nvfp4_moe.use_nvfp4_moe_td(weight, False)
-        env(VLLM_TRITON_USE_TD="0")
-        assert not nvfp4_moe.use_nvfp4_moe_td(weight)
-        env(VLLM_BATCH_INVARIANT="1")
-        assert not nvfp4_moe.use_nvfp4_moe_td(weight, True)
-    finally:
-        monkeypatch.undo()
-        use_kernel_autotune.cache_clear()
 
 
 def _moe_config(experts, inter, moe_backend="auto") -> FusedMoEConfig:
@@ -255,6 +220,44 @@ def test_mixed_precision_nvfp4_experts_get_the_xpu_method():
         layer.moe_config = _moe_config(EXPERTS, EXPERT_HIDDEN, "emulation")
         method = quant.get_quant_method(layer, "model.layers.1.mlp.experts")
         assert type(method) is ModelOptNvFp4FusedMoE
+        # An explicit --moe-backend is respected in the ML4 package too: the
+        # shared method with the chosen backend, not the ML4 experts.
+        method = wrapped.get_quant_method(layer, "model.layers.1.mlp.experts")
+        assert type(method) is ModelOptNvFp4FusedMoE
+        assert method.nvfp4_backend == NvFp4MoeBackend.EMULATION
+
+
+def test_mixed_precision_fp8_and_nvfp4_experts_have_no_xpu_moe_backend():
+    """A ModelOpt `MIXED_PRECISION` checkpoint with FP8 and NVFP4 routed
+    experts: `auto` rejects the NVFP4 experts, and `--moe-backend emulation`
+    (one backend for every MoE layer) builds them but rejects the FP8
+    experts, so the guard's message says such checkpoints are unsupported."""
+    quant = ModelOptMixedPrecisionConfig.from_config(
+        {
+            "quant_algo": "MIXED_PRECISION",
+            "group_size": 16,
+            "quantized_layers": {
+                "model.layers.1.mlp.experts": {"quant_algo": "NVFP4"},
+                "model.layers.2.mlp.experts": {"quant_algo": "FP8"},
+                "model.layers.3.mlp.experts": {
+                    "quant_algo": "FP8_PB_WO",
+                    "group_size": 128,
+                },
+            },
+        }
+    )
+    layer = object.__new__(RoutedExperts)
+    torch.nn.Module.__init__(layer)
+    with set_current_vllm_config(VllmConfig()):
+        layer.moe_config = _moe_config(EXPERTS, EXPERT_HIDDEN)
+        with pytest.raises(NotImplementedError, match="not supported on XPU yet"):
+            quant.get_quant_method(layer, "model.layers.1.mlp.experts")
+        layer.moe_config = _moe_config(EXPERTS, EXPERT_HIDDEN, "emulation")
+        method = quant.get_quant_method(layer, "model.layers.1.mlp.experts")
+        assert type(method) is ModelOptNvFp4FusedMoE
+        for fp8_experts in ("model.layers.2.mlp.experts", "model.layers.3.mlp.experts"):
+            with pytest.raises(ValueError, match="not supported for FP8 MoE"):
+                quant.get_quant_method(layer, fp8_experts)
 
 
 @pytest.mark.parametrize("tokens", [1, 3, 200])

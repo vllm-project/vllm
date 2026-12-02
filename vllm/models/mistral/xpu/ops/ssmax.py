@@ -22,7 +22,7 @@ import torch
 from vllm.triton_utils import tl, triton
 
 from .autotune import autotune_warps, token_bucket
-from .platform import launch_path
+from .platform import launch_path, td_opt_in
 
 
 @triton.jit
@@ -139,6 +139,11 @@ def fused_ssmax_scaling(
         max(1024 // out_block, 1), triton.next_power_of_2(num_heads)
     )
     td, tuned = launch_path(use_td, q, out)
+    if num_heads >= 64 and num_tokens == 1:
+        # FIXME(triton-xpu): single-token decode with 64 heads measured 1.50x
+        # slower on the descriptor path than on the pointer path (both
+        # autotuned) on an Arc Pro B70; opt-in there until it is no slower.
+        td = td_opt_in(td, use_td)
     grid = (num_tokens, triton.cdiv(num_heads, heads_per_program))
     args = (
         q,
@@ -356,6 +361,11 @@ def fused_rope_ssmax_scaling_(
     assert exact or not use_td
     td, tuned = launch_path(use_td, q, k[:, 0])
     td = td and exact
+    if num_heads <= 16 and num_tokens <= 64:
+        # FIXME(triton-xpu): with 16 heads and up to 64 tokens the descriptor
+        # path measured 1.05-1.22x slower than the pointer path on an Arc Pro
+        # B70; opt-in there until it is no slower.
+        td = td_opt_in(td, use_td)
     args = (
         q,
         k,
