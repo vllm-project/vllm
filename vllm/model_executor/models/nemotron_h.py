@@ -20,6 +20,7 @@
 
 from collections.abc import Iterable, Mapping
 from itertools import islice
+from typing import Any
 
 import torch
 from torch import nn
@@ -395,6 +396,14 @@ class NemotronHMambaDecoderLayer(nn.Module):
     ) -> None:
         super().__init__()
         self.config = config
+        low_rank = {
+            name: rank
+            for name in (*MAMBA2_IN_PROJ_SLICES, "out")
+            if (rank := getattr(config, f"mamba_{name}_rank", None)) is not None
+        }
+        # Out-of-tree MambaMixer2 replacements may not take low_rank, so pass it
+        # only for checkpoints that have low-rank slices.
+        mixer_kwargs: dict[str, Any] = {"low_rank": low_rank} if low_rank else {}
         self.mixer = MambaMixer2(
             hidden_size=config.hidden_size,
             ssm_state_size=config.ssm_state_size,
@@ -411,11 +420,7 @@ class NemotronHMambaDecoderLayer(nn.Module):
             cache_config=cache_config,
             quant_config=quant_config,
             prefix=f"{prefix}.mixer",
-            low_rank={
-                name: rank
-                for name in (*MAMBA2_IN_PROJ_SLICES, "out")
-                if (rank := getattr(config, f"mamba_{name}_rank", None)) is not None
-            },
+            **mixer_kwargs,
         )
 
         self.norm = RMSNorm(config.hidden_size, eps=config.layer_norm_epsilon)
