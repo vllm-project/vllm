@@ -9,6 +9,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use serde_with::{DefaultOnNull, SerializeDisplay};
+use vllm_chat::ChatDocument;
 use vllm_engine_core_client::protocol::multimodal::MmModality;
 use vllm_engine_core_client::protocol::sampling::RepetitionDetectionParams;
 use vllm_llm::WeightVersionSpan;
@@ -207,7 +208,7 @@ pub struct ChatCompletionRequest {
     pub add_special_tokens: bool,
 
     /// Documents for RAG (retrieval-augmented generation)
-    pub documents: Option<Vec<Value>>,
+    pub documents: Option<Vec<ChatDocument>>,
 
     /// Jinja chat template override
     pub chat_template: Option<String>,

@@ -8,6 +8,7 @@
 //! - Environment variables: <https://github.com/vllm-project/vllm/blob/bc2c0c86efb28e77677a3cfb8687e976914a313a/vllm/envs.py#L472>
 
 mod logging;
+mod media;
 mod model;
 mod ssl;
 mod unsupported;
@@ -19,6 +20,8 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Duration;
 
+use anyhow::Context as _;
+use clap::builder::TypedValueParser as _;
 use clap::{ArgAction, Args, Parser, Subcommand};
 use educe::Educe;
 use serde::de::DeserializeOwned;
@@ -42,18 +45,19 @@ use vllm_mm_cache::MmCacheConfig;
 use vllm_server::{
     AccessLogConfig, AdmissionLimits, ApiServerOptions, ChatTemplateContentFormatOption,
     CoordinatorMode, CorsConfig, CustomHistogramBuckets, DEFAULT_KEEP_ALIVE_TIMEOUT,
-    DEFAULT_LOG_STATS_INTERVAL, DEFAULT_MAX_N_SEQUENCES, DEFAULT_REQUEST_BODY_LIMIT_BYTES,
-    DecisionsReadStrategy, DefaultMmLoras, EngineCoreConfig, FingerprintMode, HttpListenerMode,
-    LlmSource, LoraModulePath, OutputLogConfig, OutputLogging, ParserSelection, ReasoningEffort,
-    RenderConfig, RendererSelection, Server, ServerConfig,
+    DEFAULT_LOG_STATS_INTERVAL, DEFAULT_MAX_COMPLETION_PROMPTS, DEFAULT_MAX_N_SEQUENCES,
+    DEFAULT_REQUEST_BODY_LIMIT_BYTES, DecisionsReadStrategy, DefaultMmLoras, EngineCoreConfig,
+    FingerprintMode, HttpListenerMode, LlmSource, LoraModulePath, OutputLogConfig, OutputLogging,
+    ParserSelection, ReasoningEffort, RenderConfig, RendererSelection, Server, ServerConfig,
 };
 use vllm_text::backend::hf::{HfOverrides, ModelFileSources};
 use vllm_tracing::{LogFormatter, LogLevel};
 
 use crate::cli::logging::LoggingConfig;
+use crate::cli::media::MediaArgs;
 use crate::cli::model::ModelArgs;
 use crate::cli::ssl::SslArgs;
-use crate::cli::unsupported::UnsupportedArgs;
+use crate::cli::unsupported::{Fixed, UnsupportedArgs, warn_noops};
 
 /// Top-level parser for the `vllm-rs` binary.
 #[derive(Debug, Parser)]
@@ -189,6 +193,17 @@ pub struct RenderArgs {
     /// level applies, else `auto`.
     #[arg(long)]
     tool_strict_level: Option<ToolStrictLevel>,
+    /// Whether tool calls are constrained to the tool-call format. Like
+    /// Python, it is set only through `VLLM_ENFORCE_STRICT_TOOL_CALLING`. The
+    /// Rust renderer always builds the tool-call grammar, so only on is
+    /// accepted.
+    #[arg(
+        long,
+        hide = true,
+        env = "VLLM_ENFORCE_STRICT_TOOL_CALLING",
+        value_parser = parse_truthy_flag.try_map(Fixed::<true>::try_from)
+    )]
+    pub enforce_strict_tool_calling: Option<Fixed<true>>,
     /// Select the native chat renderer implementation.
     #[arg(long = "tokenizer-mode", default_value_t)]
     renderer: RendererSelection,
@@ -256,6 +271,10 @@ pub struct RenderArgs {
     /// checkpoint configuration before its processor is constructed.
     #[arg(long, value_parser = parse_json::<HashMap<String, Value>>, value_name = "JSON", default_value = "{}")]
     mm_processor_kwargs: HashMap<String, Value>,
+    /// Python's media fetching and decoding settings, each set only through
+    /// its environment variable; the render server fetches media too.
+    #[command(flatten)]
+    pub media: MediaArgs,
     /// TLS options for HTTPS/mTLS.
     #[command(flatten)]
     ssl: SslArgs,
@@ -438,6 +457,17 @@ pub struct SharedRuntimeArgs {
     #[arg(long)]
     #[serde(default)]
     pub tool_strict_level: Option<ToolStrictLevel>,
+    /// Whether tool calls are constrained to the tool-call format. Like
+    /// Python, it is set only through `VLLM_ENFORCE_STRICT_TOOL_CALLING`. The
+    /// Rust frontend always constrains them, so only on is accepted.
+    #[arg(
+        long,
+        hide = true,
+        env = "VLLM_ENFORCE_STRICT_TOOL_CALLING",
+        value_parser = parse_truthy_flag.try_map(Fixed::<true>::try_from)
+    )]
+    #[serde(default)]
+    pub enforce_strict_tool_calling: Option<Fixed<true>>,
     /// Structured outputs configuration as a JSON object. The Rust frontend
     /// reads `backend`, which compiles every constraint (default xgrammar);
     /// the other fields are forwarded to the engine.
@@ -568,6 +598,12 @@ pub struct SharedRuntimeArgs {
     #[serde(default)]
     pub mm_processor_kwargs: HashMap<String, Value>,
 
+    /// Python's media fetching and decoding settings, each set only through
+    /// its environment variable.
+    #[command(flatten)]
+    #[serde(flatten)]
+    pub media: MediaArgs,
+
     /// LoRA adapters to load before serving, each as `name=path` or a JSON
     /// object: `{"name": "name", "path": "lora_path", "base_model_name": "id"}`.
     /// Requires `--enable-lora`; startup fails if any adapter cannot be loaded.
@@ -612,6 +648,14 @@ pub struct SharedRuntimeArgs {
     #[arg(long, default_missing_value = "true", num_args = 0..=1)]
     #[serde(default)]
     pub enable_log_requests: bool,
+
+    /// Level at which Python logs each request's JSON body under
+    /// `--enable-log-requests` (default `DEBUG`). Like Python, it is set only
+    /// through `VLLM_REQUEST_BODY_LOG_LEVEL`, and read only when a body is
+    /// logged, so a name that is no logging level is not an error.
+    #[arg(long, hide = true, env = "VLLM_REQUEST_BODY_LOG_LEVEL")]
+    #[serde(default)]
+    pub request_body_log_level: Option<String>,
 
     /// If set to True, log model outputs (generations). Output text and
     /// finish reasons are logged at INFO, while output token IDs are logged at
@@ -835,11 +879,42 @@ pub struct SharedRuntimeArgs {
     #[serde(default)]
     pub allow_runtime_lora_updating: bool,
 
+    /// Expose the Cohere Chat v2 API at `/cohere/v2/chat`. Like Python, it is
+    /// set only through `VLLM_ENABLE_COHERE_API`. The Rust frontend does not
+    /// serve it, so only off is accepted.
+    #[arg(
+        long,
+        hide = true,
+        env = "VLLM_ENABLE_COHERE_API",
+        value_parser = parse_int_flag.try_map(Fixed::<false>::try_from)
+    )]
+    #[serde(default)]
+    pub enable_cohere_api: Option<Fixed<false>>,
+
+    /// Keep Responses API responses in memory for retrieval, `background`, and
+    /// `previous_response_id`. Like Python, it is set only through
+    /// `VLLM_ENABLE_RESPONSES_API_STORE`. The Rust frontend has no response
+    /// store, so only off is accepted.
+    #[arg(
+        long,
+        hide = true,
+        env = "VLLM_ENABLE_RESPONSES_API_STORE",
+        value_parser = parse_int_flag.try_map(Fixed::<false>::try_from)
+    )]
+    #[serde(default)]
+    pub enable_responses_api_store: Option<Fixed<false>>,
+
     /// Upper bound on a request's `n` (default 16384). Like Python, it is set
     /// only through `VLLM_MAX_N_SEQUENCES`.
     #[arg(long, hide = true, env = "VLLM_MAX_N_SEQUENCES", value_parser = parse_int)]
     #[serde(default)]
     pub max_n_sequences: Option<i64>,
+
+    /// Upper bound on the prompts in one completions request (default 1024).
+    /// Like Python, it is set only through `VLLM_MAX_COMPLETION_PROMPTS`.
+    #[arg(long, hide = true, env = "VLLM_MAX_COMPLETION_PROMPTS", value_parser = parse_int)]
+    #[serde(default)]
+    pub max_completion_prompts: Option<i64>,
 
     /// How `/v1/decisions` reads the model: the class name of the read
     /// strategy Python's `select_read_strategy` picks, set by the Python
@@ -1128,33 +1203,13 @@ impl SharedRuntimeArgs {
         })
     }
 
-    /// Build the OpenAI-server config for the Python-bootstrap worker contract.
-    ///
-    /// The resulting config binds the Python-supplied transport addresses and
-    /// inherits an already open HTTP listener from the supervisor process.
-    fn into_bootstrapped_config(
-        self,
-        listen_fd: i32,
-        grpc_listen_fd: Option<i32>,
-        input_listener_fd: i32,
-        output_listener_fd: i32,
-        coordinator_address: Option<String>,
-        engine_start_index: u32,
-        engine_count: usize,
-        data_parallel_size: usize,
-    ) -> FrontendConfig {
-        let ready_timeout = self.ready_timeout();
-        let shutdown_timeout = self.shutdown_timeout();
-        let keep_alive_timeout = self.keep_alive_timeout();
-        let log_stats_interval = self.log_stats_interval();
-        let api_server_options = self.api_server_options();
-        let fingerprint_mode = self.fingerprint_mode_config();
-        let admission_limits = self.admission_limits();
-        let cors = self.cors_config();
-        let access_log = self.access_log_config();
-        let tls = self.ssl.tls_config();
-        let profiler = self.profiler();
-        let structured_outputs_backend = self.structured_outputs_backend();
+    /// Build the OpenAI-server config serving on the given HTTP and gRPC
+    /// listeners.
+    fn server_config(
+        &self,
+        listener_mode: HttpListenerMode,
+        grpc_listener_mode: Option<HttpListenerMode>,
+    ) -> ServerConfig {
         let ModelFileSources {
             model,
             tokenizer,
@@ -1163,172 +1218,68 @@ impl SharedRuntimeArgs {
             hf_token,
         } = self.model_args().file_sources();
 
-        FrontendConfig {
-            server: ServerConfig {
-                model: model.id,
-                revision: model.revision,
-                tokenizer,
-                hf_config,
-                skip_tokenizer_init,
-                hf_token,
-                hf_overrides: self.hf_overrides,
-                generation_config: self.generation_config,
-                override_generation_config: self.override_generation_config,
-                served_model_name: self.served_model_name,
-                listener_mode: HttpListenerMode::InheritedFd { fd: listen_fd },
-                grpc_listener_mode: grpc_listen_fd.map(|fd| HttpListenerMode::InheritedFd { fd }),
-                tool_call_parser: self.tool_call_parser,
-                reasoning_parser: self.reasoning_parser,
-                tool_strict_level: self.tool_strict_level,
-                structured_outputs_backend,
-                renderer: self.renderer,
-                language_model_only: self.language_model_only,
-                chat_template: self.chat_template,
-                decisions_read_strategy: self.decisions_read_strategy.map(Into::into),
-                default_chat_template_kwargs: self.default_chat_template_kwargs,
-                reasoning_effort_map: self.reasoning_effort_map.unwrap_or_default(),
-                trust_request_chat_template: self.trust_request_chat_template,
-                exclude_tools_when_tool_choice_none: self.exclude_tools_when_tool_choice_none,
-                limit_mm_per_prompt: self.limit_mm_per_prompt,
-                mm_processor_kwargs: self.mm_processor_kwargs,
-                chat_template_content_format: self.chat_template_content_format,
-                max_logprobs: self.max_logprobs,
-                api_server_options,
-                fingerprint_mode,
-                cors,
-                access_log,
-                tls,
-                root_path: self.root_path.filter(|root_path| !root_path.is_empty()),
-                api_keys: self.api_key,
-                shutdown_timeout,
-                keep_alive_on_engine_death: self.keep_alive_on_engine_death,
-                keep_alive_timeout,
-            },
-            engine_core: EngineCoreConfig {
-                transport_mode: TransportMode::Bootstrapped {
-                    input_listener_fd,
-                    output_listener_fd,
-                    engine_start_index,
-                    engine_count,
-                    data_parallel_size,
-                    ready_timeout,
-                },
-                coordinator_mode: match coordinator_address {
-                    Some(address) => CoordinatorMode::External { address },
-                    None => CoordinatorMode::None,
-                },
-                lora_modules: self.lora_modules,
-                default_mm_loras: self.default_mm_loras,
-                stream_interval: self.stream_interval,
-                admission_limits,
-                disable_log_stats: self.disable_log_stats,
-                log_stats_interval,
-                custom_histogram_buckets: self.custom_histogram_buckets,
-                disable_request_id_randomization: self.disable_request_id_randomization,
-                // The engine is launched and supervised by another process.
-                manages_engine: false,
-                profiler,
-            },
+        ServerConfig {
+            model: model.id,
+            revision: model.revision,
+            tokenizer,
+            hf_config,
+            skip_tokenizer_init,
+            hf_token,
+            hf_overrides: self.hf_overrides.clone(),
+            generation_config: self.generation_config,
+            override_generation_config: self.override_generation_config.clone(),
+            served_model_name: self.served_model_name.clone(),
+            listener_mode,
+            grpc_listener_mode,
+            tool_call_parser: self.tool_call_parser.clone(),
+            reasoning_parser: self.reasoning_parser.clone(),
+            tool_strict_level: self.tool_strict_level,
+            structured_outputs_backend: self.structured_outputs_backend(),
+            renderer: self.renderer,
+            language_model_only: self.language_model_only,
+            chat_template: self.chat_template.clone(),
+            decisions_read_strategy: self.decisions_read_strategy.map(Into::into),
+            default_chat_template_kwargs: self.default_chat_template_kwargs.clone(),
+            reasoning_effort_map: self.reasoning_effort_map.clone().unwrap_or_default(),
+            trust_request_chat_template: self.trust_request_chat_template,
+            exclude_tools_when_tool_choice_none: self.exclude_tools_when_tool_choice_none,
+            limit_mm_per_prompt: self.limit_mm_per_prompt.clone(),
+            mm_processor_kwargs: self.mm_processor_kwargs.clone(),
+            chat_template_content_format: self.chat_template_content_format,
+            max_logprobs: self.max_logprobs,
+            api_server_options: self.api_server_options(),
+            fingerprint_mode: self.fingerprint_mode_config(),
+            cors: self.cors_config(),
+            access_log: self.access_log_config(),
+            tls: self.ssl.tls_config(),
+            root_path: self.root_path.clone().filter(|root_path| !root_path.is_empty()),
+            api_keys: self.api_key.clone(),
+            shutdown_timeout: self.shutdown_timeout(),
+            keep_alive_on_engine_death: self.keep_alive_on_engine_death,
+            keep_alive_timeout: self.keep_alive_timeout(),
         }
     }
 
-    /// Build the OpenAI-server config for the managed `serve` path that still
-    /// owns the startup handshake and binds its own HTTP listener.
-    fn into_managed_config(
-        self,
-        listener_mode: HttpListenerMode,
-        grpc_listener_mode: Option<HttpListenerMode>,
-        handshake_address: String,
-        advertised_host: String,
-        topology: &DataParallelTopology,
-        local_input_address: Option<String>,
-        local_output_address: Option<String>,
+    /// Build the engine-core config reaching the engines over `transport_mode`.
+    fn engine_core_config(
+        &self,
+        transport_mode: TransportMode,
+        coordinator_mode: CoordinatorMode,
         manages_engine: bool,
-    ) -> FrontendConfig {
-        let ready_timeout = self.ready_timeout();
-        let shutdown_timeout = self.shutdown_timeout();
-        let keep_alive_timeout = self.keep_alive_timeout();
-        let log_stats_interval = self.log_stats_interval();
-        let api_server_options = self.api_server_options();
-        let fingerprint_mode = self.fingerprint_mode_config();
-        let admission_limits = self.admission_limits();
-        let cors = self.cors_config();
-        let access_log = self.access_log_config();
-        let tls = self.ssl.tls_config();
-        let profiler = self.profiler();
-        let structured_outputs_backend = self.structured_outputs_backend();
-        let ModelFileSources {
-            model,
-            tokenizer,
-            hf_config,
-            skip_tokenizer_init,
-            hf_token,
-        } = self.model_args().file_sources();
-
-        FrontendConfig {
-            server: ServerConfig {
-                model: model.id,
-                revision: model.revision,
-                tokenizer,
-                hf_config,
-                skip_tokenizer_init,
-                hf_token,
-                hf_overrides: self.hf_overrides,
-                generation_config: self.generation_config,
-                override_generation_config: self.override_generation_config,
-                served_model_name: self.served_model_name,
-                listener_mode,
-                grpc_listener_mode,
-                tool_call_parser: self.tool_call_parser,
-                reasoning_parser: self.reasoning_parser,
-                tool_strict_level: self.tool_strict_level,
-                structured_outputs_backend,
-                renderer: self.renderer,
-                language_model_only: self.language_model_only,
-                chat_template: self.chat_template,
-                decisions_read_strategy: self.decisions_read_strategy.map(Into::into),
-                default_chat_template_kwargs: self.default_chat_template_kwargs,
-                reasoning_effort_map: self.reasoning_effort_map.unwrap_or_default(),
-                trust_request_chat_template: self.trust_request_chat_template,
-                exclude_tools_when_tool_choice_none: self.exclude_tools_when_tool_choice_none,
-                limit_mm_per_prompt: self.limit_mm_per_prompt,
-                mm_processor_kwargs: self.mm_processor_kwargs,
-                chat_template_content_format: self.chat_template_content_format,
-                max_logprobs: self.max_logprobs,
-                api_server_options,
-                fingerprint_mode,
-                cors,
-                access_log,
-                tls,
-                root_path: self.root_path.filter(|root_path| !root_path.is_empty()),
-                api_keys: self.api_key,
-                shutdown_timeout,
-                keep_alive_on_engine_death: self.keep_alive_on_engine_death,
-                keep_alive_timeout,
-            },
-            engine_core: EngineCoreConfig {
-                transport_mode: TransportMode::HandshakeOwner {
-                    handshake_address,
-                    advertised_host,
-                    engine_start_index: topology.frontend_engine_start_index(),
-                    engine_count: topology.frontend_engine_count(),
-                    data_parallel_size: topology.data_parallel_size,
-                    ready_timeout,
-                    local_input_address,
-                    local_output_address,
-                },
-                coordinator_mode: CoordinatorMode::MaybeInProc,
-                lora_modules: self.lora_modules,
-                default_mm_loras: self.default_mm_loras,
-                stream_interval: self.stream_interval,
-                admission_limits,
-                disable_log_stats: self.disable_log_stats,
-                log_stats_interval,
-                custom_histogram_buckets: self.custom_histogram_buckets,
-                disable_request_id_randomization: self.disable_request_id_randomization,
-                manages_engine,
-                profiler,
-            },
+    ) -> EngineCoreConfig {
+        EngineCoreConfig {
+            transport_mode,
+            coordinator_mode,
+            lora_modules: self.lora_modules.clone(),
+            default_mm_loras: self.default_mm_loras.clone(),
+            stream_interval: self.stream_interval,
+            admission_limits: self.admission_limits(),
+            disable_log_stats: self.disable_log_stats,
+            log_stats_interval: self.log_stats_interval(),
+            custom_histogram_buckets: self.custom_histogram_buckets.clone(),
+            disable_request_id_randomization: self.disable_request_id_randomization,
+            manages_engine,
+            profiler: self.profiler(),
         }
     }
 
@@ -1371,6 +1322,14 @@ impl SharedRuntimeArgs {
                 Some(limit) => Some(limit),
             },
             max_n_sequences: self.max_n_sequences.unwrap_or(DEFAULT_MAX_N_SEQUENCES),
+            max_completion_prompts: self
+                .max_completion_prompts
+                .unwrap_or(DEFAULT_MAX_COMPLETION_PROMPTS),
+            request_body_log_level: match self.request_body_log_level.as_deref() {
+                None => Some(LogLevel::Debug),
+                // Like Python, a name that is no logging level logs no bodies.
+                Some(name) => name.parse().ok(),
+            },
         }
     }
 
@@ -1596,10 +1555,36 @@ fn parse_runtime_args_json(value: &str) -> Result<SharedRuntimeArgs, String> {
     // --args-json is parsed with serde, so clap's env support does not run for
     // the Python-supervised frontend path; Python passes the settings it
     // resolves from the environment instead.
+    let mut deserializer = serde_json::Deserializer::from_str(value);
     let args: SharedRuntimeArgs =
-        from_json_str(value).map_err(|e| format!("invalid JSON arguments: {e}"))?;
+        serde_path_to_error::deserialize(&mut deserializer).map_err(|error| {
+            let path = error.path().to_string();
+            let (path, error) = if is_known_path(&path) {
+                (path, error.into_inner())
+            } else if let Some(failure) = failing_key(value) {
+                failure
+            } else {
+                return format!("invalid JSON arguments: {}", error.into_inner().as_report());
+            };
+            // Python resolves an environment variable into the argument bound
+            // to it, so name the variable too.
+            match env_bound_to::<SharedRuntimeArgs>(&path) {
+                Some(env) => {
+                    format!(
+                        "invalid JSON arguments: {path} ({env}): {}",
+                        error.as_report()
+                    )
+                }
+                None => format!("invalid JSON arguments: {path}: {}", error.as_report()),
+            }
+        })?;
+    deserializer
+        .end()
+        .map_err(|e| format!("invalid JSON arguments: {}", e.as_report()))?;
     args.validate_mm_processor_cache()?;
-    args.unsupported.check()?;
+    if let Ok(object) = serde_json::from_str(value) {
+        warn_noops::<SharedRuntimeArgs>(&object);
+    }
     if args.mm_processor_cache_type.is_some() {
         return Err(
             "`mm_processor_cache_type` is only supported by managed `vllm-rs serve` mode; \
@@ -1608,6 +1593,40 @@ fn parse_runtime_args_json(value: &str) -> Result<SharedRuntimeArgs, String> {
         );
     }
     Ok(args)
+}
+
+/// The top-level key of the `--args-json` object `value` that fails to
+/// deserialize, with its error, for an error serde reports without a path:
+/// inside a `#[serde(flatten)]` group of `SharedRuntimeArgs`, serde loses it.
+///
+/// Every field but `model_tag` has a default, and serde checks each field on
+/// its own, so each key is deserialized alone next to `model_tag`.
+fn failing_key(value: &str) -> Option<(String, serde_json::Error)> {
+    let object: Map<String, Value> = serde_json::from_str(value).ok()?;
+    let model_tag = object.get_key_value("model_tag")?;
+    // `model_tag` goes first, since every other key is checked next to it.
+    let others = object.iter().filter(|&(key, _)| key != "model_tag");
+    std::iter::once(model_tag).chain(others).find_map(|(key, field)| {
+        let alone = Map::from_iter([
+            (model_tag.0.clone(), model_tag.1.clone()),
+            (key.clone(), field.clone()),
+        ]);
+        let error = serde_json::from_value::<SharedRuntimeArgs>(Value::Object(alone)).err()?;
+        Some((key.clone(), error))
+    })
+}
+
+/// Whether a serde error path names a field, rather than being empty (`.`) or
+/// starting at a field serde could not track (`?`).
+fn is_known_path(path: &str) -> bool {
+    path != "." && !path.starts_with('?')
+}
+
+/// The environment variable bound to the argument `id` of `T`, if any.
+fn env_bound_to<T: Args>(id: &str) -> Option<String> {
+    let cmd = T::augment_args(clap::Command::new("vllm-rs"));
+    let env = cmd.get_arguments().find(|arg| arg.get_id() == id)?.get_env()?;
+    Some(env.to_string_lossy().into_owned())
 }
 
 /// Parser for `--args-json`. Unlike a function value parser, it reports an
@@ -1678,23 +1697,38 @@ pub struct FrontendArgs {
 
 impl FrontendArgs {
     /// Convert the CLI arguments into the OpenAI server's runtime config.
+    ///
+    /// The resulting config binds the Python-supplied transport addresses and
+    /// inherits an already open HTTP listener from the supervisor process.
     pub fn into_config(self) -> FrontendConfig {
+        let runtime = &self.runtime;
         let data_parallel_size = self.data_parallel_size.unwrap_or(self.engine_count);
-        self.runtime.into_bootstrapped_config(
-            self.listen_fd,
-            self.grpc_listen_fd,
-            self.input_listener_fd,
-            self.output_listener_fd,
-            self.coordinator_address,
-            self.engine_start_index,
-            self.engine_count,
-            data_parallel_size,
-        )
+        FrontendConfig {
+            server: runtime.server_config(
+                HttpListenerMode::InheritedFd { fd: self.listen_fd },
+                self.grpc_listen_fd.map(|fd| HttpListenerMode::InheritedFd { fd }),
+            ),
+            engine_core: runtime.engine_core_config(
+                TransportMode::Bootstrapped {
+                    input_listener_fd: self.input_listener_fd,
+                    output_listener_fd: self.output_listener_fd,
+                    engine_start_index: self.engine_start_index,
+                    engine_count: self.engine_count,
+                    data_parallel_size,
+                    ready_timeout: runtime.ready_timeout(),
+                },
+                match self.coordinator_address {
+                    Some(address) => CoordinatorMode::External { address },
+                    None => CoordinatorMode::None,
+                },
+                // The engine is launched and supervised by another process.
+                false,
+            ),
+        }
     }
 }
 
-/// Arguments for the managed-engine mode that spawns Python on behalf of the
-/// user.
+/// Command-line arguments for `vllm-rs serve`.
 #[derive(Educe, Clone, Args, PartialEq)]
 #[educe(Debug)]
 #[command(override_usage = "vllm-rs serve <MODEL> [OPTIONS] [-- <PYTHON_ARGS>...]")]
@@ -1712,10 +1746,14 @@ pub struct ServeArgs {
     /// Unix domain socket path. If set, host and port arguments are ignored.
     #[arg(long)]
     pub uds: Option<String>,
-    /// TCP port for the gRPC Inference, Control, and Render services. When not
-    /// set, no gRPC server is started.
+    /// TCP port for the gRPC Inference and Render services, and Control when
+    /// the server drives engine-core. When not set, no gRPC server is started.
     #[arg(long)]
     pub grpc_port: Option<u16>,
+    /// Send token generation to a vllm.Inference gRPC endpoint. Set
+    /// `--max-model-len` to the worker's effective context limit.
+    #[arg(long, requires = "max_model_len", conflicts_with = "headless")]
+    pub remote_generation_url: Option<String>,
 
     /// Flag to print debug information about CLI argument parsing and exit.
     #[educe(Debug(ignore))]
@@ -1749,6 +1787,13 @@ impl ServeArgs {
                     .to_string(),
             );
         }
+        if self.remote_generation_url.is_some() {
+            return Err(
+                "`--mm-processor-cache-type shm` requires a colocated managed engine, which \
+                 is disabled by `--remote-generation-url`"
+                    .to_string(),
+            );
+        }
         if self.managed_engine.data_parallel_size_local == Some(0) {
             return Err(
                 "`--mm-processor-cache-type shm` requires a colocated managed engine, which \
@@ -1759,16 +1804,7 @@ impl ServeArgs {
         Ok(())
     }
 
-    /// Build the OpenAI-server runtime config used after the managed Python
-    /// engine starts.
-    pub fn to_frontend_config(
-        &self,
-        handshake_address: String,
-        topology: &DataParallelTopology,
-    ) -> FrontendConfig {
-        // Prefer IPC sockets for local engine input/output.
-        let (local_input_address, local_output_address) =
-            topology.frontend_local_only().then(frontend_ipc_addresses).unzip();
+    pub(super) fn to_server_config(&self) -> ServerConfig {
         let listener_mode = match &self.uds {
             Some(path) => HttpListenerMode::BindUnix { path: path.clone() },
             None => HttpListenerMode::BindTcp {
@@ -1787,14 +1823,44 @@ impl ServeArgs {
             port,
         });
 
-        self.runtime.clone().into_managed_config(
-            listener_mode,
-            grpc_listener_mode,
-            handshake_address,
-            self.managed_engine.handshake_host.clone(),
-            topology,
-            local_input_address,
-            local_output_address,
+        self.runtime.server_config(listener_mode, grpc_listener_mode)
+    }
+
+    /// The context limit for `--remote-generation-url`. Without an engine to
+    /// resolve `--max-model-len`, the frontend parses it itself, so `auto` is
+    /// rejected.
+    pub(super) fn remote_max_model_len(&self) -> anyhow::Result<NonZeroU32> {
+        self.managed_engine
+            .max_model_len
+            .as_deref()
+            .and_then(parse_human_readable_int)
+            .and_then(|n| u32::try_from(n).ok())
+            .and_then(NonZeroU32::new)
+            .context("remote --max-model-len must be a positive token count")
+    }
+
+    pub(super) fn to_engine_core_config(
+        &self,
+        handshake_address: String,
+        topology: &DataParallelTopology,
+    ) -> EngineCoreConfig {
+        // Prefer IPC sockets for local engine input/output.
+        let (local_input_address, local_output_address) =
+            topology.frontend_local_only().then(frontend_ipc_addresses).unzip();
+        let runtime = &self.runtime;
+
+        runtime.engine_core_config(
+            TransportMode::HandshakeOwner {
+                handshake_address,
+                advertised_host: self.managed_engine.handshake_host.clone(),
+                engine_start_index: topology.frontend_engine_start_index(),
+                engine_count: topology.frontend_engine_count(),
+                data_parallel_size: topology.data_parallel_size,
+                ready_timeout: runtime.ready_timeout(),
+                local_input_address,
+                local_output_address,
+            },
+            CoordinatorMode::MaybeInProc,
             // `--data-parallel-size-local 0` runs the frontend without a local engine.
             self.managed_engine.data_parallel_size_local != Some(0),
         )
