@@ -1651,6 +1651,13 @@ class VllmConfig:
                     "eagle, eagle3 and mtp speculative decoding, and not LiLiCorr "
                     "or DSpine drafters yet."
                 )
+            if watermark_config.algorithm == "sbw":
+                # SBW has no speculative-decoding path: the in-kernel recovery
+                # draw supports only the Philox-PRF Gumbel watermarker, and SBW
+                # defines no draft/target role split.
+                raise ValueError(
+                    "SBW watermarking does not support speculative decoding yet."
+                )
             if (
                 probabilistic_drafts
                 and not watermark_config.allow_target_only_watermarking
