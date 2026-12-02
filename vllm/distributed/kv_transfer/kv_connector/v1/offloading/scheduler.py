@@ -188,11 +188,11 @@ class _ManagerResults:
     pending: bool = True
     events: list[OffloadingEvent] = field(default_factory=list)
     stats: OffloadingConnectorStats | None = None
-    # Whether take_events() / get_stats() has drained every StepResult so far,
-    # or a schedule() has run since, so what is left predates it. A reader
-    # that sees True asks the manager for a new one first.
-    events_drained: bool = True
-    stats_drained: bool = True
+    # Whether the cached events / stats need a new StepResult: before the first
+    # one, after take_events() / take_stats() consumes them, or after a
+    # schedule() runs so what is cached predates it.
+    events_stale: bool = True
+    stats_stale: bool = True
 
     def add(self, result: StepResult) -> None:
         self.pending = result.pending
@@ -202,17 +202,17 @@ class _ManagerResults:
                 self.stats = result.stats
             else:
                 self.stats.aggregate(result.stats)
-        self.events_drained = False
-        self.stats_drained = False
+        self.events_stale = False
+        self.stats_stale = False
 
     def take_events(self) -> list[OffloadingEvent]:
         events, self.events = self.events, []
-        self.events_drained = True
+        self.events_stale = True
         return events
 
     def take_stats(self) -> OffloadingConnectorStats | None:
         stats, self.stats = self.stats, None
-        self.stats_drained = True
+        self.stats_stale = True
         return stats
 
 
@@ -1605,8 +1605,8 @@ class OffloadingConnectorScheduler:
         )
         # A result reported before this schedule() predates it, so the step's
         # first reader asks again unless update_connector_output() reports.
-        self._manager_results.events_drained = True
-        self._manager_results.stats_drained = True
+        self._manager_results.events_stale = True
+        self._manager_results.stats_stale = True
         return meta
 
     def has_pending_push_work(self) -> bool:
@@ -1772,8 +1772,8 @@ class OffloadingConnectorScheduler:
             self._remove_request(req_id)
 
     def _poll_manager_results(self) -> None:
-        """Get a StepResult when the step reported no transfers, or its result
-        was already drained."""
+        """Get a StepResult when the cached view is stale (e.g. the step
+        reported no transfers, or its result was already consumed)."""
         with self._manager_locked():
             self._manager_results.add(self.manager.on_step_end(StepEndContext()))
 
@@ -1783,7 +1783,7 @@ class OffloadingConnectorScheduler:
             stats = self._connector_stats
             self._connector_stats = OffloadingConnectorStats()
 
-        if self._manager_results.stats_drained:
+        if self._manager_results.stats_stale:
             self._poll_manager_results()
         manager_stats = self._manager_results.take_stats()
         if manager_stats is not None:
@@ -1869,7 +1869,7 @@ class OffloadingConnectorScheduler:
             the underlying `OffloadingEvent` stream.
 
         """
-        if self._manager_results.events_drained:
+        if self._manager_results.events_stale:
             self._poll_manager_results()
         manager_events = self._manager_results.take_events()
         # Still a generator, so callers testing the result for truthiness keep
