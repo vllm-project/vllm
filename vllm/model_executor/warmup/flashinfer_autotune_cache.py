@@ -41,38 +41,30 @@ def _normalize_parallel_config_for_hash(
 ) -> ParallelConfig:
     """Normalize EPLB runtime/logging knobs that do not affect autotuned shapes.
 
-    Only `num_redundant_experts` and `draft_num_redundant_experts` can change
-    local physical expert counts; knobs such as `window_size`, `step_interval`,
-    `log_balancedness*`, `use_async`, `policy`, `communicator`, and
-    `enable_migration_batching` have no effect on FlashInfer GEMM/MoE tactics.
+    Keep `enable_eplb` in the key because toggling it can change which MoE
+    experts class is selected (for example, monolithic vs modular TRT-LLM MoE
+    kernels). Within `eplb_config`, only `num_redundant_experts` and
+    `draft_num_redundant_experts` can change local physical expert counts;
+    knobs such as `window_size`, `step_interval`, `log_balancedness*`,
+    `use_async`, `policy`, `communicator`, and `enable_migration_batching`
+    have no effect on FlashInfer GEMM/MoE tactics.
     """
-    if parallel_config.enable_eplb:
-        redundant = parallel_config.eplb_config.num_redundant_experts
-        draft_redundant = parallel_config.eplb_config.draft_num_redundant_experts
-    else:
-        redundant, draft_redundant = 0, None
-    # ParallelConfig validation requires enable_eplb=True with Elastic EP, and
+    eplb_config = parallel_config.eplb_config
     # Elastic EP + use_async=True requires NIXL; use_async=False is always valid.
-    norm_enable_eplb = (
-        parallel_config.enable_elastic_ep
-        or redundant != 0
-        or draft_redundant not in (None, 0)
-    )
     norm_eplb_config = EPLBConfig(
-        num_redundant_experts=redundant,
-        draft_num_redundant_experts=draft_redundant if norm_enable_eplb else None,
+        num_redundant_experts=(
+            eplb_config.num_redundant_experts if parallel_config.enable_eplb else 0
+        ),
+        draft_num_redundant_experts=(
+            eplb_config.draft_num_redundant_experts
+            if parallel_config.enable_eplb
+            else None
+        ),
         use_async=not parallel_config.enable_elastic_ep,
     )
-    if (
-        parallel_config.enable_eplb == norm_enable_eplb
-        and parallel_config.eplb_config == norm_eplb_config
-    ):
+    if eplb_config == norm_eplb_config:
         return parallel_config
-    return replace(
-        parallel_config,
-        enable_eplb=norm_enable_eplb,
-        eplb_config=norm_eplb_config,
-    )
+    return replace(parallel_config, eplb_config=norm_eplb_config)
 
 
 def _flashinfer_mm_encoder_autotune_hash(
