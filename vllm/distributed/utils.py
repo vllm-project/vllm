@@ -404,7 +404,16 @@ class StatelessProcessGroup:
     def all_reduce(
         self, tensor: torch.Tensor, op=torch.distributed.ReduceOp.SUM
     ) -> torch.Tensor:
-        """All-reduce a tensor across all ranks."""
+        """All-reduce a tensor across all ranks without changing the input.
+
+        Supports SUM, PRODUCT, MAX, and MIN only.
+
+        Raises:
+            ValueError: If the reduction operation is not supported.
+
+        """
+        if op not in (ReduceOp.SUM, ReduceOp.PRODUCT, ReduceOp.MAX, ReduceOp.MIN):
+            raise ValueError(f"Unsupported reduction operation: {op}")
         tensors = self.all_gather_obj(tensor)
         result = tensors[0].clone()
         for t in tensors[1:]:
