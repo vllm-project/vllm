@@ -112,7 +112,7 @@ class RocmAttentionMetadataBuilder(AttentionMetadataBuilder[RocmAttentionMetadat
         common_attn_metadata: CommonAttentionMetadata,
         fast_build: bool = False,
     ) -> RocmAttentionMetadata:
-        num_decodes, _, num_prefills, _, _, _ = split_decodes_and_prefills(
+        num_decodes, num_prefills, _, _ = split_decodes_and_prefills(
             common_attn_metadata
         )
         num_actual_tokens = common_attn_metadata.num_actual_tokens
