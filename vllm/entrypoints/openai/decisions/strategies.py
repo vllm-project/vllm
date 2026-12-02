@@ -23,6 +23,7 @@ import numpy as np
 import regex as re
 import torch
 from PIL import Image
+from transformers import TokenizersBackend
 from transformers.utils import cached_file
 
 import vllm.envs as envs
@@ -1497,6 +1498,10 @@ class NemotronDecisionPrompt:
         "false": "No, the condition does not hold.",
         "true": "Yes, the condition holds.",
     }
+    _STATE_END_ERROR = (
+        "The state-end token has to close the state once in every prompt, "
+        "so decision_template.jinja must not write it"
+    )
     #: The text one tokenizer call encodes, or one prompt.
     BATCH_CHARS = 1 << 20
     #: A JSON string, and an escape inside one.
@@ -1547,7 +1552,26 @@ class NemotronDecisionPrompt:
         self.markers = re.compile("[\U000f0000-\U000ffffd]")
         # As much of a text as an added token that ends in the next text takes.
         self.overlap = max(map(len, added), default=1) - 1
+        self.split_state = False
         if self.state_end:
+            token, token_id = self.state_end
+            reason = None
+            if not isinstance(tokenizer, TokenizersBackend):
+                reason = "the tokenizer does not expose added-token matching rules"
+            else:
+                separator = tokenizer.added_tokens_decoder[token_id]
+                if (
+                    separator.normalized
+                    or separator.single_word
+                    or separator.lstrip
+                    or separator.rstrip
+                ):
+                    reason = "the separator uses normalization or contextual matching"
+                elif any(token in t and t != token for t in added):
+                    reason = "another added token contains the separator"
+            self.split_state = reason is None
+            if reason:
+                logger.debug("Decision state tokenization reuse disabled: %s", reason)
             # Refuse a template that writes the state-end token itself.
             probe = self._checkpoint_question(
                 "",
@@ -1753,20 +1777,61 @@ class NemotronDecisionPrompt:
         # The user's text holds no added token, so the only state-end token of
         # a prompt is the one written here.
         shared = self._plain(shared) + token
-        texts = [self._render(shared + self._plain(rest)) for rest in rests]
-        prompts: list[list[int]] = []
-        for batch in self._batches(texts):
-            prompts += [self._checked(list(ids)) for ids in batch["input_ids"]]
-        first = prompts[0]
-        cut = first.index(token_id) + 1 if token_id in first else 0
-        if not cut or any(
-            ids.count(token_id) != 1 or ids[:cut] != first[:cut] for ids in prompts
-        ):
-            raise ValueError(
-                "The state-end token has to close the state once in every prompt, "
-                "so decision_template.jinja must not write it"
+        rendered = (self._render(shared + self._plain(rest)) for rest in rests)
+        first_text = next(rendered)
+        first = self._checked(
+            self.tokenizer.encode(first_text, add_special_tokens=False)
+        )
+        if first.count(token_id) != 1:
+            raise ValueError(self._STATE_END_ERROR)
+        cut = first.index(token_id) + 1
+        prompts = [first]
+        if len(rests) > 1:
+            prompts.extend(
+                self._remaining_prompt_ids(first_text, first[:cut], rendered)
             )
         return prompts, cut
+
+    def _remaining_prompt_ids(
+        self, first_text: str, state_ids: list[int], rendered: Iterator[str]
+    ) -> Iterator[list[int]]:
+        """Reuse a checked state prefix or validate each full prompt against it."""
+        assert self.state_end is not None
+        token, token_id = self.state_end
+        start = first_text.find(token)
+        # Another textual occurrence could be partly consumed by an added token.
+        # Only reuse a boundary that identifies the unique separator ID.
+        can_reuse = (
+            self.split_state and start >= 0 and first_text.find(token, start + 1) == -1
+        )
+        prefix = first_text[: start + len(token)]
+        texts = []
+        reuse_prefix = []
+        for text in rendered:
+            # The first full encoding recognized the separator at this boundary.
+            # A match crossing its left edge sees the same prefix. Keeping the
+            # separator on the suffix preserves its precedence at the right edge.
+            reuse = can_reuse and text.startswith(prefix)
+            texts.append(text[start:] if reuse else text)
+            reuse_prefix.append(reuse)
+        encoded = itertools.chain.from_iterable(
+            batch["input_ids"] for batch in self._batches(texts)
+        )
+        for ids, reuse in zip(encoded, reuse_prefix, strict=True):
+            self._checked(ids)
+            if reuse and ids[0] != token_id:
+                raise ValueError(
+                    "The tokenizer did not encode the state-end separator as "
+                    "the first token of the question suffix"
+                )
+            if ids.count(token_id) != 1:
+                raise ValueError(self._STATE_END_ERROR)
+            if reuse:
+                yield state_ids + ids[1:]
+            else:
+                if ids[: len(state_ids)] != state_ids:
+                    raise ValueError(self._STATE_END_ERROR)
+                yield ids
 
 
 class _SerializedState(str):

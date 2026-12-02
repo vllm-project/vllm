@@ -2278,6 +2278,105 @@ async def test_nemotron_reads_each_question_alone_without_packed_reads(nemotron)
         assert answers.usage.input_tokens == sum(map(len, prompts))
 
 
+@pytest.mark.parametrize(
+    ("nemotron", "guard"),
+    [
+        pytest.param(NEMOTRON_OWN_QUESTION, None, id="paired"),
+        pytest.param(NEMOTRON_PACKED, None, id="packed"),
+        pytest.param(NEMOTRON_PACKED, "normalized", id="normalized"),
+        pytest.param(NEMOTRON_PACKED, "single_word", id="single-word"),
+        pytest.param(NEMOTRON_PACKED, "lstrip", id="lstrip"),
+        pytest.param(NEMOTRON_PACKED, "rstrip", id="rstrip"),
+        pytest.param(NEMOTRON_PACKED, "overlap", id="overlap"),
+        pytest.param(NEMOTRON_PACKED, "partial", id="partial-overlap"),
+    ],
+    indirect=["nemotron"],
+)
+def test_nemotron_state_tokenization_matches_full_prompts(
+    nemotron, monkeypatch, tmp_path, guard
+):
+    """A request's state is tokenized once, and its prompts equal their full
+    encodings. Where the tokenizer's rules for the state-end token do not
+    allow the split, each prompt is encoded whole."""
+    from tokenizers import AddedToken, Tokenizer
+    from transformers import TokenizersBackend
+
+    prompt = nemotron.strategy.prompt
+    separator = NEMOTRON_STATE_END
+    if guard:
+        # Use a fresh backend so the fixture's cached tokenizer stays intact.
+        tokenizer = TokenizersBackend(
+            tokenizer_object=Tokenizer.from_str(
+                nemotron.tokenizer.backend_tokenizer.to_str()
+            )
+        )
+        separator = "<test-state-end>"
+        tokenizer.add_tokens(
+            [
+                AddedToken(
+                    separator,
+                    normalized=guard == "normalized",
+                    single_word=guard == "single_word",
+                    lstrip=guard == "lstrip",
+                    rstrip=guard == "rstrip",
+                )
+            ]
+        )
+        if guard == "overlap":
+            tokenizer.add_tokens([separator + "extra"])
+        elif guard == "partial":
+            # The first textual separator is consumed in part by an earlier
+            # added token. Only the separator following the state gets its ID.
+            tokenizer.add_tokens([AddedToken("prefix<test-state", normalized=False)])
+            (tmp_path / "decision_template.jinja").write_text(
+                "prefix" + separator + NEMOTRON_TEMPLATE
+            )
+        elif guard == "single_word":
+            template = NEMOTRON_TEMPLATE.replace(
+                "decision_content",
+                "decision_content | replace('<test-state-end>', ' <test-state-end> ')",
+            )
+            (tmp_path / "decision_template.jinja").write_text(template)
+        config = nemotron.engine.model_config
+        setattr(
+            config.hf_config,
+            STATE_END_TOKEN_ID,
+            tokenizer.convert_tokens_to_ids(separator),
+        )
+        prompt = type(prompt)(config, tokenizer)
+    assert prompt.split_state == (guard in (None, "partial"))
+    state_text = "Long state with café and punctuation. " * 100
+    request = StructuredDecisionRequest(
+        model="Qwen/Qwen3-0.6B", state=state_text, questions=NEMOTRON_QUESTIONS
+    )
+    questions = [
+        prompt.checkpoint_question(q)
+        for q in parse_questions(request, nemotron.strategy.limits())
+    ]
+    state = nemotron.strategy.render_state(state_text)
+    shared, *rests = prompt._contents(state, questions)
+    tokenizer = prompt.tokenizer
+    expected = [
+        tokenizer.encode(
+            prompt._render(shared + separator + rest),
+            add_special_tokens=False,
+        )
+        for rest in rests
+    ]
+
+    spy = MagicMock(wraps=tokenizer)
+    monkeypatch.setattr(prompt, "tokenizer", spy)
+    prompts, cut = prompt.batch_token_ids(state, questions)
+    assert prompts == expected
+    assert cut == expected[0].index(tokenizer.convert_tokens_to_ids(separator)) + 1
+    encoded = [call.args[0] for call in spy.encode.call_args_list]
+    for call in spy.call_args_list:
+        encoded.extend(call.args[0])
+    assert sum(text.count(state_text) for text in encoded) == (
+        len(questions) if guard else 1
+    )
+
+
 @pytest.mark.asyncio
 async def test_nemotron_packed_boundary_is_independent_of_the_questions(nemotron):
     """The shared tokens end with the state-end token, however many tokens
@@ -2725,6 +2824,24 @@ async def test_nemotron_request_whose_prompt_repeats_the_state_end_token_is_refu
         assert response.error.code == 400
         assert NEMOTRON_STATE_END_ONCE in response.error.message
     nemotron.engine.generate.assert_not_called()
+
+
+def test_nemotron_template_with_question_dependent_prefix(nemotron, tmp_path):
+    """The prompts of a request share the tokens through the state-end token:
+    a template whose text before the state depends on the question is
+    refused."""
+    template = "{% if 'Is it urgent?' in decision_content %}different{% endif %}"
+    (tmp_path / "decision_template.jinja").write_text(template + NEMOTRON_TEMPLATE)
+    strategy = NemotronDecisionStrategy(nemotron.strategy.context)
+    request = StructuredDecisionRequest(
+        model="Qwen/Qwen3-0.6B", state="", questions=NEMOTRON_QUESTIONS
+    )
+    questions = [
+        strategy.prompt.checkpoint_question(q)
+        for q in parse_questions(request, strategy.limits())
+    ]
+    with pytest.raises(ValueError, match=re.escape(NEMOTRON_STATE_END_ONCE)):
+        strategy.prompt.batch_token_ids(strategy.render_state(request.state), questions)
 
 
 @pytest.mark.asyncio
