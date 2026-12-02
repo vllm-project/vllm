@@ -769,11 +769,18 @@ class MambaMixer2(MambaBase, PluggableLayer):
             layer.requires_shared_weight_global_scale = True
         setattr(self, name, layer)
 
-    def _project_in(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def _project_in(
+        self, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Returns the gate (`z`) and the conv + SSM input. The SSM input is
+        either the fused in_proj output (`z` included, which the custom op
+        skips) or `x, B, C, dt` alone, so `z` is never copied."""
         if len(self.in_proj_groups) == 1:
-            return self.in_proj(hidden_states)[0]
-        # Cut each group's output into its slices and restore row order.
+            projected_states = self.in_proj(hidden_states)[0]
+            gate = projected_states[..., : self.tped_intermediate_size]
+            return gate, projected_states
         slices: dict[str, torch.Tensor] = {}
+        outputs: dict[tuple[str, ...], torch.Tensor] = {}
         for group in self.in_proj_groups:
             if group[0] in self.low_rank:
                 latent, _ = getattr(self, f"{group[0]}_a_proj")(hidden_states)
@@ -782,9 +789,14 @@ class MambaMixer2(MambaBase, PluggableLayer):
                 output, _ = getattr(self, mamba2_in_proj_group_name(group))(
                     hidden_states
                 )
+            outputs[group] = output
             sizes = [self._in_proj_local_sizes[name] for name in group]
             slices.update(zip(group, output.split(sizes, dim=-1)))
-        return torch.cat([slices[name] for name in MAMBA2_IN_PROJ_SLICES], dim=-1)
+        rest = MAMBA2_IN_PROJ_SLICES[1:]
+        if rest in outputs:
+            # x, B, C and dt come out of one GEMM, already in row order.
+            return slices["z"], outputs[rest]
+        return slices["z"], torch.cat([slices[name] for name in rest], dim=-1)
 
     def _project_out(self, hidden_states: torch.Tensor) -> torch.Tensor:
         if "out" not in self.low_rank:
@@ -798,9 +810,16 @@ class MambaMixer2(MambaBase, PluggableLayer):
         mup_vector: torch.Tensor | None = None,
     ):
         # 1. Gated MLP's linear projection
-        projected_states = self._project_in(hidden_states)
+        gate, projected_states = self._project_in(hidden_states)
         if mup_vector is not None:
-            projected_states = projected_states * mup_vector
+            if projected_states.shape[-1] == mup_vector.shape[-1]:
+                projected_states = projected_states * mup_vector
+                gate = projected_states[..., : self.tped_intermediate_size]
+            else:
+                gate = gate * mup_vector[..., : self.tped_intermediate_size]
+                projected_states = (
+                    projected_states * mup_vector[..., self.tped_intermediate_size :]
+                )
 
         # 2. Prepare inputs for conv + SSM
         ssm_output = torch.empty(
@@ -825,7 +844,6 @@ class MambaMixer2(MambaBase, PluggableLayer):
         # GatedRMSNorm internally applying SiLU to the gate
         # SiLU is applied internally before normalization, unlike standard
         # norm usage
-        gate = projected_states[..., : self.tped_intermediate_size]
         hidden_states = self.norm(ssm_output, gate)
 
         # 5. Final linear projection
@@ -973,8 +991,11 @@ class MambaMixer2(MambaBase, PluggableLayer):
         projected_states: torch.Tensor,
         output: torch.Tensor,
     ):
+        if projected_states.shape[-1] != self.tped_conv_size + self.tped_dt_size:
+            # The fused in_proj output still holds the gate (z) up front.
+            projected_states = projected_states[..., self.tped_intermediate_size :]
         hidden_states_B_C, dt = torch.split(
-            projected_states[..., self.tped_intermediate_size :],
+            projected_states,
             [self.tped_conv_size, self.tped_dt_size],
             dim=-1,
         )
