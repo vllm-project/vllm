@@ -199,23 +199,33 @@ pub(super) fn render_request_with_media_order(
                 if content.is_empty() {
                     continue;
                 }
-                let content = if dialect == DsDialect::V4 {
-                    ChatContent::Text(format!(
-                        "{}{}{}",
-                        if message_index > 0 { "\n\n" } else { "" },
-                        content.try_flatten_to_text()?,
-                        if matches!(
-                            request.messages.get(message_index + 1),
-                            Some(ChatMessage::System { .. })
-                        ) {
-                            "\n\n"
-                        } else {
-                            ""
-                        },
-                    ))
-                } else {
-                    content.clone()
-                };
+                let mut content = content.clone();
+                if dialect == DsDialect::V4 {
+                    let leading_gap = message_index > 0;
+                    let trailing_gap = matches!(
+                        request.messages.get(message_index + 1),
+                        Some(ChatMessage::System { .. })
+                    );
+                    match &mut content {
+                        ChatContent::Text(text) => {
+                            if leading_gap {
+                                text.insert_str(0, "\n\n");
+                            }
+                            if trailing_gap {
+                                text.push_str("\n\n");
+                            }
+                        }
+                        ChatContent::Parts(parts) => {
+                            // The writer joins parts with a blank line.
+                            if leading_gap {
+                                parts.insert(0, ChatContentPart::text(""));
+                            }
+                            if trailing_gap {
+                                parts.push(ChatContentPart::text(""));
+                            }
+                        }
+                    }
+                }
                 normalized_request.to_mut().messages[message_index] =
                     ChatMessage::System { content };
             }
