@@ -14,7 +14,7 @@ import sys
 import tempfile
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Set
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
@@ -32,6 +32,7 @@ from vllm.config import (
 from vllm.logger import init_logger
 from vllm.logging_utils import logtime
 from vllm.tasks import ScoreType
+from vllm.transformers_utils.config import CONFIG_FIELD_ALIASES
 from vllm.transformers_utils.dynamic_module import try_get_class_from_dynamic_module
 from vllm.utils.file_utils import atomic_writer
 from vllm.utils.hashing import safe_hash
@@ -71,6 +72,7 @@ from .interfaces_base import (
 )
 
 logger = init_logger(__name__)
+_T = TypeVar("_T")
 
 _TEXT_GENERATION_MODELS = {
     # [Decoder-only]
@@ -311,7 +313,6 @@ _TOKEN_CLASSIFICATION_MODELS = {
 _SEQUENCE_CLASSIFICATION_MODELS = {
     "BertForSequenceClassification": ("bert", "BertForSequenceClassification"),
     "GPT2ForSequenceClassification": ("gpt2", "GPT2ForSequenceClassification"),
-    "Gliner2ForSchemaExtraction": ("gliner2", "Gliner2ForSchemaExtraction"),
     "GteForSequenceClassification": ("bert_with_rope", "GteForSequenceClassification"),
     "GteNewForSequenceClassification": (
         "bert_with_rope",
@@ -866,6 +867,12 @@ _TRANSFORMERS_SUPPORTED_MODELS = {
     ),
 }
 
+# Base encoders with a validated fallback for packed full prompts.
+_TRANSFORMERS_PACKED_ENCODERS = {
+    "DebertaModel": ("deberta", "DebertaEmbeddingModel", "vllm_deberta"),
+    "DebertaV2Model": ("deberta", "DebertaEmbeddingModel", "vllm_deberta"),
+}
+
 _TRANSFORMERS_BACKEND_MODELS = {
     # Text generation models
     "TransformersForCausalLM": ("transformers", "TransformersForCausalLM"),
@@ -1034,6 +1041,8 @@ class _ModelInfo:
     speculator_config_class: str | None
     # Whether a draft model may reuse the target's input embedding under PP.
     may_use_target_embed: bool
+    # Set by backend selection, not by the HF config or wrapper class.
+    transformers_encoder_attention: str | None = None
 
     @staticmethod
     def from_model_cls(model: type[nn.Module]) -> "_ModelInfo":
@@ -1250,6 +1259,28 @@ class _LazyRegisteredModel(_BaseRegisteredModel):
         return getattr(mod, self.class_name)
 
 
+def _matches_local_encoder(
+    config: "transformers.PreTrainedConfig",
+    config_cls: type["transformers.PreTrainedConfig"],
+) -> bool:
+    return (
+        type(config) is config_cls
+        and config.model_type == config_cls.model_type
+        and not getattr(config, "auto_map", None)
+        and not getattr(config, "is_decoder", False)
+        and not config.is_encoder_decoder
+        and not config.problem_type
+        and not getattr(config, "use_moe", False)
+        and not any(
+            getattr(config, k, None) for k in CONFIG_FIELD_ALIASES["num_experts"]
+        )
+    )
+
+
+def _is_backend_compatible(model_cls: type["transformers.PreTrainedModel"]) -> bool:
+    return model_cls.is_backend_compatible() or model_cls._can_set_attn_implementation()
+
+
 @lru_cache(maxsize=128)
 def _try_load_model_cls(
     model_arch: str,
@@ -1397,22 +1428,72 @@ class _ModelRegistry:
 
         return _try_inspect_model_cls(model_arch, self.models[model_arch])
 
+    @staticmethod
+    def _try_transformers_encoder(
+        architectures: list[str],
+        model_config: ModelConfig,
+        try_model: Callable[[str, _BaseRegisteredModel], _T | None],
+    ) -> tuple[_T, str] | None:
+        arch = architectures[0]
+        is_decide = arch == "Gliner2ForSchemaExtraction"
+        backbone_name = "DebertaV2Model" if is_decide else arch
+        adapter = _TRANSFORMERS_PACKED_ENCODERS.get(backbone_name)
+        if adapter is None or len(architectures) != 1:
+            return None
+
+        config = model_config.hf_config
+        encoder = model_config.hf_text_config
+        module, name, packed_impl = adapter
+        resolved_arch = "TransformersEmbeddingModel"
+        if is_decide:
+            from vllm.transformers_utils.configs.gliner2 import GLiNER2Config
+
+            if (
+                not _matches_local_encoder(config, GLiNER2Config)
+                or config.encoder_config is not encoder
+            ):
+                raise ValueError("Expected a built-in GLiNER2 Decide encoder config")
+            config.check_decide_layout()
+            module, name = "gliner2", arch
+            resolved_arch = arch
+        elif config is not encoder:
+            return None
+
+        backbone = getattr(transformers, backbone_name)
+        if (
+            model_config.trust_remote_code
+            or model_config.is_submodel_config
+            or model_config.architectures != architectures
+            or config.architectures != architectures
+            or model_config.is_moe
+            or not _matches_local_encoder(encoder, backbone.config_class)
+            or encoder.get_text_config() is not encoder
+            or (encoder.architectures and encoder.architectures != [backbone.__name__])
+        ):
+            if is_decide:
+                raise ValueError("Expected a built-in DeBERTa-v2 backbone for GLiNER2")
+            return None
+
+        wrapper = _LazyRegisteredModel(_resolve_module_name(module), name)
+        result = try_model(resolved_arch, wrapper)
+        if result is None:
+            raise ValueError(f"Failed to load the Transformers backend for {arch}")
+        if isinstance(result, _ModelInfo):
+            # The cached inspection describes the class, not the checkpoint.
+            impl = "vllm" if _is_backend_compatible(backbone) else packed_impl
+            result = replace(result, transformers_encoder_attention=impl)
+        return result, resolved_arch
+
     def _try_resolve_transformers(
         self,
         architecture: str,
         model_config: ModelConfig,
-    ) -> tuple[str, _BaseRegisteredModel] | None:
-        def registered(arch: str) -> tuple[str, _BaseRegisteredModel] | None:
-            if model := self.models.get(arch):
-                return arch, model
-            return None
-
+    ) -> str | None:
         if architecture in _TRANSFORMERS_BACKEND_MODELS:
-            return registered(architecture)
+            return architecture
         if supported := _TRANSFORMERS_SUPPORTED_MODELS.get(architecture):
-            return registered(supported[1])
+            return supported[1]
 
-        requested_arch = architecture
         if not model_config.trust_remote_code:
             # `architectures` may name a class that Transformers doesn't have, so use
             # the class `AutoModel` builds for the config instead.
@@ -1479,28 +1560,7 @@ class _ModelRegistry:
             raise ValueError(msg)
 
         transformers_model_cls: type[transformers.PreTrainedModel] = model_module
-        if not (
-            transformers_model_cls.is_backend_compatible()
-            or transformers_model_cls._can_set_attn_implementation()
-        ):
-            config = model_config.hf_config
-            if (
-                architecture in {"DebertaModel", "DebertaV2Model"}
-                and requested_arch == architecture
-                and model_config.architectures[:1] == [architecture]
-                and architecture not in self.models
-                and type(config) is transformers_model_cls.config_class
-                and config is model_config.hf_text_config
-                and not (model_config.trust_remote_code or auto_map)
-                and not getattr(config, "is_decoder", False)
-                and not config.is_encoder_decoder
-            ):
-                # Fallback only: checkpoint names must not resolve this adapter.
-                adapter = _LazyRegisteredModel(
-                    _resolve_module_name("transformers"),
-                    "TransformersPaddedEmbeddingModel",
-                )
-                return adapter.class_name, adapter
+        if not _is_backend_compatible(transformers_model_cls):
             if model_config.model_impl != "transformers":
                 return None
 
@@ -1509,7 +1569,7 @@ class _ModelRegistry:
                 "is not compatible with vLLM."
             )
 
-        return registered(model_config._get_transformers_backend_cls())
+        return model_config._get_transformers_backend_cls()
 
     def _normalize_arch(
         self,
@@ -1537,118 +1597,74 @@ class _ModelRegistry:
 
         return architecture
 
-    def inspect_model_cls(
+    def _select_model_cls(
         self,
         architectures: str | list[str],
         model_config: ModelConfig,
-    ) -> tuple[_ModelInfo, str]:
+        try_model: Callable[[str, _BaseRegisteredModel], _T | None],
+    ) -> tuple[_T, str]:
         if isinstance(architectures, str):
             architectures = [architectures]
         if not architectures:
             raise ValueError("No model architectures are specified")
 
-        # Require transformers impl
-        if model_config.model_impl == "transformers":
-            candidate = self._try_resolve_transformers(architectures[0], model_config)
-            if candidate is not None:
-                arch, model = candidate
-                model_info = _try_inspect_model_cls(arch, model)
-                if model_info is not None:
-                    return (model_info, arch)
-        elif model_config.model_impl == "terratorch":
-            model_info = self._try_inspect_model_cls("Terratorch")
-            assert model_info is not None
-            return (model_info, "Terratorch")
+        def try_registered(name: str, arch: str) -> tuple[_T, str] | None:
+            model = self.models.get(name)
+            if model is not None and (result := try_model(name, model)) is not None:
+                return result, arch
+            return None
 
-        # Fallback to transformers impl (after resolving convert_type)
-        if (
-            all(arch not in self.models for arch in architectures)
-            and model_config.model_impl == "auto"
-            and getattr(model_config, "convert_type", "none") == "none"
+        def try_transformers() -> tuple[_T, str] | None:
+            if encoder := self._try_transformers_encoder(
+                architectures, model_config, try_model
+            ):
+                return encoder
+            arch = self._try_resolve_transformers(architectures[0], model_config)
+            return try_registered(arch, arch) if arch is not None else None
+
+        fallback = model_config.model_impl == "auto" and not any(
+            arch in self.models for arch in architectures
+        )
+        # An explicit conversion prefers a registered base model over the fallback.
+        if model_config.model_impl == "transformers" or (
+            fallback and getattr(model_config, "convert_type", "none") == "none"
         ):
-            candidate = self._try_resolve_transformers(architectures[0], model_config)
-            if candidate is not None:
-                arch, model = candidate
-                model_info = _try_inspect_model_cls(arch, model)
-                if model_info is not None:
-                    return (model_info, arch)
+            if match := try_transformers():
+                return match
+            fallback = False
 
         for arch in architectures:
-            normalized_arch = self._normalize_arch(arch, model_config)
-            model_info = self._try_inspect_model_cls(normalized_arch)
-            if model_info is not None:
-                return (model_info, arch)
-
-        # Fallback to transformers impl (before resolving runner_type)
-        if (
-            all(arch not in self.models for arch in architectures)
-            and model_config.model_impl == "auto"
-        ):
-            candidate = self._try_resolve_transformers(architectures[0], model_config)
-            if candidate is not None:
-                arch, model = candidate
-                model_info = _try_inspect_model_cls(arch, model)
-                if model_info is not None:
-                    return (model_info, arch)
-
+            if match := try_registered(self._normalize_arch(arch, model_config), arch):
+                return match
+        if fallback and (match := try_transformers()):
+            return match
         return self._raise_for_unsupported(architectures)
+
+    def inspect_model_cls(
+        self,
+        architectures: str | list[str],
+        model_config: ModelConfig,
+    ) -> tuple[_ModelInfo, str]:
+        if architectures and model_config.model_impl == "terratorch":
+            model_info = self._try_inspect_model_cls("Terratorch")
+            assert model_info is not None
+            return model_info, "Terratorch"
+        return self._select_model_cls(
+            architectures, model_config, _try_inspect_model_cls
+        )
 
     def resolve_model_cls(
         self,
         architectures: str | list[str],
         model_config: ModelConfig,
     ) -> tuple[type[nn.Module], str]:
-        if isinstance(architectures, str):
-            architectures = [architectures]
-        if not architectures:
-            raise ValueError("No model architectures are specified")
-
-        # Require transformers impl
-        if model_config.model_impl == "transformers":
-            candidate = self._try_resolve_transformers(architectures[0], model_config)
-            if candidate is not None:
-                arch, model = candidate
-                model_cls = _try_load_model_cls(arch, model)
-                if model_cls is not None:
-                    return (model_cls, arch)
-        elif model_config.model_impl == "terratorch":
-            arch = "Terratorch"
-            model_cls = self._try_load_model_cls(arch)
-            if model_cls is not None:
-                return (model_cls, arch)
-
-        # Fallback to transformers impl (after resolving convert_type)
         if (
-            all(arch not in self.models for arch in architectures)
-            and model_config.model_impl == "auto"
-            and getattr(model_config, "convert_type", "none") == "none"
+            architectures
+            and model_config.model_impl == "terratorch"
+            and (cls := self._try_load_model_cls("Terratorch")) is not None
         ):
-            candidate = self._try_resolve_transformers(architectures[0], model_config)
-            if candidate is not None:
-                arch, model = candidate
-                model_cls = _try_load_model_cls(arch, model)
-                if model_cls is not None:
-                    return (model_cls, arch)
-
-        for arch in architectures:
-            normalized_arch = self._normalize_arch(arch, model_config)
-            model_cls = self._try_load_model_cls(normalized_arch)
-            if model_cls is not None:
-                return (model_cls, arch)
-
-        # Fallback to transformers impl (before resolving runner_type)
-        if (
-            all(arch not in self.models for arch in architectures)
-            and model_config.model_impl == "auto"
-        ):
-            candidate = self._try_resolve_transformers(architectures[0], model_config)
-            if candidate is not None:
-                arch, model = candidate
-                model_cls = _try_load_model_cls(arch, model)
-                if model_cls is not None:
-                    return (model_cls, arch)
-
-        return self._raise_for_unsupported(architectures)
+            return cls, "Terratorch"
+        return self._select_model_cls(architectures, model_config, _try_load_model_cls)
 
     def is_text_generation_model(
         self,
@@ -1718,8 +1734,6 @@ ModelRegistry = _ModelRegistry(
         for model_arch, (mod_relname, cls_name) in _VLLM_MODELS.items()
     }
 )
-
-_T = TypeVar("_T")
 
 
 def _fill_model_info_cache(models: list[_LazyRegisteredModel]) -> None:

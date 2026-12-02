@@ -1103,17 +1103,22 @@ class HrmTextForCausalLMConfig(VerifyAndUpdateConfig):
             vllm_config.cache_config.enable_prefix_caching = False
 
 
-class PaddedEncoderConfig(VerifyAndUpdateConfig):
+class TransformersEncoderConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_model_config(model_config: "ModelConfig") -> None:
-        # DeBERTa attention groups complete prompts by their scheduled lengths.
-        model_config.enforce_eager = True
+        if model_config.packed_encoder_attention is not None:
+            # Execution groups depend on the scheduled prompt lengths.
+            model_config.enforce_eager = True
 
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
-        # Every scheduled request must contain its complete bidirectional prompt.
-        vllm_config.cache_config.enable_prefix_caching = False
-        vllm_config.scheduler_config.enable_chunked_prefill = False
+        if vllm_config.model_config.packed_encoder_attention is not None:
+            p = vllm_config.parallel_config
+            if p.tensor_parallel_size != 1 or p.pipeline_parallel_size != 1:
+                raise ValueError("Packed encoders require tensor and pipeline size 1")
+            # Every request must contain its complete bidirectional prompt.
+            vllm_config.cache_config.enable_prefix_caching = False
+            vllm_config.scheduler_config.enable_chunked_prefill = False
 
 
 class GptOssForCausalLMConfig(VerifyAndUpdateConfig):
@@ -2019,7 +2024,7 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "Gemma4ForConditionalGeneration": Gemma4Config,
     "Gemma4ForSlotDecision": Gemma4ForSlotDecisionConfig,
     "Gemma4UnifiedForConditionalGeneration": Gemma4Config,
-    "Gliner2ForSchemaExtraction": PaddedEncoderConfig,
+    "Gliner2ForSchemaExtraction": TransformersEncoderConfig,
     "Glm5NextForCausalLM": Glm5NextModelConfig,
     "Glm5NextForConditionalGeneration": Glm5NextModelConfig,
     "GlmMoeDsaForCausalLM": GlmMoeDsaForCausalLM,
@@ -2076,7 +2081,7 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "Qwen4MoeForConditionalGeneration": Qwen4ExpForConditionalGenerationConfig,
     "Qwen4ExpMTP": Qwen4ExpForConditionalGenerationConfig,
     "ShieldGemma2ForImageClassification": (ShieldGemma2ForImageClassificationConfig),
-    "TransformersPaddedEmbeddingModel": PaddedEncoderConfig,
+    "TransformersEmbeddingModel": TransformersEncoderConfig,
     "UnlimitedOCRForCausalLM": UnlimitedOCRForCausalLMConfig,
     "VoyageQwen3BidirectionalEmbedModel": VoyageQwen3BidirectionalEmbedModelConfig,
     "XLMRobertaModel": JinaRobertaModelConfig,

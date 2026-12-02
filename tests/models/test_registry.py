@@ -390,12 +390,36 @@ def test_deberta_fallback_only_matches_base_encoder(tmp_path, model_impl):
 
     DebertaV2Config(architectures=["DebertaV2Model"]).save_pretrained(tmp_path)
     config = ModelConfig(str(tmp_path), model_impl=model_impl)
-    adapter = "TransformersPaddedEmbeddingModel"
+    assert config.using_transformers_backend()
     for select in (ModelRegistry.inspect_model_cls, ModelRegistry.resolve_model_cls):
-        assert select(config.architectures, config)[1] == adapter
-        for arch in (adapter, "TransformersPaddedForTextEncoding"):
-            with pytest.raises(ValueError, match="not supported|not compatible"):
-                select(arch, config)
+        assert select(config.architectures, config)[1] == "TransformersEmbeddingModel"
+        with pytest.raises(ValueError, match="not supported|not compatible"):
+            select("DebertaV2ForSequenceClassification", config)
+
+    with pytest.raises(ValueError, match="not supported|not compatible"):
+        ModelConfig(
+            str(tmp_path), model_impl=model_impl, hf_overrides={"num_experts": 2}
+        )
+
+
+def test_compatible_gliner2_backbone_uses_step_without_packed_attention(
+    tmp_path, monkeypatch
+):
+    from transformers import DebertaV2Model
+
+    from vllm.config import ModelConfig
+    from vllm.transformers_utils.configs.gliner2 import GLiNER2Config
+
+    GLiNER2Config(
+        architectures=["Gliner2ForSchemaExtraction"],
+        architecture="span",
+        counting_layer="count_lstm",
+    ).save_pretrained(tmp_path)
+    monkeypatch.setattr(DebertaV2Model, "is_backend_compatible", lambda: True)
+    config = ModelConfig(str(tmp_path))
+    assert config.packed_encoder_attention is None
+    assert config.pooler_config is not None
+    assert config.pooler_config.tok_pooling_type == "STEP"
 
 
 def test_hf_registry_coverage():
