@@ -359,6 +359,19 @@ def test_peak_concurrency_counts_overlapping_requests(token_timestamps_available
     assert metrics.max_concurrent_requests == 2
 
 
+def test_peak_throughput_weights_streamed_chunks():
+    outputs = [
+        RequestFuncOutput(success=False),
+        RequestFuncOutput(
+            success=True, start_time=10.0, latency=1.5, itl=[1.25], output_tokens=7
+        ),
+        RequestFuncOutput(success=True, start_time=10.5, latency=0.2, output_tokens=2),
+    ]
+    metrics, _ = calculate_metrics([], outputs, 2.0, None, [99], {})
+    # First second: half the seven-token request plus the two-token request.
+    assert metrics.max_output_tokens_per_s == 5.5
+
+
 def _run(
     request_func,
     api_url: str,
