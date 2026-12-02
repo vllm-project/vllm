@@ -389,6 +389,7 @@ steps:
     - image-build-cpu
   source_file_dependencies:
     - vllm/config/
+    - vllm/compilation/cuda_graph.py
     - vllm/distributed/
     - "!vllm/distributed/kv_transfer/"
     - vllm/engine/
@@ -420,6 +421,7 @@ steps:
     - pytest -v -s -m 'cpu_test' v1/ec_connector/unit
     - pytest -v -s -m 'cpu_test' v1/metrics
     - pytest -v -s watermarking
+    - pytest -v -s v1/cudagraph/test_cudagraph_selective_recapture.py
 
 - label: ":nvidia: (H200 MIG 18GB) Extract Hidden States Integration"
   key: extract-hidden-states-integration

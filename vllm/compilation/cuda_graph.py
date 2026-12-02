@@ -28,6 +28,21 @@ from vllm.utils.torch_utils import current_stream, weak_ref_tensors
 logger = init_logger(__name__)
 
 
+def create_cudagraph(keep_graph: bool) -> tuple[torch.cuda.CUDAGraph, bool]:
+    """Create a `torch.cuda.CUDAGraph`, falling back if `keep_graph` fails."""
+    if not keep_graph:
+        return torch.cuda.CUDAGraph(), False
+    try:
+        return torch.cuda.CUDAGraph(keep_graph=True), True
+    except (TypeError, RuntimeError, NotImplementedError) as exc:
+        logger.debug(
+            "torch.cuda.CUDAGraph(keep_graph=True) unsupported (%s); "
+            "falling back to keep_graph=False.",
+            exc,
+        )
+        return torch.cuda.CUDAGraph(), False
+
+
 @dataclasses.dataclass(frozen=True, slots=True)
 class CUDAGraphStat:
     num_unpadded_tokens: int
@@ -139,6 +154,7 @@ class CUDAGraphOptions:
     debug_log_enable: bool = True
     gc_disable: bool = False
     weak_ref_output: bool = True
+    keep_graph: bool = False
 
 
 class CUDAGraphWrapper:
@@ -231,6 +247,14 @@ class CUDAGraphWrapper:
     def clear_graphs(self) -> None:
         self.concrete_cudagraph_entries.clear()
 
+    def captured_descriptors(self) -> tuple[BatchDescriptor, ...]:
+        """Return batch descriptors with an active captured CUDA graph."""
+        return tuple(
+            desc
+            for desc, entry in self.concrete_cudagraph_entries.items()
+            if entry.cudagraph is not None
+        )
+
     def __call__(self, *args: Any, **kwargs: Any) -> Any | None:
         if not is_forward_context_available():
             # No forward context means we are outside the normal
@@ -278,7 +302,8 @@ class CUDAGraphWrapper:
                 x.data_ptr() for x in args if isinstance(x, torch.Tensor)
             ]
             entry.input_addresses = input_addresses
-            cudagraph = torch.cuda.CUDAGraph()
+            keep_graph = self.cudagraph_options.keep_graph
+            cudagraph, used_keep_graph = create_cudagraph(keep_graph)
 
             with ExitStack() as stack:
                 if self.cudagraph_options.gc_disable:
@@ -327,6 +352,9 @@ class CUDAGraphWrapper:
                         # the output of the last graph will not be used by
                         # any other cuda graph.
                         output = weak_ref_tensors(output)
+
+            if used_keep_graph:
+                cudagraph.instantiate()
 
             # here we always use weak ref for the output
             # to save memory
