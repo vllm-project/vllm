@@ -11,7 +11,6 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from tests.v1.kv_connector.unit.utils import as_single_stage
 import vllm.distributed.aux_output_connector.worker as aux_output_worker
 import vllm.v1.worker.gpu.model_runner as model_runner_module
 from tests.v1.core.utils import new_kv_cache_group
@@ -370,7 +369,7 @@ def test_qsa_circular_group_uses_custom_slot_mapping(monkeypatch):
     monkeypatch.setattr(model_runner_module, "BlockTables", capture_block_tables)
 
     with pytest.raises(BlockTablesCaptured):
-        runner.initialize_kv_cache(as_single_stage(kv_cache_config))
+        runner.initialize_kv_cache(kv_cache_config)
 
     assert captured["max_num_blocks_per_group"] == [1, 1]
     assert captured["slot_mapping_enabled"] == [False, True]
@@ -448,7 +447,7 @@ def test_initialize_kv_cache_does_not_dcp_shard_mamba_block_table(
     )
 
     with pytest.raises(_CapturedWidths):
-        GPUModelRunner.initialize_kv_cache(runner, as_single_stage(kv_cache_config))
+        GPUModelRunner.initialize_kv_cache(runner, kv_cache_config)
 
     # Attention KV is local to one of eight DCP ranks; KDA state is replicated
     # and therefore needs one table entry for every global 16-token page.

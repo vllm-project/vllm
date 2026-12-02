@@ -1301,7 +1301,7 @@ def _project_kv_cache_groups_to_worker(
     return [group.for_layers(worker_spec) for group in global_kv_cache_groups]
 
 
-def combine_kv_cache_configs(
+def _combine_kv_cache_configs(
     builder: KVCacheConfigBuilder,
     vllm_config: VllmConfig,
     kv_cache_configs: list[KVCacheConfig],
@@ -1490,7 +1490,7 @@ def get_kv_cache_config(
             min_num_blocks,
         )
 
-    return combine_kv_cache_configs(builder, vllm_config, kv_cache_configs)
+    return _combine_kv_cache_configs(builder, vllm_config, kv_cache_configs)
 
 
 def resolve_mamba_block_size(

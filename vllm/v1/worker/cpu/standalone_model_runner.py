@@ -380,14 +380,9 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
         max_num_blocks_per_group = []
         slot_mapping_enabled = []
         sliding_window_reach = []
-        assert kv_cache_config.pipeline is not None
-        for kv_cache_group, model_group in zip(
-            kv_cache_config.kv_cache_groups,
-            kv_cache_config.pipeline.kv_cache_groups,
-            strict=True,
-        ):
+        for kv_cache_group in kv_cache_config.kv_cache_groups:
             block_sizes.append(kv_cache_group.block_size)
-            slot_mapping_enabled.append(model_group.uses_slot_mapping)
+            slot_mapping_enabled.append(kv_cache_group.uses_slot_mapping)
             sliding_window_reach.append(kv_cache_group.sliding_window_reach)
             max_num_blocks_per_group.append(
                 kv_cache_group.block_table_width(
