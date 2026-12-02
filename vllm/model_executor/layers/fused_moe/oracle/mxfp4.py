@@ -661,10 +661,8 @@ def _filter_by_activation(
     backends: list[Mxfp4MoeBackend],
     requested_activation_key: QuantKey | None,
     config: FusedMoEConfig,
-    explicit_null: bool,
 ) -> list[Mxfp4MoeBackend]:
-    """Prefer matching activations, then actual BF16 fallbacks unless strict.
-    `explicit_null` is a user request for BF16 activations (`activation: null`)."""
+    """Prefer matching activations, then actual BF16 fallbacks unless strict."""
     # Backends that compute with BF16 activations for this layer.
     bf16 = [b for b in backends if _runs_activation(b, None, config)]
     if requested_activation_key is not None:
@@ -685,7 +683,11 @@ def _filter_by_activation(
     if bf16:
         return bf16
     # No backend runs BF16 activations here.
-    if explicit_null:
+    activation_key, is_set = user_activation_override(
+        "moe", get_current_vllm_config_or_none()
+    )
+    if is_set and activation_key is None:
+        # The user explicitly requested BF16 (`activation: null`): nothing serves it.
         return []
     if envs.VLLM_STRICT_QUANT_SCHEME:
         # AITER_MXFP4_BF16 may add activation quantization the model did not request.
@@ -697,7 +699,6 @@ def _get_requested_backends(
     runner_backend: MoEBackend,
     requested_activation_key: QuantKey | None,
     config: FusedMoEConfig,
-    explicit_null: bool,
 ) -> list[Mxfp4MoeBackend]:
     backends = map_mxfp4_backend(runner_backend)
     if runner_backend == "b12x":
@@ -705,17 +706,13 @@ def _get_requested_backends(
             backends = [Mxfp4MoeBackend.B12X_MXFP4_BF16]
             if requested_activation_key is None:
                 return backends
-            return _filter_by_activation(
-                backends, requested_activation_key, config, explicit_null
-            )
+            return _filter_by_activation(backends, requested_activation_key, config)
         # W4A8 is the high-throughput b12x path and is preferred when the
         # model does not request an activation format. Keep this as backend
         # policy instead of exposing a separate backend name per precision.
         if requested_activation_key is None:
             return backends
-    return _filter_by_activation(
-        backends, requested_activation_key, config, explicit_null
-    )
+    return _filter_by_activation(backends, requested_activation_key, config)
 
 
 def select_mxfp4_moe_backend(
@@ -742,15 +739,12 @@ def select_mxfp4_moe_backend(
 
     runner_backend = config.moe_backend
     requested_activation_key = _resolve_activation_key(activation_key)
-    explicit_null = (
-        requested_activation_key is None and _user_moe_activation_override_is_set()
-    )
 
     activation_format = config.activation_format
 
     if runner_backend != "auto":
         requested_backends = _get_requested_backends(
-            runner_backend, requested_activation_key, config, explicit_null
+            runner_backend, requested_activation_key, config
         )
         if activation_format.is_batched:
             requested_backends = [
@@ -793,10 +787,7 @@ def select_mxfp4_moe_backend(
 
     # Select kernels in order of backend.
     AVAILABLE_BACKENDS = _filter_by_activation(
-        _get_priority_backends_for_gpt_oss(),
-        requested_activation_key,
-        config,
-        explicit_null,
+        _get_priority_backends_for_gpt_oss(), requested_activation_key, config
     )
 
     unsupported_reasons: list[tuple[Mxfp4MoeBackend, str | None]] = []
@@ -855,7 +846,6 @@ def select_deepseek_v4_mxfp4_moe_backend(
     requested_activation_key, requested = user_activation_override(
         "moe", get_current_vllm_config_or_none()
     )
-    explicit_null = requested and requested_activation_key is None
 
     # Honor explicit moe_backend (e.g. "marlin", "triton_unfused") before
     # falling back to the auto priority list.
@@ -863,7 +853,7 @@ def select_deepseek_v4_mxfp4_moe_backend(
     if runner_backend != "auto":
         if runner_backend == "b12x":
             requested_backends = _get_requested_backends(
-                runner_backend, requested_activation_key, config, explicit_null
+                runner_backend, requested_activation_key, config
             )
         else:
             # Try every variant of the alias in priority order. Narrowing to
@@ -872,7 +862,7 @@ def select_deepseek_v4_mxfp4_moe_backend(
             requested_backends = map_mxfp4_backend(runner_backend)
         if requested:
             requested_backends = _filter_by_activation(
-                requested_backends, requested_activation_key, config, explicit_null
+                requested_backends, requested_activation_key, config
             )
         if not requested_backends:
             raise ValueError(
@@ -918,7 +908,7 @@ def select_deepseek_v4_mxfp4_moe_backend(
 
     if requested:
         priority_backends = _filter_by_activation(
-            priority_backends, requested_activation_key, config, explicit_null
+            priority_backends, requested_activation_key, config
         )
 
     # Iterate priority backends: TRTLLM MXFP8, then Triton.

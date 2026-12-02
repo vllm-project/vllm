@@ -1170,9 +1170,8 @@ def test_aiter_activation_matching_uses_the_layer_layout(
             config.use_mxfp4_w4a4_dsv4 = dsv4
             matches = requested_key in served
             assert _runs_activation(backend, requested_key, config) is matches
-            selected = _filter_by_activation(
-                [backend], requested_key, config, explicit_null=requested_key is None
-            )
+            with layer_target_spec_scope(spec):
+                selected = _filter_by_activation([backend], requested_key, config)
             # A layout that executes BF16 is a fallback for any other request,
             # which strict mode forbids.
             fallback = strict == "0" and None in served
