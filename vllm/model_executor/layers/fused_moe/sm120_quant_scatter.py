@@ -57,7 +57,7 @@ def _tiny_scatter(
     tl.store(layout + j * ALIGN + offset, tl.where(offset < count, owner, -1))
 
     expert = tl.load(ids + j)
-    if expert >= 0:
+    if (expert >= 0) & (expert < NUM_EXPERTS):
         preceding = tl.sum((first & (sorted_ids < expert)).to(tl.int32), 0)
         within = tl.sum(((expert_ids == expert) & (lane < j)).to(tl.int32), 0)
         row = preceding * ALIGN + within
@@ -90,6 +90,7 @@ def quantize_and_scatter(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Write FP8 inputs and packed UE8M0 scales directly to routed rows."""
     m, k = x.shape
+    assert k % 512 == 0, "packed UE8M0 scales require K divisible by 512"
     capacity = out.size(0)
     slots = ids.numel()
     assert is_tiny_scatter_layout(m, slots, capacity, alignment)

@@ -470,7 +470,7 @@ class DeepGemmFP4Experts(mk.FusedMoEExpertsModular):
         self.gemm1_clamp_limit = quant_config.gemm1_clamp_limit
 
     @property
-    def expects_unquantized_inputs(self) -> bool:
+    def _supports_sm120_fused_input_quant(self) -> bool:
         cfg = self.moe_config
         return (
             current_platform.is_device_capability_family(120)
@@ -498,7 +498,7 @@ class DeepGemmFP4Experts(mk.FusedMoEExpertsModular):
         if not (
             0 < m <= 16
             and expert_map is None
-            and self.expects_unquantized_inputs
+            and self._supports_sm120_fused_input_quant
             and hidden_states.shape == (m, self.moe_config.hidden_dim)
             and hidden_states.dtype == torch.bfloat16
             and topk_ids.shape == (m, 6)
@@ -664,7 +664,7 @@ class DeepGemmFP4Experts(mk.FusedMoEExpertsModular):
         expert_tokens_meta: mk.ExpertTokensMetadata | None,
         apply_router_weight_on_input: bool,
     ):
-        assert a1q_scale is not None or self.expects_unquantized_inputs
+        assert a1q_scale is not None or self._supports_sm120_fused_input_quant
         assert a2_scale is None
         assert self.w1_scale is not None
         assert self.w2_scale is not None
