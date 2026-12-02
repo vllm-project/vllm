@@ -49,6 +49,8 @@ SMI_BIN=$(command -v nvidia-smi || command -v rocm-smi || command -v amd-smi || 
 
 if [[ "$KV_BUFFER_DEVICE" == "xpu" ]]; then
   DEVICE_VISIBILITY_ENV=ZE_AFFINITY_MASK
+  # Per-instance ZE_AFFINITY_MASK is incompatible with ze_ipc (see nixl_connector_usage.md).
+  export UCX_TLS="${UCX_TLS:-^ze_ipc}"
 else
   DEVICE_VISIBILITY_ENV=CUDA_VISIBLE_DEVICES
 fi
