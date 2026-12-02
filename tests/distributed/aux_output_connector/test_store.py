@@ -2514,3 +2514,98 @@ def test_cpu_partial_tail_holds_then_releases_sibling_kv_blocks():
     )
     _, released = _kv_cache_metadata(connector)
     assert sorted(released) == sorted([*_TAIL_HASHES[2:4], _TAIL_HASHES[2], sibling])
+
+
+def _resumed_restore(connector, request_id, hashes):
+    """A request resumed after its prompt rows were returned restores CPU
+    blocks without rows; admitting the hit marks them rowless."""
+    connector.update_kv_cache_events(
+        [_event(BlockStored, MEDIUM_CPU, h) for h in hashes]
+    )
+    num_hashed = len(hashes) * _BLOCK_SIZE
+    request = _SchedulerRequest(request_id, list(hashes), num_hashed + 1)
+    assert connector.cap_external_hit(request, 0, num_hashed) == num_hashed
+    return request
+
+
+@pytest.mark.parametrize("loading", [False, True], ids=["unadmitted", "loading"])
+def test_cancelled_restores_leave_no_rowless_marks(loading):
+    """Blocks of a restore aborted before admission or mid-load never reach
+    the GPU, so no GPU removal clears their rowless marks; ending the request
+    must, or they pile up until the next prefix-cache reset."""
+    connector = AuxOutputSchedulerConnector(
+        _kv_cache_manager({}, 1, 8), 0, cpu_offload=True
+    )
+    for index in range(100):
+        # Distinct in the low 64 bits, which external (int) hashes keep.
+        hashes = [bytes([j]) * 28 + index.to_bytes(4, "big") for j in range(2)]
+        request = _resumed_restore(connector, f"request-{index}", hashes)
+        if loading:
+            request.num_computed_tokens = 8
+            connector.request_loading(request, 8)
+        request.finished = True
+        connector.request_finished(request)
+        assert _kv_cache_metadata(connector) == ([], [])
+        connector.update_kv_cache_events(
+            [_event(BlockRemoved, MEDIUM_CPU, h) for h in hashes]
+        )
+
+    assert connector._rowless == {}
+
+
+def test_cancelled_restore_keeps_marks_of_blocks_another_request_loads():
+    """Ending one cancelled restore keeps the marks of blocks another request
+    is still loading without rows, so they are never served as having rows."""
+    cached: dict[bytes, list[Mock]] = {}
+    connector = AuxOutputSchedulerConnector(
+        _kv_cache_manager(cached, 1, 8), 0, cpu_offload=True
+    )
+    hashes = _HASHES[:2]
+    cancelled = _resumed_restore(connector, "cancelled", hashes)
+    other = _resumed_restore(connector, "other", hashes)
+    other.num_computed_tokens = 8
+    connector.request_loading(other, 8)
+    cancelled.finished = True
+    connector.request_finished(cancelled)
+
+    # The other load lands: its blocks are GPU-cached without rows.
+    cached.update({h: [Mock()] for h in hashes})
+    connector.build_connector_meta(
+        _step_output(["other"], [8], [1]),
+        {"other": other},  # type: ignore[dict-item]
+    )
+    query = _SchedulerRequest("query", list(hashes), 9, num_output_tokens=0)
+    assert connector.max_cache_hit(query) == 0
+
+
+def test_restore_admitted_shorter_than_planned_leaves_no_marks():
+    """An earlier admission attempt planned a longer restore than the one
+    admitted; aborted before computing the extra block, which never reaches
+    the GPU, the request must not leave its mark behind."""
+    cached: dict[bytes, list[Mock]] = {}
+    connector = AuxOutputSchedulerConnector(
+        _kv_cache_manager(cached, 1, 8), 0, cpu_offload=True
+    )
+    hashes = _HASHES[:3]
+    connector.update_kv_cache_events(
+        [_event(BlockStored, MEDIUM_CPU, h) for h in hashes[:2]]
+    )
+    request = _SchedulerRequest("request", list(hashes), 13)
+    # The first attempt plans two blocks and fails to allocate; by the retry
+    # the CPU tier dropped the second block.
+    assert connector.cap_external_hit(request, 0, 8) == 8
+    connector.update_kv_cache_events([_event(BlockRemoved, MEDIUM_CPU, hashes[1])])
+    assert connector.cap_external_hit(request, 0, 4) == 4
+    request.num_computed_tokens = 4
+    connector.request_loading(request, 4)
+    cached[hashes[0]] = [Mock()]  # Restored, cached on the GPU.
+    connector.build_connector_meta(
+        _step_output(["request"], [4], [2]),
+        {"request": request},  # type: ignore[dict-item]
+    )
+    request.num_computed_tokens = 6  # Aborted inside the second block.
+    request.finished = True
+    connector.request_finished(request)
+
+    # Only the restored, GPU-cached block stays marked.
+    assert set(connector._rowless) == {maybe_convert_block_hash(hashes[0])}

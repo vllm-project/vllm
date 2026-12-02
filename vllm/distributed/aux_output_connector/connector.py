@@ -156,6 +156,9 @@ class AuxOutputSchedulerConnector:
         # Retained blocks by the hash of a partial tail inside them, which the
         # CPU tier stores under that inner hash.
         self._tail_blocks: dict[ExternalBlockHash, set[ExternalBlockHash]] = {}
+        # Blocks each request's admission marked rowless and it has not loaded:
+        # a restore that never lands leaves no GPU removal to clear the mark.
+        self._admission_marks: dict[str, set[ExternalBlockHash]] = {}
 
     def build_connector_meta(
         self,
@@ -186,6 +189,14 @@ class AuxOutputSchedulerConnector:
             if packed is not None:
                 block_hashes_by_request[request_id] = packed
             self._set_loading(request_id, set())
+            if marks := self._admission_marks.get(request_id):
+                marks.difference_update(
+                    block
+                    for block, _ in islice(
+                        self._kv_blocks(request.block_hashes),
+                        cdiv(request.num_computed_tokens, self._block_size),
+                    )
+                )
             scheduled_requests[request_id] = self._emit_start(request)
         # A settled token can complete a hash block after the next async schedule
         # was built. Send a hash-only update if the request was not rescheduled.
@@ -255,6 +266,11 @@ class AuxOutputSchedulerConnector:
             ):
                 if block not in self._kv_cached:
                     self._rowless[block] = keys[-1]
+                    if self._cpu_offload:
+                        marks = self._admission_marks.setdefault(
+                            request.request_id, set()
+                        )
+                        marks.add(block)
             return num_external
         if self._cpu_offload:
             max_hit = request.aux_output_external_hit_limit
@@ -487,7 +503,12 @@ class AuxOutputSchedulerConnector:
                 and (self._gpu_cached(keys[-1]) or block in self._cpu_cached)
             ):
                 self._retain(block, keys)
-        if not self._cpu_offload:
+        if self._cpu_offload:
+            # After retention, which these marks keep from claiming rows; marks
+            # of GPU-cached or still-loading blocks stay.
+            for block in self._admission_marks.pop(request_id, ()):
+                self._forget_rowless(block)
+        else:
             self._release_unheld()
 
     @staticmethod
@@ -524,3 +545,4 @@ class AuxOutputSchedulerConnector:
             self._loading_blocks.clear()
             self._unheld.clear()
             self._tail_blocks.clear()
+            self._admission_marks.clear()
