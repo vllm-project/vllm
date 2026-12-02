@@ -221,6 +221,11 @@ class Request:
         # in the (sparse) prefix cache; 0 means none. Set at admission for
         # hybrid/Mamba models when a shared prefix is detected (Marconi-style).
         self.shared_prefix_boundary = 0
+        # Extra Mamba checkpoint before the prompt tail
+        # (`CacheConfig.mamba_extra_tail_checkpoint_tokens`): None until the
+        # scheduler decides it at the first prefill chunk, then the token
+        # position, or 0 for none.
+        self.mamba_extra_checkpoint: int | None = None
         # DeepSeek-V4.1 only: SWA bounded replay. The request holds no
         # sliding-window KV below this position; 0 when nothing replays.
         self.replay_start = 0

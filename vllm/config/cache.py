@@ -328,6 +328,20 @@ class CacheConfig:
     where a sibling request was observed to resume -- instead of only at the
     prompt tail. Off by default; only takes effect with prefix caching enabled
     and a prefix match unit smaller than the Mamba block size."""
+    mamba_extra_tail_checkpoint_tokens: int = Field(default=0, ge=0)
+    """Also end a prefill chunk at a Mamba checkpoint about this many tokens
+    before the prompt-tail checkpoint (floored to the Mamba block size), so a
+    later request that diverges a little before the previous prompt's end (a
+    client re-rendering the end of the prior prompt) can resume close to its
+    divergence instead of at the previous resume point. 0 (default) disables
+    it; only takes effect with prefix caching on a hybrid model. Costs one
+    extra prefill step on the requests it applies to (see
+    `mamba_extra_tail_checkpoint_min_span`). Independent of the KV connectors'
+    Mamba-checkpoint P/D backoff (`mamba_checkpoint_backoff`)."""
+    mamba_extra_tail_checkpoint_min_span: int = Field(default=16384, ge=0)
+    """Apply `mamba_extra_tail_checkpoint_tokens` only to prefills that compute
+    at least this many tokens past their prefix-cache hit, where the extra step
+    is a small share of the prefill and a re-prefill would cost the most."""
     replayssm_buffer_len: int = Field(default=16, gt=0)
     """ReplaySSM logical history length B. Mamba2 Triton standard decode and
     Gated DeltaNet (Qwen3.5, Qwen4Exp) use B physical rows, at most 32 for Gated
@@ -444,6 +458,8 @@ class CacheConfig:
             # Prefix-caching implementation detail (doesn't affect compiled graph).
             "prefix_match_unit",
             "enable_mamba_shared_prefix_checkpoint",
+            "mamba_extra_tail_checkpoint_tokens",
+            "mamba_extra_tail_checkpoint_min_span",
             "mamba_page_size_padded",
             "skip_page_size_padded",
             "user_specified_block_size",

@@ -76,6 +76,7 @@ from vllm.v1.engine import (
 )
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
+    get_mamba_extra_tail_checkpoint_position,
     get_reusable_prefix_length,
     is_mamba_prefill_checkpoint_valid,
 )
@@ -582,6 +583,14 @@ class Scheduler(SchedulerInterface):
             self.mamba_partial_cache_hit
             and self.kv_cache_manager.mamba_shared_prefix_checkpoint
         )
+        # Opt-in: also end a chunk at a block-aligned checkpoint shortly before
+        # the prompt tail (0 = off), for requests that later diverge a little
+        # before this prompt's end.
+        self.mamba_extra_tail_checkpoint_tokens = (
+            self.cache_config.mamba_extra_tail_checkpoint_tokens
+            if self.need_mamba_block_aligned_split
+            else 0
+        )
 
         # Counts of non-empty steps scheduled / processed. update_from_output
         # is called once per scheduled step in FIFO order, so these stay in sync.
@@ -716,6 +725,26 @@ class Scheduler(SchedulerInterface):
         )
 
         end = start + num_new_tokens
+        extra_tail_tokens = getattr(self, "mamba_extra_tail_checkpoint_tokens", 0)
+        if extra_tail_tokens:
+            if request.mamba_extra_checkpoint is None:
+                # Decided once, at the first prefill chunk, from its resume point.
+                request.mamba_extra_checkpoint = (
+                    get_mamba_extra_tail_checkpoint_position(
+                        request.num_prompt_tokens,
+                        start,
+                        self.hash_block_size,
+                        block_size,
+                        self.num_hash_lookahead_tokens,
+                        extra_tail_tokens,
+                        self.cache_config.mamba_extra_tail_checkpoint_min_span,
+                    )
+                )
+            if start < request.mamba_extra_checkpoint < end:
+                # Never run past the extra checkpoint. The chunk is then not the
+                # prompt's last, so the rules below treat it as an intermediate
+                # chunk (block-aligned end, no internal tail checkpoint).
+                end = request.mamba_extra_checkpoint
         prompt_checkpoint = get_reusable_prefix_length(
             request.num_prompt_tokens,
             num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
@@ -750,6 +779,14 @@ class Scheduler(SchedulerInterface):
             aligned_end = end // block_size * block_size
             if aligned_end > start or block_size <= max_prefill_tokens:
                 end = aligned_end
+            elif self.mamba_partial_cache_hit:
+                # A sub-block end, e.g. a budget cut: keep it on the hash grid,
+                # so that the next chunk, starting there, can export the prompt
+                # checkpoint internally (`is_mamba_prefill_checkpoint_valid`
+                # needs a hash-aligned query start).
+                grid_end = end // self.hash_block_size * self.hash_block_size
+                if grid_end > start:
+                    end = grid_end
 
         next_block_boundary = (start // block_size + 1) * block_size
         tail_boundary = (

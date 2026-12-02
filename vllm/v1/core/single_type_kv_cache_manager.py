@@ -2742,6 +2742,11 @@ class MambaManager(SingleTypeKVCacheManager):
         replay_boundaries: Sequence[int],
     ) -> None:
         num_cached_blocks_before = self.num_cached_block.get(request.request_id, 0)
+        extra_checkpoint = getattr(request, "mamba_extra_checkpoint", None)
+        if extra_checkpoint:
+            # Retain the extra pre-tail checkpoint under sparse retention, like
+            # the replay boundary (CacheConfig.mamba_extra_tail_checkpoint_tokens).
+            replay_boundaries = (*replay_boundaries, extra_checkpoint)
         super().cache_blocks(
             request,
             num_tokens,

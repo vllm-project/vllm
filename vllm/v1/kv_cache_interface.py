@@ -742,6 +742,37 @@ def is_mamba_prefill_checkpoint_valid(
     )
 
 
+def get_mamba_extra_tail_checkpoint_position(
+    num_prompt_tokens: int,
+    resume_tokens: int,
+    hash_block_size: int,
+    mamba_block_size: int,
+    num_hash_lookahead_tokens: int,
+    offset_tokens: int,
+    min_span_tokens: int,
+) -> int:
+    """An extra Mamba checkpoint `offset_tokens` before the prompt tail, or 0.
+
+    The position is floored to `mamba_block_size`, so its state is an ordinary
+    block-end state (the block holds the state after exactly that many
+    tokens). It applies only to prefills that compute at least
+    `min_span_tokens` past `resume_tokens` (their prefix-cache hit), and only
+    when it lies past that hit
+    (`CacheConfig.mamba_extra_tail_checkpoint_tokens`).
+    """
+    if offset_tokens <= 0:
+        return 0
+    tail = get_reusable_prefix_length(
+        num_prompt_tokens,
+        num_hash_lookahead_tokens=num_hash_lookahead_tokens,
+        alignment_tokens=hash_block_size,
+    )
+    if tail - resume_tokens < min_span_tokens:
+        return 0
+    position = (tail - offset_tokens) // mamba_block_size * mamba_block_size
+    return position if position > resume_tokens else 0
+
+
 @dataclass(slots=True)
 class KVCacheTensor:
     """A class for specifying how the workers should initialize the KV cache.
