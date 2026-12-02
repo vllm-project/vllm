@@ -787,7 +787,8 @@ def _run_step(
         lambda: SimpleNamespace(attn_metadata={layer.prefix: metadata}),
     )
     out = torch.empty(1, num_tokens, HEADS, D, device=device, dtype=torch.bfloat16)
-    layer._forward(qkv, gate, beta, out, out_gate)
+    f_a, g_a = projected[:, -2 * D :].split(D, dim=-1)
+    layer._forward(qkv, gate, beta, out, out_gate, f_a, g_a)
     return out, conv, recurrent
 
 

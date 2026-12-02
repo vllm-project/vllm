@@ -30,7 +30,7 @@ use vllm_chat::multimodal::{MmLimitPerPrompt, MmLimitSpec, MmModality};
 use vllm_chat::{
     ChatBackend, ChatLlm, ChatRenderer, ChatRequest, ChatRequestProcessor, ChatTextBackend,
     DefaultChatOutputProcessor, DynChatOutputProcessor, DynChatRenderer,
-    NewChatOutputProcessorOptions, RenderedPrompt,
+    NewChatOutputProcessorOptions, ParserSelection, RenderedPrompt, ResolvedParsers,
 };
 use vllm_engine_core_client::mock_engine::{
     DEFAULT_MOCK_BLOCK_SIZE, DEFAULT_MOCK_MAX_MODEL_LEN, DEFAULT_MOCK_NUM_GPU_BLOCKS,
@@ -265,14 +265,17 @@ impl ChatBackend for FakeTextBackend {
     fn new_chat_output_processor(
         &self,
         request: &mut ChatRequest,
-        options: NewChatOutputProcessorOptions<'_>,
+        options: NewChatOutputProcessorOptions,
     ) -> vllm_chat::Result<DynChatOutputProcessor> {
-        Ok(Box::new(DefaultChatOutputProcessor::new(
-            request,
+        let parsers = ResolvedParsers::new(
             self.model_id(),
             self.tokenizer(),
-            options.tool_call_parser,
-            options.reasoning_parser,
+            &ParserSelection::Auto,
+            &ParserSelection::Auto,
+        )?;
+        Ok(Box::new(DefaultChatOutputProcessor::new(
+            request,
+            &parsers,
             options.tool_strict_level,
         )?))
     }
@@ -314,14 +317,17 @@ impl ChatBackend for FakeMultimodalBackend {
     fn new_chat_output_processor(
         &self,
         request: &mut ChatRequest,
-        options: NewChatOutputProcessorOptions<'_>,
+        options: NewChatOutputProcessorOptions,
     ) -> vllm_chat::Result<DynChatOutputProcessor> {
-        Ok(Box::new(DefaultChatOutputProcessor::new(
-            request,
+        let parsers = ResolvedParsers::new(
             self.model_id(),
             self.tokenizer(),
-            options.tool_call_parser,
-            options.reasoning_parser,
+            &ParserSelection::Auto,
+            &ParserSelection::Auto,
+        )?;
+        Ok(Box::new(DefaultChatOutputProcessor::new(
+            request,
+            &parsers,
             options.tool_strict_level,
         )?))
     }
@@ -746,6 +752,92 @@ async fn unary_generate_returns_collected_text() {
 
     engine_task.await.expect("mock engine task");
     server_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn weight_versions_cover_the_whole_output_for_unary_and_streaming() {
+    let (inference, control, health, engine_task) = setup_grpc_service_with_engine_script(
+        b"engine-grpc-weight-versions",
+        default_ready_response(),
+        Arc::new(FakeTextBackend::default()),
+        None,
+        |dealer, push| {
+            boxed_test_future(async move {
+                for finish in [
+                    EngineCoreFinishReason::Length,
+                    EngineCoreFinishReason::Abort,
+                ] {
+                    let request = decode_add_request(&recv_engine_message(dealer).await);
+                    for (label, tokens, reason) in
+                        [("v7", vec![65, 66], None), ("v8", vec![67], Some(finish))]
+                    {
+                        let batch = RequestBatchOutputs {
+                            outputs: vec![request_output(&request.request_id, tokens, reason)],
+                            weight_version: Some(label.into()),
+                            ..Default::default()
+                        };
+                        send_outputs(push, batch.into()).await;
+                    }
+                }
+            })
+        },
+    )
+    .await;
+    let (channel, server_task) =
+        start_grpc_test_server(inference, control, health, Default::default()).await;
+    let mut client = InferenceClient::new(channel);
+    let request = pb::GenerateRequest {
+        prompt: Some(pb::generate_request::Prompt::Text("hello".into())),
+        ..Default::default()
+    };
+    let unary = client.generate(request.clone()).await.unwrap().into_inner();
+    let mut stream = client.generate_stream(request).await.unwrap().into_inner();
+    let mut streamed = Vec::new();
+    while let Some(response) = stream.message().await.unwrap() {
+        streamed.extend(response.outputs);
+    }
+    let last = streamed.pop().expect("terminal output");
+    assert!(!streamed.is_empty());
+    assert!(streamed.iter().all(|delta| delta.finish_info.is_none()));
+    for output in [unary.outputs.unwrap(), last] {
+        let versions = output.finish_info.unwrap().weight_versions.expect("weight versions");
+        let spans: Vec<_> = versions
+            .spans
+            .iter()
+            .map(|span| (span.version.as_str(), span.start, span.end))
+            .collect();
+        assert_eq!(spans, [("v7", 0, 2), ("v8", 2, 3)]);
+    }
+    engine_task.await.unwrap();
+    server_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn weight_versions_distinguish_zero_tokens_from_unlabelled_tokens() {
+    for (tokens, expected) in [(vec![], Some(vec![])), (vec![65], None)] {
+        let (mut client, server_task, engine_task) = grpc_test_server(
+            b"engine-grpc-unlabelled",
+            vec![(tokens, Some(EngineCoreFinishReason::Abort))],
+        )
+        .await;
+        let response = client
+            .generate(pb::GenerateRequest {
+                prompt: Some(pb::generate_request::Prompt::Text("hello".into())),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let finish = response.outputs.unwrap().finish_info.unwrap();
+        assert_eq!(
+            finish.weight_versions.map(|versions| versions.spans),
+            expected
+        );
+        engine_task.await.unwrap();
+        server_task.abort();
+    }
 }
 
 /// `vllm:request_render_duration_seconds` observations of `completion`
@@ -1285,6 +1377,56 @@ async fn generate_validates_preprocessed_model_limits_and_prompt() {
     server_task.abort();
 }
 
+/// Media whose placeholder the request's token IDs leave out is the request's
+/// error, as in Python (`PromptUpdateMismatchError`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn generate_rejects_media_without_placeholder_in_token_ids() {
+    let (inference_service, control_service, engine_health, _engine_task) =
+        setup_grpc_service_with_backend(
+            b"engine-grpc-missing-placeholder",
+            default_stream_output_specs(),
+            multimodal_backend(),
+            |_| {},
+        )
+        .await;
+    let (channel, server_task) = start_grpc_test_server(
+        inference_service,
+        control_service,
+        engine_health,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await;
+    let mut client = InferenceClient::new(channel);
+
+    let status = client
+        .generate(pb::GenerateRequest {
+            request_id: "test-missing-placeholder".to_string(),
+            model: "test-model".to_string(),
+            prompt: Some(pb::generate_request::Prompt::TokenIds(pb::TokenIds {
+                ids: vec![11, 12, 13],
+            })),
+            media: vec![pb::MediaItem {
+                modality: pb::Modality::Image as i32,
+                source: Some(pb::media_item::Source::DataUri(
+                    TINY_PNG_DATA_URI.to_string(),
+                )),
+                mime_type: String::new(),
+                uuid: "image-1".to_string(),
+            }],
+            ..Default::default()
+        })
+        .await
+        .expect_err("media without a placeholder must be rejected");
+
+    assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status:?}");
+    assert!(
+        status.message().contains("was not found in tokenized prompt"),
+        "{status:?}"
+    );
+    server_task.abort();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn streaming_generate_rejects_text_prompt_with_media() {
@@ -1681,6 +1823,48 @@ async fn streaming_generate_yields_incremental_responses() {
 
     engine_task.await.expect("mock engine task");
     server_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn streaming_generate_batches_tokens_by_request_stream_interval() {
+    for (stream_interval, expected) in [
+        (None, vec![1; 10]),
+        (Some(1), vec![1; 10]),
+        (Some(4), vec![1, 4, 4, 1]),
+        (Some(65_536), vec![1, 9]),
+    ] {
+        let output_specs = (0..10)
+            .map(|i| {
+                (
+                    vec![u32::from(b'a') + i],
+                    (i == 9).then_some(EngineCoreFinishReason::Length),
+                )
+            })
+            .collect();
+        let (mut client, server_task, engine_task) =
+            grpc_test_server(b"engine-grpc-stream-interval", output_specs).await;
+
+        let mut stream = client
+            .generate_stream(pb::GenerateRequest {
+                prompt: Some(pb::generate_request::Prompt::Text("hi".into())),
+                stream_interval,
+                ..Default::default()
+            })
+            .await
+            .expect("start stream")
+            .into_inner();
+        let mut sizes = Vec::new();
+        while let Some(reply) = stream.message().await.expect("stream message") {
+            if let Some(output) = reply.outputs {
+                sizes.push(output.num_tokens);
+            }
+        }
+        assert_eq!(sizes, expected);
+
+        engine_task.await.expect("mock engine task");
+        server_task.abort();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3063,8 +3247,11 @@ const RENDER_EOS_TOKEN_ID: u32 = 0xF010;
 
 /// Qwen3-like backend, so that `auto` parser selection resolves the reasoning
 /// and tool-call parsers, rendering each message as `role: text\n`.
-#[derive(Clone, Debug)]
-struct FakeRenderBackend;
+#[derive(Clone, Debug, Default)]
+struct FakeRenderBackend {
+    tool_call_parser: ParserSelection,
+    reasoning_parser: ParserSelection,
+}
 
 impl TextBackend for FakeRenderBackend {
     fn tokenizer(&self) -> DynTokenizer {
@@ -3089,14 +3276,17 @@ impl ChatBackend for FakeRenderBackend {
     fn new_chat_output_processor(
         &self,
         request: &mut ChatRequest,
-        options: NewChatOutputProcessorOptions<'_>,
+        options: NewChatOutputProcessorOptions,
     ) -> vllm_chat::Result<DynChatOutputProcessor> {
-        Ok(Box::new(DefaultChatOutputProcessor::new(
-            request,
+        let parsers = ResolvedParsers::new(
             self.model_id(),
             self.tokenizer(),
-            options.tool_call_parser,
-            options.reasoning_parser,
+            &self.tool_call_parser,
+            &self.reasoning_parser,
+        )?;
+        Ok(Box::new(DefaultChatOutputProcessor::new(
+            request,
+            &parsers,
             options.tool_strict_level,
         )?))
     }
@@ -3128,7 +3318,11 @@ impl ChatRenderer for FakeRenderBackend {
 }
 
 fn render_state() -> RenderState {
-    let backend = Arc::new(FakeRenderBackend);
+    render_state_with(FakeRenderBackend::default())
+}
+
+fn render_state_with(backend: FakeRenderBackend) -> RenderState {
+    let backend = Arc::new(backend);
     RenderState {
         model: "Qwen/Qwen3-0.6B".to_string(),
         served_model_names: ServedModelNames::new(vec!["render-model".to_string()]),
@@ -3172,7 +3366,7 @@ fn weather_chat_request() -> pb::ChatRequest {
 }
 
 fn render_token_ids(text: &str) -> Vec<u32> {
-    FakeRenderBackend.tokenizer().encode(text, false).expect("encode")
+    FakeRenderBackend::default().tokenizer().encode(text, false).expect("encode")
 }
 
 async fn render_chat(
@@ -3187,6 +3381,33 @@ async fn render_chat(
         .await
         .expect("render chat")
         .into_inner()
+}
+
+/// `parameters_json` must be a JSON object or `null`, as the HTTP tool DTO
+/// requires.
+#[tokio::test]
+async fn render_chat_rejects_non_object_tool_parameters() {
+    let service = render_service();
+    for parameters_json in [r#""schema""#, "[]", "1", "true"] {
+        let mut chat = weather_chat_request();
+        chat.tools[0].parameters_json = parameters_json.to_string();
+        let status = service
+            .render_chat(tonic::Request::new(pb::RenderChatRequest {
+                chat: Some(chat),
+                ..Default::default()
+            }))
+            .await
+            .expect_err("non-object parameters_json should be rejected");
+        assert_eq!(
+            status.code(),
+            tonic::Code::InvalidArgument,
+            "{parameters_json}"
+        );
+    }
+
+    let mut chat = weather_chat_request();
+    chat.tools[0].parameters_json = "null".to_string();
+    render_chat(&service, chat).await;
 }
 
 #[tokio::test]
@@ -3236,14 +3457,10 @@ async fn render_chat_echoes_structured_output_without_parsers() {
             r#"{"type": "object", "required": ["b", "a"]}"#.to_string(),
         )),
     };
-    let state = render_state();
-    let service = RenderServiceImpl::new(Arc::new(RenderState {
-        chat: state.chat.with_parser_selections(
-            vllm_chat::ParserSelection::None,
-            vllm_chat::ParserSelection::None,
-        ),
-        ..state
-    }));
+    let service = RenderServiceImpl::new(Arc::new(render_state_with(FakeRenderBackend {
+        tool_call_parser: ParserSelection::None,
+        reasoning_parser: ParserSelection::None,
+    })));
     let chat = pb::ChatRequest {
         tools: Vec::new(),
         structured_output: Some(structured_output.clone()),
@@ -3431,14 +3648,17 @@ impl ChatBackend for FakeMultimodalRenderBackend {
     fn new_chat_output_processor(
         &self,
         request: &mut ChatRequest,
-        options: NewChatOutputProcessorOptions<'_>,
+        options: NewChatOutputProcessorOptions,
     ) -> vllm_chat::Result<DynChatOutputProcessor> {
-        Ok(Box::new(DefaultChatOutputProcessor::new(
-            request,
+        let parsers = ResolvedParsers::new(
             self.model_id(),
             self.tokenizer(),
-            options.tool_call_parser,
-            options.reasoning_parser,
+            &ParserSelection::Auto,
+            &ParserSelection::Auto,
+        )?;
+        Ok(Box::new(DefaultChatOutputProcessor::new(
+            request,
+            &parsers,
             options.tool_strict_level,
         )?))
     }
@@ -3648,14 +3868,10 @@ async fn render_chat_rejects_undecodable_media_as_invalid_argument() {
 /// HTTP chat completions.
 #[tokio::test]
 async fn render_chat_rejects_tools_when_tool_parsing_is_disabled() {
-    let state = render_state();
-    let service = RenderServiceImpl::new(Arc::new(RenderState {
-        chat: state.chat.with_parser_selections(
-            vllm_chat::ParserSelection::None,
-            vllm_chat::ParserSelection::None,
-        ),
-        ..state
-    }));
+    let service = RenderServiceImpl::new(Arc::new(render_state_with(FakeRenderBackend {
+        tool_call_parser: ParserSelection::None,
+        reasoning_parser: ParserSelection::None,
+    })));
 
     let status = service
         .render_chat(tonic::Request::new(pb::RenderChatRequest {
@@ -4073,7 +4289,7 @@ async fn render_raw_chat_rejects_unknown_model_with_engine_backed_state() {
     .expect("connect client");
     let chat = ChatLlm::from_shared_backend(
         EngineCoreLlm::new(client),
-        Arc::new(FakeRenderBackend) as Arc<dyn ChatTextBackend>,
+        Arc::new(FakeRenderBackend::default()) as Arc<dyn ChatTextBackend>,
     )
     .with_served_model_name("test-model");
     let service = RenderServiceImpl::new(Arc::new(AppState::new(vec!["test-model".into()], chat)));
