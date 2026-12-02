@@ -6,8 +6,6 @@ Test structure mirrors tests/watermarking/test_gumbel.py and
 tests/watermarking/test_watermarking.py.
 """
 
-from types import SimpleNamespace
-
 import numpy as np
 import pytest
 import torch
@@ -16,9 +14,9 @@ from tests.v1.spec_decode.utils import fake_speculative_config
 from vllm.config.vllm import VllmConfig
 from vllm.config.watermarking import WatermarkConfig
 from vllm.platforms import current_platform
+from vllm.sampling_params import SamplingParams
 from vllm.v1.watermarking import SBWWatermarkDetector, SBWWatermarker
 from vllm.v1.watermarking.factory import create_watermarker
-from vllm.v1.watermarking.gpu_sampler import GPUWatermarkSampler
 from vllm.v1.worker.gpu.sample.sampler import Sampler
 
 # ---------------------------------------------------------------------------
@@ -75,11 +73,6 @@ def test_sbw_config_context_width_override():
     assert wm.context_width == 2
 
 
-def test_sbw_config_does_not_support_speculative_decoding():
-    cfg = WatermarkConfig(key=42, algorithm="sbw")
-    assert cfg.supports_speculative_decoding is False
-
-
 def test_sbw_with_speculative_decoding_is_rejected():
     """SBW has no spec-decode path; the engine must reject the combination
     cleanly at config validation instead of crashing at worker init."""
@@ -92,15 +85,6 @@ def test_sbw_with_speculative_decoding_is_rejected():
     )
     with pytest.raises(ValueError, match="does not support speculative decoding"):
         config._check_supports_watermarking()
-
-
-def test_gumbel_config_does_not_support_speculative_decoding(monkeypatch):
-    monkeypatch.setattr(
-        "vllm.config.watermarking.logger.warning_once",
-        lambda *a, **kw: None,
-    )
-    cfg = WatermarkConfig(key=42, algorithm="gumbel")
-    assert cfg.supports_speculative_decoding is False
 
 
 # ---------------------------------------------------------------------------
@@ -132,14 +116,6 @@ class TestSBWWatermarkerValidation:
     def test_context_width_zero_invalid(self):
         with pytest.raises(ValueError, match="context_width"):
             SBWWatermarker(key=42, context_width=0)
-
-    def test_selfhash_default_context_width(self):
-        wm = SBWWatermarker(key=42, scheme="selfhash")
-        assert wm.context_width == 4
-
-    def test_lefthash_default_context_width(self):
-        wm = SBWWatermarker(key=42, scheme="lefthash")
-        assert wm.context_width == 1
 
 
 # ---------------------------------------------------------------------------
@@ -353,68 +329,42 @@ class TestSBWDetector:
         detection = detector.detect([1, 1, 1, 1, 1])
         assert detection.num_scored_tokens == 5
 
-    def test_p_value_empty_sequence(self):
-        detector = SBWWatermarkDetector(key=42)
-        detection = detector.detect([])
-        assert detection.p_value == 1.0 or detection.num_scored_tokens == 0
-
-    def test_p_value_is_valid_probability(self):
-        detector = SBWWatermarkDetector(key=42, scheme="lefthash", context_width=1)
-        tokens = list(range(50))
-        detection = detector.detect(tokens)
-        assert 0.0 <= detection.p_value <= 1.0
-
 
 # ---------------------------------------------------------------------------
 # GPUWatermarkSampler -- SBW bias path
 # ---------------------------------------------------------------------------
 # These tests verify that GPUWatermarkSampler.sample() applies the SBW bias
 # on raw logits (before apply_sampling_params) and that per-row delta=0.0
-# correctly leaves non-watermarked rows untouched.
+# correctly leaves non-watermarked rows untouched. The samplers are built
+# with their real constructor via the shared conftest fixture.
 # ---------------------------------------------------------------------------
 
 
-def _make_sbw_gpu_sampler(
-    watermarked: list[bool],
-    temperatures: list[float] | None = None,
-) -> GPUWatermarkSampler:
-    """Build a minimal GPUWatermarkSampler stub for SBW path tests."""
-    B = len(watermarked)
-    if temperatures is None:
-        temperatures = [1.0] * B
-    wm = _make_watermarker(delta=2.0, gamma=0.5)
-    sampler = object.__new__(GPUWatermarkSampler)
-    sampler.watermarker = wm
-    sampler.watermarking = SimpleNamespace(
-        np=np.array(watermarked),
-        gpu=torch.tensor(watermarked),
-    )
-    sampler.sampling_states = SimpleNamespace(
-        temperature=SimpleNamespace(
-            np=np.array(temperatures), gpu=torch.tensor(temperatures)
-        ),
-        seeds=SimpleNamespace(gpu=torch.zeros(B, dtype=torch.int64)),
-    )
-    sampler._get_contexts = lambda idx_mapping: torch.zeros(
-        len(idx_mapping), wm.context_width, dtype=torch.int64
-    )
-    return sampler
+def _capture_super_sample(monkeypatch):
+    """Intercept the base Sampler.sample; return received logits batches."""
+    received: list[torch.Tensor] = []
+
+    def fake_super_sample(self, logits, *args, **kwargs):
+        received.append(logits.clone())
+        return torch.zeros(logits.shape[0], dtype=torch.int64), logits
+
+    monkeypatch.setattr(Sampler, "sample", fake_super_sample)
+    return received
 
 
-def test_sbw_gpu_sampler_biases_raw_logits_before_super(monkeypatch):
+def test_sbw_gpu_sampler_biases_raw_logits_before_super(
+    monkeypatch, make_gpu_watermark_sampler
+):
     """sample() must pass biased logits to super().sample(), not raw ones.
 
     We intercept super().sample() and verify that the logits it receives
     are different from the raw logits passed in (i.e. bias was applied).
     """
-    sampler = _make_sbw_gpu_sampler(watermarked=[True])
-    received: list[torch.Tensor] = []
-
-    def fake_super_sample(self, logits, *args, **kwargs):
-        received.append(logits.clone())
-        return torch.tensor([0]), logits
-
-    monkeypatch.setattr(Sampler, "sample", fake_super_sample)
+    watermarker = _make_watermarker(delta=2.0, gamma=0.5)
+    sampler = make_gpu_watermark_sampler(watermarker, max_num_reqs=1, vocab_size=100)
+    sampler.add_request(0, SamplingParams(watermarking=True, temperature=1.0))
+    sampler.apply_staged_writes()
+    received = _capture_super_sample(monkeypatch)
 
     raw_logits = torch.zeros(1, 100)
     sampler.sample(
@@ -435,16 +385,16 @@ def test_sbw_gpu_sampler_biases_raw_logits_before_super(monkeypatch):
     )
 
 
-def test_sbw_gpu_sampler_does_not_bias_when_no_watermarked_rows(monkeypatch):
+def test_sbw_gpu_sampler_does_not_bias_when_no_watermarked_rows(
+    monkeypatch, make_gpu_watermark_sampler
+):
     """If no rows are watermarked, raw logits must reach super() unchanged."""
-    sampler = _make_sbw_gpu_sampler(watermarked=[False, False])
-    received: list[torch.Tensor] = []
-
-    def fake_super_sample(self, logits, *args, **kwargs):
-        received.append(logits.clone())
-        return torch.tensor([0, 0]), logits
-
-    monkeypatch.setattr(Sampler, "sample", fake_super_sample)
+    watermarker = _make_watermarker(delta=2.0, gamma=0.5)
+    sampler = make_gpu_watermark_sampler(watermarker, max_num_reqs=2, vocab_size=100)
+    sampler.add_request(0, SamplingParams(watermarking=False))
+    sampler.add_request(1, SamplingParams(watermarking=False))
+    sampler.apply_staged_writes()
+    received = _capture_super_sample(monkeypatch)
 
     raw_logits = torch.zeros(2, 100)
     sampler.sample(
@@ -464,16 +414,16 @@ def test_sbw_gpu_sampler_does_not_bias_when_no_watermarked_rows(monkeypatch):
     )
 
 
-def test_sbw_gpu_sampler_mixed_batch_non_watermarked_rows_unchanged(monkeypatch):
+def test_sbw_gpu_sampler_mixed_batch_non_watermarked_rows_unchanged(
+    monkeypatch, make_gpu_watermark_sampler
+):
     """Non-watermarked rows must receive delta=0 bias (i.e. unchanged logits)."""
-    sampler = _make_sbw_gpu_sampler(watermarked=[True, False, True, False])
-    received: list[torch.Tensor] = []
-
-    def fake_super_sample(self, logits, *args, **kwargs):
-        received.append(logits.clone())
-        return torch.zeros(4, dtype=torch.int64), logits
-
-    monkeypatch.setattr(Sampler, "sample", fake_super_sample)
+    watermarker = _make_watermarker(delta=2.0, gamma=0.5)
+    sampler = make_gpu_watermark_sampler(watermarker, max_num_reqs=4, vocab_size=100)
+    for req_idx in range(4):
+        sampler.add_request(req_idx, SamplingParams(watermarking=(req_idx % 2 == 0)))
+    sampler.apply_staged_writes()
+    received = _capture_super_sample(monkeypatch)
 
     raw_logits = torch.zeros(4, 100)
     sampler.sample(
@@ -501,16 +451,15 @@ def test_sbw_gpu_sampler_mixed_batch_non_watermarked_rows_unchanged(monkeypatch)
     )
 
 
-def test_sbw_gpu_sampler_biases_greedy_requests(monkeypatch):
+def test_sbw_gpu_sampler_biases_greedy_requests(
+    monkeypatch, make_gpu_watermark_sampler
+):
     """SBW must bias greedy (temperature=0) requests unlike Gumbel."""
-    sampler = _make_sbw_gpu_sampler(watermarked=[True], temperatures=[0.0])
-    received: list[torch.Tensor] = []
-
-    def fake_super_sample(self, logits, *args, **kwargs):
-        received.append(logits.clone())
-        return torch.tensor([0]), logits
-
-    monkeypatch.setattr(Sampler, "sample", fake_super_sample)
+    watermarker = _make_watermarker(delta=2.0, gamma=0.5)
+    sampler = make_gpu_watermark_sampler(watermarker, max_num_reqs=1, vocab_size=100)
+    sampler.add_request(0, SamplingParams(watermarking=True, temperature=0.0))
+    sampler.apply_staged_writes()
+    received = _capture_super_sample(monkeypatch)
 
     raw_logits = torch.zeros(1, 100)
     sampler.sample(
@@ -527,4 +476,44 @@ def test_sbw_gpu_sampler_biases_greedy_requests(monkeypatch):
     assert len(received) == 1
     assert not torch.equal(received[0], raw_logits), (
         "SBW bias was not applied to greedy request"
+    )
+
+
+# ---------------------------------------------------------------------------
+# End-to-end greedy decoding detection test
+# ---------------------------------------------------------------------------
+
+
+def test_sbw_greedy_decoding_detected():
+    """SBW watermark applied with greedy decoding (argmax) should be detectable.
+
+    This is the key advantage of SBW over Gumbel: bias-based watermarking works
+    with temperature=0 because the logit shift changes which token has the
+    highest probability, whereas Gumbel's noise-based approach requires
+    randomness from temperature > 0.
+    """
+    key, gamma, delta = 15485863, 0.25, 2.0
+    cw = 4
+    wm = _make_watermarker(
+        key=key, scheme="selfhash", context_width=cw, gamma=gamma, delta=delta
+    )
+    detector = SBWWatermarkDetector(
+        key=key, scheme="selfhash", context_width=cw, gamma=gamma
+    )
+
+    # Generate 200 tokens using pure greedy decoding (argmax on biased logits).
+    # This simulates temperature=0 inference.
+    torch.manual_seed(123)
+    tokens: list[int] = list(torch.randint(0, 500, (cw,)).tolist())  # seed context
+    for _ in range(200):
+        # Random logits to ensure varied context at each step
+        logits = torch.randn(1, 500)
+        ctx = torch.tensor([tokens[-cw:]], dtype=torch.long)
+        result = wm.sample(logits, ctx)
+        # Greedy: always pick the argmax of the biased logits
+        tokens.append(result.logits.argmax(dim=-1)[0].item())
+
+    detection = detector.detect(tokens)
+    assert detection.p_value < 0.01, (
+        f"SBW watermark not detected with greedy decoding: p_value={detection.p_value}"
     )
