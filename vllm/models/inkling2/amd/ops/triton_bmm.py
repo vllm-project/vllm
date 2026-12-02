@@ -114,9 +114,9 @@ def _mxfp8_bmm_kernel(
 
 @functools.cache
 def _gfx950_lds() -> bool:
-    from vllm.platforms.rocm import on_gfx950
+    from vllm.platforms.rocm import get_cdna_version
 
-    return on_gfx950()
+    return get_cdna_version() == 4
 
 
 def bmm(
