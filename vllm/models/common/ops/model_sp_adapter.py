@@ -13,6 +13,8 @@ from vllm.model_executor.layers.comm_hook import (
     PostCommHook,
     PreCommHook,
 )
+from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
+from vllm.model_executor.layers.fused_moe.runner.moe_sp_hook import MoESPHook
 from vllm.model_executor.layers.linear import ColumnParallelLinear, RowParallelLinear
 from vllm.model_executor.layers.sp_hooks import SPProjectionHook
 from vllm.models.common.ops.sp_linear import configure_sp_projection
@@ -90,14 +92,27 @@ class SPRuntime:
             comm_hook = CommHook.install(module)
         comm_hook.configure(pre_hook, post_hook, self.sp_num_tokens)
 
-    def register_moe(
+    def register_model(
         self,
-        module: nn.Module,
+        model: nn.Module,
         *,
         pre_hook: PreCommHook | None = None,
         post_hook: PostCommHook | None = None,
     ) -> None:
-        self.register_module(module, pre_hook=pre_hook, post_hook=post_hook)
+        """Attach model-level SP input/output hooks through `CommHook`."""
+        self.register_module(model, pre_hook=pre_hook, post_hook=post_hook)
+
+    def register_moe(
+        self,
+        runner: MoERunner,
+        *,
+        hook: MoESPHook,
+    ) -> None:
+        """Install hooks that the runner invokes around dispatch/combine."""
+        if not isinstance(runner, MoERunner):
+            raise TypeError("register_moe expects a MoERunner instance")
+        self._check_not_registered(runner)
+        runner.set_sp_hook(hook, self.sp_num_tokens)
 
 
 class ModelSPAdapter(PluggableLayer, ABC):

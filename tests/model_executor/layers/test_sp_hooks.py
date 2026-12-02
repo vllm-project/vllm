@@ -186,7 +186,10 @@ class _ReentrantModule(nn.Module):
         return x + 1
 
 
-def test_custom_module_callbacks_use_reentrant_per_forward_contexts(dist_init):
+@pytest.mark.parametrize("registration_method", ["register_module", "register_model"])
+def test_custom_module_callbacks_use_reentrant_per_forward_contexts(
+    dist_init, registration_method
+):
     module = _ReentrantModule()
     contexts = []
 
@@ -198,7 +201,8 @@ def test_custom_module_callbacks_use_reentrant_per_forward_contexts(dist_init):
         contexts.append(context)
         return output + context.metadata["offset"]
 
-    SPRuntime(lambda: None).register_module(
+    runtime = SPRuntime(lambda: None)
+    getattr(runtime, registration_method)(
         module, pre_hook=pre_hook, post_hook=post_hook
     )
     x = torch.arange(16, dtype=torch.float32).reshape(4, 4)
