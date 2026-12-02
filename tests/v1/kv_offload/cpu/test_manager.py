@@ -19,12 +19,14 @@ from vllm.v1.kv_offload.base import (
     StoreTrigger,
     make_offload_key,
 )
+from vllm.v1.kv_offload.cpu import manager as manager_module
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec, CPUOffloadingMetrics
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
 from vllm.v1.kv_offload.cpu.policies.arc import ARCCachePolicy
 from vllm.v1.kv_offload.cpu.policies.base import CachePolicy, ChunkStatus
 from vllm.v1.kv_offload.cpu.policies.factory import CachePolicyFactory
 from vllm.v1.kv_offload.cpu.policies.lru import LRUCachePolicy
+from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 
 def make_req_context(
@@ -253,6 +255,21 @@ def test_already_stored_chunk_not_evicted_during_prepare_store(eviction_policy):
     assert manager.lookup(to_key(2), _EMPTY_REQ_CTX) is LookupResult.HIT
 
 
+def test_commit_hits_refuses_a_missing_key_and_reports_host():
+    """The CPU manager reserves nothing: it refuses a set with a missing key
+    and reports every committed key as a host hit."""
+    manager = make_cpu_manager()
+    stored, missing = to_keys([1, 2])
+    manager.prepare_store([stored], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE)
+    manager.complete_store([stored], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE)
+
+    assert manager.commit_hits([stored], _EMPTY_REQ_CTX) == {
+        stored: CacheHitSource.HOST
+    }
+    assert manager.commit_hits([stored, missing], _EMPTY_REQ_CTX) is None
+    assert manager.commit_hits([], _EMPTY_REQ_CTX) is None
+
+
 def test_filter_reused_manager_reports_stores_skipped_counter():
     manager = make_cpu_manager(
         num_chunks=4,
@@ -362,6 +379,54 @@ def test_cpu_manager_reports_allocation_size_histogram():
     assert f"{CPUOffloadingMetrics.CPU_ALLOCATION_SIZE}_count" not in (
         second_stats.reduce()
     )
+
+
+def test_cpu_manager_reports_chunk_eviction_metrics(monkeypatch):
+    clock = 10.0
+    monkeypatch.setattr(manager_module, "monotonic", lambda: clock)
+    manager = make_cpu_manager(num_chunks=1)
+    trigger = StoreTrigger.ON_COMPUTE
+    offer = partial(manager.prepare_store, trigger=trigger)
+
+    def store(key: int, success: bool = True) -> None:
+        keys = to_keys([key])
+        assert offer(keys, _EMPTY_REQ_CTX)
+        manager.complete_store(keys, _EMPTY_REQ_CTX, trigger=trigger, success=success)
+
+    # Chunk 1 is never demanded.
+    store(1)
+    clock = 30.0
+    store(2)
+    # Chunk 2 is loaded; an earlier peer demand does not move its last demand
+    # back, and offering it is not a demand.
+    clock = 40.0
+    reuse_keys(manager, to_keys([2]))
+    manager.on_demand(to_keys([2]), 35.0)
+    clock = 45.0
+    offer(to_keys([2]), _EMPTY_REQ_CTX)
+    clock = 100.0
+    store(3)
+    # A failed store evicts chunk 3 and is not an eviction itself.
+    clock = 150.0
+    store(4, success=False)
+    # The same key in the same slot starts unused; a demand that predates it,
+    # or names a key that is gone, is skipped.
+    store(3)
+    manager.on_demand(to_keys([3, 1]), 120.0)
+    clock = 180.0
+    store(5)
+    manager.reset_cache()
+
+    stats = manager.get_stats()
+    assert stats is not None
+    values = stats.data["data"]
+    assert values[CPUOffloadingMetrics.CPU_CHUNK_LIFETIME][()] == [20, 70, 50, 30]
+    assert values[CPUOffloadingMetrics.CPU_CHUNK_IDLE_BEFORE_EVICT][()] == [60]
+    assert values[CPUOffloadingMetrics.CPU_CHUNK_TIME_TO_FIRST_DEMAND][()] == [10]
+    assert values[CPUOffloadingMetrics.CPU_CHUNK_EVICTIONS] == {
+        ("false",): 3,
+        ("true",): 1,
+    }
 
 
 def test_cpu_manager_reports_allocation_size_on_allocation_failure(monkeypatch):
@@ -825,7 +890,7 @@ def test_lru_batch_eviction_failure_is_atomic():
     assert [key for key, _ in evicted] == [keys[0]]
 
 
-def test_lru_repeated_pin_cycles_compact_lazy_heap_entries():
+def test_lru_repeated_pin_cycles_keep_one_index_entry():
     manager = make_cpu_manager(num_chunks=1, cache_policy="lru")
     policy = manager._policy
     assert isinstance(policy, LRUCachePolicy)
@@ -840,7 +905,7 @@ def test_lru_repeated_pin_cycles_compact_lazy_heap_entries():
         manager.prepare_load([key], _EMPTY_REQ_CTX)
         manager.complete_load([key], _EMPTY_REQ_CTX)
 
-    assert len(policy._heap) < 64
+    assert len(list(policy._iter_evictable())) == 1
     evicted = policy.evict(1, set())
     assert evicted is not None
     assert [evicted_key for evicted_key, _ in evicted] == [key]
