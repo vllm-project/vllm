@@ -157,8 +157,10 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
             return
 
         if num_external_tokens <= 0:
-            # Nothing to receive: full prefix-cache hit on D, no
-            # registration to stage.
+            # D needs no remote KV. Stop renewing P's lease and mark the
+            # handoff handled.
+            self._stop_heartbeat(request.request_id)
+            params["do_remote_prefill"] = False
             return
 
         # First-pass D path: stash registration data the worker will
