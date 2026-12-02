@@ -36,6 +36,7 @@ from vllm.v1.worker.sentinel.eplb_redistribute import (
     reload_experts_from_disk,
     reset_eplb_async_state,
 )
+from vllm.v1.worker.sentinel.host_expert_shadow import HostExpertShadow
 
 if TYPE_CHECKING:
     from vllm.distributed.parallel_state import GroupCoordinator
@@ -105,6 +106,7 @@ class WorkerSentinel:
             raise ValueError("Fault tolerance does not support MoE draft models yet.")
         if worker.parallel_config.prefill_context_parallel_size > 1:
             raise ValueError("Fault tolerance does not support PCP yet.")
+        self.host_expert_shadow: HostExpertShadow | None = None
 
     def handle_command(self, ft_request: FaultToleranceRequest):
         """Dispatch an FT command by instruction name."""
@@ -129,6 +131,9 @@ class WorkerSentinel:
                 # GroupCoordinator caches cpu_timeout at init (None under FT
                 # startup); its cpu_all_reduce_ forwards it, so update both.
                 group.cpu_timeout = timeout
+        ft_cfg = parallel_config.fault_tolerance_config
+        if ft_cfg.expert_reload_source == "host_shadow":
+            self.capture_host_expert_shadow()
 
     def retry(self, ft_request: FaultToleranceRequest):
         torch.accelerator.synchronize()
@@ -272,12 +277,30 @@ class WorkerSentinel:
         # only the logical expert stored in each surviving slot changes.
 
         if reassignments:
-            reload_experts_from_disk(
-                model_runner.model,
-                self.worker.vllm_config,
-                reassignments,
-                p2l,
-            )
+            uncovered = reassignments
+            if (
+                self.host_expert_shadow is not None
+                and self.host_expert_shadow.is_captured
+                and getattr(model_runner.model, "expert_weights", None)
+            ):
+                alive_ep_ranks = [
+                    r for r in range(ep_world_size) if r not in dead_ep_ranks
+                ]
+                surv_cpu = get_dp_group().cpu_group if len(alive_ep_ranks) > 1 else None
+                uncovered, _ = self.host_expert_shadow.restore_reassigned_experts(
+                    model_runner.model.expert_weights,
+                    p2l,
+                    reassignments,
+                    surviving_ep_cpu_group=surv_cpu,
+                    alive_ep_ranks=alive_ep_ranks,
+                )
+            if uncovered:
+                reload_experts_from_disk(
+                    model_runner.model,
+                    self.worker.vllm_config,
+                    uncovered,
+                    p2l,
+                )
 
         logger.info(
             "[FT] Expert redistribution: num_logical=%d, "
@@ -286,6 +309,47 @@ class WorkerSentinel:
             ep_world_size,
             len(reassignments),
         )
+
+    def capture_host_expert_shadow(self) -> int:
+        """Mirror cross-half partner's finalized `model.expert_weights` into
+        pinned host RAM (`0.0 GiB` steady-state GPU HBM overhead)."""
+        parallel_config = self.worker.parallel_config
+        if parallel_config.tensor_parallel_size > 1:
+            logger.warning(
+                "[FT][HostExpertShadow] Skipping host shadow capture: "
+                "tensor_parallel_size=%d > 1 is not yet supported; "
+                "falling back to disk reload on scale_down.",
+                parallel_config.tensor_parallel_size,
+            )
+            return 0
+        model_runner = self.worker.model_runner
+        if model_runner.eplb_state is None:
+            return 0
+        expert_weights = getattr(model_runner.model, "expert_weights", None)
+        if not expert_weights:
+            return 0
+        ep_group = get_ep_group()
+        ft_cfg = parallel_config.fault_tolerance_config
+        max_gb = ft_cfg.host_shadow_max_gb_per_worker
+        self.host_expert_shadow = HostExpertShadow(
+            ep_rank=ep_group.rank_in_group,
+            ep_world_size=ep_group.world_size,
+            pin_memory=ft_cfg.host_shadow_pin_memory,
+            max_bytes_per_worker=int(max_gb * (1024**3)) if max_gb else None,
+        )
+        eplb_ms = self._eplb_model_state()
+        return self.host_expert_shadow.capture_partner_shadow(
+            expert_weights,
+            eplb_ms.physical_to_logical_map,
+            ep_group.device_group,
+        )
+
+    def invalidate_host_expert_shadow(self) -> None:
+        """Clear cached shadow after in-place weight updates so a later fault
+        never restores stale weights."""
+        if self.host_expert_shadow is not None:
+            self.host_expert_shadow.clear()
+            self.host_expert_shadow = None
 
     def _clean_worker_state(self):
         model_runner = self.worker.model_runner
