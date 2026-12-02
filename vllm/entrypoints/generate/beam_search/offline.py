@@ -285,23 +285,12 @@ class BeamSearchOfflineMixin(OfflineInferenceMixin):
         else:
             active_indices = list(range(len(all_beams)))
             active_beams = all_beams
-            if watermarking := base_sampling_params.watermarking:
-                # Each beam's prompt carries the beam-so-far, so the
-                # watermark sampler must treat it as generated context
-                # rather than prompt. Fresh params per beam: the context
-                # start is per prompt length.
+            if base_sampling_params.watermarking:
+                # Per-beam params: the beam-so-far must count as generated
+                # context, so each beam carries its own context start.
                 active_params = [
-                    SamplingParams(
-                        logprobs=base_sampling_params.logprobs,
-                        logprob_token_ids=base_sampling_params.logprob_token_ids,
-                        max_tokens=1,
-                        temperature=base_sampling_params.temperature,
-                        watermarking=watermarking,
-                        detokenize=False,
-                        skip_clone=True,
-                        _watermark_context_start=(
-                            get_watermark_context_start(beam, watermarking)
-                        ),
+                    base_sampling_params.clone_with_watermark_context_start(
+                        get_watermark_context_start(beam, base_sampling_params)
                     )
                     for beam in all_beams
                 ]

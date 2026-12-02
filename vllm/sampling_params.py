@@ -956,6 +956,20 @@ class SamplingParams(
 
         return copy.deepcopy(self)
 
+    def clone_with_watermark_context_start(
+        self, watermark_context_start: int | None
+    ) -> "SamplingParams":
+        """Deep-copy self with a fresh `_watermark_context_start`.
+
+        Engine-internal helper for beam search, which submits one 1-token
+        request per beam whose prompt is the beam-so-far: each copy carries
+        its own context start, so a deep copy is always made regardless of
+        `skip_clone`.
+        """
+        params = copy.deepcopy(self)
+        params._watermark_context_start = watermark_context_start
+        return params
+
     def verify(
         self,
         model_config: ModelConfig,

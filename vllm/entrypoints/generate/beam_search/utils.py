@@ -193,7 +193,7 @@ def get_watermark_context_start(
 
     Beam search submits one 1-token request per step whose prompt is the
     original prompt plus the beam-so-far, so the watermark sampler must treat
-    the beam-so-far as generated context rather than prompt. Returns ``None``
+    the beam-so-far as generated context rather than prompt. Returns `None`
     when watermarking is off, leaving the default prompt-length boundary.
     """
     if not watermarking:
