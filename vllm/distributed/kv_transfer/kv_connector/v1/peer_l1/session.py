@@ -60,6 +60,13 @@ class OwnerGated(Exception):
     """The decode owner is not accepting new readers."""
 
 
+class OwnerTransportError(ConnectionError):
+    """A control reply was lost or came from a replacement epoch."""
+
+    def __init__(self, *, epoch_changed: bool):
+        self.epoch_changed = epoch_changed
+
+
 class NativeOwnerChannel:
     """Issue scheduler-thread RPCs for one owner epoch and reader identity.
 
@@ -85,7 +92,7 @@ class NativeOwnerChannel:
         self._credential = credential_array(cleanup.credential)
 
     def _rpc(
-        self, op: Operation, seq: int, keys: list[bytes]
+        self, op: Operation, seq: int, keys: list[bytes], timeout_ms: int
     ) -> tuple[int, np.ndarray]:
         identities = key_array(keys)
         out = np.empty(max(2, len(keys)), dtype=np.int64)
@@ -98,7 +105,7 @@ class NativeOwnerChannel:
             identities.ctypes.data,
             out.ctypes.data,
             len(keys),
-            self.timeout_ms,
+            timeout_ms,
             self._credential.ctypes.data,
         )
         return result, out
@@ -110,6 +117,8 @@ class NativeOwnerChannel:
         defer: bool = False,
         sequence: int | None = None,
         acquired_before: float | None = None,
+        timeout_ms: int | None = None,
+        report_transport_errors: bool = False,
     ) -> Grant | None:
         """Pin every key or return no grant; never authorize a partial copy.
 
@@ -134,7 +143,9 @@ class NativeOwnerChannel:
                 else Operation.ACQUIRE_EXACT
             )
         )
-        n, out = self._rpc(op, seq, keys)
+        n, out = self._rpc(
+            op, seq, keys, self.timeout_ms if timeout_ms is None else timeout_ms
+        )
         # ABI: [-3 - generation, detail]; detail -2 = gated, -1 = queued,
         # nonnegative = busy with the advertised immediate window.
         if n == 2 and out[0] <= -3:
@@ -145,9 +156,9 @@ class NativeOwnerChannel:
             raise OwnerBusy(-3 - int(out[0]), int(out[1]))
         if n != len(keys):
             if n == -1:
-                self.cleanup.enqueue(
-                    self.cleanup.create(self.endpoint, self.epoch, self.reader, seq)
-                )
+                self.cancel_unsubmitted(seq)
+            if report_transport_errors and n in (-1, -2):
+                raise OwnerTransportError(epoch_changed=n == -2)
             return None
         return Grant(
             self.endpoint,

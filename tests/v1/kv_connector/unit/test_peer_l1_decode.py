@@ -747,3 +747,137 @@ def test_default_decode_capacity_covers_a_long_multigroup_prefix(scheduler_resou
         assert peer.protected_cap >= 2 * len(keys)
     finally:
         peer.close()
+
+
+@pytest.mark.parametrize("partial_local", [False, True])
+@pytest.mark.parametrize(
+    "scheduler_resources", [{"max_model_len": 33024}], indirect=True
+)
+def test_decode_window_tail_budget_bounds_coordinator_calls(
+    scheduler_resources, monkeypatch, partial_local
+):
+    import torch
+
+    from tests.v1.core.utils import new_kv_cache_group
+    from vllm.distributed.kv_transfer.kv_connector.lookup import ExternalKVCacheLookup
+    from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.data import PeerMemory
+    from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
+
+    base, _, _ = scheduler_resources
+    size = 16
+    cap, window, limit = (4, 64, 160) if partial_local else (128, 4096, 32768)
+    spec = AttentionSpec(
+        block_size=size, num_kv_heads=1, head_size=8, dtype=torch.float16
+    )
+    groups = [
+        new_kv_cache_group(
+            ["swa"], SlidingWindowManager.layer_config(spec, sliding_window=window)
+        )
+    ]
+    if partial_local:
+        groups.append(new_kv_cache_group(["full"], spec))
+    cache = KVCacheConfig(
+        4096, [], groups, hash_block_size=size, cache_hit_alignment_tokens=size
+    )
+    request = make_request("window-budget", list(range(limit + 1)), size, sha256)
+    with ExitStack() as stack:
+        auth = base.domain.credential
+        source = NativeOwner(
+            f"window-budget/{uuid4().hex}",
+            1,
+            cache.num_blocks,
+            window=cap,
+            protected_cap=cap,
+            credential=auth,
+        )
+        stack.callback(source.close)
+        reader = PeerScheduler(
+            base.config, cache, tuple(range(len(groups))), window=512
+        )
+        stack.callback(reader.close)
+        manager = KVCacheManager(
+            cache,
+            max_model_len=33024,
+            enable_caching=True,
+            scheduler_block_size=size,
+            hash_block_size=size,
+        )
+        reader.bind(manager)
+        local = PeerMemory(
+            0,
+            f"window-reader/{uuid4().hex}",
+            2,
+            "host",
+            0,
+            "same",
+            cache.num_blocks,
+            tuple(() for _ in groups),
+            {},
+        )
+        remote = replace(
+            local, rank=1, endpoint=source.endpoint, epoch=1, role="decode"
+        )
+        reader.handshake(PeerHandshake([local, remote], credential=auth))
+        local_tokens = 0
+        if partial_local:
+            pool = manager.block_pool
+            for group, mask in enumerate(([False, False, True, False], [True] * 4)):
+                blocks = pool.get_new_blocks(4)
+                pool.cache_full_blocks(
+                    request, blocks, 0, 4, size, group, block_mask=mask
+                )
+            local_tokens = 64
+        keys = [
+            peer_key(make_block_hash_with_group_id(h, group))
+            for group in range(len(groups))
+            for h in request.block_hashes[: limit // size]
+            if not reader._local(h, group, local_tokens)
+        ]
+        source.publish(keys, list(range(1, len(keys) + 1)))
+        assert reader._replica is not None
+        wait_until(lambda: reader._replica.query(keys).all())
+
+        expected = 2048
+        if partial_local:
+            available = set(keys)
+
+            def present(h, group):
+                return reader._local(h, group, local_tokens) or (
+                    peer_key(make_block_hash_with_group_id(h, group)) in available
+                )
+
+            for boundary in range(limit, local_tokens, -size):
+                hit, hashes = reader._lookup.find_longest_cache_hit(
+                    request.block_hashes,
+                    boundary,
+                    present,
+                    num_request_tokens=request.num_tokens,
+                )
+                needed = sum(
+                    h is not None and not reader._local(h, group, local_tokens)
+                    for group, positions in enumerate(hashes)
+                    for h in positions
+                )
+                if needed <= cap and hit == boundary:
+                    expected = hit
+                    break
+            assert expected == 80
+
+        lookups = []
+        lookup = ExternalKVCacheLookup.find_longest_cache_hit
+
+        def count(self, hashes, length, *args, **kwargs):
+            lookups.append(length)
+            return lookup(self, hashes, length, *args, **kwargs)
+
+        monkeypatch.setattr(ExternalKVCacheLookup, "find_longest_cache_hit", count)
+        assert reader.match(request, local_tokens) == (None, False)
+        source.absorb(free_blocks=cache.num_blocks - 1)
+        wait_until(
+            lambda: (
+                reader.match(request, local_tokens) == (expected - local_tokens, False)
+            )
+        )
+        assert lookups == [expected]
+        assert source.refs == cap

@@ -474,6 +474,18 @@ class CandidateReplicas:
         replica, index = self._peers[peer]
         return replica.capacity(index)
 
+    def first_misses(
+        self, keys: list[bytes], starts: np.ndarray, peers: list[int]
+    ) -> np.ndarray:
+        result = np.empty(len(peers), dtype=np.int64)
+        entries = (
+            (position, *self._peers[peer]) for position, peer in enumerate(peers)
+        )
+        for replica, group in groupby(entries, key=lambda entry: entry[1]):
+            positions, _, indices = zip(*group, strict=True)
+            result[list(positions)] = replica.first_misses(keys, starts, list(indices))
+        return result
+
     def try_query_any(self, keys: list[bytes]) -> np.ndarray | None:
         result = np.zeros(len(keys), dtype=np.uint8)
         for replica in self._replicas:

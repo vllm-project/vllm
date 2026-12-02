@@ -103,6 +103,7 @@ def library():
         "replica_window": [ptr, size],
         "replica_capacity": [ptr, size],
         "replica_query": [ptr, ptr, size, ptr],
+        "replica_first_misses": [ptr, ptr, ptr, size, u64, ptr],
         "replica_query_any": [ptr, ptr, size, ptr],
         "cleanup_start": [integer],
         "cleanup_stop": [ptr],
@@ -414,6 +415,30 @@ class PlacementReplica:
             self._handle, short.ctypes.data, len(keys), result.ctypes.data
         )
         return result
+
+    def first_misses(
+        self, keys: list[bytes], starts: np.ndarray, peers: list[int]
+    ) -> np.ndarray:
+        """First missing block start per eligible peer, or -1 for a clear chunk."""
+        if len(keys) != len(starts):
+            raise ValueError("Expected one block start per Peer L1 key")
+        starts = np.ascontiguousarray(starts, dtype=np.int64)
+        if not keys or not peers:
+            return np.full(len(peers), -1, dtype=np.int64)
+        if len(self._peers) > 64:
+            missing = self.query(keys)[:, peers] == 0
+            return np.where(missing.any(axis=0), starts[missing.argmax(axis=0)], -1)
+        short = np.ascontiguousarray(key_array(keys)[:, 0])
+        result = np.full(len(self._peers), -1, dtype=np.int64)
+        self._lib.l1_replica_first_misses(
+            self._handle,
+            short.ctypes.data,
+            starts.ctypes.data,
+            len(keys),
+            sum(1 << peer for peer in set(peers)),
+            result.ctypes.data,
+        )
+        return result[peers]
 
     def try_query_any(self, keys: list[bytes]) -> np.ndarray | None:
         """Return per-key presence on any peer without waiting for update locks.

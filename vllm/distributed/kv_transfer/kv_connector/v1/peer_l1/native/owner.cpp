@@ -137,6 +137,14 @@ int64_t l1_replica_query(void* replica, const uint64_t* keys, size_t n,
     return 0;
   });
 }
+int64_t l1_replica_first_misses(void* replica, const uint64_t* keys,
+                                const int64_t* starts, size_t n, uint64_t alive,
+                                int64_t* out) noexcept {
+  return checked([&] {
+    handle<Replica>(replica)->first_misses(keys, starts, n, alive, out);
+    return 0;
+  });
+}
 int64_t l1_replica_query_any(void* replica, const uint64_t* keys, size_t n,
                              uint8_t* out) noexcept {
   return checked([&] {

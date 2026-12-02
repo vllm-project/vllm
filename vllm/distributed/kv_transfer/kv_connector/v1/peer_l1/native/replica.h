@@ -288,14 +288,34 @@ class Replica {
     if (peer >= peers_.size()) throw std::out_of_range("peer L1 replica peer");
     return windows_[peer].load(std::memory_order_acquire);
   }
+  uint64_t ready_bitmap() const {
+    uint64_t ready = 0;
+    for (size_t peer = 0; peer < peers_.size(); ++peer)
+      if (ready_[peer].load(std::memory_order_acquire))
+        ready |= uint64_t{1} << peer;
+    return ready;
+  }
+  void first_misses(const uint64_t* keys, const int64_t* starts, size_t n,
+                    uint64_t alive, int64_t* out) {
+    if (peers_.size() > 64)
+      throw std::logic_error("Peer L1 first misses require a bitmap replica");
+    if (peers_.size() < 64) alive &= (uint64_t{1} << peers_.size()) - 1;
+    std::shared_lock<std::shared_mutex> snapshot(snapshot_mutex_);
+    auto ready = ready_bitmap();
+    for (size_t i = 0; i < n && alive; ++i) {
+      auto& shard = shards_[mix(keys[i]) % shards_.size()];
+      std::shared_lock<std::shared_mutex> lock(shard.mutex);
+      auto* owners = shard.bitmap.find(keys[i]);
+      auto next = owners ? alive & *owners & ready : 0;
+      for (auto missed = alive ^ next; missed; missed &= missed - 1)
+        out[__builtin_ctzll(missed)] = starts[i];
+      alive = next;
+    }
+  }
   void query(const uint64_t* keys, size_t n, uint8_t* out) {
     std::shared_lock<std::shared_mutex> snapshot(snapshot_mutex_);
     std::fill(out, out + n * peers_.size(), 0);
-    uint64_t ready = 0;
-    if (peers_.size() <= 64)
-      for (size_t peer = 0; peer < peers_.size(); ++peer)
-        if (ready_[peer].load(std::memory_order_acquire))
-          ready |= uint64_t{1} << peer;
+    auto ready = peers_.size() <= 64 ? ready_bitmap() : 0;
     for (size_t i = 0; i < n; ++i) {
       auto& shard = shards_[mix(keys[i]) % shards_.size()];
       std::shared_lock<std::shared_mutex> lock(shard.mutex);

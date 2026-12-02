@@ -3101,3 +3101,248 @@ def test_scheduler_close_drains_cancel_to_live_ipc_owner(scheduler_resources):
     channel.cancel_unsubmitted(grant.sequence)
     reader.close()
     assert owner.refs == 0
+
+
+@pytest.mark.parametrize("peers", [2, 64, 65])
+def test_first_misses_match_exhaustive_placement_across_group_starts(peers):
+    import numpy as np
+
+    with ExitStack() as stack:
+        owners = [NativeOwner(f"bounds/{uuid4().hex}", epoch, 32) for epoch in (7, 8)]
+        for owner in owners:
+            stack.callback(owner.close)
+        # Interleave full group starts for 16- and 4-token blocks.
+        starts = np.array([0, 0, 4, 8, 12, 16, 16], dtype=np.int64)
+        keys = [
+            peer_key(f"g{i % 2}/{i}/{start}".encode()) for i, start in enumerate(starts)
+        ]
+        owners[0].publish(keys[:5], list(range(1, 6)))
+        owners[1].publish(keys, list(range(1, 8)))
+        members = [(owners[0].endpoint, 7, 32)] * (peers - 1) + [
+            (owners[1].endpoint, 8, 32)
+        ]
+        replica = PlacementReplica(members)
+        stack.callback(replica.close)
+        wait_until(lambda: replica.try_query_any(keys) is not None)
+        selected = [peers - 1, 0]
+        matrix = replica.query(keys)[:, selected]
+        expected = [
+            next((start for start, hit in zip(starts, col) if not hit), -1)
+            for col in matrix.T
+        ]
+        assert expected == [-1, 16]
+        assert replica.first_misses(keys, starts, selected).tolist() == expected
+
+
+@pytest.mark.parametrize("skip", [False, True])
+@pytest.mark.parametrize(
+    "scheduler_resources", [{"mtp": True, "max_model_len": 40000}], indirect=True
+)
+def test_cold_or_bypassed_match_bounds_key_construction(
+    scheduler_resources, monkeypatch, skip
+):
+    from tests.v1.core.test_prefix_caching import make_request
+    from vllm import SamplingParams
+    from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1 import scheduler as policy
+    from vllm.utils.hashing import sha256
+    from vllm.v1.core.kv_cache_utils import make_block_hash_with_group_id
+
+    reader, _, (source,) = scheduler_resources
+    request = make_request(
+        "cold",
+        list(range(36865)),
+        reader.hash_size,
+        sha256,
+        sampling_params=SamplingParams(max_tokens=2, skip_reading_prefix_cache=skip),
+        num_hash_lookahead_tokens=reader.config.num_hash_lookahead_tokens,
+    )
+    assert request.skip_reading_external_kv == skip
+    assert reader._replica is not None
+    if skip:
+        limit, hashes = reader._lookup.find_longest_cache_hit(
+            request.block_hashes,
+            1024,
+            lambda *_: True,
+            num_request_tokens=request.num_tokens,
+        )
+        assert limit == 1024
+        keys = [
+            peer_key(make_block_hash_with_group_id(h, group))
+            for group, positions in enumerate(hashes)
+            for h in positions
+            if h is not None
+        ]
+        source.publish(keys, list(range(1, len(keys) + 1)))
+        wait_until(lambda: reader._replica.query(keys).all())
+    else:
+        wait_until(lambda: reader._replica.try_query_any([]) is not None)
+
+    hashed = []
+
+    def count(key):
+        hashed.append(key)
+        return peer_key(key)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("matching issued an acquire on a cold miss or explicit bypass")
+
+    monkeypatch.setattr(policy, "peer_key", count)
+    monkeypatch.setattr(NativeOwnerChannel, "_rpc", unexpected)
+    assert reader.match(request, 0) == (0, False)
+    assert len(hashed) == (0 if skip else policy.MATCH_CHUNK)
+
+
+@pytest.mark.parametrize("scheduler_resources", [{"flash": True}], indirect=True)
+def test_first_miss_walk_starts_at_the_end_of_the_local_prefix(
+    scheduler_resources, monkeypatch
+):
+    from tests.v1.core.test_prefix_caching import make_request
+    from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.scheduler import (
+        PeerScheduler,
+    )
+    from vllm.utils.hashing import sha256
+    from vllm.v1.core.kv_cache_utils import make_block_hash_with_group_id
+
+    reader, manager, (source,) = scheduler_resources
+    local_tokens = 128 * 192
+    request = make_request(
+        "mostly-local", list(range(local_tokens + 2 * 128 + 1)), 128, sha256
+    )
+    assert manager.allocate_slots(request, local_tokens) is not None
+    manager.free(request)
+    _, local_tokens_found, _ = manager.get_computed_blocks(request)
+    assert local_tokens_found == local_tokens
+    (group,) = reader._full_groups
+    keys = [
+        peer_key(make_block_hash_with_group_id(h, group))
+        for h in request.block_hashes[192:194]
+    ]
+    source.publish(keys, [1, 2])
+    wait_until(lambda: reader._replica.query(keys).all())
+
+    looked_up = []
+    checked_starts = []
+    local = PeerScheduler._local
+    first_misses = PlacementReplica.first_misses
+
+    def count_local(self, block_hash, group, tokens):
+        looked_up.append(block_hash)
+        return local(self, block_hash, group, tokens)
+
+    def count_bound(self, keys, starts, peers):
+        assert not looked_up
+        checked_starts.extend(starts.tolist())
+        return first_misses(self, keys, starts, peers)
+
+    monkeypatch.setattr(PeerScheduler, "_local", count_local)
+    monkeypatch.setattr(PlacementReplica, "first_misses", count_bound)
+    assert reader.match(request, local_tokens) == (256, False)
+    assert checked_starts == [local_tokens, local_tokens + 128]
+    assert source.refs == 2
+    reader.finished(request.request_id)
+
+
+@pytest.mark.parametrize("planning_delay", [0.0, 0.1])
+@pytest.mark.parametrize("authorized", [False, True])
+def test_match_shares_rpc_deadline_and_keeps_authorized_hits(
+    scheduler_resources, monkeypatch, clock, authorized, planning_delay
+):
+    from tests.v1.core.test_prefix_caching import make_request
+    from vllm.distributed.kv_transfer.kv_connector.lookup import ExternalKVCacheLookup
+    from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1 import scheduler as policy
+    from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.data import (
+        PeerHandshake,
+        PeerMemory,
+    )
+    from vllm.utils.hashing import sha256
+    from vllm.v1.core.kv_cache_manager import KVCacheManager
+    from vllm.v1.core.kv_cache_utils import make_block_hash_with_group_id
+
+    base, _, _ = scheduler_resources
+    monkeypatch.setattr(policy, "monotonic", clock)
+    auth = base.domain.credential
+    request = make_request("rpc-deadline", list(range(129)), 4, sha256)
+    with ExitStack() as stack:
+        sources = [
+            NativeOwner(f"budget/{uuid4().hex}", epoch, 128, credential=auth)
+            for epoch in (1, 2)
+        ]
+        for owner in sources:
+            stack.callback(owner.close)
+        reader = policy.PeerScheduler(base.config, base.cache, (0, 1))
+        stack.callback(reader.close)
+        manager = KVCacheManager(
+            base.cache,
+            max_model_len=256,
+            enable_caching=True,
+            scheduler_block_size=16,
+            hash_block_size=4,
+        )
+        reader.bind(manager)
+        members = [
+            PeerMemory(
+                0, f"reader/{uuid4().hex}", 37, "local", 0, "same", 32, ((), ()), {}
+            ),
+            *(
+                PeerMemory(
+                    rank,
+                    owner.endpoint,
+                    owner.epoch,
+                    host,
+                    rank,
+                    "same",
+                    128,
+                    ((), ()),
+                    {},
+                )
+                for rank, owner, host in zip((1, 2), sources, ("local", "remote"))
+            ),
+        ]
+        reader.handshake(PeerHandshake(members, credential=auth))
+        assert reader._replica is not None
+        for i, length in enumerate((32, 128)):
+            keys = [
+                peer_key(
+                    make_block_hash_with_group_id(
+                        request.block_hashes[end // 4 - 1], group
+                    )
+                )
+                for group, size in enumerate((16, 4))
+                for end in range(size, length + 1, size)
+            ]
+            sources[i].publish(keys, list(range(1, len(keys) + 1)))
+            wait_until(lambda i=i, keys=keys: reader._replica.query(keys)[:, i].all())
+        calls: list[tuple[str, int]] = []
+        rpc = NativeOwnerChannel._rpc
+        lookup = ExternalKVCacheLookup.find_longest_cache_hit
+
+        def plan(self, *args, **kwargs):
+            result = lookup(self, *args, **kwargs)
+            if not calls:
+                clock.advance(planning_delay)
+            return result
+
+        monkeypatch.setattr(ExternalKVCacheLookup, "find_longest_cache_hit", plan)
+
+        def delayed(channel, op, seq, keys, timeout_ms):
+            calls.append((channel.endpoint, timeout_ms))
+            n, result = rpc(channel, op, seq, keys, max(50, timeout_ms))
+            assert n == len(keys)
+            if channel.endpoint == sources[1].endpoint:
+                assert sources[1].refs > 0
+                clock.advance(0.030)
+                return (n if authorized or timeout_ms >= 30 else -1), result
+            clock.advance(0.030)
+            return n, result
+
+        monkeypatch.setattr(NativeOwnerChannel, "_rpc", delayed)
+        assert reader.match(request, 0) == ((128, True) if authorized else (32, False))
+        assert calls == [(sources[0].endpoint, 50), (sources[1].endpoint, 20)]
+        assert reader._control_blocked(1) is not authorized
+        loser = sources[0 if authorized else 1]
+        winner = sources[1 if authorized else 0]
+        wait_until(lambda: loser.refs == 0)
+        assert winner.refs == (40 if authorized else 10)
+        reader.finished(request.request_id)
+        reader.close()
+        assert winner.refs == 0
