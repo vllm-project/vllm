@@ -125,23 +125,23 @@ impl VideoIoKwargs {
             .unwrap_or(default_fps);
         let original_rate = model_policy.1.unwrap_or(default_fps);
         let loader_rate = self.fps.is_some() && matches!(sampling, FrameSampling::UpTo { .. });
-        if loader_rate || (sampling, rate, cap) != (model_policy.0, original_rate, None) {
-            if let Some(uuid) = uuid {
-                *uuid = hash_video_with_config(
-                    uuid.as_bytes(),
-                    &VideoFetchConfig {
-                        sample_fps: rate,
-                        max_long_side_pixel: cap,
-                        sampling,
-                        loader_fps: if loader_rate {
-                            self.fps.map(SampleFps::get)
-                        } else {
-                            None
-                        },
-                        ..VideoFetchConfig::default()
+        if (loader_rate || (sampling, rate, cap) != (model_policy.0, original_rate, None))
+            && let Some(uuid) = uuid
+        {
+            *uuid = hash_video_with_config(
+                uuid.as_bytes(),
+                &VideoFetchConfig {
+                    sample_fps: rate,
+                    max_long_side_pixel: cap,
+                    sampling,
+                    loader_fps: if loader_rate {
+                        self.fps.map(SampleFps::get)
+                    } else {
+                        None
                     },
-                );
-            }
+                    ..VideoFetchConfig::default()
+                },
+            );
         }
         Ok(())
     }

@@ -172,7 +172,7 @@ mod tests {
         .unwrap();
         let processor = MuseSparkAudioProcessor::from_config(&feature_extractor);
         let output = processor.preprocess_decoded_clips(vec![decoded(160, 16000)]).unwrap();
-        assert_eq!(output.encoder_input.len(), 80);
+        assert_eq!(output.encoder_input.shape().iter().product::<usize>(), 80);
         assert_eq!(output.feature_token_counts, vec![1]);
     }
 

@@ -2477,7 +2477,7 @@ checksum = "11d3d7f243d5c5a8b9bb5d6dd2b1602c0cb0b9db1621bafc7ed66e35ff9fe092"
 [[package]]
 name = "llm-multimodal"
 version = "1.16.0"
-source = "git+https://github.com/krishung5/smg?rev=1d89edbf9f55934bcfb0e1e956b60556189c867d#1d89edbf9f55934bcfb0e1e956b60556189c867d"
+source = "git+https://github.com/krishung5/smg?rev=8564fc532161a03e228a3b4f34c5f88233b60c25#8564fc532161a03e228a3b4f34c5f88233b60c25"
 dependencies = [
  "anyhow",
  "base64 0.23.1",

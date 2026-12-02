@@ -355,7 +355,10 @@ impl VisionPreProcessor for Step3VLProcessor {
                 .with_extra("num_patches", ModelSpecificValue::int_1d(num_patches))
                 .with_extra(
                     "patch_newline_mask",
-                    ModelSpecificValue::uint_1d(newline_mask),
+                    ModelSpecificValue::UintTensor {
+                        shape: vec![newline_mask.len()],
+                        data: newline_mask,
+                    },
                 ),
         )
     }

@@ -66,7 +66,7 @@ indicatif = "0.18.4"
 itertools = "0.14.0"
 json5 = "1.3.8"
 libc = "0.2.177"
-llm-multimodal = { git = "https://github.com/krishung5/smg", rev = "1d89edbf9f55934bcfb0e1e956b60556189c867d", default-features = false }
+llm-multimodal = { git = "https://github.com/krishung5/smg", rev = "8564fc532161a03e228a3b4f34c5f88233b60c25", default-features = false }
 memchr = "2.8"
 memmap2 = "0.9"
 mimalloc = "0.1.52"
