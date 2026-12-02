@@ -22,7 +22,7 @@ use crate::lora::LoraModelResolution;
 use crate::routes::openai::utils::types::VllmXargs;
 use crate::utils::{ResolvedRequestContext, resolve_session_id};
 
-pub(super) fn prepare_messages_request(
+pub(in crate::routes) fn prepare_messages_request(
     body: MessagesRequest,
     model: &LoraModelResolution,
     mut request_context: ResolvedRequestContext,

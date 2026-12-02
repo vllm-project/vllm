@@ -11,6 +11,7 @@ use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{DefaultBodyLimit, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
+use serde::Deserialize;
 use serde_json::Value;
 use vllm_chat::ChatRequest;
 use vllm_engine_core_client::protocol::request::ReasoningParserKwargs;
@@ -19,6 +20,7 @@ use vllm_text::TextRequest;
 use crate::DEFAULT_REQUEST_BODY_LIMIT_BYTES;
 use crate::error::{ApiError, chat_request_error, text_request_error};
 use crate::render::{RenderContext, RenderState};
+use crate::routes::anthropic::{MessagesRequest, prepare_messages_request};
 use crate::routes::health::HealthGenerateParams;
 use crate::routes::inference::generate::{
     GenerateRequest, GenerateSamplingParams, MmPayload, MultiModalFeatures,
@@ -45,6 +47,7 @@ pub(crate) fn build_router(state: Arc<RenderState>) -> Router {
             "/v1/completions/render",
             post(render_completion::<RenderState>),
         )
+        .route("/v1/messages/render", post(render_messages::<RenderState>))
         .with_state(state)
         .layer(DefaultBodyLimit::max(DEFAULT_REQUEST_BODY_LIMIT_BYTES))
 }
@@ -216,10 +219,7 @@ pub(crate) async fn render_chat<S: RenderContext>(
     let stream = body.stream;
     let stream_options = body.stream_options.clone();
     let return_token_ids = body.return_token_ids;
-    let mm_payload = body.mm_payload.unwrap_or(match body.return_mm_kwargs {
-        Some(false) => MmPayload::None,
-        _ => MmPayload::Tensors,
-    });
+    let mm_payload = resolve_mm_payload(body.mm_payload, body.return_mm_kwargs);
     let LoweredChatRender {
         chat_request,
         model,
@@ -241,6 +241,72 @@ pub(crate) async fn render_chat<S: RenderContext>(
         stream_options,
         return_token_ids,
         mm_payload,
+    )?))
+}
+
+/// Which multimodal payload render returns: `mm_payload`, else the deprecated
+/// `return_mm_kwargs` alias (`false` is `none`).
+fn resolve_mm_payload(mm_payload: Option<MmPayload>, return_mm_kwargs: Option<bool>) -> MmPayload {
+    mm_payload.unwrap_or(match return_mm_kwargs {
+        Some(false) => MmPayload::None,
+        _ => MmPayload::Tensors,
+    })
+}
+
+/// A Messages request plus the render options Python's Messages request also
+/// carries.
+#[derive(Deserialize)]
+pub(crate) struct MessagesRenderRequest {
+    #[serde(flatten)]
+    request: MessagesRequest,
+    mm_payload: Option<MmPayload>,
+    return_mm_kwargs: Option<bool>,
+}
+
+/// `/v1/messages/render` on both the render-only server and, with
+/// `--enable-scale-out`, the engine-backed server. The body is lowered by the
+/// `/v1/messages` route's own conversion, so the tokens are the ones that route
+/// prefills. Like Python, which renders the chat request that conversion
+/// produces, the request id has the chat prefix and a streamed request asks for
+/// usage.
+pub(crate) async fn render_messages<S: RenderContext>(
+    State(state): State<Arc<S>>,
+    headers: HeaderMap,
+    body: Result<Json<MessagesRenderRequest>, JsonRejection>,
+) -> Result<Json<GenerateRequest>, ApiError> {
+    let Json(MessagesRenderRequest {
+        request,
+        mm_payload,
+        return_mm_kwargs,
+    }) = body?;
+    let model = request.model().to_string();
+    let lora_resolution = state.resolve_model(Some(&model)).await;
+    let request_context = resolve_request_context(&headers, "chatcmpl-", None)?;
+    let chat_request = prepare_messages_request(request, &lora_resolution, request_context)?;
+    validate_max_output_tokens(
+        "max_tokens",
+        chat_request.sampling_params.max_tokens,
+        state.text_processor().max_model_len(),
+    )?;
+    let stream = chat_request.intermediate;
+    let text_request = state
+        .chat_processor()
+        .prepare_for_render(chat_request, NonZeroU32::MIN, state.text_processor())
+        .await
+        .map_err(|error| chat_request_error("failed to prepare render Messages request", error))?
+        .text_request;
+    Ok(Json(lower_render_request(
+        state.as_ref(),
+        text_request,
+        model,
+        None,
+        stream,
+        stream.then_some(StreamOptions {
+            include_usage: Some(true),
+            continuous_usage_stats: Some(true),
+        }),
+        None,
+        resolve_mm_payload(mm_payload, return_mm_kwargs),
     )?))
 }
 
