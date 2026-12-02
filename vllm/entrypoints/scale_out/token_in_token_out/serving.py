@@ -82,7 +82,7 @@ from vllm.utils.serial_utils import numpy2base64
 
 from .logprobs_render import (
     render_json_with_fragments,
-    render_packed_top_k,
+    render_npy_logprobs,
     render_tokens_logprobs,
 )
 from .mm_features import (
@@ -478,8 +478,8 @@ class ServingTokens(GenerateBaseServing):
         if (
             not request.stream
             and request.output_mode == "tokens"
-            and sampling_params.logprobs is not None
-            and sampling_params.logprobs >= 0
+            and sampling_params.num_logprobs is not None
+            and sampling_params.num_logprobs >= 0
             and sampling_params.prompt_logprobs is None
         ):
             # Keep sample logprobs as rows without decoded tokens, to render
@@ -717,6 +717,8 @@ class ServingTokens(GenerateBaseServing):
         text_mode = request.output_mode == "text" or derender_mode
         tokenizer = self._logprobs_tokenizer(request, text_mode)
         num_logprobs, top_limit = self._logprob_settings(sampling_params, derender_mode)
+        if npy := request.logprobs_format == "npy":
+            num_logprobs = sampling_params.num_logprobs
 
         try:
             async for res in result_generator:
@@ -748,8 +750,8 @@ class ServingTokens(GenerateBaseServing):
                         tokenizer=tokenizer,
                         top_limit=top_limit,
                     )
-                elif request.packed_top_k_logprobs:
-                    fragments[len(tokens_choices)] = render_packed_top_k(
+                elif npy:
+                    fragments[len(tokens_choices)] = render_npy_logprobs(
                         out_logprobs, len(token_ids), num_logprobs
                     )
                     logprobs = None

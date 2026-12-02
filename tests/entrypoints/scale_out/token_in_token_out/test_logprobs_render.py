@@ -31,7 +31,7 @@ from vllm.entrypoints.scale_out.token_in_token_out.protocol import (
     GenerateResponseBase,
     GenerateTokensChoice,
     GenerateTokensResponse,
-    PackedTopK,
+    NpyLogprobs,
     RenderedGenerateResponse,
 )
 from vllm.entrypoints.serve.engine.protocol import UsageInfo
@@ -92,14 +92,14 @@ def _final(outputs, finish_reason="length"):
     )
 
 
-def _body(serving, k, outputs, finish_reason="length", **request_fields):
+def _body(serving, k, outputs, finish_reason="length", sampling=None, **fields):
     """The response body as the router sends it, and whether it was
     rendered from the rows."""
     request = GenerateRequest(
         token_ids=[1, 2, 3],
-        sampling_params=SamplingParams(max_tokens=10, logprobs=k),
+        sampling_params=SamplingParams(max_tokens=10, **(sampling or {"logprobs": k})),
         model=MODEL_NAME,
-        **request_fields,
+        **fields,
     )
 
     async def results():
@@ -266,6 +266,7 @@ def test_aborted_choice_without_tokens():
     "stream,output_mode,logprobs,prompt_logprobs,expected",
     [
         (False, "tokens", 3, None, True),
+        (False, "tokens", [7, 9], None, True),  # logprob_token_ids only
         (False, "tokens", 0, None, True),
         (False, "tokens", 3, 2, False),
         (True, "tokens", 3, None, False),
@@ -298,7 +299,13 @@ async def test_flat_storage_selection(
     request = GenerateRequest(
         token_ids=[1, 2, 3],
         sampling_params=SamplingParams(
-            max_tokens=1, logprobs=logprobs, prompt_logprobs=prompt_logprobs
+            max_tokens=1,
+            prompt_logprobs=prompt_logprobs,
+            **(
+                {"logprob_token_ids": logprobs}
+                if isinstance(logprobs, list)
+                else {"logprobs": logprobs}
+            ),
         ),
         model=MODEL_NAME,
         stream=stream,
@@ -394,21 +401,29 @@ async def test_large_renders_run_one_at_a_time(monkeypatch):
     ]
 
 
+@pytest.mark.parametrize("by_ids", [False, True])
 @pytest.mark.parametrize("k", [1, 5])
 @pytest.mark.parametrize("n", [0, 1, 300])
-def test_packed_top_k_bytes_equal_the_pydantic_dump(k, n):
-    """`{content: null, top_k}` with the raw slots 1..k, byte-identical to
-    JSONResponse of the same values."""
+def test_npy_logprobs_bytes_equal_the_pydantic_dump(k, n, by_ids):
+    """`{content: null, npy}` with the raw slots 1..k, byte-identical to
+    JSONResponse of the same values; with `logprob_token_ids` the columns are
+    the caller's ids in request order."""
     serving = _build_serving_tokens(_mock_engine())
     ids, lps, ranks = _rows(max(n, 1), k + 1, seed=n + k)
     ids, lps, ranks = ids[:n], lps[:n], ranks[:n]
+    requested = list(range(900 + k, 900, -1))  # not ascending
+    if by_ids:
+        ids[:, 1:] = requested
     if n:
         lps[n // 2 :: 7, 1] = np.nan
     stored = _stored(k, (ids, lps, ranks), flat=True) if n else FlatLogprobs()
     tokens = ids[:, 0].tolist()
-    body, rendered = _body(serving, k, [(tokens, stored)], packed_top_k_logprobs=True)
+    sampling = {"logprob_token_ids": requested} if by_ids else None
+    body, rendered = _body(
+        serving, k, [(tokens, stored)], sampling=sampling, logprobs_format="npy"
+    )
 
-    top_k = PackedTopK(
+    npy = NpyLogprobs(
         token_ids=numpy2base64(ids[:, 1:].astype("<i4")),
         logprobs=numpy2base64(lps[:, 1:].astype("<f4")),
     )
@@ -422,19 +437,19 @@ def test_packed_top_k_bytes_equal_the_pydantic_dump(k, n):
                 index=0,
                 finish_reason="length",
                 token_ids=tokens,
-                logprobs=GenerateLogProbs(top_k=top_k),
+                logprobs=GenerateLogProbs(npy=npy),
             )
         ],
     )
     assert rendered and body == JSONResponse(content=expected.model_dump()).body
-    packed = json.loads(body)["choices"][0]["logprobs"]["top_k"]
+    packed = json.loads(body)["choices"][0]["logprobs"]["npy"]
     for key, array, dtype in [("token_ids", ids, "<i4"), ("logprobs", lps, "<f4")]:
         decoded = np.load(io.BytesIO(pybase64.b64decode(packed[key])))
         assert decoded.dtype == dtype and decoded.shape == (n, k)
         np.testing.assert_array_equal(decoded, array[:, 1:])
 
 
-def test_packed_top_k_rows_of_other_width_fail():
+def test_npy_logprobs_rows_of_other_width_fail():
     """Rows that do not fit `N x (k + 1)` fail the request (500)."""
     serving = _build_serving_tokens(_mock_engine())
     rows = _rows(4, 3)
@@ -443,31 +458,27 @@ def test_packed_top_k_rows_of_other_width_fail():
             serving,
             1,
             [(rows[0][:, 0].tolist(), _stored(3, rows, flat=True))],
-            packed_top_k_logprobs=True,
+            logprobs_format="npy",
         )
 
 
 @pytest.mark.parametrize(
     "fields,message",
     [
-        ({"stream": True}, "stream"),
-        ({"output_mode": "text"}, "output_mode"),
+        ({"stream": True}, "not supported with stream=true"),
+        ({"output_mode": "text"}, "requires output_mode='tokens'"),
         ({"sampling_params": {"max_tokens": 1}}, "got None"),
         ({"sampling_params": {"logprobs": 0}}, "got 0"),
         ({"sampling_params": {"logprobs": -1}}, "got -1"),
-        ({"sampling_params": {"logprobs": 2, "prompt_logprobs": 1}}, "prompt"),
-        (
-            {"sampling_params": {"logprobs": 2, "logprob_token_ids": [7, 9]}},
-            "logprob_token_ids",
-        ),
+        ({"sampling_params": {"logprobs": 2, "prompt_logprobs": 1}}, "prompt_logprobs"),
     ],
 )
-def test_packed_top_k_logprobs_invalid_requests(fields, message):
+def test_npy_logprobs_invalid_requests(fields, message):
     body = {
         "token_ids": [1],
         "sampling_params": {"max_tokens": 1, "logprobs": 2},
-        "packed_top_k_logprobs": True,
+        "logprobs_format": "npy",
         **fields,
     }
-    with pytest.raises(ValidationError, match=message):
+    with pytest.raises(ValidationError, match=rf"logprobs_format='npy' .*{message}"):
         GenerateRequest.model_validate(body)
