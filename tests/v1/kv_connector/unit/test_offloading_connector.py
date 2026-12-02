@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import socket
 import threading
 import time
 
@@ -422,15 +423,19 @@ def test_self_describing_offload_events_preserve_cache_salt(monkeypatch):
 
         _poll_until(capture_roots, timeout_s=10, what="both CPU root stores")
         assert len({event.block_hashes[0] for event in roots}) == 2
-        gpu_extra_keys = {
-            block_hash: event.extra_keys[idx]
-            for event in stored
-            if event.medium == "GPU"
-            for idx, block_hash in enumerate(event.block_hashes)
-        }
+        gpu_extra_keys: dict[bytes | int, tuple[object, ...] | None] = {}
+        for event in stored:
+            if event.medium == "GPU":
+                assert event.extra_keys is not None
+                gpu_extra_keys.update(
+                    zip(event.block_hashes, event.extra_keys, strict=True)
+                )
+        root_extra_keys: set[tuple[object, ...] | None] = set()
         for event in roots:
+            assert event.extra_keys is not None
             assert event.extra_keys == [gpu_extra_keys[h] for h in event.block_hashes]
-        assert {event.extra_keys[0] for event in roots} == {
+            root_extra_keys.add(event.extra_keys[0])
+        assert root_extra_keys == {
             ("session-a",),
             ("session-b",),
         }

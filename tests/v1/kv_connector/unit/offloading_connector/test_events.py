@@ -1880,7 +1880,7 @@ def test_lookahead_events_match_gpu(partial, mamba, source):
         )
     del req
     [cpu_event] = tracker.take_events([raw_event])
-    expected = {}
+    expected: dict[bytes | int, tuple[tuple[object, ...] | None, list[int]]] = {}
     for event in pool.take_events():
         assert isinstance(event, BlockStored)
         assert event.extra_keys is not None and event.lookahead_token_ids is not None
