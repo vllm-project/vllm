@@ -331,19 +331,16 @@ def test_experts_load_their_shard_with_gate_up_rows_interleaved(monkeypatch, nam
             assert torch.equal(w2[local], down)
 
 
-def _quantize_activations(x: torch.Tensor, a_dtype, group: int) -> torch.Tensor:
-    """Dynamic symmetric per-token (or per-group) fake quantization."""
-    x = x.float()
-    shape = x.shape
-    if group:
-        x = x.reshape(*shape[:-1], -1, group)
-    if a_dtype == torch.int8:
-        scale = x.abs().amax(-1, keepdim=True) / 127
-        q = (x / scale).round().clamp(-128, 127)
-    else:
-        scale = x.abs().amax(-1, keepdim=True) / 448
-        q = (x / scale).to(torch.float8_e4m3fn).float()
-    return (q * scale).reshape(shape)
+def _quantize_activations(x: torch.Tensor, config) -> torch.Tensor:
+    """Humming's dynamic fake quantization of `x` for `config`. It multiplies
+    by the reciprocal scale, so e4m3 ties may round unlike `x / scale`."""
+    from humming.forward import may_quant_input
+
+    q, scale = may_quant_input(config, x.contiguous())
+    scale = scale.float()
+    if config.input_scale_group_size:
+        scale = scale.repeat_interleave(config.input_scale_group_size, -1)
+    return q.float() * scale
 
 
 requires_humming = pytest.mark.skipif(
@@ -361,10 +358,16 @@ requires_humming = pytest.mark.skipif(
 @requires_humming
 @pytest.mark.parametrize("name", list(SCHEMES))
 @pytest.mark.parametrize("tokens", [5, 33])
-def test_ct_moe_layer_matches_reference(dist_init, name: str, tokens: int):
+def test_ct_moe_layer_matches_reference(monkeypatch, dist_init, name: str, tokens: int):
     """Full layer (TP=1) vs. a per-token loop over the dequantized experts,
-    with activations quantized as the executed Humming config does."""
+    with activations quantized as the executed Humming config does.
+
+    The gate/up GEMM is checked on its own. The rest of the reference starts
+    from the layer's bf16 gate/up output: with 8-bit activations, a one-ulp
+    difference there changes the requantized down-projection input enough to
+    exceed the end-to-end tolerance (e4m3 steps are 1/16 of the value)."""
     from vllm.models.inkling2.nvidia.moe import Inkling2MoE
+    from vllm.models.inkling2.nvidia.ops import moe_sm90
     from vllm.models.inkling2.nvidia.ops.linear import linear_k_groups
 
     cfg = MOE_CONFIG
@@ -379,12 +382,24 @@ def test_ct_moe_layer_matches_reference(dist_init, name: str, tokens: int):
     assert moe.experts.humming is not None
 
     # Humming may run FP8 activations as bf16 where it has no FP8 MMA.
-    _, acts = SCHEMES[name][1:]
-    config = moe.experts.humming.configs["w13"]
-    a_dtype = None
-    if acts is not None and config.a_dtype.num_bits == 8:
-        a_dtype = torch.int8 if acts["type"] == "int" else torch.float8_e4m3fn
-    group = (acts["group_size"] or 0) if acts is not None else 0
+    configs = moe.experts.humming.configs
+
+    # The layer's slots and gate/up rows (row t * topk + slot).
+    seen: dict[str, torch.Tensor] = {}
+    call, gemm = moe_sm90.HummingExperts.__call__, moe_sm90.HummingExperts._gemm
+
+    def record_call(self, x, ids, *args, **kwargs):
+        seen["ids"] = ids.clone()
+        return call(self, x, ids, *args, **kwargs)
+
+    def record_gemm(self, proj, *args, **kwargs):
+        out = gemm(self, proj, *args, **kwargs)
+        if proj == "w13":
+            seen["gate_up"] = out.clone()
+        return out
+
+    monkeypatch.setattr(moe_sm90.HummingExperts, "__call__", record_call)
+    monkeypatch.setattr(moe_sm90.HummingExperts, "_gemm", record_gemm)
 
     x = torch.randn(tokens, 512, device="cuda").bfloat16()
     out = moe(x)
@@ -394,17 +409,30 @@ def test_ct_moe_layer_matches_reference(dist_init, name: str, tokens: int):
     gammas = torch.nn.functional.logsigmoid(logits.gather(1, ids))
     gammas = gammas.softmax(-1) * cfg.route_scale
 
-    def linear(a: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
-        if a_dtype is not None:
-            a = _quantize_activations(a, a_dtype, group)
+    def linear(a: torch.Tensor, w: torch.Tensor, proj: str) -> torch.Tensor:
+        if configs[proj].a_dtype.num_bits == 8:
+            a = _quantize_activations(a, configs[proj])
         return (a.double() @ w.double().T).bfloat16().double()
+
+    layer_ids = seen["ids"].long()
+    assert torch.equal(layer_ids.sort(-1).values, ids.sort(-1).values)
+    # Gate (even) and up (odd) rows of the layer's interleaved w13.
+    layer_gate_up = seen["gate_up"].view(tokens, 8, -1).double()
+    layer_gate_up = torch.cat([layer_gate_up[..., 0::2], layer_gate_up[..., 1::2]], -1)
 
     ref = torch.zeros(x.shape, dtype=torch.float64, device="cuda")
     inter = cfg.intermediate_size
     for t in range(tokens):
         for slot in range(8):
             e = ids[t, slot].item()
-            gate_up = linear(x[t : t + 1], w13[e])
+            ref_gate_up = linear(x[t : t + 1], w13[e], "w13")
+            layer_slot = (layer_ids[t] == e).nonzero().item()
+            gate_up = layer_gate_up[t, layer_slot : layer_slot + 1]
+            # The GEMM vs. the dequantized weights: within a few bf16 ulps.
+            gate_up_scale = ref_gate_up.abs().max().item()
+            torch.testing.assert_close(
+                gate_up, ref_gate_up, atol=1e-2 * gate_up_scale, rtol=2e-2
+            )
             gate, up = gate_up[:, :inter], gate_up[:, inter:]
             act = (
                 cfg.mlp_gate_softcap
@@ -414,7 +442,7 @@ def test_ct_moe_layer_matches_reference(dist_init, name: str, tokens: int):
                 * torch.tanh(up / cfg.mlp_up_softcap)
                 * gammas[t, slot]
             )
-            ref[t] += linear(act.bfloat16(), w2[e])[0]
+            ref[t] += linear(act.bfloat16(), w2[e], "w2")[0]
     ref = ref.bfloat16()
     scale = ref.abs().max().item()
     assert scale > 0.1
