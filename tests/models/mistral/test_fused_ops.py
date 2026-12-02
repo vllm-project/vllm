@@ -241,11 +241,10 @@ def test_indexer_q(rope, num_tokens: int, use_rope: bool):
     ).abs()
     assert code_diff.max() <= 1
     assert code_diff.count_nonzero() <= max(1, q.numel() // 100_000)
-    if use_rope and current_platform.is_xpu():
-        # A one-ulp fp32-RoPE difference can flip a head's power-of-two scale.
-        torch.testing.assert_close(w, w_ref)
-    else:
-        torch.testing.assert_close(w, w_ref, atol=0, rtol=0)
+    # A head whose UE8M0 scale differed by 2x would shift all its codes by 8,
+    # so the scales match and the weights (weights * scale, both computing
+    # the same fp32 products) are exact.
+    torch.testing.assert_close(w, w_ref, atol=0, rtol=0)
 
 
 @pytest.mark.skipif(not current_platform.is_xpu(), reason="XPU-only fallback")

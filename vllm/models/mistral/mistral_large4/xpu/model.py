@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-# XPU copy of vllm/models/mistral/mistral_large4/nvidia/model.py (2cbf899168).
+# XPU copy of vllm/models/mistral/mistral_large4/nvidia/model.py (e842a19029).
 """Mistral Large 4: MLA + DSA sparse attention, MoE, NoPE layers, KV sharing.
 
 The text model is hosted by `PixtralForConditionalGeneration` for the

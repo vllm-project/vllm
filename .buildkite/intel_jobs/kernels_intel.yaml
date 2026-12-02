@@ -121,6 +121,7 @@ steps:
     - vllm/_custom_ops.py
     - vllm/envs.py
     - tests/models/mistral/test_fused_ops.py
+    - tests/models/mistral/ml4_checkpoint_utils.py
     - tests/v1/e2e/spec_decode/utils.py
     - tests/models/mistral/xpu/
   commands:

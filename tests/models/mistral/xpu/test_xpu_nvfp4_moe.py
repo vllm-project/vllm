@@ -15,7 +15,10 @@ if not current_platform.is_xpu():
     pytest.skip("XPU-only kernels", allow_module_level=True)
 
 from vllm.config import VllmConfig, set_current_vllm_config  # noqa: E402
-from vllm.model_executor.layers.fused_moe import RoutedExperts  # noqa: E402
+from vllm.model_executor.layers.fused_moe import (  # noqa: E402
+    RoutedExperts,
+    UnquantizedFusedMoEMethod,
+)
 from vllm.model_executor.layers.fused_moe.activation import (  # noqa: E402
     MoEActivation,
 )
@@ -24,6 +27,9 @@ from vllm.model_executor.layers.fused_moe.config import (  # noqa: E402
     FusedMoEParallelConfig,
     RoutingMethodType,
     nvfp4_moe_quant_config,
+)
+from vllm.model_executor.layers.fused_moe.expert_map_manager import (  # noqa: E402
+    ExpertMapManager,
 )
 from vllm.model_executor.layers.fused_moe.moe_align_block_size import (  # noqa: E402
     moe_align_block_size,
@@ -158,11 +164,11 @@ def test_descriptor_loads_match_pointer_loads_bitwise(n, k, a_div, tokens):
     assert torch.equal(td.nan_to_num(), ptr.nan_to_num())
 
 
-def _moe_config(experts, inter, moe_backend="auto") -> FusedMoEConfig:
+def _moe_config(experts, inter, moe_backend="auto", hidden=HIDDEN) -> FusedMoEConfig:
     return FusedMoEConfig(
         num_experts=experts,
         experts_per_token=TOPK,
-        hidden_dim=HIDDEN,
+        hidden_dim=hidden,
         intermediate_size=inter,
         num_local_experts=experts,
         num_logical_experts=experts,
@@ -175,11 +181,34 @@ def _moe_config(experts, inter, moe_backend="auto") -> FusedMoEConfig:
     )
 
 
-def test_mixed_precision_nvfp4_experts_get_the_xpu_method():
-    """Through the ML4 name mapping, the NVFP4 experts of a ModelOpt
-    `MIXED_PRECISION` config (checkpoint names, as in the ML4 params.json)
-    get `MistralXpuModelOptNvFp4FusedMoE` with the emulation weight handling and
-    `MistralXpuNvfp4Experts`; experts the config does not list do not."""
+def _routed_experts(quant, prefix, moe_backend="auto") -> RoutedExperts:
+    """The routed experts `prefix` of `quant`, built by their constructor (it
+    resolves the quant method and creates its weights), at small sizes: the
+    method choice does not depend on them."""
+    config = _moe_config(EXPERTS, 256, moe_backend, hidden=256)
+    expert_map_manager = ExpertMapManager(
+        max_num_batched_tokens=16,
+        top_k=TOPK,
+        global_num_experts=EXPERTS,
+        num_redundant_experts=0,
+        num_expert_group=None,
+        moe_parallel_config=config.moe_parallel_config,
+        placement_strategy="linear",
+        enable_eplb=False,
+    )
+    return RoutedExperts(
+        prefix,
+        torch.bfloat16,
+        config,
+        quant,
+        expert_map_manager=expert_map_manager,
+    )
+
+
+def _ml4_quant() -> ModelOptMixedPrecisionConfig:
+    """A ModelOpt `MIXED_PRECISION` config with the checkpoint names of the
+    ML4 params.json, mapped as the ML4 model maps them: the NVFP4 experts of
+    layer 1 become `model.layers.1.mlp.experts`."""
     from vllm.models.mistral.mistral_large4.xpu.model import _map_quant_config_layers
 
     quant = ModelOptMixedPrecisionConfig.from_config(
@@ -194,44 +223,14 @@ def test_mixed_precision_nvfp4_experts_get_the_xpu_method():
             },
         }
     )
+    assert isinstance(quant, ModelOptMixedPrecisionConfig)
     _map_quant_config_layers(quant, "")
-    wrapped = nvfp4.mistral_nvfp4_quant_config(quant)
-    assert type(wrapped) is nvfp4.MistralXpuModelOptMixedPrecisionConfig
-    assert type(quant) is ModelOptMixedPrecisionConfig
-    assert nvfp4.mistral_nvfp4_quant_config(None) is None
-
-    layer = object.__new__(RoutedExperts)
-    torch.nn.Module.__init__(layer)
-    layer.moe_config = _moe_config(EXPERTS, EXPERT_HIDDEN)
-    with set_current_vllm_config(VllmConfig()):
-        method = wrapped.get_quant_method(layer, "model.layers.1.mlp.experts")
-        assert isinstance(method, nvfp4.MistralXpuModelOptNvFp4FusedMoE)
-        # RoutedExperts.weight_loader keys the ModelOpt scale loading on it.
-        assert "ModelOpt" in type(method).__name__
-        assert method.quant_config is quant.nvfp4_config
-        assert method.nvfp4_backend == NvFp4MoeBackend.EMULATION
-        assert method.experts_cls is nvfp4.MistralXpuNvfp4Experts
-        assert method.moe.moe_backend == "auto"
-        assert wrapped.get_quant_method(layer, "model.layers.2.mlp.experts") is None
-        # Outside the ML4 package, the shared config has no automatic NVFP4
-        # MoE backend on XPU: it raises, naming the opt-in.
-        with pytest.raises(NotImplementedError, match="--moe-backend emulation"):
-            quant.get_quant_method(layer, "model.layers.1.mlp.experts")
-        layer.moe_config = _moe_config(EXPERTS, EXPERT_HIDDEN, "emulation")
-        method = quant.get_quant_method(layer, "model.layers.1.mlp.experts")
-        assert type(method) is ModelOptNvFp4FusedMoE
-        # An explicit --moe-backend is respected in the ML4 package too: the
-        # shared method with the chosen backend, not the ML4 experts.
-        method = wrapped.get_quant_method(layer, "model.layers.1.mlp.experts")
-        assert type(method) is ModelOptNvFp4FusedMoE
-        assert method.nvfp4_backend == NvFp4MoeBackend.EMULATION
+    return quant
 
 
-def test_mixed_precision_fp8_and_nvfp4_experts_have_no_xpu_moe_backend():
-    """A ModelOpt `MIXED_PRECISION` checkpoint with FP8 and NVFP4 routed
-    experts: `auto` rejects the NVFP4 experts, and `--moe-backend emulation`
-    (one backend for every MoE layer) builds them but rejects the FP8
-    experts, so the guard's message says such checkpoints are unsupported."""
+def _fp8_and_nvfp4_quant() -> ModelOptMixedPrecisionConfig:
+    """A generic ModelOpt `MIXED_PRECISION` config with NVFP4 (layer 1), FP8
+    (layer 2) and block-FP8 (layer 3) routed experts."""
     quant = ModelOptMixedPrecisionConfig.from_config(
         {
             "quant_algo": "MIXED_PRECISION",
@@ -246,18 +245,88 @@ def test_mixed_precision_fp8_and_nvfp4_experts_have_no_xpu_moe_backend():
             },
         }
     )
-    layer = object.__new__(RoutedExperts)
-    torch.nn.Module.__init__(layer)
-    with set_current_vllm_config(VllmConfig()):
-        layer.moe_config = _moe_config(EXPERTS, EXPERT_HIDDEN)
-        with pytest.raises(NotImplementedError, match="not supported on XPU yet"):
-            quant.get_quant_method(layer, "model.layers.1.mlp.experts")
-        layer.moe_config = _moe_config(EXPERTS, EXPERT_HIDDEN, "emulation")
-        method = quant.get_quant_method(layer, "model.layers.1.mlp.experts")
-        assert type(method) is ModelOptNvFp4FusedMoE
-        for fp8_experts in ("model.layers.2.mlp.experts", "model.layers.3.mlp.experts"):
-            with pytest.raises(ValueError, match="not supported for FP8 MoE"):
-                quant.get_quant_method(layer, fp8_experts)
+    assert isinstance(quant, ModelOptMixedPrecisionConfig)
+    return quant
+
+
+NVFP4_EXPERTS = "model.layers.1.mlp.experts"
+
+
+def test_quant_config_wrapper_retypes_only_modelopt_mixed_precision():
+    """`mistral_nvfp4_quant_config` gives a `MistralXpuModelOptMixedPrecisionConfig`
+    copy of a ModelOpt mixed-precision config, leaves the original as it is,
+    and passes `None` through."""
+    quant = _ml4_quant()
+    wrapped = nvfp4.mistral_nvfp4_quant_config(quant)
+    assert type(wrapped) is nvfp4.MistralXpuModelOptMixedPrecisionConfig
+    assert type(quant) is ModelOptMixedPrecisionConfig
+    assert nvfp4.mistral_nvfp4_quant_config(None) is None
+
+
+@pytest.mark.usefixtures("default_vllm_config")
+def test_auto_backend_gives_ml4_nvfp4_experts_the_xpu_method():
+    """Under `--moe-backend auto`, the mapped ML4 NVFP4 experts get
+    `MistralXpuModelOptNvFp4FusedMoE`: the NVFP4 sub-config, the emulation
+    weight handling and `MistralXpuNvfp4Experts`, with the layer's own
+    (`auto`) MoE config."""
+    quant = _ml4_quant()
+    layer = _routed_experts(nvfp4.mistral_nvfp4_quant_config(quant), NVFP4_EXPERTS)
+    method = layer.quant_method
+    assert isinstance(method, nvfp4.MistralXpuModelOptNvFp4FusedMoE)
+    # RoutedExperts.weight_loader keys the ModelOpt scale loading on it.
+    assert "ModelOpt" in type(method).__name__
+    assert method.quant_config is quant.nvfp4_config
+    assert method.nvfp4_backend == NvFp4MoeBackend.EMULATION
+    assert method.experts_cls is nvfp4.MistralXpuNvfp4Experts
+    assert method.moe.moe_backend == "auto"
+
+
+@pytest.mark.usefixtures("default_vllm_config")
+def test_ml4_experts_not_in_the_config_stay_unquantized():
+    quant = nvfp4.mistral_nvfp4_quant_config(_ml4_quant())
+    layer = _routed_experts(quant, "model.layers.2.mlp.experts")
+    assert type(layer.quant_method) is UnquantizedFusedMoEMethod
+
+
+@pytest.mark.usefixtures("default_vllm_config")
+def test_explicit_moe_backend_overrides_the_ml4_method():
+    """An explicit `--moe-backend` is respected in the ML4 package too: the
+    shared method with the chosen backend, not the ML4 experts."""
+    quant = nvfp4.mistral_nvfp4_quant_config(_ml4_quant())
+    method = _routed_experts(quant, NVFP4_EXPERTS, "emulation").quant_method
+    assert type(method) is ModelOptNvFp4FusedMoE
+    assert method.nvfp4_backend == NvFp4MoeBackend.EMULATION
+
+
+@pytest.mark.parametrize("make_quant", [_ml4_quant, _fp8_and_nvfp4_quant])
+@pytest.mark.usefixtures("default_vllm_config")
+def test_shared_config_has_no_auto_nvfp4_moe_backend_on_xpu(make_quant):
+    """Outside the ML4 package, `auto` rejects NVFP4 experts on XPU, naming the
+    opt-in and that checkpoints with FP8 experts too are unsupported."""
+    with pytest.raises(
+        NotImplementedError,
+        match="--moe-backend emulation.*not supported on XPU yet",
+    ):
+        _routed_experts(make_quant(), NVFP4_EXPERTS)
+
+
+@pytest.mark.parametrize("make_quant", [_ml4_quant, _fp8_and_nvfp4_quant])
+@pytest.mark.usefixtures("default_vllm_config")
+def test_shared_config_builds_nvfp4_experts_under_emulation(make_quant):
+    method = _routed_experts(make_quant(), NVFP4_EXPERTS, "emulation").quant_method
+    assert type(method) is ModelOptNvFp4FusedMoE
+
+
+@pytest.mark.parametrize(
+    "prefix", ["model.layers.2.mlp.experts", "model.layers.3.mlp.experts"]
+)
+@pytest.mark.usefixtures("default_vllm_config")
+def test_fp8_experts_reject_the_emulation_backend(prefix):
+    """`--moe-backend` applies to every MoE layer and FP8 MoE has no
+    `emulation`, so a checkpoint with FP8 and NVFP4 experts has no working
+    backend on XPU."""
+    with pytest.raises(ValueError, match="not supported for FP8 MoE"):
+        _routed_experts(_fp8_and_nvfp4_quant(), prefix, "emulation")
 
 
 @pytest.mark.parametrize("tokens", [1, 3, 200])
