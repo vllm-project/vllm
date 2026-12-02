@@ -35,7 +35,6 @@ from vllm.model_executor.layers.fused_moe.utils import (
 )
 from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import (
     _e2m1_inline,
-    nvfp4_per_token_quant_dequant,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
@@ -471,20 +470,6 @@ class Nvfp4QuantizationEmulationTritonExperts(TritonExperts):
             kNvfp4DynamicToken,
         )
 
-    def _quantize_activation(
-        self, x: torch.Tensor, global_scale: torch.Tensor | None
-    ) -> torch.Tensor:
-        if self.per_token_activation:
-            return nvfp4_per_token_quant_dequant(x)
-        x_qdq, _ = moe_kernel_quantize_input(
-            A=x,
-            A_scale=global_scale,
-            quant_dtype="nvfp4",
-            per_act_token_quant=False,
-            quantization_emulation=True,
-        )
-        return x_qdq
-
     def _get_gemm_configs(
         self,
         w1: torch.Tensor,
@@ -590,8 +575,12 @@ class Nvfp4QuantizationEmulationTritonExperts(TritonExperts):
             expert_map,
         )
 
-        hidden_states_qdq = self._quantize_activation(
-            hidden_states, self.quant_config.a1_gscale
+        hidden_states_qdq, _ = moe_kernel_quantize_input(
+            A=hidden_states,
+            A_scale=self.quant_config.a1_gscale,
+            quant_dtype=self.quant_dtype,
+            per_act_token_quant=self.per_token_activation,
+            quantization_emulation=self.quantization_emulation,
         )
 
         # w13: fused weight dequant + GEMM.
@@ -617,8 +606,12 @@ class Nvfp4QuantizationEmulationTritonExperts(TritonExperts):
         )
 
         # FC2 gets a fresh scale per (token, expert) row in per-token mode.
-        intermediate_cache2_qdq = self._quantize_activation(
-            intermediate_cache2, self.quant_config.a2_gscale
+        intermediate_cache2_qdq, _ = moe_kernel_quantize_input(
+            A=intermediate_cache2,
+            A_scale=self.quant_config.a2_gscale,
+            quant_dtype=self.quant_dtype,
+            per_act_token_quant=self.per_token_activation,
+            quantization_emulation=self.quantization_emulation,
         )
 
         # w2: fused weight dequant + GEMM.
