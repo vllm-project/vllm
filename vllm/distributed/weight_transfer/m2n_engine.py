@@ -5,14 +5,13 @@
 The trainer and the inference workers share one NCCL communicator: trainer ranks
 occupy `[0, T)`, workers `[T, T + N)`. Each parameter is moved with a single
 `nccl.m2n.reshard`, which redistributes it from the trainer's layout (FSDP / EP
-/ arbitrary DTensor sharding) to the inference layout — so the trainer sends its
-local shards and never all-gathers a full tensor, which is what the broadcast
-NCCL backend forces it to do.
+/ arbitrary DTensor sharding) to the inference layout. The transport uses local
+shards without requiring a trainer-side gather; a WeightSource may still gather
+internally.
 
-When an incoming checkpoint parameter maps directly to a live vLLM parameter,
-M2N reshards into that worker's local model storage. Parameters whose names or
-layouts cannot be resolved receive a full tensor and fall back to
-`load_weights`, preserving the existing backend's loading behavior.
+The shared load plan supplies receiver boxes and live destinations. Each name
+receives directly, stages a box for local copies/casts, or receives a full
+tensor through `load_weights`. Layouts are agreed once during initialization.
 
 Both meshes participate in every reshard, in the same order, so this backend has
 the same concurrency shape as the broadcast NCCL backend: the worker must be
@@ -22,6 +21,7 @@ trainer is the trainer engine's job.
 
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
+from math import prod
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
@@ -33,7 +33,6 @@ from vllm.distributed.weight_transfer.base import (
     WeightTransferUpdateInfo,
 )
 from vllm.distributed.weight_transfer.m2n_common import (
-    DESTINATION_SHARD_AXIS,
     M2N_WIRE_SCHEMA_VERSION,
     MESH_NDIMS,
     M2NLayout,
@@ -41,6 +40,8 @@ from vllm.distributed.weight_transfer.m2n_common import (
     M2NParamMeta,
     M2NWireParam,
     Placements,
+    agree_destination_placements,
+    candidate_placements,
     check_complete_plan_agreement,
     check_data_plane_agreement,
     check_runtime_ready_agreement,
@@ -50,7 +51,6 @@ from vllm.distributed.weight_transfer.m2n_common import (
     expected_local_shape,
     import_m2n,
     prepare_m2n_local_runtime,
-    publish_destination_placements,
     resolve_layout,
     source_plan_digest,
     to_mesh,
@@ -59,7 +59,8 @@ from vllm.distributed.weight_transfer.m2n_common import (
 )
 from vllm.distributed.weight_transfer.m2n_layout import (
     M2NDestination,
-    resolve_parameter_destinations,
+    accepted_placements,
+    plan_destination,
 )
 from vllm.distributed.weight_transfer.nccl_common import (
     NCCLWeightTransferInitInfo,
@@ -70,6 +71,7 @@ from vllm.logger import init_logger
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.model_executor.model_loader.reload import LoadPlan
 
 logger = init_logger(__name__)
 
@@ -102,8 +104,7 @@ class M2NWeightTransferInitInfo(WeightTransferInitInfo):
     world_size: int
     """Trainer ranks + all inference workers."""
     dst_mesh_dims: list[int]
-    """The inference mesh, starting at `rank_offset`. Declared rather than
-    derived so both sides describe the destination identically."""
+    """The session-wide inference mesh, starting at `rank_offset`."""
     source_digest: str
     """SHA-256 of the ordered, versioned source parameter plan."""
     params: list[dict[str, Any]]
@@ -212,10 +213,8 @@ class M2NWeightTransferEngine(
 ):
     """Inference-side engine: receives each parameter with one reshard.
 
-    Resolvable parameters are resharded from the trainer layout directly into
-    each worker's live local model storage. Unresolvable parameters receive a
-    full tensor and use `load_weights`. In both cases, the trainer sends its
-    local shards without materializing a full tensor.
+    The shared load plan determines direct writes, staged copies and loader
+    fallbacks. Every update uses the shared direct-reload lifecycle.
     """
 
     init_info_cls = M2NWeightTransferInitInfo
@@ -239,7 +238,9 @@ class M2NWeightTransferEngine(
         self._dst_mesh: M2NMesh | None = None
         self._parameter_destinations: list[M2NDestination] = []
         self._index: dict[str, int] = {}
-        self._uses_load_weights = False
+        self._plan: LoadPlan | None = None
+        self._staging: torch.Tensor | None = None
+        self._staging_bytes = 0
 
     def init_transfer_engine(self, init_info: M2NWeightTransferInitInfo) -> None:
         """Agree on source and local readiness before constructing NCCL."""
@@ -274,12 +275,56 @@ class M2NWeightTransferEngine(
             local_error=source_error,
         )
 
+        self._dst_mesh = M2NMesh(
+            cast(tuple[int, int], tuple(init_info.dst_mesh_dims)), init_info.rank_offset
+        )
         destination_error: str | None = None
+        masks = None
         try:
-            self._prepare_destination_plan(init_info)
+            masks = self._prepare_destination_plan(
+                metadata_group.rank - init_info.rank_offset
+            )
         except Exception as exc:
             destination_error = f"{type(exc).__name__}: {exc}"
-            self._parameter_destinations = []
+        placements = agree_destination_placements(
+            metadata_group,
+            self._metas,
+            self._dst_mesh,
+            masks,
+            destination_error,
+        )
+        complete_plan_error: str | None = None
+        try:
+            assert self._plan is not None
+            worker = metadata_group.rank - init_info.rank_offset
+            self._parameter_destinations = [
+                plan_destination(
+                    placement,
+                    self._plan.get_dest(meta.name),
+                    meta,
+                    self._dst_mesh,
+                    worker,
+                )
+                for meta, placement in zip(self._metas, placements)
+            ]
+            self._staging_bytes = max(
+                (
+                    prod(stop - start for start, stop in dst.box) * meta.dtype.itemsize
+                    for meta, dst in zip(self._metas, self._parameter_destinations)
+                    if dst.kind == "staged"
+                ),
+                default=0,
+            )
+            validate_transfer_plan(self._metas, self._dst_mesh, placements)
+        except Exception as exc:
+            complete_plan_error = f"{type(exc).__name__}: {exc}"
+        check_complete_plan_agreement(
+            metadata_group,
+            init_info.source_digest,
+            self._dst_mesh,
+            placements,
+            complete_plan_error,
+        )
 
         unique_id_bytes: bytes | None = None
         data_plane_error: str | None = None
@@ -296,58 +341,19 @@ class M2NWeightTransferEngine(
         handle = None
         group = None
         try:
-            runtime_error = destination_error
+            runtime_error: str | None = None
             nccl = None
             device = None
-            if runtime_error is None:
-                try:
-                    nccl, device, handle = prepare_m2n_local_runtime(
-                        self._m2n, init_info.max_cta
-                    )
-                except Exception as exc:
-                    runtime_error = f"{type(exc).__name__}: {exc}"
+            try:
+                nccl, device, handle = prepare_m2n_local_runtime(
+                    self._m2n, init_info.max_cta
+                )
+            except Exception as exc:
+                runtime_error = f"{type(exc).__name__}: {exc}"
             check_runtime_ready_agreement(metadata_group, runtime_error)
             assert nccl is not None and device is not None and handle is not None
             group = create_m2n_communicator(nccl, metadata_group, unique_id_bytes)
 
-            # Keep the merged destination-placement publication unchanged: source
-            # agreement is independent of worker-side destination selection.
-            mine = [
-                destination.placements for destination in self._parameter_destinations
-            ]
-            agreed = publish_destination_placements(
-                group,
-                self.device,
-                torch.cuda.current_stream(),
-                init_info.rank_offset,
-                mine,
-                len(self._metas),
-            )
-            complete_plan_error: str | None = None
-            try:
-                if agreed != mine:
-                    mismatched = next(
-                        meta.name
-                        for meta, ours, theirs in zip(self._metas, mine, agreed)
-                        if ours != theirs
-                    )
-                    raise RuntimeError(
-                        "inference workers resolved different nccl_m2n "
-                        f"destinations (first mismatch: '{mismatched}'); all "
-                        "workers must run the same model and parallel config"
-                    )
-                assert self._dst_mesh is not None
-                validate_transfer_plan(self._metas, self._dst_mesh, agreed)
-            except Exception as exc:
-                complete_plan_error = f"{type(exc).__name__}: {exc}"
-            assert self._dst_mesh is not None
-            check_complete_plan_agreement(
-                metadata_group,
-                init_info.source_digest,
-                self._dst_mesh,
-                agreed,
-                complete_plan_error,
-            )
         except BaseException:
             if group is not None:
                 try:
@@ -396,73 +402,50 @@ class M2NWeightTransferEngine(
             expected_local_shape(meta)
             self._metas.append(meta)
 
-    def _prepare_destination_plan(self, init_info: M2NWeightTransferInitInfo) -> None:
-        """Resolve the merged-#51520 in-place/full-fallback destination plan."""
-        # The inference topology, as declared by the trainer. This is the mesh
-        # a sharded destination is placed over; a replicated one is described
-        # by the alternate descriptor `resolve_layout` derives from it, which
-        # covers the same ranks but is not this mesh.
-        self._dst_mesh = M2NMesh(
-            cast(tuple[int, int], tuple(init_info.dst_mesh_dims)),
-            init_info.rank_offset,
+    def _prepare_destination_plan(self, worker: int) -> list[int]:
+        """Bake in checkpoint layout and advertise this worker's capabilities."""
+        from vllm.model_executor.model_loader.reload import (
+            check_plannable,
+            plan_loads,
+            start_reload,
         )
-        parallel_config = self.parallel_config
-        shard_axis_size = self._dst_mesh.dims[DESTINATION_SHARD_AXIS]
-        quantization = getattr(self.model_config, "quantization", None)
-        # A quantized weight loader may dequantize / transpose / requantize, and
-        # under PP a rank's local shape is not the checkpoint shape split over
-        # the shard axis. Both break shape-derived resolution, so take the
-        # fallback.
-        allow_direct = (
-            quantization is None and parallel_config.pipeline_parallel_size == 1
-        )
-        # Match every incoming checkpoint parameter to its rank-local target.
-        # Resolvable parameters can be resharded directly into live model
-        # storage; the rest receive a full tensor for `load_weights`.
-        self._parameter_destinations = resolve_parameter_destinations(
-            self.model,
-            [m.name for m in self._metas],
-            [m.dtype for m in self._metas],
-            [m.shape for m in self._metas],
-            num_workers=self._dst_mesh.size,
-            shard_axis_size=shard_axis_size,
-            allow_direct=allow_direct,
-        )
-        validate_transfer_plan(
-            self._metas,
-            self._dst_mesh,
-            [destination.placements for destination in self._parameter_destinations],
-        )
-        # Update requests carry names only, so cache their plan indices. Track
-        # whether any fallback entry requires the `load_weights` lifecycle.
+
+        if self.parallel_config.pipeline_parallel_size != 1:
+            raise ValueError("nccl_m2n load plans require pipeline_parallel_size=1")
+        check_plannable(self.model)
+        # Init leaves weights pending; the first complete update must precede serving.
+        start_reload(self.model)
+        self._plan = plan_loads(self.model, self._metas)
         self._index = {meta.name: i for i, meta in enumerate(self._metas)}
-        self._uses_load_weights = any(
-            not destination.direct for destination in self._parameter_destinations
-        )
+        assert self._dst_mesh is not None
+        return [
+            accepted_placements(
+                self._plan.get_dest(meta.name),
+                meta,
+                self._dst_mesh,
+                candidate_placements(meta, self._dst_mesh),
+                worker,
+            )
+            for meta in self._metas
+        ]
 
     def start_weight_update(self) -> None:
-        """Begin reloading, but only if some parameter needs it.
-
-        Directly-resharded parameters are written in place and never go through
-        `load_weights`, so a plan with no fallback entries has nothing to
-        reload.
-        """
-        if not self._uses_load_weights:
-            return
+        """Reset checkpoint views and completeness for every full update."""
         from vllm.model_executor.model_loader.reload import start_reload
 
         start_reload(self.model)
 
     def finish_weight_update(self) -> None:
-        """Finish reloading when the plan uses fallback entries."""
-        if not self._uses_load_weights:
-            return
+        """Finalize all planned writes, including an all-direct update."""
         from vllm.model_executor.model_loader.reload import finish_reload
 
-        finish_reload(self.model, self.model_config, self.device)
+        try:
+            finish_reload(self.model, self.model_config, self.device)
+        finally:
+            self._staging = None
 
     def receive_weights(self, update_info: M2NWeightTransferUpdateInfo) -> None:
-        """Receive each requested parameter using its initialization-time plan."""
+        """Stream the agreed destinations, yielding only fallbacks to the loader."""
         if self._handle is None or self.model_update_group is None:
             raise RuntimeError(
                 "nccl_m2n weight transfer not initialized. "
@@ -487,19 +470,29 @@ class M2NWeightTransferEngine(
 
         stream = torch.cuda.current_stream()
 
-        # Reshard lazily so one `load_weights` invocation sees the complete
-        # fallback sequence without staging every full tensor at once. Direct
-        # destinations still execute in request order as the iterator advances.
+        plan = self._plan
+        assert plan is not None
+        if self._staging_bytes and self._staging is None:
+            self._staging = torch.empty(
+                self._staging_bytes, dtype=torch.uint8, device=self.device
+            )
+
+        # The loader drives transfers lazily and keeps its invocation-local state.
         def reshard_requested_weights() -> Iterator[tuple[str, torch.Tensor]]:
             for name, index in requested:
                 meta = self._metas[index]
                 destination = self._parameter_destinations[index]
                 buffer = destination.tensor
-                if buffer is None:
+                if destination.kind == "staged":
+                    assert self._staging is not None
+                    shape = tuple(stop - start for start, stop in destination.box)
+                    nbytes = prod(shape) * meta.dtype.itemsize
+                    buffer = self._staging[:nbytes].view(meta.dtype).view(shape)
+                elif destination.kind == "fallback":
                     buffer = torch.empty(
                         meta.shape, dtype=meta.dtype, device=self.device
                     )
-
+                assert buffer is not None
                 self._reshard(
                     self.model_update_group,
                     stream,
@@ -507,23 +500,29 @@ class M2NWeightTransferEngine(
                     destination.placements,
                     buffer,
                 )
-
-                if destination.tensor is None:
-                    # `load_weights` reads on the host stream, so the transfer
-                    # has to have landed before it runs.
+                for slices, tensor in destination.copies:
+                    tensor.copy_(buffer[slices].reshape(tensor.shape))
+                if destination.kind == "fallback":
                     stream.synchronize()
                     yield name, buffer
                 else:
-                    mark_loaded(self.model, name)  # for the completeness check
+                    for write in plan.entries[name].writes or ():
+                        target = (
+                            f"{write.module}.{write.tensor}"
+                            if write.module
+                            else write.tensor
+                        )
+                        mark_loaded(self.model, target)
 
         has_fallback = any(
-            self._parameter_destinations[index].tensor is None for _, index in requested
+            self._parameter_destinations[index].kind == "fallback"
+            for _, index in requested
         )
         received_weights = reshard_requested_weights()
         if has_fallback:
             # Some model loaders keep invocation-local state to combine
             # related checkpoint tensors, so preserve one iterable scope.
-            self.model.load_weights(received_weights)
+            cast(Any, self.model).load_weights(received_weights)
         else:
             # The iterator performs the reshards. With nothing to yield to
             # `load_weights`, exhaust it here to execute direct transfers.
@@ -572,7 +571,9 @@ class M2NWeightTransferEngine(
         self._dst_mesh = None
         self._parameter_destinations = []
         self._index = {}
-        self._uses_load_weights = False
+        self._plan = None
+        staging, self._staging = self._staging, None
+        self._staging_bytes = 0
 
         first_error: BaseException | None = None
 
@@ -592,5 +593,7 @@ class M2NWeightTransferEngine(
             attempt(handle.destroy, "failed to destroy nccl_m2n handle")
         if group is not None:
             attempt(group.abort, "failed to abort nccl_m2n communicator")
+        # Retain receive storage through synchronization and transport cleanup.
+        del staging
         if first_error is not None:
             raise first_error

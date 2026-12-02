@@ -7,11 +7,11 @@ validation, and the vLLM-owned source contract. The transfer itself needs the
 M2N runtime and multiple GPUs, so it is exercised separately.
 """
 
-import logging
 from contextlib import contextmanager
-from functools import cached_property, wraps
-from types import MethodType, SimpleNamespace
-from typing import Any
+from functools import cached_property
+from math import prod
+from types import SimpleNamespace
+from typing import Any, cast
 from unittest.mock import Mock, call
 
 import pybase64 as base64
@@ -19,6 +19,8 @@ import pytest
 import ray
 import torch
 
+from vllm.config import VllmConfig
+from vllm.config.parallel import ParallelConfig
 from vllm.config.weight_transfer import WeightTransferConfig
 from vllm.distributed.weight_transfer import (
     ModuleSource,
@@ -37,6 +39,8 @@ from vllm.distributed.weight_transfer.m2n_common import (
     M2NMesh,
     M2NParamMeta,
     M2NWireParam,
+    agree_destination_placements,
+    candidate_placements,
     check_complete_plan_agreement,
     check_data_plane_agreement,
     check_plan_limits,
@@ -47,6 +51,7 @@ from vllm.distributed.weight_transfer.m2n_common import (
     m2n_param_meta,
     resolve_layout,
     source_plan_digest,
+    validate_transfer_plan,
 )
 from vllm.distributed.weight_transfer.m2n_engine import (
     M2NWeightTransferEngine,
@@ -55,7 +60,8 @@ from vllm.distributed.weight_transfer.m2n_engine import (
 )
 from vllm.distributed.weight_transfer.m2n_layout import (
     M2NDestination,
-    resolve_parameter_destinations,
+    accepted_placements,
+    plan_destination,
 )
 from vllm.distributed.weight_transfer.m2n_trainer import (
     M2NTrainerInitInfo,
@@ -64,11 +70,12 @@ from vllm.distributed.weight_transfer.m2n_trainer import (
 from vllm.distributed.weight_transfer.nccl_common import (
     stateless_init_metadata_group,
 )
-from vllm.model_executor.layers.linear import (
-    ColumnParallelLinear,
-    RowParallelLinear,
+from vllm.model_executor.model_loader.reload import lifecycle
+from vllm.model_executor.model_loader.reload.direct import (
+    record_checkpoint_layout,
+    track_loaded_params,
 )
-from vllm.model_executor.model_loader.weight_utils import default_weight_loader
+from vllm.model_executor.model_loader.reload.plan import Entry, LoadPlan
 from vllm.platforms import current_platform
 from vllm.utils.network_utils import get_open_port
 
@@ -91,6 +98,7 @@ def test_shutdown_releases_resources_once(monkeypatch, engine_type, group_attrib
 
     if engine_type is M2NWeightTransferEngine:
         engine._parameter_destinations = [Mock()]
+        engine._staging = None
     else:
         engine._dst_placements = [REPLICATED]
         engine._metadata_group = Mock()
@@ -126,6 +134,7 @@ def test_shutdown_attempts_all_cleanup_after_failure(
     handle = Mock()
     group = Mock()
     engine._handle = handle
+    engine._staging = None
     setattr(engine, group_attribute, group)
     if engine_type is M2NTrainerWeightTransferEngine:
         engine._metadata_group = Mock()
@@ -481,7 +490,13 @@ class TestWireTypes:
     @pytest.fixture
     def worker_init_env(self, monkeypatch):
         metadata_group = Mock(rank=1, world_size=3)
-        metadata_group.all_gather_obj.side_effect = lambda envelope: [envelope] * 3
+
+        def gather(envelope):
+            if envelope["phase"] == "destination":
+                return [dict(envelope, masks=None), envelope, envelope]
+            return [envelope] * 3
+
+        metadata_group.all_gather_obj.side_effect = gather
         init_metadata = Mock(return_value=metadata_group)
         monkeypatch.setattr(
             "vllm.distributed.weight_transfer.m2n_engine.worker_init_metadata_group",
@@ -501,21 +516,14 @@ class TestWireTypes:
             "vllm.distributed.weight_transfer.m2n_engine.create_m2n_communicator",
             make_communicator,
         )
-        publish = Mock(return_value=[])
-        monkeypatch.setattr(
-            "vllm.distributed.weight_transfer.m2n_engine."
-            "publish_destination_placements",
-            publish,
-        )
-        vllm_config = SimpleNamespace(
-            parallel_config=Mock(pipeline_parallel_size=1),
-            model_config=SimpleNamespace(quantization=None),
-        )
+        vllm_config = VllmConfig(parallel_config=ParallelConfig(tensor_parallel_size=2))
+        model = _ReceiveModel()
+        _record_model(model, [("w", torch.zeros(4))])
         engine = M2NWeightTransferEngine(
             WeightTransferConfig(backend="nccl_m2n"),
             vllm_config,
-            torch.device("cuda:0"),
-            torch.nn.Module(),
+            torch.device("cpu"),
+            model,
         )
         return SimpleNamespace(
             engine=engine,
@@ -524,7 +532,6 @@ class TestWireTypes:
             handle=handle,
             communicator=communicator,
             make_communicator=make_communicator,
-            publish=publish,
         )
 
     def test_trainer_disagreement_is_rejected_before_nccl4py(self, worker_init_env):
@@ -565,16 +572,19 @@ class TestWireTypes:
     def test_partial_worker_initialization_releases_transport_resources(
         self, worker_init_env
     ):
-        worker_init_env.publish.side_effect = RuntimeError("late init failure")
+        def gather(envelope):
+            if envelope["phase"] == "runtime_ready":
+                return [dict(envelope, error="late init failure"), envelope, envelope]
+            if envelope["phase"] == "destination":
+                return [dict(envelope, masks=None), envelope, envelope]
+            return [envelope] * 3
 
+        worker_init_env.metadata_group.all_gather_obj.side_effect = gather
         with pytest.raises(RuntimeError, match="late init failure"):
             worker_init_env.engine.init_transfer_engine(self._init_info(params=[]))
 
-        worker_init_env.communicator.abort.assert_called_once_with()
-        worker_init_env.communicator.destroy.assert_not_called()
+        worker_init_env.make_communicator.assert_not_called()
         worker_init_env.handle.destroy.assert_called_once_with()
-        assert worker_init_env.engine.model_update_group is None
-        assert worker_init_env.engine._handle is None
 
     def test_destination_mesh_must_cover_the_workers(self):
         """The trainer declares the inference mesh, so one that does not cover
@@ -595,120 +605,44 @@ class TestWireTypes:
         with pytest.raises(ValueError, match=r"parameter 'w'.*dtype"):
             engine._prepare_source_plan((param,), num_trainer_ranks=1)
 
-    def _init_32_to_4_plan(self, monkeypatch, destination):
-        monkeypatch.setattr(
-            "vllm.distributed.weight_transfer.m2n_engine."
-            "resolve_parameter_destinations",
-            lambda *args, **kwargs: [destination],
-        )
-
-        engine = object.__new__(M2NWeightTransferEngine)
-        engine.parallel_config = Mock(pipeline_parallel_size=1)
-        engine.model_config = Mock(quantization=None)
-        engine.model = torch.nn.Module()
-        param = self._param(
-            shape=(32, 8),
-            src_mesh_dims=(1, 32),
-            src_placements=(REPLICATE, 0),
-        )
-        engine._prepare_source_plan((param,), num_trainer_ranks=32)
-        engine._prepare_destination_plan(
-            self._init_info(
-                rank_offset=32,
-                world_size=36,
-                dst_mesh_dims=[1, 4],
-                params=[param.to_dict()],
-            )
-        )
-
-    def test_sharded_destination_within_capacity_initializes(self, monkeypatch):
-        destination = M2NDestination("w", (REPLICATE, 0), torch.empty(8, 8))
-
-        self._init_32_to_4_plan(monkeypatch, destination)
-
-    def test_cross_sharded_destination_over_capacity_rejected_at_init(
-        self, monkeypatch
-    ):
-        destination = M2NDestination("w", (REPLICATE, 1), torch.empty(32, 2))
-
+    @pytest.mark.parametrize("placement", [(REPLICATE, 1), REPLICATED])
+    def test_destination_over_capacity_rejected_before_transfer(self, placement):
+        source = M2NLayout(M2NMesh((1, 32), 0), (REPLICATE, 0))
+        meta = M2NParamMeta("w", torch.float32, (32, 8), source)
         with pytest.raises(ValueError, match=r"parameter 'w'.*MAX_SOURCES=16"):
-            self._init_32_to_4_plan(monkeypatch, destination)
+            validate_transfer_plan([meta], M2NMesh((1, 4), 32), [placement])
 
-    def test_replicated_destination_over_capacity_rejected_at_init(self, monkeypatch):
-        destination = M2NDestination("w", REPLICATED, None)
+    def test_sharded_destination_within_capacity_initializes(self):
+        source = M2NLayout(M2NMesh((1, 32), 0), (REPLICATE, 0))
+        meta = M2NParamMeta("w", torch.float32, (32, 8), source)
+        validate_transfer_plan([meta], M2NMesh((1, 4), 32), [(REPLICATE, 0)])
 
-        with pytest.raises(ValueError, match=r"parameter 'w'.*MAX_SOURCES=16"):
-            self._init_32_to_4_plan(monkeypatch, destination)
-
-    def test_invalid_destination_placement_rejected_at_init(self, monkeypatch):
-        destination = M2NDestination("w", (REPLICATE, 2), torch.empty(8, 8))
-        monkeypatch.setattr(
-            "vllm.distributed.weight_transfer.m2n_engine."
-            "resolve_parameter_destinations",
-            lambda *args, **kwargs: [destination],
+    def test_invalid_destination_placement_rejected_at_init(self):
+        meta = M2NParamMeta(
+            "w",
+            torch.float32,
+            (32, 8),
+            M2NLayout(M2NMesh((1, 1), 0), REPLICATED),
         )
-        engine = object.__new__(M2NWeightTransferEngine)
-        engine.parallel_config = Mock(pipeline_parallel_size=1)
-        engine.model_config = Mock(quantization=None)
-        engine.model = torch.nn.Module()
-        param = self._param(shape=(32, 8))
-        engine._prepare_source_plan((param,), num_trainer_ranks=1)
+        with pytest.raises(ValueError, match="tensor dim 2"):
+            validate_transfer_plan([meta], M2NMesh((1, 4), 1), [(REPLICATE, 2)])
 
-        with pytest.raises(
-            ValueError, match=r"parameter 'w'.*destination layout.*tensor dim 2"
-        ):
-            engine._prepare_destination_plan(
-                self._init_info(
-                    rank_offset=1,
-                    world_size=5,
-                    dst_mesh_dims=[1, 4],
-                    params=[param.to_dict()],
-                )
+    def test_later_invalid_parameter_rejects_complete_plan(self):
+        metas = [
+            M2NParamMeta(
+                name,
+                torch.float32,
+                (32, 8),
+                M2NLayout(M2NMesh(dims, 0), (REPLICATE, 0)),
             )
-
-    def test_later_invalid_parameter_rejects_plan_before_any_reshard(self, monkeypatch):
-        destinations = [
-            M2NDestination("valid", (REPLICATE, 0), torch.empty(8, 8)),
-            M2NDestination("invalid", (REPLICATE, 1), torch.empty(32, 2)),
+            for name, dims in [("valid", (8, 4)), ("invalid", (1, 32))]
         ]
-        monkeypatch.setattr(
-            "vllm.distributed.weight_transfer.m2n_engine."
-            "resolve_parameter_destinations",
-            lambda *args, **kwargs: destinations,
-        )
-        engine = object.__new__(M2NWeightTransferEngine)
-        engine.parallel_config = Mock(pipeline_parallel_size=1)
-        engine.model_config = Mock(quantization=None)
-        engine.model = torch.nn.Module()
-        params = (
-            self._param(
-                name="valid",
-                shape=(32, 8),
-                src_mesh_dims=(8, 4),
-                src_placements=(REPLICATE, 0),
-            ),
-            self._param(
-                name="invalid",
-                shape=(32, 8),
-                src_mesh_dims=(1, 32),
-                src_placements=(REPLICATE, 0),
-            ),
-        )
-        engine._prepare_source_plan(params, num_trainer_ranks=32)
-        reshard = Mock()
-        monkeypatch.setattr(engine, "_reshard", reshard)
-
         with pytest.raises(ValueError, match=r"parameter 'invalid'.*MAX_SOURCES=16"):
-            engine._prepare_destination_plan(
-                self._init_info(
-                    rank_offset=32,
-                    world_size=36,
-                    dst_mesh_dims=[1, 4],
-                    params=[param.to_dict() for param in params],
-                )
+            validate_transfer_plan(
+                metas,
+                M2NMesh((1, 4), 32),
+                [(REPLICATE, 0), (REPLICATE, 1)],
             )
-
-        reshard.assert_not_called()
 
     def test_update_preflights_all_names_before_reshard(self, monkeypatch):
         engine = object.__new__(M2NWeightTransferEngine)
@@ -763,10 +697,16 @@ class TestWireTypes:
             for name in engine._index
         ]
         engine._parameter_destinations = [
-            M2NDestination("pair.weight", REPLICATED, None),
-            M2NDestination("direct", REPLICATED, direct),
-            M2NDestination("pair.scale", REPLICATED, None),
+            M2NDestination("fallback"),
+            M2NDestination("direct", tensor=direct),
+            M2NDestination("fallback"),
         ]
+        engine._plan = LoadPlan(
+            entries={"direct": Entry("direct", (1,), torch.float32, (), ())},
+            dests={},
+        )
+        engine._staging = None
+        engine._staging_bytes = 0
         reshard_order = []
 
         def reshard(comm, stream, meta, placements, buffer):
@@ -811,7 +751,8 @@ class TestWireTypes:
                 rank=0,
             )
 
-    def test_destination_mesh_defaults_to_flat(self):
+    @pytest.mark.parametrize("dims", [None, (1, 4)])
+    def test_destination_mesh_keeps_main_configuration(self, dims):
         """A replicated destination does not care how the mesh is factored, so
         callers that do not shard it need not supply one."""
         info = M2NTrainerInitInfo(
@@ -820,8 +761,9 @@ class TestWireTypes:
             world_size=6,
             num_trainer_ranks=2,
             rank=0,
+            dst_mesh_dims=dims,
         )
-        assert info.destination_mesh_dims == (4, 1)
+        assert info.destination_mesh_dims == ((4, 1) if dims is None else dims)
 
     def test_sender_is_trainer_rank_zero(self):
         """Trainer rank 0 drives the inference control plane."""
@@ -875,7 +817,13 @@ class TestTrainerSourceContract:
         self, monkeypatch
     ):
         metadata_group = Mock(rank=0, world_size=2)
-        metadata_group.all_gather_obj.side_effect = lambda envelope: [envelope] * 2
+
+        def gather(envelope):
+            if envelope["phase"] == "destination":
+                return [envelope, dict(envelope, masks=[])]
+            return [envelope] * 2
+
+        metadata_group.all_gather_obj.side_effect = gather
         monkeypatch.setattr(
             "vllm.distributed.weight_transfer.m2n_trainer."
             "stateless_init_metadata_group",
@@ -894,11 +842,6 @@ class TestTrainerSourceContract:
         monkeypatch.setattr(
             "vllm.distributed.weight_transfer.m2n_trainer.create_m2n_communicator",
             Mock(return_value=communicator),
-        )
-        monkeypatch.setattr(
-            "vllm.distributed.weight_transfer.m2n_trainer."
-            "publish_destination_placements",
-            Mock(return_value=[]),
         )
         source = _StaticSource([], [])
         client = Mock()
@@ -1112,6 +1055,7 @@ def _m2n_trainer_send(
     nccl_unique_id_b64: str | None = None,
     trainer_rank: int = 0,
     mixed_layout: bool = False,
+    default_mesh: bool = False,
 ) -> bool:
     """Send either the basic or mixed-layout manifest through the real engine."""
     device = _assigned_device()
@@ -1191,7 +1135,7 @@ def _m2n_trainer_send(
             nccl_unique_id_b64=nccl_unique_id_b64,
             world_size=world_size,
             num_trainer_ranks=num_trainer_ranks,
-            dst_mesh_dims=dst_mesh_dims,
+            dst_mesh_dims=None if default_mesh else dst_mesh_dims,
             rank=trainer_rank,
         ),
         client=NoopClient(),
@@ -1211,64 +1155,33 @@ def _m2n_worker_receive(
     worker_rank: int = 0,
     nccl_unique_id_b64: str | None = None,
     mixed_layout: bool = False,
+    default_mesh: bool = False,
 ) -> dict:
     """Receive either the basic or mixed-layout manifest through the engine."""
-    from unittest.mock import MagicMock
+    from vllm.config import ModelConfig, set_current_vllm_config
 
     device = _assigned_device()
-
-    from vllm.config.parallel import ParallelConfig
-    from vllm.config.weight_transfer import WeightTransferConfig
-    from vllm.distributed.weight_transfer.m2n_engine import (
-        M2NWeightTransferEngine,
-        M2NWeightTransferInitInfo,
-        M2NWeightTransferUpdateInfo,
-    )
-
-    class Recorder(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.received: list[tuple[str, torch.Tensor]] = []
-            self.received_by_name: dict[str, torch.Tensor] = {}
-            if not mixed_layout and world_size > 2:
-                self.weight = torch.nn.Parameter(
-                    torch.zeros(
-                        SHAPE[0] // (world_size - 1),
-                        SHAPE[1],
-                        dtype=torch.float32,
-                        device=device,
-                    )
-                )
-                self.weight.output_dim = 0
-                self.weight.weight_loader = MethodType(
-                    ColumnParallelLinear.weight_loader,
-                    Mock(tp_size=world_size - 1),
-                )
-
-        def load_weights(self, weights):
-            for name, tensor in weights:
-                if mixed_layout:
-                    self.received_by_name[name] = tensor.clone()
-                else:
-                    self.received.append((name, tensor.clone()))
-
     num_trainer_ranks = 2 if mixed_layout else 1
     num_workers = world_size - num_trainer_ranks
-    parallel_config = MagicMock(spec=ParallelConfig)
-    parallel_config.rank = worker_rank
-    parallel_config.world_size = num_workers
-    parallel_config.data_parallel_rank = 0
-    parallel_config.data_parallel_index = 0
-    parallel_config.tensor_parallel_size = num_workers
-    parallel_config.pipeline_parallel_size = 1
-    vllm_config = MagicMock()
-    vllm_config.parallel_config = parallel_config
-    vllm_config.model_config = MagicMock()
-    vllm_config.model_config.quantization = None
-
-    recorder = Recorder()
+    config = VllmConfig(
+        model_config=ModelConfig(model="facebook/opt-125m", dtype="float16"),
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=num_workers,
+            rank=worker_rank,
+        ),
+    )
+    recorder = _ReceiveModel(num_workers, worker_rank, mixed_layout, device)
+    initial = (
+        [
+            (name, torch.zeros(4, 4, device=device))
+            for name in ("row_sharded", "column_sharded")
+        ]
+        if mixed_layout
+        else [("weight", torch.zeros(SHAPE, device=device))]
+    )
+    _record_model(recorder, initial)
     engine = M2NWeightTransferEngine(
-        WeightTransferConfig(backend="nccl_m2n"), vllm_config, device, recorder
+        WeightTransferConfig(backend="nccl_m2n"), config, device, recorder
     )
     if mixed_layout:
         params = [
@@ -1280,29 +1193,30 @@ def _m2n_worker_receive(
     else:
         params = [M2NWireParam("weight", DTYPE, tuple(SHAPE), (1, 1), REPLICATED)]
         names = ["weight"]
-        dst_mesh_dims = [1, num_workers]
-    engine.init_transfer_engine(
-        M2NWeightTransferInitInfo(
-            schema_version=M2N_WIRE_SCHEMA_VERSION,
-            master_address=master_address,
-            master_port=master_port,
-            nccl_unique_id_b64=nccl_unique_id_b64,
-            rank_offset=num_trainer_ranks,
-            world_size=world_size,
-            dst_mesh_dims=dst_mesh_dims,
-            source_digest=source_plan_digest(params),
-            params=[param.to_dict() for param in params],
+        dst_mesh_dims = [num_workers, 1] if default_mesh else [1, num_workers]
+    with set_current_vllm_config(config):
+        engine.init_transfer_engine(
+            M2NWeightTransferInitInfo(
+                schema_version=M2N_WIRE_SCHEMA_VERSION,
+                master_address=master_address,
+                master_port=master_port,
+                nccl_unique_id_b64=nccl_unique_id_b64,
+                rank_offset=num_trainer_ranks,
+                world_size=world_size,
+                dst_mesh_dims=dst_mesh_dims,
+                source_digest=source_plan_digest(params),
+                params=[param.to_dict() for param in params],
+            )
         )
-    )
-    engine.start_weight_update()
-    engine.receive_weights(M2NWeightTransferUpdateInfo(names=names))
-    engine.finish_weight_update()
-    torch.accelerator.synchronize()
+        recorder.received.clear()
+        engine.start_weight_update()
+        engine.receive_weights(M2NWeightTransferUpdateInfo(names=names))
+        engine.finish_weight_update()
+        torch.accelerator.synchronize()
 
     if mixed_layout:
-        result = {
-            name: tensor.cpu().tolist()
-            for name, tensor in recorder.received_by_name.items()
+        result: dict[str, Any] = {
+            name: tensor.cpu().tolist() for name, tensor in recorder.named_parameters()
         }
         engine.shutdown()
         return result
@@ -1310,15 +1224,9 @@ def _m2n_worker_receive(
     full = torch.arange(
         SHAPE[0] * SHAPE[1], dtype=torch.float32, device=device
     ).reshape(SHAPE)
-    direct = num_workers > 1
-    name: str | None
-    got: torch.Tensor | None
-    if direct:
-        name, got = "weight", recorder.weight
-        expected = full.chunk(num_workers, dim=0)[worker_rank]
-    else:
-        name, got = recorder.received[0] if recorder.received else (None, None)
-        expected = full
+    direct = engine._parameter_destinations[0].direct
+    name, got = "weight", recorder.weight
+    expected = full.chunk(num_workers, dim=0)[worker_rank]
     result = {
         "count": len(recorder.received),
         "name": name,
@@ -1356,13 +1264,13 @@ def test_m2n_weight_transfer_between_processes(data_plane):
             bytes(nccl.get_unique_id().as_bytes)
         ).decode()
 
-    worker = _m2n_worker_receive.remote(
+    worker = cast(Any, _m2n_worker_receive).remote(
         master_address,
         master_port,
         world_size,
         nccl_unique_id_b64=nccl_unique_id_b64,
     )
-    trainer = _m2n_trainer_send.remote(
+    trainer = cast(Any, _m2n_trainer_send).remote(
         master_address,
         master_port,
         world_size,
@@ -1371,7 +1279,7 @@ def test_m2n_weight_transfer_between_processes(data_plane):
     trainer_ok, result = ray.get([trainer, worker], timeout=300)
 
     assert trainer_ok, "trainer engine did not complete"
-    assert result["count"] == 1, f"expected one parameter, got {result['count']}"
+    assert result["count"] == 0, "a planned direct write called load_weights"
     assert result["name"] == "weight"
     assert result["shape"] == SHAPE
     assert result["exact"], "resharded tensor does not match what the trainer sent"
@@ -1381,8 +1289,9 @@ def test_m2n_weight_transfer_between_processes(data_plane):
     torch.accelerator.device_count() < 3,
     reason="Need at least 3 GPUs: one trainer rank and two inference workers.",
 )
-def test_m2n_weight_transfer_to_tp2_shards():
-    """Two inference workers receive their own TP shard in live model storage."""
+@pytest.mark.parametrize("default_mesh", [False, True])
+def test_m2n_weight_transfer_to_tp2_shards(default_mesh):
+    """Declared TP and default flat meshes load the same rank-local weights."""
     pytest.importorskip("nccl.m2n", reason="nccl_m2n backend needs the m2n runtime")
     _init_ray()
 
@@ -1391,10 +1300,14 @@ def test_m2n_weight_transfer_to_tp2_shards():
     world_size = 3
 
     workers = [
-        _m2n_worker_receive.remote(master_address, master_port, world_size, rank)
+        cast(Any, _m2n_worker_receive).remote(
+            master_address, master_port, world_size, rank, default_mesh=default_mesh
+        )
         for rank in range(2)
     ]
-    trainer = _m2n_trainer_send.remote(master_address, master_port, world_size)
+    trainer = cast(Any, _m2n_trainer_send).remote(
+        master_address, master_port, world_size, default_mesh=default_mesh
+    )
     trainer_ok, *results = ray.get([trainer, *workers], timeout=300)
 
     assert trainer_ok, "trainer engine did not complete"
@@ -1402,7 +1315,7 @@ def test_m2n_weight_transfer_to_tp2_shards():
         assert result["count"] == 0, f"worker {rank} unexpectedly called load_weights"
         assert result["name"] == "weight"
         assert result["shape"] == [SHAPE[0] // 2, SHAPE[1]]
-        assert result["direct"]
+        assert result["direct"] is (not default_mesh)
         assert result["exact"], f"worker {rank} received the wrong shard"
 
 
@@ -1418,7 +1331,7 @@ def test_m2n_transfer_with_per_parameter_source_meshes():
     master_address = "127.0.0.1"
     master_port = get_open_port()
     trainers = [
-        _m2n_trainer_send.remote(
+        cast(Any, _m2n_trainer_send).remote(
             master_address,
             master_port,
             4,
@@ -1428,7 +1341,7 @@ def test_m2n_transfer_with_per_parameter_source_meshes():
         for rank in range(2)
     ]
     workers = [
-        _m2n_worker_receive.remote(
+        cast(Any, _m2n_worker_receive).remote(
             master_address,
             master_port,
             4,
@@ -1443,7 +1356,7 @@ def test_m2n_transfer_with_per_parameter_source_meshes():
     assert trainer_results == [True, True]
     expected_row = torch.arange(16, dtype=torch.float32).reshape(4, 4).tolist()
     expected_column = (
-        torch.arange(16, dtype=torch.float32).reshape(4, 4) + 100
+        torch.arange(16, dtype=torch.float32).reshape(4, 4) + 101
     ).tolist()
     for result in worker_results:
         assert result == {
@@ -1452,244 +1365,544 @@ def test_m2n_transfer_with_per_parameter_source_meshes():
         }
 
 
-class _Model(torch.nn.Module):
-    """Stand-in for a TP=2 shard of a tiny model.
+@pytest.fixture(autouse=True)
+def _direct_reload_mode(monkeypatch):
+    monkeypatch.setenv("VLLM_RELOAD_MODE", "direct")
+    monkeypatch.setattr(lifecycle, "_weight_update_active", False)
 
-    `column` is sharded on dim 0 and `row` on dim 1 (the two shapes a TP linear
-    layer produces), `norm` is replicated, and `fused` has no checkpoint-name
-    counterpart — the shape a fused parameter presents to the resolver.
-    """
 
-    def __init__(self) -> None:
+def _record_model(model, weights):
+    track_loaded_params(model)
+    model.load_weights(weights)
+    record_checkpoint_layout(model)
+
+
+class _ReceiveModel(torch.nn.Module):
+    """A real loader with direct TP slices and a value-transform fallback."""
+
+    def __init__(self, workers=1, rank=0, mixed=False, device="cpu"):
         super().__init__()
-        self.column = torch.nn.Parameter(torch.zeros(8, 16))
-        self.column.output_dim = 0
-        self.column.weight_loader = MethodType(
-            ColumnParallelLinear.weight_loader, Mock(tp_size=2)
+        self.workers, self.rank, self.mixed = workers, rank, mixed
+        self.received = []
+        shapes = (
+            {"row_sharded": (4, 4), "column_sharded": (4, 4)}
+            if mixed
+            else {"weight": (SHAPE[0] // workers, SHAPE[1])}
         )
-        self.row = torch.nn.Parameter(torch.zeros(16, 8))
-        self.row.input_dim = 1
-        self.row.weight_loader = MethodType(
-            RowParallelLinear.weight_loader, Mock(tp_size=2)
-        )
-        self.norm = torch.nn.Parameter(torch.zeros(16))
-        self.norm.weight_loader = default_weight_loader
-        self.fused = torch.nn.Parameter(torch.zeros(24, 16))
-
-
-class _MixedModel(torch.nn.Module):
-    def __init__(self) -> None:
-        super().__init__()
-        self.proj = torch.nn.Module()
-        self.proj.weight = torch.nn.Parameter(torch.zeros(16, 8))
-        self.proj.weight.input_dim = 1
-        self.proj.weight.weight_loader = MethodType(
-            RowParallelLinear.weight_loader, Mock(tp_size=2)
-        )
-        self.proj.bias = torch.nn.Parameter(torch.zeros(16))
-
-
-def _resolve(names, dtypes, shapes, **kwargs):
-    defaults = dict(num_workers=2, shard_axis_size=2, allow_direct=True)
-    defaults.update(kwargs)
-    return resolve_parameter_destinations(_Model(), names, dtypes, shapes, **defaults)
-
-
-class TestDestinationResolution:
-    @pytest.mark.parametrize(
-        "name,expected_dim",
-        [("column", 0), ("row", 1)],
-    )
-    def test_sharded_parameter_resolves_to_its_tp_dim(self, name, expected_dim):
-        [destination] = _resolve([name], [torch.float32], [(16, 16)])
-        assert destination.direct
-        assert destination.placements == (REPLICATE, expected_dim)
-
-    def test_replicated_parameter_needs_no_placement(self):
-        """A parameter every rank holds in full is REPLICATED, so it works
-        whatever way the inference mesh happens to be factored."""
-        [destination] = _resolve(["norm"], [torch.float32], [(16,)])
-        assert destination.direct
-        assert destination.placements is REPLICATED
-
-    def test_direct_destination_is_the_live_parameter(self):
-        model = _Model()
-        [destination] = resolve_parameter_destinations(
-            model,
-            ["column"],
-            [torch.float32],
-            [(16, 16)],
-            num_workers=2,
-            shard_axis_size=2,
-            allow_direct=True,
-        )
-        assert destination.tensor is not None
-        assert destination.tensor.data_ptr() == model.column.data_ptr()
-
-    def test_known_transforming_model_submodule_falls_back(self):
-        class GPT2Model(_Model):
-            pass
-
-        GPT2Model.__module__ = "vllm.model_executor.models.gpt2"
-        model = torch.nn.Module()
-        model.transforming = GPT2Model()
-        [destination] = resolve_parameter_destinations(
-            model,
-            ["transforming.row"],
-            [torch.float32],
-            [(16, 16)],
-            num_workers=2,
-            shard_axis_size=2,
-            allow_direct=True,
-        )
-
-        assert not destination.direct
-        assert destination.placements is REPLICATED
-
-    def test_unknown_name_falls_back(self):
-        """Fused parameters reach the worker under checkpoint names that do not
-        exist in the model; those must take the full-tensor path."""
-        [destination] = _resolve(["mlp.gate_proj.weight"], [torch.float32], [(16, 16)])
-        assert not destination.direct
-        assert destination.placements is REPLICATED
-
-    def test_fallback_parameter_demotes_direct_sibling_in_same_module(self):
-        """Layerwise finalization must not overwrite a directly loaded weight
-        when a sibling bias takes the fallback path."""
-        destinations = resolve_parameter_destinations(
-            _MixedModel(),
-            ["proj.weight", "proj.bias"],
-            [torch.float32, torch.float32],
-            [(16, 16), (16,)],
-            num_workers=2,
-            shard_axis_size=2,
-            allow_direct=True,
-        )
-
-        assert not any(destination.direct for destination in destinations)
-
-    def test_unknown_loader_falls_back_despite_matching_name_and_shape(self):
-        model = _Model()
-        model.norm.weight_loader = lambda param, weight: param.data.copy_(weight)
-        [destination] = resolve_parameter_destinations(
-            model,
-            ["norm"],
-            [torch.float32],
-            [(16,)],
-            num_workers=2,
-            shard_axis_size=2,
-            allow_direct=True,
-        )
-        assert not destination.direct
-
-    def test_missing_loader_is_not_assumed_to_be_a_plain_copy(self):
-        model = _Model()
-        del model.norm.weight_loader
-        [destination] = resolve_parameter_destinations(
-            model,
-            ["norm"],
-            [torch.float32],
-            [(16,)],
-            num_workers=2,
-            shard_axis_size=2,
-            allow_direct=True,
-        )
-        assert not destination.direct
-
-    def test_wrapped_known_loader_falls_back(self):
-        model = _Model()
-
-        @wraps(default_weight_loader)
-        def wrapped_loader(param, weight):
-            default_weight_loader(param, weight)
-
-        model.norm.weight_loader = wrapped_loader
-        [destination] = resolve_parameter_destinations(
-            model,
-            ["norm"],
-            [torch.float32],
-            [(16,)],
-            num_workers=2,
-            shard_axis_size=2,
-            allow_direct=True,
-        )
-        assert not destination.direct
-
-    def test_replicated_loader_with_transform_metadata_falls_back(self):
-        model = _Model()
-        model.norm.is_transposed = True
-        [destination] = resolve_parameter_destinations(
-            model,
-            ["norm"],
-            [torch.float32],
-            [(16,)],
-            num_workers=2,
-            shard_axis_size=2,
-            allow_direct=True,
-        )
-        assert not destination.direct
-
-    def test_packed_dim_zero_falls_back(self):
-        model = _Model()
-        model.column.packed_dim = 0
-        [destination] = resolve_parameter_destinations(
-            model,
-            ["column"],
-            [torch.float32],
-            [(16, 16)],
-            num_workers=2,
-            shard_axis_size=2,
-            allow_direct=True,
-        )
-        assert not destination.direct
-
-    def test_loader_declared_dim_wins_over_shape_guessing(self):
-        model = _Model()
-        model.column.output_dim = 1
-        [destination] = resolve_parameter_destinations(
-            model,
-            ["column"],
-            [torch.float32],
-            [(16, 16)],
-            num_workers=2,
-            shard_axis_size=2,
-            allow_direct=True,
-        )
-        assert not destination.direct
-
-    def test_shape_the_tp_factor_cannot_explain_falls_back(self):
-        [destination] = _resolve(["fused"], [torch.float32], [(16, 16)])
-        assert not destination.direct
-
-    def test_dtype_mismatch_falls_back(self):
-        """A parameter stored in a different dtype than the wire dtype means a
-        quantized or otherwise transformed layout — never write into it."""
-        [destination] = _resolve(["column"], [torch.bfloat16], [(16, 16)])
-        assert not destination.direct
-
-    def test_allow_direct_false_forces_every_parameter_to_fall_back(self):
-        destinations = _resolve(
-            ["column", "norm"],
-            [torch.float32] * 2,
-            [(16, 16), (16,)],
-            allow_direct=False,
-        )
-        assert not any(d.direct for d in destinations)
-
-    def test_plan_reports_byte_coverage(self, caplog_vllm):
-        """A small direct parameter must not hide a large fallback tensor."""
-        with caplog_vllm.at_level(
-            logging.INFO,
-            logger="vllm.distributed.weight_transfer.m2n_layout",
-        ):
-            _resolve(
-                ["norm", "missing_fused_weight"],
-                [torch.float32, torch.bfloat16],
-                [(16,), (1024, 1024)],
+        if device == "cpu":
+            shapes = {"w": (4,)}
+        for name, shape in shapes.items():
+            self.register_parameter(
+                name,
+                torch.nn.Parameter(
+                    torch.zeros(shape, device=device), requires_grad=False
+                ),
             )
 
-        assert (
-            "1/2 parameters resharded directly into the model, 1 via "
-            "full-tensor fallback; direct byte coverage: 64/2097216 bytes "
-            "(0.0%)" in caplog_vllm.text
+    def load_weights(self, weights):
+        loaded = set()
+        for name, tensor in weights:
+            self.received.append(name)
+            if name == "column_sharded":
+                tensor = tensor + 1
+            elif name == "weight":
+                tensor = tensor.chunk(self.workers, dim=0)[self.rank]
+            getattr(self, name).copy_(tensor)
+            loaded.add(name)
+        return loaded
+
+
+class TestPlannedDestinations:
+    def test_parameters_keep_the_declared_destination_mesh(self):
+        meta = M2NParamMeta(
+            "w",
+            torch.float32,
+            (8, 4),
+            M2NLayout(M2NMesh((1, 2), 0), (REPLICATE, 0)),
         )
+        mesh = M2NMesh((2, 2), 2)
+        options = candidate_placements(meta, mesh)
+        gathered: list[dict[str, Any]] = [
+            {"phase": "destination", "mesh": mesh.dims, "masks": None, "error": None}
+            for _ in range(2)
+        ]
+        for rank in range(4):
+            masks = []
+            for shards in (2, 4, 1):
+                box = (
+                    (
+                        (rank % shards) * (8 // shards),
+                        (rank % shards + 1) * (8 // shards),
+                    ),
+                    (0, 4),
+                )
+                masks.append(
+                    accepted_placements(
+                        [(box, torch.empty(8 // shards, 4))], meta, mesh, options, rank
+                    )
+                )
+            gathered.append(
+                {
+                    "phase": "destination",
+                    "mesh": mesh.dims,
+                    "masks": masks,
+                    "error": None,
+                }
+            )
+        group = Mock(world_size=6)
+        group.all_gather_obj.return_value = gathered
+        # EP4 boxes cannot use a separate (1, 4) mesh: receive replicas instead.
+        assert agree_destination_placements(group, [meta] * 3, mesh) == [
+            (REPLICATE, 0),
+            REPLICATED,
+            REPLICATED,
+        ]
+
+    @pytest.mark.parametrize("mutation", ["coordinate", "mesh", "mask"])
+    def test_worker_disagreement_resolves_safely_or_rejects(self, mutation):
+        meta = M2NParamMeta(
+            "w",
+            torch.float32,
+            (4,),
+            M2NLayout(M2NMesh((1, 1), 0), REPLICATED),
+        )
+        mesh = M2NMesh((1, 2), 1)
+        options = candidate_placements(meta, mesh)
+        masks = [
+            accepted_placements(
+                [(((rank * 2, rank * 2 + 2),), torch.empty(2))],
+                meta,
+                mesh,
+                options,
+                rank,
+            )
+            for rank in range(2)
+        ]
+        envelopes: list[dict[str, Any]] = [
+            {"phase": "destination", "mesh": mesh.dims, "masks": None, "error": None},
+            {
+                "phase": "destination",
+                "mesh": mesh.dims,
+                "masks": [masks[0]],
+                "error": None,
+            },
+            {
+                "phase": "destination",
+                "mesh": mesh.dims,
+                "masks": [masks[1]],
+                "error": None,
+            },
+        ]
+        if mutation == "coordinate":
+            envelopes[2]["masks"] = [
+                accepted_placements(
+                    [(((0, 2),), torch.empty(2))], meta, mesh, options, 1
+                )
+            ]
+        elif mutation == "mesh":
+            envelopes[2]["mesh"] = (2, 1)
+        else:
+            envelopes[2]["masks"] = ["bad"]
+        group = Mock(world_size=3)
+        group.all_gather_obj.return_value = envelopes
+        if mutation == "coordinate":
+            assert agree_destination_placements(group, [meta], mesh) == [REPLICATED]
+        else:
+            with pytest.raises(RuntimeError, match="destination"):
+                agree_destination_placements(group, [meta], mesh)
+
+    def test_cast_and_strided_targets_are_staged(self):
+        meta = M2NParamMeta(
+            "w",
+            torch.float32,
+            (4, 4),
+            M2NLayout(M2NMesh((1, 1), 0), REPLICATED),
+        )
+        mesh = M2NMesh((1, 1), 1)
+        box = ((0, 4), (0, 4))
+        for target in (torch.empty(4, 4, dtype=torch.float16), torch.empty(4, 4).t()):
+            dst = plan_destination(REPLICATED, [(box, target)], meta, mesh, 0)
+            assert dst.kind == "staged"
+            source = torch.arange(16, dtype=torch.float32).view(4, 4)
+            for slices, tensor in dst.copies:
+                tensor.copy_(source[slices].reshape(tensor.shape))
+            assert torch.equal(target, source.to(target.dtype))
+
+
+def _plan_weights(version, device, all_direct=False):
+    shapes = {"left": (8, 4), "right": (8, 4)}
+    if not all_direct:
+        shapes.update(
+            {
+                "cast": (4, 4),
+                "transposed": (4, 4),
+                "fallback": (4, 4),
+                "mirrored": (4, 4),
+            }
+        )
+    if not all_direct:
+        shapes["unused"] = (4,)
+    return {
+        name: torch.arange(prod(shape), device=device, dtype=torch.float32).reshape(
+            shape
+        )
+        + version * 32
+        + index
+        for index, (name, shape) in enumerate(shapes.items())
+    }
+
+
+class _PlanModel(torch.nn.Module):
+    """Fused writes, casts, transpose, two-target copies and a value fallback."""
+
+    def __init__(self, workers, rank, device, all_direct=False):
+        super().__init__()
+        self.workers, self.rank, self.all_direct = workers, rank, all_direct
+        self.fused = torch.nn.Parameter(
+            torch.zeros(16 // workers, 4, device=device), requires_grad=False
+        )
+        cast(Any, self.fused).fill_on_reload = True
+        if not all_direct:
+            for name in ("cast", "transposed", "fallback", "mirror_a", "mirror_b"):
+                self.register_parameter(
+                    name,
+                    torch.nn.Parameter(
+                        torch.zeros(
+                            4,
+                            4,
+                            device=device,
+                            dtype=torch.float16 if name == "cast" else torch.float32,
+                        ),
+                        requires_grad=False,
+                    ),
+                )
+
+    def load_weights(self, weights):
+        loaded = set()
+        width = 8 // self.workers
+        for name, tensor in weights:
+            if name == "unused":
+                continue
+            if name in ("left", "right"):
+                offset = 0 if name == "left" else width
+                self.fused.narrow(0, offset, width).copy_(
+                    tensor.narrow(0, self.rank * width, width)
+                )
+                loaded.add("fused")
+            elif name == "mirrored":
+                self.get_parameter("mirror_a").copy_(tensor)
+                self.get_parameter("mirror_b").copy_(tensor.t())
+                loaded.update(("mirror_a", "mirror_b"))
+            else:
+                value = (
+                    tensor.t()
+                    if name == "transposed"
+                    else (tensor + 1 if name == "fallback" else tensor)
+                )
+                getattr(self, name).copy_(value)
+                loaded.add(name)
+        return loaded
+
+    def forward(self, value):
+        return sum((param.float() @ value).sum() for param in self.parameters())
+
+
+class _PlanSource(WeightSource):
+    def __init__(self, trainers, rank, device, all_direct):
+        self.trainers, self.rank, self.device = trainers, rank, device
+        self.all_direct = all_direct
+        self.version = 0
+
+    @cached_property
+    def metadata(self):
+        return [
+            ParamMeta(
+                name,
+                value.dtype,
+                tuple(value.shape),
+                owners=tuple(range(self.trainers)),
+                mesh_shape=(1, self.trainers) if index % 2 else (self.trainers, 1),
+                placements=(Replicate(), Shard(1))
+                if index % 2 and value.ndim == 2
+                else (Shard(0), Replicate()),
+            )
+            for index, (name, value) in enumerate(
+                _plan_weights(0, self.device, self.all_direct).items()
+            )
+        ]
+
+    def iter_local(self):
+        import torch.distributed as dist
+
+        weights = _plan_weights(self.version, self.device, self.all_direct)
+        for meta in self.metadata:
+            value = weights[meta.name]
+            if self.trainers > 1:
+                # Unused names still participate in the source's collectives.
+                dist.all_reduce(value)
+                value.div_(self.trainers)
+            dim = next(p.dim for p in meta.placements if isinstance(p, Shard))
+            yield meta.name, value.chunk(self.trainers, dim)[self.rank].contiguous()
+
+
+class _NoopClient:
+    def init_weight_transfer_engine(self, init_info):
+        pass
+
+    def start_weight_update(self):
+        pass
+
+    def update_weights(self, update_info):
+        pass
+
+    def finish_weight_update(self, weight_version=None):
+        pass
+
+
+@ray.remote(num_gpus=1)
+def _plan_trainer(master_port, source_port, trainers, workers, rank, all_direct):
+    import torch.distributed as dist
+
+    device = _assigned_device()
+    if trainers > 1:
+        dist.init_process_group(
+            "nccl",
+            init_method=f"tcp://127.0.0.1:{source_port}",
+            rank=rank,
+            world_size=trainers,
+        )
+    source = _PlanSource(trainers, rank, device, all_direct)
+    engine = M2NTrainerWeightTransferEngine.trainer_init(
+        M2NTrainerInitInfo(
+            master_address="127.0.0.1",
+            master_port=master_port,
+            world_size=trainers + workers,
+            num_trainer_ranks=trainers,
+            rank=rank,
+            dst_mesh_dims=(1, workers),
+        ),
+        client=_NoopClient(),
+        source=source,
+    )
+    for version in range(1, 4):
+        source.version = version
+        engine.send_weights()
+    engine.shutdown()
+    if trainers > 1:
+        dist.destroy_process_group()
+    return True
+
+
+@ray.remote(num_gpus=1)
+def _plan_worker(master_port, trainers, workers, rank, all_direct):
+    from vllm.config import ModelConfig, set_current_vllm_config
+
+    device = _assigned_device()
+    config = VllmConfig(
+        model_config=ModelConfig(model="facebook/opt-125m", dtype="float16"),
+        parallel_config=ParallelConfig(tensor_parallel_size=workers, rank=rank),
+    )
+    model = _PlanModel(workers, rank, device, all_direct)
+    _record_model(model, _plan_weights(0, device, all_direct).items())
+    value = torch.arange(4, device=device, dtype=torch.float32).view(4, 1)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        for _ in range(3):
+            model(value)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        output = model(value)
+    addresses = [param.data_ptr() for param in model.parameters()]
+    source = _PlanSource(trainers, 0, device, all_direct)
+    params = [
+        M2NWireParam(
+            meta.name,
+            "float32",
+            meta.shape,
+            m2n_param_meta(meta, trainers).source_layout.mesh.dims,
+            m2n_param_meta(meta, trainers).source_layout.placements,
+        )
+        for meta in source.metadata
+    ]
+    engine = M2NWeightTransferEngine(
+        WeightTransferConfig(backend="nccl_m2n"), config, device, model
+    )
+    observed = []
+    with set_current_vllm_config(config):
+        engine.init_transfer_engine(
+            M2NWeightTransferInitInfo(
+                schema_version=M2N_WIRE_SCHEMA_VERSION,
+                master_address="127.0.0.1",
+                master_port=master_port,
+                world_size=trainers + workers,
+                rank_offset=trainers,
+                dst_mesh_dims=[1, workers],
+                source_digest=source_plan_digest(params),
+                params=[param.to_dict() for param in params],
+            )
+        )
+        fused_direct = all(dst.direct for dst in engine._parameter_destinations[:2])
+        destinations = engine._parameter_destinations
+        names = [meta.name for meta in source.metadata]
+        for version in range(1, 4):
+            engine.start_weight_update()
+            engine.update_weights({"names": names})
+            engine.finish_weight_update()
+            reference = _PlanModel(workers, rank, device, all_direct)
+            reference.load_weights(_plan_weights(version, device, all_direct).items())
+            for got, expected in zip(model.parameters(), reference.parameters()):
+                assert torch.equal(got, expected)
+            assert addresses == [param.data_ptr() for param in model.parameters()]
+            graph.replay()
+            torch.accelerator.synchronize()
+            assert torch.equal(output, reference(value))
+            observed.append(output.item())
+            if version == 1:
+                engine.start_weight_update()
+                with pytest.raises(RuntimeError, match="did not load"):
+                    engine.finish_weight_update()
+        engine.shutdown()
+    assert fused_direct, "Fused weights must receive directly into local model storage"
+    assert {dst.kind for dst in destinations} == (
+        {"direct"} if all_direct else {"direct", "staged", "fallback"}
+    )
+    assert len(set(observed)) == 3
+    return observed
+
+
+@pytest.mark.parametrize(
+    "trainers,workers,all_direct",
+    [
+        (1, 1, True),
+        (1, 1, False),
+        pytest.param(
+            2,
+            2,
+            False,
+            marks=pytest.mark.skipif(
+                torch.accelerator.device_count() < 4,
+                reason="Needs four transfer GPUs",
+            ),
+        ),
+    ],
+)
+def test_m2n_repeated_updates_replay_the_same_cuda_graph(trainers, workers, all_direct):
+    """Changed weights reach one pre-existing graph, including after a failed finish."""
+    pytest.importorskip("nccl.m2n")
+    _init_ray()
+    master_port, source_port = get_open_port(), get_open_port()
+    senders = [
+        _plan_trainer.remote(
+            master_port, source_port, trainers, workers, rank, all_direct
+        )
+        for rank in range(trainers)
+    ]
+    receivers = [
+        _plan_worker.remote(master_port, trainers, workers, rank, all_direct)
+        for rank in range(workers)
+    ]
+    results = ray.get(senders + receivers, timeout=300)
+    assert results[:trainers] == [True] * trainers
+    assert all(len(set(outputs)) == 3 for outputs in results[trainers:])
+
+
+def _llm_graphs(worker):
+    manager = worker.model_runner.cudagraph_manager
+    assert manager is not None
+    return sorted(id(graph) for graph in manager.graphs.values())
+
+
+@ray.remote(num_gpus=1)
+class _LLMTrainer:
+    def __init__(self, receiver, port):
+        from transformers import AutoModelForCausalLM
+
+        from vllm.distributed.weight_transfer import RayVLLMWeightSyncClient
+
+        device = _assigned_device()
+        self.model = AutoModelForCausalLM.from_pretrained(
+            "facebook/opt-125m", torch_dtype=torch.float16
+        ).to(device)
+        self.engine = M2NTrainerWeightTransferEngine.trainer_init(
+            M2NTrainerInitInfo(
+                master_address="127.0.0.1",
+                master_port=port,
+                world_size=2,
+                rank=0,
+            ),
+            client=RayVLLMWeightSyncClient(receiver),
+            source=ModuleSource(self.model),
+        )
+
+    def send(self, token):
+        # OPT's final norm bias makes the chosen embedding row the unique argmax.
+        with torch.no_grad():
+            for param in self.model.parameters():
+                param.zero_()
+            self.model.model.decoder.final_layer_norm.bias.fill_(1)
+            self.model.model.decoder.embed_tokens.weight[token].fill_(1)
+        self.engine.send_weights()
+
+    def close(self):
+        self.engine.shutdown()
+
+
+def test_m2n_llm_repeated_updates_keep_captured_graphs():
+    """The public LLM path generates from changed weights without graph recapture."""
+    from vllm import LLM, SamplingParams
+
+    pytest.importorskip("nccl.m2n")
+    _init_ray()
+
+    class Receiver(LLM):
+        def __init__(self):
+            import os
+
+            os.environ["CUDA_VISIBLE_DEVICES"] = str(int(ray.get_gpu_ids()[0]))
+            super().__init__(
+                model="facebook/opt-125m",
+                dtype="float16",
+                max_model_len=64,
+                max_num_seqs=1,
+                max_num_batched_tokens=64,
+                enable_prefix_caching=False,
+                gpu_memory_utilization=0.15,
+                weight_transfer_config=WeightTransferConfig(backend="nccl_m2n"),
+                compilation_config={
+                    "mode": 0,
+                    "cudagraph_mode": "FULL_DECODE_ONLY",
+                    "decode_cudagraph_capture_request_sizes": [1],
+                },
+            )
+
+        def check(self, token=None):
+            outputs = self.generate(
+                ["Hello"],
+                SamplingParams(
+                    temperature=0,
+                    max_tokens=3,
+                    ignore_eos=True,
+                ),
+                use_tqdm=False,
+            )
+            if token is not None:
+                assert outputs[0].outputs[0].token_ids == [token] * 3
+            graphs = self.collective_rpc(_llm_graphs)[0]
+            assert graphs, "LLM did not capture a CUDA graph"
+            return graphs
+
+    receiver = cast(Any, ray.remote(num_gpus=1)(Receiver)).remote()
+    trainer = None
+    try:
+        graphs = ray.get(receiver.check.remote(), timeout=300)
+        trainer = cast(Any, _LLMTrainer).remote(receiver, get_open_port())
+        for token in (10, 11):
+            ray.get(trainer.send.remote(token), timeout=300)
+            assert ray.get(receiver.check.remote(token), timeout=300) == graphs
+        ray.get(trainer.close.remote(), timeout=60)
+    finally:
+        if trainer is not None:
+            ray.kill(trainer)
+        ray.kill(receiver)
