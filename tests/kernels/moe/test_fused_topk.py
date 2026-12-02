@@ -374,6 +374,48 @@ def test_fused_topk_bias_nan_inf_clamp(
         )
 
 
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(),
+    reason="This test is skipped on non-CUDA platform.",
+)
+@pytest.mark.parametrize("num_experts", [10, 16, 352, 576])
+@pytest.mark.parametrize("topk", [2, 4])
+@pytest.mark.parametrize("scoring_func", ["softmax", "sigmoid"])
+def test_fused_topk_bias_below_minus_one(
+    num_experts: int, topk: int, scoring_func: str
+):
+    """Regression test: a negative correction bias can push every biased score
+    below -1. The selection must still follow the biased scores instead of
+    falling back to expert 0."""
+    torch.manual_seed(0)
+    num_tokens = 33
+    hidden_states = torch.randn((num_tokens, 1024), device="cuda")
+    gating_output = torch.randn((num_tokens, num_experts), device="cuda")
+    # Scores are in [0, 1], so a bias in [-2.5, -2) keeps every biased score below -1.
+    e_score_correction_bias = -2.0 - 0.5 * torch.rand(
+        (num_experts,), dtype=torch.float32, device="cuda"
+    )
+
+    ref_weights, ref_ids = torch_topk(
+        gating_output=gating_output,
+        topk=topk,
+        renormalize=False,
+        e_score_correction_bias=e_score_correction_bias,
+        scoring_func=scoring_func,
+    )
+    topk_weights, topk_ids = fused_topk_bias(
+        hidden_states=hidden_states,
+        gating_output=gating_output,
+        e_score_correction_bias=e_score_correction_bias,
+        topk=topk,
+        renormalize=False,
+        scoring_func=scoring_func,
+    )
+
+    torch.testing.assert_close(ref_ids.to(torch.int32), topk_ids, atol=0, rtol=0)
+    torch.testing.assert_close(ref_weights, topk_weights, atol=1e-5, rtol=1e-5)
+
+
 def _tie_heavy_logits(
     num_tokens: int, num_experts: int, dtype: torch.dtype
 ) -> torch.Tensor:
