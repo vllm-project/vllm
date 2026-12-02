@@ -158,3 +158,111 @@ def test_video_volume_cap_raises_by_default():
     video = torch.randint(0, 255, (700, 3, 672, 672), dtype=torch.uint8)
     with pytest.raises(ValueError, match="max_total_pixels"):
         proc.preprocess(videos=[video], return_tensors="pt")
+
+
+# --------------------------------------------------------------------------- #
+# smart=True: checkpoint-compatible Qwen-VL area-bounded resize (issue #71220)
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize(
+    ("height", "width", "expected_default", "expected_smart"),
+    [
+        (140, 392, (168, 476), (140, 392)),
+        (84, 280, (168, 560), (84, 280)),
+    ],
+)
+def test_compute_aligned_size_smart_matches_checkpoint(
+    height, width, expected_default, expected_smart
+):
+    assert (
+        compute_aligned_size(height, width, FACTOR, max_long_side_pixel=2016)
+        == expected_default
+    )
+    assert compute_aligned_size(height, width, FACTOR, smart=True) == expected_smart
+
+
+def test_compute_aligned_size_smart_area_bounds_and_aspect_guard():
+    # Upper area bound: default max_pixels=451584 (672x672)
+    assert compute_aligned_size(4096, 4096, FACTOR, smart=True) == (672, 672)
+    # Custom max_pixels override
+    assert compute_aligned_size(
+        4096, 4096, FACTOR, max_pixels=28 * 28 * 100, smart=True
+    ) == (280, 280)
+    # Lower area bound: default min_pixels=3136 (56x56)
+    assert compute_aligned_size(20, 20, FACTOR, smart=True) == (56, 56)
+    with pytest.raises(ValueError, match="aspect ratio"):
+        compute_aligned_size(20001, 100, FACTOR, smart=True)
+
+
+@pytest.mark.parametrize(
+    ("height", "width", "expected_grid", "expected_tokens"),
+    [
+        (140, 392, [1, 10, 28], 70),
+        (84, 280, [1, 6, 20], 30),
+    ],
+)
+def test_image_preprocess_smart_matches_patch_counter(
+    height, width, expected_grid, expected_tokens
+):
+    proc = MiniMaxM3VLImageProcessor()
+    img = torch.randint(0, 255, (3, height, width), dtype=torch.uint8)
+    out = proc.preprocess([img], smart=True, return_tensors="pt")
+    grid_thw = out["image_grid_thw"][0]
+    assert grid_thw.tolist() == expected_grid
+    assert _merged_tokens(grid_thw) == expected_tokens
+
+    patches = proc.get_number_of_image_patches(
+        height, width, images_kwargs={"smart": True}
+    )
+    assert int(grid_thw.prod()) == patches
+
+
+@pytest.mark.parametrize(
+    "cli_json",
+    [
+        '{"smart": true}',
+        '{"images_kwargs": {"smart": true}}',
+    ],
+)
+def test_cli_mm_processor_kwargs_smart_wires_to_token_count(cli_json):
+    from unittest.mock import MagicMock
+
+    from vllm.config.multimodal import MultiModalConfig
+    from vllm.engine.arg_utils import EngineArgs
+    from vllm.models.minimax_m3.common.mm_preprocess import (
+        MiniMaxM3VLProcessingInfo,
+    )
+    from vllm.utils.argparse_utils import FlexibleArgumentParser
+
+    parser = FlexibleArgumentParser()
+    EngineArgs.add_cli_args(parser)
+    args = parser.parse_args(
+        ["--model", "MiniMaxAI/MiniMax-M3", "--mm-processor-kwargs", cli_json]
+    )
+    mm_config = MultiModalConfig(mm_processor_kwargs=args.mm_processor_kwargs)
+
+    ctx = MagicMock()
+    ctx.get_merged_mm_kwargs.side_effect = lambda req_kwargs: (
+        mm_config.merge_mm_processor_kwargs(req_kwargs)
+    )
+    info = MiniMaxM3VLProcessingInfo(ctx)
+    proc = MiniMaxM3VLImageProcessor()
+
+    assert (
+        info.get_num_image_tokens(
+            image_width=392, image_height=140, image_processor=proc, mm_kwargs={}
+        )
+        == 70
+    )
+    assert (
+        info.get_num_image_tokens(
+            image_width=280, image_height=84, image_processor=proc, mm_kwargs={}
+        )
+        == 30
+    )
+
+
+def test_video_preprocess_smart():
+    proc = MiniMaxM3VLVideoProcessor()
+    video = torch.randint(0, 255, (4, 3, 140, 392), dtype=torch.uint8)
+    out = proc.preprocess(videos=[video], smart=True, return_tensors="pt")
+    assert out["video_grid_thw"][0].tolist() == [2, 10, 28]

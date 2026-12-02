@@ -46,6 +46,9 @@ MAX_RATIO = 200
 MIN_SHORT_SIDE_PIXEL = 168
 MIN_PIXELS = MIN_SHORT_SIDE_PIXEL**2
 VIDEO_MAX_TOTAL_PIXELS = 301_056_000
+SMART_RESIZE_MIN_PIXELS = 4 * 28 * 28  # 3136
+SMART_RESIZE_MAX_PIXELS = 451584  # 672 * 672
+SMART_RESIZE_VIDEO_MAX_PIXELS = 768 * 28 * 28  # 602,112
 
 # OpenAI-style ``detail`` -> long-side pixel cap, per modality.
 IMAGE_DETAIL_MAX_LONG_SIDE_PIXEL = {"low": 672, "auto": 2016, "high": 3584}
@@ -57,13 +60,16 @@ def compute_aligned_size(
     width: int,
     factor: int,
     *,
-    min_pixels: int = MIN_PIXELS,
-    max_long_side_pixel: int,
+    min_pixels: int | None = None,
+    max_pixels: int | None = None,
+    max_long_side_pixel: int | None = None,
     min_short_side: int = MIN_SHORT_SIDE_PIXEL,
+    smart: bool = False,
 ) -> tuple[int, int]:
     """Compute the resize target `(resized_height, resized_width)`.
 
-    Three layers (mirrors sglang's M3.1 `compute_aligned_size`):
+    When `smart` is `False` (default), uses three layers (mirrors sglang's
+    M3.1 `compute_aligned_size`):
 
     1. Aspect-ratio guard: reject inputs whose ratio exceeds `MAX_RATIO`.
     2. Floor layers: upscale proportionally when the area is below
@@ -71,22 +77,31 @@ def compute_aligned_size(
     3. Alignment layer: `_align_to_factor` ceil-aligns both dims to
        `factor` and caps them at `max_long_side_pixel`.
 
+    When `smart` is `True`, uses the checkpoint-compatible Qwen-VL
+    area-bounded resize, rounding dimensions to `factor` and clamping total
+    area within `[min_pixels, max_pixels]`.
+
     Args:
         height: Original height in pixels, must be > 0.
         width: Original width in pixels, must be > 0.
         factor: Alignment factor, usually `patch_size * merge_size`.
-        min_pixels: Area floor; smaller inputs are upscaled to at least
-            this area before alignment.
+        min_pixels: Area floor. Defaults to `MIN_PIXELS` (`168**2`) when
+            `smart=False`, or `SMART_RESIZE_MIN_PIXELS` (`3136`) when
+            `smart=True`.
+        max_pixels: Area ceiling used when `smart=True`. Defaults to
+            `SMART_RESIZE_MAX_PIXELS` (`451584`).
         max_long_side_pixel: Per-dim cap applied by the alignment layer
-            (used for both dims).
-        min_short_side: Short-side pixel floor.
+            when `smart=False` (used for both dims).
+        min_short_side: Short-side pixel floor when `smart=False`.
+        smart: If `True`, use checkpoint-compatible area-bounded resize
+            instead of the aligned-size long-side resize.
 
     Returns:
-        `(resized_height, resized_width)`, both multiples of `factor`
-        and at most `max_long_side_pixel`.
+        `(resized_height, resized_width)`, both multiples of `factor`.
 
     Raises:
-        ValueError: If the aspect ratio exceeds `MAX_RATIO`.
+        ValueError: If the aspect ratio exceeds `MAX_RATIO`, or if
+            `max_long_side_pixel` is `None` when `smart=False`.
 
     """
     if max(height, width) / min(height, width) > MAX_RATIO:
@@ -94,8 +109,26 @@ def compute_aligned_size(
             f"absolute aspect ratio must be smaller than {MAX_RATIO}, "
             f"got {max(height, width) / min(height, width)}"
         )
-    if height * width < min_pixels:
-        beta = math.sqrt(min_pixels / (height * width))
+    if smart:
+        smart_min_pixels = SMART_RESIZE_MIN_PIXELS if min_pixels is None else min_pixels
+        smart_max_pixels = SMART_RESIZE_MAX_PIXELS if max_pixels is None else max_pixels
+        h_bar = max(factor, round(height / factor) * factor)
+        w_bar = max(factor, round(width / factor) * factor)
+        if h_bar * w_bar > smart_max_pixels:
+            beta = math.sqrt((height * width) / smart_max_pixels)
+            h_bar = max(factor, math.floor(height / beta / factor) * factor)
+            w_bar = max(factor, math.floor(width / beta / factor) * factor)
+        elif h_bar * w_bar < smart_min_pixels:
+            beta = math.sqrt(smart_min_pixels / (height * width))
+            h_bar = math.ceil(height * beta / factor) * factor
+            w_bar = math.ceil(width * beta / factor) * factor
+        return h_bar, w_bar
+
+    if max_long_side_pixel is None:
+        raise ValueError("max_long_side_pixel is required when smart=False")
+    floor_min_pixels = MIN_PIXELS if min_pixels is None else min_pixels
+    if height * width < floor_min_pixels:
+        beta = math.sqrt(floor_min_pixels / (height * width))
         height = math.ceil(height * beta)
         width = math.ceil(width * beta)
     if min(height, width) < min_short_side:
@@ -184,8 +217,8 @@ class MiniMaxM3VLImageProcessorKwargs(ImagesKwargs, total=False):  # type: ignor
     merge_size: int
     detail: "str | None"
     max_long_side_pixel: "int | None"
-    # Legacy keys from released preprocessor_config.json files; accepted for
-    # backward compatibility but ignored by the aligned-size resize.
+    smart: bool
+    # Used when ``smart=True``; ignored by the default aligned-size resize.
     min_pixels: int
     max_pixels: int
 
@@ -210,6 +243,9 @@ class MiniMaxM3VLImageProcessor(TorchvisionBackend):
     detail = "auto"
     max_long_side_pixel = 2016
     min_short_side_pixel = MIN_SHORT_SIDE_PIXEL
+    smart = False
+    min_pixels = SMART_RESIZE_MIN_PIXELS
+    max_pixels = SMART_RESIZE_MAX_PIXELS
     valid_kwargs = MiniMaxM3VLImageProcessorKwargs
     model_input_names = ["pixel_values", "image_grid_thw"]
 
@@ -237,8 +273,11 @@ class MiniMaxM3VLImageProcessor(TorchvisionBackend):
         merge_size: int,
         detail: str,
         max_long_side_pixel: "int | None",
-        disable_grouping: "bool | None",
-        return_tensors: "str | TensorType | None",
+        disable_grouping: "bool | None" = None,
+        return_tensors: "str | TensorType | None" = None,
+        smart: bool = False,
+        min_pixels: int = SMART_RESIZE_MIN_PIXELS,
+        max_pixels: int = SMART_RESIZE_MAX_PIXELS,
         **kwargs,
     ) -> BatchFeature:
         grouped_images, grouped_images_index = group_images_by_shape(
@@ -256,8 +295,11 @@ class MiniMaxM3VLImageProcessor(TorchvisionBackend):
                     height,
                     width,
                     factor=factor,
+                    min_pixels=min_pixels if smart else MIN_PIXELS,
+                    max_pixels=max_pixels,
                     max_long_side_pixel=max_long_side,
                     min_short_side=self.min_short_side_pixel,
+                    smart=smart,
                 )
                 stacked_images = self.resize(
                     stacked_images,
@@ -346,6 +388,9 @@ class MiniMaxM3VLImageProcessor(TorchvisionBackend):
         max_long_side_pixel = images_kwargs.get(
             "max_long_side_pixel", self.max_long_side_pixel
         )
+        smart = bool(images_kwargs.get("smart", self.smart))
+        min_pixels = images_kwargs.get("min_pixels", self.min_pixels)
+        max_pixels = images_kwargs.get("max_pixels", self.max_pixels)
         max_long_side = resolve_max_long_side_pixel(
             detail, max_long_side_pixel, modality="image"
         )
@@ -353,8 +398,11 @@ class MiniMaxM3VLImageProcessor(TorchvisionBackend):
             height,
             width,
             factor=patch_size * merge_size,
+            min_pixels=min_pixels if smart else MIN_PIXELS,
+            max_pixels=max_pixels,
             max_long_side_pixel=max_long_side,
             min_short_side=self.min_short_side_pixel,
+            smart=smart,
         )
         grid_h, grid_w = resized_height // patch_size, resized_width // patch_size
         return grid_h * grid_w
@@ -369,8 +417,8 @@ class MiniMaxM3VLVideoProcessorKwargs(VideosKwargs, total=False):  # type: ignor
     min_frames: int
     max_frames: int
     fps: "float | int"
-    # Legacy keys from released preprocessor_config.json files; accepted for
-    # backward compatibility but ignored by the aligned-size resize.
+    smart: bool
+    # Used when ``smart=True``; ignored by the default aligned-size resize.
     min_pixels: int
     max_pixels: int
     total_pixels: int
@@ -399,6 +447,9 @@ class MiniMaxM3VLVideoProcessor(BaseVideoProcessor):
     max_long_side_pixel = 672
     min_short_side_pixel = MIN_SHORT_SIDE_PIXEL
     max_total_pixels = VIDEO_MAX_TOTAL_PIXELS
+    smart = False
+    min_pixels = SMART_RESIZE_MIN_PIXELS
+    max_pixels = SMART_RESIZE_VIDEO_MAX_PIXELS
     fps = 1.0
     min_frames = 4
     max_frames = 768
@@ -425,6 +476,9 @@ class MiniMaxM3VLVideoProcessor(BaseVideoProcessor):
         detail: str = "auto",
         max_long_side_pixel: "int | None" = None,
         return_tensors: "str | TensorType | None" = None,
+        smart: bool = False,
+        min_pixels: int = SMART_RESIZE_MIN_PIXELS,
+        max_pixels: int = SMART_RESIZE_VIDEO_MAX_PIXELS,
         **kwargs,
     ) -> BatchFeature:
         grouped_videos, grouped_videos_index = group_videos_by_shape(videos)
@@ -441,8 +495,11 @@ class MiniMaxM3VLVideoProcessor(BaseVideoProcessor):
                     height,
                     width,
                     factor=factor,
+                    min_pixels=min_pixels if smart else MIN_PIXELS,
+                    max_pixels=max_pixels,
                     max_long_side_pixel=max_long_side,
                     min_short_side=self.min_short_side_pixel,
+                    smart=smart,
                 )
                 if resized_height * resized_width * num_frames > self.max_total_pixels:
                     raise ValueError(
