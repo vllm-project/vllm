@@ -40,17 +40,25 @@
 # Secrets : ${VLLM_API_KEY} / ${HUGGING_FACE_HUB_TOKEN} via .env LOCAL au siège
 # (gitignored) — jamais dans un commit (incident rotation clé 09/2026).
 #
-# Sidecar :8004 (re-création, siège local uniquement, Git Bash avec
-# MSYS_NO_PATHCONV=1). Commande VÉRIFIÉE contre le conteneur vivant du siège
-# po-2023 (docker inspect 2026-11-25 : Entrypoint/Cmd/WorkingDir/Env/Binds/
-# Memory/MemorySwap/PidsLimit/RestartPolicy identiques) :
-#   docker run -d --name embedding-proxy-logger -p 8004:8004 \
-#     --memory 256m --memory-swap 256m --pids-limit 128 \
+# Sidecar :8004 (re-création, siège local uniquement). Câblage depuis le
+# 2026-12-01 (roo-extensions#5050) : réseau du compose + moteur visé par son nom.
+# Commande VÉRIFIÉE contre le conteneur vivant du siège po-2023 (docker inspect
+# 2026-12-02 : Entrypoint/Cmd/WorkingDir/Env/Binds/Memory/MemorySwap/PidsLimit/
+# RestartPolicy/Network identiques) :
+#   docker run -d --name embedding-proxy-logger --network profiles_default \
+#     -p 8004:8004 --memory 256m --memory-swap 256m --pids-limit 128 \
 #     -v "D:\Production\Embeddings\scripts\embedding-proxy-logger.py:/app/proxy.py:ro" \
 #     -v "D:\Production\Embeddings\logs\capture-20261013:/app/logs" -w /app/logs \
-#     -e LISTEN_PORT=8004 -e TARGET_URL=http://host.docker.internal:8005 \
+#     -e LISTEN_PORT=8004 -e TARGET_URL=http://qwen3_4b_awq_embedding_server:8000 \
 #     -e MAX_LOG=100000 -e PYTHONUNBUFFERED=1 --restart unless-stopped \
-#     --entrypoint python3 vllm/vllm-openai:v0.23.0 /app/proxy.py
+#     --log-driver local --entrypoint python3 vllm/vllm-openai:v0.23.0 /app/proxy.py
+#   (sous Git Bash, MSYS_NO_PATHCONV=1 sur la commande entière.)
+#   AVANT de re-créer : arrêter le conteneur puis renommer
+#   logs\capture-20261013\embedding_requests.jsonl -- le relais le supprime à
+#   chaque démarrage du processus — donc aussi à chaque `docker restart` du
+#   relais (c'est ce que fait la garde de vivacité).
+#   Forme précédente (jusqu'au 2026-12-01, périmée) : --network bridge et
+#   TARGET_URL=http://host.docker.internal:8005, sans --log-driver local.
 #   (--memory/--memory-swap/--pids-limit added 2026-11-07, Maintenance#303:
 #    the sidecar is a docker run with no compose file, so these flags ARE its
 #    source of truth and must survive any re-creation verbatim.
