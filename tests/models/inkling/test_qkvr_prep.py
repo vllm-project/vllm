@@ -392,3 +392,20 @@ def test_rel_projection_schedule_crossover(
 ):
     assert not qkvr_prep.use_rel_proj_throughput(last_latency_rows, rel_extent)
     assert qkvr_prep.use_rel_proj_throughput(first_throughput_rows, rel_extent)
+
+
+def test_rel_projection_mfma16_schedule(monkeypatch):
+    import vllm.platforms.rocm as rocm
+
+    monkeypatch.setattr(rocm, "on_gfx90a", lambda: False)
+    assert amd_qkvr_prep.rel_proj_mfma16_config(8192, 512) is None
+
+    monkeypatch.setattr(rocm, "on_gfx90a", lambda: True)
+    assert amd_qkvr_prep.rel_proj_mfma16_config(8192, 256) is None
+    # (throughput kernel, BLOCK_M, BLOCK_N, GROUP_M, num_warps)
+    assert amd_qkvr_prep.rel_proj_mfma16_config(4095, 512) == (False, 32, 64, 1, 4)
+    assert amd_qkvr_prep.rel_proj_mfma16_config(4096, 512) == (True, 64, 128, 1, 4)
+    assert amd_qkvr_prep.rel_proj_mfma16_config(65536, 512) == (True, 32, 256, 1, 4)
+    assert amd_qkvr_prep.rel_proj_mfma16_config(2047, 1024) == (False, 32, 64, 1, 4)
+    assert amd_qkvr_prep.rel_proj_mfma16_config(2048, 1024) == (True, 64, 128, 1, 4)
+    assert amd_qkvr_prep.rel_proj_mfma16_config(32768, 1024) == (True, 32, 512, 1, 8)
