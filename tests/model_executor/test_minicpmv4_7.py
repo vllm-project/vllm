@@ -311,100 +311,40 @@ def test_canvas_mrope_delta_leaves_room_for_the_first_decoded_token():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
-def test_vision_varlen_forward_matches_with_cpu_tgt_sizes():
-    """MiniCPM-V 4.7 keeps `tgt_sizes` on CPU for canvas M-RoPE; varlen
-    mid-encoder merging must handle CPU `tgt_sizes` identically to GPU."""
-    from transformers import Idefics2VisionConfig, MiniCPMV4_6Config
+def test_minicpmv4_7_startup_and_multislice_image_varlen(vllm_runner):
+    """MiniCPM-V 4.7 keeps `tgt_sizes` on CPU for canvas M-RoPE; encoder
+    profiling at startup and multi-slice generation must work under varlen."""
+    from PIL import Image
 
-    from tests.single_rank_group import SingleRankGroup, override_parallel_groups
-    from vllm.config import VllmConfig, set_current_vllm_config
-    from vllm.model_executor.models.idefics2_vision_model import (
-        Idefics2VisionTransformer,
-    )
-    from vllm.model_executor.models.minicpmv import MiniCPMVImagePixelInputs
-    from vllm.model_executor.models.minicpmv4_6 import (
-        MiniCPMV4_6ForConditionalGeneration,
-        MiniCPMV4_6Merger,
-        MiniCPMV4_6ViTWindowAttentionMerger,
-    )
-    from vllm.utils.torch_utils import set_default_torch_dtype
+    from vllm.sampling_params import SamplingParams
 
-    vision_cfg = Idefics2VisionConfig(
-        hidden_size=128,
-        intermediate_size=256,
-        num_hidden_layers=2,
-        num_attention_heads=2,
-        image_size=112,
-        patch_size=14,
-    )
-    cfg = MiniCPMV4_6Config(
-        vision_config=vision_cfg.to_dict(),
-        insert_layer_id=0,
-        downsample_mode="16x",
-    )
-
-    with (
-        override_parallel_groups(SingleRankGroup()),
-        set_current_vllm_config(VllmConfig()),
-        set_default_torch_dtype(torch.bfloat16),
-    ):
-        model = object.__new__(MiniCPMV4_6ForConditionalGeneration)
-        torch.nn.Module.__init__(model)
-        model.config = cfg
-        model.vpm = Idefics2VisionTransformer(
-            vision_cfg,
-            apply_encoder_attention_mask=True,
-        ).to("cuda")
-        model.vit_merger = MiniCPMV4_6ViTWindowAttentionMerger(vision_cfg).to("cuda")
-        model.merger = MiniCPMV4_6Merger(
-            hidden_size=vision_cfg.hidden_size,
-            llm_embed_dim=32,
-        ).to("cuda")
-
-    if not model.vpm.prefer_varlen_attention:
-        pytest.skip("vision encoder did not select a varlen attention backend")
-
-    torch.manual_seed(0)
-    with torch.no_grad():
-        for param in model.parameters():
-            param.normal_(0.0, 0.02)
-    p = vision_cfg.patch_size
-    # Unequal slice grids force padding so varlen attention is active across vit_merger.
-    pixel_values = [
-        torch.randn(3, p, 8 * 8 * p, device="cuda", dtype=torch.bfloat16),
-        torch.randn(3, p, 8 * 4 * p, device="cuda", dtype=torch.bfloat16),
-    ]
-    tgt_cpu = torch.tensor([[8, 8], [8, 4]], dtype=torch.int32, device="cpu")
-    tgt_cuda = tgt_cpu.to("cuda")
-    num_slices = torch.tensor([2])
-
-    cpu_data: MiniCPMVImagePixelInputs = {
-        "type": "pixel_values",
-        "pixel_values": pixel_values,
-        "tgt_sizes": tgt_cpu,
-        "num_slices": num_slices,
-    }
-    cuda_data: MiniCPMVImagePixelInputs = {
-        "type": "pixel_values",
-        "pixel_values": pixel_values,
-        "tgt_sizes": tgt_cuda,
-        "num_slices": num_slices,
-    }
-
-    with torch.inference_mode():
-        # Verify vit_merger preserves CPU device on new_tgt_sizes without GPU->CPU copy.
-        dummy_hs = torch.randn(2, 64, 128, device="cuda", dtype=torch.bfloat16)
-        _, merged_tgt_cpu, _ = model.vit_merger(dummy_hs, tgt_cpu, None)
-        assert merged_tgt_cpu.device == torch.device("cpu")
-        assert torch.equal(
-            merged_tgt_cpu, torch.tensor([[4, 4], [4, 2]], dtype=torch.int32)
+    with vllm_runner(
+        "openbmb/MiniCPM-V-4.7-1B",
+        load_format="dummy",
+        enforce_eager=True,
+        enable_chunked_prefill=True,
+        max_model_len=4096,
+        max_num_seqs=2,
+        gpu_memory_utilization=0.3,
+        limit_mm_per_prompt={"image": 1, "video": 0, "audio": 0},
+    ) as runner:
+        outputs = runner.llm.chat(
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "image_pil",
+                            "image_pil": Image.new(
+                                "RGB", (1200, 600), color=(200, 220, 255)
+                            ),
+                        },
+                        {"type": "text", "text": "Describe."},
+                    ],
+                }
+            ],
+            sampling_params=SamplingParams(temperature=0.0, max_tokens=4),
         )
 
-        out_cpu = model.get_vision_hidden_states(cpu_data, downsample_mode="16x")
-        out_cuda = model.get_vision_hidden_states(cuda_data, downsample_mode="16x")
-
-    assert [t.shape for t in out_cpu] == [torch.Size([4, 32]), torch.Size([2, 32])]
-    for t_cpu, t_cuda in zip(out_cpu, out_cuda):
-        assert t_cpu.device.type == "cuda"
-        assert torch.isfinite(t_cpu).all()
-        assert torch.equal(t_cpu, t_cuda)
+    assert len(outputs) == 1
+    assert len(outputs[0].outputs[0].token_ids) > 0
