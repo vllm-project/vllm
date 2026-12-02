@@ -14,6 +14,7 @@ from vllm.transformers_utils.configs.speculators.algos import update_dneo
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.worker.gpu.spec_decode.dneo import config as dneo_config_module
 from vllm.v1.worker.gpu.spec_decode.dneo.config import DNeoSpeculatorConfig
+from vllm.v1.worker.gpu.spec_decode.dneo.speculator import DNeoSpeculator
 
 
 def _speculators_config(**overrides) -> dict:
@@ -163,3 +164,44 @@ def test_rocm_draft_backend_is_triton_only_under_prefix_only_attention(
     )
     DNeoSpeculatorConfig.apply_options(spec)
     assert spec.attention_backend == expected
+
+
+@pytest.mark.parametrize("sample_from_anchor", [False, True])
+def test_speculator_chains_drafts_through_the_head_slots(
+    monkeypatch, sample_from_anchor
+):
+    vocab, steps = 50, 3
+    slots = []
+
+    def head_step_logits(base_logits, projected, prev_token_ids, slot):
+        slots.append(slot)
+        # the drafted token is the previous one plus the slot
+        return torch.nn.functional.one_hot((prev_token_ids + slot) % vocab, vocab)
+
+    speculator = object.__new__(DNeoSpeculator)
+    speculator.sample_from_anchor = sample_from_anchor
+    speculator.model = SimpleNamespace(
+        project_head_hidden=lambda hidden: hidden,
+        head_step_logits=head_step_logits,
+    )
+    monkeypatch.setattr(
+        speculator, "_sample_logits", lambda logits, *_: logits.argmax(-1)
+    )
+    prev = torch.tensor([3, 7, 11])
+    prev_indices = torch.tensor([2, 0])
+    out = torch.zeros(2, steps, dtype=torch.long)
+    unused = torch.zeros(2, steps, dtype=torch.long)
+    speculator._sample_markov_chain(
+        torch.zeros(2, steps, vocab),
+        torch.zeros(2 * steps, 4),
+        prev,
+        unused,
+        unused,
+        out,
+        prev_indices=prev_indices,
+    )
+
+    first = 0 if sample_from_anchor else 1
+    assert slots == [first, first + 1, first + 2]
+    want = prev[prev_indices, None] + torch.tensor(slots).cumsum(0)
+    torch.testing.assert_close(out, want)

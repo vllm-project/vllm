@@ -1,27 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""DNeo parallel drafter (arXiv:2611.21925) on the DFlash runtime.
-
-DNeo is a DFlash-family block drafter. Relative to DFlash it:
-
-* encodes the target's context with MoFA (``fc``): each captured target layer's
-  hidden state is normalized with that layer's own (frozen) attention-input
-  RMSNorm gain, and the normalized states are mixed with one softmax weight per
-  layer. Nothing follows it: no ``hidden_norm``;
-* uses DFlash-2's 2-tap dynamic convolutions around attention and MLP;
-* attends prefix-only: a draft query sees the context and its block's anchor
-  (the bonus token), not the other draft queries. With non-causal attention this
-  is the context plus the first query key, so the speculator stops the draft
-  attention's ``seq_lens`` one past the context;
-* corrects each draft position's logits with a causal head conditioned on the
-  previously drafted token, sampled left to right (see ``DNeoSpeculator``):
-  ``(a + b) * base + W2(a * E[prev] + b * W_lat(C[prev] * P(h)))`` with
-  per-position scales ``a`` and ``b``.
-
-Checkpoints are in the speculators format (``speculators_model_type: dneo``).
-"""
-
-from collections.abc import Iterable
+"""DNeo parallel drafter (arXiv:2611.21925) on the DFlash runtime: a MoFA feature
+encoder, DFlash-2 convolutions, prefix-only attention and a causal head."""
 
 import torch
 import torch.nn as nn
@@ -41,11 +21,7 @@ from .utils import maybe_prefix
 
 
 class DNeoFeatureEncoder(nn.Module):
-    """MoFA over the target's normalized attention inputs.
-
-    ``[num_tokens, num_layers * hidden]`` concatenated target hidden states (the
-    residual stream at the captured layer ids) to ``[num_tokens, hidden]``.
-    """
+    """MoFA over the target's normalized attention inputs."""
 
     def __init__(
         self,
@@ -79,7 +55,8 @@ class DNeoFeatureEncoder(nn.Module):
 
 
 class DNeoCausalHead(nn.Module):
-    """DNeo's folded causal head (see the module docstring)."""
+    """DNeo's folded causal head:
+    `(a + b) * base + W2(a * E[prev] + b * W_lat(C[prev] * P(h)))`."""
 
     def __init__(
         self,
@@ -135,12 +112,7 @@ class DNeoCausalHead(nn.Module):
         slot: int,
         logits_processor: LogitsProcessor,
     ) -> torch.Tensor:
-        """Corrected logits of draft slot ``slot`` for one row per request.
-
-        ``base_logits`` are the backbone's draft-vocab logits ``[R, V]``,
-        ``projected`` is ``hidden_projection`` of the slot's hidden ``[R, r]`` and
-        ``prev_token_ids`` are the previous slot's tokens ``[R]``.
-        """
+        """Corrected logits of draft slot `slot`, one row per request."""
         a = self.markov_scale[slot]
         b = self.context_scale[slot]
         interaction = self.predecessor_codebook(prev_token_ids) * projected
@@ -152,8 +124,7 @@ class DNeoCausalHead(nn.Module):
 
 
 class _NoHiddenNorm(nn.Module):
-    """DNeo's encoder output is used as is. ``weight`` is a plain attribute (no
-    parameter to load) for the DFlash code that aliases it."""
+    """Identity; `weight` is a plain attribute for DFlash code that aliases it."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -208,7 +179,6 @@ class DNeoQwen3Model(DFlashQwen3Model):
 
 
 class DNeoQwen3ForCausalLM(DFlashQwen3ForCausalLM):
-    # The speculator this is a draft model of (see SpeculativeDraftModel).
     speculator_config_class = DNeoSpeculatorConfig
     model_cls = DNeoQwen3Model
 
@@ -234,11 +204,3 @@ class DNeoQwen3ForCausalLM(DFlashQwen3ForCausalLM):
         return self.model.causal_head.step_logits(
             base_logits, projected, prev_token_ids, slot, self.logits_processor
         )
-
-    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
-        # speculators-format checkpoints may carry verifier-owned tensors that the
-        # drafter shares with the target at load time
-        def keep(item: tuple[str, torch.Tensor]) -> bool:
-            return not item[0].startswith(("verifier_", "embed_tokens", "lm_head"))
-
-        return super().load_weights(filter(keep, weights))

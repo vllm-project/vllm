@@ -119,22 +119,9 @@ def update_dflash2(config_dict: dict, pre_trained_config: dict) -> None:
 
 @register_speculator("dneo")
 def update_dneo(config_dict: dict, pre_trained_config: dict) -> None:
-    """Apply DNeo (arXiv:2611.21925) configuration transformations to the `dict`
-    used to construct the Transformers PreTrainedConfig.
+    """Apply DNeo (arXiv:2611.21925) configuration transformations.
 
-    DNeo runs on the DFlash runtime with DFlash-2's convolutions. Its encoder
-    reads each captured layer's hidden state as the target's attention input, so
-    `aux_hidden_state_layer_ids` are used as is: id `i` is the input of layer `i`
-    (the embeddings for 0), which is what the target captures for id `i`.
-
-    DNeo specific fields:
-    - feature_encoder / shared_feature_encoder / feature_source: only a shared
-        MoFA encoder over the normalized attention inputs is supported.
-    - prefix_only_attention: draft queries see the context and their anchor only.
-    - rejection_memory: draft queries also see the previous round's rejected
-        suffix (the verifier's features at the rejected positions), as K/V only.
-    - conv_kernel_size / conv_group_size: DFlash-2 convolutions.
-    - causal_head_rank / causal_head_folded_rank: the folded causal head.
+    `aux_hidden_state_layer_ids` are used as is: id `i` is layer `i`'s input.
     """
     encoder = (
         config_dict.get("feature_encoder", "mofa"),
@@ -160,8 +147,7 @@ def update_dneo(config_dict: dict, pre_trained_config: dict) -> None:
         "sample_from_anchor": config_dict.get("sample_from_anchor", False),
         "conv_kernel_size": config_dict.get("conv_kernel_size", 2),
         "conv_group_size": config_dict.get("conv_group_size", 16),
-        # every draft layer is non-causal: prefix-only attention is realized by
-        # the speculator's seq_lens (context + the anchor's key)
+        # prefix-only attention is set by the speculator's seq_lens
         "causal": False,
     }
     pre_trained_config["dneo_config"] = {
