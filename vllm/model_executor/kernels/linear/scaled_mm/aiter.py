@@ -338,8 +338,8 @@ class AiterPerTokenFp8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
     `gemm_a8w8_per_token_scale` for (N, K) with tuned configs up to TRITON_MAX_M
     (`torch._scaled_mm` above). Both take the weight as `[N, K]`."""
 
-    # Largest batch sent to the Triton GEMM. Above it, row-wise torch._scaled_mm
-    # was as fast or faster on the tuned shapes measured, so larger batches run there.
+    # Largest batch sent to the Triton GEMM; larger batches run on row-wise
+    # torch._scaled_mm.
     TRITON_MAX_M = 256
 
     def __init__(

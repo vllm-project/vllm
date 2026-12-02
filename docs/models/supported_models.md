@@ -810,11 +810,11 @@ Some models are supported only via the [Transformers modeling backend](#transfor
     FP8 W8A8, with the per-token activations quantized by the preceding norm where
     the selected FP8 kernel takes pre-quantized input. Enable it with
     `--quantization-config '{"linear": "fp8_per_channel", "ignore": ["*o_proj"]}'`.
-    Other online targets are rejected on these layers. Keep `o_proj` in BF16: FP8
-    costs more accuracy there, and the Ulysses prefill requires it. The DSpark
+    Other online targets are rejected on these layers. Keep `o_proj` in BF16
+    (FP8 `o_proj` is not validated, and the Ulysses prefill requires BF16). The DSpark
     draft (it does not take `--quantization-config`), the router and `lm_head`
     stay BF16. It lowers decode step time and frees BF16 weight memory for the KV
-    cache, at a small accuracy cost. It cannot be combined with LoRA,
+    cache. It cannot be combined with LoRA,
     `--monokernel` or `VLLM_ROCM_QUICK_REDUCE_QUANTIZATION=INT4`/`INT3`.
 
 !!! note
