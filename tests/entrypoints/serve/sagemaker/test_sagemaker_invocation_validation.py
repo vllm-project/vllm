@@ -78,3 +78,54 @@ def test_invalid_field_of_lower_priority_type_is_reported(embedding_server):
     error = _invocation_error(embedding_server, {**RERANK_BODY, "top_n": "x"})
 
     assert error["param"] == "body.top_n"
+
+
+@pytest.mark.cpu_test
+def test_invocations_routes_structured_decisions():
+    """A `/invocations` body routes to the structured-decisions (systemone)
+    handler.
+
+    SageMaker only calls `/invocations`, so systemone is reachable only if its
+    request type is registered in the dispatcher. Driving the real router with a
+    `state`/`questions` body (through an in-process `TestClient`, no engine)
+    catches a regression if that registration is dropped: the body would then
+    match no request type and never reach the handler.
+    """
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from vllm.entrypoints.serve.sagemaker.api_router import (
+        attach_router,
+        sagemaker_standards_bootstrap,
+    )
+
+    class _Decision:
+        def model_dump(self):
+            return {"object": "structured_decision", "answers": {"q": {}}}
+
+    class _Handler:
+        async def create_decision(self, request, raw_request):
+            return _Decision()
+
+    app = FastAPI()
+    attach_router(app, ())  # real router, no supported tasks / engine
+    app.state.serving_structured_decisions = _Handler()
+    client = TestClient(sagemaker_standards_bootstrap(app))
+
+    response = client.post(
+        "/invocations",
+        json={
+            "model": "m",
+            "state": "The package arrived broken.",
+            "questions": {
+                "q": {
+                    "type": "choice",
+                    "instructions": "Classify sentiment.",
+                    "criteria": {"positive": None, "negative": None},
+                }
+            },
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["object"] == "structured_decision"
