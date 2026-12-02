@@ -12,9 +12,11 @@ steps:
   - vllm/distributed
   - "!vllm/distributed/kv_transfer/"
   - tests/distributed
+  - vllm/v1/attention/ops/dcp.py
   commands:
   - pytest -v -s distributed/test_localization.py
   - pytest -v -s distributed/test_comm_ops.py
+  - pytest -v -s distributed/test_dcp_a2a.py -k test_chunked_a2a_reuses_peer_views_and_matches_one_shot
   - pytest -v -s distributed/test_cpu_all_reduce.py
   - pytest -v -s distributed/test_shm_broadcast.py
   - pytest -v -s distributed/test_shm_buffer.py
@@ -31,9 +33,14 @@ steps:
       source_file_dependencies:
       - vllm/distributed
       - tests/distributed
+      - vllm/models/kimi_k3/amd/sequence_parallel.py
+      - tests/models/kimi_k3/test_amd_sp_collectives.py
+      - vllm/v1/attention/ops/dcp.py
       - vllm/platforms/rocm.py
       commands:
       - pytest -v -s distributed/test_comm_ops.py
+      - pytest -v -s models/kimi_k3/test_amd_sp_collectives.py -k 'replicated or aux_hidden_states'
+      - pytest -v -s distributed/test_dcp_a2a.py -k test_chunked_a2a_reuses_peer_views_and_matches_one_shot
       - pytest -v -s distributed/test_shm_broadcast.py
       - pytest -v -s distributed/test_shm_buffer.py
       - pytest -v -s distributed/test_shm_storage.py

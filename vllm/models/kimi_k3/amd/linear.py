@@ -65,6 +65,7 @@ from vllm.model_executor.models.interfaces import (
     IsHybrid,
     MixtureOfExperts,
     SupportsPP,
+    SupportsReplaySSM,
 )
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
@@ -73,10 +74,24 @@ from vllm.model_executor.models.utils import (
     make_layers,
     maybe_prefix,
 )
-from vllm.models.kimi_k3.amd import sequence_parallel
+from vllm.models.kimi_k3.amd import (
+    akr_attnres,
+    akr_final,
+    akr_kda,
+    akr_moe,
+    akr_runtime,
+    akr_switch,
+    akr_target,
+    sequence_parallel,
+)
 from vllm.models.kimi_k3.amd.dsa import KimiK3DSAAttention
 from vllm.models.kimi_k3.amd.kda import KimiK3DeltaAttention
 from vllm.models.kimi_k3.amd.latent_moe_runner import ROCmLatentMoERunner
+from vllm.models.kimi_k3.amd.mega_moe import (
+    K3MegaMoERoutedExperts,
+    use_k3_mega_moe,
+    validate_k3_mega_moe,
+)
 from vllm.models.kimi_k3.amd.mla import KimiK3MultiHeadLatentAttentionWrapper
 from vllm.models.kimi_k3.amd.ops.attn_res import attn_res
 from vllm.models.kimi_k3.amd.specialized_decode.hooks import SpecializedDecodeMixin
@@ -285,6 +300,62 @@ def _apply_attn_res(
     return result
 
 
+def _apply_attn_res_partial(
+    prefix_sum: torch.Tensor | None,
+    block_residual: torch.Tensor,
+    proj: ReplicatedLinear,
+    norm: RMSNorm,
+    num_valid_blocks: int,
+    *,
+    partial: torch.Tensor,
+    output_norm: RMSNorm | None = None,
+    block_write_idx: int = -1,
+    quant_key: QuantKey | None = None,
+    return_prefix: bool = False,
+):
+    """`_apply_attn_res` with `delta` = all-reduce(`partial`) (a TP partial that was
+    left un-reduced, amd_kernels norm route): one fused launch when the kernel takes the
+    call, else the TP all-reduce and the stock AttnRes. `prefix_sum` None (block-write
+    layer after attention): the all-reduced partial becomes the prefix. With
+    `return_prefix` the result is (hidden, prefix_sum)."""
+    if quant_key is None and akr_attnres.fits(
+        partial,
+        prefix_sum,
+        block_residual,
+        proj,
+        norm,
+        num_valid_blocks,
+        output_norm=output_norm,
+        block_write_idx=block_write_idx,
+    ):
+        hidden, prefix_out = akr_attnres.fused(
+            partial,
+            prefix_sum,
+            block_residual,
+            proj,
+            norm,
+            num_valid_blocks,
+            output_norm=output_norm,
+            block_write_idx=block_write_idx,
+        )
+        return (hidden, prefix_out) if return_prefix else hidden
+    delta = akr_attnres.reduce(partial)
+    if prefix_sum is None:
+        prefix_sum, delta = delta, None
+    hidden = _apply_attn_res(
+        prefix_sum,
+        block_residual,
+        proj,
+        norm,
+        num_valid_blocks,
+        delta=delta,
+        output_norm=output_norm,
+        block_write_idx=block_write_idx,
+        quant_key=quant_key,
+    )
+    return (hidden, prefix_sum) if return_prefix else hidden
+
+
 class KimiMoE(nn.Module):
     def __init__(
         self,
@@ -314,6 +385,17 @@ class KimiMoE(nn.Module):
         self.routed_scaling_factor = config.routed_scaling_factor
         self.num_shared_experts = config.num_shared_experts
         self.layer_idx = layer_idx
+        additional = get_current_vllm_config().additional_config
+        requested = (
+            additional.get("k31_moe_front_pair", False)
+            if isinstance(additional, dict)
+            else False
+        )
+        if type(requested) is not bool:
+            raise ValueError("k31_moe_front_pair must be a boolean")
+        self._front_pair_requested = requested
+        self._front_pair_enabled = False
+        self.register_buffer("_front_pair_weight", None, persistent=False)
         self.padded_moe_intermediate_size = moe_intermediate_size
         min_moe_intermediate_per_partition = getattr(
             config, "min_moe_intermediate_per_partition", 256
@@ -423,7 +505,21 @@ class KimiMoE(nn.Module):
             self.routed_expert_norm = None
             self.routed_expert_up_proj = None
             self.routed_output_transform = None
+        if self.use_latent_moe and self.shared_experts is not None:
+            from vllm.models.kimi_k3.amd.specialized_decode.runtime.wide import (
+                lay_out_front,
+            )
 
+            # the specialized decode's wide launch reads the router, latent down
+            # and shared gate_up weights as one tensor
+            lay_out_front(get_current_vllm_config(), self)
+
+        # --moe-backend aiter_mega_moe (P/D prefill node): EP over the TP
+        # group through AITER MegaMoEV2 for the routed experts only.
+        routed_experts_cls = None
+        if self.use_latent_moe and use_k3_mega_moe():
+            validate_k3_mega_moe(get_current_vllm_config())
+            routed_experts_cls = K3MegaMoERoutedExperts
         self.experts = FusedMoEFactory(
             shared_experts=self.shared_experts,
             num_experts=num_experts,
@@ -445,7 +541,11 @@ class KimiMoE(nn.Module):
             routed_input_transform=self.routed_expert_down_proj,
             routed_output_transform=self.routed_output_transform,
             runner_cls=ROCmLatentMoERunner if self.use_latent_moe else None,
+            routed_experts_cls=routed_experts_cls,
         )
+        # amd_kernels moe/gemm routes (akr_moe): the decode chain of this layer
+        self._akr_moe = self.use_latent_moe and akr_moe.setup(self, config)
+        self._akr_state = None
         moe_parallel = self.experts.moe_config.moe_parallel_config
         if (
             isinstance(self.routed_expert_down_proj, KimiRoutedInputLinear)
@@ -470,13 +570,38 @@ class KimiMoE(nn.Module):
                 moe_intermediate_size // self.tp_size
             )
 
+    def prepare_front_pair(self) -> None:
+        self._front_pair_enabled = False
+        if not self._front_pair_requested:
+            return
+        from vllm.models.kimi_k3.amd.ops.moe_front import prepare_front_pair
+
+        self._front_pair_enabled = prepare_front_pair(self)
+        logger.info_once("K3 MoE front pair enabled=%s", self._front_pair_enabled)
+
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         num_tokens, hidden_size = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_size)
-        router_logits, _ = self.gate(hidden_states)
-        final_hidden_states = self.experts(
-            hidden_states=hidden_states, router_logits=router_logits
-        )
+        if (
+            not self._front_pair_enabled
+            and self._akr_state is not None
+            and akr_moe.eligible(self, hidden_states)
+        ):
+            return akr_moe.forward(self, hidden_states).view(num_tokens, hidden_size)
+        if self._front_pair_enabled:
+            router_logits, routed_input = torch.ops.vllm.k3_moe_front_pair(
+                hidden_states, self._front_pair_weight, self.gate.output_size
+            )
+            final_hidden_states = self.experts(
+                hidden_states=routed_input,
+                router_logits=router_logits,
+                shared_experts_input=hidden_states,
+            )
+        else:
+            router_logits, _ = self.gate(hidden_states)
+            final_hidden_states = self.experts(
+                hidden_states=hidden_states, router_logits=router_logits
+            )
         return final_hidden_states.view(num_tokens, hidden_size)
 
 
@@ -746,6 +871,14 @@ class KimiDecoderLayer(nn.Module):
             config.hidden_size, eps=config.rms_norm_eps
         )
 
+        # amd_kernels norm route (akr_attnres): the attention o_proj output / the MoE
+        # output stay TP partials and the next fused all-reduce + AttnRes sums them. Set
+        # by KimiLinearForCausalLM.process_weights_after_loading (_akr_setup_deferral).
+        self._akr_attn_deferred = False  # self_attn.o_proj returns a TP partial
+        self._akr_mlp_deferred = False  # self.mlp returns a TP partial
+        # the incoming prefix_delta is a TP partial (the load-time chain; the model
+        # loop passes it per step as `prev_partial`, kernels in between)
+        self._akr_prev_deferred = False
         attn_res_block_size = config.attn_res_block_size
         self.use_attn_residuals = attn_res_block_size is not None
         if attn_res_block_size is not None:
@@ -788,15 +921,26 @@ class KimiDecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         residual: torch.Tensor | None,
         prefix_delta: torch.Tensor | None = None,
+        *,
+        prev_partial: bool = False,
+        defer_out: bool = False,
         **kwargs,
     ) -> (
         tuple[torch.Tensor, torch.Tensor]
         | tuple[torch.Tensor, torch.Tensor, torch.Tensor]
     ):
+        """`prev_partial`: `prefix_delta` is a TP partial (akr_attnres). `defer_out`:
+        the returned delta may be a TP partial (when `_akr_mlp_deferred`). The
+        defaults take and return the reduced delta: the model loop passes both."""
         if self.use_attn_residuals:
             assert residual is not None
             return self.forward_attn_residual(
-                positions, hidden_states, residual, prefix_delta
+                positions,
+                hidden_states,
+                residual,
+                prefix_delta,
+                prev_partial=prev_partial,
+                defer_out=defer_out,
             )
 
         assert prefix_delta is None
@@ -820,55 +964,86 @@ class KimiDecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         block_residual: torch.Tensor,
         prefix_delta: torch.Tensor | None,
+        prev_partial: bool | None = None,
+        defer_out: bool | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """See `forward`. None: the layer's load-time flags (`_akr_prev_deferred`,
+        and the MoE partial returned when `_akr_mlp_deferred`)."""
+        if prev_partial is None:
+            prev_partial = self._akr_prev_deferred
         prefix_sum = hidden_states
         attention_quant_key = (
             self.self_attn.get_input_quant_key()
             if isinstance(self.self_attn, (KimiK3DeltaAttention, KimiMLAAttention))
             else None
         )
-        hidden_states = _apply_attn_res(
+        pre_attn_args = (
             prefix_sum,
             block_residual,
             self.self_attention_res_proj,
             self.self_attention_res_norm,
             self.prev_valid_blocks,
-            delta=prefix_delta,
+        )
+        pre_attn_kwargs: dict[str, Any] = dict(
             output_norm=self.input_layernorm,
             block_write_idx=(self.block_write_idx if self.is_block_write_layer else -1),
             quant_key=attention_quant_key,
         )
+        if prev_partial and prefix_delta is not None:
+            # prefix_delta is the previous layer's TP partial
+            hidden_states = _apply_attn_res_partial(
+                *pre_attn_args, partial=prefix_delta, **pre_attn_kwargs
+            )
+        else:
+            hidden_states = _apply_attn_res(
+                *pre_attn_args, delta=prefix_delta, **pre_attn_kwargs
+            )
 
         if self.is_block_write_layer:
             prefix_sum = None
 
         hidden_states = self._run_self_attn(positions, hidden_states)
 
-        if prefix_sum is None:
-            prefix_sum = hidden_states
-            prefix_delta = None
-        else:
-            prefix_delta = hidden_states
-
         mlp_valid_blocks = self.prev_valid_blocks + (
             1 if self.is_block_write_layer else 0
         )
-        hidden_states = _apply_attn_res(
-            prefix_sum,
-            block_residual,
-            self.mlp_res_proj,
-            self.mlp_res_norm,
-            mlp_valid_blocks,
-            delta=prefix_delta,
-            output_norm=self.post_attention_layernorm,
-            quant_key=(
-                self.mlp.get_input_quant_key()
-                if isinstance(self.mlp, KimiMLP)
-                else None
-            ),
+        mlp_quant_key = (
+            self.mlp.get_input_quant_key() if isinstance(self.mlp, KimiMLP) else None
         )
+        if self._akr_attn_deferred:
+            # hidden_states is the o_proj TP partial
+            hidden_states, prefix_sum = _apply_attn_res_partial(
+                prefix_sum,
+                block_residual,
+                self.mlp_res_proj,
+                self.mlp_res_norm,
+                mlp_valid_blocks,
+                partial=hidden_states,
+                output_norm=self.post_attention_layernorm,
+                quant_key=mlp_quant_key,
+                return_prefix=True,
+            )
+        else:
+            if prefix_sum is None:
+                prefix_sum = hidden_states
+                prefix_delta = None
+            else:
+                prefix_delta = hidden_states
+            hidden_states = _apply_attn_res(
+                prefix_sum,
+                block_residual,
+                self.mlp_res_proj,
+                self.mlp_res_norm,
+                mlp_valid_blocks,
+                delta=prefix_delta,
+                output_norm=self.post_attention_layernorm,
+                quant_key=mlp_quant_key,
+            )
 
         hidden_states = self.mlp(hidden_states)
+        if self._akr_mlp_deferred and defer_out is False:
+            # the caller takes the reduced sum: the all-reduce the MoE skipped
+            hidden_states = akr_attnres.reduce(hidden_states)
         return prefix_sum, block_residual, hidden_states
 
 
@@ -1067,38 +1242,82 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
             block_residual[:, : residual.size(1), :].copy_(residual)
         residual = block_residual
         prefix_delta = None
+        # prefix_delta is a TP partial: the vLLM layer before left its MoE all-reduce
+        # to the next fused all-reduce + AttnRes (akr_attnres). Decided per step: a
+        # specialized decode kernel (`step.layer`) takes and returns the reduced delta.
+        partial = False
 
         for layer_idx, layer in enumerate(
             self.layers[self.start_layer : self.end_layer],
             start=self.start_layer,
         ):
             kernel = step.layer(layer_idx) if step is not None else None
-            hidden_states, residual, prefix_delta = (kernel or layer)(
-                positions, hidden_states, residual, prefix_delta
-            )
+            if kernel is not None:
+                if partial:
+                    prefix_delta = akr_attnres.reduce(prefix_delta)
+                    partial = False
+                hidden_states, residual, prefix_delta = kernel(
+                    positions, hidden_states, residual, prefix_delta
+                )
+            else:
+                hidden_states, residual, prefix_delta = layer(
+                    positions,
+                    hidden_states,
+                    residual,
+                    prefix_delta,
+                    prev_partial=partial,
+                    defer_out=True,
+                )
+                partial = layer._akr_mlp_deferred
             if (layer_idx + 1) in self.aux_hidden_state_layers:
                 self._maybe_add_hidden_state(
                     aux_hidden_states,
                     layer_idx + 1,
-                    hidden_states + prefix_delta,
+                    hidden_states
+                    + (akr_attnres.reduce(prefix_delta) if partial else prefix_delta),
                     residual,
                 )
 
+        last_deferred = partial
         if not get_pp_group().is_last_rank:
-            hidden_states = hidden_states + prefix_delta
+            hidden_states = hidden_states + (
+                akr_attnres.reduce(prefix_delta) if last_deferred else prefix_delta
+            )
             return IntermediateTensors(
                 {"hidden_states": hidden_states, "residual": residual}
             )
 
-        hidden_states = _apply_attn_res(
+        final_args = (
             hidden_states,
             residual,
             self.output_attn_res_proj,
             self.output_attn_res_norm,
             attn_res_block_num,
-            delta=prefix_delta,
         )
-        # NOTE: the final norm is applied in compute_logits instead of here.
+        if last_deferred:
+            # amd_kernels ATTNRES_AR (kdamoe): the last layer's TP partial is reduced
+            # by the fused all-reduce + AttnRes kernel (it owns the last-layer path)
+            # (FINALNORM also on: the same kernel applies the final norm, keeping
+            # FINALNORM's "forward returns normed hidden states" contract)
+            hidden_states = _apply_attn_res_partial(
+                *final_args,
+                partial=prefix_delta,
+                output_norm=self.norm if akr_final.applied(self) else None,
+            )
+        elif akr_final.applied(self):
+            # amd_kernels FINALNORM: attn_res + the final norm in one launch
+            hidden_states = akr_final.final_hidden(
+                self,
+                lambda: _apply_attn_res(*final_args, delta=prefix_delta),
+                hidden_states,
+                residual,
+                prefix_delta,
+                attn_res_block_num,
+            )
+        else:
+            hidden_states = _apply_attn_res(*final_args, delta=prefix_delta)
+        # NOTE: the final norm is applied in compute_logits instead of here
+        # (unless akr_final.applied).
         if aux_hidden_states:
             return hidden_states, aux_hidden_states
         return hidden_states
@@ -1271,6 +1490,7 @@ class KimiLinearForCausalLM(
     MixtureOfExperts,
     IsHybrid,
     SpecializedDecodeMixin,
+    SupportsReplaySSM,
 ):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         # raises for an unsupported deployment before any weight is allocated
@@ -1365,6 +1585,116 @@ class KimiLinearForCausalLM(
         for module in self.modules():
             if isinstance(module, KimiK3MultiHeadLatentAttentionWrapper):
                 module.process_weights_after_loading()
+            elif isinstance(module, KimiMoE):
+                module.prepare_front_pair()
+                # No-op unless VLLM_ROCM_K31_LATENT_UP_PROJ_DP or
+                # VLLM_ROCM_K31_SHARED_EXPERT_DP is set on a MegaMoE prefill
+                # node. Collective: every rank runs the modules in the same
+                # order.
+                sequence_parallel.prepare_mega_local(module)
+        # amd_kernels: kdamoe layer routes, then the non-layer routes (both are TP
+        # collectives: same order on every rank)
+        self._akr_setup()
+        akr_target.setup(self)
+
+    def _akr_setup(self) -> None:
+        """amd_kernels kdamoe routes that need the loaded weights: layer states of the
+        MoE chain, the 8-rank communicators (a TP collective: every rank takes the same
+        branches, they depend only on config and env), the deferred all-reduces and the
+        capture-stream pre-warm."""
+        model = self.model
+        layers = model.layers[model.start_layer : model.end_layer]
+        moes = [
+            layer.mlp
+            for layer in layers
+            if isinstance(layer.mlp, KimiMoE) and layer.mlp._akr_moe
+        ]
+        # specialized decode: on for the layers vLLM runs (VLLM_KIMI_SD_ATTNRES_AR);
+        # the forward decides the deferral per step around its kernels
+        sd = self.specialized_decode_config is not None
+        attnres = (
+            (not sd or akr_attnres.sd_allowed())
+            and model.config.attn_res_block_size is not None
+            and akr_attnres.enabled(self.vllm_config)
+        )
+        latent = bool(moes) and akr_switch.on("LATENT_AR")
+        if attnres or latent:
+            hidden = model.config.hidden_size
+            akr_runtime.init_comms(
+                attnres=attnres,
+                latent=latent,
+                hidden=hidden,
+                up_rows=hidden // get_tensor_model_parallel_world_size(),
+                latent_dim=moes[0].moe_hidden_size if moes else 0,
+            )
+        ok_moe = [m for m in moes if akr_moe.prepare(m)]
+        n_tail = sum(m.experts._akr_tail is not None for m in moes)
+        fused_ar = attnres and akr_runtime.attnres_comm is not None
+        if fused_ar:
+            prev = False
+            for layer in layers:
+                layer._akr_prev_deferred = prev
+                if layer.use_attn_residuals:
+                    layer.self_attn.o_proj.reduce_results = False
+                    layer._akr_attn_deferred = True
+                mlp = layer.mlp
+                if (
+                    layer.use_attn_residuals
+                    and isinstance(mlp, KimiMoE)
+                    and mlp.use_latent_moe
+                    and mlp.experts._tail_shardable
+                    and not mlp.experts._fused_output_is_reduced
+                    and not mlp.experts.moe_config.is_sequence_parallel
+                ):
+                    mlp.experts._akr_defer_final = True
+                    layer._akr_mlp_deferred = True
+                prev = layer._akr_mlp_deferred
+        if fused_ar:
+            akr_attnres.warm_up(layers[0])
+        kda_layer = next(
+            (
+                layer.self_attn
+                for layer in layers
+                if isinstance(layer.self_attn, KimiK3DeltaAttention)
+                and layer.self_attn._akr_decode
+            ),
+            None,
+        )
+        if kda_layer is not None:
+            spec = self.vllm_config.speculative_config
+            akr_kda.warm_up(
+                kda_layer, 1 + (spec.num_speculative_tokens if spec is not None else 0)
+            )
+        if ok_moe:
+            # one layer's weights are enough to allocate the shared stream workspaces
+            akr_moe.prewarm_capture_stream(ok_moe[0])
+            # the capture streams borrow this stream's set: no set per stream
+            akr_runtime.register_stream_workspaces(akr_moe.swap_stream_workspaces)
+            akr_runtime.register_prewarm(
+                lambda m=ok_moe[0]: akr_moe.prewarm_capture_stream(m)
+            )
+        tail_moe = next((m for m in moes if m.experts._akr_tail is not None), None)
+        if tail_moe is not None:
+            akr_moe.warm_tail(tail_moe)
+        if fused_ar or ok_moe:
+            akr_runtime.install_capture_hook()
+        logger.info(
+            "amd_kernels kdamoe: moe chain on %d/%d MoE layers, latent tail kernel on "
+            "%d layers, fused all-reduce + AttnRes %s",
+            len(ok_moe),
+            len(moes),
+            n_tail,
+            "on" if fused_ar else "off",
+        )
+        if sd:
+            logger.info(
+                "Kimi-K3 specialized decode: fused all-reduce + AttnRes %s "
+                "(VLLM_KIMI_SD_ATTNRES_AR=%s)",
+                "on the layers vLLM runs; the kernels take the reduced delta"
+                if fused_ar
+                else "off",
+                "1" if akr_attnres.sd_allowed() else "0",
+            )
 
     def compute_logits(
         self,
@@ -1372,8 +1702,29 @@ class KimiLinearForCausalLM(
     ) -> torch.Tensor | None:
         # The model's final norm is applied here, not at the end of forward.
         self.after_specialized_decode_step()
-        hidden_states = self.model.norm(hidden_states, None)
+        if not akr_final.applied(self.model):
+            hidden_states = self.model.norm(hidden_states, None)
+        logits = akr_target.compute_logits(self, hidden_states)
+        if logits is not None:
+            return logits
         return self.logits_processor(self.lm_head, hidden_states)
+
+    def compute_logits_local(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """This rank's vocabulary shard of the logits (batch-sharded sampling)."""
+        self.after_specialized_decode_step()
+        if not akr_final.applied(self.model):
+            hidden_states = self.model.norm(hidden_states, None)
+        return self.logits_processor(self.lm_head, hidden_states, skip_gather=True)
+
+    def compute_logits_owned(self, hidden_states, sorted_logits_indices, metadata):
+        """Model-runner hook: the sampled rows' full logits from the amd_kernels
+        owner exchange, or None for the stock gather + all-to-all."""
+        logits = akr_target.compute_logits_owned(
+            self, hidden_states, sorted_logits_indices, metadata
+        )
+        if logits is not None:
+            self.after_specialized_decode_step()
+        return logits
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)

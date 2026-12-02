@@ -42,6 +42,7 @@ logger = init_logger(__name__)
 if TYPE_CHECKING:
     from torch.distributed import ProcessGroup
 
+    from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
     from vllm.distributed.parallel_state import GroupCoordinator
 
 
@@ -637,7 +638,9 @@ def _dcp_a2a_send_recv_buffers(
 # transposed [H, B] buffer) change from step to step; only scalar loads use
 # them, so the kernel compiles once per NUM_SEQS_POW2 bucket instead of once
 # per their alignments (see dcp_shardq.context.warm_up_dcp_fallback).
-@triton.jit(do_not_specialize=["num_seqs", "lse_stride_B", "lse_stride_H"])
+@triton.jit(
+    do_not_specialize=["num_seqs", "row_offset", "lse_stride_B", "lse_stride_H"]
+)
 def _dcp_a2a_pack_send_kernel(
     out_ptr,
     lse_ptr,
@@ -645,6 +648,7 @@ def _dcp_a2a_pack_send_kernel(
     seq_lens_ptr,
     query_start_loc_ptr,
     num_seqs,
+    row_offset,
     out_stride_B,
     out_stride_H,
     out_stride_D,
@@ -661,7 +665,9 @@ def _dcp_a2a_pack_send_kernel(
     HAS_MASK: tl.constexpr,
     NUM_SEQS_POW2: tl.constexpr,
 ):
-    batch_idx = tl.program_id(0).to(tl.int64)
+    # send_idx: row in this chunk's send buffer; batch_idx: row in the batch.
+    send_idx = tl.program_id(0).to(tl.int64)
+    batch_idx = send_idx + row_offset
     local_head_idx = tl.program_id(1).to(tl.int64)
     d_offsets = tl.arange(0, HEAD_DIM)
 
@@ -689,7 +695,7 @@ def _dcp_a2a_pack_send_kernel(
         src_head_idx = rank_idx * H_PER_RANK + local_head_idx
         send_base = (
             rank_idx * send_stride_N
-            + batch_idx * send_stride_B
+            + send_idx * send_stride_B
             + local_head_idx * send_stride_H
         )
 
@@ -862,7 +868,9 @@ def _dcp_a2a_pack_send(
     lse_pack_dim: int,
     seq_lens: torch.Tensor | None = None,
     query_start_loc: torch.Tensor | None = None,
+    row_offset: int = 0,
 ) -> None:
+    # Packs batch rows [row_offset, row_offset + send_buffer.shape[1]).
     # The empty-shard mask is fused into the pack kernel below rather than
     # applied as a separate pass: the mask is a pure function of seq_lens and
     # query_start_loc, which are identical for every MLA layer in a step, while
@@ -870,7 +878,7 @@ def _dcp_a2a_pack_send(
     has_mask = _validate_dcp_empty_shard_args(seq_lens, query_start_loc)
     num_seqs = seq_lens.shape[0] if has_mask and seq_lens is not None else 0
 
-    grid = (cp_attn_out.shape[0], h_per_rank, 1)
+    grid = (send_buffer.shape[1], h_per_rank, 1)
     _dcp_a2a_pack_send_kernel[grid](
         cp_attn_out,
         cp_attn_lse,
@@ -878,6 +886,7 @@ def _dcp_a2a_pack_send(
         seq_lens,
         query_start_loc,
         num_seqs,
+        row_offset,
         cp_attn_out.stride(0),
         cp_attn_out.stride(1),
         cp_attn_out.stride(2),
@@ -905,18 +914,23 @@ def _dcp_a2a_unpack_combine(
     lse_pack_dim: int,
     return_lse: bool,
     is_lse_base_on_e: bool,
+    out: torch.Tensor | None = None,
+    out_lse: torch.Tensor | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    # out / out_lse, when given, are views to write into (one chunk of rows).
     world_size, num_tokens, h_per_rank, _ = recv_buffer.shape
-    out = torch.empty(
-        (num_tokens, h_per_rank, head_dim),
-        device=recv_buffer.device,
-        dtype=recv_buffer.dtype,
-    )
-    out_lse = torch.empty(
-        (num_tokens, h_per_rank) if return_lse else (1, 1),
-        device=recv_buffer.device,
-        dtype=torch.float32 if return_lse else recv_buffer.dtype,
-    )
+    if out is None:
+        out = torch.empty(
+            (num_tokens, h_per_rank, head_dim),
+            device=recv_buffer.device,
+            dtype=recv_buffer.dtype,
+        )
+    if out_lse is None:
+        out_lse = torch.empty(
+            (num_tokens, h_per_rank) if return_lse else (1, 1),
+            device=recv_buffer.device,
+            dtype=torch.float32 if return_lse else recv_buffer.dtype,
+        )
     grid = (num_tokens, h_per_rank, 1)
     _dcp_a2a_unpack_combine_kernel[grid](
         recv_buffer,
@@ -937,6 +951,111 @@ def _dcp_a2a_unpack_combine(
         RETURN_LSE=return_lse,
         LSE_PACK_DIM=lse_pack_dim,
     )
+    if return_lse:
+        return out, out_lse
+    return out
+
+
+def _dcp_a2a_pynccl_comm(cp_group: GroupCoordinator) -> PyNcclCommunicator | None:
+    pynccl_comm = getattr(
+        getattr(cp_group, "device_communicator", None), "pynccl_comm", None
+    )
+    if (
+        envs.VLLM_DCP_A2A_USE_PYNCCL
+        and pynccl_comm is not None
+        and not pynccl_comm.disabled
+    ):
+        return pynccl_comm
+    return None
+
+
+def _dcp_a2a_exchange(
+    send_buffer: torch.Tensor,
+    recv_buffer: torch.Tensor,
+    cp_group: GroupCoordinator,
+) -> None:
+    """All-to-all of packed [N, rows, H/N, D+pack] buffers over the DCP group."""
+    world_size = cp_group.world_size
+    pynccl_comm = _dcp_a2a_pynccl_comm(cp_group)
+    if pynccl_comm is not None:
+        sends = send_buffer.view(world_size, -1)
+        recvs = recv_buffer.view(world_size, -1)
+        pynccl_comm.group_start()
+        for peer in range(world_size):
+            pynccl_comm.send(sends[peer], peer)
+            pynccl_comm.recv(recvs[peer], peer)
+        pynccl_comm.group_end()
+    else:
+        work = dist.all_to_all_single(
+            recv_buffer.view(-1),
+            send_buffer.view(-1),
+            group=cp_group.device_group,
+            async_op=True,
+        )
+        work.wait()
+
+
+def _dcp_a2a_lse_reduce_chunked(
+    cp_attn_out: torch.Tensor,
+    cp_attn_lse: torch.Tensor,
+    cp_group: GroupCoordinator,
+    chunk: int,
+    h_per_rank: int,
+    lse_pack_dim: int,
+    return_lse: bool,
+    is_lse_base_on_e: bool,
+    seq_lens: torch.Tensor | None,
+    query_start_loc: torch.Tensor | None,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    # Same result as the one-shot path: every row is combined on its own, so
+    # splitting the rows changes nothing but the buffer size.
+    world_size = cp_group.world_size
+    B, _, D = cp_attn_out.shape
+    out = torch.empty(
+        (B, h_per_rank, D), device=cp_attn_out.device, dtype=cp_attn_out.dtype
+    )
+    out_lse = (
+        torch.empty((B, h_per_rank), device=cp_attn_out.device, dtype=torch.float32)
+        if return_lse
+        else None
+    )
+    send_buffer, recv_buffer = _dcp_a2a_send_recv_buffers(
+        (world_size, chunk, h_per_rank, D + lse_pack_dim),
+        device=cp_attn_out.device,
+        dtype=cp_attn_out.dtype,
+    )
+    needs_contiguous_tail = _dcp_a2a_pynccl_comm(cp_group) is None
+    for r0 in range(0, B, chunk):
+        rows = min(chunk, B - r0)
+        send = send_buffer[:, :rows]
+        recv = recv_buffer[:, :rows]
+        if rows < chunk and needs_contiguous_tail:
+            # The flat collective needs a contiguous buffer. PyNccl exchanges
+            # contiguous per-peer views and can retain the larger leading stride.
+            send = send.contiguous()
+            recv = torch.empty_like(send)
+        _dcp_a2a_pack_send(
+            cp_attn_out,
+            cp_attn_lse,
+            send,
+            world_size,
+            h_per_rank,
+            D,
+            lse_pack_dim,
+            seq_lens=seq_lens,
+            query_start_loc=query_start_loc,
+            row_offset=r0,
+        )
+        _dcp_a2a_exchange(send, recv, cp_group)
+        _dcp_a2a_unpack_combine(
+            recv,
+            D,
+            lse_pack_dim,
+            return_lse,
+            is_lse_base_on_e,
+            out=out[r0 : r0 + rows],
+            out_lse=out_lse[r0 : r0 + rows] if out_lse is not None else None,
+        )
     if return_lse:
         return out, out_lse
     return out
@@ -985,6 +1104,25 @@ def dcp_a2a_lse_reduce(
     H_per_rank = H // world_size
     lse_pack_dim = _dcp_a2a_lse_pack_dim(cp_attn_out.dtype)
 
+    # VLLM_ROCM_DCP_A2A_CHUNK_ROWS=C (eager only): combine C rows at a time, so
+    # the two a2a buffers are [N, C, H/N, D+2] instead of [N, B, ...]. On a large
+    # prefill they are ~1 GiB each and change size every step, which fragments
+    # the caching allocator. A captured graph keeps the one-shot path.
+    chunk = envs.VLLM_ROCM_DCP_A2A_CHUNK_ROWS
+    if 0 < chunk < B and not torch.cuda.is_current_stream_capturing():
+        return _dcp_a2a_lse_reduce_chunked(
+            cp_attn_out,
+            cp_attn_lse,
+            cp_group,
+            chunk,
+            H_per_rank,
+            lse_pack_dim,
+            return_lse,
+            is_lse_base_on_e,
+            seq_lens,
+            query_start_loc,
+        )
+
     send_buffer, recv_buffer = _dcp_a2a_send_recv_buffers(
         (world_size, B, H_per_rank, D + lse_pack_dim),
         device=cp_attn_out.device,
@@ -1003,13 +1141,7 @@ def dcp_a2a_lse_reduce(
         query_start_loc=query_start_loc,
     )
 
-    work = dist.all_to_all_single(
-        recv_buffer.view(-1),
-        send_buffer.view(-1),
-        group=cp_group.device_group,
-        async_op=True,
-    )
-    work.wait()
+    _dcp_a2a_exchange(send_buffer, recv_buffer, cp_group)
 
     return _dcp_a2a_unpack_combine(
         recv_buffer, D, lse_pack_dim, return_lse, is_lse_base_on_e

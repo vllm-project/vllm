@@ -15,7 +15,7 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.models.kimi_k3.amd.specialized_decode.levers import (
     DRAFTMETA,
     EAGERPREP,
-    lever_on,
+    preparation_on,
 )
 from vllm.models.kimi_k3.amd.specialized_decode.levers.runner import in_target_step
 from vllm.triton_utils import tl, triton
@@ -51,7 +51,7 @@ class KimiK3ModelState(MambaHybridModelState):
         super().initialize_kv_cache(kv_cache_config, block_tables)
         decode = self.language_model.specialized_decode
         if decode is not None:
-            decode.prepare_kv()
+            decode.prepare_kv(kv_cache_config)
 
     def note_draft_attn_layers(self, draft: set[str]) -> None:
         """From a DFlash-family drafter's ``set_attn`` (``levers.dspark``): the
@@ -67,7 +67,7 @@ class KimiK3ModelState(MambaHybridModelState):
         ``VLLM_K31_BEAT_DRAFTMETA``, in the runner's target step
         (``levers.runner.in_target_step``; not CUDA-graph capture or the
         drafter's calls), minus the draft-only ones."""
-        if not (self._draft_layers and in_target_step() and lever_on(DRAFTMETA)):
+        if not (self._draft_layers and in_target_step() and preparation_on(DRAFTMETA)):
             return attn_groups
         # The runner's groups are fixed once the KV cache is set up; filter once.
         target = self._target_groups
@@ -92,7 +92,7 @@ class KimiK3ModelState(MambaHybridModelState):
         model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
     ) -> dict[str, Any]:
         attn_groups = self.target_attn_groups(attn_groups)
-        if not lever_on(EAGERPREP):
+        if not preparation_on(EAGERPREP):
             return super().prepare_attn(
                 input_batch,
                 cudagraph_mode,

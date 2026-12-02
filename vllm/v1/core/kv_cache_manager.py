@@ -838,6 +838,23 @@ class KVCacheManager:
             truncated.append(list(group_blocks[:num_blocks]))
         return self.create_kv_cache_blocks(tuple(truncated))
 
+    def covers_computed_tokens(
+        self, blocks: KVCacheBlocks, num_computed_tokens: int
+    ) -> bool:
+        """Whether every cacheable non-Mamba group of a lookup result reaches
+        ``num_computed_tokens``, as ``truncate_computed_blocks`` requires."""
+        return all(
+            num_computed_tokens // manager.block_size <= len(group_blocks)
+            for group_blocks, manager, group in zip(
+                blocks.blocks,
+                self.coordinator.single_type_managers,
+                self.kv_cache_config.kv_cache_groups,
+                strict=True,
+            )
+            if group.kv_cache_spec.prefix_cacheable
+            and not isinstance(group.kv_cache_spec, MambaSpec)
+        )
+
     def take_new_block_ids(self) -> list[int]:
         """Drain and return new attention block IDs for zeroing."""
         ids: list[int] = []

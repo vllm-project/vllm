@@ -2,6 +2,40 @@ group: Kernels
 depends_on: 
   - image-build
 steps:
+- label: ":amd: (MI355) Kimi RecoverSSM verification"
+  key: amd-kimi-recoverssm-verify
+  device: mi355_1
+  dind: false
+  timeout_in_minutes: 20
+  working_dir: /vllm-workspace/
+  depends_on:
+    - image-build-amd
+  source_file_dependencies:
+    - vllm/models/kimi_k3/amd/akr_kda.py
+    - vllm/models/kimi_k3/amd/akr_switch.py
+    - vllm/models/kimi_k3/amd/kda.py
+    - vllm/models/kimi_k3/nvidia/ops/recoverssm.py
+    - tests/models/kimi_k3/akr/test_akr_kda.py
+    - tests/models/kimi_k3/akr/test_akr_switch.py
+  commands:
+    - uv pip install --system --no-deps flydsl==0.5.0 'git+https://github.com/Inferact/amd-kernels.git@e267aaac3a7417c0c57ff73c2fb2f9f265cb78c2'
+    - pytest -q tests/models/kimi_k3/akr/test_akr_switch.py tests/models/kimi_k3/akr/test_akr_kda.py
+
+- label: ":amd: (MI355) Kimi LM Head Capacity"
+  key: amd-kimi-lmhead-capacity
+  device: mi355_8
+  dind: false
+  timeout_in_minutes: 20
+  working_dir: /vllm-workspace/
+  depends_on:
+    - image-build-amd
+  source_file_dependencies:
+    - vllm/models/kimi_k3/amd/akr_lmhead.py
+    - tests/kernels/models/amd/akr_nonlayer_8rank.py
+  commands:
+    - uv pip install --system --no-deps flydsl==0.5.0 'git+https://github.com/Inferact/amd-kernels.git@b22dee33c1629ac51802f002cf5abaf1b7a9b4bf'
+    - python tests/kernels/models/amd/akr_nonlayer_8rank.py lmhead_capacity
+
 - label: ":nvidia: (H200 MIG 18GB) vLLM IR"
   key: vllm-ir-tests
   timeout_in_minutes: 35
@@ -481,6 +515,7 @@ steps:
       - tests/kernels/attention/test_rocm_triton_attn_dsv4.py
       - tests/kernels/attention/test_dcp_indexer_rocm.py
       - tests/kernels/attention/test_kimi_mxfp4_indexer.py
+      - tests/kernels/attention/test_kimi_fp4_indexer_fused_prep.py
       - tests/kernels/attention/test_rocm_aiter_flydsl_sparse_mla.py
       - vllm/models/kimi_k3/amd/ops/flydsl_sparse_mla.py
       - vllm/models/kimi_k3/amd/ops/flydsl_sparse_mla_gfx950.py
@@ -497,15 +532,18 @@ steps:
       - tests/kernels/attention/test_rocm_aiter_mla_decode_metadata.py
       - tests/kernels/attention/test_rocm_aiter_mla_fp8_support.py
       - tests/kernels/attention/test_rocm_aiter_mla_op_registration.py
+      - tests/v1/attention/test_rocm_aiter_mla_dcp_cprr_numerics.py
       commands:
       - amd-smi
       - pytest -v -s tests/kernels/attention/test_rocm_aiter_mla_decode_metadata.py
       - pytest -v -s tests/kernels/attention/test_rocm_aiter_mla_decode.py
       - pytest -v -s tests/kernels/attention/test_rocm_aiter_mla_fp8_support.py
       - pytest -v -s tests/kernels/attention/test_rocm_aiter_mla_op_registration.py
+      - pytest -v -s tests/v1/attention/test_rocm_aiter_mla_dcp_cprr_numerics.py
       - pytest -v -s tests/kernels/attention/test_rocm_triton_attn_dsv4.py::test_dsv41_adaptive_mla_swa_metadata_graph_replay
       - pytest -v -s tests/kernels/attention/test_dcp_indexer_rocm.py
       - pytest -v -s tests/kernels/attention/test_kimi_mxfp4_indexer.py
+      - pytest -v -s tests/kernels/attention/test_kimi_fp4_indexer_fused_prep.py
       - pytest -v -s tests/kernels/attention/test_rocm_aiter_flydsl_sparse_mla.py
       - pytest -v -s tests/kernels/attention/test_rocm_aiter_mla_sparse_index_remap.py
 

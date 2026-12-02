@@ -113,6 +113,52 @@ def const_live(per, n):
     return per * WAVES != n
 
 
+def x_regs(lane, wave, src, k, s, i, cm=0, ldk=None, k0=0, t0=0):
+    """Chunk i of this wave's ``mfmas`` token operands straight from the bf16
+    [S, ldk] rows at ``src`` (columns k0 .., rows t0 .. t0 + s - 1, a lane's
+    token clamped as ``mfmas``'): the 4 dwordx4 an LDS row would give it.
+    A wave reads only its own chunks, so no LDS tile is needed."""
+    _, n = chunks(k)
+    ldk = k if ldk is None else ldk
+    t = t0 + fx.min(lane % ROWS, s - 1)
+    ch = fx.min(wave + WAVES * i, n - 1)
+    base = (t * ldk + k0 + ch * KCH + (lane // ROWS) * 8) // 2
+    r = rsrc(src)
+    return [
+        fx.Vector(
+            bo.buffer_load(
+                r, base + 16 * q, vec_width=4, dtype=T.i32, cache_modifier=cm
+            )
+        )
+        for q in range(4)
+    ]
+
+
+def mfmas_regs(lane, wave, src, k, s, ops, cm=0, ldk=None, k0=0, t0=0, depth=None):
+    """``mfmas`` with the token operands from ``x_regs``: the same MFMAs in the
+    same order. A chunk's loads are issued ``depth`` chunks ahead of its
+    MFMAs (all of them before the first: one memory latency)."""
+    per, n = chunks(k)
+    depth = per if depth is None else depth
+    get = lambda i: x_regs(lane, wave, src, k, s, i, cm, ldk, k0, t0)  # noqa: E731
+    xs = [get(i) for i in range(min(depth, per))]
+    acc = fx.Vector.filled(4, 0.0, fx.Float32)
+    for i in range_constexpr(per):
+        if i + depth < per:
+            xs.append(get(i + depth))
+        live = wave + WAVES * i < n
+        for q in range_constexpr(4):
+            xb = xs[i][q]
+            if const_live(per, n):
+                xb = fx.Vector.from_elements(
+                    [live.select(xb[d], fx.Int32(0)) for d in range(4)], fx.Int32
+                )
+            acc = mfma_bf16(
+                ops[i][q].bitcast(fx.BFloat16), xb.bitcast(fx.BFloat16), acc
+            )
+    return acc
+
+
 @traced
 def rows_to_lds(tid, src, k, s, xl, xrow, cm=0, ldk=None, k0=0, t0=0):
     """Columns k0 .. k0 + k of token rows t0 .. t0 + s - 1 of the bf16 [S, ldk]

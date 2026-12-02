@@ -11,7 +11,6 @@ its blocks, and a decode rank completes only after all its writers did.
 """
 
 import threading
-from collections import OrderedDict
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any
@@ -316,13 +315,7 @@ def _connect(producer: Rank, consumers: list[Rank], dp_engine: str) -> None:
 
 
 def _consumer_wrapper() -> MoRIIOWrapper:
-    wrapper = MoRIIOWrapper.__new__(MoRIIOWrapper)
-    wrapper.lock = threading.Lock()
-    wrapper.done_write_cache_req_ids = []
-    wrapper.failed_write_cache_req_ids = []
-    wrapper._write_done_counts = {}
-    wrapper._terminal_transfer_ids = OrderedDict()
-    return wrapper
+    return MoRIIOWrapper()
 
 
 def _expected(

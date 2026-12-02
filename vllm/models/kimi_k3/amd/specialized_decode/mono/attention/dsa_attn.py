@@ -15,10 +15,14 @@ slice's partial (o normalized, the LSE) for M1b's combine (``mla_back``'s
 One launch, a CTA a (row t, slice j) of ``splits`` (P) slices a row: slice j
 attends to the row's indices ``idx[iptr[t] + j C : iptr[t] + min((j + 1) C,
 n_t)]`` (C = ``chunk``; n_t = ``iptr[t + 1] - iptr[t]``, at most 2048), one
-128-token tile at P = 16. The math is the stock kernel's: Q split to fp8 hi +
-lo against the raw fp8 latent (E8M0 the record's pow2 scale), the bf16 rope
-QK, P = exp2(s - m + 8), the V scale folded into P' (fp16), V^T from LDS
-(``ds_read_b64_tr_b8``). So P = 1 is the stock kernel, bit for bit.
+128-token tile at P = 16 (``splits_for`` halves P as the rows grow: a slice of
+2 or 4 tiles at 32 or 64 rows). With ``groups`` (DCP8: the 96 gathered heads
+as 8 groups of 12 over the rank's CSR of kept rows) a CTA a (row, head group,
+slice), the query and partials group-major. The math is the stock kernel's: Q
+split to fp8 hi + lo against the raw fp8 latent (E8M0 the record's pow2
+scale), the bf16 rope QK, P = exp2(s - m + 8), the V scale folded into P'
+(fp16), V^T from LDS (``ds_read_b64_tr_b8``). So P = 1 is the stock kernel,
+bit for bit.
 
 The partials: ``part_o`` [P, S, 12, 512] bf16 (f32 with ``part_fp32``),
 ``part_lse`` [P, S, 12] f32, natural log; an empty slice (j C >= n_t: rows
@@ -32,7 +36,10 @@ CTAs. ``fold`` reads the indexer's logical top-k row and the request's block
 table instead of the converter's rows: slot ``bt[tok // bs] * bsr + tok % bs``
 (``triton_convert_req_index_to_global_index``'s, its invalid entries 0), the
 block size ``bs`` a launch's (the engine sets it after the builds), any size:
-``tok // bs`` a multiply by ``dsa_fold.fold_word``'s magic (``bsm``).
+``tok // bs`` a multiply by ``dsa_fold.fold_word``'s magic (``bsm``). With
+``qlen`` the step holds ``tokens / qlen`` requests and token t reads row
+t / qlen of a 2-D table (``bt_st`` int32 a row); without it every token reads
+the one row ``bt``.
 """
 
 from dataclasses import dataclass
@@ -97,6 +104,7 @@ from vllm.models.kimi_k3.amd.specialized_decode.mono.common.plan import (
     key_tuple,
     source_digest,
 )
+from vllm.v1.attention.ops.flydsl_kernels import _run_compiled
 
 TOPK = 2048  # the indexer's top-k: a row's indices at most
 TILE = _TILE  # the body's tokens a tile
@@ -110,15 +118,20 @@ _SOURCES = source_digest(".")
 
 @dataclass(frozen=True)
 class DsaAttnBuild:
-    tokens: int = 8  # S, the verify rows (one request: qlen)
+    tokens: int = 8  # S, the verify rows (whole requests)
     heads: int = NH  # a rank's; the body serves <= MAX_HEADS
     splits: int = 16  # P: slices a row
     chunk: int = 128  # C: indices a slice (P C >= 2048)
-    tile: int = _TILE  # the body's tokens a tile (C <= tile: a slice one tile)
+    tile: int = _TILE  # the body's tokens a tile (C a multiple past one tile)
     has_invalid: bool = False  # mask indices < 0 (the converter writes none)
     fold: bool = False  # the logical -> physical index fold in-kernel
     standalone: bool = True  # its own launch (256 threads), not a K2 stage
     part_fp32: bool = False  # debug: f32 partial o
+    # rows a request (``fold``): 0, one request a step on the 1-D table ``bt``
+    qlen: int = 0
+    # head groups of `heads` a token (DCP8: the 96 gathered heads as 8 x 12): a
+    # work item a (token, group, split), the query and partials group-major
+    groups: int = 1
 
 
 ABI = KernelAbi(
@@ -132,6 +145,7 @@ ABI = KernelAbi(
         "topk",
         "topk_st",
         "bt",
+        "bt_st",
         "part_o",
         "part_lse",
         "c_log2",
@@ -148,19 +162,31 @@ BARRIERS = {"pre": 0, "tile": 3, "end": 1}
 
 def check(key: DsaAttnBuild) -> None:
     assert 1 <= key.heads <= MAX_HEADS and RECORD_BYTES == 656
-    assert key.tokens * key.splits <= BLOCKS
-    assert key.chunk * key.splits >= TOPK and key.chunk <= key.tile == _TILE
+    assert key.tokens * key.groups * key.splits <= BLOCKS and key.groups >= 1
+    assert key.chunk * key.splits >= TOPK and key.tile == _TILE
+    # a split's chunk in whole tiles (several past 16 splits)
+    assert key.chunk <= key.tile or key.chunk % key.tile == 0
+    assert key.qlen == 0 or (key.fold and key.tokens % key.qlen == 0)
+
+
+def splits_for(tokens: int, p: int = 16) -> int:
+    """Slices a row at ``tokens`` rows: ``p``, halved (to at least 4) until the
+    work items fit the grid (16 up to 16 rows, 8 at 32, 4 at 64)."""
+    while p > 4 and tokens * p > BLOCKS:
+        p //= 2
+    return p
 
 
 def geometry(key: DsaAttnBuild) -> tuple[int, int]:
-    """(items, cta0): the (row, slice) items, on CTAs cta0 .. BLOCKS - 1 in K2
-    (item v on CTA cta0 + v; a row's P items consecutive, over every XCD)."""
-    items = key.tokens * key.splits
+    """(items, cta0): the (row, [head group,] slice) items, on CTAs cta0 ..
+    BLOCKS - 1 in K2 (item v on CTA cta0 + v; a row's P items consecutive,
+    over every XCD)."""
+    items = key.tokens * key.groups * key.splits
     return items, BLOCKS - items
 
 
 def partial_shapes(key: DsaAttnBuild):
-    p, s, h = key.splits, key.tokens, key.heads
+    p, s, h = key.splits, key.tokens, key.groups * key.heads
     return (p, s, h, KVL), (p, s, h)
 
 
@@ -177,13 +203,19 @@ def _bar(bars: dict, phase: str) -> None:
 
 @traced
 def _slice(c, key: DsaAttnBuild, v):
-    """Item v's row qi, slice sj, its indices' first position r_beg in ``src``
-    (the converter's rows, or with ``fold`` the logical top-k), r_len of them
-    and nt tiles (wave-uniform). The body's and ``_shadow``'s, the same loads."""
-    P, C = key.splits, key.chunk
+    """Item v's row qi, head group gi, slice sj, its indices' first position
+    r_beg in ``src`` (the converter's rows, or with ``fold`` the logical
+    top-k), r_len of them and nt tiles (wave-uniform). The body's and
+    ``_shadow``'s, the same loads."""
+    P, C, G = key.splits, key.chunk, key.groups
     a = c["args"]
     lane = fx.Int32(c["tid"]) % 64
-    qi = fx.Int32(v) // P  # the query row
+    if const_expr(G == 1):
+        qi = fx.Int32(v) // P  # the query row
+        gi = fx.Int32(0)
+    else:
+        qi = fx.Int32(v) // (P * G)
+        gi = (fx.Int32(v) // P) % G
     sj = fx.Int32(v) % P  # its slice
     ip_t = GTensor(a["iptr"], dtype=T.i32, shape=(-1,))
     if const_expr(key.fold):
@@ -217,7 +249,7 @@ def _slice(c, key: DsaAttnBuild, v):
         o_ = fx.Int32(lastp).shuffle_xor(sh, 64)
         lastp = (o_ > lastp).select(o_, lastp)
     nt = _readfirstlane((lastp + (_TILE - 1)) // _TILE)
-    return qi, sj, src, r_beg, r_len, nt
+    return qi, gi, sj, src, r_beg, r_len, nt
 
 
 @traced
@@ -255,7 +287,7 @@ def _shadow(c, key: DsaAttnBuild, v):
 @traced
 def _body(c, key: DsaAttnBuild, v):
     """The stock kernel's body over item v's slice, waves 0 .. 3."""
-    H, S = key.heads, key.tokens
+    H, S, G = key.heads, key.tokens, key.groups
     has_invalid = key.has_invalid
     a = c["args"]
     tid = fx.Int32(c["tid"])
@@ -275,11 +307,17 @@ def _body(c, key: DsaAttnBuild, v):
     base = _readfirstlane(fx.ptrtoint(c["lds"]))
     c_log2 = fx.Int32(a["c_log2"]).bitcast(fx.Float32)
     stride_q, stride_qh = a["stride_q"], a["stride_qh"]
-    qi, sj, src, r_beg, r_len, nt = _slice(c, key, v)
+    qi, gi, sj, src, r_beg, r_len, nt = _slice(c, key, v)
     if const_expr(key.fold):
-        # the request's block table row, its idx_bytes / 4 blocks
+        # the request's block table row: idx_bytes / 4 blocks, or with qlen
+        # row qi / qlen of bt_st blocks each
         bt_t = _BoundedI32(a["bt"], a["idx_bytes"])
-        nblk = fx.Int32(a["idx_bytes"]) // 4
+        if const_expr(key.qlen > 0):
+            nblk = fx.Int32(a["bt_st"])
+            bt_row = (qi // key.qlen) * nblk
+        else:
+            nblk = fx.Int32(a["idx_bytes"]) // 4
+            bt_row = fx.Int32(0)
         # the pitch; ``fold_word``'s m, block size and shift s = 31 + L
         bsr = fx.Int32(a["bsr"])
         bsm = fx.Int64(a["bsm"])
@@ -290,7 +328,9 @@ def _body(c, key: DsaAttnBuild, v):
     # ---- Q prologue: lane (h = t, g) holds all 128 dims of block g as fp8 hi/lo
     h_ok = t < H
     h_safe = h_ok.select(t, fx.Int32(0))
-    q_row = (qi * stride_q + h_safe * stride_qh) // 2  # i32 units (bf16 pairs)
+    # the item's heads: group gi's, gi H .. of the token's G H
+    hq = h_safe if const_expr(G == 1) else gi * H + h_safe
+    q_row = (qi * stride_q + hq * stride_qh) // 2  # i32 units (bf16 pairs)
     q8, qs, q8l, qsl = _q_prologue(q_t, q_row, g, h_ok)
     qr = [
         Vec(q_t.load(q_row + (_L + 32 * i) // 2 + g * 4, vec_size=4))
@@ -352,7 +392,9 @@ def _body(c, key: DsaAttnBuild, v):
             # blk = ix // bs for ix >= 0 (``dsa_fold``: exact below 2^31)
             blk = fx.Int32((fx.Int64(ix) * mag) >> bs_sh)
             ok = (ix >= 0) & (blk < nblk)
-            row = fx.Int32(bt_t[ok.select(blk, fx.Int32(0))]) * bsr + (ix - blk * bs)
+            row = fx.Int32(bt_t[bt_row + ok.select(blk, fx.Int32(0))]) * bsr + (
+                ix - blk * bs
+            )
             ix = ok.select(row, fx.Int32(-1 if has_invalid else 0))
         return (p < r_len).select(ix, fx.Int32(-1))
 
@@ -548,6 +590,8 @@ def _body(c, key: DsaAttnBuild, v):
     inv_l = has_l.select(fx.Float32(1.0) / l_tot, fx.Float32(0.0))
     # the partial's row: slice-major [P, S, H, 512]
     pr = sj * S + qi
+    if const_expr(G > 1):
+        pr = pr * G + gi
     o_elem = (pr * H + h_safe) * KVL + w * 128 + 4 * g
     for dc in range_constexpr(8):
         ov = Vec(fin[2 + dc])
@@ -618,6 +662,8 @@ def build(key: DsaAttnBuild):
     )
     name += "_fold" if key.fold else ""
     name += "_f32" if key.part_fp32 else ""
+    name += f"_q{key.qlen}" if key.qlen else ""
+    name += f"_g{key.groups}" if key.groups > 1 else ""
     name += "" if key.standalone else "_stage"
 
     @flyc.kernel(name=name, known_block_size=[threads, 1, 1])
@@ -631,6 +677,7 @@ def build(key: DsaAttnBuild):
         topk: Int64,
         topk_st: Int32,
         bt: Int64,
+        bt_st: Int32,
         part_o: Int64,
         part_lse: Int64,
         c_log2: Int32,
@@ -653,6 +700,7 @@ def build(key: DsaAttnBuild):
                 "topk": topk,
                 "topk_st": topk_st,
                 "bt": bt,
+                "bt_st": bt_st,
                 "part_o": part_o,
                 "part_lse": part_lse,
                 "c_log2": c_log2,
@@ -664,7 +712,9 @@ def build(key: DsaAttnBuild):
         if const_expr(key.standalone):
             cta(c, key, fx.Int32(fx.block_idx.x))
         else:
-            c["args"].update(stride_q=NH * ENTRY, stride_qh=ENTRY, topk_st=TOPK)
+            c["args"].update(
+                stride_q=key.groups * NH * ENTRY, stride_qh=ENTRY, topk_st=TOPK
+            )
             bid = fx.block_idx.x
             if bid >= cta0:
                 cta(c, key, bid - cta0)
@@ -680,6 +730,7 @@ def build(key: DsaAttnBuild):
         topk: Int64,
         topk_st: Int32,
         bt: Int64,
+        bt_st: Int32,
         part_o: Int64,
         part_lse: Int64,
         c_log2: Int32,
@@ -699,6 +750,7 @@ def build(key: DsaAttnBuild):
             topk,
             topk_st,
             bt,
+            bt_st,
             part_o,
             part_lse,
             c_log2,
@@ -748,11 +800,13 @@ def host_args(
     ``iptr[t]``), ``scale`` the softmax's. Without ``fold``: ``idx`` int32
     flat physical rows (row t's ``idx[iptr[t]:iptr[t + 1]]``). With it:
     ``topk`` the indexer's logical [>= S, 2048] int32, ``bt`` the request's
-    block table row (int32, dense), ``bsr`` the flat rows a block
+    block table row (int32, dense; with ``qlen`` the step's requests' rows of a
+    2-D table, a request a row), ``bsr`` the flat rows a block
     (``flat_kv_row_view``'s pitch) and ``bs`` the block size (any, < 2^26:
     ``bsm`` its ``fold_word``)."""
     assert q.dtype == torch.bfloat16 and q.stride(-1) == 1
-    assert q.shape[1:] == (key.heads, ENTRY) and q.size(0) >= key.tokens
+    assert q.shape[1:] == (key.groups * key.heads, ENTRY)
+    assert q.size(0) >= key.tokens
     assert q.stride(0) % 2 == 0 and q.stride(1) % 2 == 0
     assert kv.dtype == torch.uint8 and kv.shape[-1] == RECORD_BYTES
     assert kv.stride(0) == RECORD_BYTES and kv.data_ptr() % 16 == 0
@@ -768,20 +822,32 @@ def host_args(
         "topk": 0,
         "topk_st": 0,
         "bt": 0,
+        "bt_st": 0,
         "bsr": 0,
         "bsm": 0,
     }
     if key.fold:
         assert idx is None and topk.dtype == torch.int32 and bt.dtype == torch.int32
         assert topk.size(-1) == TOPK and topk.stride(-1) == 1
-        assert topk.size(0) >= key.tokens and bt.dim() == 1 and bt.stride(0) == 1
+        assert topk.size(0) >= key.tokens and bt.stride(-1) == 1
         assert 0 < bs <= bsr < 1 << 31
-        assert bt.numel() < 1 << 29
+        if key.qlen:
+            # a request a row; the kernel bounds a row's blocks by its stride
+            # (the top-k never names a block past the request's)
+            reqs = key.tokens // key.qlen
+            assert bt.dim() == 2 and bt.size(0) >= reqs
+            assert bt.stride(0) >= bt.size(1)
+            st, words = bt.stride(0), (reqs - 1) * bt.stride(0) + bt.size(1)
+        else:
+            assert bt.dim() == 1
+            st, words = 0, bt.numel()
+        assert words < 1 << 29
         out.update(
             topk=topk.data_ptr(),
             topk_st=topk.stride(0),
             bt=bt.data_ptr(),
-            idx_bytes=bt.numel() * 4,
+            bt_st=st,
+            idx_bytes=words * 4,
             bsr=bsr,
             bsm=fold_word(bs),
         )
@@ -803,4 +869,4 @@ def dsa_attn_launch(key: DsaAttnBuild, *, part_o, part_lse, **inputs):
     assert part_lse.is_contiguous()
     a = host_args(key, **inputs)
     a.update(part_o=part_o.data_ptr(), part_lse=part_lse.data_ptr())
-    build(key)(*ABI.pack(a), stream=torch.cuda.current_stream())
+    _run_compiled(build(key), *ABI.pack(a), torch.cuda.current_stream())

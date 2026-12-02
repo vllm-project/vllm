@@ -213,6 +213,13 @@ def _cap_allocator_headroom() -> None:
     reserved = torch.cuda.memory_reserved()
     nontorch = total - free - reserved
     cap = total - nontorch - gib * (1 << 30)
+    allocated = torch.accelerator.memory_allocated()
+    if allocated > cap:
+        raise RuntimeError(
+            f"Allocator headroom cannot be satisfied: {allocated / (1 << 30):.2f} "
+            f"GiB live exceeds the {cap / (1 << 30):.2f} GiB cap for {gib:.1f} "
+            "GiB headroom. The KV budget must include startup and runtime memory."
+        )
     frac = max(0.0, min(1.0, cap / total))
     torch.cuda.set_per_process_memory_fraction(frac)
     logger.info(
@@ -820,7 +827,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.vllm_config,
             self.device,
             cudagraph_mode,
-            decode_query_len=self.decode_query_len,
+            decode_query_lens=self.vllm_config.get_decode_cudagraph_query_lens(
+                self.decode_query_len
+            ),
             lora_capture_cases=self.lora_capture_cases,
             varlen_decode=self.adaptive_verification is not None,
             ubatch_runner=self.ubatch_runner,
@@ -1150,6 +1159,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         capture_decoder = self.cudagraph_manager.needs_capture()
         if not capture_encoder and not capture_decoder:
+            if not profile_only:
+                _cap_allocator_headroom()
             logger.warning(
                 "Skipping encoder and decoder CUDA graph capture. To enable "
                 "encoder capture, ensure `cudagraph_mm_encoder` is enabled; "
@@ -1718,9 +1729,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # The hidden states must be gathered in rank-owner-sorted order
             # before computing the partial-vocab logits, so that the all-to-all
             # produces full-vocab logits for just the locally-owned requests.
-            sample_hidden_states = hidden_states[sorted_logits_indices]
-            local_logits = self.model.compute_logits_local(sample_hidden_states)
-            logits = all_to_all_logits(local_logits, shard_metadata)
+            logits = None
+            owned = getattr(self.model, "compute_logits_owned", None)
+            if owned is not None:  # the model's own owner exchange; None: stock
+                logits = owned(hidden_states, sorted_logits_indices, shard_metadata)
+            if logits is None:
+                sample_hidden_states = hidden_states[sorted_logits_indices]
+                local_logits = self.model.compute_logits_local(sample_hidden_states)
+                logits = all_to_all_logits(local_logits, shard_metadata)
             logits = logits[:, : self.vocab_size]
         else:
             sample_hidden_states = hidden_states[input_batch.logits_indices]

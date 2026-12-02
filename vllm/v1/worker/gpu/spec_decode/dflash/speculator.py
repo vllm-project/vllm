@@ -164,7 +164,7 @@ class DFlashSpeculator(DraftModelSpeculator):
             self.vllm_config,
             self.device,
             cudagraph_mode,
-            decode_query_len=self.num_query_per_req,
+            decode_query_lens={self.num_query_per_req: self.max_num_reqs},
         )
 
     def capture(self) -> None:
@@ -429,12 +429,18 @@ class DFlashSpeculator(DraftModelSpeculator):
         if start == num_tokens:
             return
         if aux_hidden_states:
-            hidden_states = self.model.combine_hidden_states(
-                torch.cat([h[start:num_tokens] for h in aux_hidden_states], dim=-1)
-            )
-        else:
-            hidden_states = last_hidden_states[start:num_tokens]
-        self.hidden_states[start:num_tokens].copy_(hidden_states)
+            # The auxiliary projection acts independently on each token. Bound
+            # its concatenation's lifetime for drafters that opt into chunking;
+            # the FULL-graph staging above keeps its fixed addresses unchanged.
+            chunk_tokens = getattr(self, "_aux_combine_chunk_tokens", num_tokens)
+            for begin in range(start, num_tokens, chunk_tokens):
+                end = min(begin + chunk_tokens, num_tokens)
+                hidden_states = self.model.combine_hidden_states(
+                    torch.cat([h[begin:end] for h in aux_hidden_states], dim=-1)
+                )
+                self.hidden_states[begin:end].copy_(hidden_states)
+            return
+        self.hidden_states[start:num_tokens].copy_(last_hidden_states[start:num_tokens])
 
     def prepare_context_anchor(
         self,

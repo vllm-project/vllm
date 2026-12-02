@@ -777,6 +777,8 @@ def request_memory(
     init_snapshot: MemorySnapshot,
     cache_config: CacheConfig,
     external_weight_memory: int = 0,
+    *,
+    memory_headroom_bytes: int = 0,
 ) -> int:
     """Calculate the amount of memory required by vLLM, then validate
     that the current amount of free memory is sufficient for that.
@@ -784,6 +786,11 @@ def request_memory(
     requested_memory = math.ceil(
         init_snapshot.total_memory * cache_config.gpu_memory_utilization
     )
+    if memory_headroom_bytes < 0:
+        raise ValueError("memory_headroom_bytes must be nonnegative")
+    physical_budget = init_snapshot.free_memory - memory_headroom_bytes
+    if memory_headroom_bytes and physical_budget <= 0:
+        raise ValueError("Free memory on startup cannot satisfy requested headroom")
 
     if external_weight_memory > 0:
         engine_memory = requested_memory - external_weight_memory
@@ -797,6 +804,8 @@ def request_memory(
                 f"{format_gib(requested_memory)} GiB). Increase GPU memory "
                 "utilization or reduce GPU memory used by other processes."
             )
+        if memory_headroom_bytes:
+            engine_memory = min(engine_memory, physical_budget)
         if init_snapshot.free_memory < engine_memory:
             raise ValueError(
                 f"Free memory on device {init_snapshot.device_} "
@@ -818,6 +827,8 @@ def request_memory(
         )
         return engine_memory
 
+    if memory_headroom_bytes:
+        requested_memory = min(requested_memory, physical_budget)
     if init_snapshot.free_memory < requested_memory:
         raise ValueError(
             f"Free memory on device {init_snapshot.device_} "

@@ -145,13 +145,35 @@ single loop handles chunked prefill, prefix caching and speculative decoding.
 
 ### Scheduling Policies
 
-Two policies are supported via `--scheduling-policy`:
+Policies are selected via `--scheduling-policy`:
 
 - **FCFS** (default): requests are scheduled first-come, first-served. When
     the KV cache is exhausted, the last-admitted running request is preempted.
 - **Priority**: requests carry an integer `priority` field. When the KV cache
     is exhausted, the running request with the lowest priority (highest
     `priority` value, then latest arrival time) is preempted.
+- **shortest_prefill_first** (opt-in): before each step, sort requests with
+    known remaining prefill lengths within their existing queue positions.
+    Running prefills use uncomputed prompt tokens; KV-holding requests use
+    their remaining tokens; ordinary waiting requests use completed external
+    lookup hints. Requests without a known hint and decode requests retain
+    their positions. Ties preserve order. The policy does not issue cache
+    lookups, reserve short-job budget, or change the admission/loading path.
+    SimpleCPU supplies passive hints from normal lookup; other connectors
+    without hints retain their waiting order. FCFS remains the default.
+
+    `--cache-aware-prefill-admission` optionally extends this policy with
+    bounded, read-only local metadata estimates for new waiting requests and
+    a shared token reservation for shorter prefills. It requires chunked
+    prefill. Estimates do not initiate network requests, pin blocks, update LRU
+    order or authorize cache reuse; normal admission repeats the authoritative
+    lookup. Unknown requests retain their positions. The reservation is shared
+    across running long prefills so a later one cannot consume it again.
+    Completed KV restores are finalized before this reservation is calculated,
+    so their remaining prefill work can participate in admission immediately.
+    Existing decodes keep their normal budget priority. No reservation is made
+    without an available request slot or enough budget for two aligned chunks.
+    The extension is disabled by default and does not change FCFS.
 
 ### Preemption
 

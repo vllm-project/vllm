@@ -16,8 +16,128 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     MLAAttentionSpec,
     SlidingWindowMLASpec,
+    SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
+    is_full_attention_spec,
+    iter_layer_specs,
 )
+
+
+def select_read_attention_blocks(
+    block_ids: list[int],
+    spec: KVCacheSpec,
+    num_computed_tokens: int,
+    dcp_size: int,
+) -> list[int]:
+    """Select a computed prefix's live span from an absolute block table.
+
+    Both peers must use the producer's computed length, not the consumer's
+    allocation length (which also includes the final token and draft slots).
+    """
+    if num_computed_tokens < 0 or dcp_size < 1:
+        raise ValueError("Invalid computed length or DCP size for READ")
+    block_size = spec.block_size * (dcp_size if spec.dcp_sharded else 1)
+    end = (num_computed_tokens + block_size - 1) // block_size
+    if end > len(block_ids):
+        raise ValueError("READ block table does not cover the computed prefix")
+    return select_prompt_attention_blocks(
+        block_ids, spec, num_computed_tokens, dcp_size
+    )
+
+
+def select_prompt_attention_blocks(
+    block_ids: list[int],
+    spec: KVCacheSpec,
+    num_prompt_tokens: int,
+    dcp_size: int,
+) -> list[int]:
+    """Select the prompt's retained span from an absolute-position block table.
+
+    Trim speculative tail allocations before selecting the sliding window;
+    selecting a suffix of the allocation would shift it into the lookahead.
+    """
+    start, end, _ = _prompt_block_span(spec, num_prompt_tokens, dcp_size)
+    return list(block_ids[start:end])
+
+
+def count_local_prefix_blocks(
+    spec: KVCacheSpec,
+    num_prompt_tokens: int,
+    dcp_size: int,
+    num_local_tokens: int,
+) -> int:
+    """Count the leading prompt blocks that end at or before num_local_tokens.
+
+    The blocks are those of select_prompt_attention_blocks(). The decoder
+    already has them from its local prefix cache, so a WRITE producer does
+    not need to send them. A block that only partly covers the local prefix
+    is not counted.
+    """
+    start, end, block_size = _prompt_block_span(spec, num_prompt_tokens, dcp_size)
+    return max(0, min(num_local_tokens // block_size, end) - start)
+
+
+def _prompt_block_span(
+    spec: KVCacheSpec, num_prompt_tokens: int, dcp_size: int
+) -> tuple[int, int, int]:
+    """Return (start, end, block_size) of the prompt's retained block span."""
+    block_size = spec.block_size * (dcp_size if spec.dcp_sharded else 1)
+    end = (num_prompt_tokens + block_size - 1) // block_size
+    start = 0
+    if isinstance(spec, SlidingWindowSpec) and not isinstance(
+        spec, SlidingWindowMLASpec
+    ):
+        start = max(0, num_prompt_tokens - spec.num_retained_tokens) // block_size
+    return start, end, block_size
+
+
+def num_locally_cached_read_blocks(
+    group_spec: KVCacheSpec, num_local_hit_tokens: int, dcp_size: int
+) -> int:
+    """Leading blocks of a group's READ span that the consumer's prefix cache
+    already holds.
+
+    Only full-attention groups keep every block below the local hit. A sliding
+    window's blocks there can be retired, or lag the full-attention hit, so its
+    retained window is always read.
+    """
+    if num_local_hit_tokens <= 0 or not is_full_attention_spec(group_spec):
+        return 0
+    spec = next(iter(iter_layer_specs(group_spec)))
+    block_size = spec.block_size * (dcp_size if spec.dcp_sharded else 1)
+    return num_local_hit_tokens // block_size
+
+
+def pair_write_dcp_fanout_blocks(
+    local_block_ids: list[int],
+    remote_block_ids: list[int],
+    dcp_size: int,
+    dcp_rank: int,
+    num_skip_blocks: int = 0,
+) -> tuple[list[int], list[int]]:
+    """The (prefill block, decode block) pairs one prefill DCP rank writes for
+    a DCP-sharded group, from a DCP-sharded prefill into a DCP1 decode.
+
+    With the interleave equal to the block size, prefill DCP rank r keeps in
+    its block j the tokens of decode block dcp_size * j + r. Decode blocks
+    below num_skip_blocks (the decode's local prefix hit) and past the end of
+    the decode table are not written. A rank can be left with no pair.
+    """
+    if dcp_size < 1 or not 0 <= dcp_rank < dcp_size or num_skip_blocks < 0:
+        raise ValueError(
+            f"Invalid DCP fan-out pairing: dcp_size={dcp_size}, "
+            f"dcp_rank={dcp_rank}, num_skip_blocks={num_skip_blocks}"
+        )
+    local: list[int] = []
+    remote: list[int] = []
+    for j, block in enumerate(local_block_ids):
+        k = dcp_size * j + dcp_rank
+        if k >= len(remote_block_ids):
+            break
+        if k >= num_skip_blocks:
+            local.append(block)
+            remote.append(remote_block_ids[k])
+    return local, remote
 
 
 class LayerTransferGeometry(NamedTuple):

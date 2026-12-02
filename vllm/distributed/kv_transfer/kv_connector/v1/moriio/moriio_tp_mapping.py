@@ -46,6 +46,10 @@ class WriteTarget:
     # Producer ranks writing into this consumer rank, each sending one
     # ``write_done``; the consumer has its KV once all of them arrived.
     num_writers: int
+    # Direct DCP fan-out: this consumer rank gets only the DCP-sharded groups
+    # from this producer rank, and only when the consumer runs DCP1. Its
+    # write_done is sent either way.
+    dcp_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -59,6 +63,8 @@ class MoRIIOWriteTPMapping:
     # Consumer ranks this producer writes to. Empty when another producer
     # writes everything this one holds (MLA or replicated heads, fan-in).
     targets: tuple[WriteTarget, ...]
+    # Built by compute_dcp_direct_write_tp_mapping.
+    dcp_direct: bool = False
 
     @property
     def target_tp_ranks(self) -> tuple[int, ...]:
@@ -211,4 +217,51 @@ def compute_write_tp_mapping(
                 has_mamba,
             )
         ),
+    )
+
+
+@cache
+def compute_dcp_direct_write_tp_mapping(
+    producer_tp_rank: int,
+    tp_size: int,
+    total_num_kv_heads: int,
+    is_mla: bool,
+) -> MoRIIOWriteTPMapping:
+    """Map a DCP-sharded producer rank onto every consumer rank of an equal-TP
+    consumer (VLLM_MORIIO_WRITE_DCP_FANOUT_DIRECT).
+
+    The peer rank gets every layer as with compute_write_tp_mapping. The other
+    ranks get only the DCP-sharded groups, when the consumer runs DCP1 (DCP
+    fan-out). Every producer rank sends write_done to every consumer rank, so
+    each consumer rank counts tp_size writers whatever the consumer's DCP.
+    """
+    validate_write_tp_topology(tp_size, tp_size, total_num_kv_heads, is_mla)
+    if not 0 <= producer_tp_rank < tp_size:
+        raise ValueError(
+            f"producer_tp_rank {producer_tp_rank} must be in [0, {tp_size})"
+        )
+    num_heads = len(
+        _rank_heads(producer_tp_rank, tp_size, 1 if is_mla else total_num_kv_heads)
+    )
+    return MoRIIOWriteTPMapping(
+        producer_tp_size=tp_size,
+        consumer_tp_size=tp_size,
+        local_num_heads=num_heads,
+        remote_num_heads=num_heads,
+        targets=tuple(
+            WriteTarget(
+                tp_rank=tp_rank,
+                local_head=0,
+                remote_head=0,
+                num_heads=num_heads,
+                local_slice=0,
+                local_slices=1,
+                remote_slice=0,
+                remote_slices=1,
+                num_writers=tp_size,
+                dcp_only=tp_rank != producer_tp_rank,
+            )
+            for tp_rank in range(tp_size)
+        ),
+        dcp_direct=True,
     )

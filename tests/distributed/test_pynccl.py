@@ -218,7 +218,7 @@ def cuda_communicator_all_gather_dim_worker_fn():
     for size in shape:
         num_elems *= size
 
-    for dim in (1, -1):
+    for dim in (0, 1, -1):
         tensor = (
             torch.arange(num_elems, dtype=torch.float32, device=device).reshape(shape)
             + rank * num_elems
@@ -242,7 +242,9 @@ def cuda_communicator_all_gather_dim_worker_fn():
 @pytest.mark.skipif(
     torch.accelerator.device_count() < 2, reason="Need at least 2 GPUs to run the test."
 )
-def test_cuda_communicator_all_gather_dim_not_zero():
+@pytest.mark.parametrize("use_pynccl", [False, True])
+def test_cuda_communicator_all_gather_dim_not_zero(monkeypatch, use_pynccl):
+    monkeypatch.setenv("VLLM_ROCM_ALL_GATHER_USE_PYNCCL", str(int(use_pynccl)))
     distributed_run(cuda_communicator_all_gather_dim_worker_fn, 2)
 
 

@@ -14,6 +14,9 @@ stand-in rather than constructing a full scheduler.
 
 from types import SimpleNamespace
 
+from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_common import (
+    MoRIIOMode,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_connector import (
     MoRIIOConnectorScheduler,
 )
@@ -27,6 +30,7 @@ def _producer(global_dp_rank: int, dp_size: int, dp_size_local: int):
     """Minimal prefill-side (producer) scheduler stand-in for request_finished."""
     s = SimpleNamespace(
         is_producer=True,
+        mode=MoRIIOMode.READ,
         _is_hma_required=False,
         _has_mamba=False,
         blocks_per_sw=[0],

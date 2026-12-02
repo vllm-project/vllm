@@ -822,6 +822,10 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         cache = self.hisparse_cache
         if slot_mapping is None or (cache is not None and cache.dummy_batch):
             return
+        akr_state = getattr(self, "_akr_ms_state", None)
+        if akr_state is not None and akr_state.skip_kv_update:
+            # amd_kernels prologue already inserted this pass's KV records
+            return
         kv_c_normed, k_pe, slot_mapping = maybe_gather_mla_latent_cache_inputs(
             kv_c_normed,
             k_pe,
@@ -975,7 +979,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 dtype=k_c_normed.dtype,
             )
             self.impl.reserve_workspace()
-            if self.use_shardq:
+            if self.use_shardq and not getattr(self.indexer, "shardq_peer_bytes", None):
                 scheduler_config = get_current_vllm_config().scheduler_config
                 fp8_query = (
                     is_quantized_kv_cache(self.kv_cache_dtype)
@@ -994,8 +998,23 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                         get_tp_group().world_size * self.num_heads
                     ),
                 )
-                if self.impl.dcp_world_size > 1:
-                    self._reserve_dcp_shardq_workspace(k_c_normed.device)
+            if self.use_shardq and self.impl.dcp_world_size > 1:
+                # The ROCm IPC heap includes Q and output, so only account for
+                # those bytes here; other backends reserve exchanges above.
+                self._reserve_dcp_shardq_workspace(k_c_normed.device)
+                if getattr(self.impl, "shardq_fp8_q", False):
+                    # The IPC heap holds received Q. Quantization also needs
+                    # a transient send tensor while the original BF16 Q is
+                    # live; count it in profile rather than giving it to KV.
+                    _shardq_fp8_send = torch.empty(
+                        (
+                            q.shape[0],
+                            self.num_heads,
+                            self.kv_lora_rank + self.qk_rope_head_dim,
+                        ),
+                        dtype=torch.float8_e4m3fn,
+                        device=q.device,
+                    )
 
             # The zero fill is required when used with DP + EP
             # to ensure all ranks within a DP group compute the
@@ -1093,9 +1112,24 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 output_scale=mha_output_scale,
             )
 
-        if num_mqa_tokens > 0:
+        akr_q = None
+        akr_state = getattr(self, "_akr_ms_state", None)
+        if akr_state is not None and akr_state.q_lat is not None:
+            # amd_kernels: the DSA multi-stream decode's gathered latent query
+            akr_q = akr_state.q_lat[:num_mqa_tokens]
+            akr_state.q_lat = None
+            assert num_mha_tokens == 0 and attn_metadata.num_prefills == 0
+        if akr_q is not None and num_mqa_tokens > 0:
+            self._akr_decode(akr_q, kv_cache, attn_metadata, output[:num_mqa_tokens])
+        elif num_mqa_tokens > 0:
             # A DCP ShardQ step exchanges the local heads' query (shard_q).
-            if q_dcp_replicated is not None and gathered_context is None:
+            # Sparse prefill can gather KV instead of queries. Keep that path
+            # for mixed/recovery batches; replicated Q is a decode optimization.
+            if (
+                q_dcp_replicated is not None
+                and gathered_context is None
+                and (not self.impl.is_sparse or attn_metadata.num_prefills == 0)
+            ):
                 mqa_q = q_dcp_replicated[:num_mqa_tokens]
                 qrep_decode = True
             else:
@@ -1107,6 +1141,9 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1
             )
 
+            # A packed query must retain the original nonrotary columns too.
+            # NoPE disables rotation; it does not imply a zero-width tail.
+            mqa_q_packed = False
             # Convert from (B, N, P) to (N, B, P)
             mqa_q_nope = mqa_q_nope.transpose(0, 1)
 
@@ -1164,10 +1201,14 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                     # Convert from (N, B, L) to (B, N, L)
                     mqa_ql_nope = mqa_ql_nope.transpose(0, 1)
                 elif (
-                    fp8_attention
-                    and self.impl.supports_quant_query_input
-                    and mqa_q_pe.shape[-1] > 0
-                ):
+                    (fp8_attention and self.impl.supports_quant_query_input)
+                    or (
+                        current_platform.is_rocm()
+                        and qrep_decode
+                        and self.impl.is_sparse
+                        and self.kv_cache_dtype == "fp8_ds_mla"
+                    )
+                ) and mqa_q_pe.shape[-1] > 0:
                     # Concatenate in place: the bmm writes the NoPE columns of
                     # the token-major (B, N, L + R) query and the RoPE part is
                     # copied beside it, so the FP8 query op quantizes one
@@ -1180,6 +1221,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                     )
                     mqa_q_cat[..., L:].copy_(mqa_q_pe)
                     mqa_ql_nope, mqa_q_pe = mqa_q_cat, mqa_q_pe[..., :0]
+                    mqa_q_packed = True
                 else:
                     # Write the (N, B, L) bmm result straight into a
                     # token-major (B, N, L) buffer so the MQA query is already
@@ -1194,6 +1236,10 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 mqa_q = self._decode_concat_quant_fp8_op(
                     mqa_ql_nope, mqa_q_pe, self._q_scale
                 )
+            elif mqa_q_packed:
+                # The BF16 sparse DCP consumer already accepts this complete,
+                # contiguous query. Avoid copying it again via cat(Q, empty).
+                mqa_q = mqa_ql_nope
             else:
                 mqa_q = (mqa_ql_nope, mqa_q_pe)
             kvgather_rows = 0
@@ -1218,7 +1264,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                     )
                 nd = attn_metadata.num_decode_tokens
                 prefill_out = self.impl.sparse_dcp_prefill_kvgather(  # type: ignore[attr-defined]
-                    mqa_q[nd:num_mqa_tokens], kv_cache, attn_metadata, nd
+                    mqa_q[nd:num_mqa_tokens], kv_cache, attn_metadata, nd, layer=self
                 )
                 self._v_up_proj(prefill_out, out=output[nd:num_mqa_tokens])
                 kvgather_rows = num_mqa_tokens - nd
@@ -1282,6 +1328,19 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                     # Decode-only steps may combine v_up-first (one reduce-
                     # scatter of [B, H, V] instead of the latent a2a + v_up).
                     vup_done = (
+                        getattr(self, "akr_w_uv_t", None) is not None
+                        and attn_metadata.num_prefills == 0
+                        and not kvgather_rows
+                        and shardq is None
+                        and _akr_combine(
+                            self,
+                            attn_out,
+                            lse,
+                            mqa_output_slice.view(-1, self.num_heads, self.v_head_dim),
+                            seq_lens,
+                            query_start_loc,
+                        )
+                    ) or (
                         getattr(self, "W_UV_dcp", None) is not None
                         and attn_metadata.num_prefills == 0
                         and not kvgather_rows
@@ -1364,6 +1423,45 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         if self.use_pcp and output_padded.shape[0] > num_actual_toks:
             output_padded[num_actual_toks:].zero_()
         return output_padded
+
+    def _akr_decode(
+        self,
+        mqa_q: torch.Tensor,
+        kv_cache: torch.Tensor,
+        attn_metadata: "MLACommonMetadata",
+        mqa_output_slice: torch.Tensor,
+    ) -> None:
+        """DSA decode on the amd_kernels gathered latent query [rows, 96, 576]:
+        sparse MLA, then the DCP combine (+ W_UV) into ``mqa_output_slice``."""
+        from vllm.models.kimi_k3.amd import akr_dsa
+
+        assert self.dcp_manager is not None
+        attn_out, lse = self.impl.forward_mqa(  # type: ignore[attr-defined]
+            mqa_q, kv_cache, attn_metadata, self
+        )
+        assert lse is not None
+        decode_metadata = getattr(attn_metadata, "decode", None)
+        seq_lens = (
+            decode_metadata.seq_lens
+            if decode_metadata is not None
+            else cast(torch.Tensor, attn_metadata.seq_lens)[  # type: ignore[attr-defined]
+                : attn_metadata.num_decodes
+            ]
+        )
+        query_start_loc = attn_metadata.query_start_loc[: attn_metadata.num_decodes + 1]
+        if akr_dsa.combine(
+            self,
+            attn_out,
+            lse,
+            mqa_output_slice.view(-1, self.num_heads, self.v_head_dim),
+            seq_lens,
+            query_start_loc,
+        ):
+            return
+        attn_out = self.dcp_manager.combine(
+            attn_out, lse, seq_lens=seq_lens, query_start_loc=query_start_loc
+        )
+        self._v_up_proj(attn_out, out=mqa_output_slice)
 
     def _dcp_decode_rows(
         self,
@@ -1585,6 +1683,11 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                     get_dcp_group().all_gather(self.W_UV.contiguous(), dim=0),
                 )
 
+        # amd_kernels (Kimi-K3.1 DSA): replicated / packed weights of this layer
+        akr_post_load = getattr(self, "_akr_post_load", None)
+        if akr_post_load is not None:
+            akr_post_load()
+
         # If we should not load quant weights, we initialize the scales to 1.0
         # as the default value. See [Note: Register q/k/v/prob scales in state dict]
         # for more details.
@@ -1665,6 +1768,12 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         else:
             # Multiply + Transpose (N, B, L) x (N, L, V)->(N, B, V)->(B, N, V)
             torch.bmm(x, self.W_UV, out=out.transpose(0, 1))
+
+
+def _akr_combine(layer, attn_out, lse, out, seq_lens, query_start_loc) -> bool:
+    from vllm.models.kimi_k3.amd import akr_dsa
+
+    return akr_dsa.combine(layer, attn_out, lse, out, seq_lens, query_start_loc)
 
 
 def unified_mla_kv_cache_update(

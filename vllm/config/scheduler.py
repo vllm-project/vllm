@@ -18,7 +18,7 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 RunnerType = Literal["generate", "pooling", "draft"]
-SchedulerPolicy = Literal["fcfs", "priority"]
+SchedulerPolicy = Literal["fcfs", "priority", "shortest_prefill_first"]
 
 
 @config
@@ -156,13 +156,21 @@ class SchedulerConfig:
     NOTE: This is not currently configurable. It will be overridden by
     max_num_batched_tokens in case max multimodal embedding size is larger."""
 
+    cache_aware_prefill_admission: bool = False
+    """With shortest_prefill_first, estimate waiting work from local cache
+    metadata and reserve an aligned admission chunk for shorter prefills.
+    Estimates do not pin blocks or start external loads."""
+
     policy: SchedulerPolicy = "fcfs"
     """The scheduling policy to use:
 
     - "fcfs" means first come first served, i.e. requests are handled in order 
       of arrival.
     - "priority" means requests are handled based on given priority (lower
-      value means earlier handling) and time of arrival deciding any ties)."""
+      value means earlier handling) and time of arrival deciding any ties).
+    - "shortest_prefill_first" orders requests with known remaining prefill
+      lengths within each queue. Other requests keep their positions and
+      ties keep their order."""
 
     disable_chunked_mm_input: bool = False
     """If set to true and chunked prefill is enabled, we do not want to
@@ -293,6 +301,15 @@ class SchedulerConfig:
         return None if value is None else handler(value)
 
     def __post_init__(self, max_model_len: int, is_encoder_decoder: bool) -> None:
+        if self.cache_aware_prefill_admission and (
+            self.policy != "shortest_prefill_first"
+            or not self.enable_chunked_prefill
+            or is_encoder_decoder
+        ):
+            raise ValueError(
+                "cache_aware_prefill_admission requires shortest_prefill_first "
+                "and chunked prefill on a decoder-only model"
+            )
         if is_encoder_decoder:
             # Chunked prefill should be disabled for encoder-decoder models.
             self.disable_chunked_mm_input = True

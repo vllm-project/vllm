@@ -558,14 +558,15 @@ class BuildPrefillChunkMetadataKernel(
         if dcp_world > 1 and (
             parallel_config.prefill_context_parallel_size > 1
             or getattr(vllm_config.attention_config, "sparse_mla_shard_q", False)
+            or _dcp_prefill_needs_global_row_bounds(vllm_config)
         ):
             # PCP+DCP prefill constructs a global PCP chunk plan and therefore
-            # dispatches this kernel with already-localized row starts, and a
+            # dispatches this kernel with already-localized row starts, a
             # DCP ShardQ step plans its chunks over a gathered, non-DCP
-            # context. The runtime key is normalized to rank 0/world 1 in those
-            # paths; warm it explicitly so one rank cannot enter a collective
-            # while another rank is still compiling the first real inference
-            # batch.
+            # context, and global row bounds are built at rank 0/world 1 as
+            # well. Warm that key explicitly so one rank cannot enter a
+            # collective while another rank is still compiling the first real
+            # inference batch.
             dcp_cases.append(dict(DCP_RANK=0, DCP_WORLD=1))
         compress_ratios = tuple(
             dict.fromkeys(
@@ -884,6 +885,22 @@ def get_max_prefill_buffer_size(vllm_config: VllmConfig):
     # For DeepSeek-V3.2, the max_model_len is 163840.
     #   40 * 163840 * 132 = 865075200 bytes = 825 MB
     return max_model_len * (576 * 2 // 132) * factor
+
+
+def _dcp_prefill_needs_global_row_bounds(vllm_config: VllmConfig) -> bool:
+    """Whether a DCP indexer builder asks for global prefill row bounds
+    (`_needs_global_row_bounds`): ROCm's global-key prefill, which the
+    Kimi-K3.1 MXFP4 indexer (`KimiK3IndexerMetadataBuilder`) always runs."""
+    if not current_platform.is_rocm():
+        return False
+    if envs.VLLM_ROCM_DSA_DCP_GLOBAL_KEY_PREFILL:
+        return True
+    model_config = vllm_config.model_config
+    return (
+        model_config is not None
+        and getattr(model_config.hf_text_config, "dsa_config", None) is not None
+        and vllm_config.attention_config.resolve_indexer_kv_dtype("fp8") == "mxfp4"
+    )
 
 
 def _supports_varlen_paged_mqa_logits() -> bool:
@@ -1479,6 +1496,19 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
 
         prefill_metadata = None
         if num_prefills > 0:
+            if (
+                current_platform.is_rocm()
+                and self.dcp_world_size == 8
+                and self.compress_ratio == 1
+                and self.vllm_config.attention_config.sparse_mla_shard_q
+            ):
+                from vllm.v1.attention.ops.dcp_shardq.context import (
+                    validate_rocm_gather_metadata,
+                )
+
+                validate_rocm_gather_metadata(
+                    common_attn_metadata, self.kv_cache_spec.block_size, self.device
+                )
             compressed_seq_lens = (
                 seq_lens // self.compress_ratio if self.compress_ratio > 1 else seq_lens
             )

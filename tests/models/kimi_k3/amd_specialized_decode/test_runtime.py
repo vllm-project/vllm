@@ -117,6 +117,7 @@ def _vllm_config(**over) -> SimpleNamespace:
         compilation_config=SimpleNamespace(
             mode=CompilationMode.VLLM_COMPILE,
             cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
+            decode_cudagraph_capture_request_sizes=None,
         ),
     )
     for path, v in over.items():
@@ -459,12 +460,66 @@ def test_dsa_layers_run_vllm_ops_at_any_dcp(on_mi355x, dcp):
         (1, 4, 7, (8,)),
     ],
 )
-def test_dsa_unserved_max_num_seqs_fall_back(on_mi355x, dcp, seqs, k, want):
+def test_dsa_unserved_max_num_seqs_fall_back(
+    on_mi355x, monkeypatch, dcp, seqs, k, want
+):
     """A DSA model's max_num_seqs is no refusal (e.g. c48): the kernels serve the
-    narrow steps, vLLM the rest."""
+    narrow steps, vLLM the rest (without the wide steps)."""
+    monkeypatch.setenv("VLLM_KIMI_SD_WIDE", "0")
     cfg = _dsa_step(dcp, seqs, k)
     assert runtime.unsupported(cfg) == []
     assert specialized_decode_config(cfg).widths == want
+
+
+@pytest.mark.parametrize(
+    "dcp, seqs, k, want, wide",
+    [
+        (1, 4, 7, (8, 16), (24, 32)),
+        (1, 8, 7, (8, 16), (24, 32, 40, 48, 56, 64)),
+        (8, 8, 7, (8, 16), (24, 32, 40, 48, 56, 64)),
+        (1, 4, 5, (6, 12), (18, 24)),
+        (1, 2, 7, (8, 16), ()),
+        # any other max_num_seqs: the wide steps up to max_num_seqs requests
+        (1, 3, 7, (8, 16), (24,)),
+        (8, 5, 7, (8, 16), (24, 32, 40)),
+        (1, 6, 7, (8, 16), (24, 32, 40, 48)),
+        (8, 7, 7, (8, 16), (24, 32, 40, 48, 56)),
+        (8, 6, 5, (6, 12), (18, 24, 30, 36)),
+        # more than 8 requests: their steps run vLLM's decode
+        (8, 16, 7, (8, 16), (24, 32, 40, 48, 56, 64)),
+        (1, 48, 5, (6, 12), (18, 24, 30, 36, 42, 48)),
+        # 5 rows a request (DSpark k = 4)
+        (8, 8, 4, (5, 10, 15), (20, 25, 30, 35, 40)),
+        (8, 4, 4, (5, 10, 15), (20,)),
+        (8, 3, 4, (5,), ()),
+        (8, 16, 4, (5, 10, 15), (20, 25, 30, 35, 40)),
+        # no wide launch at 4 rows a request: the FALLBACK_ROWS steps
+        (8, 8, 3, (4, 8), ()),
+        (8, 48, 3, (4, 8), ()),
+    ],
+)
+def test_dsa_wide_steps_keep_narrow_steps_up_to_max_rows(
+    on_mi355x, dcp, seqs, k, want, wide
+):
+    """Kimi-K3.1 at 5, 6 or 8 rows a request serves wide steps past MAX_ROWS (2
+    .. 8 requests, up to max_num_seqs, at any max_num_seqs) and its narrow steps
+    up to MAX_ROWS."""
+    cfg = _dsa_step(dcp, seqs, k)
+    assert runtime.unsupported(cfg) == []
+    dc = specialized_decode_config(cfg)
+    assert (dc.widths, dc.wide) == (want, wide)
+
+
+@pytest.mark.parametrize("replayssm", [False, True])
+def test_wide_steps_are_served_with_replayssm(on_mi355x, replayssm):
+    """The wide KDA launches write per-position states or (ReplaySSM, [R, 1]
+    slots) the layers' rings: steps past MAX_ROWS run them either way."""
+    cfg = _dsa_step(1, 8, 7)
+    cfg.cache_config.use_replayssm = replayssm
+    cfg.cache_config.use_kda_recoverssm = replayssm
+    assert runtime.unsupported(cfg) == []
+    assert runtime.wide_capable(cfg)
+    assert specialized_decode_config(cfg).wide == (24, 32, 40, 48, 56, 64)
 
 
 def test_dsa_fallback_needs_one_request_to_fit():
@@ -580,6 +635,144 @@ def test_steps_need_metadata():
     assert step_reason(None, "kda", 4) == "no metadata"
 
 
+@pytest.mark.parametrize("width, uniform, why", [(8, 4, None), (8, 2, "not uniform")])
+def test_replayssm_steps_take_rows_from_the_window(width, uniform, why):
+    """A ReplaySSM step's state indices are [R, 1]: its q is the window's."""
+    md = _kda_metadata(
+        num_spec_decodes=2,
+        spec_state_indices_tensor=torch.zeros(2, 1, dtype=torch.int32),
+        uniform_spec_sequence_length=uniform,
+        replayssm_commit=object(),
+    )
+    assert step_reason(md, "kda", width, q=4) == why
+
+
+def test_replayssm_with_speculation_is_served(on_mi355x):
+    reasons = runtime.unsupported(
+        _vllm_config(
+            **{
+                "cache_config.use_replayssm": True,
+                "cache_config.use_kda_recoverssm": True,
+            }
+        )
+    )
+    assert reasons == [], reasons
+
+
+def test_recoverssm_records_are_refused(on_mi355x, monkeypatch):
+    """The kernels keep the ReplaySSM ring, not K3's RecoverSSM records."""
+    monkeypatch.setenv("VLLM_ROCM_KDA_REPLAYSSM", "recoverssm")
+    reasons = runtime.unsupported(
+        _vllm_config(
+            **{
+                "cache_config.use_replayssm": True,
+                "cache_config.use_kda_recoverssm": True,
+            }
+        )
+    )
+    assert any("RecoverSSM records" in r for r in reasons), reasons
+
+
+@pytest.mark.parametrize(
+    "q, seqs, requests, want",
+    [
+        (8, 8, None, (24, 32, 40, 48, 56, 64)),
+        (8, 8, (1, 2, 4, 8), (32, 64)),
+        (8, 8, (1, 2, 4, 6, 8), (32, 48, 64)),
+        (8, 8, (1, 2, 4, 6, 7, 8), (32, 48, 56, 64)),
+        (8, 8, (1, 2, 3, 4, 5, 6, 7, 8), (24, 32, 40, 48, 56, 64)),
+        (8, 8, (3,), (24,)),
+        (8, 8, (5,), (40,)),
+        (8, 8, (6,), (48,)),
+        (8, 8, (7,), (56,)),
+        (8, 7, None, (24, 32, 40, 48, 56)),
+        (8, 6, None, (24, 32, 40, 48)),
+        (8, 4, None, (24, 32)),
+        (8, 4, (1, 2, 4), (32,)),
+        (8, 2, None, ()),
+        (6, 8, None, (18, 24, 30, 36, 42, 48)),
+        (6, 8, (1, 2, 4, 6, 7, 8), (24, 36, 42, 48)),
+        (5, 8, None, (20, 25, 30, 35, 40)),
+        (5, 8, (1, 2, 4, 8), (20, 40)),
+        (5, 8, (1, 2, 3, 4, 5, 6, 7, 8), (20, 25, 30, 35, 40)),
+        (5, 6, None, (20, 25, 30)),
+        (5, 3, None, ()),
+        (5, 16, None, (20, 25, 30, 35, 40)),
+        (8, 16, None, (24, 32, 40, 48, 56, 64)),
+        (8, 16, tuple(range(1, 17)), (24, 32, 40, 48, 56, 64)),
+        (4, 8, None, ()),
+    ],
+)
+def test_wide_widths_are_the_captured_request_buckets(q, seqs, requests, want):
+    """2 .. 8 requests of q rows past MAX_ROWS, up to max_num_seqs, of the
+    request counts a FULL decode graph is captured for."""
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime import wide
+
+    assert wide.wide_widths(q, seqs, requests) == want
+
+
+@pytest.mark.parametrize(
+    "rows, tile",
+    [(18, 32), (24, 32), (30, 32), (32, 32), (36, 64), (40, 64), (48, 64), (64, 64)],
+)
+def test_wide_width_takes_one_row_tile(rows, tile):
+    """A wide width's GEMM configs: the smallest row tile that holds its rows
+    (the widths of before keep theirs: 32 rows 32's, 36 .. 64 rows 64's)."""
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime import wide
+
+    assert wide.row_tile(rows) == tile
+    assert sorted(wide.CFGS) == [16, 32, 64]
+    for t, cfgs in wide.CFGS.items():
+        assert {int(c.split(":")[0]) for c in cfgs} == {t}
+
+
+@pytest.mark.parametrize(
+    "sizes, want",
+    [
+        (None, (24, 32, 40, 48, 56, 64)),
+        ([1, 2, 4, 8], (32, 64)),
+        ([1, 2, 4, 6, 8], (32, 48, 64)),
+        ([1, 2, 4, 6, 7, 8], (32, 48, 56, 64)),
+        ([1, 2, 3, 4, 5, 6, 7, 8], (24, 32, 40, 48, 56, 64)),
+    ],
+)
+def test_wide_widths_follow_the_decode_graphs(on_mi355x, sizes, want):
+    """A Kimi-K3.1 deployment at 8 requests builds the wide widths of its FULL
+    decode graphs (every one without a request-count list)."""
+    cfg = _dsa_step(1, 8, 7)
+    cfg.compilation_config.decode_cudagraph_capture_request_sizes = sizes
+    assert runtime.unsupported(cfg) == []
+    dc = specialized_decode_config(cfg)
+    assert dc is not None and dc.wide == want and dc.widths == (8, 16)
+
+
+@pytest.mark.parametrize(
+    "seqs, sizes, want",
+    [
+        (8, list(range(1, 9)), (20, 25, 30, 35, 40)),
+        (8, [1, 2, 4, 8], (20, 40)),
+        (6, [1, 2, 3, 4, 5, 6], (20, 25, 30)),
+        (6, [1, 2, 4, 6], (20, 30)),
+    ],
+)
+def test_q5_wide_widths_follow_the_decode_graphs(on_mi355x, seqs, sizes, want):
+    """DSpark k = 4 at DCP8 (the loop's nst 4): the wide widths of its captured
+    request counts, 5-row requests, at max_num_seqs 8 and 6 alike."""
+    cfg = _dsa_step(8, seqs, 4)
+    cfg.compilation_config.decode_cudagraph_capture_request_sizes = sizes
+    assert runtime.unsupported(cfg) == []
+    assert runtime.wide_capable(cfg)
+    dc = specialized_decode_config(cfg)
+    assert dc is not None and dc.wide == want and dc.widths == (5, 10, 15)
+
+
+def test_wide_needs_its_q():
+    """No wide launch at 4 or 16 rows a request, nor with VLLM_KIMI_SD_WIDE=0."""
+    assert not runtime.wide_capable(_dsa_step(8, 8, 3))
+    assert not runtime.wide_capable(_dsa_step(8, 1, 15))
+    assert runtime.wide_capable(_dsa_step(8, 5, 4))
+
+
 @pytest.mark.parametrize(
     "mla, why",
     [
@@ -658,6 +851,42 @@ def test_plan_runs_the_kernels_of_its_width(monkeypatch):
 def test_plan_runs_other_steps_stock(monkeypatch, mode, tokens, md, intermediate):
     decode = _decode(monkeypatch, mode, md)
     assert decode.plan(torch.zeros(tokens), intermediate) is None
+
+
+def _q5_metadata(requests: int):
+    """``requests`` uniform spec-verify requests of 5 rows."""
+    return _kda_metadata(
+        spec_sequence_masks=torch.ones(requests, dtype=torch.bool),
+        num_spec_decodes=requests,
+        spec_state_indices_tensor=torch.zeros(requests, 5, dtype=torch.int32),
+        uniform_spec_sequence_length=5,
+    )
+
+
+@pytest.mark.parametrize(
+    "requests, served",
+    [(1, True), (3, True), (4, True), (5, False), (6, True), (7, False), (8, False)],
+)
+def test_plan_serves_the_built_widths_only(monkeypatch, requests, served):
+    """max_num_seqs 6 at 5 rows a request, FULL graphs of 1, 2, 3, 4 and 6
+    requests: kernels at 5, 10, 15 (narrow), 20 and 30 rows (wide); a step of 5
+    requests (an uncaptured count, as eager) or past max_num_seqs runs vLLM's
+    layers."""
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime.wide import wide_widths
+
+    decode = _decode(monkeypatch, md=_q5_metadata(requests))
+    decode.config = DecodeConfig(
+        q=5, max_num_seqs=6, wide=wide_widths(5, 6, (1, 2, 3, 4, 6))
+    )
+    assert (decode.config.widths, decode.config.wide) == ((5, 10, 15), (20, 30))
+    decode.kernels = {
+        w: {1: _Kernel()}  # type: ignore[dict-item]
+        for w in decode.config.widths + decode.config.wide
+    }
+    step = decode.plan(torch.zeros(5 * requests), None)
+    assert (step is not None) is served
+    if served:
+        assert step.layer(1)(None, None, None, None) == ("kernel", 5 * requests)
 
 
 def test_plan_runs_stock_before_a_kv_cache_is_bound(monkeypatch):
@@ -803,7 +1032,7 @@ def _dsa_layer(**over):
         qk_nope_head_dim=128, v_head_dim=128, kv_cache_dtype="fp8_ds_mla",
         is_aiter_triton_fp4_bmm_enabled=False,
         is_aiter_triton_fp8_bmm_enabled=False, q_pad_num_heads=None,
-        hisparse_cache=None, use_pcp=False,
+        hisparse_cache=None, use_pcp=False, dcp_manager=None,
     )  # fmt: skip
     w = SimpleNamespace(
         mla_attn=a, indexer=object(), is_sparse=True, topk_tokens=2048,
@@ -821,7 +1050,13 @@ def _dsa_layer(**over):
         ({"VLLM_KIMI_SD_DSA": "auto"}, 1, {}, None),
         ({}, 1, {}, None),
         ({"VLLM_KIMI_SD_DSA": "off"}, 1, {}, "VLLM_KIMI_SD_DSA=off"),
-        ({"VLLM_KIMI_SD_DSA": "split"}, 8, {}, "DCP8 (DCP1 only)"),
+        (
+            {"VLLM_KIMI_SD_DSA": "split"},
+            8,
+            {},
+            "DCP without the MLA wrapper's query gather",
+        ),
+        ({"VLLM_KIMI_SD_DSA": "split"}, 4, {}, "DCP4 (DCP1 or 8 only)"),
         ({"VLLM_KIMI_SD_DSA": "fused"}, 1, {}, None),
         ({"VLLM_KIMI_SD_DSA": "fused", "VLLM_KIMI_SD_DSA_FOLD": "1"}, 1, {}, None),
         # the fold reads the top-k rows as they are: TOPK wide
@@ -969,6 +1204,68 @@ def test_dsa_prologue_reasons(fix, why):
         assert any(why in r for r in reasons), reasons
 
 
+@pytest.mark.parametrize(
+    "over, why",
+    [
+        ({}, None),
+        ({"requires_padding": True}, "padded decode rows"),
+        ({"width": 40}, "a block table past max_model_len"),
+        ({"rows": 4}, "indexer rows other than the step's decode rows"),
+        ({"reqs": 2}, "indexer requests other than the step's"),
+        ({"q": 4}, "indexer requests other than the step's"),
+        ({"q": 4, "reqs": 2, "bt_rows": 2}, None),
+    ],
+)
+def test_dsa_front_steps_fall_back_to_vllm_ops(over, why):
+    """A step the front cannot serve runs vLLM's prologue (fixed at capture)."""
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime.dsa import DsaFront
+
+    s = 8
+    front = object.__new__(DsaFront)
+    front.pages = 32
+    front.q = over.get("q", s)
+    dec = SimpleNamespace(
+        query_start_loc=torch.tensor([0, s], dtype=torch.int32),
+        requires_padding=over.get("requires_padding", False),
+        seq_lens=torch.arange(s, dtype=torch.int32),
+    )
+    im = SimpleNamespace(
+        decode=dec,
+        block_table=torch.zeros(
+            over.get("bt_rows", 1), over.get("width", 32), dtype=torch.int32
+        ),
+        num_prefills=0,
+        num_decodes=over.get("reqs", 1),
+        num_decode_tokens=over.get("rows", s),
+        slot_mapping=torch.zeros(s, dtype=torch.int64),
+    )
+    ix = SimpleNamespace(
+        k_cache=SimpleNamespace(kv_cache=torch.zeros(4, 64, 68, dtype=torch.uint8))
+    )
+    kv = torch.zeros(4, 64, 656, dtype=torch.uint8)
+    got = front.step_reasons(ix, im, kv, s)
+    assert got == ([] if why is None else [why])
+
+
+def test_wide_dsa_pre_slots_are_distinct():
+    """VLLM_KIMI_SD_WIDE_DSA_PRE: a DSA layer's chunked D1a launches take its own
+    slot, then slots below K2's no DSA layer takes, distinct over the layers."""
+    pytest.importorskip("flydsl")
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime import dsa
+
+    layers = (*range(3, 92, 4), 92)
+    runner = SimpleNamespace(dsa_layers=layers)
+    rows = dsa.pre_rows()
+    taken = set()
+    for i in layers:
+        for width in (32, 48, 56, 64):
+            slots = dsa.pre_slots(runner, SimpleNamespace(layer_idx=i), width)
+            assert slots[0] == i and len(slots) == -(-width // rows)
+        extra = set(dsa.pre_slots(runner, SimpleNamespace(layer_idx=i), 64)[1:])
+        assert not extra & set(layers) and not extra & taken and max(extra) < 128
+        taken |= extra
+
+
 def _dsa_decode(monkeypatch, mode: str, agree: bool = True):
     from vllm.models.kimi_k3.amd.specialized_decode.runtime import dsa
 
@@ -985,24 +1282,28 @@ def _dsa_decode(monkeypatch, mode: str, agree: bool = True):
 
 
 def test_dsa_layers_use_dsa_m1_when_eligible(monkeypatch):
-    """VLLM_KIMI_SD_DSA=split: the DSA layers run DsaM1Layer at the one-request
-    width only (c48's and two requests' widths run vLLM's ops); off: none."""
+    """VLLM_KIMI_SD_DSA=split: the DSA layers run DsaM1Layer at the widths of
+    whole requests whose slices fit the grid (others run vLLM's ops); off:
+    none."""
     pytest.importorskip("flydsl")
     decode, _ = _dsa_decode(monkeypatch, "split")
-    assert decode._dsa_widths([4], (8, 16)) == [8]
+    assert decode._dsa_widths([4], (8, 12, 16)) == [8, 16]
     decode, _ = _dsa_decode(monkeypatch, "auto")
     assert decode._dsa_widths([4], (8,)) == [8]
     decode, _ = _dsa_decode(monkeypatch, "off")
     assert decode._dsa_widths([4], (8,)) == []
     decode, _ = _dsa_decode(monkeypatch, "split")
     assert decode._dsa_widths([], (8,)) == []
-    # 64 rows x 16 slices: more items than CTAs
+    # 64 rows take 4 slices a row (256 items); 128 rows x 4 slices: more items
+    # than CTAs
     decode.runner.num_spec = 63
-    with pytest.raises(ValueError, match="one request a step"):
-        decode._dsa_widths([4], (64,))
+    assert decode._dsa_widths([4], (64,)) == [64]
+    decode.runner.num_spec = 127
+    with pytest.raises(ValueError, match="whole requests of 128 rows"):
+        decode._dsa_widths([4], (128,))
     decode, _ = _dsa_decode(monkeypatch, "auto")
-    decode.runner.num_spec = 63
-    assert decode._dsa_widths([4], (64,)) == []
+    decode.runner.num_spec = 127
+    assert decode._dsa_widths([4], (128,)) == []
 
 
 def test_dsa_refusal_auto_falls_back_explicit_raises(monkeypatch):
@@ -1014,10 +1315,69 @@ def test_dsa_refusal_auto_falls_back_explicit_raises(monkeypatch):
     with pytest.raises(ValueError, match="another TP rank's DSA layers"):
         decode._dsa_widths([4], (8,))
     monkeypatch.setenv("VLLM_KIMI_SD_DSA", "split")
-    decode.runner.dcp = 8
+    decode.runner.dcp = 4
     monkeypatch.setattr(decode_mod, "tp_agree", lambda ok, group: ok)
-    with pytest.raises(ValueError, match="DCP8"):
+    with pytest.raises(ValueError, match="DCP4"):
         decode._dsa_widths([4], (8,))
+
+
+@pytest.mark.parametrize(
+    "dcp, gather, lse_on_e, why",
+    [
+        (1, False, True, None),
+        (8, True, True, None),
+        (8, False, True, "DCP without the MLA wrapper's query gather"),
+        (8, True, False, "a base-2 attention LSE at DCP"),
+        (4, True, True, "DCP4 (DCP1 or 8 only)"),
+    ],
+)
+def test_dsa_layers_run_k2_at_dcp8(monkeypatch, dcp, gather, lse_on_e, why):
+    """At DCP8 the DSA layers run vLLM's sparse attention on the rank's KV
+    shard, then K2's M1b combines the ranks' partials: served whenever the MLA
+    wrapper gathers the query and the LSE is natural-log; any width of whole
+    requests (no K2 attention stage to fit). Their wide widths default as at
+    DCP1: aiter at 32 rows, vLLM's layers at 64."""
+    pytest.importorskip("flydsl")
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime import dsa
+
+    for k in ("VLLM_KIMI_SD_DSA", "VLLM_KIMI_SD_DSA_FOLD", "VLLM_KIMI_SD_DSA_SPLITS"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.delenv("VLLM_KIMI_SD_WIDE_DSA", raising=False)
+    impl = _dsa_impl()
+    impl.lse_base_on_e = lse_on_e
+    layer = _dsa_layer(
+        impl=impl,
+        dcp_manager=SimpleNamespace(query_gather=(lambda q: q) if gather else None),
+    )
+    runner = SimpleNamespace(dcp=dcp, num_spec=7)
+    got = dsa.dsa_reasons(runner, layer)
+    assert got == ([] if why is None else [why])
+    if dcp == 8:
+        served = [w for w in (8, 12, 16, 24, 32) if dsa.width_served(runner, w)]
+        assert served == [8, 16, 24, 32]
+    assert dsa.wide_dsa_modes((32, 64), "0") == {}
+    assert dsa.wide_dsa_modes((32, 64)) == {32: "aiter"}
+
+
+@pytest.mark.parametrize("width, ok", [(8, True), (16, True), (32, True), (64, False)])
+def test_k2_dcp8_attention_takes_a_cta_a_token_and_head_group(width, ok):
+    """K2's DCP8 attention stage (``VLLM_KIMI_SD_DSA_DCP_ATTN=k2``): 8 head
+    groups of 12 a token, one split each over the rank's CSR, a CTA an item:
+    up to 32 rows; it merges the indexer's scores, so it needs the buffer."""
+    pytest.importorskip("flydsl")
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime import dsa
+
+    runner = SimpleNamespace(dcp=8, num_spec=7)
+    layer = _dsa_layer()
+    impl = layer.self_attn.mla_attn.mla_attn.impl
+    impl.dcp_scores = torch.zeros(4, 2048)
+    assert (dsa.dcp_attn_reasons(layer, runner, width) == []) is ok
+    impl.dcp_scores = None
+    assert "no indexer scores to merge (`dcp_scores`)" in dsa.dcp_attn_reasons(
+        layer, runner, width
+    )
+    key = dsa.dcp_key(width, 8)
+    assert (key.groups, key.splits, key.chunk, key.fold) == (8, 1, 2048, False)
 
 
 def test_k2build_dsa_asserts(monkeypatch):
@@ -1056,8 +1416,107 @@ def test_k2build_dsa_asserts(monkeypatch):
     for over in bad:
         with pytest.raises(AssertionError):
             k2.build(dataclasses.replace(base, **over))
-    with pytest.raises(AssertionError):  # 16 rows: two requests
+    with pytest.raises(AssertionError):  # 16 rows: M1b over 8-row requests
         k2.build(dataclasses.replace(base, tokens=16, dsa=1, dsa_p=16))
+    with pytest.raises(AssertionError):  # the fold's request rows: fused only
+        k2.build(dataclasses.replace(base, dsa=1, dsa_p=16, dsa_qlen=8))
+
+
+@pytest.mark.parametrize(
+    "width, q, env, splits, ok",
+    [
+        (8, 8, {}, 16, True),
+        (16, 8, {}, 16, True),
+        (12, 4, {}, 16, True),
+        (16, 4, {}, 16, True),
+        (12, 8, {}, 16, False),
+        (24, 8, {}, 8, True),
+        (32, 8, {}, 8, True),
+        (64, 8, {}, 4, True),
+        (64, 4, {}, 4, True),
+        (128, 8, {}, 4, False),
+        (8, 8, {"VLLM_KIMI_SD_DSA_SPLITS": "32"}, 32, True),
+        (16, 8, {"VLLM_KIMI_SD_DSA_SPLITS": "32"}, 16, True),
+        (16, 8, {"VLLM_KIMI_SD_DSA": "split"}, 16, True),
+    ],
+)
+def test_dsa_widths_of_whole_requests_are_served(
+    monkeypatch, width, q, env, splits, ok
+):
+    """K2's sparse attention serves ``width`` rows of ``width // q`` requests: a
+    (token, slice) work item a CTA, past 16 rows 8, then 4 slices a token of
+    several tiles each; the fold reads every token's request's table row
+    (``qlen``) past one request, the converter (``split``) needs none."""
+    pytest.importorskip("flydsl")
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime import dsa
+
+    for k in ("VLLM_KIMI_SD_DSA", "VLLM_KIMI_SD_DSA_FOLD", "VLLM_KIMI_SD_DSA_SPLITS"):
+        monkeypatch.delenv(k, raising=False)
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    runner = SimpleNamespace(num_spec=q - 1, dcp=1)
+    assert dsa.width_served(runner, width) is ok
+    key = dsa.dsa_key(runner, width)
+    assert key.tokens == width
+    assert key.qlen == (q if key.fold and width > q else 0)
+    assert key.splits == splits and key.chunk * splits == 2048
+
+
+@pytest.mark.parametrize(
+    "width, q, ok",
+    [
+        (8, 8, True),
+        (16, 8, True),
+        (16, 4, True),
+        (12, 4, True),
+        (16, 2, True),
+        (24, 8, True),
+        (32, 8, True),
+        (64, 8, True),
+        (12, 8, False),
+        (128, 8, False),
+    ],
+)
+def test_dsa_front_serves_whole_requests_up_to_64_rows(width, q, ok):
+    """``dsa_front`` runs the prologue of ``width // q`` whole requests a step up
+    to 64 rows, a request a block-table row (``qlen``) past one request; past 16
+    rows the select CTAs take split slices too."""
+    pytest.importorskip("flydsl")
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import dsa_front
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime import dsa
+
+    assert dsa.front_fits(width, q) is ok
+    assert dsa.front_qlen(width, q) == (0 if width == q else q)
+    if ok:
+        key = dsa_front.DsaFrontBuild(
+            tokens=width, nblocks=4, delta=True, qlen=dsa.front_qlen(width, q)
+        )
+        assert dsa_front.requests(key) == (width // q, q)
+        nsl = dsa_front.slices(width)
+        assert nsl % 4 == 0 and width * nsl <= 256 - (width if width <= 16 else 0)
+        assert nsl == {8: 16, 12: 16, 16: 12, 24: 8, 32: 8, 64: 4}[width]
+
+
+def test_dsa_attn_folds_a_request_a_block_table_row():
+    """``host_args`` takes a 2-D table at qlen > 0: its row stride, and bounds
+    covering the step's requests' rows."""
+    pytest.importorskip("flydsl")
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import dsa_attn
+
+    key = dsa_attn.DsaAttnBuild(tokens=16, splits=16, fold=True, qlen=8)
+    bt = torch.zeros(4, 40, dtype=torch.int32)[:, :32]
+    a = dsa_attn.host_args(
+        key,
+        q=torch.zeros(16, dsa_attn.NH, dsa_attn.ENTRY, dtype=torch.bfloat16),
+        kv=torch.zeros(64, dsa_attn.RECORD_BYTES, dtype=torch.uint8),
+        iptr=torch.zeros(17, dtype=torch.int32),
+        scale=0.1,
+        topk=torch.zeros(16, dsa_attn.TOPK, dtype=torch.int32),
+        bt=bt,
+        bsr=64,
+        bs=64,
+    )
+    assert a["bt_st"] == 40 and a["idx_bytes"] == (40 + 32) * 4
 
 
 @pytest.mark.parametrize(
@@ -1098,3 +1557,29 @@ def test_dsa_fold_index_math(bs):
         for invalid in (0, -1):
             got = fold_slot(tok, bt, bsr, word, invalid)
             assert got == (invalid if want is None else want), (bs, tok)
+
+
+def test_wide_kda_tables_follow_the_kv_cache_groups() -> None:
+    """The wide launches read each KDA layer's metadata by its KV cache group:
+    vLLM's ``KVCacheGroupSpec`` names the group's layers (``layer_names``)."""
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime.wide import WideRuntime
+    from vllm.v1.kv_cache_interface import KVCacheGroupSpec
+
+    def name(i):
+        return f"model.layers.{i}.self_attn"
+
+    rt = object.__new__(WideRuntime)
+    attn = [SimpleNamespace(prefix=name(i)) for i in range(6)]
+    rt.backbone = SimpleNamespace(layers=[SimpleNamespace(self_attn=a) for a in attn])
+    rt.weights = dict.fromkeys((1, 2, 4, 5))
+    rt.widths = ()
+    groups = [
+        KVCacheGroupSpec(layer_names=[name(3)], kv_cache_spec=None),
+        KVCacheGroupSpec(layer_names=[name(1), name(4)], kv_cache_spec=None),
+        KVCacheGroupSpec(layer_names=[name(2), name(5)], kv_cache_spec=None),
+    ]
+    rt.prepare_kv(SimpleNamespace(kv_cache_groups=groups))
+    assert rt.group_of == {1: 0, 2: 1, 4: 0, 5: 1}
+    assert rt.reps == [1, 2]
+    rt.prepare_kv()
+    assert rt.group_of == dict.fromkeys((1, 2, 4, 5), 0) and rt.reps == [1]

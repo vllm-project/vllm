@@ -121,16 +121,19 @@ def test_markov_refusals():
     from vllm.models.kimi_k3.amd.ops import markov_sample
 
     s = _spec("release", d2t=torch.zeros(VOCAB, dtype=torch.long))
-    assert "reduced draft vocabulary" in markov_sample.why_not(s, 1)
+    reason = markov_sample.why_not(s, 1)
+    assert reason is not None and "reduced draft vocabulary" in reason
     s = _spec("release")
     s.model = torch.nn.Module()  # another DSpark draft
-    assert "not a Kimi-K3.1 DSpark draft" in markov_sample.why_not(s, 1)
+    reason = markov_sample.why_not(s, 1)
+    assert reason is not None and "not a Kimi-K3.1 DSpark draft" in reason
     s = _spec("release")
     s.acceptance_estimator = object()
     assert markov_sample.why_not(s, 1) is not None
     s = _spec("release", greedy=False)
     s.draft_logits.values = s.draft_logits.values.float()
-    assert "draft logits cache" in markov_sample.why_not(s, 1)
+    reason = markov_sample.why_not(s, 1)
+    assert reason is not None and "draft logits cache" in reason
 
 
 def _stock(s, num_reqs, hidden):
@@ -259,6 +262,13 @@ def test_dense_draft_backends(monkeypatch):
         kv_cache_dtype="fp8",
     )
     assert (s.attention_backend, s.kv_cache_dtype) == (B.ROCM_ATTN, "fp8")
+    # An fp8 draft cache alone (InferenceX #5119 c16-c48 without its
+    # TRITON_ATTN pin) keeps the FlyDSL backend.
+    s = _dense_draft(monkeypatch, rocm=True, mla=False, kv_cache_dtype="fp8")
+    assert (s.attention_backend, s.kv_cache_dtype) == (
+        B.KIMI_K3_FLYDSL_SWA_GQA,
+        "fp8",
+    )
 
 
 def test_rocm_gqa_draft_backend_fits_the_dsa_layout():

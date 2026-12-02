@@ -20,6 +20,7 @@ from vllm.distributed.device_communicators.pynccl_allocator import (
     is_symmetric_memory_enabled,
     is_symmetric_memory_tensor,
 )
+from vllm.distributed.device_communicators.pynccl_wrapper import ncclDataTypeEnum
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 
@@ -510,12 +511,12 @@ class CudaCommunicator(DeviceCommunicatorBase):
         if pynccl_comm is None or pynccl_comm.disabled:
             return super().all_gather(input_, dim)
 
-        # On ROCm, the base-class all_gather (all_gather_into_tensor) is faster
-        # than the manual pynccl + torch.empty + movedim + reshape path below,
-        # which adds a per-call output allocation and (for dim != 0) an extra
-        # copy on every step. This is on the hot path for TP forward passes, so
-        # keep ROCm on the base-class collective to avoid a decode regression.
-        if current_platform.is_rocm():
+        # Reuse the group's existing communicator for every gather dimension.
+        # Both backends use the same conversion for nonzero dimensions.
+        if current_platform.is_rocm() and (
+            not envs.VLLM_ROCM_ALL_GATHER_USE_PYNCCL
+            or not ncclDataTypeEnum.supports_torch_dtype(input_.dtype)
+        ):
             return super().all_gather(input_, dim)
 
         input_size = input_.size()

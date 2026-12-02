@@ -4,6 +4,7 @@
 
 import gc
 import os
+import sys
 import time
 from collections.abc import Callable
 from contextlib import AbstractContextManager, contextmanager, nullcontext
@@ -547,8 +548,25 @@ class Worker(WorkerBase):
             # take current memory snapshot after external weights are ready
             self.init_snapshot = init_snapshot = MemorySnapshot(device=self.device)
             self.requested_memory = request_memory(
-                init_snapshot, self.cache_config, external_weight_memory
+                init_snapshot,
+                self.cache_config,
+                external_weight_memory,
+                memory_headroom_bytes=(
+                    max(0, int(envs.VLLM_ROCM_MEM_HEADROOM_GIB * GiB_bytes))
+                    if current_platform.is_rocm()
+                    and self.cache_config.kv_cache_memory_bytes is None
+                    else 0
+                ),
             )
+            if current_platform.is_rocm() and envs.VLLM_ROCM_MEM_HEADROOM_GIB > 0:
+                logger.info(
+                    "Headroom-aware memory budget: %.2f GiB; initial free %.2f GiB, "
+                    "GMU %.4f, requested headroom %.1f GiB",
+                    self.requested_memory / GiB_bytes,
+                    init_snapshot.free_memory / GiB_bytes,
+                    self.cache_config.gpu_memory_utilization,
+                    envs.VLLM_ROCM_MEM_HEADROOM_GIB,
+                )
             logger.debug("worker init memory snapshot: %r", self.init_snapshot)
             logger.debug(
                 "worker requested memory: %sGiB", format_gib(self.requested_memory)
@@ -623,6 +641,14 @@ class Worker(WorkerBase):
         # valid when requests arrive.
         set_torch_threads_for_runtime()
 
+        if "vllm.models.kimi_k3.amd.kda" in sys.modules:
+            # Route warmup constructs up to 8192-token scratch inputs even on
+            # decode workers. Do this before persistent KV and graph pools use
+            # the profiled memory budget.
+            from vllm.models.kimi_k3.amd import akr_prefill_warmup
+
+            akr_prefill_warmup.run(self.vllm_config)
+
     def update_config(self, overrides: dict[str, Any]) -> None:
         """Apply config overrides to the worker, its model runner and the
         shared VllmConfig."""
@@ -663,10 +689,15 @@ class Worker(WorkerBase):
         if kv_cache_memory_bytes := self.cache_config.kv_cache_memory_bytes:
             # still need a profile run which compiles the model for
             # max_num_batched_tokens
-            with set_current_vllm_config(self.vllm_config):
+            with (
+                self._scoped_allocator_max_split(max_split_size_mb=20),
+                set_current_vllm_config(self.vllm_config),
+            ):
                 self.model_runner.profile_run(
                     randomize_inputs=self.randomize_dummy_inputs
                 )
+            # Match the normal profile path before allocating persistent KV.
+            torch.accelerator.empty_cache()
 
             msg = (
                 f"Initial free memory {format_gib(self.init_snapshot.free_memory)} "
@@ -995,6 +1026,12 @@ class Worker(WorkerBase):
         if not self.model_config.enforce_eager:
             with self._get_cudagraph_capture_context():
                 cuda_graph_memory_bytes = self.model_runner.capture_model()
+        elif self.use_v2_model_runner:
+            # No capture to cap the allocator after; eager mode still needs the
+            # headroom for lazy scratch / RCCL growth (VLLM_ROCM_MEM_HEADROOM_GIB).
+            from vllm.v1.worker.gpu.model_runner import _cap_allocator_headroom
+
+            _cap_allocator_headroom()
 
         # Compare actual vs estimated CUDA graph memory (if we did profiling)
         if (
@@ -1091,6 +1128,11 @@ class Worker(WorkerBase):
                 self.model_runner._dummy_pooler_run(hidden_states)
             else:
                 self.model_runner._dummy_sampler_run(hidden_states=last_hidden_states)
+
+        if "vllm.models.kimi_k3.amd.kda" in sys.modules:
+            from vllm.models.kimi_k3.amd import akr_prefill_warmup
+
+            akr_prefill_warmup.arm_compile_watch()
 
         # Reset the seed to ensure that the random state is not affected by
         # the model initialization and profiling.

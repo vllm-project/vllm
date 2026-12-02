@@ -7,6 +7,7 @@ from collections.abc import Iterable
 from dataclasses import replace
 from typing import Any
 
+import vllm.envs as envs
 from vllm.compilation.cuda_graph import CUDAGraphStat
 from vllm.config import KVEventsConfig, VllmConfig
 from vllm.distributed.aux_output_connector.connector import AuxOutputSchedulerConnector
@@ -26,7 +27,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1 import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStats
-import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
 from vllm.multimodal.encoder_budget import MultiModalBudget
@@ -51,10 +51,15 @@ from vllm.v1.core.sched.output import (
     SchedulerOutput,
 )
 from vllm.v1.core.sched.request_queue import (
+    FCFSRequestQueue,
     RequestQueue,
     SchedulingPolicy,
     create_request_queue,
 )
+from vllm.v1.core.sched.shortest_prefill_first import (
+    WINDOW as PREFILL_ORDER_WINDOW,
+)
+from vllm.v1.core.sched.shortest_prefill_first import ShortestPrefillFirstOrder
 from vllm.v1.core.sched.utils import check_stop, remove_all
 from vllm.v1.engine import EngineCoreEventType, EngineCoreOutput, EngineCoreOutputs
 from vllm.v1.kv_cache_interface import (
@@ -276,6 +281,8 @@ class Scheduler(SchedulerInterface):
         # KV Connector: requests in process of async KV loading or recving
         self.finished_recving_kv_req_ids: set[str] = set()
         self.failed_recving_kv_req_ids: set[str] = set()
+        # Cancelled requests can own both an async load and a retained send.
+        self._pending_kv_free_directions: dict[str, set[str]] = {}
 
         # Grammar compilation failures to finish as per-request errors in
         # update_from_output.
@@ -410,6 +417,16 @@ class Scheduler(SchedulerInterface):
         # Scheduler iteration counter. Drives the V2+PP+async decode-throttle
         # cadence (`next_decode_eligible_step`).
         self.current_step = 0
+        self.shortest_prefill_first = (
+            ShortestPrefillFirstOrder(
+                self.connector,
+                self._estimate_remaining_prefill_tokens
+                if self.scheduler_config.cache_aware_prefill_admission
+                else None,
+            )
+            if self.policy == SchedulingPolicy.SHORTEST_PREFILL_FIRST
+            else None
+        )
         # DP prefill balancing: Flag to track whether the last cadence-aligned
         # prefill batch fully drained the waiting queue. Prefill throttling
         # is disabled in this case.
@@ -441,6 +458,11 @@ class Scheduler(SchedulerInterface):
         # VLLM_PREFILL_CADENCE_NO_ESCAPE: keep the hold when the waiting queue
         # does not drain (see the local cadence gate in schedule()).
         self.prefill_cadence_no_escape = envs.VLLM_PREFILL_CADENCE_NO_ESCAPE
+        # Share of a step kept for the waiting queue when the
+        # shortest-prefill-first admission reserve is empty.
+        self.prefill_admission_share = min(
+            max(envs.VLLM_PREFILL_ADMISSION_SHARE, 0.0), 0.9
+        )
         # A full interval back, so the first step is never gated.
         self.last_prefill_step = -self.local_prefill_interval
         # Steps that actually scheduled tokens. `current_step` counts every
@@ -748,8 +770,50 @@ class Scheduler(SchedulerInterface):
         page = self.prefill_context_page_tokens
         return -(-(num_computed_tokens + num_new_tokens) // page)
 
+    def _estimate_remaining_prefill_tokens(self, request: Request) -> int | None:
+        if request.status not in (RequestStatus.WAITING, RequestStatus.PREEMPTED):
+            return None
+        if request.skip_reading_external_kv or request.has_encoder_inputs:
+            return None
+        if request.num_computed_tokens:
+            return max(1, request.num_tokens - request.num_computed_tokens)
+        cache = self.kv_cache_manager
+        local = 0
+        if cache.prefix_cache_lookup_enabled(request):
+            _, local, _ = cache.coordinator.find_longest_cache_hit(
+                request.block_hashes, request.get_max_cache_hit_length()
+            )
+        matched = local
+        if self.connector is not None:
+            aligned = local - local % self.block_size
+            external = self.connector.estimate_num_new_matched_tokens(request, aligned)
+            if external is not None:
+                matched = max(matched, aligned + external)
+            else:
+                known = self.connector.get_known_num_matched_tokens(request)
+                if known is None and not local:
+                    return None
+                matched = max(matched, known or 0)
+        return max(1, request.num_tokens - matched)
+
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         self.current_step += 1
+        if self.shortest_prefill_first is not None:
+            if self.scheduler_config.cache_aware_prefill_admission:
+                # Finalize completed loads before estimating admission work;
+                # otherwise running prefills can consume their entire budget.
+                for request_id in tuple(self.finished_recving_kv_req_ids):
+                    request = self.requests[request_id]
+                    if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
+                        self._handle_blocked_waiting_request(request)
+            assert isinstance(self.waiting, FCFSRequestQueue)
+            assert isinstance(self.kv_holding_waiting, FCFSRequestQueue)
+            self.shortest_prefill_first.reorder(
+                self.running,
+                self.kv_holding_waiting,
+                # This runtime keeps deferred requests in its waiting queues.
+                (self.waiting,),
+            )
         # NOTE(woosuk) on the scheduling algorithm:
         # There's no "decoding phase" nor "prefill phase" in the scheduler.
         # Each request just has the num_computed_tokens and
@@ -850,6 +914,42 @@ class Scheduler(SchedulerInterface):
 
         # First, schedule the RUNNING requests.
         req_index = 0
+        reserved_prefill_tokens, shortest_waiting_prefill = 0, 0
+        if self.shortest_prefill_first is not None and not defer_prefills:
+            reserved_prefill_tokens, shortest_waiting_prefill = (
+                self.shortest_prefill_first.admission_reserve(
+                    self.running,
+                    (self.kv_holding_waiting, self.waiting),
+                    min(token_budget, max(0, input_budget - draft_slots)),
+                    self.block_size,
+                    self.max_num_active_reqs
+                    - len(self.running)
+                    - self.num_waiting_for_streaming_input,
+                )
+            )
+            if (
+                not reserved_prefill_tokens
+                and self.prefill_admission_share > 0
+                and self.running
+                and len(self.running) + self.num_waiting_for_streaming_input
+                < self.max_num_active_reqs
+                and any(
+                    r.status in (RequestStatus.WAITING, RequestStatus.PREEMPTED)
+                    for r in itertools.islice(self.waiting, PREFILL_ORDER_WINDOW)
+                )
+            ):
+                # No estimate-based reserve: without one the running prefills
+                # take the whole step and the waiting loop never runs.
+                admission_budget = min(token_budget, max(0, input_budget - draft_slots))
+                admission_reserve = (
+                    int(admission_budget * self.prefill_admission_share)
+                    // self.block_size
+                    * self.block_size
+                )
+                if admission_reserve >= self.block_size:
+                    # shortest = 0: applies to every running prefill.
+                    reserved_prefill_tokens = admission_reserve
+                    shortest_waiting_prefill = 0
         while req_index < len(self.running) and token_budget > 0:
             request = self.running[req_index]
             if input_budget <= draft_slots:
@@ -899,6 +999,18 @@ class Scheduler(SchedulerInterface):
                 + request.num_output_placeholders
                 - request.num_computed_tokens
             )
+            if reserved_prefill_tokens and (
+                request.num_prompt_tokens - request.num_computed_tokens
+                > shortest_waiting_prefill
+            ):
+                num_new_tokens = min(
+                    num_new_tokens,
+                    max(
+                        0,
+                        min(token_budget, input_budget - draft_slots)
+                        - reserved_prefill_tokens,
+                    ),
+                )
             if 0 < long_prefill_token_threshold < num_new_tokens:
                 num_new_tokens = long_prefill_token_threshold
             num_new_tokens = min(
@@ -1207,6 +1319,31 @@ class Scheduler(SchedulerInterface):
                         block_aligned_local = (
                             num_new_local_computed_tokens - partial_tail
                         )
+                        if (
+                            partial_tail
+                            and hit_diverged
+                            and not self.kv_cache_manager.covers_computed_tokens(
+                                new_computed_blocks, block_aligned_local
+                            )
+                        ):
+                            # Another attention group (e.g. a draft's sliding
+                            # window) stops short of the aligned endpoint a
+                            # longer remote hit trims to, and only Mamba state
+                            # comes from the connector: reconcile first.
+                            (
+                                new_computed_blocks,
+                                num_new_local_computed_tokens,
+                                request.shared_prefix_boundary,
+                            ) = self.kv_cache_manager.get_computed_blocks(
+                                request, max_cache_hit_length
+                            )
+                            hit_diverged = False
+                            partial_tail = (
+                                num_new_local_computed_tokens % self.block_size
+                            )
+                            block_aligned_local = (
+                                num_new_local_computed_tokens - partial_tail
+                            )
                         ext_tokens, load_kv_async = (
                             self.connector.get_num_new_matched_tokens(
                                 request, block_aligned_local
@@ -2644,6 +2781,8 @@ class Scheduler(SchedulerInterface):
         self.encoder_cache_mismatch_reqs.clear()
         if failed_kv_load_req_ids and not self.recompute_kv_load_failures:
             error_req_ids.update(failed_kv_load_req_ids)
+        if self.connector is not None:
+            error_req_ids.update(self.connector.take_failed_requests())
         if self.ec_connector is not None:
             # An encoder input the connector can no longer obtain. Failing is
             # retryable: re-issuing the request re-runs the encode.
@@ -3140,6 +3279,14 @@ class Scheduler(SchedulerInterface):
         if self.finished_req_ids_dict is not None:
             self.finished_req_ids_dict[request.client_index].add(request_id)
 
+        if (
+            delay_free_blocks
+            and self.connector is not None
+            and self.connector.has_pending_send(request_id)
+        ):
+            # The caller knows a receive was actually submitted (not merely
+            # looked up or deferred); the connector separately owns a send.
+            self._pending_kv_free_directions[request_id] = {"recv", "send"}
         delay_free_blocks |= connector_delay_free_blocks
         if not delay_free_blocks:
             self._free_blocks(request)
@@ -3638,6 +3785,16 @@ class Scheduler(SchedulerInterface):
 
         return True
 
+    def _kv_free_direction_finished(self, request_id: str, direction: str) -> bool:
+        pending = self._pending_kv_free_directions.get(request_id)
+        if pending is None:
+            return True
+        pending.discard(direction)
+        if pending:
+            return False
+        del self._pending_kv_free_directions[request_id]
+        return True
+
     def _update_from_kv_xfer_finished(self, kv_connector_output: KVConnectorOutput):
         """KV Connector: update the scheduler state based on the output.
 
@@ -3660,11 +3817,13 @@ class Scheduler(SchedulerInterface):
                 self._set_kv_fetch_stage(req, KV_FETCH_COMPLETED_WAITING)
             else:
                 assert RequestStatus.is_finished(req.status)
-                self._free_blocks(self.requests[req_id])
+                if self._kv_free_direction_finished(req_id, "recv"):
+                    self._free_blocks(self.requests[req_id])
         for req_id in kv_connector_output.finished_sending or ():
             logger.debug("Finished sending KV transfer for request %s", req_id)
             assert req_id in self.requests
-            self._free_blocks(self.requests[req_id])
+            if self._kv_free_direction_finished(req_id, "send"):
+                self._free_blocks(self.requests[req_id])
 
     def _update_requests_with_invalid_blocks(
         self,
@@ -3783,6 +3942,9 @@ class Scheduler(SchedulerInterface):
                 if self.recompute_kv_load_failures:
                     request.num_computed_tokens = 0
                     self.failed_recving_kv_req_ids.add(req_id)
+        if self.recompute_kv_load_failures and affected_req_ids:
+            assert self.connector is not None
+            self.connector.on_load_failure(affected_req_ids)
         return set() if self.recompute_kv_load_failures else affected_req_ids
 
     def _handle_invalid_blocks(
@@ -3861,6 +4023,11 @@ class Scheduler(SchedulerInterface):
             total_failed_requests,
             total_failed_tokens,
         )
+
+        # A later preemption can re-enter lookup even after partial or sync
+        # recovery. Let connectors retain request-local failure state.
+        assert self.connector is not None
+        self.connector.on_load_failure(async_failed_req_ids | sync_failed_req_ids)
 
         # Mark async requests with KV load failures for retry once loading completes
         self.failed_recving_kv_req_ids |= async_failed_req_ids

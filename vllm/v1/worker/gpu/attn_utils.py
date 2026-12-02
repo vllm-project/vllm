@@ -419,6 +419,7 @@ def init_kv_cache(
     block_tables: "BlockTables | None" = None,
     attn_groups: Iterable[AttentionGroup] = (),
 ) -> dict[str, Any]:
+    attn_groups = tuple(attn_groups)
     allocation_context = kv_cache_allocation_context or nullcontext()
     with allocation_context:
         if vllm_config.attention_config.hisparse_config is not None:
@@ -455,6 +456,12 @@ def init_kv_cache(
         num_attn_module,
         kv_cache_groups=kv_cache_config.kv_cache_groups,
     )
+    if current_platform.is_rocm():
+        from vllm.v1.attention.ops.dcp_shardq.context import (
+            validate_rocm_gather_caches,
+        )
+
+        validate_rocm_gather_caches(attn_groups, forward_context, device)
     return kv_caches
 
 

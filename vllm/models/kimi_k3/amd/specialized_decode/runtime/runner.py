@@ -12,6 +12,8 @@ word a rank (``alarm``): a rank whose wait gives up sets its word there before i
 stores anything else. The kernels see the buffer past the head.
 """
 
+from typing import Any
+
 import torch
 
 from vllm.distributed import get_dcp_group, get_tp_group
@@ -24,11 +26,16 @@ from vllm.models.kimi_k3.amd.specialized_decode.runtime.peer import PeerBuffer
 class MonoRunner:
     """Collective: every TP rank builds it at the same point."""
 
+    # amd_kernels K1 workspace / K2 runner (set by akr_k1k2.make_runner_state)
+    akr_k1: Any
+    akr_k2: Any
+
     def __init__(self, device: torch.device, dcp: int | None = None, m1: bool = True):
         """``dcp``: M1's ranks, 1 or the TP group (default: the DCP group's).
         ``m1``: the MLA layers run M1 (else vLLM's attention ops)."""
         from vllm.models.kimi_k3.amd.specialized_decode.mono import layer
         from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import (
+            dsa_front,
             dsa_pre,
             kda,
             mla,
@@ -65,23 +72,34 @@ class MonoRunner:
         self.rank = tp.rank_in_group
         self.world = tp.world_size
         self.dcp = get_dcp_group().world_size if dcp is None else dcp
-        # K2's regions, M1a's gathered query (QG), M1b's partials (CMB); M1
-        # takes no peer memory at DCP1
+        # K2's regions, M1a's gathered query (QG), M1b's partials (CMB); no M1
+        # peer memory at DCP1. At DCP8 the DSA layers' K2 combines in CMB too
+        # (M1 or not), and without M1 dsa_front's bf16 QG takes M1a's place.
         self.m1 = m1
-        m1 = m1 and self.dcp > 1
+        dcp = self.dcp > 1
         self.mla_peer_off = layer.peer_bytes(MAX_TOKENS)
-        self.mla_post_off = self.mla_peer_off + (
-            mla.peer_bytes(MAX_TOKENS, self.dcp) if m1 else 0
-        )
+        self.dsa_qg_off = self.mla_peer_off if dcp and not m1 else None
+        qg = mla.peer_bytes(MAX_TOKENS, self.dcp) if m1 else 0
+        if self.dsa_qg_off is not None:
+            qg = dsa_front.peer_bytes(dsa_front.QG_MAX_ROWS)
+            # the sentinel regions sit past M1a's QG at its largest
+            assert qg <= mla.peer_bytes(MAX_TOKENS, dsa_front.QG_RANKS)
+        self.mla_post_off = self.mla_peer_off + (qg if dcp else 0)
         nbytes = (
             PEER_HEAD
             + self.mla_post_off
-            + (mla_back.peer_bytes(MAX_TOKENS, self.dcp) if m1 else 0)
+            + (mla_back.peer_bytes(MAX_TOKENS, self.dcp) if dcp else 0)
         )
         # K2's sentinel regions (layer.OPT_SENTS, all ones, both layer
         # parities) and RLOGP (layer.OPT_RLOG_PARTS), past every other region
         sent_lo = PEER_HEAD + layer.sent_offset()
         nbytes = max(nbytes, PEER_HEAD + layer.extra_peer_end())
+        # dsa_front's gathered scores (SG), past those
+        self.dsa_sg_off = None
+        if self.dsa_qg_off is not None:
+            self.dsa_sg_off = -(-layer.extra_peer_end() // 4096) * 4096
+            sg = dsa_front.sg_peer_bytes(dsa_front.QG_MAX_ROWS)
+            nbytes = max(nbytes, PEER_HEAD + self.dsa_sg_off + sg)
         self.peers = PeerBuffer(nbytes, tp.cpu_group, self.rank, tp.world_size, device)
         self.peers.bytes.zero_()
         self.peers.bytes[sent_lo : sent_lo + layer.sent_bytes()].fill_(0xFF)
@@ -98,6 +116,18 @@ class MonoRunner:
         self.mla_prefix = ""  # an M1 layer's name: its decode metadata
         self.interleave = 1  # the DCP KV cache interleave
         self.num_spec = 0  # speculative tokens a request
+        self.dsa_front: dict | None = None  # ``dsa.DsaFront``'s step buffers
+        self.dsa_layers: tuple[int, ...] = ()  # the DSA layers (``dsa.pre_slots``)
+        # ``dsa.WideDsaLayer``'s K2 outputs up to the MoE front, by width
+        self.moe_front: dict = {}
+        # amd_kernels K1 / K2 (VLLM_KIMI_AKR_K1 / _K2, default off): their own
+        # workspaces
+        from vllm.models.kimi_k3.amd import akr_k1k2
+
+        akr_k1k2.make_runner_state(self, device, tp.cpu_group, self.rank)
+        # VLLM_KIMI_SD_K2_TIMELINE=<dir> (debug): every K2 a timeline build (our
+        # K2 on every layer, amd_kernels' not), its stamps a layer here
+        self.k2_tl = K2Timeline.from_env(device, self.rank)
 
     @property
     def m1c(self) -> bool:
@@ -108,6 +138,10 @@ class MonoRunner:
     def step_begin(self) -> None:
         """Once a forward, before its first mono launch (a graph captures it)."""
         self.epoch.add_(1)
+        if self.akr_k1 is not None or self.akr_k2 is not None:
+            from vllm.models.kimi_k3.amd import akr_k1k2
+
+            akr_k1k2.step_begin(self)
 
     def launch_args(self) -> dict:
         return {
@@ -119,3 +153,69 @@ class MonoRunner:
 
     def peer_args(self) -> dict:
         return {"peers": self.peer_table, "rank": self.rank}
+
+
+class K2Timeline:
+    """``VLLM_KIMI_SD_K2_TIMELINE=<dir>``: K2's per-CTA stamps (``layer.TL_POINTS``
+    s_memrealtime words a CTA) of every layer, one [BLOCKS, TL_POINTS] int64 record
+    a layer index. While ``<dir>/go`` exists (create it once the graphs are
+    captured: a copy from this thread during a capture would break it) a thread
+    snapshots the records every ``VLLM_KIMI_SD_K2_TIMELINE_EVERY`` seconds, at
+    most ``VLLM_KIMI_SD_K2_TIMELINE_N``, into ``<dir>/k2tl_rank<r>.pt``. A
+    snapshot races the running step: a record can be one layer of a later step
+    than the next (each record is whole once its launch ended)."""
+
+    LAYERS = 128
+
+    def __init__(self, device: torch.device, rank: int, path: str):
+        from vllm.models.kimi_k3.amd.specialized_decode.mono import layer
+        from vllm.models.kimi_k3.amd.specialized_decode.mono.common.plan import BLOCKS
+
+        self.buf = torch.zeros(
+            self.LAYERS, BLOCKS, layer.TL_POINTS, dtype=torch.int64, device=device
+        )
+        self.device, self.rank, self.path = device, rank, path
+        self.thread = None
+
+    @classmethod
+    def from_env(cls, device: torch.device, rank: int) -> "K2Timeline | None":
+        import os
+
+        path = os.environ.get("VLLM_KIMI_SD_K2_TIMELINE", "")
+        if not path:
+            return None
+        os.makedirs(path, exist_ok=True)
+        tl = cls(device, rank, path)
+        tl.start()
+        return tl
+
+    def record(self, layer_idx: int) -> torch.Tensor:
+        return self.buf[layer_idx]
+
+    def start(self) -> None:
+        import threading
+
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def _run(self) -> None:
+        import os
+        import time
+
+        every = float(os.environ.get("VLLM_KIMI_SD_K2_TIMELINE_EVERY", "1.0"))
+        n = int(os.environ.get("VLLM_KIMI_SD_K2_TIMELINE_N", "60"))
+        go = os.path.join(self.path, "go")
+        out = os.path.join(self.path, f"k2tl_rank{self.rank}.pt")
+        torch.accelerator.set_device_index(self.device)
+        stream = torch.cuda.Stream(self.device)
+        snaps: list = []
+        while len(snaps) < n:
+            time.sleep(every)
+            if not os.path.exists(go):
+                continue
+            with torch.cuda.stream(stream):
+                host = self.buf.to("cpu", non_blocking=True)
+            stream.synchronize()
+            snaps.append((time.time(), host.clone()))
+            if len(snaps) % 10 == 0 or len(snaps) == n:
+                torch.save(snaps, out)

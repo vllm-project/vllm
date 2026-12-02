@@ -232,6 +232,17 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         )
 
     @classmethod
+    def only_restores_canonical_kv(cls, kv_transfer_config: "KVTransferConfig") -> bool:
+        children = [
+            KVTransferConfig(**{"engine_id": kv_transfer_config.engine_id, **c})
+            for c in kv_transfer_config.kv_connector_extra_config.get("connectors", [])
+        ]
+        return bool(children) and all(
+            KVConnectorFactory.get_connector_class(c).only_restores_canonical_kv(c)
+            for c in children
+        )
+
+    @classmethod
     def _get_connector_classes_and_configs(
         cls, vllm_config: "VllmConfig"
     ) -> list[tuple[type[KVConnectorBaseType], "VllmConfig"]]:
@@ -469,6 +480,19 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                 to_return = (toks, load_async)
         return to_return
 
+    def get_known_num_matched_tokens(self, request: "Request") -> int | None:
+        known = [c.get_known_num_matched_tokens(request) for c in self._connectors]
+        return max((k for k in known if k is not None), default=None)
+
+    def estimate_num_new_matched_tokens(
+        self, request: "Request", num_computed_tokens: int
+    ) -> int | None:
+        estimates = [
+            c.estimate_num_new_matched_tokens(request, num_computed_tokens)
+            for c in self._connectors
+        ]
+        return max((n for n in estimates if n is not None), default=None)
+
     def get_external_cache_hit_sources(
         self,
         request: "Request",
@@ -497,6 +521,13 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         for c in self._connectors:
             c.on_new_request(request)
 
+    def on_load_failure(self, request_ids: set[str]) -> None:
+        for c in self._connectors:
+            c.on_load_failure(request_ids)
+
+    def take_failed_requests(self) -> set[str]:
+        return set().union(*(c.take_failed_requests() for c in self._connectors))
+
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput
     ) -> MultiKVConnectorMetadata:
@@ -509,6 +540,9 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             metadata.extra_async_saves = self._extra_async_saves
             self._extra_async_saves = {}
         return metadata
+
+    def has_pending_send(self, request_id: str) -> bool:
+        return any(c.has_pending_send(request_id) for c in self._connectors)
 
     def update_connector_output(self, connector_output: KVConnectorOutput):
         multi_connector_worker_meta: MultiKVConnectorWorkerMetadata | None = None

@@ -11,10 +11,15 @@ import torch
 from vllm.triton_utils import tl, triton
 
 
+# a spec-verify step's rows up to 8 requests of 8 in one tile: each tile scores
+# and selects its rows in launches of their own, at about a whole step's cost
+MIN_DECODE_TILE = 64
+
+
 def decode_tile_size(max_model_len: int, width: int, topk: int, heads: int) -> int:
     """Bound logits, selection scratch and queries while grouping verify rows."""
     row_bytes = 4 * width + 24 * min(topk, width) + 64 * heads + 256
-    return max(32, 32 * 4 * max_model_len // max(1, row_bytes))
+    return max(MIN_DECODE_TILE, 32 * 4 * max_model_len // max(1, row_bytes))
 
 
 def decode_layout(
@@ -240,6 +245,8 @@ def quantize_queries(
     """Quantize [rows, heads, 128] without folding scales into head weights."""
     payload, scales = _query_buffers(q)
     rows, heads, _ = q.shape
+    # Four programs cover all 64 scale slots, including padded heads.
+    heads_per_program = 16
     if rows:
         _quantize_query[(rows, 64 // heads_per_program)](
             q, payload, scales, q.stride(0), q.stride(1), heads, heads_per_program
@@ -301,7 +308,7 @@ def store_keys_and_reset(
     if out.ndim != 2 or out.dtype != torch.int32 or out.stride(1) != 1:
         raise ValueError("Top-k output requires contiguous int32 rows")
     norm = norm_weight is not None
-    if norm and (
+    if norm_weight is not None and (
         norm_bias is None
         or norm_weight.shape != (128,)
         or norm_bias.shape != (128,)
@@ -377,6 +384,25 @@ def quantize_queries_and_weights(
     return payload, scales, scaled, rel_starts
 
 
+def _own_logits(
+    query: torch.Tensor, weights: torch.Tensor, num_seqs: int, max_query_len: int
+) -> bool:
+    """`fp4_indexer_logits` for a decode tile it serves (AITER's scores)."""
+    from vllm.models.kimi_k3.amd.specialized_decode.levers import (
+        INDEXER_LOGITS,
+        lever_on,
+    )
+
+    from .fp4_indexer_logits import supported
+
+    return (
+        lever_on(INDEXER_LOGITS)
+        and supported(query.shape[1], num_seqs, max_query_len, query.shape[0])
+        and weights.dtype == torch.float32
+        and weights.stride() == (query.shape[1], 1)
+    )
+
+
 def score_paged(
     query: torch.Tensor,
     cache: torch.Tensor,
@@ -408,6 +434,20 @@ def score_paged(
     q_payload, q_scales = (
         quantized if quantized is not None else quantize_queries(query)
     )
+    if _own_logits(query, weights, query_starts.numel() - 1, max_query_len):
+        from .fp4_indexer_logits import fp4_indexer_logits
+
+        return fp4_indexer_logits(
+            q_payload,
+            q_scales,
+            payload,
+            scales,
+            block_table,
+            weights,
+            query_starts,
+            row_ends,
+            output,
+        )
     plan = make_fp4_mqa_plan(
         num_seqs=query_starts.numel() - 1,
         max_qlen=max_query_len,

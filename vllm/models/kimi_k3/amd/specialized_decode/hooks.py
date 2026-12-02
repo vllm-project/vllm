@@ -39,6 +39,21 @@ class SpecializedDecodeMixin:
             levers.activate()
         else:
             levers.deactivate()
+            from vllm.config import get_current_vllm_config_or_none
+
+            vllm_config = get_current_vllm_config_or_none()
+            enable = (
+                vllm_config.additional_config.get("k31_pd_preparation", False)
+                if vllm_config is not None
+                and isinstance(vllm_config.additional_config, dict)
+                else False
+            )
+            if type(enable) is not bool:
+                raise ValueError("k31_pd_preparation must be a boolean")
+            if enable:
+                if vllm_config is None or vllm_config.kv_transfer_config is None:
+                    raise ValueError("k31_pd_preparation requires a PD connector")
+                levers.activate_preparation()
 
     def build_specialized_decode(self) -> None:
         from vllm.models.kimi_k3.amd.specialized_decode.runtime.decode import (

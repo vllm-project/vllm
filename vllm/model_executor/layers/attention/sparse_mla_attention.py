@@ -182,6 +182,8 @@ class SparseMLAShardQ:
     # Under DCP, the gathered context the step attends instead of the
     # DCP-local cache.
     gathered_context: "DcpShardQContext | None" = None
+    # ROCm scorer geometry belongs to this step; keys and logits do not.
+    rocm_indexer_plans: list | None = None
 
 
 @dataclass(kw_only=True)
@@ -295,6 +297,12 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         layers = vllm_config.compilation_config.static_forward_context
         self.use_shardq = any(
             getattr(layers.get(name), "use_shardq", False) for name in layer_names
+        )
+        logger.info_once(
+            "Sparse MLA metadata ShardQ gate: enabled=%s layer_count=%d dcp=%d",
+            self.use_shardq,
+            len(layer_names),
+            self.dcp_world_size,
         )
         self.shardq_min_tokens = (
             vllm_config.attention_config.sparse_mla_shard_q_min_tokens
@@ -538,6 +546,14 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
                 common_attn_metadata, prefill is not None and prefill.use_dense_mha
             )
             if plan is not None:
+                if current_platform.is_rocm():
+                    from vllm.v1.attention.ops.dcp_shardq.context import (
+                        validate_rocm_gather_metadata,
+                    )
+
+                    validate_rocm_gather_metadata(
+                        common_attn_metadata, self.kv_cache_spec.block_size, self.device
+                    )
                 split, gathered_context = plan
                 num_dcp_decode_tokens = gathered_context.num_decode_tokens
                 rows_cpu, rows = indexer_rows(split, num_dcp_decode_tokens)
@@ -549,6 +565,14 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
                     rows,
                     gathered_context,
                 )
+                if current_platform.is_rocm():
+                    from vllm.models.kimi_k3.amd.ops.fp4_indexer_prefill import (
+                        prepare_shardq_metadata,
+                    )
+
+                    shardq.rocm_indexer_plans = prepare_shardq_metadata(
+                        shardq, self.topk_tokens
+                    )
         elif (
             self.use_shardq
             and num_prefills > 0
@@ -894,6 +918,31 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
             kv_transfer_config is not None
             and kv_transfer_config.kv_role == "kv_consumer"
         )
+        dcp_shardq_platform = False
+        if dcp_size > 1:
+            from vllm.v1.attention.ops.dcp_shardq.context import (
+                dcp_shardq_platform_supported,
+            )
+
+            dcp_shardq_platform = dcp_shardq_platform_supported()
+        logger.info_once(
+            "Sparse MLA ShardQ gate: backend=%s supports=%s dcp_support=%s "
+            "configured=%s hisparse=%s tp=%d dcp=%d decode_instance=%s "
+            "interleave=%d ubatching=%s platform=%s pcp=%d mixed_cg=%s",
+            type(self).__name__,
+            self.supports_shardq,
+            self.supports_dcp_shardq,
+            attention_config.sparse_mla_shard_q,
+            attention_config.hisparse_config is not None,
+            parallel_config.tensor_parallel_size,
+            dcp_size,
+            decode_instance,
+            parallel_config.cp_kv_cache_interleave_size,
+            parallel_config.use_ubatching,
+            dcp_shardq_platform,
+            parallel_config.prefill_context_parallel_size,
+            cudagraph_mode.mixed_mode().name,
+        )
         self.use_shardq = (
             self.supports_shardq
             and attention_config.sparse_mla_shard_q
@@ -909,7 +958,7 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
                     # one workspace that micro-batches would share.
                     and parallel_config.cp_kv_cache_interleave_size == 1
                     and not parallel_config.use_ubatching
-                    and current_platform.is_device_capability_family(100)
+                    and dcp_shardq_platform
                 )
             )
             and parallel_config.prefill_context_parallel_size == 1
