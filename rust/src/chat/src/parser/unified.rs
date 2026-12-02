@@ -202,6 +202,7 @@ mod tests {
             "<ctrl3>",
             "<ctrl4>",
             "<ctrl100>",
+            "<eos>",
         ]
         .into_iter()
         .zip(256..)

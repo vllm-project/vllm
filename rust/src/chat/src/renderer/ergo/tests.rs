@@ -27,6 +27,7 @@ const C2: u32 = 258;
 const C3: u32 = 259;
 const C4: u32 = 260;
 const C100: u32 = 261;
+const EOS: u32 = 262;
 
 fn tokenizer() -> Arc<TestTokenizer> {
     Arc::new(
@@ -36,7 +37,8 @@ fn tokenizer() -> Arc<TestTokenizer> {
             .with_special_token(REASONING_END, C2)
             .with_special_token(FUNCTION_START, C3)
             .with_special_token(FUNCTION_END, C4)
-            .with_special_token(INTERACTION_END, C100),
+            .with_special_token(INTERACTION_END, C100)
+            .with_special_token("<eos>", EOS),
     )
 }
 
@@ -480,7 +482,7 @@ async fn rendered_prompt_drives_the_ergo_output_parser() {
         (
             Some("brown".to_string()),
             "now".to_string(),
-            vec![("f".to_string(), r#"{"x": 1}"#.to_string())]
+            vec![("f".to_string(), r#"{"x":1}"#.to_string())]
         )
     );
     assert_eq!(
