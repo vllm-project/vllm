@@ -121,6 +121,17 @@ models:
       tp: "--gpu-memory-utilization 0.85"
       ep: '--gpu-memory-utilization 0.75 --compilation-config {"cudagraph_mode":"PIECEWISE","custom_ops":["+quant_fp8"]}'
 
+  - model: DeepSeek-V4.1-Flash
+    env:
+      VLLM_ROCM_USE_AITER: "1"
+    base_flags: "--moe-backend aiter"
+    prefill:
+      tp: "--gpu-memory-utilization 0.9 --kv-cache-memory-bytes 68719476736 --max-num-seqs 32"
+      ep: "--gpu-memory-utilization 0.75 --kv-cache-memory-bytes 34359738368 --max-model-len 131072 --max-num-batched-tokens 1024 --max-num-seqs 256"
+    decode:
+      tp: "--gpu-memory-utilization 0.9 --kv-cache-memory-bytes 68719476736 --max-num-seqs 32"
+      ep: "--gpu-memory-utilization 0.75 --kv-cache-memory-bytes 34359738368 --max-model-len 131072 --max-num-batched-tokens 1024 --max-num-seqs 256"
+
   - model: GLM-5.2-FP8
     env:
       VLLM_ROCM_USE_AITER: "1"
