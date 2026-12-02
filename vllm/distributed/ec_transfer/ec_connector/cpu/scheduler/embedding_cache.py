@@ -5,12 +5,21 @@
 Manages a fixed pool of block IDs keyed by content identity (mm_hash).
 Entries transition through: not-ready → ready (evictable) → pinned.
 Eviction targets ready + unpinned entries in FIFO order.
+When events are enabled, entries report `ECStored` once ready and `ECRemoved`
+once evicted, with `medium="CPU"`.
 
 All public methods are thread-safe.
 """
 
 import threading
 from collections import OrderedDict
+
+from vllm.distributed.ec_transfer.ec_events import (
+    ECCacheEvent,
+    ECRemoved,
+    ECStored,
+)
+from vllm.distributed.kv_events import MEDIUM_CPU
 
 
 class CacheEntry:
@@ -57,8 +66,11 @@ class EmbeddingCache:
     completed the write).
     """
 
-    def __init__(self, num_blocks: int) -> None:
+    def __init__(self, num_blocks: int, enable_events: bool = False) -> None:
         self._num_blocks = num_blocks
+        self._enable_events = enable_events
+        # Stores and evictions since the last take_events() call.
+        self._events: list[ECCacheEvent] = []
         self._lock = threading.Lock()
         # Available block IDs, LIFO stack.
         self._free_blocks: list[int] = list(range(num_blocks))
@@ -120,6 +132,17 @@ class EmbeddingCache:
             entry.mark_ready()
             self._entries_free_list[key] = None
             self._evictable_block_count += len(entry.block_ids)
+            # A not-ready entry cannot be loaded yet, so it is announced only
+            # once its data is CPU-visible.
+            if self._enable_events:
+                self._events.append(ECStored([key], MEDIUM_CPU))
+
+    def take_events(self) -> list[ECCacheEvent]:
+        """Take the cache events recorded since the last call."""
+        with self._lock:
+            events = self._events
+            self._events = []
+            return events
 
     def pin(self, key: str) -> None:
         """Pin an entry (prevent eviction)."""
@@ -182,3 +205,5 @@ class EmbeddingCache:
             entry = self._entries.pop(key)
             self._evictable_block_count -= len(entry.block_ids)
             self._free_blocks.extend(entry.block_ids)
+            if self._enable_events:
+                self._events.append(ECRemoved([key], MEDIUM_CPU))
