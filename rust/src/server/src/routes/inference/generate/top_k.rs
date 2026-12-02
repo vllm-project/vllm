@@ -43,8 +43,9 @@ impl std::io::Write for Segments {
             if self.current.len() == TARGET_BYTES {
                 self.done.push(Bytes::from(std::mem::take(&mut self.current)));
             }
-            if self.current.capacity() == 0 {
-                // One allocation per segment (no growth copies or freed fragments).
+            if self.current.capacity() == 0 && !self.done.is_empty() {
+                // After the first full segment, one allocation per segment; the
+                // first grows normally so short outputs stay small.
                 self.current.reserve_exact(TARGET_BYTES);
             }
             let (now, rest) = buf.split_at(buf.len().min(TARGET_BYTES - self.current.len()));
