@@ -1031,6 +1031,39 @@ def test_a_flushed_load_job_gets_a_fence():
     worker.worker.wait.assert_not_called()
 
 
+# ---------------------------------------------------------------------------
+# Flush copies go out before the unflushed ones
+# ---------------------------------------------------------------------------
+
+
+def test_flush_copies_are_submitted_before_unflushed_deferred_ones():
+    worker, _ = _make_worker(_kv_cache_config(1))
+    worker.prepare_store_kv(_store_metadata(30, record_step=0, step=1))
+    worker.prepare_store_kv(_store_metadata(31, record_step=0, step=1))
+    metadata = _store_metadata(32, record_step=2, step=2)
+    metadata.jobs_to_flush = {32}
+
+    worker.handle_preemptions(metadata)
+
+    assert worker.worker is not None
+    submitted = [call.args[0] for call in worker.worker.submit_store.call_args_list]
+    assert submitted == [32, 30, 31]
+
+
+def test_a_deferred_store_flushed_by_block_reuse_joins_the_flush_copies():
+    worker, _ = _make_worker(_kv_cache_config(1))
+    worker.prepare_store_kv(_store_metadata(40, record_step=0, step=1))
+    metadata = _store_metadata(41, record_step=2, step=2)
+    metadata.jobs_to_flush = {40, 41}
+
+    worker.handle_preemptions(metadata)
+
+    assert worker.worker is not None
+    submitted = [call.args[0] for call in worker.worker.submit_store.call_args_list]
+    assert submitted == [41, 40]
+    worker.worker.fence_stream.assert_called_once_with({40, 41})
+
+
 def test_the_fence_covers_only_the_flush_jobs():
     worker, _ = _make_worker(_kv_cache_config(1))
     worker.prepare_store_kv(_store_metadata(50, record_step=0, step=1))

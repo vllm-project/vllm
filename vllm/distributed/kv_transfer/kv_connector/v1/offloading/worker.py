@@ -313,14 +313,20 @@ class OffloadingConnectorWorker:
             assert isinstance(entry.src_spec, GPULoadStoreSpec)
             flushed.append((job_id, entry.src_spec, entry.dst_spec, entry.record_step))
 
-        for job in flushed + self._unsubmitted_store_jobs:
-            self._submit_store(job, current_step)
-        self._unsubmitted_store_jobs = []
+        deferred, self._unsubmitted_store_jobs = self._unsubmitted_store_jobs, []
+        flushed_deferred = [job for job in deferred if job[0] in jobs_to_flush]
+        unflushed_deferred = [job for job in deferred if job[0] not in jobs_to_flush]
 
+        # Submit the flush copies before the unflushed ones, so they do not
+        # queue behind transfers that may overlap this step's forward.
+        for job in flushed + flushed_deferred:
+            self._submit_store(job, current_step)
         if jobs_to_flush:
             # The fence makes this step's forward wait for the copies, on the
             # device: the host does not sleep here.
             self.worker.fence_stream(jobs_to_flush)
+        for job in unflushed_deferred:
+            self._submit_store(job, current_step)
 
     def start_kv_transfers(self, metadata: OffloadingConnectorMetadata):
         assert self.worker is not None
