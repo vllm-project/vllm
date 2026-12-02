@@ -92,6 +92,31 @@ class WNA16MoEBackend(Enum):
     NONE = "NONE"
 
 
+# Backends whose processed weights stay expert-major: every tensor the kernels
+# read has one contiguous row per local expert (packed weights, group scales,
+# zero points, biases), so EPLB can move experts as rows.
+_EPLB_BACKENDS = frozenset({WNA16MoEBackend.TRITON})
+
+_XPU_EPLB_STALE_VIEWS = (
+    "EPLB is not supported for int4 WNA16 MoE on XPU yet: the XPU experts "
+    "kernel builds its own weight objects at the first forward, so the tensors "
+    "EPLB rearranges are not the ones it reads (expected to be fixed by "
+    "https://github.com/vllm-project/vllm/pull/69826). Run without "
+    "--enable-eplb."
+)
+
+
+def wna16_backend_supports_eplb(backend: WNA16MoEBackend) -> bool:
+    """Whether EPLB can rearrange the experts `backend` runs.
+
+    Raises NotImplementedError for XPU, where EPLB on these layers would serve
+    wrong outputs after the first rearrangement, so the refusal names why.
+    """
+    if backend == WNA16MoEBackend.XPU:
+        raise NotImplementedError(_XPU_EPLB_STALE_VIEWS)
+    return backend in _EPLB_BACKENDS
+
+
 def backend_to_kernel_cls(
     backend: WNA16MoEBackend,
 ) -> list[type[mk.FusedMoEExperts]]:
