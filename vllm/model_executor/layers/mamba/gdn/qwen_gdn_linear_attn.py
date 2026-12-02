@@ -956,8 +956,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         if self.speculative_config is not None:
             logger.info_once("GDN spec decode kernel: %s", self.gdn_decode_kernel)
         # Cached-decode kernel (reuses the engine-level mamba_* flags). When
-        # enabled, the paged GDN page grows to 5 tensors and the non-spec decode
-        # branch decodes through fused_recurrent_gated_delta_rule_replayssm.
+        # enabled, the GDN page adds the d/k/g rings and the int32 ring trackers
+        # (ring_start, num_committed), and the non-spec decode branch decodes
+        # through fused_recurrent_gated_delta_rule_replayssm.
         self.use_replayssm = self.cache_config.use_replayssm
         if self.use_replayssm and (
             reason := self._replayssm_unsupported_reason(vllm_config, self.beta_scale)
@@ -966,9 +967,6 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         self.replayssm_buffer_len = (
             self.cache_config.replayssm_buffer_len if self.use_replayssm else None
         )
-        # Per-slot ring counters, bound by initialize_replayssm_ring_trackers().
-        self._replayssm_ring_start = torch.empty(0, dtype=torch.int32)
-        self._replayssm_prev_num_accepted = torch.empty(0, dtype=torch.int32)
         # Triton plans each decode step in one layer per cache group.
         self._plans_replayssm_decode = True
 
@@ -2742,7 +2740,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 seq_lens=attn_metadata.replayssm_seq_lens_d,
                 align_block_size=attn_metadata.replayssm_align_block_size,
             )
-        _, ssm_state, d_cache, k_cache, g_cache = self.kv_cache
+        _, ssm_state, d_cache, k_cache, g_cache, _ = self.kv_cache
         fused_recurrent_gated_delta_rule_replayssm(
             mixed_qkv=mixed_qkv,
             a=a,
