@@ -314,23 +314,23 @@ def _coalesce_load_layout(
     strides: Sequence[int],
     sizes: Sequence[int],
     offsets: Sequence[int],
+    storage_ptrs: Sequence[int],
 ) -> tuple[list[int], list[int], list[int], list[int]]:
-    """Merge byte runs that touch on the GPU for every block and in the object.
+    """Merge adjacent runs within one registered storage and one object.
 
-    Run i of block b starts at bases[i] + b * strides[i]. Two consecutive runs
-    with equal strides, where one ends at the next one's base and object
-    offset, touch for every block, so they are one run. Block-outer layouts
-    such as BLHNC put a block's pages of all layers back to back and collapse
-    to one run per block; layer-outer layouts keep one run per layer. The
-    object's bytes are unchanged, so engines with either layout share keys.
+    Equal block strides keep adjacent runs contiguous for every block ID.
     """
-    out_bases, out_strides = list(bases[:1]), list(strides[:1])
-    out_sizes, out_offsets = list(sizes[:1]), list(offsets[:1])
-    for base, stride, size, offset in zip(
-        bases[1:], strides[1:], sizes[1:], offsets[1:], strict=True
+    out_bases: list[int] = []
+    out_strides: list[int] = []
+    out_sizes: list[int] = []
+    out_offsets: list[int] = []
+    last_storage: int | None = None
+    for base, stride, size, offset, storage in zip(
+        bases, strides, sizes, offsets, storage_ptrs, strict=True
     ):
         if (
-            stride == out_strides[-1]
+            storage == last_storage
+            and stride == out_strides[-1]
             and out_bases[-1] + out_sizes[-1] == base
             and out_offsets[-1] + out_sizes[-1] == offset
         ):
@@ -340,6 +340,7 @@ def _coalesce_load_layout(
         out_strides.append(stride)
         out_sizes.append(size)
         out_offsets.append(offset)
+        last_storage = storage
     return out_bases, out_strides, out_sizes, out_offsets
 
 
@@ -436,6 +437,8 @@ class _MoriWorkerHandle(UMBPWorkerHandle):
             sizes: list[int] = []
             offsets: list[int] = []
             counts: list[int] = []
+            storage_ptrs: list[int] = []
+            num_bytes = 0
             for region in self._layout.regions:
                 if region.group_id != group_id:
                     continue
@@ -446,31 +449,27 @@ class _MoriWorkerHandle(UMBPWorkerHandle):
                 if region.segments:
                     if stride != region.block_stride:
                         break
-                    for segment_offset, length in region.segments:
-                        bases.append(cache.data_ptr() + segment_offset)
-                        strides.append(stride)
-                        offsets.append(sum(sizes))
-                        sizes.append(length)
-                    counts.append(cache.shape[0])
-                    continue
-                if (
+                elif (
                     stride <= 0
                     or stride > region.block_stride
                     or region.block_stride % stride
                     or region.block_bytes > stride
                 ):
                     break
-                bases.append(cache.data_ptr())
-                strides.append(stride)
-                offsets.append(sum(sizes))
-                sizes.append(region.block_bytes)
+                base = cache.data_ptr()
+                storage = cache.untyped_storage().data_ptr()
+                segments = region.segments or ((0, region.block_bytes),)
+                for segment_offset, length in segments:
+                    bases.append(base + segment_offset)
+                    strides.append(stride)
+                    offsets.append(num_bytes)
+                    sizes.append(length)
+                    storage_ptrs.append(storage)
+                    num_bytes += length
                 counts.append(cache.shape[0])
             else:
-                num_bytes = sum(sizes)
-                # One transfer range per run: the pool copies a block-outer
-                # page as one segment instead of one per layer.
                 bases, strides, sizes, offsets = _coalesce_load_layout(
-                    bases, strides, sizes, offsets
+                    bases, strides, sizes, offsets, storage_ptrs
                 )
                 self._load_layouts[group_id] = _BlockLoadLayout(
                     np.asarray(bases, dtype=np.uint64),
