@@ -422,6 +422,8 @@ class Scheduler(SchedulerInterface):
                 frozenset({"GPU"}), reason="No G1 priority executor is configured"
             ),
         )
+        # TODO: Let KV connectors offer executors for vllm.* actions (for
+        # example Mooncake Store or CPU offload) and register them here.
         # Bind after construction so connectors can access the cache manager.
         if self.connector is not None:
             self.connector.bind_kv_cache_manager(self.kv_cache_manager)
@@ -3254,6 +3256,8 @@ class Scheduler(SchedulerInterface):
                 self.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
         else:
             if request.kv_hints is not None:
+                # Runs only vllm.* actions and leaves the envelope unchanged.
+                # Backend actions (kv.*, cpu.*) reach their tiers via the connector.
                 self.kv_hint_dispatcher.dispatch(request)
             if request.resumable:
                 request.streaming_queue = deque()

@@ -105,6 +105,8 @@ class KvHintDispatcher:
                 "Set apply_at either as a payload field or at registration, "
                 f"not both or neither: {action_type}"
             )
+        # TODO: Allow one executor per location of the same action type (for
+        # example vllm.set_priority on GPU and on CPU) once a second one exists.
         key = (action_type, action_version)
         if key in self._consumers:
             raise ValueError(f"KV hint consumer already registered: {key}")
@@ -160,6 +162,7 @@ class KvHintDispatcher:
             result = KvHintResult("rejected", reason=str(exc))
             _log_rejection(envelope.message_id, action, result)
             return result
+        # TODO: Choose the executor by location here once a type has several.
         location = getattr(payload, "location", None)
         if location is not None and location not in consumer.executor.locations:
             return KvHintResult(
