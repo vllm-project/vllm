@@ -17,7 +17,9 @@ namespace vllm {
 // positive twin, above +inf (as in topk_histogram_4096.cuh).
 static inline __device__ uint32_t radixKey(float x) {
   uint32_t bits = __float_as_uint(x);
-  return (bits & 0x80000000) && bits <= 0xff800000u ? bits : ~bits & 0x7fffffff;
+  return static_cast<int32_t>(bits) <= static_cast<int32_t>(0xff800000u)
+             ? bits
+             : ~bits & 0x7fffffff;
 }
 
 template <int step>
@@ -451,14 +453,21 @@ static __device__ void topKPerRowJob(const int* indices, const float* logits,
     auto insertionSort = [&]() {
       // Sorting with insertion sort
       auto baseIdx = smemFoundTopKValues[0];
+      // Rank by radix key, not by float comparison: with NaN logits the latter
+      // gives several items one slot and leaves others unwritten. The keys
+      // replace the logits in place, once, before the quadratic ranking.
+      uint32_t* keys = reinterpret_cast<uint32_t*>(smemFinal.items.logits);
       for (int i = threadIdx.x; i < smemFinalDstIdx[0];
            i += kNumThreadsPerBlock) {
-        // Rank by radix key, not by float comparison: with NaN logits the
-        // latter gives several items the same slot and leaves others unwritten.
+        keys[i] = radixKey(smemFinal.items.logits[i]);
+      }
+      __syncthreads();
+      for (int i = threadIdx.x; i < smemFinalDstIdx[0];
+           i += kNumThreadsPerBlock) {
         int outIndex = 0;
-        const uint32_t key = radixKey(smemFinal.items.logits[i]);
+        const uint32_t key = keys[i];
         for (int j = 0; j < smemFinalDstIdx[0]; j++) {
-          const uint32_t otherKey = radixKey(smemFinal.items.logits[j]);
+          const uint32_t otherKey = keys[j];
           if (otherKey < key || (otherKey == key && i < j)) {
             outIndex++;
           }
@@ -467,8 +476,9 @@ static __device__ void topKPerRowJob(const int* indices, const float* logits,
         if (outIndex + baseIdx < topK) {
           smemOutput[outIndex + baseIdx] = smemFinal.items.indices[i];
           if constexpr (multipleBlocksPerRow) {
+            // Back from the key; a sign-set NaN comes back unsigned.
             reinterpret_cast<float*>(smemOutput + topK)[outIndex + baseIdx] =
-                smemFinal.items.logits[i];
+                __uint_as_float(key >= 0x80000000u ? key : ~key & 0x7fffffff);
           }
         }
       }
