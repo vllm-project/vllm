@@ -35,6 +35,7 @@ from vllm.v1.worker.workspace import current_workspace_manager
 
 if current_platform.is_rocm():
     from vllm.platforms.rocm import (
+        _ON_GFX90A,
         _ON_GFX942,
         _ON_GFX950,
         _ON_GFX1151,
@@ -42,6 +43,7 @@ if current_platform.is_rocm():
         get_cdna_version,
     )
 else:
+    _ON_GFX90A = False
     _ON_GFX942 = False
     _ON_GFX950 = False
     _ON_GFX1151 = False
@@ -780,6 +782,194 @@ def rocm_fp8_paged_mqa_logits_triton(
     return out_logits
 
 
+@triton.jit
+def _e4m3fn_bytes_to_fp16(b):
+    """`float8_e4m3fn` bytes -> the same value in fp16, exactly.
+
+    The 4-bit exponent field lands unchanged in fp16's 5-bit field (bias 7 vs
+    15, a 2^-8 factor) and the 3 mantissa bits on top of fp16's 10, so the
+    bitcast holds `value / 256` with subnormals mapped to fp16 subnormals.
+    The multiply restores the value (exact: a power of two, |value| <= 448).
+    It has to happen before the dot: fed `value / 256` operands, the fp16 dot
+    loses the small products (up to 4% of the row maximum on MI250X).
+    """
+    b = b.to(tl.uint16)
+    bits = ((b & 0x80) << 8) | ((b & 0x7F) << 7)
+    return bits.to(tl.float16, bitcast=True) * 256.0
+
+
+# The block-table width changes with the batch; do not recompile for it.
+@triton.jit(do_not_specialize=["max_blocks"])
+def _fp8_paged_mqa_logits_gfx90a_kernel(
+    q_ptr,  # uint8 FP8 bytes [B, NEXT_N, H, D]
+    kv_ptr,  # uint8 [num_blocks, BLOCK_SIZE * (D + 4)] (values, then scales)
+    kv_scale_ptr,  # fp32 view of the same blocks
+    weights_ptr,  # fp32 [B * NEXT_N, H]
+    ctx_lens_ptr,  # int32 [B * NEXT_N] if CTX_PER_ROW else [B]
+    block_tables_ptr,  # int32 [B, max_blocks]
+    logits_ptr,  # fp32 [B * NEXT_N, max_model_len]
+    stride_q_b,
+    stride_q_n,
+    stride_q_h,
+    stride_w_row,
+    stride_kv_block,
+    stride_kv_scale_block,
+    stride_bt_b,
+    stride_logits_row,
+    max_blocks,
+    max_model_len,
+    NUM_HEADS: tl.constexpr,
+    HEAD_SIZE: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    BLOCK_KV: tl.constexpr,
+    N_SPLITS: tl.constexpr,
+    NEXT_N: tl.constexpr,
+    CTX_PER_ROW: tl.constexpr,
+    SHUFFLED: tl.constexpr,
+):
+    row = tl.program_id(0)
+    split = tl.program_id(1)
+    b = row // NEXT_N
+    n = row % NEXT_N
+    if CTX_PER_ROW:
+        seq_len = tl.load(ctx_lens_ptr + row)
+    else:
+        seq_len = tl.load(ctx_lens_ptr + b) - NEXT_N + n + 1
+    seq_len = tl.minimum(tl.maximum(seq_len, 0), max_model_len)
+
+    h = tl.arange(0, NUM_HEADS)
+    d = tl.arange(0, HEAD_SIZE)
+    q = _e4m3fn_bytes_to_fp16(
+        tl.load(
+            q_ptr
+            + b * stride_q_b
+            + n * stride_q_n
+            + h[:, None] * stride_q_h
+            + d[None, :]
+        )
+    )  # [H, D]
+    w = tl.load(weights_ptr + row * stride_w_row + h).to(tl.float32)
+    if SHUFFLED:  # noqa: SIM108
+        d_off = (d // 16) * 256 + d % 16
+    else:
+        d_off = d
+    scale_base = (BLOCK_SIZE * HEAD_SIZE) // 4
+
+    kv_col = tl.arange(0, BLOCK_KV)
+    for kv_start in tl.range(split * BLOCK_KV, seq_len, N_SPLITS * BLOCK_KV):
+        pos = kv_start + kv_col
+        logical = pos // BLOCK_SIZE
+        live = pos < seq_len
+        ok = live & (logical < max_blocks)
+        # Per-position page lookup: a tile may straddle pages, so any page
+        # size works (including one token per page).
+        page = tl.load(
+            block_tables_ptr + b * stride_bt_b + logical, mask=ok, other=0
+        ).to(tl.int64)
+        p = pos % BLOCK_SIZE
+        if SHUFFLED:  # noqa: SIM108
+            t_off = (p // 16) * (16 * HEAD_SIZE) + (p % 16) * 16
+        else:
+            t_off = p * HEAD_SIZE
+        k = _e4m3fn_bytes_to_fp16(
+            tl.load(
+                kv_ptr
+                + page[:, None] * stride_kv_block
+                + t_off[:, None]
+                + d_off[None, :],
+                mask=ok[:, None],
+                other=0,
+            )
+        )  # [BLOCK_KV, D]
+        sc = tl.load(
+            kv_scale_ptr + page * stride_kv_scale_block + scale_base + p,
+            mask=ok,
+            other=0.0,
+        )
+        s = tl.dot(k, tl.trans(q))  # [BLOCK_KV, H], fp32 accumulation
+        s = tl.maximum(s, 0.0) * w[None, :]
+        s = tl.sum(s, axis=1) * sc
+        tl.store(logits_ptr + row * stride_logits_row + pos, s, mask=live)
+
+
+def rocm_fp8_paged_mqa_logits_gfx90a(
+    q_fp8: torch.Tensor,
+    kv_cache_fp8: torch.Tensor,
+    weights: torch.Tensor,
+    context_lens: torch.Tensor,
+    block_tables: torch.Tensor,
+    max_model_len: int,
+    *,
+    shuffled: bool,
+) -> torch.Tensor:
+    """Triton paged MQA-logits for decode and MTP on gfx90a.
+
+    gfx90a has no FP8 matrix instructions, so neither the AITER kernel nor
+    `rocm_fp8_paged_mqa_logits_triton` compiles there. This variant loads the
+    FP8 operands (`float8_e4m3fn`, the gfx90a format) as bytes, widens them to
+    fp16 with integer ops (exact, see `_e4m3fn_bytes_to_fp16`) and runs an fp16
+    `tl.dot` with fp32 accumulation.
+
+    Same contract as `rocm_fp8_paged_mqa_logits_triton`: logits come from the
+    workspace and are valid for positions below each row's context length,
+    which is all top-k reads. Handles both value layouts (`shuffled`: 16x16
+    SHUFFLE tiles, else block-flat) and any block size. No host sync, so it is
+    safe to capture under a full CUDA graph.
+    """
+    batch_size, next_n, num_heads, head_size = q_fp8.shape
+    block_size = kv_cache_fp8.shape[1]
+    assert head_size % 16 == 0 and kv_cache_fp8.shape[-1] == head_size + 4
+    assert not shuffled or block_size % 16 == 0, block_size
+    # A block is contiguous; blocks themselves may be strided (a per-layer view
+    # of a shared allocation).
+    assert kv_cache_fp8[0].is_contiguous() and kv_cache_fp8.stride(0) % 4 == 0
+    BLOCK_KV = 64
+
+    kv_val = kv_cache_fp8.view(torch.uint8)
+    kv_scale = kv_val.view(torch.float32)
+
+    cl = context_lens.reshape(-1)
+    ctx_per_row = not (next_n > 1 and cl.numel() == batch_size)
+
+    rows = batch_size * next_n
+    out_logits = _decode_logits_workspace(rows, max_model_len)
+
+    # Same split rule as rocm_fp8_paged_mqa_logits_triton: all terms are static
+    # at launch, so the grid stays CUDA-graph-safe.
+    tiles_cap = (max_model_len + BLOCK_KV - 1) // BLOCK_KV
+    N_SPLITS = max(1, min(max(1, _decode_cu_count()), tiles_cap, 1024 // rows))
+    _fp8_paged_mqa_logits_gfx90a_kernel[(rows, N_SPLITS)](
+        q_fp8.view(torch.uint8),
+        kv_val,
+        kv_scale,
+        weights,
+        cl,
+        block_tables,
+        out_logits,
+        q_fp8.stride(0),
+        q_fp8.stride(1),
+        q_fp8.stride(2),
+        weights.stride(0),
+        kv_val.stride(0),
+        kv_scale.stride(0),
+        block_tables.stride(0),
+        out_logits.stride(0),
+        block_tables.shape[1],
+        max_model_len,
+        NUM_HEADS=num_heads,
+        HEAD_SIZE=head_size,
+        BLOCK_SIZE=block_size,
+        BLOCK_KV=BLOCK_KV,
+        N_SPLITS=N_SPLITS,
+        NEXT_N=next_n,
+        CTX_PER_ROW=ctx_per_row,
+        SHUFFLED=shuffled,
+        num_warps=4,
+        num_stages=2,
+    )
+    return out_logits
+
+
 @functools.lru_cache
 def paged_mqa_logits_module():
     paged_mqa_logits_module_path = None
@@ -874,6 +1064,21 @@ def rocm_fp8_paged_mqa_logits(
 
     batch_size, next_n = q_fp8.shape[:2]
     block_size = kv_cache_fp8.shape[1]
+
+    if _ON_GFX90A:
+        # No FP8 matrix instructions: neither AITER nor the FP8 Triton kernel
+        # below compiles, so every layout takes the fp16-widening kernel.
+        return rocm_fp8_paged_mqa_logits_gfx90a(
+            q_fp8,
+            kv_cache_fp8,
+            weights,
+            context_lens,
+            block_tables,
+            max_model_len,
+            shuffled=indexer_k_cache_is_shuffled(block_size)
+            and cache_layout != "NORMAL"
+            and not _indexer_k_is_c4a_block_flat(compress_ratio),
+        )
 
     # Block-flat (NORMAL) caches take the Triton path: C4A by ratio, others
     # by explicit cache_layout. Flash/DSv3.2 also skip insert but write SHUFFLE.
@@ -1495,7 +1700,7 @@ def rocm_aiter_sparse_attn_indexer(
 
         # Decode logits buffer, used by rocm_fp8_paged_mqa_logits.
         decode_rows = _max_decode_logits_rows(hidden_states.shape[0])
-        if _USE_FUSED_PAGED_MQA_LOGITS:
+        if _USE_FUSED_PAGED_MQA_LOGITS or _ON_GFX90A:
             _decode_logits_workspace(decode_rows, decode_max_model_len)
         else:
             workspace_manager.get_simultaneous(
