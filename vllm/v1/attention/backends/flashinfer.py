@@ -1800,7 +1800,7 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                 # gpus.
                 use_tensor_cores=True,
                 backend=backend,
-                **({"batch_invariant": True} if self.batch_invariant else {}),
+                batch_invariant=self.batch_invariant,
             )
 
             # save the decode wrapper
