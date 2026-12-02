@@ -131,11 +131,7 @@ class AttentionFuser(BaseFuser):
         return module
 
     def layer_index(self, module: nn.Module, prefix: str) -> int | None:
-        """The layer `module` computes attention for.
-
-        Encoders often don't declare `layer_idx`, so fall back to the module's
-        position in the layer stack if `prefix` has exactly one index.
-        """
+        """The module's `layer_idx`, else the only index in `prefix`."""
         if isinstance(layer_idx := getattr(module, "layer_idx", None), int):
             return layer_idx
         indices = [int(part) for part in prefix.split(".") if part.isdigit()]
