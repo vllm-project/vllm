@@ -283,7 +283,6 @@ steps:
     'export VLLM_WORKER_MULTIPROC_METHOD=spawn || true &&
     cd tests &&
     pytest --continue-on-collection-errors -v -s -m not cpu_test v1/metrics --ignore="v1/metrics/test_ray_metrics.py" || true &&
-    pip install -U git+https://github.com/vllm-project/lm-evaluation-harness.git@streaming-api || true &&
     pytest --continue-on-collection-errors -v -s entrypoints/openai/correctness/test_lmeval.py::test_lm_eval_accuracy_v1_engine || true'
 - label: ':nvidia: (H200 MIG 18GB) Extract Hidden States Integration'
   key: extract-hidden-states-integration
@@ -478,8 +477,7 @@ steps:
   commands:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'pip install av &&
-    cd tests &&
+    'cd tests &&
     pytest --continue-on-collection-errors -v -s detokenizer || true &&
     pytest --continue-on-collection-errors -v -s -m "not cpu_test" ./multimodal || true &&
     pytest --continue-on-collection-errors -v -s utils_ || true'
