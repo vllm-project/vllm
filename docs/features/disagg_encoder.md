@@ -62,6 +62,22 @@ and compares the disaggregated outputs against it. Set `MODEL` to use another mo
 or `MOONCAKE_EC_PROTOCOL=rdma` to use RDMA on supported hardware. See the script for
 additional configuration options.
 
+### Multi-image prompt handoff
+
+The Python example proxy distributes images within a request across the
+available encoders. By default, the proxy forwards fragments in an internal
+Chat Completions request and P/PD assembles them. With `--generate-handoff`,
+one encoder returns the text layout alongside its fragments, and the proxy
+fills the reported slots and sends complete token IDs and metadata to
+`/inference/v1/generate`. Both paths keep the public Chat Completions interface
+and transfer embeddings through the EC connector, without a separate Render
+call.
+
+Start P/PD (and D in E/P/D) with `--enable-scale-out` before enabling this
+path. Requests with mixed media, unsupported Chat options or templates, or
+encoders that cannot produce independent fragments use the existing
+metadata-only or raw-media path.
+
 ### Audio inputs
 
 The Python EPD proxy also rewrites audio in `/v1/chat/completions` into

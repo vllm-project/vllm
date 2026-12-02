@@ -15,6 +15,7 @@ from vllm.entrypoints.scale_out.token_in_token_out.mm_serde import (
     encode_mm_kwargs_item,
 )
 from vllm.entrypoints.scale_out.token_in_token_out.protocol import (
+    MediaFragment,
     MMTensorReference,
     MultiModalFeatures,
     PlaceholderRangeInfo,
@@ -30,6 +31,102 @@ from vllm.multimodal.inputs import (
     MultiModalKwargsOptionalItems,
     PlaceholderRange,
 )
+
+
+def assemble_media_fragments(
+    token_ids: Sequence[int],
+    anchors: Sequence[tuple[int, int]],
+    fragments: Sequence[MediaFragment],
+) -> tuple[list[int], MultiModalFeatures]:
+    """Replace ordered half-open anchor spans without reprocessing media."""
+    by_index = {fragment.media_index: fragment for fragment in fragments}
+    if len(fragments) != len(anchors) or by_index.keys() != set(range(len(anchors))):
+        raise ValueError("Expected one EPD fragment per media anchor")
+
+    result: list[int] = []
+    positions: dict[str, list[PlaceholderRangeInfo]] = {}
+    hashes: dict[str, list[str]] = {}
+    metadata: dict[str, list[str | None]] = {}
+    cursor = 0
+    for index, (start, end) in enumerate(anchors):
+        if not cursor <= start < end <= len(token_ids):
+            raise ValueError("Invalid or overlapping EPD media anchor")
+        result.extend(token_ids[cursor:start])
+        fragment = by_index[index]
+        features = fragment.features
+        assert features.mm_metadata is not None
+        for modality, ranges in features.mm_placeholders.items():
+            positions.setdefault(modality, []).extend(
+                p.model_copy(update={"offset": len(result) + p.offset}) for p in ranges
+            )
+            hashes.setdefault(modality, []).extend(features.mm_hashes[modality])
+            metadata.setdefault(modality, []).extend(features.mm_metadata[modality])
+        result.extend(fragment.token_ids)
+        cursor = end
+    result.extend(token_ids[cursor:])
+    return result, MultiModalFeatures(
+        mm_hashes=hashes, mm_placeholders=positions, mm_metadata=metadata
+    )
+
+
+def find_image_anchors(
+    token_ids: list[int], fragments: Sequence[MediaFragment]
+) -> list[tuple[int, int]]:
+    anchor = fragments[0].anchor_token_ids
+    if any(fragment.anchor_token_ids != anchor for fragment in fragments):
+        raise ValueError("Encoder shards disagree on the EPD image anchor")
+    anchors = []
+    i = 0
+    while i <= len(token_ids) - len(anchor):
+        if token_ids[i] == anchor[0] and token_ids[i : i + len(anchor)] == anchor:
+            anchors.append((i, i + len(anchor)))
+            i += len(anchor)
+        else:
+            i += 1
+    return anchors
+
+
+def split_image_fragments(
+    engine_input: EngineInput,
+    anchor: list[int],
+    indices: Sequence[int],
+    metadata_fields_for: Callable[[str], Collection[str]],
+) -> list[MediaFragment]:
+    features = extract_mm_features(
+        engine_input, metadata_fields_for=metadata_fields_for, mm_payload="metadata"
+    )
+    if not features or set(features.mm_hashes) != {"image"}:
+        raise ValueError("Expected only EPD image features")
+    assert features.mm_metadata is not None
+    tokens = cast(MultiModalInput, engine_input)["prompt_token_ids"]
+    fragments = []
+    cursor = 0
+    for index, span, mm_hash, metadata in zip(
+        indices,
+        features.mm_placeholders["image"],
+        features.mm_hashes["image"],
+        features.mm_metadata["image"],
+        strict=True,
+    ):
+        end = span.offset + span.length
+        if span.offset != cursor or end > len(tokens):
+            raise ValueError("Encoder output is not a contiguous image fragment")
+        fragments.append(
+            MediaFragment(
+                media_index=index,
+                anchor_token_ids=anchor,
+                token_ids=tokens[cursor:end],
+                features=MultiModalFeatures(
+                    mm_hashes={"image": [mm_hash]},
+                    mm_placeholders={"image": [span.model_copy(update={"offset": 0})]},
+                    mm_metadata={"image": [metadata]},
+                ),
+            )
+        )
+        cursor = end
+    if cursor != len(tokens):
+        raise ValueError("Encoder returned tokens outside EPD image fragments")
+    return fragments
 
 
 def merge_mm_kwargs_items(

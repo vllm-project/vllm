@@ -3,6 +3,7 @@
 """Routing and registration behaviour of the EPD proxy."""
 
 import asyncio
+from contextlib import asynccontextmanager
 from typing import Any
 from unittest.mock import AsyncMock, Mock
 
@@ -222,6 +223,140 @@ def test_extract_mm_items_finds_media_across_messages():
         ]
     }
     assert extract_mm_items(req) == [IMAGE_ITEM, IMAGE_ITEM]
+
+
+@pytest.mark.asyncio
+async def test_missing_prompt_layout_uses_metadata_rewrite(monkeypatch):
+    monkeypatch.setattr(proxy_module, "GENERATE_HANDOFF", True)
+
+    async def encode(url, *, data, headers):
+        body = msgspec.json.decode(data)
+        count = len(body["messages"][0]["content"])
+        response = {
+            "ec_transfer_params": {
+                "same-hash": {
+                    "modality": "image",
+                    "item_indices": list(range(count)),
+                    "metadata": {"image_grid_thw": [[1, 2, 2]]},
+                }
+            },
+        }
+        response["epd_media_fragments"] = [
+            {"media_index": i} for i in body["epd_encode_image_fragments"]
+        ]
+        return Mock(
+            status=200, read=AsyncMock(return_value=msgspec.json.encode(response))
+        )
+
+    monkeypatch.setattr(proxy_module, "encode_session", Mock(post=encode))
+    original: dict[str, Any] = {
+        "model": "test",
+        "messages": [{"role": "user", "content": [IMAGE_ITEM] * 3}],
+    }
+    body, _, _ = await proxy_module.prepare_for_decode(
+        original, "request", ["http://e0", "http://e1"], "", "tcp://pd:14579"
+    )
+    assert "epd_media_fragments" not in body and "token_ids" not in body
+    assert all(p["type"] == "image_embeds" for p in body["messages"][0]["content"])
+    transfers = body["ec_transfer_params"]["ec_items"]
+    assert [item["mm_hash"] for item in transfers] == ["same-hash"] * 3
+    assert len({item["transfer_id"] for item in transfers}) == 3
+    assert original["messages"][0]["content"] == [IMAGE_ITEM] * 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("generate_handoff", [False, True])
+async def test_handoff_keeps_duplicate_images_in_chat_and_generate(
+    monkeypatch,
+    generate_handoff,
+):
+    monkeypatch.setattr(proxy_module, "GENERATE_HANDOFF", generate_handoff)
+    calls = []
+
+    async def encode(url, *, data, headers):
+        body = msgspec.json.decode(data)
+        calls.append((url, body))
+        indices = body["epd_encode_image_fragments"]
+        response = {
+            "ec_transfer_params": {
+                "same": {"modality": "image", "item_indices": list(range(len(indices)))}
+            },
+            "epd_media_fragments": [
+                {
+                    "media_index": i,
+                    "anchor_token_ids": [2],
+                    "token_ids": [7 + i, 9],
+                    "features": {
+                        "mm_hashes": {"image": ["same"]},
+                        "mm_placeholders": {
+                            "image": [
+                                {"offset": 0, "length": 2, "is_embed": [True, False]}
+                            ]
+                        },
+                        "mm_metadata": {"image": ["metadata"]},
+                    },
+                }
+                for i in reversed(indices)
+            ],
+        }
+        if "epd_layout_messages" in body:
+            response["epd_prompt_layout"] = {
+                "token_ids": [1, 2, 3, 2, 4, 2, 5],
+                "slots": [[5, 6], [1, 2], [3, 4]],
+            }
+        return Mock(
+            status=200, read=AsyncMock(return_value=msgspec.json.encode(response))
+        )
+
+    class DecodeSession:
+        @asynccontextmanager
+        async def post(self, url, *, data, headers):
+            body = msgspec.json.decode(data)
+            if generate_handoff:
+                assert url == "http://pd/inference/v1/generate"
+                assert body["token_ids"] == [1, 8, 9, 3, 9, 9, 4, 7, 9, 5]
+                assert "messages" not in body and "content_parts" not in body
+                ranges = body["features"]["mm_placeholders"]["image"]
+                assert [p["offset"] for p in ranges] == [1, 4, 7]
+                assert all(p["is_embed"] == [True, False] for p in ranges)
+                upstream_response = b'{"request_id":"generate-tokens-r","choices":[]}'
+            else:
+                assert url == "http://pd/v1/chat/completions"
+                assert [f["media_index"] for f in body["epd_media_fragments"]] == [
+                    0,
+                    1,
+                    2,
+                ]
+                assert all(
+                    p["image_url"] is None for p in body["messages"][0]["content"]
+                )
+                upstream_response = b'{"id":"chatcmpl-r","object":"chat.completion"}'
+            yield Mock(
+                status=200,
+                headers={},
+                read=AsyncMock(return_value=upstream_response),
+            )
+
+    monkeypatch.setattr(proxy_module, "encode_session", Mock(post=encode))
+    monkeypatch.setattr(proxy_module, "decode_session", DecodeSession())
+    original = {
+        "model": "test",
+        "messages": [{"role": "user", "content": [IMAGE_ITEM] * 3}],
+    }
+    response = await proxy_module.forward_non_stream(
+        original, "r", ["http://e0", "http://e1"], "", "http://pd", None
+    )
+    assert msgspec.json.decode(response.body)["object"] == "chat.completion"
+    assert len(calls) == 2
+    owners = [body for _, body in calls if "epd_layout_messages" in body]
+    if generate_handoff:
+        (owner,) = owners
+        assert owner["epd_encode_image_fragments"] == [0, 2]
+        assert all(
+            p["image_url"] is None for p in owner["epd_layout_messages"][0]["content"]
+        )
+    else:
+        assert not owners
 
 
 @pytest.mark.asyncio
