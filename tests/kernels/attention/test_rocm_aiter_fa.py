@@ -1207,11 +1207,11 @@ def test_aiter_fa_fp8_query_extend_matches_reference(
         )
     ]
 
-    from aiter.ops.triton.unified_attention import unified_attention
+    from aiter.ops.unified_attention import unified_attention
 
     output = torch.empty_like(query)
     with patch(
-        "aiter.ops.triton.unified_attention.unified_attention", wraps=unified_attention
+        "aiter.ops.unified_attention.unified_attention", wraps=unified_attention
     ) as spy:
         impl.forward(
             layer, query, torch.cat(keys), torch.cat(values), kv_cache, metadata, output
