@@ -553,8 +553,7 @@ def test_reshape_and_cache_nvfp4_physical_hnd_shape(
     ):
         torch.testing.assert_close(got, want, atol=1.5, rtol=0.5)
         rel_l2 = (
-            torch.linalg.vector_norm(got - want)
-            / torch.linalg.vector_norm(want)
+            torch.linalg.vector_norm(got - want) / torch.linalg.vector_norm(want)
         ).item()
         assert rel_l2 < 0.15, f"{name} relative L2 {rel_l2:.4f} exceeds 0.15"
 
