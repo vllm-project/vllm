@@ -6,6 +6,9 @@ import torch
 import torch.nn.functional as F
 
 from vllm.models.qwen4_exp.nvidia.ops.cute_dsl.hc_down_silu import hc_down_silu
+from vllm.models.qwen4_exp.nvidia.ops.cute_dsl.hc_up_gate_mix_small_m import (
+    hc_up_gate_mix_small_m,
+)
 from vllm.models.qwen4_exp.nvidia.ops.hc import (
     grouped_gemma_rmsnorm,
     hc_combine,
@@ -13,7 +16,8 @@ from vllm.models.qwen4_exp.nvidia.ops.hc import (
     hc_down_silu_sm100,
     hc_gate_mix,
     hc_silu,
-    hc_up_gate_mix,
+    hc_up_gate_mix_tcgen05,
+    hc_up_gate_mix_triton,
 )
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON
@@ -34,15 +38,10 @@ requires_sm90 = pytest.mark.skipif(
     not current_platform.has_device_capability(90),
     reason="fused HC down+SiLU requires SM90+",
 )
-requires_hc_up_gate_mix = pytest.mark.skipif(
-    not (
-        current_platform.is_device_capability(90)
-        or (
-            current_platform.is_device_capability_family(100)
-            and hasattr(torch.ops._C, "qwen4_exp_hc_up_gate_mix")
-        )
-    ),
-    reason="fused HC up+gate mix requires SM90 or an SM100-family build",
+requires_tcgen05 = pytest.mark.skipif(
+    not current_platform.is_device_capability_family(100)
+    or not hasattr(torch.ops._C, "qwen4_exp_hc_up_gate_mix"),
+    reason="hc_up_gate_mix_tcgen05 requires an SM100-family build",
 )
 
 
@@ -204,19 +203,48 @@ def test_hc_down_silu_sm100(num_tokens: int) -> None:
     torch.testing.assert_close(actual_inj, expected_inj, atol=1e-2, rtol=1e-2)
 
 
-@requires_hc_up_gate_mix
-# Cover the serving cutoff and the Blackwell CTA-pair boundary.
-@pytest.mark.parametrize("num_tokens", [1, 512, 1023, 1599, 1600, 4097])
-def test_hc_up_gate_mix(num_tokens: int) -> None:
-    # lowrank is a column slice of the merged down+inject output, as in the model.
-    gen = torch.Generator(device="cuda").manual_seed(0)
-    kwargs = dict(dtype=torch.bfloat16, device="cuda", generator=gen)
-    down = torch.randn(num_tokens, DOWN_N, **kwargs)
-    lowrank = down[:, :LORA_RANK]
-    xn = torch.randn(num_tokens, HYPER_HIDDEN_SIZE, **kwargs)
-    w_up = torch.randn(HYPER_HIDDEN_SIZE, LORA_RANK, **kwargs) * LORA_RANK**-0.5
+# (hidden, rank, dtype): the model's shape, and one the generic kernels also take
+# (rank 96 skips the shared-memory row padding).
+MODEL_SHAPE = (HIDDEN_SIZE, LORA_RANK, torch.bfloat16)
+OTHER_SHAPE = (1024, 96, torch.float16)
+# The serving cutoff and the Blackwell CTA-pair boundary.
+LARGE_M = [1, 512, 1023, 1599, 1600, 4097]
+# Each small-M row-group count (1-4), with partial and full tiles.
+SMALL_M = [1, 9, 17, 32, 64]
 
-    actual = hc_up_gate_mix(lowrank, xn, w_up)
+
+@pytest.mark.parametrize(
+    "kernel,num_tokens,shape",
+    [
+        pytest.param(
+            hc_up_gate_mix_tcgen05,
+            m,
+            MODEL_SHAPE,
+            marks=requires_tcgen05,
+        )
+        for m in LARGE_M
+    ]
+    + [
+        pytest.param(hc_up_gate_mix_triton, m, s)
+        for m in LARGE_M
+        for s in (MODEL_SHAPE, OTHER_SHAPE)
+    ]
+    + [
+        pytest.param(hc_up_gate_mix_small_m, m, s)
+        for m in SMALL_M
+        for s in (MODEL_SHAPE, OTHER_SHAPE)
+    ],
+)
+def test_hc_up_gate_mix(kernel, num_tokens: int, shape) -> None:
+    hidden, rank, dtype = shape
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    kwargs = dict(dtype=dtype, device="cuda", generator=gen)
+    # lowrank is a column slice of the merged down+inject output, as in the model.
+    lowrank = torch.randn(num_tokens, rank + 16, **kwargs)[:, :rank]
+    xn = torch.randn(num_tokens, HC * hidden, **kwargs)
+    w_up = torch.randn(HC * hidden, rank, **kwargs) * rank**-0.5
+
+    actual = kernel(lowrank, xn, w_up)
     expected = hc_gate_mix(xn, F.linear(lowrank, w_up), HC)
 
     torch.testing.assert_close(actual, expected, atol=1e-2, rtol=1e-2)
