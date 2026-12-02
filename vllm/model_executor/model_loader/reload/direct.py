@@ -305,16 +305,21 @@ def _owned(model: torch.nn.Module, t: torch.Tensor) -> bool:
 
 
 def _undo_renames(model: torch.nn.Module) -> None:
-    """Undo move_parameter/retire_parameter, as cold start registered them."""
-    # cold-start names: LoRA wraps modules afterwards, which renames their params
+    """Unregister the aliases cold-start post-load processing gave checkpoint
+    tensors and clear the retired flags it set."""
+    # cold-start modules: LoRA wraps them afterwards, which renames their params
     for prefix, module in model._ckpt_modules:
         for name, p in list(module._parameters.items()):
             if p is None or (hasattr(p, "_ckpt") and not _owned(model, p)):
                 continue
             p.__dict__.pop("retired", None)
+            if not hasattr(p, "_ckpt"):
+                # created by processing: its aliases stay, and so must its runtime
+                # name, since a rerun may skip `move_parameter` for an existing alias
+                continue
             p.__dict__.pop("runtime_name", None)
             full = f"{prefix}.{name}" if prefix else name
-            if hasattr(p, "_ckpt") and full not in model._ckpt_param_names:
+            if full not in model._ckpt_param_names:
                 del module._parameters[name]
 
 

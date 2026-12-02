@@ -14,8 +14,9 @@ post-load processing has the hazards found on real models:
     the existing storage to keep its address;
 (g) online quantization: the kernel dtype cannot hold the checkpoint tensor,
     which its loader quantizes as it arrives;
-(h) post-load processing registers a checkpoint tensor under its runtime name
-    and retires a tensor it created, then looks both up by name (Humming).
+(h) post-load processing registers a checkpoint tensor and a tensor it created
+    under runtime names and retires a tensor it created, then looks them up by
+    name (Humming).
 
 Invariant: a reload equals a cold start on the new weights, at the startup
 addresses.
@@ -159,6 +160,10 @@ def _rename_scale(layer):  # (h): Humming-like renames, by name
     replace_parameter(layer, "weight", (layer.weight * inv / amax).to(torch.bfloat16))
     move_parameter(layer, "weight_scale_inv", "weight_scale")
     set_kernel_parameter(layer, "weight_scale", 1.0 / inv)
+    replace_parameter(layer, "act_scale", amax / 448)  # created here
+    if "input_scale" not in layer._parameters:  # as Humming NVFP4 linear
+        move_parameter(layer, "act_scale", "input_scale")
+    kernel_parameters(layer)["input_scale"]
     retire_parameter(layer, "amax")
 
 
