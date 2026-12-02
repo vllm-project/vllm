@@ -19,12 +19,84 @@ from vllm.benchmarks.sweep.serve_workload import (
     run_comb_workload,
 )
 from vllm.benchmarks.sweep.server import ServerProcess
+from vllm.utils.network_utils import get_open_port
 
 # Use a small embeddings model for faster startup and smaller memory footprint.
 # Since we are not testing any chat functionality,
 # using a chat capable model is overkill.
 MODEL_NAME = "vllm/multilingual-e5-small"
 SWEEP_MODEL_NAME = "vllm/tiny-random-LlamaForCausalLM"
+
+
+@pytest.mark.parametrize(
+    "custom_cleanup,flags,enabled",
+    [
+        (True, [], False),
+        (True, ["--no-enable-cache-reset"], False),
+        (False, ["--no-enable-cache-reset"], False),
+        (False, [], True),
+    ],
+)
+def test_sweep_start_respects_cache_reset_policy(
+    tmp_path, monkeypatch, custom_cleanup, flags, enabled
+):
+    """Sweep startup honors the operator's route policy on a real server."""
+    monkeypatch.setenv("VLLM_SERVER_DEV_MODE", "0")
+    monkeypatch.setenv("OPENAI_API_KEY", "test")
+    port = get_open_port()
+    server = ServerProcess(
+        [
+            "vllm",
+            "serve",
+            SWEEP_MODEL_NAME,
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--dtype",
+            "float16",
+            "--max-model-len",
+            "128",
+            "--enforce-eager",
+            "--max-num-seqs",
+            "2",
+            "--kv-cache-memory-bytes",
+            "16777216",
+            "--api-key",
+            "test",
+            *flags,
+        ],
+        [sys.executable, "-c", "pass"] if custom_cleanup else [],
+        show_stdout=True,
+    )
+    with (tmp_path / "server.log").open("wb") as log:
+        server.start(log=log)
+        try:
+            server.wait_until_ready(timeout=300)
+            headers = {"Authorization": "Bearer test"}
+            response = requests.post(
+                server.server_address + "/v1/completions",
+                headers=headers,
+                json={
+                    "model": SWEEP_MODEL_NAME,
+                    "prompt": [1, 2, 3],
+                    "max_tokens": 1,
+                    "temperature": 0,
+                    "ignore_eos": True,
+                },
+                timeout=60,
+            )
+            assert response.status_code == HTTPStatus.OK, response.text
+            assert response.json()["usage"]["completion_tokens"] == 1
+            for path in ServerProcess.VLLM_RESET_CACHE_ENDPOINTS:
+                response = requests.post(
+                    server.server_address + path, headers=headers, timeout=30
+                )
+                assert response.status_code == (200 if enabled else 404), response.text
+            if custom_cleanup or enabled:
+                server.after_bench()
+        finally:
+            server.stop()
 
 
 @pytest.fixture(scope="module")
@@ -372,6 +444,28 @@ def test_sweep_retries_failed_cleanup_results(sweep_server, tmp_path, monkeypatc
     )
     assert repaired is not None
     assert repaired[0]["completed"] == 2
+    throughput = repaired[0]["request_throughput"]
+    assert isinstance(throughput, (int, float))
+    assert throughput > 0
+    assert json.loads(endpoint.read_text()) == repaired[0]
+    failed_endpoint = dict(repaired[0])
+    failed_endpoint.update(completed=0, request_throughput=0, mean_e2el_ms=0)
+    endpoint.write_text(json.dumps(failed_endpoint))
+    repaired = run_comb_workload(
+        recovered,
+        bench_cmd,
+        serve_comb=ParameterSweepItem(),
+        bench_comb=workload_bench | {"max_concurrency": 1},
+        link_vars=[],
+        experiment_dir=workload_dir,
+        num_runs=1,
+        dry_run=False,
+        warmup_num_prompts=0,
+        continue_on_error=False,
+        workload_var="max_concurrency",
+        workload_value=1,
+    )
+    assert repaired and repaired[0]["completed"] == 2
     throughput = repaired[0]["request_throughput"]
     assert isinstance(throughput, (int, float))
     assert throughput > 0

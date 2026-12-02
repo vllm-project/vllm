@@ -120,6 +120,7 @@ steps:
   - rust/
   - vllm/entrypoints/openai/
   - vllm/entrypoints/serve/
+  - vllm/benchmarks/sweep/
   - vllm/v1/engine/
   - tests/utils.py
   - tests/entrypoints/serve/dev/rpc/test_collective_rpc.py
@@ -175,6 +176,7 @@ steps:
       - rust/
       - vllm/entrypoints/openai/
       - vllm/entrypoints/serve/
+      - vllm/benchmarks/sweep/
       - vllm/v1/engine/
       - tests/utils.py
       - tests/entrypoints/serve/dev/rpc/test_collective_rpc.py

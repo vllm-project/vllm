@@ -110,6 +110,8 @@ require server startup for the affected workload plan.
 Workload results with missing, nonnumeric, nonfinite, or negative
 `request_throughput` (or `mean_e2el_ms` when exploring `max_concurrency`) are
 rerun rather than reused.
+Results that explicitly report `completed: 0` are also retried and are never
+published as complete, even when cleanup succeeds.
 In either sweep mode, an unrecovered built-in reset failure stops measurements
 on the current server. With `--continue-on-error`, the sweep then starts the next
 server configuration; without it, the error stops the sweep.
@@ -125,7 +127,11 @@ cleanup scope.
 
     We only start the server once for each `--serve-params`, and keep it running for multiple `--bench-params`.
     Between each benchmark run, we call all `/reset_*_cache` endpoints to get a clean slate for the next run.
-    The sweep adds `--enable-cache-reset` to `vllm` server commands without enabling developer mode.
+    With built-in cleanup, the sweep adds `--enable-cache-reset` to `vllm` server commands
+    unless a cache-reset flag is explicitly supplied. An explicit
+    `--no-enable-cache-reset` (or `--disable-cache-reset`) is preserved;
+    built-in cleanup then fails if reset routes are unavailable.
+    A custom `--after-bench-cmd` does not enable cache-reset routes automatically.
     When `vllm bench serve` targets the server started by the sweep, cache resets use its explicit
     `Authorization` header if provided. Otherwise, cache resets use `OPENAI_API_KEY` when set.
     The selected credential takes precedence over matching `.netrc` credentials

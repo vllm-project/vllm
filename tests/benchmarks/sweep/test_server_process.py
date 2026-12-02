@@ -33,6 +33,53 @@ pytestmark = [
 ]
 
 
+@pytest.mark.parametrize("custom_cleanup", [False, True])
+@pytest.mark.parametrize(
+    "flags,enabled",
+    [
+        ([], None),
+        (["--enable-cache-reset"], True),
+        (["--no-enable-cache-reset"], False),
+        (["--disable-cache-reset"], False),
+        (["--no_enable_cache_reset"], False),
+        (["--enable-cache-reset", "--disable-cache-reset"], False),
+    ],
+)
+def test_server_start_preserves_cache_reset_setting(
+    tmp_path, custom_cleanup, flags, enabled
+):
+    """Automatic reset enablement must preserve the operator's route policy."""
+    script = tmp_path / "vllm"
+    result = tmp_path / "args.json"
+    script.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        f"Path({str(result)!r}).write_text(json.dumps(sys.argv[1:]))\n"
+    )
+    script.chmod(0o755)
+    command = [str(script), "serve", "model", *flags]
+    server = ServerProcess(
+        command, ["custom-cleanup"] if custom_cleanup else [], show_stdout=True
+    )
+    with server:
+        assert server._server_process.wait(timeout=10) == 0
+    launched = json.loads(result.read_text())
+    from argparse import BooleanOptionalAction
+
+    from vllm.utils.argparse_utils import FlexibleArgumentParser
+
+    parser = FlexibleArgumentParser()
+    parser.add_argument("command", nargs="*")
+    parser.add_argument("--enable-cache-reset", action=BooleanOptionalAction)
+    args = parser.parse_args(launched)
+    expected = enabled if enabled is not None else (None if custom_cleanup else True)
+    assert args.enable_cache_reset is expected
+    if custom_cleanup or flags:
+        assert launched == command[1:]
+    assert server.server_cmd == command
+
+
 @pytest.mark.parametrize("use_session", [False, True])
 @pytest.mark.parametrize("credential", ["explicit", "environment", "none"])
 def test_reset_authorization_overrides_netrc(
@@ -124,6 +171,7 @@ parser.add_argument("--max-concurrency", type=int, default=1)
 parser.add_argument("--reset-result", default="true")
 parser.add_argument("--result-dir")
 parser.add_argument("--result-filename")
+parser.add_argument("--completed", type=int, default=1)
 args, _ = parser.parse_known_args()
 if args.mode == "serve":
     prefix_resets = 0
@@ -174,7 +222,7 @@ else:
     )) as response:
         assert response.status == 200
     result = {
-        "completed": 1,
+        "completed": args.completed,
         "request_throughput": args.max_concurrency,
         "mean_e2el_ms": 1000,
     }
@@ -422,9 +470,11 @@ def test_cached_workload_resume_needs_no_server(
     metric = (
         "mean_e2el_ms" if workload_var == "max_concurrency" else "request_throughput"
     )
-    for invalid_metric in (None, "invalid", float("nan"), float("inf"), -1):
+    for invalid_metric in (None, "invalid", float("nan"), float("inf"), -1, "empty"):
         invalid_endpoint = dict(valid_endpoint)
-        if invalid_metric is None:
+        if invalid_metric == "empty":
+            invalid_endpoint.update(completed=0, request_throughput=0, mean_e2el_ms=0)
+        elif invalid_metric is None:
             del invalid_endpoint["request_throughput"]
         else:
             invalid_endpoint[metric] = invalid_metric
@@ -448,6 +498,54 @@ def test_cached_workload_resume_needs_no_server(
         explore_combs_workloads(**kwargs), original, check_exact=True
     )
     assert events.read_text() == before
+
+
+@pytest.mark.parametrize("workload_var", ["request_rate", "max_concurrency"])
+def test_workload_zero_completed_results_remain_retryable(
+    tmp_path, sweep_commands, workload_var
+):
+    """Successful cleanup cannot make an all-failed inference result complete."""
+    from vllm.benchmarks.sweep.serve_workload import run_comb_workload
+
+    script, events = sweep_commands
+    port = get_open_ports_list(1)[0]
+    command = [
+        str(script),
+        "serve",
+        "--port",
+        str(port),
+        "--previous-port",
+        str(port),
+        "--events",
+        str(events),
+    ]
+    bench_cmd = [str(script), "bench", "--port", str(port)]
+    kwargs = dict(
+        serve_comb=ParameterSweepItem(),
+        bench_comb=ParameterSweepItem(),
+        link_vars=[],
+        experiment_dir=tmp_path / "results",
+        num_runs=1,
+        dry_run=False,
+        warmup_num_prompts=0,
+        continue_on_error=True,
+        workload_var=workload_var,
+        workload_value=1,
+    )
+    with ServerProcess(command, [], show_stdout=True) as server:
+        server.wait_until_ready(timeout=10)
+        assert (
+            run_comb_workload(server, bench_cmd + ["--completed", "0"], **kwargs) == []
+        )
+        output = tmp_path / "results"
+        assert not list(output.rglob("run=0.json"))
+        assert len(list(output.rglob("run=0.failure.json"))) == 1
+        rows = run_comb_workload(server, bench_cmd, **kwargs)
+        assert rows and rows[0]["completed"] == 1
+        assert not list(output.rglob("*.failure.json"))
+        before = events.read_text()
+        assert run_comb_workload(None, bench_cmd, **kwargs) == rows
+        assert events.read_text() == before
 
 
 def test_resume_after_interruption_runs_missing_measurements(tmp_path, sweep_commands):
