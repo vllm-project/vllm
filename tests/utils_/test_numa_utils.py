@@ -11,6 +11,7 @@ import pytest
 
 from vllm.config import ParallelConfig
 from vllm.config.utils import hash_config
+from vllm.platforms import current_platform
 from vllm.utils import numa_utils
 
 
@@ -1035,3 +1036,46 @@ def test_auto_numa_checks_cpu_affinity(monkeypatch, affinity):
     assert numa_utils._is_auto_numa_available(
         verbose=False, require_unbound_process=True
     ) is (affinity == [3, 2, 1, 0])
+
+
+@pytest.mark.skipif(not current_platform.is_xpu(), reason="requires XPU")
+def test_xpu_device_numa_nodes_are_detected():
+    nodes = current_platform.get_all_device_numa_nodes()
+    assert nodes is not None
+    assert len(nodes) == current_platform.device_count()
+    for node in nodes:
+        assert os.path.isdir(f"/sys/devices/system/node/node{node}")
+
+
+def _worker_numa_binding(worker):
+    from pathlib import Path
+
+    import psutil
+
+    from vllm.utils.cpu_resource_utils import parse_id_list
+
+    config = worker.parallel_config
+    node = config.numa_bind_nodes[config.get_local_gpu_index(worker.local_rank)]
+    cpulist = Path(f"/sys/devices/system/node/node{node}/cpulist").read_text()
+    return set(psutil.Process().cpu_affinity()) <= set(parse_id_list(cpulist.strip()))
+
+
+@pytest.mark.skipif(not current_platform.is_xpu(), reason="requires XPU")
+def test_xpu_worker_is_auto_numa_bound(monkeypatch, enable_pickle):
+    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+    preflight = ParallelConfig(distributed_executor_backend="mp")
+    preflight._numa_bind_auto = True
+    if not numa_utils._can_auto_bind(preflight, local_rank=0):
+        pytest.skip("Host cannot engage automatic NUMA binding")
+
+    from vllm import LLM
+
+    llm = LLM(
+        "Qwen/Qwen3-0.6B",
+        distributed_executor_backend="mp",
+        enforce_eager=True,
+        max_model_len=512,
+        gpu_memory_utilization=0.5,
+    )
+    assert llm.collective_rpc(_worker_numa_binding, timeout=30) == [True]
+    assert llm.generate("Hello", use_tqdm=False)[0].outputs[0].text

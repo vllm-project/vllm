@@ -415,9 +415,9 @@ def _assert_worker_auto_numa(worker):
 
 @pytest.mark.slow_test
 def test_simple_cpu_offload_with_auto_numa(monkeypatch, enable_pickle):
-    """Soft-bound NVIDIA workers must store and restore KV, not silently recompute."""
-    if not current_platform.is_cuda():
-        pytest.skip("Automatic NUMA KV-offload smoke test requires NVIDIA")
+    """Soft-bound GPU workers must store and restore KV, not silently recompute."""
+    if not (current_platform.is_cuda() or current_platform.is_xpu()):
+        pytest.skip("Automatic NUMA KV-offload smoke test requires NVIDIA or XPU")
     monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "1")
     preflight = ParallelConfig(distributed_executor_backend="mp")
