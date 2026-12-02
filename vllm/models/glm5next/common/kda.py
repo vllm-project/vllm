@@ -8,7 +8,7 @@ from transformers import Glm5NextTextConfig
 
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import VllmConfig, get_current_vllm_config
-from vllm.distributed import divide
+from vllm.distributed import divide, pcp_as_tp
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import (
@@ -66,7 +66,10 @@ from vllm.utils.flashinfer import (
     has_flashinfer_packed_fused_kda_decode,
     has_flashinfer_recurrent_kda,
 )
-from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+from vllm.v1.attention.backends.gdn_attn import (
+    GDNAttentionBackend,
+    GDNAttentionMetadata,
+)
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.worker.workspace import current_workspace_manager
 
@@ -82,6 +85,12 @@ else:
         chunk_kda_with_fused_gate,
         fused_recurrent_kda,
     )
+
+
+class Glm5NextLinearAttentionBackend(GDNAttentionBackend):
+    @classmethod
+    def supports_pcp(cls) -> bool:
+        return True
 
 
 class _Glm5NextMergedColumnParallelLinear(MergedColumnParallelLinear):
@@ -414,6 +423,9 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
     conv_size: int
     kda_prefill_conv: str
 
+    def get_attn_backend(self):
+        return Glm5NextLinearAttentionBackend
+
     def get_cache_checkpoint_alignment(self) -> int | None:
         return kda_prefill_checkpoint_alignment(self.kda_prefill_backend)
 
@@ -443,6 +455,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             num_spec=self.num_spec,
         )
 
+    @pcp_as_tp()
     def __init__(
         self,
         config: Glm5NextTextConfig,
@@ -450,6 +463,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         prefix: str = "",
     ) -> None:
         super().__init__(config, vllm_config, prefix)
+        self.pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
 
         self.head_dim = config.linear_head_dim
         self.num_heads = config.linear_num_heads
@@ -541,10 +555,12 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         compilation_config.static_forward_context[prefix] = self
 
         # Checkpoints store A_log as 1-D; the model parameter is 4-D.
+        a_log_loader = sharded_weight_loader(2)
+
         def _a_log_weight_loader(param, loaded_weight):
             if loaded_weight.dim() == 1:
                 loaded_weight = loaded_weight.view([1, 1, -1, 1])
-            return sharded_weight_loader(2)(param, loaded_weight)
+            return a_log_loader(param, loaded_weight)
 
         self.A_log.weight_loader = _a_log_weight_loader
 
@@ -825,6 +841,10 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         hidden_states: torch.Tensor,
         positions: torch.Tensor,
     ) -> torch.Tensor:
+        if self.pcp_size > 1:
+            hidden_states = torch.ops.vllm.pcp_causal_gather(
+                hidden_states, self.pcp_size, self.prefix
+            )
         num_tokens = hidden_states.size(0)
         # One merged GEMM for q, k, v, b, f_a, g_a (replaces 6 separate GEMMs).
         projected = self.in_proj_qkvbfg_a(hidden_states)[0]
@@ -868,7 +888,12 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         if not self._norm_in_forward:
             core_attn_out = self.o_norm(core_attn_out, g2)
         core_attn_out = core_attn_out.reshape(core_attn_out.size(1), -1)
-        return self.o_proj(core_attn_out)[0]
+        output = self.o_proj(core_attn_out)[0]
+        if self.pcp_size > 1:
+            output = torch.ops.vllm.pcp_causal_scatter(
+                output, self.pcp_size, self.prefix
+            )
+        return output
 
     @property
     def _norm_in_forward(self) -> bool:

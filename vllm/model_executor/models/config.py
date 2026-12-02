@@ -1333,6 +1333,16 @@ class MambaModelConfig(VerifyAndUpdateConfig):
         """
         model_config = vllm_config.model_config
         cache_config = vllm_config.cache_config
+        parallel_config = vllm_config.parallel_config
+
+        if (
+            parallel_config.prefill_context_parallel_size > 1
+            and parallel_config.tensor_parallel_size > 1
+        ):
+            raise NotImplementedError(
+                "Mamba/hybrid models do not support prefill_context_parallel_size > 1 "
+                "with tensor_parallel_size > 1."
+            )
 
         if cache_config.enable_prefix_caching:
             # By default, mamba block size will be set to max_model_len (see
