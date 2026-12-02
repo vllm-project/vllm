@@ -1395,7 +1395,7 @@ class AiterFlashAttentionImpl(AttentionImpl):
         if self.use_fp8_extend_query and q_scale.numel() == 1:
             # The new tokens' K/V are already in the cache, so one causal call
             # covers the cached prefix and the new tokens.
-            from aiter.ops.triton.unified_attention import unified_attention
+            from aiter.ops.unified_attention import unified_attention
 
             num_tokens = query.shape[0]
             query_fp8, _ = ops.scaled_fp8_quant(
