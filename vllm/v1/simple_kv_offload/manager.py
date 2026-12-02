@@ -652,13 +652,12 @@ class SimpleCPUOffloadScheduler:
         if gpu_pool is None or self._target_free <= 0:
             return [], [], [], None
 
-        free_queue = gpu_pool.free_block_queue
         cpu_pool = self.cpu_block_pool
         num_cpu_free = cpu_pool.get_num_free_blocks()
 
         gpu_ids: list[int] = []
 
-        for covered, node in enumerate(free_queue.iter_blocks_after(None)):
+        for covered, node in enumerate(gpu_pool.iter_free_blocks()):
             if covered >= self._target_free or len(gpu_ids) >= num_cpu_free:
                 break
 

@@ -89,10 +89,7 @@ def drain_boundary_state_offloads(manager):
 
 def _free_block_ids(manager):
     """Block ids the pool would hand out to the next allocation."""
-    return {
-        block.block_id
-        for block in manager.block_pool.free_block_queue.get_all_free_blocks()
-    }
+    return {block.block_id for block in manager.block_pool.iter_free_blocks()}
 
 
 def make_full_mamba_manager(

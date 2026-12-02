@@ -3622,7 +3622,9 @@ def test_request_preemption(request_runner, async_scheduling: bool, cpu_hit: boo
         blocks_per_chunk=blocks_per_chunk,
     )
 
-    free_block_queue = runner.scheduler.kv_cache_manager.block_pool.free_block_queue
+    free_block_queue = (
+        runner.scheduler.kv_cache_manager.block_pool.slab_pool.free_slab_queue
+    )
     num_free_blocks_empty = free_block_queue.num_free_blocks
 
     # 2 blocks, store all, without flushing
@@ -6203,7 +6205,9 @@ def test_async_preempt_readmit_before_transfer_output_is_deferred(request_runner
         async_scheduling=True,
         blocks_per_chunk=blocks_per_chunk,
     )
-    free_block_queue = runner.scheduler.kv_cache_manager.block_pool.free_block_queue
+    free_block_queue = (
+        runner.scheduler.kv_cache_manager.block_pool.slab_pool.free_slab_queue
+    )
     num_free_blocks_empty = free_block_queue.num_free_blocks
 
     req_id = "0"

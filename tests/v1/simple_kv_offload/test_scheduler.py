@@ -3504,14 +3504,14 @@ def test_gpu_prefix_hit_refreshes_cpu_mamba_boundary() -> None:
     cpu_pool.free_blocks([*attention, *mamba])
     cpu_pool.free_blocks(newer)
 
-    lru_before = cpu_pool.free_block_queue.get_all_free_blocks()
+    lru_before = list(cpu_pool.iter_free_blocks())
     assert sched.get_num_new_matched_tokens(req, 2 * block_size) == (0, False)
-    assert cpu_pool.free_block_queue.get_all_free_blocks() == lru_before
+    assert list(cpu_pool.iter_free_blocks()) == lru_before
     sched.update_state_after_alloc(
         req, KVCacheBlocks(blocks=([], [])), num_external_tokens=0
     )
 
-    lru_order = cpu_pool.free_block_queue.get_all_free_blocks()
+    lru_order = list(cpu_pool.iter_free_blocks())
     assert lru_order[-3:] == [mamba[1], attention[1], attention[0]]
     assert lru_order.index(mamba[0]) < lru_order.index(newer[0])
 

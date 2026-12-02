@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import weakref
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from typing import Any
 
 from vllm.distributed.kv_events import (
@@ -187,7 +187,7 @@ class SlabPool:
 class BlockPool:
     """BlockPool that manages KVCacheBlocks.
     It provides methods to allocate, free and cache the kv cache blocks. The
-    free_block_queue stores the free slabs in eviction order to enable
+    slab pool's free queue stores the free slabs in eviction order to enable
     allocation, free, and cache eviction. The cached_block_hash_to_block
     maps between block hash and cached block to support finding cached blocks
     by their block hash.
@@ -233,16 +233,11 @@ class BlockPool:
         self.hash_block_size = hash_block_size
         self.num_hash_lookahead_tokens = num_hash_lookahead_tokens
         self._weak_self = weakref.ref(self)
-        # All kv-cache blocks. With one block per slab they are the slabs, so
-        # the free queue holds blocks.
-        self.blocks: list[KVCacheBlock] = (
-            self.slab_pool.slabs
-            if blocks_per_slab == 1
-            else [KVCacheBlock(i) for i in range(num_gpu_blocks * blocks_per_slab)]
-        )
-        for block in self.blocks:
-            block.pool = self._weak_self
-        self.free_block_queue = self.slab_pool.free_slab_queue
+        # All kv-cache blocks.
+        self.blocks: list[KVCacheBlock] = [
+            KVCacheBlock(idx, pool=self._weak_self)
+            for idx in range(num_gpu_blocks * blocks_per_slab)
+        ]
 
         # Cache for block lookup
         self.cached_block_hash_to_block: BlockHashToBlockMap = BlockHashToBlockMap(
@@ -856,9 +851,9 @@ class BlockPool:
         for block in blocks:
             slab = self.slab_pool.slabs[block.block_id // self.blocks_per_slab]
             if slab.prev_free_block is not None:
-                self.free_block_queue.remove(slab)
+                self.slab_pool.free_slab_queue.remove(slab)
                 moved.append(slab)
-        self.free_block_queue.insert_before_cached(moved)
+        self.slab_pool.free_slab_queue.insert_before_cached(moved)
 
     def _maybe_evict_cached_block(self, block: KVCacheBlock) -> bool:
         """If a block is cached in `cached_block_hash_to_block`, we reset its hash
@@ -1002,7 +997,7 @@ class BlockPool:
             if block.block_hash is not None:
                 cached_counts[block.block_id // self.blocks_per_slab] -= 1
                 block.reset_hash()
-        self.free_block_queue.reset_cached_head()
+        self.slab_pool.free_slab_queue.reset_cached_head()
 
         if self.metrics_collector:
             self.metrics_collector.reset()
@@ -1014,6 +1009,13 @@ class BlockPool:
 
         return True
 
+    def iter_free_blocks(self) -> Iterator[KVCacheBlock]:
+        """This pool's blocks in the free slabs, in the order they are evicted."""
+        blocks_per_slab = self.blocks_per_slab
+        for slab in self.slab_pool.free_slab_queue.iter_blocks_after(None):
+            start = slab.block_id * blocks_per_slab
+            yield from self.blocks[start : start + blocks_per_slab]
+
     def get_num_free_blocks(self) -> int:
         """Get the number of free blocks in the pool.
 
@@ -1021,13 +1023,13 @@ class BlockPool:
             The number of free blocks.
 
         """
-        return self.free_block_queue.num_free_blocks
+        return self.slab_pool.free_slab_queue.num_free_blocks
 
     def get_num_uncached_free_blocks(self, limit: int) -> int:
         """Count, up to `limit`, the leading uncached free blocks that
         `get_new_blocks` hands out before any cached prefix block."""
         count = 0
-        for slab in self.free_block_queue.iter_blocks_after(None):
+        for slab in self.slab_pool.free_slab_queue.iter_blocks_after(None):
             if count >= limit or self.slab_pool.cached_counts[slab.block_id]:
                 break
             count += 1
