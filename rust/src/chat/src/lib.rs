@@ -547,6 +547,11 @@ impl ChatLlm {
     ) -> Result<Vec<ChatEventStream>> {
         // Like Python's `render_chat`, record successful renders: templating,
         // multimodal preprocessing, and tokenization.
+        let video_work = self
+            .processor
+            .backend
+            .multimodal_model_info()
+            .and_then(|info| info.track_video_request(&request.messages));
         let render_start = Instant::now();
         let PreparedChatRequest {
             text_request,
@@ -569,6 +574,10 @@ impl ChatLlm {
             .map(|(output_processor, decoded_stream)| {
                 let structured_stream =
                     output_processor.process(decoded_stream.map_err(Error::from).boxed())?;
+                let structured_stream = match &video_work {
+                    Some(work) => work.hold_stream(structured_stream),
+                    None => structured_stream,
+                };
                 Ok(
                     ChatEventStream::new(request_id.clone(), sampling, structured_stream)
                         .with_prompt_text(prompt_text.clone()),

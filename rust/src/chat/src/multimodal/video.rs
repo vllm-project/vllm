@@ -23,7 +23,7 @@ use super::{
     MmProcessorCache, MultimodalModelInfo, PreparedItem, PreparedMedia, VisionModalitySupport,
     tensor,
 };
-use crate::error::{Result, bail_multimodal, multimodal};
+use crate::error::{Error, Result, bail_multimodal, multimodal};
 
 /// Forward-kwargs name of the primary video encoder input.
 ///
@@ -50,18 +50,35 @@ impl MultimodalModelInfo {
         uuids: Vec<Option<String>>,
         model_dtype: ModelDtype,
         mm_cache: Option<&MmProcessorCache>,
+        work: Option<super::nemotron_shortcut::VideoWorkPermit>,
     ) -> Result<PreparedMedia> {
         let support = self
             .video
             .as_ref()
             .ok_or_else(|| self.unsupported_modality(MmModality::Video))?;
+        if matches!(
+            support.processor,
+            super::VisionProcessor::NemotronShortcut(_)
+        ) {
+            if clips.len() > 1 {
+                return Err(Error::MmLimitExceeded {
+                    modality: "video".to_owned(),
+                    limit: 1,
+                });
+            }
+            if clips.is_empty() || uuids.len() != 1 {
+                bail_multimodal!("Nemotron4 requires one video and one UUID entry");
+            }
+        }
 
         let sources = super::keyed_sources(clips, uuids, |clip| &clip.hash);
         let compute = async |misses: Vec<(Arc<VideoClip>, String)>| {
             let mut computed = Vec::with_capacity(misses.len());
             for (clip, mm_hash) in misses {
-                computed
-                    .push(self.preprocess_video_item(support, clip, mm_hash, model_dtype).await?);
+                computed.push(
+                    self.preprocess_video_item(support, clip, mm_hash, model_dtype, work.clone())
+                        .await?,
+                );
             }
             Ok(computed.into_iter().unzip())
         };
@@ -82,8 +99,18 @@ impl MultimodalModelInfo {
         clip: Arc<VideoClip>,
         mm_hash: String,
         model_dtype: ModelDtype,
+        work: Option<super::nemotron_shortcut::VideoWorkPermit>,
     ) -> Result<(PromptReplacement, PreparedItem)> {
-        let preprocessed = self.preprocess_video_clip(support, Arc::clone(&clip)).await?;
+        let processor = match &support.processor {
+            super::VisionProcessor::Standard(processor) => processor,
+            super::VisionProcessor::NemotronShortcut(processor) => {
+                return processor
+                    .prepare_video(clip, mm_hash, &self.context, model_dtype, work)
+                    .await;
+            }
+        };
+        let preprocessed =
+            self.preprocess_video_clip(support, processor, Arc::clone(&clip)).await?;
         // Hand the replacement hook the clip's decoder-side sampling so
         // temporal groups are stamped with the actually-sampled frames'
         // times. A clip whose decoder reported no sampling (`None`)
@@ -113,9 +140,10 @@ impl MultimodalModelInfo {
     async fn preprocess_video_clip(
         &self,
         support: &VisionModalitySupport,
+        processor: &Arc<dyn llm_multimodal::VisionPreProcessor>,
         clip: Arc<VideoClip>,
     ) -> Result<PreprocessedEncoderInputs> {
-        let processor = Arc::clone(&support.processor);
+        let processor = Arc::clone(processor);
         let needs_frame_indices = support.spec.field_layout_for("frames_indices").is_some();
 
         tokio::task::spawn_blocking(move || {
@@ -420,11 +448,18 @@ mod tests {
                 vec![None],
                 ModelDtype::Float32,
                 None,
+                None,
             )
             .await
             .unwrap();
         let fallback = info
-            .prepare_videos(vec![clip(None)], vec![None], ModelDtype::Float32, None)
+            .prepare_videos(
+                vec![clip(None)],
+                vec![None],
+                ModelDtype::Float32,
+                None,
+                None,
+            )
             .await
             .unwrap();
 
@@ -494,9 +529,15 @@ mod tests {
         )
         .with_sampling(clip.sampling.clone());
         let prepare = async |clip| {
-            info.prepare_videos(vec![Arc::new(clip)], vec![None], ModelDtype::Float32, None)
-                .await
-                .unwrap()
+            info.prepare_videos(
+                vec![Arc::new(clip)],
+                vec![None],
+                ModelDtype::Float32,
+                None,
+                None,
+            )
+            .await
+            .unwrap()
         };
         let from_images = prepare(image_clip).await;
         let prepared = prepare(clip).await;

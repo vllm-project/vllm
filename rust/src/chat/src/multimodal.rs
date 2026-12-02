@@ -54,6 +54,7 @@ mod video;
 
 use self::expand::expand_prompt_token_ids;
 pub use self::input::MultimodalInput;
+use self::models::nemotron_shortcut;
 use self::timing::MM_STAGE_TARGET;
 pub use self::timing::{mm_request_span, mm_timing_layer};
 
@@ -157,9 +158,14 @@ impl MultimodalModelContext {
         model_spec: &'static dyn ModelProcessorSpec,
         preprocessor_config: &PreProcessorConfig,
         modality: Modality,
-    ) -> Result<Option<Arc<dyn VisionPreProcessor>>> {
+    ) -> Result<Option<VisionProcessor>> {
+        if nemotron_shortcut::SPEC.matches(&self.metadata()) {
+            return Ok(Some(VisionProcessor::NemotronShortcut(Arc::new(
+                nemotron_shortcut::Processor::new(&self.config, preprocessor_config)?,
+            ))));
+        }
         match model_spec.vision_processor(&self.config, preprocessor_config, modality) {
-            Ok(processor) => Ok(Some(Arc::from(processor))),
+            Ok(processor) => Ok(Some(VisionProcessor::Standard(Arc::from(processor)))),
             Err(ModelRegistryError::UnsupportedModality { .. }) => Ok(None),
             Err(error) => Err(error.into()),
         }
@@ -323,10 +329,17 @@ struct VisionModalitySupport {
     placeholder: ResolvedPlaceholder,
     /// Built by the spec with this modality's preprocessor config resolved
     /// into it; reused across requests.
-    processor: Arc<dyn VisionPreProcessor>,
+    processor: VisionProcessor,
     /// The modality's preprocessor config, consulted per request by the
     /// video sampling policy and media-aware prompt replacements.
     config: PreProcessorConfig,
+}
+
+/// Nemotron Shortcut needs ragged CHW tensors and a list of frame tensors per video.
+#[derive(Clone)]
+enum VisionProcessor {
+    Standard(Arc<dyn VisionPreProcessor>),
+    NemotronShortcut(Arc<nemotron_shortcut::Processor>),
 }
 
 /// Model-owned audio preprocessor plus the resolved model contract for its output.
@@ -508,6 +521,21 @@ fn keyed_sources<Source>(
 }
 
 impl MultimodalModelInfo {
+    pub(crate) fn track_video_request(
+        &self,
+        messages: &[ChatMessage],
+    ) -> Option<nemotron_shortcut::VideoRequestWork> {
+        if self
+            .video
+            .as_ref()
+            .is_some_and(|video| matches!(video.processor, VisionProcessor::NemotronShortcut(_)))
+        {
+            nemotron_shortcut::track_video_request(messages)
+        } else {
+            None
+        }
+    }
+
     /// Load and resolve multimodal support from model files.
     ///
     /// Returns `Ok(None)` for a text-only model: no registered model spec and
@@ -527,7 +555,7 @@ impl MultimodalModelInfo {
         limit_mm_per_prompt: MmLimitPerPrompt,
         mm_processor_kwargs: &HashMap<String, serde_json::Value>,
     ) -> Result<Option<Self>> {
-        let config = match files.config {
+        let mut config = match files.config {
             Some(path) => {
                 let text = fs::read_to_string(path)
                     .map_err(|error| multimodal!("failed to read config.json: {error}"))?;
@@ -559,6 +587,17 @@ impl MultimodalModelInfo {
         let preprocessor_config = image_config.unwrap_or_default();
         let video_preprocessor_config = video_config.unwrap_or_else(|| preprocessor_config.clone());
         let audio_preprocessor_config = audio_config.unwrap_or_else(|| preprocessor_config.clone());
+
+        if config.get("model_type").and_then(Value::as_str) == Some("nemotron4") {
+            let tokenizer_config =
+                files.config.and_then(|p| p.parent()).map(|p| p.join("tokenizer_config.json"));
+            nemotron_shortcut::resolve_media_tokens(
+                &mut config,
+                files.processor_config,
+                tokenizer_config.as_deref(),
+                tokenizer.as_ref(),
+            )?;
+        }
 
         let context = MultimodalModelContext {
             model_id,
@@ -1234,8 +1273,37 @@ impl MultimodalModelInfo {
     ) -> Result<MmFeatures> {
         let media_parts_len = media_parts.len();
         self.validate_mm_limits(&media_parts)?;
+        let video_count = media_parts
+            .iter()
+            .filter(|part| media_part_limit_modality(part) == Some(MmModality::Video))
+            .count();
+        let video_work = if video_count > 0
+            && self.video.as_ref().is_some_and(|video| {
+                matches!(video.processor, VisionProcessor::NemotronShortcut(_))
+            }) {
+            nemotron_shortcut::validate_video_count(video_count)?;
+            Some(nemotron_shortcut::VideoWorkPermit::acquire().await?)
+        } else {
+            None
+        };
         let vision_context = self.vision_preprocessing_context(prompt_token_ids, max_model_len);
-        let fetched = self.fetch_media(media_parts).await?;
+        let fetched = if let Some(work) = &video_work {
+            let (videos, other): (Vec<_>, Vec<_>) = media_parts
+                .into_iter()
+                .partition(|part| media_part_limit_modality(part) == Some(MmModality::Video));
+            let model = self.clone();
+            // A failed image fetch must not drop the video's admission while
+            // its uncancellable native decode is still running.
+            let (mut other, video) = tokio::try_join!(
+                self.fetch_media(other),
+                work.run(async move { model.fetch_media(videos).await }),
+            )?;
+            other.videos = video.videos;
+            other.video_uuids = video.video_uuids;
+            other
+        } else {
+            self.fetch_media(media_parts).await?
+        };
 
         let mut prepared = Vec::new();
         if !fetched.images.is_empty() {
@@ -1252,8 +1320,14 @@ impl MultimodalModelInfo {
         }
         if !fetched.videos.is_empty() {
             prepared.push(
-                self.prepare_videos(fetched.videos, fetched.video_uuids, model_dtype, mm_cache)
-                    .await?,
+                self.prepare_videos(
+                    fetched.videos,
+                    fetched.video_uuids,
+                    model_dtype,
+                    mm_cache,
+                    video_work.clone(),
+                )
+                .await?,
             );
         }
         if !fetched.audios.is_empty() {
@@ -1331,7 +1405,9 @@ impl MultimodalModelInfo {
         // (`rgba_background_color`), except for a processor that handles the
         // alpha channel itself (Kimi-K3, whose Python renderer keeps it).
         let transparency = match &self.image {
-            Some(image) if image.processor.keeps_alpha() => TransparencyPolicy::KeepAlpha,
+            Some(image) if matches!(&image.processor, VisionProcessor::Standard(p) if p.keeps_alpha()) => {
+                TransparencyPolicy::KeepAlpha
+            }
             _ => TransparencyPolicy::CompositeOverWhite,
         };
         let mut tracker = AsyncMultiModalTracker::new(Arc::clone(&self.media_connector))
@@ -2460,7 +2536,7 @@ mod tests {
             2.0,
         ));
         let prepared = info
-            .prepare_videos(vec![clip], vec![None], ModelDtype::Float32, None)
+            .prepare_videos(vec![clip], vec![None], ModelDtype::Float32, None, None)
             .await
             .unwrap();
         let token_ids =
@@ -2526,7 +2602,10 @@ mod tests {
         // structural tokens only appear inside the replacement sequence.
         assert_eq!(image.placeholder.marker_token_ids, vec![STEP3_IM_PATCH_ID]);
         assert_eq!(image.placeholder.embed_token_id, STEP3_IM_PATCH_ID);
-        assert_eq!(image.processor.model_name(), "step3_vl");
+        let VisionProcessor::Standard(processor) = &image.processor else {
+            panic!("expected the standard Step3 processor")
+        };
+        assert_eq!(processor.model_name(), "step3_vl");
     }
 
     #[test]
@@ -2651,7 +2730,7 @@ mod tests {
         );
 
         let error = info
-            .prepare_videos(Vec::new(), Vec::new(), ModelDtype::Float32, None)
+            .prepare_videos(Vec::new(), Vec::new(), ModelDtype::Float32, None, None)
             .await
             .err()
             .expect("video input should be rejected");
@@ -3267,7 +3346,7 @@ mod tests {
             2.0,
         ));
         let prepared = info
-            .prepare_videos(vec![clip], vec![None], ModelDtype::Float32, None)
+            .prepare_videos(vec![clip], vec![None], ModelDtype::Float32, None, None)
             .await
             .unwrap();
 

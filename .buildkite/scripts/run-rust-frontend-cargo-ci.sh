@@ -87,6 +87,18 @@ install_uv() {
   uv python install "$UV_SCRIPT_PYTHON_VERSION"
 }
 
+install_native_video_dependencies() {
+  log_section "Installing native video test dependencies"
+  local -a as_root=()
+  if (( EUID != 0 )); then
+    as_root=(sudo -n)
+  fi
+  "${as_root[@]}" env DEBIAN_FRONTEND=noninteractive apt-get update
+  "${as_root[@]}" env DEBIAN_FRONTEND=noninteractive apt-get install \
+    -y --no-install-recommends clang ffmpeg libclang-dev libopencv-dev pkg-config
+  pkg-config --modversion opencv4
+}
+
 run_style_clippy() {
   install_cargo_binstall
   install_cargo_sort
@@ -128,9 +140,26 @@ run_tests() {
     --all-features \
     --locked \
     --no-fail-fast
+
+  for native_feature in "" "opencv-video"; do
+    local -a feature_args=()
+    local decoder_backend=ffmpeg
+    if [[ -n "$native_feature" ]]; then
+      feature_args=(--features "$native_feature")
+      decoder_backend=opencv
+    fi
+    SMG_VIDEO_DECODE_BACKEND="$decoder_backend" cargo nextest run \
+      --manifest-path rust/Cargo.toml \
+      -p vllm-chat \
+      "${feature_args[@]}" \
+      --locked \
+      --run-ignored only \
+      -E 'test(encoded_video_builds_engine_features)'
+  done
 }
 
 install_rust_toolchain
+install_native_video_dependencies
 
 case "$MODE" in
   style-clippy)
