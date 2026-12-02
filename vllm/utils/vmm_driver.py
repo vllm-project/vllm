@@ -531,10 +531,6 @@ class XpuVmmDriver(VmmDriver):
 
         self._ops = torch.ops._xpu_C
 
-    def error_string(self, code: int) -> str:
-        # The ops raise with the SYCL error message instead of returning codes.
-        return "unknown error"
-
     def ensure_context(self, device_index: int) -> None:
         # Every device shares PyTorch's SYCL context, which the ops use.
         pass
