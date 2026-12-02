@@ -723,6 +723,24 @@ class EngineArgs:
     cache_aware_admission_threshold: float = (
         SchedulerConfig.cache_aware_admission_threshold
     )
+    prefill_admission: Literal["fcfs", "hrrn", "spf"] = (
+        SchedulerConfig.prefill_admission
+    )
+    prefill_admission_max_wait_s: float = SchedulerConfig.prefill_admission_max_wait_s
+    prefill_admission_spf_guard_tokens: int = (
+        SchedulerConfig.prefill_admission_spf_guard_tokens
+    )
+    long_prefill_token_threshold_computable_only: bool = (
+        SchedulerConfig.long_prefill_token_threshold_computable_only
+    )
+    prefill_context_cost_c0: int = SchedulerConfig.prefill_context_cost_c0
+    prefill_context_cost_ref_len: int = SchedulerConfig.prefill_context_cost_ref_len
+    prefill_long_prompt_last_tokens: int = (
+        SchedulerConfig.prefill_long_prompt_last_tokens
+    )
+    prefill_long_prompt_last_max_reqs: int = (
+        SchedulerConfig.prefill_long_prompt_last_max_reqs
+    )
 
     watermark: float = SchedulerConfig.watermark
     connector_lookup_timeout_s: float | None = (
@@ -1907,6 +1925,36 @@ class EngineArgs:
             **scheduler_kwargs["cache_aware_admission_threshold"],
         )
         scheduler_group.add_argument(
+            "--prefill-admission", **scheduler_kwargs["prefill_admission"]
+        )
+        scheduler_group.add_argument(
+            "--prefill-admission-max-wait-s",
+            **scheduler_kwargs["prefill_admission_max_wait_s"],
+        )
+        scheduler_group.add_argument(
+            "--prefill-admission-spf-guard-tokens",
+            **scheduler_kwargs["prefill_admission_spf_guard_tokens"],
+        )
+        scheduler_group.add_argument(
+            "--long-prefill-token-threshold-computable-only",
+            **scheduler_kwargs["long_prefill_token_threshold_computable_only"],
+        )
+        scheduler_group.add_argument(
+            "--prefill-context-cost-c0", **scheduler_kwargs["prefill_context_cost_c0"]
+        )
+        scheduler_group.add_argument(
+            "--prefill-context-cost-ref-len",
+            **scheduler_kwargs["prefill_context_cost_ref_len"],
+        )
+        scheduler_group.add_argument(
+            "--prefill-long-prompt-last-tokens",
+            **scheduler_kwargs["prefill_long_prompt_last_tokens"],
+        )
+        scheduler_group.add_argument(
+            "--prefill-long-prompt-last-max-reqs",
+            **scheduler_kwargs["prefill_long_prompt_last_max_reqs"],
+        )
+        scheduler_group.add_argument(
             "--connector-lookup-timeout-s",
             **scheduler_kwargs["connector_lookup_timeout_s"],
         )
@@ -2841,6 +2889,18 @@ class EngineArgs:
             prefill_hold_max_wait=self.prefill_hold_max_wait,
             cache_aware_admission_window=self.cache_aware_admission_window,
             cache_aware_admission_threshold=self.cache_aware_admission_threshold,
+            prefill_admission=self.prefill_admission,
+            prefill_admission_max_wait_s=self.prefill_admission_max_wait_s,
+            prefill_admission_spf_guard_tokens=(
+                self.prefill_admission_spf_guard_tokens
+            ),
+            long_prefill_token_threshold_computable_only=(
+                self.long_prefill_token_threshold_computable_only
+            ),
+            prefill_context_cost_c0=self.prefill_context_cost_c0,
+            prefill_context_cost_ref_len=self.prefill_context_cost_ref_len,
+            prefill_long_prompt_last_tokens=self.prefill_long_prompt_last_tokens,
+            prefill_long_prompt_last_max_reqs=self.prefill_long_prompt_last_max_reqs,
             connector_lookup_timeout_s=self.connector_lookup_timeout_s,
             no_progress_preempt_s=self.no_progress_preempt_s,
             no_progress_preempt_kv_usage=self.no_progress_preempt_kv_usage,

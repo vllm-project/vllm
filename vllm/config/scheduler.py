@@ -116,6 +116,43 @@ class SchedulerConfig:
     queued and running requests. Only applies when
     long_prefill_token_threshold is nonzero."""
 
+    long_prefill_token_threshold_computable_only: bool = Field(default=False)
+    """Count only the requests a step can compute when deciding whether the
+    long prefill token threshold applies and when sizing its adaptive fair
+    share: waiting requests whose KV connector lookup is still in flight, or
+    whose KV load has not finished, starve nobody and do not shrink the cap.
+    Only applies when long_prefill_token_threshold is nonzero."""
+
+    prefill_context_cost_c0: int = Field(default=0, ge=0)
+    """Size prompt chunks by an estimated cost instead of by tokens; 0 disables
+    (default).
+
+    The value is the context length at which a prefill token's context-bound
+    work (for example a sparse-attention indexer that scores every cached
+    token) costs as much as the rest of its work. A chunk of n tokens after c
+    computed ones costs n * (1 + (c + n / 2) / prefill_context_cost_c0) token
+    units, and a step may spend the cost of a max_num_batched_tokens chunk
+    after prefill_context_cost_ref_len tokens, so chunks on long contexts take
+    fewer tokens. A step's first request always progresses. Decode rows are
+    charged to the budget but never cut by it."""
+
+    prefill_context_cost_ref_len: int = Field(default=0, ge=0)
+    """Context length at which a full max_num_batched_tokens chunk fits one
+    step's cost budget (see prefill_context_cost_c0)."""
+
+    prefill_long_prompt_last_tokens: int = Field(default=0, ge=0)
+    """Schedule the prompt chunks of running requests with more than this many
+    prompt tokens left after the step's other work: the other running requests
+    and the waiting queue's admissions go first, and the long prompts take the
+    token budget they leave, oldest first, one chunk each up to the budget
+    (long_prefill_token_threshold does not cut them). Uses prompt sizes only.
+    0 disables (default). Requests with encoder inputs keep their place."""
+
+    prefill_long_prompt_last_max_reqs: int = Field(default=4, ge=1)
+    """With prefill_long_prompt_last_tokens: at most this many long prompts
+    (the ones that became long prompts first) are moved behind the step's
+    other work; any others keep their place in the running order."""
+
     pp_microbatch_min_tokens: int = Field(default=4096, ge=0)
     """Pipeline parallelism only. Size prefill chunks at the uncached prefill
     backlog / pp_size, but not below this value, so they fill every stage.
@@ -297,6 +334,31 @@ class SchedulerConfig:
     no benefit. It also means the per-request cache probe is skipped entirely
     while the cache is roomy. Set to 0.0 to reorder on every step."""
 
+    prefill_admission: Literal["fcfs", "hrrn", "spf"] = "fcfs"
+    """Order in which waiting requests are admitted ("fcfs" policy only).
+
+    - "fcfs" (default): arrival order.
+    - "hrrn": highest response ratio next. Requests are ranked by wait over
+      uncached prompt tokens left (the KV connector's finished lookup counts as
+      cached), so a short prompt is not stuck behind longer ones that arrived
+      just before it. Requests waiting longer than
+      `prefill_admission_max_wait_s` go first, in arrival order.
+    - "spf": shortest prefill first over every waiting queue, including
+      requests whose KV has been loaded. A request ranks by arrival once
+      `prefill_admission_spf_guard_tokens` tokens have been scheduled since it
+      was first ranked.
+
+    Uses prompt sizes and arrival times only, never output lengths. Cannot be
+    combined with `cache_aware_admission_window`."""
+
+    prefill_admission_max_wait_s: float = Field(default=30.0, gt=0)
+    """With prefill_admission "hrrn": a request waiting this long is admitted
+    first, in arrival order, which bounds the wait of long prompts."""
+
+    prefill_admission_spf_guard_tokens: int = Field(default=3_300_000, ge=1)
+    """With prefill_admission "spf": once this many tokens have been scheduled
+    since a request was first ranked, it ranks by arrival (starvation guard)."""
+
     connector_lookup_timeout_s: float | None = Field(default=None, gt=0.0)
     """Bound, in seconds, on how long a waiting request waits for its KV
     connector lookup (`get_num_new_matched_tokens` returning `None`). After
@@ -448,6 +510,14 @@ class SchedulerConfig:
             "max_num_inflight_kv_loads",
             "long_prefill_token_threshold",
             "long_prefill_token_threshold_adaptive",
+            "long_prefill_token_threshold_computable_only",
+            "prefill_context_cost_c0",
+            "prefill_context_cost_ref_len",
+            "prefill_long_prompt_last_tokens",
+            "prefill_long_prompt_last_max_reqs",
+            "prefill_admission",
+            "prefill_admission_max_wait_s",
+            "prefill_admission_spf_guard_tokens",
             "pp_microbatch_min_tokens",
             "max_num_queued_reqs",
             "max_num_queued_tokens",
@@ -510,6 +580,18 @@ class SchedulerConfig:
                 "enable_prefill_hold cannot be combined with "
                 "prefill_schedule_interval > 1."
             )
+        if self.prefill_admission != "fcfs":
+            if self.policy != "fcfs":
+                raise ValueError(
+                    f"prefill_admission={self.prefill_admission!r} needs the "
+                    f"'fcfs' scheduling policy, got {self.policy!r}."
+                )
+            if self.cache_aware_admission_window:
+                raise ValueError(
+                    f"prefill_admission={self.prefill_admission!r} cannot be "
+                    "combined with cache_aware_admission_window: both reorder "
+                    "the waiting queue."
+                )
 
         self.verify_max_model_len(max_model_len)
 

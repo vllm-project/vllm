@@ -7,7 +7,7 @@ from collections import defaultdict, deque
 from collections.abc import Iterable, Sequence
 from dataclasses import replace
 from importlib.metadata import entry_points
-from math import lcm
+from math import lcm, sqrt
 from typing import Any
 
 from vllm.compilation.cuda_graph import CUDAGraphStat
@@ -51,6 +51,7 @@ from vllm.v1.core.encoder_cache_manager import (
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
+from vllm.v1.core.sched.admission import AdmissionOrder, create_admission_order
 from vllm.v1.core.sched.dp_prefill_hold import PrefillHold
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
 from vllm.v1.core.sched.output import (
@@ -579,6 +580,30 @@ class Scheduler(SchedulerInterface):
         self.cache_aware_threshold = (
             self.scheduler_config.cache_aware_admission_threshold
         )
+        # Admission order of the waiting queues (SchedulerConfig.
+        # prefill_admission); None keeps arrival order.
+        self.admission_order: AdmissionOrder | None = (
+            create_admission_order(self.scheduler_config, self.connector)
+            if self.policy == SchedulingPolicy.FCFS
+            else None
+        )
+        # Cost-sized prompt chunks (SchedulerConfig.prefill_context_cost_c0).
+        self.ctx_cost_c0 = self.scheduler_config.prefill_context_cost_c0
+        self.ctx_cost_budget = (
+            self._ctx_cost(
+                self.max_num_scheduled_tokens,
+                self.scheduler_config.prefill_context_cost_ref_len,
+            )
+            if self.ctx_cost_c0
+            else 0.0
+        )
+        # Long prompts last (SchedulerConfig.prefill_long_prompt_last_tokens):
+        # request id -> step in which it first had more than that many prompt
+        # tokens left while running.
+        self.long_prompt_last_tokens = (
+            self.scheduler_config.prefill_long_prompt_last_tokens
+        )
+        self._long_prompt_since: dict[str, int] = {}
 
         self.has_mamba_layers = kv_cache_config.has_mamba_layers
         self.needs_kv_cache_zeroing = kv_cache_config.needs_kv_cache_zeroing
@@ -987,13 +1012,31 @@ class Scheduler(SchedulerInterface):
         # starving other requests of the token budget. When it is the only
         # request there is nobody to starve, so let it use the whole budget.
         num_running, num_waiting = self.get_request_counts()
+        num_eligible_reqs = num_running + num_waiting
+        if (
+            self.scheduler_config.long_prefill_token_threshold_computable_only
+            and num_eligible_reqs > 1
+        ):
+            # Requests still waiting on their KV lookup or load cannot run in
+            # this step: they starve nobody, so they do not shrink the cap.
+            num_eligible_reqs -= self._num_blocked_waiting()
         long_prefill_token_threshold = self._effective_long_prefill_threshold(
-            num_running + num_waiting
+            num_eligible_reqs
         )
 
         # Budget the running prompt chunks leave for KV-holding waiting
         # requests that are ready to admit (e.g. finished P/D KV loads).
         loaded_kv_reserve = self._loaded_kv_admission_reserve(token_budget)
+
+        # Cost-sized prompt chunks: this step's remaining cost budget.
+        ctx_left = self._step_ctx_cost_budget(token_budget)
+
+        # Long prompts last: the running long prompts the running loop skips;
+        # they take the budget left after the waiting queue
+        # (_schedule_long_prompts_last).
+        long_prompts = self._long_prompts_last() if self.long_prompt_last_tokens else []
+        long_prompt_ids = {r.request_id for r in long_prompts}
+        long_prompts_skipped: set[str] = set()
 
         # First, schedule the RUNNING requests.
         req_index = 0
@@ -1021,6 +1064,16 @@ class Scheduler(SchedulerInterface):
                 req_index += 1
                 continue
 
+            if request.request_id in long_prompt_ids:
+                # Long prompts last: this chunk goes after the other running
+                # requests and the waiting queue. It still counts as a prefill
+                # in this step: new decode admissions are not padded for a
+                # uniform-decode step that will carry a prompt chunk.
+                long_prompts_skipped.add(request.request_id)
+                prefill_scheduled = True
+                req_index += 1
+                continue
+
             if self._ec_transfer_pending(
                 request, request.num_computed_tokens - request.num_output_placeholders
             ):
@@ -1037,6 +1090,17 @@ class Scheduler(SchedulerInterface):
             num_new_tokens = min(
                 num_new_tokens, token_budget, input_budget - draft_slots
             )
+            if (
+                ctx_left is not None
+                and request.num_computed_tokens < request.num_prompt_tokens
+            ):
+                # Cost-sized prompt chunk; decode rows are never cut.
+                num_new_tokens = min(
+                    num_new_tokens,
+                    self._ctx_cost_tokens(
+                        ctx_left, request.num_computed_tokens, not num_scheduled_tokens
+                    ),
+                )
             if (
                 loaded_kv_reserve > 0
                 and request.num_computed_tokens < request.num_prompt_tokens
@@ -1179,6 +1243,10 @@ class Scheduler(SchedulerInterface):
                             scheduled_running_reqs.remove(preempted_req)
                             restored = num_scheduled_tokens.pop(preempted_req_id)
                             token_budget += restored
+                            if ctx_left is not None:
+                                ctx_left += self._ctx_cost(
+                                    restored, preempted_req.num_computed_tokens
+                                )
                             input_budget += restored + draft_slots
                             req_to_new_blocks.pop(preempted_req_id)
                             scheduled_spec_decode_tokens.pop(preempted_req_id, None)
@@ -1229,6 +1297,8 @@ class Scheduler(SchedulerInterface):
             req_to_new_blocks[request_id] = new_blocks
             num_scheduled_tokens[request_id] = num_new_tokens
             token_budget -= num_new_tokens
+            if ctx_left is not None:
+                ctx_left -= self._ctx_cost(num_new_tokens, request.num_computed_tokens)
             input_budget -= num_new_tokens + draft_slots
             req_index += 1
             drafts_needed = drafts_needed or not self._drafts_unused(
@@ -1305,6 +1375,8 @@ class Scheduler(SchedulerInterface):
         if not preempted_reqs and self._pause_state != PauseState.PAUSED_ALL:
             if self.cache_aware_window and not defer_prefills:
                 self._reorder_waiting_by_cached_prefix()
+            elif self.admission_order is not None and not defer_prefills:
+                self._order_waiting_for_admission()
 
             step_skipped_waiting: deque[Request] = deque()
             step_skipped_kv_holding: deque[Request] = deque()
@@ -1351,6 +1423,15 @@ class Scheduler(SchedulerInterface):
                     request_queue = self.kv_holding_waiting
                     if not request_queue and self._pause_state == PauseState.UNPAUSED:
                         request_queue = self._next_waiting_queue(take_async_kv)
+                    elif (
+                        self.admission_order is not None
+                        and self.admission_order.ranks_kv_holding
+                        and self._pause_state == PauseState.UNPAUSED
+                    ):
+                        # The admission order ranks KV-holding requests too.
+                        request_queue = self._admission_pick(
+                            request_queue, self._next_waiting_queue(take_async_kv)
+                        )
                 elif (
                     take_async_kv
                     and self.scheduler_config.max_num_inflight_kv_loads
@@ -1656,6 +1737,21 @@ class Scheduler(SchedulerInterface):
                             request, num_computed_tokens, window_loaded
                         )
                         num_computed_tokens -= num_replay_tokens
+                    if (
+                        ctx_left is not None
+                        and num_computed_tokens < request.num_tokens - 1
+                    ):
+                        # Cost-sized prompt chunk; decode admissions are never
+                        # cut.
+                        request_token_budget = min(
+                            request_token_budget,
+                            self._ctx_cost_tokens(
+                                ctx_left, num_computed_tokens, not num_scheduled_tokens
+                            ),
+                        )
+                        if request_token_budget <= 0:
+                            # The step's cost budget is spent.
+                            break
                     # Number of tokens to be scheduled.
                     # We use `request.num_tokens` instead of
                     # `request.num_prompt_tokens` to consider the resumed
@@ -2002,6 +2098,8 @@ class Scheduler(SchedulerInterface):
                 )
                 num_scheduled_tokens[request_id] = num_new_tokens
                 token_budget -= num_new_tokens
+                if ctx_left is not None:
+                    ctx_left -= self._ctx_cost(num_new_tokens, num_computed_tokens)
                 input_budget -= num_new_tokens + draft_slots
                 request.status = RequestStatus.RUNNING
                 request.num_computed_tokens = num_computed_tokens
@@ -2084,9 +2182,28 @@ class Scheduler(SchedulerInterface):
             }
         )
 
+        if long_prompts_skipped:
+            token_budget, input_budget, ctx_left, lp_drafts = (
+                self._schedule_long_prompts_last(
+                    [r for r in long_prompts if r.request_id in long_prompts_skipped],
+                    scheduled_running_reqs,
+                    num_scheduled_tokens,
+                    req_to_new_blocks,
+                    token_budget,
+                    input_budget,
+                    ctx_left,
+                    draft_slots,
+                    preempted_reqs,
+                    scheduled_timestamp,
+                )
+            )
+            drafts_needed = drafts_needed or lp_drafts
+
         # Check if the scheduling constraints are satisfied.
         total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
         assert total_num_scheduled_tokens <= self.max_num_scheduled_tokens
+        if self.admission_order is not None:
+            self.admission_order.on_step(total_num_scheduled_tokens)
         if (
             self.no_progress_preempt_s is not None
             and self._pause_state != PauseState.PAUSED_ALL
@@ -3619,7 +3736,236 @@ class Scheduler(SchedulerInterface):
         async_head, head = async_kv.peek_request(), self.waiting.peek_request()
         if self.policy == SchedulingPolicy.PRIORITY:
             return async_kv if async_head < head else self.waiting
+        if self.admission_order is not None:
+            return self._admission_pick(async_kv, self.waiting)
         return async_kv if async_head.arrival_time < head.arrival_time else self.waiting
+
+    def _order_waiting_for_admission(self) -> None:
+        """Sort the waiting queues by the admission order
+        (SchedulerConfig.prefill_admission) before a scheduling pass."""
+        order = self.admission_order
+        assert order is not None
+        order.begin_pass()
+        order.sort(self.waiting, holds_kv_blocks=False)
+        order.sort(self.async_kv_waiting, holds_kv_blocks=False)
+        if order.ranks_kv_holding:
+            order.sort(self.kv_holding_waiting, holds_kv_blocks=True)
+
+    def _admission_pick(
+        self, queue: RequestQueue, other: RequestQueue
+    ) -> RequestQueue:
+        """``queue`` or ``other``, whichever head ranks first in the admission
+        order (``queue`` on ties or when ``other`` is empty)."""
+        order = self.admission_order
+        assert order is not None
+        if not other:
+            return queue
+        if not queue:
+            return other
+        head, other_head = queue.peek_request(), other.peek_request()
+        if order.goes_first(
+            other_head,
+            self._holds_kv_blocks(other_head),
+            head,
+            self._holds_kv_blocks(head),
+        ):
+            return other
+        return queue
+
+    def _num_blocked_waiting(self) -> int:
+        """Waiting requests that no step can compute yet: a KV load that has
+        not finished, or a KV connector lookup still in flight
+        (SchedulerConfig.long_prefill_token_threshold_computable_only)."""
+        n = 0
+        finished = self.finished_recving_kv_req_ids
+        for queue in (self.kv_holding_waiting, self.async_kv_waiting):
+            for r in queue:
+                if (
+                    r.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+                    and r.request_id not in finished
+                ):
+                    n += 1
+        connector = self.connector
+        if connector is not None:
+            for queue in (self.waiting, self.async_kv_waiting):
+                for r in queue:
+                    if (
+                        r.status != RequestStatus.WAITING_FOR_REMOTE_KVS
+                        and connector.lookup_in_flight(r)
+                    ):
+                        n += 1
+        return n
+
+    def _ctx_cost(self, num_tokens: int, ctx: int) -> float:
+        """Cost in token units of ``num_tokens`` tokens after ``ctx`` computed
+        ones (SchedulerConfig.prefill_context_cost_c0)."""
+        return num_tokens * (1.0 + (ctx + 0.5 * num_tokens) / self.ctx_cost_c0)
+
+    def _ctx_cost_tokens(self, cost_left: float, ctx: int, first: bool) -> int:
+        """Most tokens after ``ctx`` computed ones whose cost fits
+        ``cost_left``. For the step's first request at least one token, and
+        with Mamba-aligned chunks at least the tokens up to the next Mamba
+        block end (the alignment would cut a shorter chunk to 0), so every step
+        makes progress."""
+        a = 0.5 / self.ctx_cost_c0
+        b = 1.0 + ctx / self.ctx_cost_c0
+        n = int((sqrt(b * b + 4 * a * max(cost_left, 0.0)) - b) / (2 * a))
+        if not first:
+            return max(n, 0)
+        n = max(n, 1)
+        if self.need_mamba_block_aligned_split:
+            bs = self.mamba_block_size
+            n = max(n, bs - ctx % bs)
+        return n
+
+    def _step_ctx_cost_budget(self, token_budget: int) -> float | None:
+        """This step's cost budget for cost-sized prompt chunks, or None when
+        they are off. A step whose token budget is capped below
+        max_num_scheduled_tokens gets the same fraction of the cost budget."""
+        if not self.ctx_cost_c0:
+            return None
+        budget = self.ctx_cost_budget
+        if 0 < token_budget < self.max_num_scheduled_tokens:
+            budget *= token_budget / self.max_num_scheduled_tokens
+        return budget
+
+    def _long_prompts_last(self) -> list[Request]:
+        """The running long prompts to schedule after the step's other work
+        (SchedulerConfig.prefill_long_prompt_last_tokens): the
+        prefill_long_prompt_last_max_reqs requests that became long prompts
+        first, in that order (running order among ties)."""
+        threshold = self.long_prompt_last_tokens
+        candidates = [
+            r
+            for r in self.running
+            if r.num_prompt_tokens - r.num_computed_tokens > threshold
+            and not r.has_encoder_inputs
+            and not r.is_finished()
+        ]
+        since = self._long_prompt_since
+        live = {r.request_id for r in candidates}
+        for request_id in [rid for rid in since if rid not in live]:
+            del since[request_id]
+        for r in candidates:
+            since.setdefault(r.request_id, self.current_step)
+        candidates.sort(key=lambda r: since[r.request_id])
+        return candidates[: self.scheduler_config.prefill_long_prompt_last_max_reqs]
+
+    def _schedule_long_prompts_last(
+        self,
+        long_prompts: list[Request],
+        scheduled_running_reqs: list[Request],
+        num_scheduled_tokens: dict[str, int],
+        req_to_new_blocks: dict[str, KVCacheBlocks],
+        token_budget: int,
+        input_budget: int,
+        ctx_left: float | None,
+        draft_slots: int,
+        preempted_reqs: list[Request],
+        scheduled_timestamp: float,
+    ) -> tuple[int, int, float | None, bool]:
+        """Schedule the long prompts the running loop skipped, in order, with
+        the budget the other running requests and the waiting queue left. Each
+        takes one chunk of up to its prompt left within that budget, with the
+        running loop's clamps (cost budget, max model length, Mamba alignment,
+        prefill lookahead). No preemption: a chunk whose KV slots do not fit
+        waits a step. Returns (token_budget, input_budget, ctx_left,
+        drafts_needed)."""
+        drafts_needed = False
+        for request in long_prompts:
+            if request.status != RequestStatus.RUNNING or (
+                request.request_id in num_scheduled_tokens
+            ):
+                continue  # preempted later in the step
+            room = min(token_budget, input_budget - draft_slots)
+            if room <= 0:
+                break
+            ctx = request.num_computed_tokens
+            num_new_tokens = min(request.num_prompt_tokens - ctx, room)
+            if ctx_left is not None:
+                num_new_tokens = min(
+                    num_new_tokens,
+                    self._ctx_cost_tokens(ctx_left, ctx, not num_scheduled_tokens),
+                )
+            num_new_tokens = min(
+                num_new_tokens,
+                self.max_model_len - ctx - self.num_sampled_tokens_per_step,
+            )
+            if self.need_mamba_block_aligned_split:
+                num_new_tokens = self._mamba_block_aligned_split(
+                    request, num_new_tokens
+                )
+            num_new_tokens = self._reserve_prefill_lookahead(
+                request, ctx, num_new_tokens
+            )
+            if num_new_tokens <= 0:
+                continue
+            new_blocks = self.kv_cache_manager.allocate_slots(
+                request,
+                num_new_tokens,
+                num_lookahead_tokens=self.num_lookahead_tokens,
+            )
+            if new_blocks is None and not num_scheduled_tokens:
+                # Nothing else runs this step: without preemption a KV cache
+                # full of long prompts would never progress. Preempt as the
+                # running loop does for a step's first request.
+                new_blocks = self._long_prompt_preempt_until_fits(
+                    request, num_new_tokens, preempted_reqs, scheduled_timestamp
+                )
+            if new_blocks is None:
+                continue
+            request_id = request.request_id
+            scheduled_running_reqs.append(request)
+            req_to_new_blocks[request_id] = new_blocks
+            num_scheduled_tokens[request_id] = num_new_tokens
+            token_budget -= num_new_tokens
+            input_budget -= num_new_tokens + draft_slots
+            if ctx_left is not None:
+                ctx_left -= self._ctx_cost(num_new_tokens, ctx)
+            drafts_needed = drafts_needed or not self._drafts_unused(
+                request, ctx, num_new_tokens
+            )
+        return token_budget, input_budget, ctx_left, drafts_needed
+
+    def _long_prompt_preempt_until_fits(
+        self,
+        request: Request,
+        num_new_tokens: int,
+        preempted_reqs: list[Request],
+        scheduled_timestamp: float,
+    ) -> KVCacheBlocks | None:
+        """Long prompts last, on a step that has scheduled nothing else:
+        preempt the lowest-priority running requests (newest under FCFS) until
+        ``request``'s chunk fits, as the running loop does. Returns its new
+        blocks, or None (it preempted itself, or nothing can be freed now)."""
+        while True:
+            if (
+                self.connector is not None
+                and self.connector.has_pending_block_frees()
+            ):
+                return None
+            if self.policy == SchedulingPolicy.PRIORITY:
+                victim = max(self.running, key=lambda r: (r.priority, r.arrival_time))
+            else:
+                victim = self.running[-1]
+            if not self._request_blocks_can_be_freed(victim):
+                return None
+            self.running.remove(victim)
+            self._preempt_request(
+                victim,
+                scheduled_timestamp,
+                drop_stale_output=self.requires_kv_delivery,
+            )
+            preempted_reqs.append(victim)
+            if victim is request:
+                return None
+            new_blocks = self.kv_cache_manager.allocate_slots(
+                request,
+                num_new_tokens,
+                num_lookahead_tokens=self.num_lookahead_tokens,
+            )
+            if new_blocks is not None:
+                return new_blocks
 
     def _admits_inflight_kv_load(self) -> bool:
         """Whether a new async KV load stays within --max-num-inflight-kv-loads."""
@@ -3987,6 +4333,9 @@ class Scheduler(SchedulerInterface):
         self._set_kv_fetch_stage(request, None)
         self._connector_lookup_pending_since.pop(request.request_id, None)
         self._connector_lookup_timed_out.discard(request.request_id)
+        if self.admission_order is not None:
+            self.admission_order.forget(request.request_id)
+        self._long_prompt_since.pop(request.request_id, None)
         connector_delay_free_blocks, kv_xfer_params = self._connector_finished(request)
 
         # EC Connector: mirror the KV hook. The contract requires firing

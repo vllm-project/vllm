@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from typing import Literal
+
 import torch
 
 from tests.v1.kv_connector.unit.utils import MockKVConfig
@@ -95,6 +97,14 @@ def create_scheduler(
     cache_aware_admission_threshold: float = 0.5,
     enable_prefill_hold: bool = False,
     prefill_hold_max_wait: float = 1.0,
+    prefill_admission: Literal["fcfs", "hrrn", "spf"] = "fcfs",
+    prefill_admission_max_wait_s: float = 30.0,
+    prefill_admission_spf_guard_tokens: int = 3_300_000,
+    long_prefill_token_threshold_computable_only: bool = False,
+    prefill_context_cost_c0: int = 0,
+    prefill_context_cost_ref_len: int = 0,
+    prefill_long_prompt_last_tokens: int = 0,
+    prefill_long_prompt_last_max_reqs: int = 4,
     scheduling_policy: SchedulerPolicy = "fcfs",
     diffusion_canvas_length: int | None = None,
     scheduler_cls: type[Scheduler] | None = None,
@@ -160,6 +170,16 @@ def create_scheduler(
         cache_aware_admission_threshold=cache_aware_admission_threshold,
         enable_prefill_hold=enable_prefill_hold,
         prefill_hold_max_wait=prefill_hold_max_wait,
+        prefill_admission=prefill_admission,
+        prefill_admission_max_wait_s=prefill_admission_max_wait_s,
+        prefill_admission_spf_guard_tokens=prefill_admission_spf_guard_tokens,
+        long_prefill_token_threshold_computable_only=(
+            long_prefill_token_threshold_computable_only
+        ),
+        prefill_context_cost_c0=prefill_context_cost_c0,
+        prefill_context_cost_ref_len=prefill_context_cost_ref_len,
+        prefill_long_prompt_last_tokens=prefill_long_prompt_last_tokens,
+        prefill_long_prompt_last_max_reqs=prefill_long_prompt_last_max_reqs,
         # Ensure admission/preemption mechanics are deterministic
         watermark=0.0,
         policy=scheduling_policy,
