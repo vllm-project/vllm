@@ -9,6 +9,8 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from transformers import Qwen3_5Config
+from transformers.models.qwen2_vl.image_processing_qwen2_vl import Qwen2VLImageProcessor
 
 from vllm.config import (
     CompilationConfig,
@@ -24,6 +26,7 @@ from vllm.model_executor.layers.fusion.mm_input_norm import (
     InputLayout,
     NormParams,
     _validate_layout,
+    build_mm_input_norm,
     fused_mm_input_norm_triton,
 )
 from vllm.model_executor.model_loader.dummy_loader import DummyModelLoader
@@ -665,3 +668,36 @@ class TestBuildMMInputNorm:
         mod = self._patch_processor(monkeypatch, {})
         norm = mod.build_mm_input_norm(self._model_config(do_normalize=False))
         assert isinstance(norm, IdentityInputNorm)
+
+    @pytest.mark.parametrize(
+        "mean,std,scale,do_normalize",
+        [
+            (0.5, 0.5, 1 / 255, True),
+            (0.0, 1.0, 0.9, True),
+            (0.0, 1.0, 0.9, False),
+        ],
+        ids=["qwen", "neutral-normalize", "rescale-only"],
+    )
+    def test_qwen_matches_processor_bf16(
+        self, tmp_path, mean, std, scale, do_normalize
+    ):
+        config = Qwen3_5Config(architectures=["Qwen3_5ForConditionalGeneration"])
+        config.save_pretrained(tmp_path)
+        processor = Qwen2VLImageProcessor(
+            processor_class="Qwen3VLProcessor",
+            image_mean=[mean] * 3,
+            image_std=[std] * 3,
+            do_rescale=True,
+            rescale_factor=scale,
+            do_normalize=do_normalize,
+        )
+        processor.save_pretrained(tmp_path)
+        model_config = ModelConfig(model=str(tmp_path), mm_device_do_normalize=True)
+        norm = build_mm_input_norm(model_config).to(_DEVICE)
+
+        pixels = torch.arange(256, dtype=torch.uint8).repeat(3).reshape(1, 3, 16, 16)
+        expected = processor.rescale_and_normalize(
+            pixels, True, scale, do_normalize, (mean,) * 3, (std,) * 3
+        ).reshape(1, -1)
+        actual = norm(pixels.reshape(1, -1).to(_DEVICE), torch.bfloat16).cpu()
+        torch.testing.assert_close(actual, expected.bfloat16(), atol=0, rtol=0)

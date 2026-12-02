@@ -60,13 +60,15 @@ with:
 
 The kernel accepts `uint8`, `float16`, `bfloat16` and `float32` inputs. The `uint8` path is the primary fast path: raw bytes travel to the device unprocessed, and the rescale factor is folded into `weight` — no separate divide-by-255 step. Compute is always done in fp32 inside the kernel.
 
+With normalization enabled, Qwen3-VL and Qwen3.5 use the Hugging Face processor's operation order for image and video pixels. The layer scales the mean and standard deviation by the inverse rescale factor, subtracts the resulting mean from the raw pixel, and divides by the resulting standard deviation in FP32 before casting to the vision dtype. Rescale-only configurations still multiply by the rescale factor.
+
 #### Optimized Data Path
 
     Before: CPU decode → CPU resize → CPU rescale (÷255) → CPU normalize
             → cast to bf16 → PCIe (2 B/elem) → GPU
 
     After:  CPU decode → CPU resize → uint8 pixel_values
-            → PCIe (1 B/elem) → GPU fused affine (fp32 compute) → bf16
+            → PCIe (1 B/elem) → GPU fused normalization (fp32 compute) → bf16
 
 The transfer path **Entrypoint (API server / offline LLM) → Engine Core(scheduler + workers) → Device Memory** stays in `uint8`. On the device,`fused_mm_input_norm_triton` computes in fp32 internally and writes the requested `visual_dtype` (a per-call argument to `forward_*`, commonly `bf16`) directly, without materialising a global fp32 intermediate.
 
