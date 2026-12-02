@@ -343,7 +343,8 @@ def kda_replayssm_verify(
     num_seqs = slot.numel()
     # Smaller V tile increases parallelism on CDNA3/CDNA4 at low concurrency;
     # larger V tile reduces redundant ring/q/k reads at higher concurrency.
-    bv = 32 if num_seqs * num_heads <= 128 else 64
+    work = num_seqs * num_heads
+    bv = 16 if work <= 32 else (32 if work <= 256 else 64)
     nv = head_dim // bv
     dot_precision = "ieee" if current_platform.is_rocm() else "tf32x3"
 
