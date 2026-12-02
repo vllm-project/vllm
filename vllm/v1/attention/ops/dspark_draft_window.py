@@ -3,8 +3,10 @@
 """StreamingLLM page table for the DSpark draft.
 
 The draft attends to a sink plus the last ``window`` tokens. Pages are
-gathered whole, so the sink is one whole KV page, not a handful of tokens: a
-784-token page on an UltraQuant target, so the first 784 tokens stay visible.
+gathered whole, so the sink is one whole KV page, not a handful of tokens. That
+is the draft's KV block, which is derived from the target's page: 784 tokens
+for Qwen3.8-27B beside an UltraQuant target, so its first 784 tokens stay
+visible.
 The target verification backend is separate and still sees the
 full context. RoPE is already stored in K, so the dropped middle is not
 reapplied. The column count is fixed so a CUDA graph can capture the gather.
