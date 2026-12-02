@@ -4,17 +4,23 @@
 
 import contextlib
 import os
+from pathlib import Path
 
 import numpy as np
 import pytest
 import torch
 from PIL import Image
+from transformers import Qwen3VLConfig
 from utils import _extract_step_logprobs, skip_if_not_cuda_alike
 
 from vllm import LLM, SamplingParams
+from vllm.config import ModelConfig, VllmConfig, set_current_vllm_config
 from vllm.inputs import TextPrompt
+from vllm.model_executor.layers.attention import MMEncoderAttention
 from vllm.platforms import current_platform
+from vllm.utils.torch_utils import set_default_torch_dtype
 from vllm.v1.attention.backends.fa_utils import get_flash_attn_version
+from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.attention.ops.vit_attn_wrappers import vit_flash_attn_wrapper
 
 VLM_TEST_MODEL = os.getenv("VLLM_VLM_TEST_MODEL", "Qwen/Qwen3-VL-2B-Instruct")
@@ -140,6 +146,64 @@ def test_vision_fa3_mixed_image_batch_invariance(monkeypatch: pytest.MonkeyPatch
         for seed, size in [(42, 512), (256, 256)]
     ]
     _run_vlm_batch_invariance(inputs, "FLASH_ATTN", enforce_eager=True)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not current_platform.has_device_capability(80),
+    reason="Requires NVIDIA CUDA with BF16 support",
+)
+def test_vision_triton_batch_invariance(tmp_path: Path) -> None:
+    """A packed neighbor must not change the target's Triton attention bits."""
+    Qwen3VLConfig(architectures=["Qwen3VLForConditionalGeneration"]).save_pretrained(
+        tmp_path
+    )
+    config = VllmConfig(
+        model_config=ModelConfig(
+            model=str(tmp_path),
+            dtype="bfloat16",
+            enforce_eager=True,
+            skip_tokenizer_init=True,
+            mm_encoder_attn_backend="TRITON_ATTN",
+        )
+    )
+    heads, head_size, target_len = 16, 64, 1024
+    neighbor_lengths = (256, 1537)
+    max_neighbor_len = max(neighbor_lengths)
+    rng = torch.Generator(device="cuda").manual_seed(1234)
+    qkv = torch.randn(
+        (1, target_len + max_neighbor_len, 3, heads, head_size),
+        dtype=torch.bfloat16,
+        device="cuda",
+        generator=rng,
+    )
+    target, neighbors = qkv.split((target_len, max_neighbor_len), dim=1)
+
+    with set_current_vllm_config(config), set_default_torch_dtype(torch.bfloat16):
+        attn = MMEncoderAttention(heads, head_size)
+        assert attn.attn_backend == AttentionBackendEnum.TRITON_ATTN
+        assert attn.enabled()
+        solo = attn(*target.unbind(dim=2)).view(torch.int16)
+
+        for neighbor_len in neighbor_lengths:
+            neighbor = neighbors[:, :neighbor_len]
+            for start in (0, neighbor_len):
+                sequences = (neighbor, target) if start else (target, neighbor)
+                packed = torch.cat(sequences, dim=1)
+                cu_seqlens = torch.tensor(
+                    [0, sequences[0].size(1), packed.size(1)],
+                    dtype=torch.int32,
+                    device="cuda",
+                )
+                max_seqlen = torch.tensor(
+                    max(target_len, neighbor_len), dtype=torch.int32, device="cpu"
+                )
+                out = attn(
+                    *packed.unbind(dim=2),
+                    cu_seqlens=cu_seqlens,
+                    max_seqlen=max_seqlen,
+                )
+                actual = out[:, start : start + target_len].view(torch.int16)
+                assert torch.equal(actual, solo), f"{neighbor_len=}, {start=}"
 
 
 @skip_if_not_cuda_alike
