@@ -94,7 +94,7 @@ _MIN_DUMMY_SIDE = 224
 def _get_embed_token_id(
     replacement_ids: torch.Tensor, placeholder_id: int | None = None
 ) -> int:
-    """The token an expansion repeats is the one holding the embeddings."""
+    """The token an expansion repeats is the one holding the encoder's embeddings."""
     if placeholder_id is not None and (replacement_ids == placeholder_id).sum() > 1:
         return placeholder_id
     return int(replacement_ids.mode().values)
@@ -103,7 +103,7 @@ def _get_embed_token_id(
 def _count_embed_tokens(
     seqs: list[list[int]], placeholder_id: int | None = None
 ) -> torch.Tensor:
-    """Number of embedding tokens in each item's replacement."""
+    """Number of the encoder's embeddings in each item's replacement."""
     counts = []
     for seq in seqs:
         ids = torch.tensor(seq)
@@ -228,14 +228,16 @@ class MultiModalProcessingInfo(BaseProcessingInfo):
     ) -> list[int]:
         """The tokens of an item's replacement that hold embeddings, the encoder's
         first. A PrefixLM attends bidirectionally within runs of embeddings, so its
-        images and videos take every token the HF processor types as multi-modal."""
+        images and videos take every token the HF processor types as image or video."""
         token_ids = [
             _get_embed_token_id(replacement_ids, self._get_placeholder_id(modality))
         ]
         if modality in ("image", "video") and self.ctx.model_config.is_mm_prefix_lm:
             processor = self.get_hf_processor()
-            types = processor.create_mm_token_type_ids([replacement_ids.tolist()])
-            token_ids += replacement_ids[torch.tensor(types[0]) != 0].unique().tolist()
+            types = processor.create_mm_token_type_ids([replacement_ids.tolist()])[0]
+            vision = [_MODALITY_TO_TOKEN_TYPE_ID[m] for m in ("image", "video")]
+            is_vision = torch.isin(torch.tensor(types), torch.tensor(vision))
+            token_ids += replacement_ids[is_vision].unique().tolist()
         return token_ids
 
     @cached_property
@@ -1648,7 +1650,7 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
         for item, ids in zip(embeddings, embed_ids):
             text = self.model.get_input_embeddings()(ids.clamp(min=0))
             is_encoder = (ids < 0).unsqueeze(-1)
-            spread.append(text.masked_scatter(is_encoder, item.to(text.dtype)))
+            spread.append(text.masked_scatter_(is_encoder, item.to(text.dtype)))
         return spread
 
     def _process_vision_input(
