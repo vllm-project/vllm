@@ -12,15 +12,16 @@
 
 import torch
 
-from vllm.third_party.flash_linear_attention.ops.chunk_delta_h import (
-    chunk_gated_delta_rule_fwd_h,
-)
 from vllm.third_party.flash_linear_attention.ops.cumsum import chunk_local_cumsum
 from vllm.third_party.flash_linear_attention.ops.index import prepare_chunk_indices
 from vllm.third_party.flash_linear_attention.ops.l2norm import l2norm_fwd
 from vllm.third_party.flash_linear_attention.ops.op import exp2, log
 from vllm.third_party.flash_linear_attention.ops.solve_tril import solve_tril
-from vllm.third_party.flash_linear_attention.ops.utils import FLA_CHUNK_SIZE, is_amd
+from vllm.third_party.flash_linear_attention.ops.utils import (
+    FLA_CHUNK_SIZE,
+    is_amd,
+    is_cdna3,
+)
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import RCP_LN2, cdiv, next_power_of_2
 
@@ -28,6 +29,15 @@ from .fused_recurrent import (
     fused_recurrent_gated_delta_rule_fwd_kernel,
     token_stride,
 )
+
+if is_cdna3:
+    from vllm.third_party.flash_linear_attention.ops.cdna3 import (
+        chunk_gated_delta_rule_fwd_h,
+    )
+else:
+    from vllm.third_party.flash_linear_attention.ops.chunk_delta_h import (
+        chunk_gated_delta_rule_fwd_h,
+    )
 
 BT_LIST_AUTOTUNE = [32, 64, 128]
 NUM_WARPS_AUTOTUNE = [2, 4, 8, 16] if is_amd else [4, 8, 16, 32]

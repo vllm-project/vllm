@@ -219,19 +219,15 @@ _MERGE_64_STOCK = [
     for num_warps in [2, 4, 8]
     for num_stages in [2, 3, 4, 5]
 ]
-
-if is_cdna3:
-    _MERGE_64_CONFIGS = [triton.Config({}, num_warps=2, num_stages=5)]
-    _MERGE_64_KEY: list[str] = []
-else:
-    _MERGE_64_CONFIGS = _MERGE_64_STOCK
-    _MERGE_64_KEY = ["H", "BT", "IS_VARLEN"]
+_MERGE_64_CONFIGS = (
+    [triton.Config({}, num_warps=2, num_stages=5)] if is_cdna3 else _MERGE_64_STOCK
+)
 
 
 @triton.heuristics({"IS_VARLEN": lambda args: args["cu_seqlens"] is not None})
 @triton.autotune(
     configs=_MERGE_64_CONFIGS,
-    key=_MERGE_64_KEY,
+    key=["H", "BT", "IS_VARLEN"],
 )
 @triton.jit(do_not_specialize=["T"])
 def merge_16x16_to_64x64_inverse_kernel(

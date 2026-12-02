@@ -81,14 +81,11 @@ from vllm.third_party.flash_linear_attention.ops import (
     fused_recurrent_gated_delta_rule_packed_decode,
     fused_sigmoid_gating_delta_rule_update,
 )
-from vllm.third_party.flash_linear_attention.ops.chunk import (
-    l2norm_fwd,
-    register_gdn_prefill_warmup,
-)
+from vllm.third_party.flash_linear_attention.ops.chunk import l2norm_fwd
 from vllm.third_party.flash_linear_attention.ops.fused_gdn_decode_post_conv_mtp import (
     fused_gdn_decode_post_conv_mtp_triton,
 )
-from vllm.third_party.flash_linear_attention.ops.utils import FLA_CHUNK_SIZE
+from vllm.third_party.flash_linear_attention.ops.utils import FLA_CHUNK_SIZE, is_cdna3
 from vllm.utils.math_utils import cdiv
 from vllm.utils.multi_stream_utils import execute_in_parallel
 from vllm.utils.torch_utils import (
@@ -464,6 +461,11 @@ def fi_chunk_gated_delta_rule(
 
 
 def _register_fla_prefill_warmup(vllm_config: VllmConfig) -> None:
+    # Keeps the CDNA3-only module off other platforms.
+    from vllm.third_party.flash_linear_attention.ops.cdna3 import (
+        register_gdn_prefill_warmup,
+    )
+
     text_config = vllm_config.model_config.hf_text_config
     num_v_heads = getattr(text_config, "linear_num_value_heads", None)
     num_k_heads = getattr(text_config, "linear_num_key_heads", None)
@@ -506,9 +508,12 @@ class ChunkGatedDeltaRule(CustomOp):
         # so the chunked prefill path stays on Triton/FLA.
 
         # FlyDSL runs the Triton/FLA prefill on steps that carry a checkpoint.
-        if active_backend == "triton" or (
-            active_backend == "aiter_flydsl"
-            and vllm_config.cache_config.enable_prefix_caching
+        if is_cdna3 and (
+            active_backend == "triton"
+            or (
+                active_backend == "aiter_flydsl"
+                and vllm_config.cache_config.enable_prefix_caching
+            )
         ):
             _register_fla_prefill_warmup(vllm_config)
 

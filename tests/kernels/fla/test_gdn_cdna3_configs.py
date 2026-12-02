@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The gfx942 GDN prefill configs change only launch parameters, so output
+"""The CDNA3 GDN prefill configs change only launch parameters, so output
 and final state must stay bit-identical to the stock autotune space."""
 
 from __future__ import annotations
@@ -11,6 +11,7 @@ import pytest
 import torch
 
 from vllm.third_party.flash_linear_attention.ops import (
+    cdna3,
     chunk_delta_h,
     chunk_o,
     chunk_scaled_dot_kkt,
@@ -23,27 +24,33 @@ from vllm.triton_utils import triton
 from vllm.utils.platform_utils import num_compute_units
 from vllm.utils.torch_utils import set_random_seed
 
-# kernel label -> (kernel, gfx942 configs, stock configs)
+# kernel label -> (kernel, CDNA3 configs, stock configs)
 KERNELS = {
     "chunk_o": (
         lambda: chunk_o.chunk_fwd_kernel_o,
-        lambda: list(chunk_o._FWD_O_CDNA3),
-        lambda: chunk_o._FWD_O_STOCK,
+        lambda: list(cdna3._FWD_O_CDNA3),
+        lambda: _autotuner(chunk_o.chunk_fwd_kernel_o).configs,
     ),
     "chunk_delta_h": (
         lambda: chunk_delta_h.chunk_gated_delta_rule_fwd_kernel_h_blockdim64,
-        lambda: [chunk_delta_h._FWD_H_CDNA3],
-        lambda: chunk_delta_h._FWD_H_STOCK,
+        lambda: [cdna3._FWD_H_CDNA3],
+        lambda: (
+            _autotuner(
+                chunk_delta_h.chunk_gated_delta_rule_fwd_kernel_h_blockdim64
+            ).configs
+        ),
     ),
     "chunk_scaled_dot_kkt": (
         lambda: chunk_scaled_dot_kkt.chunk_scaled_dot_kkt_fwd_kernel,
-        lambda: list(chunk_scaled_dot_kkt._KKT_CDNA3),
-        lambda: chunk_scaled_dot_kkt._KKT_STOCK,
+        lambda: list(cdna3._KKT_CDNA3),
+        lambda: (
+            _autotuner(chunk_scaled_dot_kkt.chunk_scaled_dot_kkt_fwd_kernel).configs
+        ),
     ),
     "wy_fast": (
         lambda: wy_fast.recompute_w_u_fwd_kernel,
-        lambda: list(wy_fast._WU_CDNA3),
-        lambda: wy_fast._WU_STOCK,
+        lambda: list(cdna3._WU_CDNA3),
+        lambda: _autotuner(wy_fast.recompute_w_u_fwd_kernel).configs,
     ),
     "solve_tril_merge64": (
         lambda: solve_tril.merge_16x16_to_64x64_inverse_kernel,
@@ -51,12 +58,12 @@ KERNELS = {
         lambda: solve_tril._MERGE_64_STOCK,
     ),
 }
-# Kernels that pick their gfx942 config at launch -> (module, picker).
+# The CDNA3 picker for each kernel that chooses its config per launch.
 PICKERS = {
-    "chunk_o": (chunk_o, "_fwd_o_cdna3_config"),
-    "chunk_delta_h": (chunk_delta_h, "_fwd_h_cdna3_config"),
-    "chunk_scaled_dot_kkt": (chunk_scaled_dot_kkt, "_kkt_cdna3_config"),
-    "wy_fast": (wy_fast, "_wu_cdna3_config"),
+    "chunk_o": "_fwd_o_cdna3_config",
+    "chunk_delta_h": "_fwd_h_cdna3_config",
+    "chunk_scaled_dot_kkt": "_kkt_cdna3_config",
+    "wy_fast": "_wu_cdna3_config",
 }
 
 # Ragged and not a multiple of the 64-token chunk, so masked tails run.
@@ -81,15 +88,15 @@ def _autotuner(kernel):
 @contextlib.contextmanager
 def _pinned(name, configs):
     if name in PICKERS:
-        # Picked at launch on gfx942: pin one config, or keep the real choice.
-        module, attr = PICKERS[name]
-        pick = getattr(module, attr)
+        # Picked at launch on CDNA3: pin one config, or keep the real choice.
+        attr = PICKERS[name]
+        pick = getattr(cdna3, attr)
         if len(configs) == 1:
-            setattr(module, attr, lambda *_: configs[0])
+            setattr(cdna3, attr, lambda *_: configs[0])
         try:
             yield
         finally:
-            setattr(module, attr, pick)
+            setattr(cdna3, attr, pick)
         return
     tuner = _autotuner(KERNELS[name][0]())
     saved_configs, saved_cache = tuner.configs, dict(tuner.cache)
@@ -150,7 +157,7 @@ def _stock_pins(names):
 
 
 def _gfx_pin_sets(names, kernel_name):
-    """kernel_name's gfx942 configs one at a time, or for "all" every launch choice."""
+    """kernel_name's CDNA3 configs one at a time, or for "all" every launch choice."""
     if kernel_name == "all":
         return [[(n, KERNELS[n][1]()) for n in names]]
     stock = dict(_stock_pins(names))
@@ -163,13 +170,13 @@ def _gfx_pin_sets(names, kernel_name):
 DTYPES = {"bf16": torch.bfloat16, "fp16": torch.float16}
 
 
-@pytest.mark.skipif(not is_cdna3, reason="gfx942-specific configs")
+@pytest.mark.skipif(not is_cdna3, reason="CDNA3-specific configs")
 @pytest.mark.parametrize("dtype", list(DTYPES))
 @pytest.mark.parametrize("shape", list(SHAPES))
 @pytest.mark.parametrize("kernel_name", [*KERNELS, "all"])
 @torch.inference_mode()
-def test_gfx942_config_matches_stock(kernel_name, shape, dtype):
-    """Each gfx942 config, and every launch-time choice, reproduces stock output."""
+def test_cdna3_config_matches_stock(kernel_name, shape, dtype):
+    """Each CDNA3 config, and every launch-time choice, reproduces stock output."""
     hg, h, dk, dv = SHAPES[shape]
     inputs = _inputs(hg, h, dk, dv, DTYPES[dtype])
     ref_out, ref_state = _run(inputs, _stock_pins(KERNELS))
@@ -207,12 +214,12 @@ def _kda_inputs(h, dtype, device="cuda"):
     )
 
 
-@pytest.mark.skipif(not is_cdna3, reason="gfx942-specific configs")
+@pytest.mark.skipif(not is_cdna3, reason="CDNA3-specific configs")
 @pytest.mark.parametrize("dtype", list(DTYPES))
 @pytest.mark.parametrize("h", [8, 32])
 @pytest.mark.parametrize("kernel_name", [*_KDA_SHARED, "all"])
 @torch.inference_mode()
-def test_gfx942_config_matches_stock_on_kda(kernel_name, h, dtype):
+def test_cdna3_config_matches_stock_on_kda(kernel_name, h, dtype):
     """The two configs shared with KDA reproduce stock output on its path too."""
     from vllm.third_party.flash_linear_attention.ops.kda import chunk_kda
 
@@ -226,30 +233,35 @@ def test_gfx942_config_matches_stock_on_kda(kernel_name, h, dtype):
         assert torch.equal(ref_state, state), f"{tag}: final state changed"
 
 
-TUNED_BV = chunk_delta_h._FWD_H_CDNA3.kwargs["BV"]
+TUNED_BV = cdna3._FWD_H_CDNA3.kwargs["BV"]
 PICK_KEY = ("test",)
-STOCK_BV64 = [c for c in chunk_delta_h._FWD_H_STOCK if c.kwargs["BV"] == 64]
-STOCK_BV32 = [c for c in chunk_delta_h._FWD_H_STOCK if c.kwargs["BV"] == TUNED_BV]
+FWD_H_STOCK = KERNELS["chunk_delta_h"][2]()
+STOCK_BV64 = [c for c in FWD_H_STOCK if c.kwargs["BV"] == 64]
+STOCK_BV32 = [c for c in FWD_H_STOCK if c.kwargs["BV"] == TUNED_BV]
+
+
+def _config_id(c):
+    return f"w{c.num_warps}s{c.num_stages}"
 
 
 @contextlib.contextmanager
 def _fwd_h_pick(cfg):
-    saved = dict(chunk_delta_h._FWD_H_PICK)
-    chunk_delta_h._FWD_H_PICK.clear()
+    saved = dict(cdna3._FWD_H_PICK)
+    cdna3._FWD_H_PICK.clear()
     if cfg is not None:
-        chunk_delta_h._FWD_H_PICK[PICK_KEY] = cfg
+        cdna3._FWD_H_PICK[PICK_KEY] = cfg
     try:
         yield
     finally:
-        chunk_delta_h._FWD_H_PICK.clear()
-        chunk_delta_h._FWD_H_PICK.update(saved)
+        cdna3._FWD_H_PICK.clear()
+        cdna3._FWD_H_PICK.update(saved)
 
 
 def _gate(V, num_seq_heads):
-    return chunk_delta_h._fwd_h_cdna3_config(V, num_seq_heads, 0, PICK_KEY)
+    return cdna3._fwd_h_cdna3_config(V, num_seq_heads, 0, PICK_KEY)
 
 
-@pytest.mark.skipif(not is_cdna3, reason="gfx942-specific configs")
+@pytest.mark.skipif(not is_cdna3, reason="CDNA3-specific configs")
 @pytest.mark.parametrize("V", [32, 64, 96, 128, 192])
 def test_fwd_h_gate_defers_before_the_key_is_tuned(V):
     """With no cached pick the gate returns None, so the stock autotuner runs."""
@@ -259,21 +271,21 @@ def test_fwd_h_gate_defers_before_the_key_is_tuned(V):
             assert _gate(V, num_seq_heads) is None
 
 
-@pytest.mark.skipif(not is_cdna3, reason="gfx942-specific configs")
+@pytest.mark.skipif(not is_cdna3, reason="CDNA3-specific configs")
 @pytest.mark.parametrize("V", [32, 64, 96, 128, 192])
-@pytest.mark.parametrize("stock", STOCK_BV32, ids=lambda c: f"w{c.num_warps}")
+@pytest.mark.parametrize("stock", STOCK_BV32, ids=_config_id)
 def test_fwd_h_gate_keeps_tuned_config_for_a_bv32_pick(V, stock):
     """A stock BV=32 pick takes the tuned config at every grid size."""
     cu = num_compute_units(0)
     with _fwd_h_pick(stock):
         for num_seq_heads in (1, 8, cu - 1, cu, cu + 1, 4 * cu):
             cfg = _gate(V, num_seq_heads)
-            assert cfg is chunk_delta_h._FWD_H_CDNA3, (V, num_seq_heads, cfg)
+            assert cfg is cdna3._FWD_H_CDNA3, (V, num_seq_heads, cfg)
 
 
-@pytest.mark.skipif(not is_cdna3, reason="gfx942-specific configs")
+@pytest.mark.skipif(not is_cdna3, reason="CDNA3-specific configs")
 @pytest.mark.parametrize("V", [32, 64, 96, 128, 192])
-@pytest.mark.parametrize("stock", STOCK_BV64, ids=lambda c: f"w{c.num_warps}")
+@pytest.mark.parametrize("stock", STOCK_BV64, ids=_config_id)
 def test_fwd_h_gate_falls_back_to_stock_above_the_cu_count(V, stock):
     """A stock BV=64 pick is kept once the tuned BV=32 grid exceeds the CUs."""
     cu = num_compute_units(0)
@@ -284,7 +296,7 @@ def test_fwd_h_gate_falls_back_to_stock_above_the_cu_count(V, stock):
         for num_seq_heads in sorted(n for n in probes if n >= 1):
             cfg = _gate(V, num_seq_heads)
             fits = per_seq_head * num_seq_heads <= cu
-            assert cfg is (chunk_delta_h._FWD_H_CDNA3 if fits else stock), (
+            assert cfg is (cdna3._FWD_H_CDNA3 if fits else stock), (
                 V,
                 num_seq_heads,
                 cu,
@@ -292,7 +304,7 @@ def test_fwd_h_gate_falls_back_to_stock_above_the_cu_count(V, stock):
             )
 
 
-@pytest.mark.skipif(not is_cdna3, reason="gfx942-specific configs")
+@pytest.mark.skipif(not is_cdna3, reason="CDNA3-specific configs")
 @pytest.mark.parametrize("V", [33, 65, 97, 129])
 def test_fwd_h_gate_counts_a_partial_tile_as_a_program(V):
     """V not divisible by BV rounds the grid up, so the switch happens earlier."""
@@ -302,5 +314,5 @@ def test_fwd_h_gate_counts_a_partial_tile_as_a_program(V):
     stock = STOCK_BV64[0]
     with _fwd_h_pick(stock):
         fits = cu // per_seq_head
-        assert _gate(V, fits) is chunk_delta_h._FWD_H_CDNA3
+        assert _gate(V, fits) is cdna3._FWD_H_CDNA3
         assert _gate(V, fits + 1) is stock
