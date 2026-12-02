@@ -92,26 +92,6 @@ def _decode_lazy_block_hash(
     return group_id, block_hash, codec.key(block_hash, group_id)
 
 
-def _free_to_cached_front(pool: BlockPool, block_ids: Sequence[int]) -> None:
-    """Free blocks so they are the first cached blocks the pool evicts.
-
-    Core keeps uncached blocks at the front of the free queue, to be reused
-    first. `evict_first` alone would put these blocks ahead of them and drop a
-    prefix-cache hit while empty blocks are still free.
-    """
-    queue = pool.free_block_queue
-    uncached = 0
-    for block in queue.iter_blocks_after(None):
-        if block.block_hash is not None:
-            break
-        uncached += 1
-    front = queue.popleft_n(uncached)
-    pool.free_blocks(
-        (pool.blocks[block_id] for block_id in block_ids), evict_first=True
-    )
-    queue.prepend_n(front)
-
-
 @dataclass(slots=True)
 class _StoreEvent:
     plan_groups: tuple[Sequence[BlockTransferPlan], ...]
@@ -1042,7 +1022,7 @@ class UMBPStoreConnectorScheduler:
             seen_keys.add(key)
             candidates.append((block, key, group_id, block_hash))
 
-        for covered, block in enumerate(pool.free_block_queue.iter_blocks_after(None)):
+        for covered, block in enumerate(pool.iter_free_blocks()):
             if covered >= self._lazy_target_blocks:
                 break
             if block.is_null or block.block_hash is None:
@@ -1109,7 +1089,7 @@ class UMBPStoreConnectorScheduler:
             "UMBP lazy scan target=%d free=%d unhashed=%d walked=%d "
             "keys_by_group=%s candidates=%d",
             self._lazy_target_blocks,
-            getattr(pool.free_block_queue, "num_free_blocks", -1),
+            pool.get_num_free_blocks(),
             unhashed,
             len(walked),
             tuple(sorted(visited_by_group.items())),
@@ -1849,9 +1829,11 @@ class UMBPStoreConnectorScheduler:
                     for block_id in event.lazy_block_ids
                     if block_id not in window
                 )
-                if event.lazy_window_block_ids:
-                    # These were picked because they were next to be evicted.
-                    _free_to_cached_front(pool, event.lazy_window_block_ids)
+                # These were picked because they were next to be evicted: they
+                # stay the first cached blocks evicted, behind the empty ones.
+                blocks = [pool.blocks[b] for b in event.lazy_window_block_ids]
+                pool.free_blocks(blocks)
+                pool.deprioritize_blocks(blocks)
             if self.enable_kv_cache_events:
                 self._queue_event_objects(event)
         self._reconcile_kv_events()

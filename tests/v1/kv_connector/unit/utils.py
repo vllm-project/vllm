@@ -131,9 +131,7 @@ def assert_scheduler_empty(scheduler: Scheduler):
         )
         == 0
     )
-    num_free_blocks = (
-        scheduler.kv_cache_manager.block_pool.free_block_queue.num_free_blocks
-    )
+    num_free_blocks = scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
     assert num_free_blocks == (scheduler.kv_cache_manager.block_pool.num_gpu_blocks - 1)
 
     # NOTE(rob): just the ref count on blocks will be 0. The hash
