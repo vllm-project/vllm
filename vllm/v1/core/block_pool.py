@@ -171,6 +171,8 @@ class BlockPool:
         # Callbacks for blocks released with ``unpin_blocks`` whose contents
         # are still being read until the pool reuses them.
         self._reuse_watchers: dict[int, Callable[[KVCacheBlock], None]] = {}
+        # Block id -> number of protections of that cached block (`protect`).
+        self._protected: dict[int, int] = {}
 
     def get_cached_block(
         self, block_hash: BlockHash, kv_cache_group_ids: list[int]
@@ -621,6 +623,8 @@ class BlockPool:
             ):
                 removed_hashes.append(block_hash)
         block.reset_hash()
+        if self._protected:
+            self._protected.pop(block.block_id, None)
         return removed_hashes
 
     def _emit_block_removed_events(
@@ -694,6 +698,8 @@ class BlockPool:
             raise ValueError(f"Cannot get {num_blocks} free blocks from the pool")
 
         ret: list[KVCacheBlock] = self.free_block_queue.popleft_n(num_blocks)
+        if self._protected:
+            ret = self._skip_protected(ret)
 
         if self._reuse_watchers:
             self._notify_reuse(ret)
@@ -761,6 +767,45 @@ class BlockPool:
                 self.free_block_queue.remove(block)
                 moved.append(block)
         self.free_block_queue.insert_before_cached(moved)
+
+    def protect(self, block: KVCacheBlock) -> None:
+        """Keep a cached block from LRU eviction until a matching `unprotect`
+        or until the block leaves the prefix cache.
+
+        A protected block that is free stays in the free queue and counts as
+        free, but `get_new_blocks` reuses it only when no other block is free.
+        """
+        if block.block_hash is not None:
+            count = self._protected.get(block.block_id, 0)
+            self._protected[block.block_id] = count + 1
+
+    def unprotect(self, block: KVCacheBlock) -> None:
+        """Drop one protection of `block`; once none is left, a free block
+        becomes the most recently used one."""
+        count = self._protected.pop(block.block_id, 0)
+        if count > 1:
+            self._protected[block.block_id] = count - 1
+        elif count == 1 and block.prev_free_block is not None:
+            self.free_block_queue.remove(block)
+            self.free_block_queue.append(block)
+
+    def _skip_protected(self, blocks: list[KVCacheBlock]) -> list[KVCacheBlock]:
+        """Give protected blocks popped for reuse a second chance: put them back
+        at the tail of the free queue and take the next free blocks instead.
+        When only protected blocks are left, the oldest of them are reused."""
+        protected, queue = self._protected, self.free_block_queue
+        num_blocks = len(blocks)
+        kept: list[KVCacheBlock] = []
+        skipped: list[KVCacheBlock] = []
+        while blocks:
+            for block in blocks:
+                (skipped if block.block_id in protected else kept).append(block)
+            num_missing = min(num_blocks - len(kept), queue.num_free_blocks)
+            blocks = queue.popleft_n(num_missing)
+        num_short = num_blocks - len(kept)
+        kept += skipped[:num_short]
+        queue.append_n(skipped[num_short:])
+        return kept
 
     def _maybe_evict_cached_block(self, block: KVCacheBlock) -> bool:
         """If a block is cached in `cached_block_hash_to_block`, we reset its hash
@@ -895,6 +940,7 @@ class BlockPool:
         # new map created after the startup gc.freeze() would not be frozen.
         self.cached_block_hash_to_block.clear()
         self.cached_block_hashes_by_block.clear()
+        self._protected.clear()
         if self._reuse_watchers:
             self._notify_reuse(
                 [self.blocks[block_id] for block_id in list(self._reuse_watchers)]

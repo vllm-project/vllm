@@ -249,6 +249,11 @@ class SingleTypeKVCacheManager(ABC):
         # ``CacheConfig.enable_mamba_shared_prefix_checkpoint``, narrowed and set
         # by ``KVCacheManager``; only a prefix-caching Mamba group ever gets it.
         self.shared_prefix_checkpoint = False
+        # `CacheConfig.enable_mamba_resume_state_protection`, set by
+        # `KVCacheManager`. Per request, the hit block it released while running
+        # and that block's hash when protected (`_protect_resume_block`).
+        self.protect_resume_state = False
+        self._resume_blocks: dict[str, tuple[KVCacheBlock, BlockHashWithGroupId]] = {}
         # Partial-hit copy-on-write bookkeeping. Populated only by fine-grained
         # managers (full attention, mamba); harmlessly empty elsewhere.
         self._partial_hit_reqs: dict[str, tuple[int, KVCacheBlock]] = {}
@@ -606,6 +611,16 @@ class SingleTypeKVCacheManager(ABC):
         req_blocks[block_idx] = cow_block
         self._pending_cow_copies.append((source_block, cow_block))
         cow_block.ref_cnt += 1
+        self._protect_resume_block(request_id, source_block)
+
+    def _protect_resume_block(self, request_id: str, block: KVCacheBlock) -> None:
+        """Protect a prefix-hit block that the request releases while it runs
+        (the source of a copy-on-write, or a resumed Mamba state) until the
+        request is freed. A next turn that diverges before this request's own
+        cached prompt tail can then still resume where this request did."""
+        if self.protect_resume_state and block.block_hash is not None:
+            self.block_pool.protect(block)
+            self._resume_blocks[request_id] = (block, block.block_hash)
 
     def cache_blocks(
         self,
@@ -727,6 +742,10 @@ class SingleTypeKVCacheManager(ABC):
         req_blocks = self.req_to_blocks.pop(request_id, [])
         self.num_cached_block.pop(request_id, None)
         self._partial_hit_reqs.pop(request_id, None)
+        resume = self._resume_blocks.pop(request_id, None)
+        # Skipped if the pool has reused the block (and dropped it) since.
+        if resume is not None and resume[0].block_hash == resume[1]:
+            self.block_pool.unprotect(resume[0])
         return trim_null_head(req_blocks)
 
     def free(self, request_id: str) -> None:
@@ -1989,6 +2008,13 @@ class MambaManager(SingleTypeKVCacheManager):
             self._req_hit[request_id] = get_block_hash(
                 new_computed_blocks[-1].block_hash
             )
+            if (
+                num_local_computed_tokens % self.block_size == 0
+                and num_external_computed_tokens == 0
+            ):
+                # Freed once the request runs past it; a hit inside a block is
+                # protected as its copy-on-write source instead.
+                self._protect_resume_block(request_id, new_computed_blocks[-1])
 
     @classmethod
     def find_longest_cache_hit(

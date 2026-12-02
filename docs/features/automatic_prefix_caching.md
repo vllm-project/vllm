@@ -39,6 +39,10 @@ With prefix caching enabled, vLLM automatically deprioritizes superseded Mamba c
 - **One-turn fallback protection**: when a finished request advances a conversation's cached Mamba tip, the immediate predecessor (`t-1`) stays in normal LRU to shield against small tail rollbacks (such as tool retries), while states two or more turns behind (`t-2` and older) are deprioritized.
 - **Shared-prefix protection**: shared-prefix junctions and multi-branch fork points keep normal LRU priority.
 
+### Running-turn resume state protection
+
+While a turn runs, the state it resumed from (the `t-1` fallback above) is already back in the LRU, together with the attention block holding the same position when the hit ended inside a block. A long turn under memory pressure can lose both, and a next turn that rolls back its tail (for example a client that re-renders the end of the previous prompt) then recomputes from an earlier boundary, often from the start. `--enable-mamba-resume-state-protection` keeps these blocks until the running request finishes. They still count as free and are reused only when no other block is free, so free-block accounting and admission work as before; a protection also ends when its block leaves the prefix cache. It is off by default and takes effect only with prefix caching enabled.
+
 ### FlashInfer ReplaySSM
 
 FlashInfer ReplaySSM caches recent inputs to reduce full-state writes during Mamba2 decoding. It is disabled by default. Both Model Runners V1 and V2 support prefix caching with ReplaySSM, including MTP speculative decoding.

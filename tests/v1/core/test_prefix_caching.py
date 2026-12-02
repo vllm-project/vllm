@@ -7481,3 +7481,141 @@ def test_mamba_deprioritize_preserves_shared_fork_fallback():
     pool.get_new_blocks(num_uncached + 1)
     assert pool.get_cached_block(branch_b.block_hashes[4], [1]) is None
     assert pool.get_cached_block(root_a.block_hashes[1], [1]) is not None
+
+
+def _prefill(manager: KVCacheManager, request: Request, chunk_ends: list[int]) -> int:
+    """Prefill in `chunk_ends`, releasing the copy-on-write endpoints after
+    each step as the scheduler does once the copies have run."""
+    blocks, hit, junction = manager.get_computed_blocks(request)
+    request.shared_prefix_boundary = junction
+    num_computed, prefix_hit = hit, (hit, blocks)
+    for end in chunk_ends:
+        manager.new_step_starts()
+        assert manager.allocate_slots(request, end - num_computed, *prefix_hit)
+        prefix_hit = ()
+        request.num_computed_tokens = num_computed = end
+        _, retained = manager.take_kv_cache_block_copies()
+        manager.block_pool.free_blocks(retained)
+    return hit
+
+
+def _finish(manager: KVCacheManager, request: Request) -> None:
+    request.status = RequestStatus.FINISHED_STOPPED
+    manager.free(request)
+
+
+@pytest.mark.parametrize("protect", [False, True])
+@pytest.mark.parametrize(
+    "turn0_chunks,turn1_chunks,resume,diverge,num_protected",
+    [
+        # Turn 1 resumes inside a block: it copies the cached attention block
+        # and Mamba state there and releases both sources.
+        ([16, 24, 26], [32, 36], 24, 29, 2),
+        # Turn 1 resumes at a block end: it keeps the attention blocks but
+        # releases the Mamba state once it runs past it.
+        ([16, 32, 33], [48, 52, 53], 32, 40, 1),
+    ],
+    ids=["mid_block", "block_end"],
+)
+def test_mamba_resume_state_protection(
+    protect, turn0_chunks, turn1_chunks, resume, diverge, num_protected
+):
+    """A next turn that diverges from turn 1's prompt before turn 1's cached
+    prompt tail (a re-rendered tail) can only resume where turn 1 resumed.
+    Memory pressure while turn 1 runs recycles those blocks unless they are
+    protected, and the next turn then falls back below them."""
+    manager = make_kv_cache_manager(
+        _make_hybrid_kv_cache_config(16, 64, ["full", "mamba"]),
+        max_model_len=8192,
+        enable_caching=True,
+        hash_block_size=4,
+        retention_interval=0,
+        enable_mamba_resume_state_protection=protect,
+    )
+    pool = manager.block_pool
+    prompt0 = [1] * turn0_chunks[-1]
+    turn0 = make_request("t0", prompt0, 4, sha256)
+    assert _prefill(manager, turn0, turn0_chunks) == 0
+    _finish(manager, turn0)
+    prompt1 = prompt0 + [2] * (turn1_chunks[-1] - len(prompt0))
+    turn1 = make_request("t1", prompt1, 4, sha256)
+    assert _prefill(manager, turn1, turn1_chunks) == resume
+
+    # While turn 1 runs, other requests finish and allocations then take every
+    # free block but as many as turn 1 protects.
+    other = make_request("o", [3] * 36, 4, sha256)
+    _prefill(manager, other, [16, 32, 36])
+    _finish(manager, other)
+    pool.free_blocks(pool.get_new_blocks(pool.get_num_free_blocks() - num_protected))
+    _finish(manager, turn1)
+
+    turn2 = make_request("t2", prompt1[:diverge] + [4] * 8, 4, sha256)
+    _, hit, _ = manager.get_computed_blocks(turn2)
+    if protect:
+        assert hit == resume
+    else:
+        assert hit < resume
+
+
+def test_protected_block_is_reused_last():
+    """A protected free block is skipped by allocation while any protection is
+    left, yet still handed out when no other block is free."""
+    manager = make_kv_cache_manager(
+        make_kv_cache_config(16, 8),
+        max_model_len=8192,
+        enable_caching=True,
+        hash_block_size=16,
+    )
+    pool = manager.block_pool
+    request = make_request("0", list(range(33)), 16, sha256)
+    blocks, hit, _ = manager.get_computed_blocks(request)
+    assert manager.allocate_slots(request, 33, hit, blocks)
+    manager.free(request)
+    # The tail block is freed first, so it is reused before the first one.
+    block = pool.get_cached_block(request.block_hashes[1], [0])[0]
+    num_free = pool.get_num_free_blocks()
+    pool.protect(block)
+    pool.protect(block)
+    pool.unprotect(block)
+    assert pool.get_num_free_blocks() == num_free
+
+    others = pool.get_new_blocks(num_free - 1)
+    assert block.block_id not in {b.block_id for b in others}
+    assert block.block_hash is not None
+    assert pool.get_new_blocks(1)[0] is block
+
+
+def test_resume_state_protection_needs_mamba_layers():
+    """In a model without Mamba layers the option protects nothing."""
+    manager = make_kv_cache_manager(
+        make_kv_cache_config(16, 8),
+        max_model_len=8192,
+        enable_caching=True,
+        hash_block_size=16,
+        enable_mamba_resume_state_protection=True,
+    )
+    managers = manager.coordinator.single_type_managers
+    assert not any(m.protect_resume_state for m in managers)
+
+
+def test_protected_block_evicted_from_cache():
+    """A protection ends once its block leaves the prefix cache, here through a
+    KV connector's eviction, so the block is reused in normal LRU order."""
+    manager = make_kv_cache_manager(
+        make_kv_cache_config(16, 8),
+        max_model_len=8192,
+        enable_caching=True,
+        hash_block_size=16,
+    )
+    pool = manager.block_pool
+    request = make_request("0", list(range(33)), 16, sha256)
+    blocks, hit, _ = manager.get_computed_blocks(request)
+    assert manager.allocate_slots(request, 33, hit, blocks)
+    manager.free(request)
+    block = pool.get_cached_block(request.block_hashes[1], [0])[0]
+    num_free = pool.get_num_free_blocks()
+    pool.protect(block)
+    pool.evict_blocks({block.block_id})
+
+    others = pool.get_new_blocks(num_free - 1)
+    assert block.block_id in {b.block_id for b in others}

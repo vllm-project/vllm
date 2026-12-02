@@ -818,6 +818,9 @@ class EngineArgs:
     enable_mamba_shared_prefix_checkpoint: bool = (
         CacheConfig.enable_mamba_shared_prefix_checkpoint
     )
+    enable_mamba_resume_state_protection: bool = (
+        CacheConfig.enable_mamba_resume_state_protection
+    )
     replayssm_buffer_len: int = CacheConfig.replayssm_buffer_len
     use_replayssm: bool = CacheConfig.use_replayssm
 
@@ -1453,6 +1456,10 @@ class EngineArgs:
         cache_group.add_argument(
             "--enable-mamba-shared-prefix-checkpoint",
             **cache_kwargs["enable_mamba_shared_prefix_checkpoint"],
+        )
+        cache_group.add_argument(
+            "--enable-mamba-resume-state-protection",
+            **cache_kwargs["enable_mamba_resume_state_protection"],
         )
         cache_group.add_argument(
             "--replayssm-buffer-len", **cache_kwargs["replayssm_buffer_len"]
@@ -2361,6 +2368,9 @@ class EngineArgs:
             prefix_match_unit=self.prefix_match_unit,
             enable_mamba_shared_prefix_checkpoint=(
                 self.enable_mamba_shared_prefix_checkpoint
+            ),
+            enable_mamba_resume_state_protection=(
+                self.enable_mamba_resume_state_protection
             ),
             replayssm_buffer_len=self.replayssm_buffer_len,
             use_replayssm=self.use_replayssm,
