@@ -134,9 +134,11 @@ class CPUOffloadingSpec(OffloadingSpec):
         # Pre-fault and pin the region in the background; the engine serves
         # without offloading until every worker is ready.
         self.async_init = bool(self.extra_config.get("async_init", False))
-        if self.async_init and not current_platform.is_cuda():
+        if self.async_init and not (
+            current_platform.is_cuda() or current_platform.is_xpu()
+        ):
             # Pinning would race graph capture without a capture-mode guard.
-            logger.warning("async_init needs CUDA; setting the CPU tier up now")
+            logger.warning("async_init needs CUDA or XPU; setting the CPU tier up now")
             self.async_init = False
         # Pause between background pin calls, as a multiple of each call's time.
         self.async_init_pin_pace = float(
@@ -163,7 +165,7 @@ class CPUOffloadingSpec(OffloadingSpec):
             if self.replicated_layout:
                 region_copies = world_size // config.parallel.local_world_size
             region_budget = int(cpu_bytes_to_use) // region_copies
-            num_copies = 1 if self.replicated_layout else world_size
+            num_copies = self._num_kv_copies()
             kv_bytes_per_block = config.worker_kv_bytes_per_block * num_copies
             kv_bytes_per_chunk = kv_bytes_per_block * self.blocks_per_chunk
 
@@ -243,6 +245,9 @@ class CPUOffloadingSpec(OffloadingSpec):
                 info=self.cpu_info,
             )
         return self._manager
+
+    def _num_kv_copies(self) -> int:
+        return 1 if self.replicated_layout else self.config.parallel.world_size
 
     def _uses_shared_region(self) -> bool:
         """Whether the worker CPU buffer is the shared mmap region (vs a private

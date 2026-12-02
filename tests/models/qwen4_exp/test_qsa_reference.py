@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import dataclasses
 import itertools
 import math
 from types import SimpleNamespace
@@ -8,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from vllm.config import SpeculativeConfig, VllmConfig
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.models.qwen4_exp.common import qsa_indexer as qsa_common
 from vllm.models.qwen4_exp.common.qsa_indexer import (
@@ -24,7 +26,11 @@ from vllm.models.qwen4_exp.nvidia.ops import qsa_indexer as qsa_indexer_ops
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils.math_utils import cdiv
-from vllm.v1.kv_cache_interface import AttentionSpec
+from vllm.v1.attention.backend import CommonAttentionMetadata
+from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    MLAAttentionSpec,
+)
 from vllm.v1.worker.utils import clear_layer_kv_caches
 
 from ...utils import create_new_process_for_each_test
@@ -108,6 +114,41 @@ def test_qsa_hisparse_starts_with_automatic_cache_layout(
             ),
         )
         assert len(result.outputs[0].token_ids) == 2
+
+
+@requires_qsa_kernels
+def test_qsa_speculative_ring_divides_hybrid_block(tmp_path, vllm_runner):
+    """Hybrid block sizing must preserve the 32-row ring for 16 draft tokens."""
+    from transformers import Qwen4ExpTextConfig
+
+    Qwen4ExpTextConfig(
+        **_TINY_QSA_TEXT_CONFIG,
+        architectures=["Qwen4ExpForCausalLM"],
+        vocab_size=128,
+        num_hidden_layers=2,
+        full_attention_interval=2,
+        moe_intermediate_size=64,
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        output_gate_type="sigmoid",
+        hc_lowrank=28,
+    ).save_pretrained(tmp_path)
+    with vllm_runner(
+        str(tmp_path),
+        skip_tokenizer_init=True,
+        load_format="dummy",
+        block_size=48,
+        speculative_config={"method": "ngram", "num_speculative_tokens": 16},
+        enable_prefix_caching=False,
+        additional_config={"gdn_prefill_backend": "triton"},
+        enforce_eager=True,
+        max_model_len=128,
+        max_num_seqs=2,
+        kv_cache_memory_bytes=128 * 1024**2,
+    ) as runner:
+        cache_config = runner.llm.llm_engine.vllm_config.cache_config
+        effective_size = cache_config.effective_attention_block_size
+        assert effective_size is not None and effective_size % 32 == 0
 
 
 @requires_qsa_kernels
@@ -585,16 +626,18 @@ def test_clearing_qsa_key_cache_releases_its_storage() -> None:
 
 @pytest.mark.parametrize(
     ("compress_ratio", "num_spec", "expected"),
-    [(4, 0, 4), (4, 1, 8), (4, 3, 8), (4, 4, 8), (4, 5, 12), (2, 3, 6)],
+    [(4, 0, 4), (4, 1, 8), (4, 3, 8), (4, 4, 8), (4, 5, 16), (2, 3, 8), (3, 2, 8)],
 )
 def test_qsa_ring_capacity_covers_one_speculative_step(
-    compress_ratio: int, num_spec: int, expected: int
+    compress_ratio: int, num_spec: int, expected: int, default_vllm_config: VllmConfig
 ) -> None:
-    """Capacity spans the open group plus one speculative step, in whole groups."""
-    layer_config = _qsa_key_cache(
-        block_size=48, compress_ratio=compress_ratio
-    ).get_kv_cache_config(SimpleNamespace(num_speculative_tokens=num_spec))
-    assert layer_config.spec.block_size == expected
+    """The power-of-two ring covers the open group and every speculative row."""
+    if num_spec:
+        default_vllm_config.speculative_config = SpeculativeConfig(
+            method="ngram", num_speculative_tokens=num_spec
+        )
+    raw = _qsa_key_cache(block_size=48, compress_ratio=compress_ratio)
+    assert raw.get_kv_cache_config(default_vllm_config).spec.block_size == expected
 
 
 def test_qsa_kv_cache_dtype_honors_skip_layers() -> None:
@@ -647,6 +690,96 @@ def test_qsa_compressed_metadata_keeps_dummy_slots_inert() -> None:
     assert metadata.slot_mapping.tolist() == [-1] * 8
     assert metadata.visible_blocks.tolist() == [1, 1, 1, 2, 2, 2, 2, 3]
     assert metadata.k_work_metadata.tolist() == [[0, 0], [2, 0], [2, 1], [-1, -1]]
+
+
+@requires_qsa_kernels
+@pytest.mark.parametrize("kind", ["circular", "compressed", "uncompressed"])
+def test_qsa_draft_decode_update_cuda_graph(kind: str) -> None:
+    """Captured update_draft_decode_metadata() matches build() on new live inputs."""
+    num_reqs = 8
+    device = torch.device("cuda")
+    spec = (
+        AttentionSpec(
+            block_size=8,
+            num_kv_heads=1,
+            head_size=128,
+            head_size_v=0,
+            dtype=torch.bfloat16,
+        )
+        if kind == "circular"
+        else MLAAttentionSpec(
+            block_size=64,
+            num_kv_heads=1,
+            head_size=128,
+            dtype=torch.bfloat16,
+            tokens_per_state=4 if kind == "compressed" else 1,
+        )
+    )
+    cfg = SimpleNamespace(
+        speculative_config=None,
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=64, max_num_seqs=16),
+    )
+
+    def new_builder() -> QSAIndexerMetadataBuilder:
+        return QSAIndexerMetadataBuilder(spec, ["indexer"], cfg, device)  # type: ignore[arg-type]
+
+    assert QSAIndexerMetadataBuilder.supports_draft_decode_metadata_update
+    builder = new_builder()
+
+    qsl = torch.arange(num_reqs + 1, dtype=torch.int32, device=device)
+    seq_lens = torch.empty(num_reqs, dtype=torch.int32, device=device)
+    slots = torch.empty(num_reqs, dtype=torch.int64, device=device)
+    block_table = torch.empty(num_reqs, 16, dtype=torch.int32, device=device)
+
+    def make_common(live: int, base: int, unmap_req0: bool) -> CommonAttentionMetadata:
+        """`live` real requests padded to `num_reqs`, written into the same buffers."""
+        qsl_cpu = torch.arange(num_reqs + 1, dtype=torch.int32).clamp_max(live)
+        qsl.copy_(qsl_cpu)
+        pad = [0] * (num_reqs - live)
+        seq_lens.copy_(torch.tensor([base + 37 * i for i in range(live)] + pad))
+        live_slots = [1000 + 3 * i for i in range(live)]
+        if unmap_req0:
+            live_slots[0] = -1
+        slots.copy_(torch.tensor(live_slots + [-1] * (num_reqs - live)))
+        block_table.copy_(torch.randint(1, 1 << 12, block_table.shape))
+        return CommonAttentionMetadata(
+            query_start_loc=qsl,
+            query_start_loc_cpu=qsl_cpu,
+            seq_lens=seq_lens,
+            num_reqs=num_reqs,
+            num_actual_tokens=num_reqs,
+            max_query_len=1,
+            max_seq_len=1024,  # The decode-only update leaves it unchanged.
+            block_table_tensor=block_table,
+            slot_mapping=slots,
+        )
+
+    metadata = builder.build(0, make_common(num_reqs, 128, False))
+    builder.update_draft_decode_metadata(metadata)  # Compile before capture.
+    torch.accelerator.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        builder.update_draft_decode_metadata(metadata)
+
+    fields = [f.name for f in dataclasses.fields(metadata)]
+    # Outputs the replay must rewrite; uncompressed slot_mapping aliases the input.
+    outputs = ["token_to_req", "logical_positions", "visible_blocks", "k_work_metadata"]
+    if kind != "uncompressed":
+        outputs.append("slot_mapping")
+    for live, base, unmap_req0 in ((5, 200, True), (5, 204, False), (8, 208, False)):
+        common = make_common(live, base, unmap_req0)
+        for name in outputs:
+            getattr(metadata, name).fill_(1 << 20)
+        graph.replay()
+        torch.accelerator.synchronize()
+        expected = new_builder().build(0, common)
+        for name in fields:
+            actual, want = getattr(metadata, name), getattr(expected, name)
+            if isinstance(want, torch.Tensor):
+                assert torch.equal(actual, want), name
+            else:
+                assert actual == want, name
 
 
 @requires_qsa_kernels
