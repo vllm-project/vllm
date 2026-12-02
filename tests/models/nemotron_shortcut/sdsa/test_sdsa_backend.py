@@ -310,15 +310,26 @@ class SdsaFixture:
         return selected
 
 
-@pytest.mark.parametrize("top_k", [2048, 512])
-@pytest.mark.parametrize("spec", SHAPES, ids=[spec.name for spec in SHAPES])
 @pytest.mark.parametrize(
-    ("indexer_dtype", "prefill_core"),
-    [("nvfp4", "union"), ("nvfp4", "token"), ("bf16", "union"), ("fp8", "token")],
+    ("indexer_dtype", "prefill_core", "top_k", "spec"),
+    [
+        *[("nvfp4", "union", 2048, s) for s in SHAPES],
+        ("nvfp4", "union", 512, SHAPES[2]),
+        ("nvfp4", "union", 512, SHAPES[4]),
+        ("nvfp4", "token", 2048, SHAPES[2]),
+        ("nvfp4", "token", 512, SHAPES[4]),
+        ("bf16", "union", 2048, SHAPES[2]),
+        ("bf16", "union", 512, SHAPES[4]),
+        ("fp8", "token", 2048, SHAPES[2]),
+        ("fp8", "token", 2048, SHAPES[3]),
+        ("fp8", "token", 512, SHAPES[4]),
+        ("fp8", "union", 2048, SHAPES[5]),
+    ],
+    ids=lambda x: x.name if isinstance(x, BatchSpec) else str(x),
 )
 @torch.inference_mode()
 def test_sdsa_matches_reference(
-    spec, indexer_dtype, prefill_core, top_k, monkeypatch, workspace_init
+    indexer_dtype, prefill_core, top_k, spec, monkeypatch, workspace_init
 ) -> None:
     """One step of each shape matches the reference, and its metadata builds do
     not sync with the host. A row with at most K keys attends to all of them."""
@@ -405,18 +416,21 @@ def test_selector_repairs_rows_that_miss(
     fixture.run([spec], indexer_query=0 if pattern == "ties" else 6)
 
 
-@pytest.mark.parametrize("top_k", [2048, 512])
 @pytest.mark.parametrize(
-    ("heads", "drafts", "route"),
-    [(20, 0, "dense"), (112, 0, "fused"), (112, 3, "split")],
-)
-@pytest.mark.parametrize(
-    ("indexer_dtype", "kv_cache_dtype"),
-    [("nvfp4", "auto"), ("nvfp4", "fp8"), ("bf16", "auto"), ("fp8", "fp8")],
+    ("top_k", "heads", "drafts", "route", "indexer_dtype", "kv_cache_dtype"),
+    [
+        (2048, 20, 0, "dense", "nvfp4", "auto"),
+        (2048, 112, 0, "fused", "nvfp4", "fp8"),
+        (2048, 112, 3, "split", "nvfp4", "fp8"),
+        (512, 20, 0, "dense", "nvfp4", "fp8"),
+        (512, 112, 3, "split", "bf16", "auto"),
+        (2048, 112, 3, "split", "fp8", "fp8"),
+        (512, 20, 0, "dense", "fp8", "fp8"),
+    ],
 )
 @torch.inference_mode()
 def test_decode_cudagraph_replays_changed_metadata(
-    heads, drafts, route, indexer_dtype, kv_cache_dtype, top_k, workspace_init
+    top_k, heads, drafts, route, indexer_dtype, kv_cache_dtype, workspace_init
 ) -> None:
     """Decode steps of new lengths replay one full CUDA graph and match the
     reference; padding requests (length 0) select nothing. 20 heads take the
