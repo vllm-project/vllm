@@ -2312,7 +2312,7 @@ class Molmo2ForConditionalGeneration(
         ):
             out_features = self.get_language_model().embed_input_ids(image_tokens_i)
             is_image_patch = image_tokens_i == self.img_patch_id
-            out_features[is_image_patch] = image_features_i
+            out_features[is_image_patch] += image_features_i
             out.append(out_features)
         return tuple(out)
 
@@ -2342,7 +2342,7 @@ class Molmo2ForConditionalGeneration(
         ):
             out_features = self.get_language_model().embed_input_ids(video_tokens_i)
             is_image_patch = video_tokens_i == self.img_patch_id
-            out_features[is_image_patch] = image_features_i
+            out_features[is_image_patch] += image_features_i
             out.append(out_features)
         return tuple(out)
 
