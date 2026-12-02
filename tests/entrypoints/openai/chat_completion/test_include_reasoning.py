@@ -8,6 +8,9 @@ when `include_reasoning=False`, for both streaming and non-streaming
 Chat Completions, while reasoning tokens remain represented in usage.
 """
 
+import json
+from typing import Any
+
 import httpx
 import openai
 import pytest
@@ -205,3 +208,76 @@ async def test_default_includes_reasoning(client: openai.AsyncOpenAI):
         msg, "reasoning_content", None
     )
     assert reasoning, "Expected reasoning content by default"
+
+
+STRUCTURED_MESSAGES = [
+    {"role": "user", "content": "What is 1+1? Answer with a JSON object."}
+]
+ANSWER_SCHEMA = {
+    "type": "object",
+    "properties": {"answer": {"type": "integer"}},
+    "required": ["answer"],
+}
+STRUCTURED_FORMATS: dict[str, dict[str, Any]] = {
+    "json_schema": {
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {"name": "answer", "schema": ANSWER_SCHEMA},
+        }
+    },
+    "json_object": {"response_format": {"type": "json_object"}},
+    "regex": {"structured_outputs": {"regex": r'\{"answer": [0-9]+\}'}},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fmt", list(STRUCTURED_FORMATS))
+async def test_include_reasoning_false_structured_output(
+    client: openai.AsyncOpenAI, fmt: str
+):
+    """Hiding the reasoning doesn't move where structured outputs start: the
+    model still reasons first, and the constrained answer is returned in
+    `content` rather than being parsed as (hidden) reasoning."""
+    response = await client.chat.completions.create(
+        model=MODEL_NAME,
+        messages=STRUCTURED_MESSAGES,
+        max_tokens=1024,
+        temperature=0,
+        extra_body={"include_reasoning": False, **STRUCTURED_FORMATS[fmt]},
+    )
+
+    choice = response.choices[0]
+    assert choice.finish_reason == "stop", choice
+    msg = choice.message
+    assert getattr(msg, "reasoning", None) is None
+    assert isinstance(json.loads(msg.content), dict), msg.content
+    details = response.usage.completion_tokens_details
+    assert details is not None and details.reasoning_tokens > 0
+
+
+@pytest.mark.asyncio
+async def test_include_reasoning_false_structured_output_streaming(
+    client: openai.AsyncOpenAI,
+):
+    """Streaming variant: the JSON answer arrives as content deltas."""
+    stream = await client.chat.completions.create(
+        model=MODEL_NAME,
+        messages=STRUCTURED_MESSAGES,
+        max_tokens=1024,
+        temperature=0,
+        stream=True,
+        extra_body={"include_reasoning": False, **STRUCTURED_FORMATS["json_schema"]},
+    )
+
+    reasoning_parts = []
+    content_parts = []
+    async for chunk in stream:
+        delta = chunk.choices[0].delta if chunk.choices else None
+        if delta:
+            if getattr(delta, "reasoning", None):
+                reasoning_parts.append(delta.reasoning)
+            if delta.content:
+                content_parts.append(delta.content)
+
+    assert not reasoning_parts
+    assert isinstance(json.loads("".join(content_parts))["answer"], int)

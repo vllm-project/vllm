@@ -743,18 +743,19 @@ async def test_render_then_generate_forwards_reasoning_parser_kwargs(client, mes
 @pytest.mark.parametrize(
     "server", [["--reasoning-parser", "deepseek_v3"]], indirect=True
 )
-async def test_render_then_generate_forwards_reasoning_ended(
-    client, tokenizer, messages
-):
-    """`include_reasoning=false` constrains from the first token on chat, so
-    generate must too, even though the engine's parser expects thinking."""
-    body = _structured_chat_body(messages, include_reasoning=False)
+async def test_render_then_generate_forwards_reasoning_ended(client, messages):
+    """Hiding the reasoning doesn't move where structured outputs start: with
+    thinking on, generate waits for the reasoning to end, as chat does, so it
+    produces the same tokens as a chat run that shows the reasoning."""
+    shown = _structured_chat_body(messages, return_token_ids=True)
+    chat_resp = await client.post("/v1/chat/completions", json=shown)
+    chat_resp.raise_for_status()
 
+    body = _structured_chat_body(messages, include_reasoning=False)
     generate_request, token_ids = await _render_then_generate(client, body)
 
-    assert generate_request["reasoning_ended"] is True
-    output = json.loads(tokenizer.decode(token_ids, skip_special_tokens=True))
-    assert isinstance(output["count"], int)
+    assert generate_request["reasoning_ended"] is False
+    assert token_ids == chat_resp.json()["choices"][0]["token_ids"]
 
 
 async def _usage(client, path: str, body: dict) -> dict:
