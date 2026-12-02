@@ -75,6 +75,21 @@ async fn invalid_requests_use_the_messages_error_envelope() {
             "max_tokens",
         ),
         (
+            // Only a prefill leg (`do_remote_decode: true`) skips the thinking budget check.
+            "/v1/messages",
+            json!({
+                "model": "Qwen/Qwen1.5-0.5B-Chat",
+                "max_tokens": 1,
+                "messages": [{"role": "user", "content": "Hi"}],
+                "thinking": {"type": "enabled", "budget_tokens": 1024},
+                "kv_transfer_params": {"do_remote_decode": false},
+            })
+            .to_string(),
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "budget_tokens",
+        ),
+        (
             "/v1/messages",
             "{".to_owned(),
             StatusCode::BAD_REQUEST,
