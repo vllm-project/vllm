@@ -79,6 +79,19 @@ def get_dense_kv_cache_views(
     return page, key, value
 
 
+def get_flashinfer_dense_kv_views(
+    page: torch.Tensor, head_size: int, layout: KVCacheLayout
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Expose the packed page and its K/V halves in FlashInfer's reader order."""
+    # Expose HND or NHD in the axis order expected by the reader.
+    # PyTorch permits non-canonical strides on size-one axes (e.g. one KV head
+    # per TP rank). CUDA TMA requires 16-byte alignment on non-outermost strides.
+    # Canonicalization adjusts the view metadata without copying the page.
+    packed = canonicalize_singleton_dim_strides(page.permute(*layout.layer_view_order))
+    key, value = packed.split(head_size, dim=-1)
+    return packed, key, value
+
+
 ImplT = TypeVar("ImplT", bound=AttentionImpl)
 
 

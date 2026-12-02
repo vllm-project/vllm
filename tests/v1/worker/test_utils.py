@@ -1612,6 +1612,7 @@ def test_gdn_runtime_states_alias_planned_pages(layout, runner, num_blocks):
     "backend_name,k_width,v_width,fp8",
     [
         ("FLASH_ATTN", 64, 64, False),
+        ("FLASHINFER", 64, 64, False),
         ("TRITON_ATTN", 64, 64, False),
         ("TRITON_ATTN", 64, 64, True),
         ("TRITON_FLASH_ATTN", 256, 256, True),
@@ -1652,6 +1653,8 @@ def test_bound_packed_and_kv_views(
     )
     layer = Attention.__new__(Attention)
     torch.nn.Module.__init__(layer)
+    if backend_name == "FLASHINFER":
+        pytest.importorskip("flashinfer")
     layer.attn_backend = AttentionBackendEnum[backend_name].get_class()
     page = pages[1]
     layer.bind_kv_cache(page, spec=spec, layout=layout)

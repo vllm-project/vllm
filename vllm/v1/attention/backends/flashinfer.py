@@ -81,6 +81,8 @@ from vllm.v1.attention.backend import (
 from vllm.v1.attention.backends.utils import (
     fill_mm_prefix_query_ranges,
     get_dcp_local_seq_lens,
+    get_dense_kv_cache_views,
+    get_flashinfer_dense_kv_views,
     get_flashinfer_kv_cache_layouts,
     get_flashinfer_layout_string,
     get_kv_cache_dtype_from_layers,
@@ -673,7 +675,11 @@ class FlashInferBackend(AttentionBackend):
         spec: KVCacheSpec,
         layout: KVCacheLayout,
     ) -> tuple[torch.Tensor, ...] | None:
-        if not isinstance(spec, AttentionSpec) or not spec.kv_quant_mode.is_nvfp4:
+        if not isinstance(spec, AttentionSpec):
+            return None
+        if spec.kv_quant_mode == KVQuantMode.NONE and spec.dtype == torch.bfloat16:
+            return get_dense_kv_cache_views(kv_cache, spec)
+        if not spec.kv_quant_mode.is_nvfp4:
             return None
         # The native cache writer addresses full packed head slots. FA2 append
         # and FlashInfer attention consume separate FP4 data and block scales.
@@ -2699,35 +2705,24 @@ class FlashInferImpl(AttentionImpl):
         num_decode_tokens = attn_metadata.num_decode_tokens
         num_prefill_tokens = attn_metadata.num_prefill_tokens
 
-        stride_order = kv_cache_layout.layer_view_order
-        kv_cache_permute = kv_cache.permute(*stride_order)  # HND and contiguous
-        # Fix degenerate strides on any size-1 dimension (e.g. num_kv_heads=1
-        # with TP=8).  PyTorch permits non-canonical strides on size-1 dims;
-        # CUDA TMA requires ≥16-byte alignment on all non-outermost strides.
-        # canonicalize_singleton_dim_strides patches metadata via as_strided —
-        # zero-copy.  See vllm.utils.torch_utils.
-        fixed = canonicalize_singleton_dim_strides(kv_cache_permute)
-        if fixed is not kv_cache_permute:
-            logger.debug(
-                "Canonicalized degenerate KV cache strides (FlashInfer): "
-                "shape=%s, strides before=%s, strides after=%s",
-                kv_cache_permute.shape,
-                kv_cache_permute.stride(),
-                fixed.stride(),
-            )
-        kv_cache_permute = fixed
-
-        # Split K/V — zero-copy views. NVFP4 stores K/V as separate head
-        # groups; other dtypes pack K/V in the content dim.
+        # Split K/V into zero-copy views. NVFP4 stores K and V in separate
+        # head groups. Dense caches pack K and V along the content dimension.
         hs = self.head_size
         if self.is_kvcache_nvfp4:
+            stride_order = kv_cache_layout.layer_view_order
+            kv_cache_permute = canonicalize_singleton_dim_strides(
+                kv_cache.permute(*stride_order)
+            )
             k_cache, v_cache = kv_cache.split(self.num_kv_heads, dim=1)
             kv_cache_tuple = (
                 canonicalize_singleton_dim_strides(k_cache.permute(*stride_order)),
                 canonicalize_singleton_dim_strides(v_cache.permute(*stride_order)),
             )
         else:
-            kv_cache_tuple = kv_cache_permute.split(hs, dim=-1)
+            kv_cache_permute, k_cache, v_cache = get_flashinfer_dense_kv_views(
+                kv_cache, hs, kv_cache_layout
+            )
+            kv_cache_tuple = (k_cache, v_cache)
 
         use_dcp = self.dcp_world_size > 1
         if decode_with_xqa:
@@ -3307,20 +3302,21 @@ class FlashInferImpl(AttentionImpl):
                     kv_layout=kv_layout,
                 )
                 return
-            if isinstance(kv_cache, tuple):
-                kv_cache = kv_cache[0]
-            if self.is_kvcache_nvfp4:
-                # (B, 2*H, N, full_dim) -> ((B, N, H, full_dim),
-                #                            (B, N, H, full_dim));
-                # K heads first, then V heads.
-                k_cache, v_cache = kv_cache.transpose(1, 2).split(
-                    self.num_kv_heads, dim=-2
-                )
+            if isinstance(kv_cache, tuple) and kv_cache[0].dtype == torch.bfloat16:
+                _, k_cache, v_cache = kv_cache
             else:
-                # (B, H, N, 2*hs) -> ((B, N, H, hs), (B, N, H, hs))
-                k_cache, v_cache = kv_cache.transpose(1, 2).split(
-                    self.head_size, dim=-1
-                )
+                packed = kv_cache[0] if isinstance(kv_cache, tuple) else kv_cache
+                if self.is_kvcache_nvfp4:
+                    # (B, 2*H, N, full_dim) -> two (B, N, H, full_dim) views.
+                    # K heads first, then V heads.
+                    k_cache, v_cache = packed.transpose(1, 2).split(
+                        self.num_kv_heads, dim=-2
+                    )
+                else:
+                    # (B, H, N, 2*hs) -> ((B, N, H, hs), (B, N, H, hs))
+                    k_cache, v_cache = packed.transpose(1, 2).split(
+                        self.head_size, dim=-1
+                    )
             torch.ops._C_cache_ops.reshape_and_cache_flash(
                 key,
                 value,
