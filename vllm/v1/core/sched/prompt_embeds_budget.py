@@ -53,7 +53,7 @@ def prompt_embeds_budget_bytes(
 
 class PromptEmbedsBudget:
     """The `prompt_embeds` rows the workers hold on the GPU, against the
-    `max_num_rows` that KV cache planning sets memory aside for.
+    `max_num_rows` that memory planning sets aside.
 
     A request reserves the rows it is sent, those of positions not computed
     yet, and releases them once its prompt is computed, preempted or freed.

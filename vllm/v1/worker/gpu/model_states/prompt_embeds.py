@@ -23,8 +23,8 @@ class PromptEmbedsState:
     A request is sent only the embeddings of positions not computed yet, and
     they are dropped after the step that computes its last prompt position; a
     request rolled back below them is re-sent. The scheduler admits requests so
-    that the rows held here stay within `max_num_rows`, which KV cache planning
-    sets memory aside for.
+    that the rows held here stay within `max_num_rows`, which memory planning
+    sets aside.
     """
 
     def __init__(
