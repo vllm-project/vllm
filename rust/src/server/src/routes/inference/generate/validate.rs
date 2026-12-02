@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use vllm_llm::LlmInfo;
+
 use super::types::{GenerateOutputMode, GenerateRequest};
 use crate::error::{ApiError, bail_invalid_request};
 
@@ -49,10 +51,10 @@ pub(crate) fn validate_request(request: &GenerateRequest) -> Result<(), ApiError
 /// Check that a request with metadata-only multimodal items has a transfer that
 /// covers them, as Python's `_require_transfer_for_metadata_only` and its
 /// serving-side KV consumer check do: EC transfer, or else a prefill
-/// instance's KV on an engine that accepts missing multimodal embeddings.
+/// instance's KV on a KV consumer that accepts missing multimodal embeddings.
 pub(crate) fn require_transfer_for_metadata_only(
     request: &GenerateRequest,
-    allow_missing_mm_embeddings: bool,
+    info: &LlmInfo,
 ) -> Result<(), ApiError> {
     if request.ec_transfer_params.as_ref().is_some_and(|params| !params.is_empty()) {
         return Ok(());
@@ -69,7 +71,8 @@ pub(crate) fn require_transfer_for_metadata_only(
             "metadata-only multimodal items require ec_transfer_params or kv_transfer_params with do_remote_prefill=true"
         );
     }
-    if !allow_missing_mm_embeddings {
+    // An EC-only consumer also accepts missing embeddings, but no KV reaches it.
+    if !(info.is_kv_consumer && info.allow_missing_mm_embeddings) {
         bail_invalid_request!(
             param = "kv_transfer_params",
             "Metadata-only remote prefill requires a multimodal KV consumer."

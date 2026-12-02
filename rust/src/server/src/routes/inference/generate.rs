@@ -71,10 +71,7 @@ pub async fn generate(
     if let Some(features) = body.features.take() {
         let features = features.into_prepared()?;
         if features.iter().any(|feature| feature.is_metadata_only) {
-            validate::require_transfer_for_metadata_only(
-                &body,
-                state.llm().info().allow_missing_mm_embeddings,
-            )?;
+            validate::require_transfer_for_metadata_only(&body, state.llm().info())?;
         }
         media.preprocessed = features;
     }

@@ -6669,35 +6669,57 @@ async fn generate_rejects_metadata_only_features_without_transfer_params() {
     }
 }
 
+/// Remote prefill KV covers metadata-only items only on an engine that both
+/// receives KV and accepts missing embeddings. An EC-only consumer accepts
+/// missing embeddings but receives no KV; a language-model-only KV consumer
+/// receives KV but does not accept missing embeddings.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn generate_rejects_remote_prefill_metadata_only_features_without_a_kv_consumer() {
+async fn generate_rejects_remote_prefill_metadata_only_features_without_a_multimodal_kv_consumer() {
     let mut rendered: serde_json::Value =
         serde_json::from_slice(&render_image_chat(Some("metadata"), Some("image-1")).await)
             .expect("decode render response");
     rendered["kv_transfer_params"] = json!({"do_remote_prefill": true});
-    let (chat, _engine_task) = test_models_with_engine_outputs_and_backend(
-        b"engine-generate-metadata-only-not-kv-consumer",
-        default_stream_output_specs(),
-        Arc::new(FakeChatBackend::with_multimodal_model_info(
-            qwen_multimodal_model_info(),
-        )),
-    )
-    .await;
 
-    let (status, json) = post_json(
-        &mut multimodal_generate_app(chat),
-        "/inference/v1/generate",
-        rendered,
-    )
-    .await;
+    for (engine_id, allow_missing_mm_embeddings, is_kv_consumer) in [
+        ("engine-generate-metadata-only-ec-consumer", true, false),
+        (
+            "engine-generate-metadata-only-text-kv-consumer",
+            false,
+            true,
+        ),
+        ("engine-generate-metadata-only-no-consumer", false, false),
+    ] {
+        let mut ready = default_ready_response();
+        ready.allow_missing_mm_embeddings = allow_missing_mm_embeddings;
+        ready.is_kv_consumer = is_kv_consumer;
+        let (chat, _engine_task) = test_models_with_ready_engine_outputs_and_backend(
+            engine_id.as_bytes().to_vec(),
+            ready,
+            |request_id| engine_outputs_for_request(request_id, default_stream_output_specs()),
+            |_| {},
+            Arc::new(FakeChatBackend::with_multimodal_model_info(
+                qwen_multimodal_model_info(),
+            )),
+        )
+        .await;
 
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
-    assert_eq!(json["error"]["param"], "kv_transfer_params");
-    assert_eq!(
-        json["error"]["message"],
-        "Metadata-only remote prefill requires a multimodal KV consumer."
-    );
+        let (status, json) = post_json(
+            &mut multimodal_generate_app(chat),
+            "/inference/v1/generate",
+            rendered.clone(),
+        )
+        .await;
+
+        let case = format!("{allow_missing_mm_embeddings} {is_kv_consumer}");
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{case}: {json}");
+        assert_eq!(json["error"]["param"], "kv_transfer_params", "{case}");
+        assert_eq!(
+            json["error"]["message"],
+            "Metadata-only remote prefill requires a multimodal KV consumer.",
+            "{case}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6710,6 +6732,7 @@ async fn generate_accepts_metadata_only_features_with_remote_prefill_on_a_kv_con
     rendered["kv_transfer_params"] = kv_transfer_params.clone();
     let mut ready = default_ready_response();
     ready.allow_missing_mm_embeddings = true;
+    ready.is_kv_consumer = true;
 
     let (chat, engine_task) = test_models_with_ready_engine_outputs_and_backend(
         b"engine-generate-metadata-only-remote-prefill",
@@ -6805,6 +6828,7 @@ async fn generate_accepts_remote_prefill_metadata_only_features_without_a_proces
     rendered["kv_transfer_params"] = json!({"do_remote_prefill": true});
     let mut ready = default_ready_response();
     ready.allow_missing_mm_embeddings = true;
+    ready.is_kv_consumer = true;
 
     let (chat, engine_task) = test_models_with_ready_engine_outputs_and_backend(
         b"engine-generate-metadata-only-language-model-only",
@@ -13362,6 +13386,7 @@ fn test_llm_info() -> LlmInfo {
         model_dtype: None,
         supports_lora: true,
         allow_missing_mm_embeddings: false,
+        is_kv_consumer: false,
         vllm_version: "test".to_string(),
         fingerprint: Some(LlmFingerprint {
             vllm_version: "test".to_string(),
