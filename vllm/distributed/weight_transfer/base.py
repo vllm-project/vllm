@@ -418,7 +418,8 @@ def staging_finished(statuses: Iterable[tuple[bool, str | None]]) -> bool:
         return False
     if errors := [error for _, error in statuses if error is not None]:
         raise RuntimeError(
-            f"stage_weights failed on {len(errors)} worker(s): {errors[0]}"
+            f"stage_weights failed on {len(errors)} worker(s): {errors[0]}. Call "
+            "stage_weights again before the next update."
         )
     return True
 
@@ -718,7 +719,9 @@ class TrainerWeightTransferEngine(ABC, Generic[TTrainerInitInfo]):
 
     Pausing: `send_weights` pauses generation only around the inference-side
     apply (`start_weight_update` .. `finish_weight_update`), per the init info's
-    `pause_mode`, so trainer-side work before it overlaps with serving.
+    `pause_mode`, so trainer-side work before it overlaps with serving. Backends
+    whose init runs a collective on the workers pause around it too
+    (`_pause_for_init`).
 
     Subclasses should define:
         init_info_cls: Type of backend-specific trainer init info
@@ -758,7 +761,8 @@ class TrainerWeightTransferEngine(ABC, Generic[TTrainerInitInfo]):
         """Pause generation on the sender around the apply; resume on success.
 
         After a failure generation stays paused until a retry succeeds or the
-        caller resumes it, so partial weights never serve.
+        caller resumes it, so partial weights never serve. After a failed stage,
+        call `stage_weights` again before retrying.
         """
         if not self.is_sender:
             yield
@@ -772,7 +776,8 @@ class TrainerWeightTransferEngine(ABC, Generic[TTrainerInitInfo]):
         except Exception:
             logger.error(
                 "Weight update failed; generation may stay paused. Retry "
-                "send_weights or call resume_generation on the client."
+                "send_weights (after stage_weights again if staging failed) or "
+                "call resume_generation on the client."
             )
             raise
         try:
@@ -782,6 +787,22 @@ class TrainerWeightTransferEngine(ABC, Generic[TTrainerInitInfo]):
                 "Weights were installed but resume_generation failed; "
                 "generation is still paused."
             ) from e
+
+    @contextmanager
+    def _pause_for_init(self) -> Iterator[None]:
+        """Pause generation on the sender around an init RPC that runs a collective
+        on the workers, which could deadlock with live traffic; always resume.
+
+        Weights don't change, so in-flight requests are kept with their cache.
+        """
+        if not self.is_sender:
+            yield
+            return
+        self.client.pause_generation(mode="keep", clear_cache=False)
+        try:
+            yield
+        finally:
+            self.client.resume_generation()
 
     @classmethod
     @abstractmethod

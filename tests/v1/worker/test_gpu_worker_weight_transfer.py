@@ -15,6 +15,7 @@ import torch
 import torch.nn as nn
 
 from vllm.config import ParallelConfig, VllmConfig, get_current_vllm_config
+from vllm.entrypoints.rl.offline import RLOfflineMixin
 from vllm.lora.layers import BaseLayerWithLoRA
 from vllm.model_executor.model_loader.reload import start_reload
 from vllm.model_executor.model_loader.reload.inplace import get_parameter_for_reload
@@ -134,6 +135,22 @@ def test_start_waits_for_staging_and_drops_a_failed_stage():
     # Never raised at start: ranks whose stage succeeded would be left mid-update.
     worker.start_weight_update()
     assert worker._weight_update_active
+
+
+def test_start_raises_a_failed_stage_before_any_worker_starts():
+    calls = []
+
+    class _Engine:
+        def collective_rpc(self, method, kwargs=None):
+            calls.append(method)
+            return [(True, None), (True, "ValueError('stage failed')")]
+
+    llm = RLOfflineMixin.__new__(RLOfflineMixin)
+    llm.llm_engine = _Engine()
+    with pytest.raises(RuntimeError, match="stage failed"):
+        llm.start_weight_update()
+    # Raising inside the collective start would leave the other ranks mid-update.
+    assert calls == ["staging_status"]
 
 
 def test_staging_rejected_inside_update_and_on_live_model():

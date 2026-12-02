@@ -16,6 +16,7 @@ in every caller.
 import socket
 from collections.abc import Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, ClassVar, Self, cast
 
@@ -243,6 +244,9 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
 
         executor: ThreadPoolExecutor | None = None
         init_future: Future[None] | None = None
+        # Closed in the `finally` below, once the init RPC has returned.
+        pause = ExitStack()
+        pause.enter_context(self._pause_for_init())
         if self.is_sender:
             executor = ThreadPoolExecutor(
                 max_workers=1, thread_name_prefix="m2n-weight-sync"
@@ -359,6 +363,15 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
         finally:
             if executor is not None:
                 executor.shutdown(wait=False, cancel_futures=True)
+            if init_future is None or init_future.done():
+                pause.close()
+            else:
+                # Resuming while the workers may still be in the init collective
+                # risks a deadlock with live traffic.
+                logger.error(
+                    "nccl_m2n init failed while the worker init RPC was still "
+                    "running; generation stays paused until resume_generation."
+                )
 
         self._metadata_group = metadata_group
         self._handle = handle

@@ -2282,6 +2282,7 @@ class RecordingClient:
     def init_weight_transfer_engine(self, init_info: dict) -> None:
         self.order.append("init")
         self.last_init_info = init_info
+        self.paused_at_init = self.paused
 
     def start_weight_update(self) -> None:
         self.order.append("start")
@@ -2907,6 +2908,8 @@ def test_nccl_trainer_init_ships_worker_init_info(monkeypatch, packed, use_load_
     assert engine.packed is packed
     assert engine.model_update_group is group
     assert client.order == ["init"]
+    # The worker-side group creation is a collective: no live traffic alongside.
+    assert client.paused_at_init and not client.paused
     assert client.last_init_info == {
         "master_address": "127.0.0.1",
         "master_port": 29500,
@@ -3430,6 +3433,8 @@ def test_sparse_nccl_trainer_init_ships_worker_init_info(monkeypatch):
     assert isinstance(engine, SparseNCCLTrainerWeightTransferEngine)
     assert engine.model_update_group is group
     assert client.order == ["init"]
+    # The worker-side group creation is a collective: no live traffic alongside.
+    assert client.paused_at_init and not client.paused
     assert client.last_init_info == {
         "master_address": "127.0.0.1",
         "master_port": 29500,

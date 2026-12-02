@@ -125,7 +125,8 @@ trainer's broadcast, since both rendezvous inside the same NCCL calls).
 (start → finish), and resumes it afterward. Trainer-side work before the apply
 keeps overlapping with serving. Set `pause_mode` on the init info to `"keep"`
 (default), `"wait"` or `"abort"`. A failed update leaves generation paused until
-a retry succeeds or the caller calls `client.resume_generation()`.
+a retry succeeds or the caller calls `client.resume_generation()`. If staging
+failed, call `stage_weights` again before retrying.
 
 There is no `backend=` argument on the trainer side: each `TrainerInitInfo`
 subclass declares its own `backend`, and the factory dispatches on it.
