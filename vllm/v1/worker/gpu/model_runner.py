@@ -1943,6 +1943,21 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             uniform_decode=uniform_tok_count == self.decode_query_len,
             allow_skip_drafts=scheduler_output.skip_drafts,
         )
+        if (
+            self.adaptive_verification is not None
+            and batch_req_state is not None
+            and batch_req_state.num_draft_tokens_np is not None
+            and self.pcp_manager is None
+            and batch_desc.cg_mode != CUDAGraphMode.NONE
+            and batch_desc.uniform_token_count is None
+            and batch_desc.num_ubatches == 1
+        ):
+            # Graph replays pad every DP rank to the same size; eager steps
+            # run each rank's own count, which the DP sync already exchanged.
+            num_toks = self.adaptive_verification.fill_padding(
+                num_toks, batch_desc.num_tokens
+            )
+            batch_req_state = batch_req_state._replace(num_tokens=num_toks)
 
         if batch_desc.num_tokens == 0:
             # All DP ranks have zero tokens to run.

@@ -249,6 +249,7 @@ class AdaptiveVerificationManager:
         # Largest cudagraph-captured token count; above it nothing pads.
         self._cudagraph_limit = 0
         self._batch_budget: tuple[dict[str, int], dict[str, int], int] | None = None
+        self._max_draft_budget = 0
         max_num_reqs = req_states.max_num_reqs
         # Current per-slot confidences
         self._confidence_probs = torch.empty(
@@ -442,6 +443,7 @@ class AdaptiveVerificationManager:
             max(0, self._max_total_logits - num_reqs * self.num_bonus_tokens),
         )
         scores = scores[:max_draft_budget]
+        self._max_draft_budget = max_draft_budget
         draft_cost_ms, verify_cost_ms = self.cost_tables
         num_sampling_requests = np.count_nonzero(
             self.req_states.num_computed_tokens_np[slots] + num_non_draft_tokens
@@ -475,6 +477,31 @@ class AdaptiveVerificationManager:
             draft_budget,
         )
         return sum(num_non_draft_tokens_per_req.values()) + draft_budget
+
+    def fill_padding(self, num_tokens: int, padded_num_tokens: int) -> int:
+        """Raise the chosen draft budget into the batch's padding.
+
+        The budget prices this rank's own token count, but every DP rank runs
+        the largest rank's padded size, so slots up to it add no step time.
+        Call after the DP sync and before `compact_batch`: the next-best drafts
+        take the padding, within the scheduled drafts and the sampler's logit
+        chunk. Returns the token count with the raised budget.
+        """
+        assert self._batch_budget is not None
+        num_drafts_per_req, num_non_draft_tokens_per_req, draft_budget = (
+            self._batch_budget
+        )
+        budget = min(
+            self._max_draft_budget, draft_budget + padded_num_tokens - num_tokens
+        )
+        if budget <= draft_budget:
+            return num_tokens
+        self._batch_budget = (
+            num_drafts_per_req,
+            num_non_draft_tokens_per_req,
+            budget,
+        )
+        return num_tokens + budget - draft_budget
 
     def compact_batch(
         self,

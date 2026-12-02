@@ -425,6 +425,67 @@ def test_budget_caps_at_one_rejection_sampler_chunk():
     assert draft_budget <= 1
 
 
+@pytest.mark.parametrize(
+    "padded_num_tokens, expected_num_tokens, expected_budget",
+    [
+        # No padding: the cost model's budget stands.
+        (3, 3, 1),
+        # A larger DP rank pads this one to 5 tokens: two more drafts are free.
+        (5, 5, 3),
+        # Padding past every scheduled draft admits all of them, and no more.
+        (16, 6, 4),
+    ],
+)
+def test_fill_padding_admits_drafts_up_to_the_padded_size(
+    padded_num_tokens, expected_num_tokens, expected_budget
+):
+    # The cost cliff stops the budget at one draft (3 tokens with the 2 bonus
+    # tokens), but the batch replays a graph padded to padded_num_tokens.
+    manager = make_manager(
+        np.array([[0.1, 0.1], [0.9, 0.9]], dtype=np.float32),
+        np.array([1.0, 1.0, 1.0, 1.0, 100.0, 100.0, 100.0]),
+    )
+    num_tokens = manager.get_num_tokens(
+        {"low": 3, "high": 3},
+        {"low": [1, 2], "high": [3, 4]},
+    )
+    assert num_tokens == 3
+
+    num_tokens = manager.fill_padding(num_tokens, padded_num_tokens)
+
+    assert num_tokens == expected_num_tokens
+    assert manager._batch_budget is not None
+    valid_drafts, num_non_draft_tokens, draft_budget = manager._batch_budget
+    assert draft_budget == expected_budget
+    assert valid_drafts == {"low": 2, "high": 2}
+    assert num_non_draft_tokens == {"low": 1, "high": 1}
+    compacted, _ = manager.compact_batch(
+        np.array([2, 2], dtype=np.int32),
+        np.array([3, 3], dtype=np.int32),
+        np.array([0, 3, 6], dtype=np.int32),
+    )
+    assert int(compacted.sum()) == num_tokens
+
+
+def test_fill_padding_stays_within_one_rejection_sampler_chunk():
+    manager = make_manager(
+        np.array([[0.9, 0.9], [0.9, 0.9]], dtype=np.float32),
+        np.ones(7),
+    )
+    manager._max_total_logits = 3  # 2 bonus logits + at most 1 draft
+    num_tokens = manager.get_num_tokens(
+        {"low": 3, "high": 3},
+        {"low": [1, 2], "high": [3, 4]},
+    )
+
+    num_tokens = manager.fill_padding(num_tokens, 16)
+
+    assert num_tokens == 3
+    assert manager._batch_budget is not None
+    _, _, draft_budget = manager._batch_budget
+    assert draft_budget == 1
+
+
 def test_zero_budget_rebuilds_cpu_cu_num_logits():
     # When one bonus row per request already overflows a verification chunk, the
     # budget clamps to zero but the batch still needs chunking. Every capacity is
