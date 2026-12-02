@@ -90,7 +90,10 @@ class PoolingIOProcessor:
             (self.model_config.renderer_num_workers or 1) == 1
             and isinstance(prompt, dict)
             and prompt.keys() == {"prompt"}
-            and len(prompt["prompt"].encode()) <= _INLINE_RENDER_MAX_BYTES
+            # A string has at least as many bytes as characters, so this
+            # spares long prompts the encode.
+            and len(text := prompt["prompt"]) <= _INLINE_RENDER_MAX_BYTES
+            and len(text.encode()) <= _INLINE_RENDER_MAX_BYTES
         )
 
     async def render_async(
