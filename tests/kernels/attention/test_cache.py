@@ -448,15 +448,17 @@ def test_reshape_and_cache_nvfp4_physical_hnd_shape(
 ) -> None:
     """Regression test for #49012.
 
-    The NVFP4 cache-write kernel must handle a physically-shaped HND cache
-    ([num_blocks, num_heads, block_size, dim], as runtime callers allocate)
-    and not only the logical [num_blocks, block_size, num_heads, dim] view
-    that the parametrized test above passes. Reading block_size from dim 1
-    unconditionally picked up num_heads instead; num_heads is deliberately
-    divisible by 4 here because that variant passed the block_size
-    divisibility check and corrupted the cache silently.
+    The NVFP4 cache-write kernel must handle a physical HND cache,
+    [num_blocks, num_heads, block_size, dim]. The issue's caller passed it.
+    The parametrized test above passes only the logical view,
+    [num_blocks, block_size, num_heads, dim]. The old kernel read
+    block_size from dim 1, which here holds num_heads. num_heads=8 passes
+    the block_size % 4 check, so the old kernel corrupted the cache with
+    no error.
     """
-    if not current_platform.has_device_capability(100):
+    if not current_platform.has_device_capability(
+        100, device_id=torch.device(device).index
+    ):
         pytest.skip("NVFP4 requires compute capability >= 10.0 (Blackwell).")
 
     num_tokens = 42
@@ -490,9 +492,10 @@ def test_reshape_and_cache_nvfp4_physical_hnd_shape(
     key_cache, value_cache = key_caches[0], value_caches[0]
 
     # The factory returns logical [num_blocks, block_size, num_heads, dim]
-    # views over HND storage; runtime HND callers pass the physically-shaped
-    # tensor instead. Un-permute to reproduce the runtime convention while
-    # keeping the same underlying buffer (scale regions stay aliased).
+    # views over HND storage. Un-permute them to the physical HND shape.
+    # The permuted views share storage with key_cache and value_cache.
+    # The kernel writes through the permuted views. The data and scale
+    # views from the split below see those writes.
     key_cache_physical = key_cache.permute(0, 2, 1, 3)
     value_cache_physical = value_cache.permute(0, 2, 1, 3)
 
@@ -528,25 +531,21 @@ def test_reshape_and_cache_nvfp4_physical_hnd_shape(
         )
         return result_hnd.permute(0, 2, 1, 3)
 
-    # This dequantizes what the write kernel just wrote, so the layout here
-    # follows the writer, not whichever attention kernel later reads the cache.
-    # reshape_and_cache_flash stores K block scales linearly and V block scales
-    # 4x4-swizzled on every architecture: nvfp4_kv_cache_kernels.cu has no
-    # architecture branch (its only preprocessor conditional is
-    # CVT_FP4_PACK16, a packing variant), and dequant_nvfp4_kv_cache says the
-    # same - "pass False for K and True for V".
+    # Dequantize what the write kernel just wrote, in the writer's layout.
+    # The kernel stores K block scales linearly and V block scales
+    # 4x4-swizzled. nvfp4_kv_cache_kernels.cu has no architecture branch.
+    # Its only preprocessor conditional is CVT_FP4_PACK16, a packing variant.
+    # dequant_nvfp4_kv_cache says the same: "pass False for K and True for V".
     result_key = dequant(nvfp4_key_data, key_scale_cache, k_scale.item(), False)
     result_value = dequant(nvfp4_value_data, value_scale_cache, v_scale.item(), True)
 
     result_key_flat = result_key.reshape(num_slots, num_heads, head_size)
     result_value_flat = result_value.reshape(num_slots, num_heads, head_size)
 
-    # Elementwise tolerance alone does not pin the scale layout down: a
-    # structurally wrong ordering can stay inside atol=1.5/rtol=0.5 while
-    # every scale lands on the wrong token. Bound relative L2 as well --
-    # normal NVFP4 round-trip loss here is ~0.1, and an independently
-    # measured wrong-layout regime sits at 0.76-0.79 (see #50336, which
-    # adds the same guard to the parametrized test).
+    # Elementwise tolerance alone does not pin the scale layout down.
+    # A wrong scale order can stay inside atol=1.5/rtol=0.5.
+    # So also bound the relative L2 error. The normal NVFP4 round-trip
+    # error here is about 0.1.
     for name, got, want in (
         ("key", result_key_flat[slot_mapping], key.float()),
         ("value", result_value_flat[slot_mapping], value.float()),

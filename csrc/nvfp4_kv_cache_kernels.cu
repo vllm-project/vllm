@@ -328,18 +328,19 @@ void reshape_and_cache_nvfp4_dispatch(
                   "key_cache last dim must be data_dim + scale_dim, got ",
                   key_cache.size(3), " expected ", full_dim);
 
-  // Callers pass the cache in one of two conventions:
-  //   - logical view:  [num_blocks, block_size, num_heads, full_dim]
-  //     (physical layout encoded in strides; used by kernel tests)
-  //   - physical HND:  [num_blocks, num_heads, block_size, full_dim]
-  //     (runtime HND caches are allocated in this shape, see e.g.
-  //      flashinfer attention backend)
-  // Disambiguate which dim is the head dim using num_heads from `key`.
-  // Reading size(1) unconditionally misreads num_heads as block_size for
-  // physical HND caches; when num_heads % 4 == 0 that passed the divisibility
-  // check below and silently corrupted the cache (issue #49012).
-  // If size(1) == size(2) the shape is ambiguous; keep the logical-view
-  // interpretation (pre-existing behavior; both dims agree on block_size).
+  // Callers pass the cache in one of two shapes:
+  //   - logical view: [num_blocks, block_size, num_heads, full_dim].
+  //     The strides encode the physical layout. Kernel tests use this.
+  //   - physical HND: [num_blocks, num_heads, block_size, full_dim].
+  //     No serving path passes this shape. FlashInfer allocates its HND
+  //     cache this way but passes the logical view.
+  // num_heads from `key` tells which dim holds the heads.
+  // This shape detection prevents the cache corruption reported in #49012.
+  // The first check below rejects a cache whose dims 1 and 2 both differ
+  // from num_heads.
+  // Known limitation: with num_heads == block_size, physical HND and NHD
+  // caches have equal shapes and strides. The kernel cannot tell them apart
+  // and reads both as NHD. Such callers must pass the logical view.
   int block_dim = 1;
   int head_dim = 2;
   if (key_cache.size(2) != num_heads && key_cache.size(1) == num_heads) {
