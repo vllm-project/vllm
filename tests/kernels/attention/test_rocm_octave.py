@@ -19,19 +19,16 @@ def _arch() -> str | None:
     if not current_platform.is_rocm():
         return None
     from vllm.platforms.rocm import get_cdna_version, get_rdna_version
-    
+
+    # get_rdna_version() is a float (3.5 for RDNA3.5): compare ranges and map
+    # to a fixed name, never f"rdna{version}" ("rdna4.0" would skip RDNA4).
     rdna = get_rdna_version()
-    if rdna in (3, 3.5, 4):
-        return f"rdna{rdna}"
+    if 4 <= rdna < 5:
+        return "rdna4"
+    if 3 <= rdna < 4:  # RDNA3 and RDNA3.5 share the WMMA tier
+        return "rdna3"
     return "cdna3" if get_cdna_version() == 3 else None
 
-def _wmma_chip() -> bool:
-    """The chips with the WMMA decode and prefill (octave_arch.cuh)."""
-    if not current_platform.is_rocm():
-        return False
-    from vllm.platforms.rocm import get_rdna_version, on_rdna
-
-    return on_rdna() and 3 <= get_rdna_version() < 4  
 
 ARCH = _arch()
 pytestmark = pytest.mark.skipif(
@@ -1064,8 +1061,8 @@ def _prefill(
     torch.ops._C.octave_rotate(out, signs, False, True)
     return out
 
-  
-@pytest.mark.skipif(not _wmma_chip(), reason="WMMA tier is RDNA3 or RDNA3.5 only")
+
+@pytest.mark.skipif(ARCH != "rdna3", reason="WMMA tier is RDNA3 or RDNA3.5 only")
 @pytest.mark.parametrize("cache_dtype", CACHE_DTYPES)
 def test_decode_runs_wmma_tier(cache_dtype):
     """use_wmma=True runs the WMMA decode on the chips that have it, instead of
@@ -1099,7 +1096,7 @@ def test_decode_runs_wmma_tier(cache_dtype):
     assert _rel(portable, ref) < 2e-2
     assert not torch.equal(wmma, portable)
 
-    
+
 @pytest.mark.skipif(ARCH != "rdna4", reason="concurrent test targets RDNA4 runtime")
 def test_rdna4_concurrent_decode_has_per_call_state(kernel):
     """Two HIP streams can use the shared geometry engine without state leaks."""
