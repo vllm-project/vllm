@@ -263,13 +263,16 @@ class Base(
 
         # Create weight name to module qualname mapper
         self._create_hf_to_vllm_mapper()
+        # Apply mapping to quantization config if needed
+        self._maybe_apply_model_mapping()
+        self._split_gptq_modules_to_quantize()
         # Remove layers not on this pipeline parallel rank
         self.start_layer, self.end_layer = self._pp_indices()
         self.pipeline_parallel()
         # Skip the device sync of rope updates where `inv_freq` can be fixed
         maybe_disable_dynamic_rope_update(self.model.get_decoder(), vllm_config)
         # Substitute remaining layers with vLLM's layers as needed
-        self.recursive_replace()
+        self.replace_modules()
         # Create attention instances for KV cache allocation
         self._create_attention_instances(prefix)
 
@@ -428,7 +431,6 @@ class Base(
         - Transformers weight renaming from `WeightRenaming`
         - Checkpoints saved with a base model prefix that is not `model`
         - Checkpoints saved with no base model prefix
-        - Any quantization config specific mappings
         """
         orig_to_new_renaming: list[WeightRenaming] = []
         orig_to_new_regex: dict[re.Pattern, str | None] = {}
@@ -482,26 +484,22 @@ class Base(
             orig_to_new_regex=orig_to_new_regex,
         )
 
-        # Apply mapping to quantization config if needed
-        self._maybe_apply_model_mapping()
-        # GPTQ names its quantized modules as the checkpoint does (see
-        # `maybe_update_config`), so name the pieces a converter splits them into
-        if isinstance(quant_config := self.quant_config, AutoGPTQConfig):
-            converters = self.weight_converters
-            targets = {
-                p: c.target_patterns for c in converters for p in c.source_patterns
-            }
-            names = []
-            for name in quant_config.modules_in_block_to_quantize:
-                weight, pattern = rename_source_key(f"{name}.weight", [], converters)
-                if pattern is None:
-                    names.append(name)
-                    continue
-                pieces = [
-                    weight.replace(targets[pattern][0], t) for t in targets[pattern]
-                ]
-                names += [piece.removesuffix(".weight") for piece in pieces]
-            quant_config.modules_in_block_to_quantize = names
+    def _split_gptq_modules_to_quantize(self):
+        """Name the pieces a converter splits GPTQ's quantized modules into, which GPTQ
+        names as the checkpoint does (see `AutoGPTQConfig.maybe_update_config`)."""
+        if not isinstance(quant_config := self.quant_config, AutoGPTQConfig):
+            return
+        converters = self.weight_converters
+        targets = {p: c.target_patterns for c in converters for p in c.source_patterns}
+        names = []
+        for name in quant_config.modules_in_block_to_quantize:
+            weight, pattern = rename_source_key(f"{name}.weight", [], converters)
+            if pattern is None:
+                names.append(name)
+                continue
+            pieces = [weight.replace(targets[pattern][0], t) for t in targets[pattern]]
+            names += [piece.removesuffix(".weight") for piece in pieces]
+        quant_config.modules_in_block_to_quantize = names
 
     def _weight_conversions(self) -> list[WeightTransform]:
         """The Transformers weight conversions that apply to `self.model`."""
@@ -659,8 +657,12 @@ class Base(
         )
         return embeddings
 
-    def recursive_replace(self):
-        """Recursively replace modules in the model as needed.
+    def replace_modules(self):
+        """Replace modules in `self.model` as needed (see `recursive_replace`)."""
+        self.recursive_replace(self.model, prefix="model")
+
+    def recursive_replace(self, root: nn.Module, prefix: str):
+        """Recursively replace modules in `root`, at `prefix`, as needed.
 
         Currently, this replaces:
 
@@ -727,7 +729,7 @@ class Base(
                 type(self.model).__name__,
             )
         # Decoder layers are detected as they are built, after their pre-replace hook
-        fusers = Fusers(self.model, self.vllm_config, skip=decoder_layers)
+        fusers = Fusers(root, self.vllm_config, skip=decoder_layers)
 
         def _materialise(module: nn.Module, prefix: str) -> nn.Module:
             """Initialise `module` as `__init__` would, so it can be offloaded early."""
@@ -819,7 +821,7 @@ class Base(
                 setattr(module, child_name, new_module)
                 log_replacement(qual_name, child_module, new_module)
 
-        _recursive_replace(self.model, prefix="model")
+        _recursive_replace(root, prefix=prefix)
 
         self.hf_to_vllm_mapper |= WeightsMapper(orig_to_new_stacked=orig_to_new_stacked)
 
