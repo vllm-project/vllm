@@ -5361,6 +5361,64 @@ async fn chat_structured_outputs_use_configured_backend() {
     }
 }
 
+/// A JSON schema xgrammar would enforce only in part is rejected with the same
+/// error whether it stays on its own field (no tools) or a parser composes it
+/// into the output grammar (with tools).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn chat_rejects_unsupported_json_schema_composed_into_output_grammar() {
+    let (chat, _engine_task) = test_models_with_engine_outputs_and_backend(
+        b"engine-composed-schema-check",
+        default_stream_output_specs(),
+        Arc::new(FakeChatBackend::new().with_parser_selections(
+            ParserSelection::Explicit("qwen3_coder".to_string()),
+            ParserSelection::Auto,
+        )),
+    )
+    .await;
+    let mut app = build_router(Arc::new(AppState::new(
+        vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()],
+        chat,
+    )));
+
+    let mut errors = Vec::new();
+    for with_tools in [false, true] {
+        let mut body = json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 2,
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "answer",
+                    "schema": {"type": "array", "uniqueItems": true},
+                },
+            },
+        });
+        if with_tools {
+            body["tools"] = json!([{
+                "type": "function",
+                "function": {"name": "lookup", "parameters": {"type": "object"}, "strict": true},
+            }]);
+        }
+        let (status, json) = post_json(&mut app, "/v1/chat/completions", body).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "with_tools={with_tools}: {json}"
+        );
+        errors.push(json["error"].clone());
+    }
+    assert_eq!(errors[0], errors[1]);
+    expect_test::expect![[r#"
+        {
+          "message": "invalid structured outputs params: The provided JSON schema contains features not supported by xgrammar.",
+          "type": "BadRequestError",
+          "param": "structured_outputs",
+          "code": 400
+        }"#]].assert_eq(&serde_json::to_string_pretty(&errors[0]).unwrap());
+}
+
 /// `allowed_tools` restricts the calls the grammar admits to the allowed
 /// subset, in both modes, while plain `required` admits every tool.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
