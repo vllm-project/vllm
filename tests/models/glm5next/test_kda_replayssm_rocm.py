@@ -496,15 +496,21 @@ def test_check_supported_validation():
             (torch.bfloat16, torch.float32),
             -5.0,
         )
-    # Invalid: lower_bound too negative (exp underflow)
+    # Invalid: head_dim=64 does not fit RING_LEN=32 rings in one Mamba page
+    with pytest.raises(ValueError, match="head_dim"):
+        kda_replayssm.check_supported(
+            _cfg(num_spec=5), 16, 64, (torch.bfloat16, torch.float32), -5.0
+        )
+    # Invalid: non-negative lower_bound
     with pytest.raises(ValueError, match="lower bound"):
         kda_replayssm.check_supported(
-            _cfg(num_spec=8), 16, 128, (torch.bfloat16, torch.float32), -10.0
+            _cfg(num_spec=8), 16, 128, (torch.bfloat16, torch.float32), 0.0
         )
 
 
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="Requires ROCm")
-def test_glm5next_kda_layer_forward_replayssm_vs_stock():
+@pytest.mark.parametrize("conv_dim_first", [False, True], ids=["SD", "DS"])
+def test_glm5next_kda_layer_forward_replayssm_vs_stock(conv_dim_first):
     """Exercise Glm5NextLinearAttention._forward directly with use_replayssm=True
     (pure spec-verify and mixed prefill+spec) against stock fused_recurrent_kda."""
     from vllm.config import VllmConfig
@@ -532,7 +538,7 @@ def test_glm5next_kda_layer_forward_replayssm_vs_stock():
         layer.kda_prefill_backend = "triton"
         layer.kda_prefill_conv = "triton"
         layer.kda_decode_backend = "replayssm" if use_replayssm else "triton"
-        layer._conv_state_dim_first = False
+        layer._conv_state_dim_first = conv_dim_first
         layer._triton_checkpoint_spec = None
         layer._checkpoint_exporter = None
         layer.use_replayssm = use_replayssm
@@ -555,14 +561,17 @@ def test_glm5next_kda_layer_forward_replayssm_vs_stock():
     layer_s.A_log = layer_r.A_log.clone()
     layer_s.dt_bias = layer_r.dt_bias.clone()
 
-    conv0 = torch.randn(n, t + 2, 3 * h * D, generator=g, device=device).bfloat16()
+    conv0_sd = torch.randn(n, t + 2, 3 * h * D, generator=g, device=device).bfloat16()
+    conv0 = conv0_sd.transpose(-1, -2).contiguous() if conv_dim_first else conv0_sd
+    conv_shape = (3 * h * D, t + 2) if conv_dim_first else (t + 2, 3 * h * D)
     state0 = torch.randn(n, h, D, D, generator=g, device=device) * 0.05
 
-    # Allocate ReplaySSM pages (slot + ring_slot)
+    # Allocate ReplaySSM pages (n spec slots + n ring slots + 1 prefill slot)
     conv_bytes, state_bytes = conv0[0].nbytes, state0[0].nbytes
     page = max(conv_bytes + state_bytes, h * R * D * 12)
-    pages = torch.zeros(2 * n + 1, page, dtype=torch.int8, device=device)
-    conv_r = pages[:, :conv_bytes].view(torch.bfloat16).view(-1, t + 2, 3 * h * D)
+    num_pages_r = 2 * n + 2
+    pages = torch.zeros(num_pages_r, page, dtype=torch.int8, device=device)
+    conv_r = pages[:, :conv_bytes].view(torch.bfloat16).view(-1, *conv_shape)
     state_r = (
         pages[:, conv_bytes : conv_bytes + state_bytes]
         .view(torch.float32)
@@ -571,22 +580,22 @@ def test_glm5next_kda_layer_forward_replayssm_vs_stock():
     rings_r = kda_replayssm.ring_views(pages, h, D, torch.float32)
     slot_r = torch.arange(1, n + 1, device=device, dtype=torch.int32)
     ring_slot_r = torch.arange(n + 1, 2 * n + 1, device=device, dtype=torch.int32)
+    prefill_slot_r = 2 * n + 1
     conv_r[slot_r.long()] = conv0
     state_r[slot_r.long()] = state0
     layer_r.kv_cache = (conv_r, state_r, *rings_r)
     layer_r._replayssm_ring_start = torch.zeros(
-        2 * n + 1, dtype=torch.int32, device=device
+        num_pages_r, dtype=torch.int32, device=device
     )
     layer_r._replayssm_prev_num_accepted = torch.zeros(
-        2 * n + 1, dtype=torch.int32, device=device
+        num_pages_r, dtype=torch.int32, device=device
     )
 
-    # Stock cache (n * t blocks)
+    # Stock cache (n * t blocks + 1 prefill slot)
     idx_s = torch.arange(1, n * t + 1, device=device, dtype=torch.int32).view(n, t)
-    conv_s = torch.zeros(
-        n * t + 1, t + 2, 3 * h * D, dtype=torch.bfloat16, device=device
-    )
-    state_s = torch.zeros(n * t + 1, h, D, D, dtype=torch.float32, device=device)
+    prefill_slot_s = n * t + 1
+    conv_s = torch.zeros(n * t + 2, *conv_shape, dtype=torch.bfloat16, device=device)
+    state_s = torch.zeros(n * t + 2, h, D, D, dtype=torch.float32, device=device)
     conv_s[idx_s[:, 0].long()] = conv0
     state_s[idx_s[:, 0].long()] = state0
     layer_s.kv_cache = (conv_s, state_s)
@@ -663,3 +672,181 @@ def test_glm5next_kda_layer_forward_replayssm_vs_stock():
             flush, acc, c_cur + acc
         )
         acc_prev = acc
+
+    # Step 5: mixed prefill + spec-verify batch through Glm5NextLinearAttention._forward
+    q_spec = torch.tensor([t, max(1, t - 2), t - 1], dtype=torch.int32, device=device)
+    qsl_spec = F.pad(q_spec.cumsum(0), (1, 0)).int()
+    m_spec = int(qsl_spec[-1])
+    m_prefill = 10
+    m_tot = m_prefill + m_spec
+    from vllm.v1.attention.backends.gdn_attn import compute_causal_conv1d_metadata
+
+    qsl_ns_cpu = torch.tensor([0, m_prefill], dtype=torch.int32)
+    qsl_ns = qsl_ns_cpu.to(device)
+    nums_dict, batch_ptr, token_chunk_offset_ptr = compute_causal_conv1d_metadata(
+        qsl_ns_cpu, device=device
+    )
+    qkv = torch.randn(m_tot, 3 * h * D, generator=g, device=device).bfloat16()
+    g1 = torch.randn(1, m_tot, h, D, generator=g, device=device).bfloat16()
+    beta = torch.randn(1, m_tot, h, generator=g, device=device).bfloat16()
+    g2 = torch.randn(m_tot, h, D, generator=g, device=device).bfloat16()
+    ns_idx = torch.arange(0, m_prefill, dtype=torch.long, device=device)
+    sp_idx = torch.arange(m_prefill, m_tot, dtype=torch.long, device=device)
+    has_init = torch.tensor([False], dtype=torch.bool, device=device)
+    seq_masks = torch.tensor([False] + [True] * n, dtype=torch.bool, device=device)
+
+    meta_r = GDNAttentionMetadata(
+        num_prefills=1,
+        num_prefill_tokens=m_prefill,
+        num_decodes=0,
+        num_decode_tokens=0,
+        num_spec_decodes=n,
+        num_spec_decode_tokens=m_spec,
+        num_actual_tokens=m_tot,
+        has_initial_state=has_init,
+        spec_query_start_loc=qsl_spec,
+        non_spec_query_start_loc=qsl_ns,
+        prefill_query_start_loc=qsl_ns,
+        spec_state_indices_tensor=torch.stack([slot_r, ring_slot_r], dim=1),
+        non_spec_state_indices_tensor=torch.tensor(
+            [prefill_slot_r], dtype=torch.int32, device=device
+        ),
+        prefill_state_indices=torch.tensor(
+            [prefill_slot_r], dtype=torch.int32, device=device
+        ),
+        prefill_has_initial_state=has_init,
+        spec_sequence_masks=seq_masks,
+        spec_token_indx=sp_idx,
+        non_spec_token_indx=ns_idx,
+        num_accepted_tokens=acc_prev,
+        nums_dict=nums_dict,
+        batch_ptr=batch_ptr,
+        token_chunk_offset_ptr=token_chunk_offset_ptr,
+    )
+    meta_s = GDNAttentionMetadata(
+        num_prefills=1,
+        num_prefill_tokens=m_prefill,
+        num_decodes=0,
+        num_decode_tokens=0,
+        num_spec_decodes=n,
+        num_spec_decode_tokens=m_spec,
+        num_actual_tokens=m_tot,
+        has_initial_state=has_init,
+        spec_query_start_loc=qsl_spec,
+        non_spec_query_start_loc=qsl_ns,
+        prefill_query_start_loc=qsl_ns,
+        spec_state_indices_tensor=idx_s,
+        non_spec_state_indices_tensor=torch.tensor(
+            [prefill_slot_s], dtype=torch.int32, device=device
+        ),
+        prefill_state_indices=torch.tensor(
+            [prefill_slot_s], dtype=torch.int32, device=device
+        ),
+        prefill_has_initial_state=has_init,
+        spec_sequence_masks=seq_masks,
+        spec_token_indx=sp_idx,
+        non_spec_token_indx=ns_idx,
+        num_accepted_tokens=acc_prev,
+        nums_dict=nums_dict,
+        batch_ptr=batch_ptr,
+        token_chunk_offset_ptr=token_chunk_offset_ptr,
+    )
+    out_r = torch.empty(1, m_tot, h, D, dtype=torch.bfloat16, device=device)
+    out_s = torch.empty(1, m_tot, h, D, dtype=torch.bfloat16, device=device)
+    with set_forward_context({layer_r.prefix: meta_r}, vllm_config=VllmConfig()):
+        layer_r._forward(qkv.clone(), g1, beta, out_r, g2)
+    with set_forward_context({layer_s.prefix: meta_s}, vllm_config=VllmConfig()):
+        layer_s._forward(qkv.clone(), g1, beta, out_s, g2)
+    torch.testing.assert_close(out_r, out_s, atol=2e-2, rtol=1.6e-2)
+    torch.testing.assert_close(
+        conv_r[slot_r.long()], conv_s[idx_s[:, 0].long()], atol=0, rtol=0
+    )
+    torch.testing.assert_close(
+        state_r[prefill_slot_r], state_s[prefill_slot_s], atol=1e-4, rtol=1e-4
+    )
+
+
+def test_verify_builder_full_cudagraph_staging_and_update_block_table():
+    """Full CUDA-graph staging and update_block_table must narrow wider block
+    tables (e.g. 3 columns when a prefill checkpoint block is allocated) to the
+    2-column `[state_slot, ring_slot]` ReplaySSM buffer without shape errors."""
+    block_size, num_spec, device = 16, 5, torch.device("cpu")
+    vllm_config = create_vllm_config(
+        model_name="Qwen/Qwen3.5-0.8B", block_size=block_size
+    )
+    vllm_config.speculative_config = SpeculativeConfig(
+        method="ngram", num_speculative_tokens=num_spec
+    )
+    vllm_config.cache_config.use_replayssm = True
+    vllm_config.cache_config.enable_prefix_caching = False
+    builder = kda_replayssm.KDAReplaySSMVerifyBackend.get_builder_cls()(
+        kv_cache_spec=MambaSpec(
+            block_size=block_size, shapes=((16, 64),), dtypes=(torch.float16,)
+        ),
+        layer_names=["layer.0"],
+        vllm_config=vllm_config,
+        device=device,
+    )
+    builder.use_full_cuda_graph = True
+
+    seq_lens = [20, 47]
+    common = create_common_attn_metadata(
+        BatchSpec(seq_lens=seq_lens, query_lens=[num_spec + 1] * len(seq_lens)),
+        block_size,
+        device,
+    )
+    # 3 columns (state, ring, extra checkpoint column) > 2-column staging buffer
+    table = torch.tensor([[1, 2, 3], [4, 5, 6]], dtype=torch.int32)
+    common.block_table_tensor = table
+    meta = builder.build(
+        0,
+        common,
+        num_accepted_tokens=torch.ones(len(seq_lens), dtype=torch.int32),
+        num_decode_draft_tokens_cpu=torch.full((len(seq_lens),), num_spec),
+    )
+    torch.testing.assert_close(meta.spec_state_indices_tensor, table[:, :2])
+
+    table2 = torch.tensor([[11, 12, 13], [14, 15, 16]], dtype=torch.int32)
+    updated = builder.update_block_table(meta, table2, common.slot_mapping)
+    torch.testing.assert_close(updated.spec_state_indices_tensor, table2[:, :2])
+
+
+def test_glm5next_model_state_prepare_attn_sets_replayssm_trackers(monkeypatch):
+    """Glm5NextModelState.prepare_attn must populate _replayssm_query_start_loc
+    and _is_prefilling_gpu from GDNAttentionMetadata (pure spec, pure prefill,
+    and mixed batches) so _publish_replayssm_trackers succeeds."""
+    from vllm.models.glm5next.nvidia.model_state import Glm5NextModelState
+    from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+    from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
+
+    state = object.__new__(Glm5NextModelState)
+    state._use_replayssm_trackers = True
+    state._replayssm_query_start_loc = None
+    state._is_prefilling_gpu = torch.zeros(8, dtype=torch.bool)
+
+    qsl = torch.tensor([0, 6, 12, 20], dtype=torch.int32)
+    batch = SimpleNamespace(num_reqs=3, query_start_loc=qsl)
+
+    for masks, expected_prefill in [
+        (torch.tensor([True, True, False]), [False, False, True]),
+        (None, [True, True, True]),
+        (torch.tensor([True, True, True]), [False, False, False]),
+    ]:
+        meta = GDNAttentionMetadata(
+            num_prefills=0,
+            num_prefill_tokens=0,
+            num_decodes=0,
+            num_decode_tokens=0,
+            num_spec_decodes=0,
+            num_spec_decode_tokens=0,
+            num_actual_tokens=0,
+            spec_sequence_masks_cpu=masks,
+        )
+        monkeypatch.setattr(
+            MambaHybridModelState,
+            "prepare_attn",
+            lambda self, *a, _m=meta, **kw: {"layers.0.linear_attn": _m},
+        )
+        state.prepare_attn(batch)
+        assert state._replayssm_query_start_loc is qsl
+        assert state._is_prefilling_gpu[:3].tolist() == expected_prefill

@@ -84,7 +84,6 @@ def check_supported(
     num_spec = vllm_config.num_speculative_tokens
     query_len = 1 + num_spec
     window = cache_config.replayssm_buffer_len
-    min_lower_bound = math.log(torch.finfo(torch.float32).tiny) / max(query_len, 1)
     unsupported = {
         "non-ROCm platforms": not current_platform.is_rocm(),
         f"{num_spec} speculative tokens (needs 1..{WINDOW - 1})": not (
@@ -95,8 +94,8 @@ def check_supported(
         ),
         "--mamba-backend other than triton": vllm_config.mamba_config.backend
         != MambaBackendEnum.TRITON,
-        f"head_dim {head_dim} (needs power of 2 >= 64)": (
-            head_dim < 64 or (head_dim & (head_dim - 1)) != 0
+        f"head_dim {head_dim} (needs power of 2 >= 128)": (
+            head_dim < 128 or (head_dim & (head_dim - 1)) != 0
         ),
         f"num_heads {num_heads} <= 0": num_heads <= 0,
         "a model or conv dtype other than bf16": (
@@ -107,8 +106,8 @@ def check_supported(
         f"recurrent state dtype {state_dtypes[1]} (needs float32 or bfloat16)": (
             state_dtypes[1] not in (torch.float32, torch.bfloat16)
         ),
-        f"a gate lower bound outside ({min_lower_bound:.2f}, 0)": (
-            lower_bound is None or not (min_lower_bound < lower_bound < 0)
+        "a missing or non-negative gate lower bound": (
+            lower_bound is None or not (lower_bound < 0)
         ),
     }
     reasons = [reason for reason, bad in unsupported.items() if bad]
@@ -136,12 +135,11 @@ def step_cursors(layer, metadata: GDNAttentionMetadata) -> StepCursors:
     assert metadata.num_spec_decodes and not metadata.num_decodes
     assert metadata.spec_query_start_loc is not None
     assert metadata.spec_state_indices_tensor is not None
-    n = metadata.num_spec_decodes
-    slot = metadata.spec_state_indices_tensor[:n, 0].contiguous()
+    slot = metadata.spec_state_indices_tensor[:, 0].contiguous()
     cursors = StepCursors(
-        query_start_loc=metadata.spec_query_start_loc[: n + 1],
+        query_start_loc=metadata.spec_query_start_loc,
         slot=slot,
-        ring_slot=metadata.spec_state_indices_tensor[:n, 1].contiguous(),
+        ring_slot=metadata.spec_state_indices_tensor[:, 1].contiguous(),
         ring_start=layer._replayssm_ring_start.index_select(0, slot),
         num_committed=layer._replayssm_prev_num_accepted.index_select(0, slot),
     )
