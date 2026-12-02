@@ -545,7 +545,7 @@ class ResponsesRequest(OpenAIBaseModel):
     tools: list[Tool] = Field(default_factory=list)
     top_logprobs: TopLogprobsParam = 0
     top_p: float | None = None
-    top_k: int | None = None
+    top_k: int | None = Field(None, le=_INT64_MAX)
     min_p: float | None = None
     truncation: Literal["auto", "disabled"] | None = "disabled"
     user: str | None = None
@@ -699,6 +699,7 @@ class ResponsesRequest(OpenAIBaseModel):
     stop: StopParam = []
     stop_token_ids: list[int] | None = []
     ignore_eos: bool = False
+    min_tokens: int = 0
     thinking_token_budget: ThinkingTokenBudget = None
     vllm_xargs: dict[str, str | int | float | list[str | int | float]] | None = Field(
         default=None,
@@ -730,6 +731,22 @@ class ResponsesRequest(OpenAIBaseModel):
     @classmethod
     def _normalize_prompt_cache_retention(cls, value: object) -> object:
         return "in_memory" if value == "in-memory" else value
+
+    @field_validator("top_logprobs", mode="before")
+    @classmethod
+    def _validate_top_logprobs(cls, value: object) -> object:
+        if value is not None and (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or isinstance(value, float)
+            and not value.is_integer()
+        ):
+            raise VLLMValidationError(
+                "`top_logprobs` must be an integer.",
+                parameter="top_logprobs",
+                value=value,
+            )
+        return value
 
     def build_chat_params(
         self,
@@ -901,6 +918,7 @@ class ResponsesRequest(OpenAIBaseModel):
             top_k=top_k,
             min_p=min_p,
             max_tokens=max_tokens,
+            min_tokens=self.min_tokens,
             logprobs=self.top_logprobs if self.is_include_output_logprobs() else None,
             stop=stop,
             stop_token_ids=self.stop_token_ids,
