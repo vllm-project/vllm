@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from collections.abc import Callable, Sequence
-from typing import Any, cast
+from typing import Any
 
 from tqdm.auto import tqdm
 
@@ -38,8 +38,6 @@ from .types import (
 )
 
 logger = init_logger(__name__)
-
-_INLINE_RENDER_MAX_BYTES = 256
 
 
 class PoolingOfflineMixin(OfflineInferenceMixin):
@@ -448,18 +446,10 @@ class PoolingOfflineMixin(OfflineInferenceMixin):
         added_request_ids: set[str] = set()
 
         render_params = list(request_factory())
-        # A single pool thread rendering short text only competes for the GIL
-        # with this thread, which adds the requests to an engine in another
-        # process. Long inputs release the GIL while tokenizing and keep the pool.
-        inline = (
-            (self.model_config.renderer_num_workers or 1) == 1
-            and not isinstance(self.llm_engine.engine_core, InprocClient)
-            and all(
-                isinstance(prompt := params.get("prompts"), dict)
-                and prompt.keys() == {"prompt"}
-                and len(prompt["prompt"].encode()) <= _INLINE_RENDER_MAX_BYTES
-                for params in cast("list[dict[str, Any]]", render_params)
-            )
+        # The in-process engine runs the forward pass on this thread, so a
+        # pool thread overlaps rendering with it.
+        inline = not isinstance(self.llm_engine.engine_core, InprocClient) and all(
+            map(io_processor.should_render_inline, render_params)
         )
         it = (
             (io_processor.render(params) for params in render_params)

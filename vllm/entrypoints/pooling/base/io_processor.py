@@ -39,6 +39,8 @@ from ..types import (
     ScoringRenderParams,
 )
 
+_INLINE_RENDER_MAX_BYTES = 256
+
 
 class PoolingIOProcessor:
     """Processor for handling preprocessing & postprocessing ops for pooling requests.
@@ -72,9 +74,31 @@ class PoolingIOProcessor:
 
         # Shared thread pool executor for preprocessing
         self._executor: Executor = self.renderer._executor
-        self.render_async = make_async(
+        self._render_in_pool = make_async(
             self._render_with_media_budgets, executor=self._executor
         )
+
+    def should_render_inline(self, render_params: AnyRenderParam) -> bool:
+        """Whether to render on the calling thread instead of the pool.
+
+        A single pool thread rendering short text only competes for the GIL
+        with the thread that submits the requests. Long inputs release the GIL
+        while tokenizing and keep the pool.
+        """
+        prompt = cast("dict[str, Any]", render_params).get("prompts")
+        return (
+            (self.model_config.renderer_num_workers or 1) == 1
+            and isinstance(prompt, dict)
+            and prompt.keys() == {"prompt"}
+            and len(prompt["prompt"].encode()) <= _INLINE_RENDER_MAX_BYTES
+        )
+
+    async def render_async(
+        self, render_params: AnyRenderParam, budgets: MediaRequestBudgets
+    ) -> PoolingEngineInput:
+        if self.should_render_inline(render_params):
+            return self._render_with_media_budgets(render_params, budgets)
+        return await self._render_in_pool(render_params, budgets)
 
     def _render_with_media_budgets(
         self, render_params: AnyRenderParam, budgets: MediaRequestBudgets

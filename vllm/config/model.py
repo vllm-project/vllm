@@ -455,7 +455,11 @@ class ModelConfig:
     this setting has no effect there (the offline default is 1). Offline
     pooling (`LLM.embed`, `LLM.encode`, `LLM.classify`, `LLM.score`) is the
     exception: above 1, requests are rendered concurrently on the pool,
-    which helps for long inputs."""
+    which helps for long inputs.
+
+    With one worker, pooling models render text prompts of up to 256 bytes
+    on the calling thread (online: the event loop thread) instead of the
+    pool."""
 
     # Pooler config
     pooler_config: PoolerConfig | None = None
