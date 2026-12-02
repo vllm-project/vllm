@@ -10,7 +10,7 @@ from tests.utils import RemoteOpenAIServer
 
 # Model name constants used across tests
 MODEL_NAME_SMOLLM = "HuggingFaceTB/SmolLM2-135M-Instruct"
-LORA_ADAPTER_NAME_SMOLLM = "vllm-project/smollm-135m-lora-fineweb-faroese"
+LORA_ADAPTER_NAME_SMOLLM = "vllm/smollm-135m-lora-fineweb-faroese"
 
 # SageMaker header constants
 HEADER_SAGEMAKER_CLOSED_SESSION_ID = "X-Amzn-SageMaker-Closed-Session-Id"
@@ -27,7 +27,7 @@ def smollm2_lora_files():
 
 
 @pytest.fixture(scope="module")
-def basic_server_with_lora(request: pytest.FixtureRequest, smollm2_lora_files):
+def basic_server_with_lora(smollm2_lora_files):
     """Basic server fixture with standard configuration."""
     args = [
         "--dtype",
@@ -43,7 +43,6 @@ def basic_server_with_lora(request: pytest.FixtureRequest, smollm2_lora_files):
         "2",
         "--max-num-seqs",
         "64",
-        *getattr(request, "param", []),
     ]
 
     envs = {

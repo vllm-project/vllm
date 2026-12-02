@@ -97,6 +97,7 @@ denial of service:
 | `VLLM_MAX_MEDIA_REQUEST_DOWNLOAD_SIZE_MB` | `256` | Maximum total HTTP media bytes downloaded for one request, including concurrent downloads and retried attempts. Enforced while streaming. |
 | `VLLM_MAX_IMAGE_PIXELS` | `178956970` (~179M pixels) | Maximum decoded image size in pixels. Images exceeding this are rejected before raster memory is allocated. Default matches PIL's built-in 2x decompression-bomb threshold (~680 MB for RGB). |
 | `VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES` | `715827880` (~683 MiB) | Maximum aggregate decoded image, video-frame, and audio bytes in one request. Images are charged at four bytes per pixel before decoding; audio is limited before decoding; video frames are charged at three bytes per pixel after frame sampling and before decoding. |
+| `VLLM_MAX_MEDIA_PREPROCESSING_BYTES` | `715827880` (~683 MiB) | Maximum estimated preprocessing bytes per prompt in the supported Python processors below. This setting is independent of the request decode budget. |
 | `VLLM_MAX_AUDIO_CLIP_FILESIZE_MB` | `25` | Maximum compressed filesize in MB for a single audio file. Enforced on all audio inputs (multimodal chat URLs, speech-to-text uploads, data: URLs, and local file paths) before decoding begins. |
 | `VLLM_MAX_AUDIO_DECODE_DURATION_S` | `600` | Maximum decoded audio duration in seconds. Prevents compressed audio from expanding into gigabytes of float32 PCM. |
 | `VLLM_MAX_AUDIO_DECODE_BYTES` | `268435456` (256 MiB) | Maximum float32 PCM bytes that audio decoding may allocate. Guards against sample-rate forgery where an inflated header sample rate bypasses the duration guard while the actual frame count causes a multi-GiB allocation. |
@@ -108,6 +109,43 @@ online pooling, scoring, reranking, embedding, and batched chat requests.
 Setting any of these to `0` disables the corresponding limit. This is **not
 recommended** for deployments exposed to untrusted users, as it removes the
 protection against resource-exhaustion attacks.
+
+### 6. Media preprocessing limit
+
+The supported Python processors account for their allocations as follows.
+The image and video tensor checks count items processed on the current
+request. Cached items skip preprocessing, so a warm cache can admit a prompt
+that a cold cache rejects. FunAudioChat's waveform item cap runs before cache
+lookup.
+
+- FunAudioChat derives a waveform item cap from peak buffers for padding, FFT,
+  and log-Mel feature extraction. After decoding, it also counts waveform
+  copies using each clip's sample count. The configured multimodal item limit
+  applies to waveforms and `audio_embeds`.
+- Nano Nemotron VL estimates host-side image preprocessing. The CPU resize
+  path accounts for resized tiles, resize temporaries, and concatenation. It
+  includes the largest full-resolution float32 source buffer when CPU
+  normalization is enabled. The dynamic tiler charges the full-resolution
+  `uint8` images staged for upload when resizing on the device.
+- DeepSeek-VL2 and Molmo2 account for image tiles and temporary tensors before
+  materializing them.
+- DeepSeek-OCR and Unlimited-OCR account for all global views and local tiles
+  in the document plus temporary buffers for one view. Size the limit for the
+  page count and crop settings when serving long multi-page scans.
+- Qwen3-VL and LLaVA-OneVision reserve video pixel tensor bytes before each
+  clip is processed, then check the actual output bytes. Qwen3-VL also counts
+  the concatenated output while the individual tensors are live. In the Python
+  frontend, both processors accept up to 32 videos per prompt by default.
+  The Qwen3-VL default also applies to processors that
+  inherit from it: Qwen3.5, Qwen3-VL-MoE, Cosmos3, Cosmos3-Edge,
+  InternS1-Pro, InternS2-Preview, InternS2-Mobius, LFM3-VL, LFM3-Omni,
+  ColQwen3, ColQwen3.5, Alpamayo2-Super, and D3. Configure the count with
+  `--limit-mm-per-prompt.video`. Frame, size, and embedding options alone do
+  not change the default count.
+- Gemma 4 and EmbeddingGemma2 reserve video patch tensor bytes before each
+  clip is processed and account for the concatenated output while the
+  individual tensors are live. EmbeddingGemma2 counts the frames the processor
+  will keep when processor-side sampling is enabled.
 
 ## Security and Firewalls: Protecting Exposed vLLM Systems
 
@@ -195,7 +233,7 @@ The following endpoints **do not require authentication** even when `--api-key` 
 
 **Inference endpoints:**
 
-- `/invocations` - SageMaker-compatible endpoint (routes to the same inference functions as `/v1` endpoints), unless `--disable-sagemaker-integration` is passed
+- `/invocations` - SageMaker-compatible endpoint (routes to the same inference functions as `/v1` endpoints)
 - `/generative_scoring` - Generative scoring API
 - `/pooling` - Pooling API
 - `/classify` - Classification API
@@ -227,7 +265,8 @@ The following endpoints **do not require authentication** even when `--api-key` 
 - `/tokenize` - Tokenize text (not gated by `--enable-scale-out`)
 - `/detokenize` - Detokenize tokens
 - `/health` - Health check
-- `/ping` - SageMaker health check, unless `--disable-sagemaker-integration` is passed
+- `/health_generate` - Generation readiness check (runs a GPU probe on idle engines)
+- `/ping` - SageMaker health check
 - `/version` - Version information
 - `/load` - Server load metrics
 
@@ -259,8 +298,6 @@ These endpoints are only available when profiling is enabled and should only be 
 
 **Note:** The `/invocations` endpoint is particularly concerning as it provides unauthenticated access to the same inference capabilities as the protected `/v1` endpoints.
 
-**Note:** The SageMaker routes, including `/invocations`, `/ping` and the `/adapters` aliases for runtime LoRA management, are registered by default so that existing SageMaker deployments keep working. Servers that do not run on SageMaker can leave them out with `--disable-sagemaker-integration`; see [Minimize Exposed Endpoints](#1-minimize-exposed-endpoints).
-
 ### Security Implications
 
 An attacker who can reach the vLLM HTTP server can:
@@ -284,8 +321,6 @@ An attacker who can reach the vLLM HTTP server can:
 Similarly, never enable profiler endpoints in production.
 
 **Be cautious with `--enable-tokenizer-info-endpoint`:** Only enable the `/tokenizer_info` endpoint if you need to expose tokenizer configuration information. This endpoint reveals chat templates and tokenizer settings that may contain sensitive implementation details or prompt engineering strategies.
-
-**Leave out the SageMaker integration when it is unused:** On the Python frontend, the server registers the SageMaker routes and runs the SageMaker bootstrap by default, for compatibility with existing SageMaker deployments. Besides `/ping` and `/invocations`, the bootstrap imports and runs `<SAGEMAKER_MODEL_PATH>/model.py` when that file exists (the directory defaults to `/opt/ml/model/`, the file name is set by `CUSTOM_SCRIPT_FILENAME`), and installs the handlers and middleware named by `CUSTOM_FASTAPI_PING_HANDLER`, `CUSTOM_FASTAPI_INVOCATION_HANDLER`, `CUSTOM_PRE_PROCESS`, `CUSTOM_POST_PROCESS` and `CUSTOM_FASTAPI_MIDDLEWARE_*`. Unless the server runs on SageMaker, pass `--disable-sagemaker-integration` to skip the routes, the bootstrap, and that code loading.
 
 #### 2. Deploy Behind a Reverse Proxy
 
@@ -440,6 +475,8 @@ An attacker who can reach the gRPC port can:
 vLLM assumes that its cache directories are **private and trusted**. Cache contents are loaded without cryptographic integrity verification, including formats that support arbitrary code execution. If an untrusted user or process can write to vLLM's cache directories, they may be able to crash vLLM or cause it to execute arbitrary code.
 
 **Do not share vLLM cache directories with untrusted users or mount them from untrusted storage.** Treat the cache directory with the same care as the vLLM installation itself.
+
+Use [`ExampleConnector`](../features/disagg_prefill.md) only in a trusted test environment. It writes KV cache data to disk. Set `shared_storage_path` to a private directory shared by the vLLM processes running the test.
 
 ### Cache Directory Configuration
 
