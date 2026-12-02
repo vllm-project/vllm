@@ -330,6 +330,7 @@ from vllm.v1.kv_cache_interface import (
     get_kv_quant_mode,
     is_quantized_kv_cache,
 )
+from vllm.v1.specialized_backend.slots import MLA_FUSED_UK_QUERY
 
 if TYPE_CHECKING:
     from vllm.v1.attention.backends.mla.index_group import (
@@ -466,6 +467,14 @@ class MLAAttention(nn.Module, AttentionLayerBase):
     supports_sparse_pcp_cudagraph: bool = False
     # Models using a compatible paged sparse backend may opt in.
     supports_fp8_ds_mla_sliding_window: ClassVar[bool] = False
+
+    @staticmethod
+    def register_fused_uk_query(impl: Callable[..., Any], *, owner: str) -> None:
+        """Registration point for a selected specialized backend
+        (vllm/v1/specialized_backend/slots.py): a fused W_UK + RoPE (+ query
+        quantize) projection; it returns None for shapes it does not cover (the
+        stock projection runs them). Empty by default."""
+        MLA_FUSED_UK_QUERY.register(impl, owner=owner)
 
     def __init__(
         self,

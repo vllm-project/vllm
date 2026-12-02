@@ -5,8 +5,9 @@
 import bisect
 import functools
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
 
@@ -44,6 +45,10 @@ from vllm.v1.attention.backends.mla.sparse_utils import (
 )
 from vllm.v1.attention.ops.metadata import compute_token_to_req_indices
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec, is_quantized_kv_cache
+from vllm.v1.specialized_backend.slots import (
+    FLASHINFER_MLA_SPARSE_PREFILL,
+    FLASHINFER_MLA_SPARSE_PREFILL_KV_INSERT,
+)
 
 if TYPE_CHECKING:
     from vllm.model_executor.models.deepseek_v2 import Indexer
@@ -56,6 +61,20 @@ _TRTLLM_GEN_MAX_REQUESTS = 65535
 
 class _FlashInferMLASparseBackendBase(AttentionBackend):
     """Common metadata for concrete FlashInfer sparse MLA backends."""
+
+    # Registration points for a selected specialized backend
+    # (vllm/v1/specialized_backend/slots.py). Empty: the stock prefill path.
+    @staticmethod
+    def register_prefill_impl(impl: Callable[..., Any], *, owner: str) -> None:
+        """Install a sparse-MLA prefill attention implementation; it returns
+        None for chunks it does not cover (the stock path runs them)."""
+        FLASHINFER_MLA_SPARSE_PREFILL.register(impl, owner=owner)
+
+    @staticmethod
+    def register_prefill_kv_insert(impl: Callable[..., Any], *, owner: str) -> None:
+        """Install the KV-cache insert of prefill chunks; it returns None for
+        chunks it does not cover (the stock insert runs them)."""
+        FLASHINFER_MLA_SPARSE_PREFILL_KV_INSERT.register(impl, owner=owner)
 
     @classmethod
     def supports_hisparse(cls) -> bool:

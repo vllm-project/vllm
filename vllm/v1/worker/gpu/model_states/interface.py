@@ -184,6 +184,41 @@ class ModelState(ABC):
     ) -> None:
         return None
 
+    # ------------------------------------------------------------------
+    # Specialized-backend hooks (vllm/v1/specialized_backend). Every default
+    # keeps the runner's stock behaviour; a model state overrides them only when
+    # its specialized backend is selected.
+    # ------------------------------------------------------------------
+
+    def defers_step_prep(self, batch_req_state: Any, batch_desc: Any) -> bool:
+        """Whether this state's `prepare_attn` prepares the step's inputs the
+        runner would otherwise launch kernels for (input ids, positions, sequence
+        lengths, logits indices, block tables, slot mappings), so the runner
+        launches none of them. False: the stock input preparation."""
+        return False
+
+    def stage_step_inputs(self, h2d: Any) -> None:
+        """Called before the step's host-to-device copy is flushed when
+        `defers_step_prep` returned True: the state may stage host arrays its
+        deferred preparation reads. No-op by default."""
+        return None
+
+    def prefetch_step_inputs(self, scheduler_output: Any) -> None:
+        """Called once per step with the scheduler output, before the runner
+        prepares inputs: the state may start host-to-device copies of what it
+        will read. No-op by default."""
+        return None
+
+    def graph_output_buffers(self) -> dict[str, torch.Tensor]:
+        """Persistent output buffers the captured graphs of this state write in
+        place (name -> tensor). Empty: the runner's stock output copies."""
+        return {}
+
+    def set_graph_output_sinks(self, sinks: dict[str, torch.Tensor]) -> None:
+        """Bind buffers the model's captured forward should write its outputs
+        into (from `graph_output_buffers` of a consumer). No-op by default."""
+        return None
+
     @abstractmethod
     def prepare_inputs_embeds(
         self,

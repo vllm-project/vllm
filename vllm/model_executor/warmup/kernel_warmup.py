@@ -369,6 +369,7 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
     flashinfer_sparse_mla_decode_autotune_warmup(worker)
     deepseek_v4_sparse_mla_attention_warmup(worker)
     step5_dsa_warmup(worker)
+    _warmup_attention_backends(worker)
 
     # Deep GEMM warmup
     do_deep_gemm_warmup = (
@@ -412,6 +413,22 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
             flashinfer_autotune(worker.model_runner)
 
     _warmup_flashinfer_attention(worker)
+
+
+def _warmup_attention_backends(worker: "Worker") -> None:
+    """`AttentionBackend.warmup()` of every backend class the model's attention
+    groups use (no-op for stock backends)."""
+    attn_groups = getattr(worker.model_runner, "attn_groups", None) or ()
+    seen: set[type] = set()
+    for groups in attn_groups:
+        for group in groups:
+            backend = group.backend
+            if backend in seen:
+                continue
+            seen.add(backend)
+            warmup = getattr(backend, "warmup", None)
+            if warmup is not None:
+                warmup(worker)
 
 
 def _flashinfer_autotune_skip_ops(runner: "GPUModelRunner") -> set[str] | None:

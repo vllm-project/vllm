@@ -3298,10 +3298,24 @@ class VllmConfig:
     def _resolve_specialized_decode_switch(self) -> None:
         """`kernel_config.monokernel` and
         `additional_config={"decode_backend": "latency_specialized"}` are one
-        switch: setting either sets both, whichever one a model reads."""
+        switch: setting either sets both, whichever one a model reads.
+
+        Named specialized backends (`decode_backend` / `prefill_backend` =
+        `"sm107_specialized"`, see `vllm/v1/specialized_backend/selection.py`)
+        are separate selections: they leave `monokernel` unset, and
+        `--monokernel` with a named decode backend is a conflict. Selecting
+        `sm107_specialized` also settles `indexer_logits_dtype="auto"` to the
+        backend's logits dtype (`resolve_indexer_logits_dtype`)."""
+        from vllm.v1.specialized_backend.selection import (
+            resolve_indexer_logits_dtype,
+            validate_prefill_backend,
+        )
+
         extra = self.additional_config
         if not isinstance(extra, dict):
             return
+        validate_prefill_backend(extra)
+        resolve_indexer_logits_dtype(self)
         backend = extra.get("decode_backend")
         if backend == "latency_specialized":
             self.kernel_config.monokernel = True

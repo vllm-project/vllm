@@ -3,8 +3,9 @@
 """Custom Sparse Attention Indexer layers."""
 
 import math
+from collections.abc import Callable
 from functools import partial
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.distributed as dist
@@ -84,6 +85,10 @@ from vllm.v1.attention.backends.mla.indexer import (
 from vllm.v1.attention.backends.mla.sparse_utils import SparseMLAPrefillRoute
 from vllm.v1.attention.ops.common import pack_seq_triton, unpack_seq_triton
 from vllm.v1.attention.ops.pcp import maybe_gather_indexer_k
+from vllm.v1.specialized_backend.slots import (
+    SPARSE_INDEXER_DCP_TOPK_EXCHANGE,
+    SPARSE_INDEXER_PREFILL_STEP,
+)
 from vllm.v1.worker.workspace import current_workspace_manager
 
 if TYPE_CHECKING:
@@ -1387,6 +1392,22 @@ class SparseAttnIndexer(CustomOp):
     may requires add the corresponding Custom Op name `sparse_attn_indexer` to
     `custom_ops` in `CompilationConfig` to enable the platform specific path.
     """
+
+    # Registration points for a selected specialized backend
+    # (vllm/v1/specialized_backend/slots.py). Empty: the stock paths.
+    @staticmethod
+    def register_prefill_indexer_step(
+        impl: Callable[..., Any], *, owner: str
+    ) -> None:
+        """Install a prefill indexer step (scores + top-k); it returns None for
+        chunks it does not cover (the stock indexer runs them)."""
+        SPARSE_INDEXER_PREFILL_STEP.register(impl, owner=owner)
+
+    @staticmethod
+    def register_dcp_topk_exchange(impl: Callable[..., Any], *, owner: str) -> None:
+        """Install a DCP top-k candidate exchange; it returns None for steps it
+        does not cover (the stock exchange runs them)."""
+        SPARSE_INDEXER_DCP_TOPK_EXCHANGE.register(impl, owner=owner)
 
     def __init__(
         self,

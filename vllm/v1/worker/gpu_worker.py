@@ -123,6 +123,10 @@ from vllm.v1.outputs import (
     DraftTokenIds,
     ModelRunnerOutput,
 )
+from vllm.v1.specialized_backend.startup import (
+    install_worker_hooks,
+    run_startup_complete_hooks,
+)
 from vllm.v1.utils import report_usage_stats
 from vllm.v1.worker.extensible_kv_cache import (
     extend_kv_cache,
@@ -609,6 +613,8 @@ class Worker(WorkerBase):
             # Scratch holds no state across steps: discard it on sleep.
             alloc_context=lambda: self._maybe_get_memory_pool_context("workspace"),
         )
+        # Selected specialized backends' core hooks (none by default).
+        install_worker_hooks(self.vllm_config)
         with self._maybe_get_memory_pool_context(tag="runtime"):
             self.model_runner: GPUModelRunner = self._make_model_runner()
         if self.rank == 0:
@@ -1087,9 +1093,14 @@ class Worker(WorkerBase):
 
     @instrument(span_name="Warmup (GPU)")
     def compile_or_warm_up_model(self) -> CompilationTimes:
-        # Warmup forwards record expert load like real ones.
-        with self.model_runner.eplb.suppress():
-            return self._compile_or_warm_up_model()
+        try:
+            # Warmup forwards record expert load like real ones.
+            with self.model_runner.eplb.suppress():
+                return self._compile_or_warm_up_model()
+        finally:
+            # Start-up is over: specialized backends may relax start-up-only
+            # synchronization (no-op unless one registered a hook).
+            run_startup_complete_hooks(self.vllm_config)
 
     def _compile_or_warm_up_model(self) -> CompilationTimes:
         if self.cache_config.enable_extensible_kv_cache:

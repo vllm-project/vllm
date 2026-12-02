@@ -106,6 +106,14 @@ class AttentionBackend(ABC):
         return (cls.__module__, cls.__qualname__)
 
     @classmethod
+    def warmup(cls, worker: Any) -> None:
+        """Start-up warmup of this backend (cubin loads, metadata kernels,
+        autotuning), run once per worker by `kernel_warmup` for every backend the
+        model's attention groups use, before CUDA-graph capture. No-op by default;
+        a specialized backend's registered implementations warm up here."""
+        return None
+
+    @classmethod
     def get_supported_head_sizes(cls) -> list[int]:
         return []
 

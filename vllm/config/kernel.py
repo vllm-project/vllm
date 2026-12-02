@@ -443,7 +443,10 @@ class KernelConfig:
     e.g. a persistent kernel covering most or all of a decoder layer. Equivalent
     to `--additional-config '{"decode_backend": "latency_specialized"}'`. Which
     models, hardware and parallel layouts support it is model-specific; an
-    unsupported deployment is refused at startup."""
+    unsupported deployment is refused at startup. Named specialized backends
+    (`--additional-config '{"decode_backend": "sm107_specialized"}'`, see
+    `vllm/v1/specialized_backend/selection.py`) are selected separately and do
+    not set this flag."""
 
     amd_kernels: AmdKernelsConfig = Field(default_factory=AmdKernelsConfig)
     """Routes to `amd_kernels` FlyDSL kernels on ROCm gfx950; see

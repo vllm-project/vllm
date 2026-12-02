@@ -1,11 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Kimi K3 specialized decode: a CuTe decode executor over the stock backbone, enabled
-by `additional_config={"decode_backend": "latency_specialized"}`."""
+by `additional_config={"decode_backend": "sm107_specialized"}` (or the generic
+`"latency_specialized"` / `--monokernel` switch)."""
 
 from dataclasses import dataclass
 
 from vllm.logger import init_logger
+from vllm.v1.specialized_backend.selection import (
+    AUTO,
+    SM107_SPECIALIZED,
+    decode_backend,
+)
 
 logger = init_logger(__name__)
 
@@ -31,12 +37,16 @@ class DecodeConfig:
 def specialized_decode_config(vllm_config) -> DecodeConfig | None:
     """The deployment's specialized decode settings, None for the stock decode.
     Raises when the specialized decode is requested for an unsupported deployment."""
-    extra = vllm_config.additional_config
-    backend = extra.get("decode_backend", "auto") if isinstance(extra, dict) else "auto"
-    if backend == "auto":
+    backend = decode_backend(vllm_config)
+    if backend == AUTO:
         return None
-    if backend != "latency_specialized":
-        raise ValueError("Supported decode_backend values are auto/latency_specialized")
+    # `sm107_specialized` names this backend explicitly; `latency_specialized`
+    # (`--monokernel`) is the generic switch that selects it.
+    if backend not in (SPECIALIZED, SM107_SPECIALIZED):
+        raise ValueError(
+            "Supported decode_backend values are "
+            f"{AUTO}/{SPECIALIZED}/{SM107_SPECIALIZED}"
+        )
     reason = unsupported(vllm_config)
     if reason is not None:
         raise ValueError(f"Kimi K3 specialized decode does not support {reason}")

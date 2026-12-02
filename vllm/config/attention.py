@@ -139,7 +139,8 @@ class AttentionConfig:
     """Output dtype of DeepGEMM's dense MQA-logits kernels in the DeepSeek
     sparse-attention indexer, also used by Kimi K3. "auto" (default) picks the
     model's default: "bfloat16" for DeepSeek-V3.2 and DeepSeek-V4 on SM100,
-    "float32" otherwise (Kimi K3 included).
+    "float32" otherwise (Kimi K3 included; with the Kimi K3 "sm107_specialized"
+    backend selected, "bfloat16" on SM10x, as that backend is served).
     "float32" reduces the head-weighted scores in FP32 and feeds them to the
     top-k as is. "bfloat16" halves the logits memory; on SM100 it also reduces
     in BF16 with BF16 head weights and lets the top-k kernels that take BF16
