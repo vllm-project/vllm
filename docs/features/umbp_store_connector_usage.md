@@ -42,6 +42,27 @@ Set these options in `kv_connector_extra_config`:
 | `dram_high_watermark`, `dram_low_watermark` | MORI defaults | Pool occupancy at which eviction starts and stops. |
 | `dram_use_hugepages`, `dram_hugepage_size`, `dram_numa_node`, `dram_prefault` | MORI defaults | Allocation of each worker's pool. |
 
+### Replicated TP restore
+
+Set `mesh_tp_replicated_restore: true` in embedded mode with TP >= 2 and
+`kv_load_failure_policy: "fail"`. Loads are asynchronous; PP, PCP, DCP, and
+standalone mode are unsupported. Requires MORI's `batch_get_ranges_to_many`
+API and the following environment settings in the vLLM process:
+
+```bash
+export UMBP_DRAM_GATHER_KERNEL=1
+export UMBP_HBM_RESTORE_SCHEDULER=round_robin
+export UMBP_HBM_RESTORE_CHUNK_BYTES=8388608
+```
+
+For TP-identical cache groups (`max_tp_shards=1`), ranks restore disjoint
+objects directly into every TP cache, without an all-gather or staging buffer.
+Non-replicated groups use normal restores. Stores remain duplicated in each
+rank's private DRAM pool; only restore traffic is deduplicated.
+
+Only local DRAM hits are supported, and helpers need peer access to all TP
+GPUs. Unsupported restores fail rather than silently filling one destination.
+
 ## Standalone mode
 
 In standalone mode, a node-local `umbp_standalone_server` owns one DRAM pool.

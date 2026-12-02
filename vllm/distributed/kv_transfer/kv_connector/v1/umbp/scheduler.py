@@ -256,7 +256,12 @@ class UMBPStoreConnectorScheduler:
         transfer_config = vllm_config.kv_transfer_config
         assert transfer_config is not None
         extra = transfer_config.kv_connector_extra_config
-        self.load_async = bool(extra.get("load_async", True))
+        self.mesh_tp_replicated_restore = bool(
+            extra.get("mesh_tp_replicated_restore", False)
+        )
+        self.load_async = self.mesh_tp_replicated_restore or bool(
+            extra.get("load_async", True)
+        )
         if not self.load_async and (
             len(kv_cache_config.kv_cache_groups) > 1
             or any(

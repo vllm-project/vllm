@@ -33,6 +33,20 @@ class UMBPSchedulerHandle(Protocol):
 
 
 class UMBPWorkerHandle(Protocol):
+    def configure_replica(
+        self, peers: list[tuple[int, dict[str, torch.Tensor]]]
+    ) -> None:
+        """Register IPC destinations for replicated restores."""
+        raise NotImplementedError
+
+    def load_replicated(self, plans: Sequence[BlockTransferPlan]) -> TransferJobState:
+        """Read each range once and write all registered destinations."""
+        raise NotImplementedError
+
+    def release_replica(self) -> None:
+        """Release imported destinations after all restores have completed."""
+        raise NotImplementedError
+
     def register_buffers(self, kv_caches: dict[str, torch.Tensor]) -> None:
         """Register each unique KV allocation with the runtime."""
 

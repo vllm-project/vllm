@@ -28,6 +28,7 @@ from .data import (
 )
 from .runtime import UMBPWorkerHandle
 from .stats import UMBPStoreConnectorStats
+from .tp_mesh import TPReplicatedKVPeerAccess, partition_plans
 
 logger = init_logger(__name__)
 
@@ -50,21 +51,28 @@ class UMBPStoreConnectorWorker:
         layout: KVLayoutPlanner | None = None,
         *,
         codec: BlockIdentityCodec | None = None,
+        mesh_tp_replicated_restore: bool = False,
+        mesh_replicated_groups: frozenset[int] = frozenset(),
         report_failed_requests: bool = False,
         enable_kv_cache_events: bool = False,
     ) -> None:
         self.runtime = runtime
         self.layout = layout
         self.codec = codec
+        self.mesh_tp_replicated_restore = mesh_tp_replicated_restore
+        self.mesh_replicated_groups = mesh_replicated_groups
         self.enable_kv_cache_events = enable_kv_cache_events
         self._load_jobs: dict[str, dict[str | None, TransferJobState]] = {}
+        self._peer_kv_access: TPReplicatedKVPeerAccess | None = None
         self._store_jobs: dict[str, TransferJobState] = {}
         self._pending_stores: list[_StoreBatch] = []
         self._worker_meta = UMBPConnectorWorkerMetadata()
         self._kv_events: list[KVCacheEvent] = []
         self._finished_recving: set[str] = set()
-        # Core maps block-level load failures to requests only with one group.
-        self._report_failed_requests = report_failed_requests
+        # Mesh failures must wait for every peer's completion report.
+        self._report_failed_requests = (
+            report_failed_requests or mesh_tp_replicated_restore
+        )
         self._failed_recving: set[str] = set()
         self._load_error_block_ids: set[int] = set()
         self._report_load_completions = False
@@ -75,6 +83,14 @@ class UMBPStoreConnectorWorker:
         if self.layout is not None and self.layout.regions:
             self.layout.register_kv_caches(kv_caches)
         self.runtime.register_buffers(kv_caches)
+        if self.mesh_tp_replicated_restore and self._peer_kv_access is None:
+            assert self.layout is not None
+            self._peer_kv_access = TPReplicatedKVPeerAccess(
+                self.runtime,
+                kv_caches,
+                self.layout,
+                self.mesh_replicated_groups,
+            )
 
     def _materialize_plans(
         self, plans: list[BlockTransferPlan]
@@ -112,11 +128,39 @@ class UMBPStoreConnectorWorker:
     ) -> None:
         del forward_context
         self._report_load_completions = metadata.async_load
+        assert not self.mesh_tp_replicated_restore or metadata.async_load
         for request_id, plans in metadata.load_requests.items():
-            if plans:
-                self._submit_loads(request_id, plans)
+            replicated_plans: list[BlockTransferPlan] = []
+            non_replicated_plans = plans
+            if self.mesh_tp_replicated_restore:
+                assert self._peer_kv_access is not None
+                groups = self._peer_kv_access.replicated_groups
+                replicated_plans = [p for p in plans if p.group_id in groups]
+                non_replicated_plans = [p for p in plans if p.group_id not in groups]
+            if non_replicated_plans:
+                self._submit_loads(request_id, non_replicated_plans)
+            if replicated_plans:
+                self._start_mesh_tp_replicated_loads(request_id, replicated_plans)
         if not metadata.async_load:
             self._drain_load_jobs(wait=True)
+
+    def _start_mesh_tp_replicated_loads(
+        self, request_id: str, plans: list[BlockTransferPlan]
+    ) -> None:
+        assert self._peer_kv_access is not None
+        local = partition_plans(
+            plans,
+            self._peer_kv_access.tp_rank,
+            self._peer_kv_access.tp_size,
+        )
+        local = tuple(self._localize_plan(plan) for plan in local)
+        if local:
+            job = self.runtime.load_replicated(local)
+        else:
+            job = TransferJobState(())
+            job.complete()
+        self._stats.record("load", submitted=len(local))
+        self._load_jobs.setdefault(request_id, {})["replicated"] = job
 
     def _submit_loads(
         self, request_id: str, plans: list[BlockTransferPlan] | BlockLoadBatch
@@ -420,6 +464,8 @@ class UMBPStoreConnectorWorker:
             self.wait_for_save()
             self._drain_store_jobs(wait=True)
             self._drain_load_jobs(wait=True)
+            if self._peer_kv_access is not None:
+                self._peer_kv_access.close()
         except TimeoutError as exc:
             logger.warning("UMBP transfers are still in flight at shutdown: %s", exc)
         finally:

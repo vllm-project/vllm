@@ -140,6 +140,25 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
             runtime, "shares_pool_across_ranks", False
         ) and bool(runtime_config.options.get("dedup_tp_replicated_kv", True))
         self._replicated_groups: frozenset[int] = frozenset()
+        self._mesh_tp_replicated_restore = bool(
+            runtime_config.options.get("mesh_tp_replicated_restore", False)
+        )
+        if self._mesh_tp_replicated_restore:
+            if (
+                runtime_config.mode != "embedded"
+                or topology.tp_size < 2
+                or topology.pp_size != 1
+                or topology.pcp_size != 1
+                or topology.dcp_size != 1
+            ):
+                raise ValueError(
+                    "mesh_tp_replicated_restore requires embedded TP >= 2 without "
+                    "PP, PCP, or DCP"
+                )
+            if vllm_config.kv_transfer_config.kv_load_failure_policy != "fail":
+                raise ValueError(
+                    "mesh_tp_replicated_restore requires kv_load_failure_policy='fail'"
+                )
         self._store_submitted = False
         self._kv_cache_events: UMBPStoreKVEvents | None = None
         self._namespace: UMBPNamespace | None = None
@@ -161,12 +180,23 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
                 self._replicated_groups = tp_replicated_group_ids(
                     kv_cache_config, topology
                 )
+            mesh_groups = (
+                tp_replicated_group_ids(kv_cache_config, topology)
+                if self._mesh_tp_replicated_restore
+                else frozenset()
+            )
+            if self._mesh_tp_replicated_restore and not mesh_groups:
+                raise ValueError(
+                    "mesh_tp_replicated_restore needs a TP-replicated cache group"
+                )
             self.connector_worker = UMBPStoreConnectorWorker(
                 runtime.create_worker_handle(
                     self._namespace.value, topology, layout.describe(topology)
                 ),
                 layout,
                 codec=self._codec(self._namespace),
+                mesh_tp_replicated_restore=self._mesh_tp_replicated_restore,
+                mesh_replicated_groups=mesh_groups,
                 report_failed_requests=len(kv_cache_config.kv_cache_groups) > 1,
                 enable_kv_cache_events=bool(
                     vllm_config.kv_events_config

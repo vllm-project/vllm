@@ -15,6 +15,7 @@ from tests.v1.kv_connector.umbp_test_utils import (
     _DelayedLoadWorkerHandle,
     _DelayedStoreWorkerHandle,
     _EmbeddedRuntime,
+    _hybrid_kv_cache_config,
     _kv_cache_config,
     _SchedulerHandle,
     _StoreRecordingWorkerHandle,
@@ -27,7 +28,10 @@ from tests.v1.kv_connector.umbp_test_utils import (
     make_request,
     make_scheduler_output,
 )
-from tests.v1.kv_connector.unit.utils import create_vllm_config, set_mtp_config
+from tests.v1.kv_connector.unit.utils import (
+    create_vllm_config,
+    set_mtp_config,
+)
 from vllm import SamplingParams
 from vllm.config import KVTransferConfig
 from vllm.config.kv_events import KVEventsConfig
@@ -63,6 +67,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.umbp.runtime.factory import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.umbp.scheduler import (
     UMBPStoreConnectorScheduler,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.umbp.tp_mesh import (
+    partition_plans,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.umbp.worker import (
     UMBPStoreConnectorWorker,
@@ -1340,6 +1347,46 @@ def test_sync_load_finishes_before_forward_without_layer_hooks(
     stats = worker.get_kv_connector_stats().reduce()
     assert stats["load_completed"] == (0 if fail_load else 1)
     assert stats["load_failed"] == (1 if fail_load else 0)
+
+
+@pytest.mark.parametrize("load_async", [False, True])
+def test_mesh_tp_replicated_restore_uses_async_load_for_hybrid_groups(load_async):
+    """Replicated hybrid restores must remain asynchronous."""
+    config = create_vllm_config(
+        kv_connector="UMBPStoreConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "mesh_tp_replicated_restore": True,
+            "load_async": load_async,
+        },
+    )
+    scheduler = UMBPStoreConnectorScheduler(
+        config,
+        _hybrid_kv_cache_config(),
+        _SchedulerHandle({}),
+        BlockIdentityCodec(UMBPNamespace("mesh-sync")),
+    )
+    assert scheduler.mesh_tp_replicated_restore
+    assert scheduler.load_async
+
+
+@pytest.mark.parametrize("count", [1, 2, 3, 8])
+@pytest.mark.parametrize("tp_size", [2, 4])
+def test_mesh_partition_keeps_whole_objects_disjoint(count, tp_size):
+    plans = [
+        BlockTransferPlan(
+            f"object{i}",
+            i,
+            group_id=0,
+            ranges=(KVRange("layer0", 0, i, 1000 + i * 7, 7, 7, 0),),
+        )
+        for i in range(count)
+    ]
+    partitions = [partition_plans(plans, rank, tp_size) for rank in range(tp_size)]
+    owned = [set(plan.key for plan in group) for group in partitions]
+    assert set.union(*owned) == {plan.key for plan in plans}
+    assert sum(len(keys) for keys in owned) == count
+    assert all(plan is plans[plan.block_id] for group in partitions for plan in group)
 
 
 def test_forward_does_not_wait_for_async_loads():

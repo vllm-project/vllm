@@ -3,8 +3,8 @@
 """End-to-end restore through the MORI-backed UMBP runtime.
 
 Batch-invariant kernels make a restore bitwise comparable with recomputing the
-prompt, so restored KV must reproduce the cold run's tokens and logprobs. Mamba
-hybrids have no batch-invariant kernels, so they compare with a GPU prefix hit.
+prompt, so restored KV must reproduce the cold run's tokens and logprobs. Models
+without batch-invariant prefix caching compare with a GPU prefix hit instead.
 """
 
 import contextlib
@@ -160,6 +160,51 @@ def _assert_same_outputs(expected, actual) -> None:
             {token: entry.logprob for token, entry in step.items()}
             for step in want_out.logprobs
         ]
+
+
+@pytest.mark.parametrize(
+    "tp_size", [pytest.param(2, marks=multi_gpu_marks(num_gpus=2))]
+)
+def test_mla_tp2_double_write_matches_local_prefix_hit(
+    vllm_runner, socket_dir, monkeypatch, tp_size
+):
+    """Compare HBM and DRAM prefix hits with identical single-request execution."""
+    monkeypatch.setenv("UMBP_DRAM_GATHER_KERNEL", "1")
+    monkeypatch.setenv("UMBP_HBM_RESTORE_SCHEDULER", "round_robin")
+    monkeypatch.setenv("UMBP_HBM_RESTORE_CHUNK_BYTES", "8388608")
+    with vllm_runner(
+        "deepseek-ai/DeepSeek-V2-Lite",
+        revision="604d5664dddd88a0433dbae533b7fe9472482de0",
+        tensor_parallel_size=tp_size,
+        gpu_memory_utilization=0.15,
+        disable_log_stats=False,
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="UMBPStoreConnector",
+            kv_role="kv_both",
+            kv_load_failure_policy="fail",
+            kv_connector_extra_config={
+                "mode": "embedded",
+                "capacity_bytes": 1 << 30,
+                "lookup_dir": socket_dir,
+                "mesh_tp_replicated_restore": True,
+            },
+        ),
+    ) as runner:
+        llm = runner.llm
+        for seed, tail in enumerate((1, 7, BLOCK_SIZE - 1)):
+            prompt = _prompt(seed, 4 * BLOCK_SIZE + tail)
+            llm.generate(prompt, PARAMS, use_tqdm=False)
+            before = _external_tokens(llm)
+            local_hit = llm.generate(prompt, PARAMS, use_tqdm=False)
+            assert local_hit[0].num_cached_tokens == 4 * BLOCK_SIZE
+            assert _external_tokens(llm) == before
+            for _ in range(2):
+                _reset_gpu_prefix_cache(llm)
+                before = _external_tokens(llm)
+                restored = llm.generate(prompt, PARAMS, use_tqdm=False)
+                assert restored[0].num_cached_tokens == 4 * BLOCK_SIZE
+                assert _external_tokens(llm) - before == 4 * BLOCK_SIZE
+                _assert_same_outputs(local_hit, restored)
 
 
 @pytest.mark.parametrize(

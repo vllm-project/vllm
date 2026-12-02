@@ -294,6 +294,75 @@ def test_bulk_load_preserves_group_order_failures_and_new_buffers(
     assert calls[0][2] != calls[1][2]
 
 
+@pytest.mark.parametrize("num_peers", [1, 3])
+def test_replicated_load_builds_peer_destinations(bulk_worker, monkeypatch, num_peers):
+    worker, buffers, calls = bulk_worker
+    peers = [
+        (device, {name: torch.empty_like(cache) for name, cache in buffers.items()})
+        for device in range(1, num_peers + 1)
+    ]
+    worker.runtime.configure_replica(peers)
+    planners = [worker.layout]
+    for _, caches in peers:
+        planner = KVLayoutPlanner(worker.layout.regions)
+        planner.register_kv_caches(caches)
+        planners.append(planner)
+    plans = [
+        BlockTransferPlan("group1", 3, group_id=1, request_id="r"),
+        BlockTransferPlan("missing", 4, group_id=0, request_id="r"),
+        BlockTransferPlan("group0", 6, group_id=0, request_id="r"),
+    ]
+    by_key = {plan.key: plan for plan in plans}
+    seen = []
+
+    def get_many(keys, pointers, destination_count, sizes, offsets):
+        assert destination_count == len(planners)
+        for destination, planner in enumerate(planners):
+            expected_keys, _, expected_pointers, expected_sizes, expected_offsets = (
+                _MoriWorkerHandle._range_args(
+                    [planner.materialize(by_key[key]) for key in keys], for_store=False
+                )
+            )
+            assert (keys, sizes, offsets) == (
+                expected_keys,
+                expected_sizes,
+                expected_offsets,
+            )
+            assert [row[destination::destination_count] for row in pointers] == (
+                expected_pointers
+            )
+        seen.extend(keys)
+        return [key != "missing" for key in keys]
+
+    monkeypatch.setattr(
+        worker.runtime.client, "batch_get_ranges_to_many", get_many, raising=False
+    )
+    result = worker.runtime.wait(worker.runtime.load_replicated(plans))
+    assert seen == ["group1", "missing", "group0"]
+    assert not calls  # Replicated loads must not use the single-destination API.
+    assert result.failed_block_ids == {4}
+    assert result.completed_keys == {"group0", "group1"}
+    assert result.completed_bytes == 112
+
+
+def test_replicated_load_rejects_out_of_bounds_peer_block(bulk_worker, monkeypatch):
+    worker, buffers, calls = bulk_worker
+    peer_blocks = 4
+    peer = {name: cache[:peer_blocks].clone() for name, cache in buffers.items()}
+    worker.runtime.configure_replica([(1, peer)])
+    monkeypatch.setattr(
+        worker.runtime.client,
+        "batch_get_ranges_to_many",
+        lambda *args: calls.append(args) or [True],
+        raising=False,
+    )
+    plan = BlockTransferPlan("bounds", peer_blocks, group_id=0, request_id="r")
+    result = worker.runtime.wait(worker.runtime.load_replicated([plan]))
+    assert result.status == TransferJobStatus.FAILED
+    assert result.failed_keys == {plan.key}
+    assert not calls
+
+
 def test_bulk_store_matches_materialized_ranges(bulk_worker, monkeypatch):
     worker, _, calls = bulk_worker
     plans = [

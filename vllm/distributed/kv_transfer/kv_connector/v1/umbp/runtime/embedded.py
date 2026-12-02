@@ -70,6 +70,8 @@ class _MoriClient(_LookupClient, Protocol):
 
     def batch_get_ranges_into_ptr(self, *args: Any) -> Sequence[bool]: ...
 
+    def batch_get_ranges_to_many(self, *args: Any) -> Sequence[bool]: ...
+
     def batch_put_ranges_from_ptr(self, *args: Any) -> list[bool]: ...
 
     def flush(self) -> bool: ...
@@ -341,6 +343,9 @@ class _MoriWorkerHandle(UMBPWorkerHandle):
         self._timeout_s = timeout_s
         self._layout = layout
         self._load_layouts: dict[int, _BlockLoadLayout] = {}
+        self._replica_layouts: dict[int, list[_BlockLoadLayout]] = {}
+        self._replica_storages: set[int] = set()
+        self._replica_peers: list[tuple[int, dict[str, torch.Tensor]]] = []
 
     def _create_executor(self, max_workers: int) -> Executor:
         return ThreadPoolExecutor(
@@ -389,9 +394,14 @@ class _MoriWorkerHandle(UMBPWorkerHandle):
             self._lookup_server.start()
 
     def _register_load_layouts(self, kv_caches: dict[str, torch.Tensor]) -> None:
-        self._load_layouts = {}
+        self._load_layouts = self._build_load_layouts(kv_caches)
+
+    def _build_load_layouts(
+        self, kv_caches: dict[str, torch.Tensor]
+    ) -> dict[int, _BlockLoadLayout]:
+        layouts = {}
         if self._layout is None:
-            return
+            return layouts
         for group_id in {r.group_id for r in self._layout.regions}:
             bases: list[int] = []
             strides: list[int] = []
@@ -428,7 +438,7 @@ class _MoriWorkerHandle(UMBPWorkerHandle):
                 sizes.append(region.block_bytes)
                 counts.append(cache.shape[0])
             else:
-                self._load_layouts[group_id] = _BlockLoadLayout(
+                layouts[group_id] = _BlockLoadLayout(
                     np.asarray(bases, dtype=np.uint64),
                     np.asarray(strides, dtype=np.uint64),
                     sizes,
@@ -436,6 +446,39 @@ class _MoriWorkerHandle(UMBPWorkerHandle):
                     min(counts),
                     sum(sizes),
                 )
+        return layouts
+
+    def configure_replica(
+        self, peers: list[tuple[int, dict[str, torch.Tensor]]]
+    ) -> None:
+        from mori.cpp import MemoryLocationType
+
+        self._replica_peers = peers
+        for device, caches in peers:
+            for cache in caches.values():
+                storage = cache.untyped_storage()
+                ptr = storage.data_ptr()
+                if ptr in self._replica_storages:
+                    continue
+                if not self.client.register_memory(
+                    ptr, storage.nbytes(), MemoryLocationType.GPU, device
+                ):
+                    raise RuntimeError("MORI failed to register peer KV allocation")
+                self._replica_storages.add(ptr)
+            layouts = self._build_load_layouts(caches)
+            if self._layout is not None and layouts.keys() != {
+                r.group_id for r in self._layout.regions if r.layer_name in caches
+            }:
+                raise ValueError("unsupported replicated KV layout")
+            for group, layout in layouts.items():
+                self._replica_layouts.setdefault(group, []).append(layout)
+
+    def release_replica(self) -> None:
+        for ptr in self._replica_storages:
+            self.client.deregister_memory(ptr)
+        self._replica_storages.clear()
+        self._replica_peers.clear()
+        self._replica_layouts.clear()
 
     def _bulk_load_args(
         self, plans: Sequence[BlockTransferPlan]
@@ -521,15 +564,58 @@ class _MoriWorkerHandle(UMBPWorkerHandle):
     def load(self, plans: Sequence[BlockTransferPlan]) -> TransferJobState:
         return self._submit_load(tuple(plans))
 
+    def load_replicated(self, plans: Sequence[BlockTransferPlan]) -> TransferJobState:
+        plan_bytes = tuple(
+            sum(r.length for r in p.ranges)
+            if p.ranges
+            else self._load_layouts[p.group_id].num_bytes
+            for p in plans
+        )
+        return self._submit_load(tuple(plans), plan_bytes=plan_bytes, replicated=True)
+
+    def _load_replicated_sync(self, job, plans):
+        """Prepare peer destinations and restore on the background loader thread."""
+        groups: dict[int, list[BlockTransferPlan]] = {}
+        for plan in plans:
+            groups.setdefault(plan.group_id, []).append(plan)
+        for group, group_plans in groups.items():
+            prepared = self._bulk_load_args(group_plans)
+            if prepared is None:
+                keys, _, pointers, sizes, offsets = self._range_args(
+                    group_plans, for_store=False
+                )
+                args = keys, pointers, sizes, offsets
+            else:
+                args, _ = prepared
+            peer_layouts = self._replica_layouts[group]
+            block_ids = np.asarray([p.block_id for p in group_plans], dtype=np.uint64)
+            if np.any(block_ids >= min(layout.num_blocks for layout in peer_layouts)):
+                raise ValueError("replica KV block outside registered cache")
+            destination_pointers = np.stack(
+                [np.asarray(args[1], dtype=np.uint64)]
+                + [
+                    layout.bases[None, :] + block_ids[:, None] * layout.strides[None, :]
+                    for layout in peer_layouts
+                ],
+                axis=-1,
+            )
+            self._load_sync(job, tuple(group_plans), args, destination_pointers)
+        return job
+
     def _submit_load(
         self,
         plans: tuple[BlockTransferPlan, ...] | BlockLoadBatch,
         range_args: _LoadArgs | None = None,
         plan_bytes: tuple[int, ...] | None = None,
+        *,
+        replicated: bool = False,
     ) -> TransferJobState:
         job = TransferJobState(plans, plan_bytes=plan_bytes)
         job.start()
-        future = self._executor.submit(self._load_sync, job, plans, range_args)
+        if replicated:
+            future = self._executor.submit(self._load_replicated_sync, job, plans)
+        else:
+            future = self._executor.submit(self._load_sync, job, plans, range_args)
         with self._job_lock:
             self._futures[id(job)] = future
         return job
@@ -539,6 +625,7 @@ class _MoriWorkerHandle(UMBPWorkerHandle):
         job: TransferJobState,
         plans: tuple[BlockTransferPlan, ...] | BlockLoadBatch,
         range_args: _LoadArgs | None = None,
+        destination_pointers: np.ndarray | None = None,
     ) -> TransferJobState:
         with self._job_lock:
             self._load_deadlines[id(job)] = time.monotonic() + self._timeout_s
@@ -562,7 +649,18 @@ class _MoriWorkerHandle(UMBPWorkerHandle):
             sum(len(plan_sizes) for plan_sizes in sizes),
             sum(sum(plan_sizes) for plan_sizes in sizes),
         )
-        results = self.client.batch_get_ranges_into_ptr(keys, pointers, sizes, offsets)
+        if destination_pointers is not None:
+            results = self.client.batch_get_ranges_to_many(
+                keys,
+                destination_pointers.reshape(len(keys), -1).tolist(),
+                destination_pointers.shape[-1],
+                sizes,
+                offsets,
+            )
+        else:
+            results = self.client.batch_get_ranges_into_ptr(
+                keys, pointers, sizes, offsets
+            )
         logger.debug(
             "MORI UMBP range load returned request=%s plans=%d elapsed=%.3fs",
             request_id,
@@ -751,6 +849,7 @@ class _MoriWorkerHandle(UMBPWorkerHandle):
 
     def close(self) -> None:
         self._executor.shutdown(wait=True, cancel_futures=True)
+        self.release_replica()
         if self._lookup_server is not None:
             self._lookup_server.close()
         for storage_ptr in self._registered_storages:
