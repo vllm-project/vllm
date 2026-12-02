@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections import UserDict
 from dataclasses import dataclass
+from typing import Any
 
 import msgspec
 import numpy as np
@@ -28,7 +29,7 @@ class UnrecognizedType(UserDict):
         self.an_int = an_int
 
 
-@dataclass
+@dataclass(slots=True)
 class MyType:
     tensor1: torch.Tensor
     a_string: str
@@ -304,7 +305,7 @@ def test_custom_class_serialization_disallowed_without_pickle():
         encoder.encode(obj)
 
 
-@dataclass
+@dataclass(slots=True)
 class RequestWithTensor:
     """Mock request with non-multimodal tensor field like EngineCoreRequest."""
 
@@ -556,7 +557,7 @@ def test_zero_copy_frames_survive_without_caller_side_references():
     decoder = MsgpackDecoder(RequestWithTensor)
 
     # The buffer handed to zmq must keep the tensor's storage alive by itself.
-    holder = tensor_data(expected).obj
+    holder: Any = tensor_data(expected).obj
     while getattr(holder, "base", None) is not None:
         holder = holder.base
     assert isinstance(holder, torch.Tensor)

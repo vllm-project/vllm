@@ -55,6 +55,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     OffloadingConnectorStats,
 )
 from vllm.logger import init_logger
+from vllm.utils.host_memory import exclude_from_core_dump
 from vllm.utils.import_utils import resolve_obj_by_qualname
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
@@ -70,14 +71,15 @@ from vllm.v1.kv_offload.base import (
     OffloadingMetricMetadata,
     OffloadKey,
     ReqContext,
-    RequestOffloadingContext,
     get_offload_block_hash,
 )
+from vllm.v1.kv_offload.config import OffloadAccessMode
 from vllm.v1.kv_offload.cpu.policies.base import order_request_keys
 from vllm.v1.kv_offload.tiering.base import (
     JobResult,
     ParentManager,
     SecondaryTierManager,
+    SecondaryTierRequestContext,
     TransferJob,
 )
 
@@ -213,6 +215,8 @@ class _FrameworkPinAdapter:
                 descriptors[BlockKey(key)] = [make_descriptor(chunk_id)]
             pin_handle = f"kvcr-job-{job.job_id}"
             self._pin_jobs[pin_handle] = job.job_id
+            # A pin request is the demand; the read itself happens remotely.
+            parent.on_demand(job_keys, time.monotonic())
             return pin_handle, descriptors
         except Exception:
             logger.warning("KVCR source acquisition failed", exc_info=True)
@@ -244,16 +248,22 @@ class _FrameworkPinAdapter:
 
 
 class _VllmKeyAdapter:
-    """Adapt vLLM's local key format to KVCR."""
+    """Convert between KVCR keys and vLLM key representations."""
 
-    def encode(self, framework_key: object) -> BlockKey:
+    def encode_to_framework(self, key: BlockKey) -> object:
+        raise NotImplementedError("Not used")
+
+    def decode_from_framework(self, framework_key: object) -> BlockKey:
         if not isinstance(framework_key, bytes):
             raise TypeError("vLLM offload keys must be bytes")
         return BlockKey(framework_key)
 
-    def decode(self, key: BlockKey) -> int | bytes:
+    def encode_to_router(self, key: BlockKey) -> int | bytes:
         block_hash = BlockHash(get_offload_block_hash(OffloadKey(key)))
         return maybe_convert_block_hash(block_hash)
+
+    def decode_from_router(self, router_key: int | bytes) -> BlockKey:
+        raise NotImplementedError("Not used")
 
 
 # Job metadata, remaining blocks, aggregate success, and successful load keys.
@@ -307,9 +317,14 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
         local_dram_backend: str = "UCX",
         remote_fw_dram_backend: str = "UCX",
         backpressure_detector: "BackpressureDetector | None" = None,
+        access_mode: OffloadAccessMode | str = OffloadAccessMode.READWRITE,
     ) -> None:
         super().__init__(
-            offloading_spec, primary_kv_view, tier_type, backpressure_detector
+            offloading_spec,
+            primary_kv_view,
+            tier_type,
+            backpressure_detector,
+            access_mode=access_mode,
         )
         selected_policy = _resolve_policy(policy)
         if (kvcr_service_socket_path is None) != (compatibility_digest is None):
@@ -385,6 +400,7 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
                 local_mapping = mmap.mmap(
                     -1, secondary_g2_slots * self.block_size_bytes
                 )
+                exclude_from_core_dump(local_mapping)
                 local_dram = LocalDramOptions(
                     pools=[
                         (
@@ -479,7 +495,7 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
 
     @override
     def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
-        block_key = self._key_adapter.encode(key)
+        block_key = self._key_adapter.decode_from_framework(key)
         status, _ = self._kvcr.query((block_key,), req_context.req_id)[0]
         if status is QueryStatus.FETCHING:
             return LookupResult.RETRY
@@ -490,7 +506,9 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
     @override
     def submit_load(self, job_metadata: TransferJob) -> None:
         blocks = {
-            self._key_adapter.encode(key): [self._make_descriptor(chunk_id)]
+            self._key_adapter.decode_from_framework(key): [
+                self._make_descriptor(chunk_id)
+            ]
             for key, chunk_id in zip(
                 job_metadata.keys, job_metadata.chunk_ids.tolist(), strict=True
             )
@@ -514,7 +532,9 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
     @override
     def submit_store(self, job_metadata: TransferJob) -> None:
         blocks = {
-            self._key_adapter.encode(key): [self._make_descriptor(chunk_id)]
+            self._key_adapter.decode_from_framework(key): [
+                self._make_descriptor(chunk_id)
+            ]
             for key, chunk_id in zip(
                 job_metadata.keys, job_metadata.chunk_ids.tolist(), strict=True
             )
@@ -613,17 +633,13 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
         return events
 
     @override
-    def on_new_request(self, req_context: ReqContext) -> RequestOffloadingContext:
+    def on_new_request(self, req_context: ReqContext) -> SecondaryTierRequestContext:
         if (hint := req_context.kv_hints) is not None:
             self._kvcr.submit_hint(
                 request_id=req_context.req_id,
                 hints=hint,
             )
-        return RequestOffloadingContext()
-
-    @override
-    def touch(self, keys: Collection[OffloadKey], req_context: ReqContext) -> None:
-        self._align_sequence(keys, req_context, use_current_time=True)
+        return SecondaryTierRequestContext()
 
     def _align_sequence(
         self,
@@ -635,7 +651,7 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
             return
         ordered_keys = order_request_keys((list(keys),), req_context)
         self._kvcr.align_sequence(
-            [self._key_adapter.encode(key) for key in ordered_keys],
+            [self._key_adapter.decode_from_framework(key) for key in ordered_keys],
             use_current_time=use_current_time,
         )
 
@@ -663,7 +679,7 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
             for key, position in req_context._offload_key_positions.items()
             if processed_tokens is None or position <= processed_tokens
         ]
-        self.touch(keys, req_context)
+        self._align_sequence(keys, req_context, use_current_time=True)
         self._kvcr.discard_hint(req_context.req_id)
 
     @override
