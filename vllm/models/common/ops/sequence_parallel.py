@@ -5,6 +5,7 @@ from functools import lru_cache
 
 import torch
 
+import vllm.envs as envs
 from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
@@ -84,7 +85,16 @@ def sp_reduce_scatter(x: torch.Tensor) -> torch.Tensor:
     tp_size = get_tensor_model_parallel_world_size()
     sp_pad = (-x.shape[0]) % tp_size
     if sp_pad > 0:
-        x = torch.nn.functional.pad(x, (0, 0, 0, sp_pad))
+        if envs.VLLM_SP_RS_PAD_FILL_ONLY:
+            # Same values as F.pad below, without zero-filling the rows that are
+            # about to be overwritten.
+            rows = x.shape[0]
+            padded = x.new_empty((rows + sp_pad, x.shape[1]))
+            padded[:rows].copy_(x)
+            padded[rows:].zero_()
+            x = padded
+        else:
+            x = torch.nn.functional.pad(x, (0, 0, 0, sp_pad))
     output = _custom_collective("custom_reduce_scatter", x)
     if output is not None:
         return output

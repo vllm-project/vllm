@@ -358,6 +358,7 @@ if TYPE_CHECKING:
     VLLM_NIC_SELECTION_VARS: str = ""
     VLLM_ENABLE_HPC_OPS: bool = False
     VLLM_REQUEST_BODY_LOG_LEVEL: str = "DEBUG"
+    VLLM_SP_RS_PAD_FILL_ONLY: bool = False
     VLLM_TEST_FORCE_LOAD_FORMAT: str = "dummy"
     VLLM_MOE_ROUTING_SIMULATION_STRATEGY: str = ""
     VLLM_PROCESS_NAME_PREFIX: str = "VLLM"
@@ -2460,6 +2461,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_REQUEST_BODY_LOG_LEVEL": lambda: os.getenv(
         "VLLM_REQUEST_BODY_LOG_LEVEL", "DEBUG"
     ).upper(),
+    # Sequence-parallel reduce-scatter: pad the input to a multiple of the TP
+    # size by copying the rows and zeroing only the pad rows, instead of
+    # F.pad, which first fills the whole padded tensor with zeros.
+    "VLLM_SP_RS_PAD_FILL_ONLY": lambda: bool(
+        int(os.getenv("VLLM_SP_RS_PAD_FILL_ONLY", "0"))
+    ),
 }
 
 
