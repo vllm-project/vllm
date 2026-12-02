@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final
 from vllm.distributed.kv_events import MEDIUM_CPU
 from vllm.utils.gc_utils import untracked_list
 from vllm.utils.math_utils import cdiv, round_down
-from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.block_pool import BlockPool, SlotBlockPool
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
@@ -225,8 +225,13 @@ class SingleTypeKVCacheManager(ABC):
         self.retention_interval = retention_interval
         self.max_admission_blocks_per_request = max_admission_blocks_per_request
         # Record newly allocated block ids only when worker-side zeroing will
-        # consume them and this manager's blocks get zeroed.
-        self._record_new_block_ids = needs_kv_cache_zeroing and self.zeroes_new_blocks
+        # consume them and this manager's blocks get zeroed. The worker zeroes
+        # whole pool blocks, so packed slots (`SlotBlockPool`) are not zeroed.
+        self._record_new_block_ids = (
+            needs_kv_cache_zeroing
+            and self.zeroes_new_blocks
+            and not isinstance(block_pool, SlotBlockPool)
+        )
         self.new_block_ids: list[int] = []
 
         # Mapping from request ID to blocks to track the blocks allocated
@@ -306,6 +311,30 @@ class SingleTypeKVCacheManager(ABC):
     def get_num_blocks_to_reserve(self, request_id: str, num_tokens: int) -> int | None:
         """Return a reservation, or None to use the allocation-based admission check."""
         return None
+
+    def get_num_pool_blocks(
+        self,
+        request_id: str,
+        num_blocks: int,
+        new_computed_blocks: Sequence[KVCacheBlock] = (),
+        total_computed_tokens: int = 0,
+    ) -> int:
+        """`num_blocks` of this group's blocks (as `get_num_blocks_to_allocate`
+        or `get_num_blocks_to_reserve` count them) in blocks of the shared
+        pool. The same count unless the group's blocks are packed slots of the
+        pool's blocks (`SlotBlockPool`)."""
+        pool = self.block_pool
+        if not isinstance(pool, SlotBlockPool):
+            return num_blocks
+        touched: Sequence[KVCacheBlock] = ()
+        if request_id not in self.num_cached_block and new_computed_blocks:
+            num_skipped_blocks = (
+                self.get_num_skipped_tokens(total_computed_tokens) // self.block_size
+            )
+            num_req_blocks = len(self.req_to_blocks.get(request_id, ()))
+            touched = new_computed_blocks[max(0, num_skipped_blocks - num_req_blocks) :]
+        num_new_blocks = num_blocks - self._get_num_evictable_blocks(touched)
+        return pool.get_num_new_parent_blocks(num_new_blocks, touched)
 
     def get_num_blocks_to_allocate(
         self,
@@ -1291,6 +1320,10 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         self.num_retained_tokens = self.sliding_window_reach(self.manager_config)
         self.same_step_hits = params.same_step_hits
         self.cached_block_ids_this_step: set[int] = set()
+        # Set by the coordinator for a slot-packed window group beside Mamba
+        # groups, which bound where a hit can land: cache only the window
+        # tails ending at their state boundaries.
+        self.tails_at_state_boundaries = False
 
     def cache_blocks(
         self,
@@ -1300,22 +1333,86 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         *,
         replay_boundaries: Sequence[int],
     ) -> None:
-        num_cached_before = self.num_cached_block.get(request.request_id, 0)
-        super().cache_blocks(
-            request,
-            num_tokens,
-            retention_interval,
-            replay_boundaries=replay_boundaries,
+        """With `tails_at_state_boundaries`, cache the window tail ending at
+        each boundary a hit can resume at: `replay_boundaries` (with the state
+        boundaries the coordinator adds), the shared-prefix junction and the
+        extra Mamba checkpoint. Tails are cached once their blocks are full and
+        while the window still holds them; other blocks stay uncached."""
+        if not self.tails_at_state_boundaries:
+            num_cached_before = self.num_cached_block.get(request.request_id, 0)
+            super().cache_blocks(
+                request,
+                num_tokens,
+                retention_interval,
+                replay_boundaries=replay_boundaries,
+            )
+            if self.same_step_hits:
+                return
+            num_cached_after = self.num_cached_block.get(request.request_id, 0)
+            if num_cached_after <= num_cached_before:
+                return
+            blocks = self.req_to_blocks[request.request_id]
+            for block in blocks[num_cached_before:num_cached_after]:
+                if not block.is_null and block.block_hash is not None:
+                    self.cached_block_ids_this_step.add(block.block_id)
+            return
+        if not self.prefix_cacheable(self.manager_config):
+            return
+        request_id = request.request_id
+        blocks = self.req_to_blocks[request_id]
+        num_hashed_tokens = len(request.block_hashes) * self.block_pool.hash_block_size
+        num_full_blocks = min(
+            min(num_tokens, num_hashed_tokens) // self.block_size, len(blocks)
         )
-        if self.same_step_hits:
-            return
-        num_cached_after = self.num_cached_block.get(request.request_id, 0)
-        if num_cached_after <= num_cached_before:
-            return
-        blocks = self.req_to_blocks[request.request_id]
-        for block in blocks[num_cached_before:num_cached_after]:
-            if not block.is_null and block.block_hash is not None:
-                self.cached_block_ids_this_step.add(block.block_id)
+        boundaries = {*replay_boundaries}
+        if request.shared_prefix_boundary:
+            boundaries.add(request.shared_prefix_boundary)
+        extra_checkpoint = getattr(request, "mamba_extra_checkpoint", None)
+        if extra_checkpoint:
+            boundaries.add(extra_checkpoint)
+        # Blocks that can hold a boundary's tail: the window below it.
+        span = cdiv(self.num_retained_tokens, self.block_size) + 1
+        for boundary in sorted(boundaries):
+            end = min(cdiv(boundary, self.block_size), num_full_blocks)
+            start = max(0, end - span)
+            if start >= end:
+                continue
+            # Retention 0 keeps exactly the boundary's tail.
+            mask = self.reachable_block_mask(
+                start,
+                end,
+                self.cache_hit_alignment_tokens,
+                self.group_block_size,
+                self.manager_config,
+                retention_interval=0,
+                reachable_boundaries=(boundary,),
+                dcp_world_size=self.dcp_world_size,
+            )
+            mask = [
+                (mask is None or mask[i - start])
+                and not blocks[i].is_null
+                and blocks[i].block_hash is None
+                for i in range(start, end)
+            ]
+            if any(mask):
+                self.block_pool.cache_full_blocks(
+                    request=request,
+                    blocks=blocks,
+                    num_cached_blocks=start,
+                    num_full_blocks=end,
+                    block_size=self.block_size,
+                    kv_cache_group_id=self.kv_cache_group_id,
+                    block_mask=mask,
+                )
+                if not self.same_step_hits:
+                    self.cached_block_ids_this_step.update(
+                        blocks[i].block_id
+                        for i in range(start, end)
+                        if mask[i - start] and blocks[i].block_hash is not None
+                    )
+        self.num_cached_block[request_id] = max(
+            self.num_cached_block.get(request_id, 0), num_full_blocks
+        )
 
     def defers_hit(self, new_computed_blocks: Sequence[KVCacheBlock]) -> bool:
         if not self.cached_block_ids_this_step or not new_computed_blocks:
@@ -1354,6 +1451,9 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         )
 
     def new_step_starts(self) -> None:
+        # A slot-packed window group has its own SlotBlockPool, which only
+        # the managers clear (the coordinator clears the shared pool).
+        super().new_step_starts()
         self.cached_block_ids_this_step.clear()
 
     @classmethod
@@ -2173,6 +2273,12 @@ class MambaManager(SingleTypeKVCacheManager):
         self.record_state_hashes = False
         self.turn_retire_mode = "drop"
         self._state_hashes: dict[str, set[BlockHashWithGroupId]] = {}
+        # Set by the coordinator when a slot-packed window group keeps
+        # prefix-cache tails only where the states are: the token boundaries
+        # `cache_blocks` registered states at since the last
+        # `take_new_state_boundaries`.
+        self.record_state_boundaries = False
+        self._new_state_boundaries: list[int] = []
         if self.prefix_caching:
             # Mapping from request ID to the index of the block
             # allocated in the previous step
@@ -2828,6 +2934,10 @@ class MambaManager(SingleTypeKVCacheManager):
             # Every state key the request registers, detached prefill
             # checkpoints included (CacheConfig.mamba_conversation_max_turns).
             self._state_hashes.setdefault(request_id, set()).add(block.block_hash)
+        if self.record_state_boundaries:
+            # A slot-packed SWA group caches its window tails at these
+            # boundaries (take_new_state_boundaries).
+            self._new_state_boundaries.append(block.block_hash_num_tokens)
         self._record_tip(request_id, block)
         self._pending_boundary_state_offloads.append(
             (request_id, self.kv_cache_group_id, block, block.block_hash_num_tokens)
@@ -2856,10 +2966,13 @@ class MambaManager(SingleTypeKVCacheManager):
         num_cached_blocks_after = self.num_cached_block.get(request.request_id, 0)
         if self.prefix_caching:
             partial_hash = self._cache_partial_tail_block(request, num_tokens)
-            if partial_hash is not None and self.record_state_hashes:
-                self._state_hashes.setdefault(request.request_id, set()).add(
-                    partial_hash
-                )
+            if partial_hash is not None:
+                if self.record_state_hashes:
+                    self._state_hashes.setdefault(request.request_id, set()).add(
+                        partial_hash
+                    )
+                if self.record_state_boundaries:
+                    self._record_partial_state_boundary(request, partial_hash)
         if num_cached_blocks_after > num_cached_blocks_before:
             blocks = self.req_to_blocks[request.request_id]
             for idx in range(num_cached_blocks_before, num_cached_blocks_after):
@@ -2913,6 +3026,19 @@ class MambaManager(SingleTypeKVCacheManager):
             for block, _ in self._producer_partial_tail_reqs.values():
                 ids.add(block.block_id)
         return ids
+
+    def _record_partial_state_boundary(
+        self, request: Request, partial_hash: BlockHashWithGroupId
+    ) -> None:
+        block = self.block_pool.cached_block_hash_to_block.get_one_block(partial_hash)
+        if block is not None and block.block_hash_num_tokens is not None:
+            self._new_state_boundaries.append(block.block_hash_num_tokens)
+
+    def take_new_state_boundaries(self) -> list[int]:
+        """Token boundaries of the states registered since the last call."""
+        boundaries = self._new_state_boundaries
+        self._new_state_boundaries = []
+        return boundaries
 
     def _decode_resume_block_idx(
         self, request_id: str, processed_tokens: int, num_prompt_tokens: int

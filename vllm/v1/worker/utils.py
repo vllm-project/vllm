@@ -1043,6 +1043,17 @@ class KVBlockCopyGroups:
     cp_size: int = 1
     cp_rank: int = 0
     cp_interleave: int = 1
+    # Scheduler blocks of each group per pool block: > 1 for a group packed as
+    # slots of the pool blocks (`KVCacheGroup.blocks_per_pool_block`), whose
+    # block ids are slot ids and whose views hold that many blocks per pool
+    # block. Empty: 1 for every group.
+    blocks_per_pool_block: Sequence[int] = ()
+
+    def group_num_blocks(self, group: int, num_blocks: int) -> int:
+        """Scheduler blocks of `group` in a pool of `num_blocks` blocks."""
+        if group < len(self.blocks_per_pool_block):
+            return num_blocks * max(self.blocks_per_pool_block[group], 1)
+        return num_blocks
 
     def local_tokens(self, group: int, num_tokens: int) -> int:
         """This rank's valid slots in a block of `group` whose first
@@ -1060,6 +1071,40 @@ class KVBlockCopyGroups:
         rounds, rem = divmod(num_tokens, interleave * self.cp_size)
         partial = min(max(rem - self.cp_rank * interleave, 0), interleave)
         return min(rounds * interleave + partial, block_size)
+
+
+def build_kv_block_copy_groups(
+    kv_cache_groups: Sequence[Any],
+    kv_caches_dict: dict[str, Any],
+    device: torch.device,
+    cp_size: int = 1,
+    cp_rank: int = 0,
+    cp_interleave: int = 1,
+) -> KVBlockCopyGroups:
+    """Per-group views (on `device`) for copy-on-write copies bounded to the
+    hit prefix, with each group's blocks per pool block (slot-packed groups)."""
+    views: list[list[torch.Tensor]] = []
+    for group in kv_cache_groups:
+        group_views: list[torch.Tensor] = []
+        for name in group.layer_names:
+            cache = kv_caches_dict.get(name)
+            caches = cache if isinstance(cache, (list, tuple)) else [cache]
+            group_views += [
+                c for c in caches if isinstance(c, torch.Tensor) and c.device == device
+            ]
+        views.append(group_views)
+    return KVBlockCopyGroups(
+        views=views,
+        block_sizes=[group.block_size for group in kv_cache_groups],
+        dcp_sharded=[group.dcp_sharded for group in kv_cache_groups],
+        cp_size=cp_size,
+        cp_rank=cp_rank,
+        cp_interleave=cp_interleave,
+        blocks_per_pool_block=[
+            max(getattr(group, "blocks_per_pool_block", 1) or 1, 1)
+            for group in kv_cache_groups
+        ],
+    )
 
 
 def _view_key(cache: torch.Tensor) -> tuple[Any, ...]:
@@ -1106,13 +1151,17 @@ def _bounded_copy_views(
     for group, group_copies in by_group.items():
         block_size = groups.block_sizes[group]
         local = [groups.local_tokens(group, c.num_tokens) for c in group_copies]
+        # A slot-packed group's ids are slots: S per pool block, and its views
+        # hold S blocks per pool block, so a view block is a slot (not a split
+        # pool block) and a copy moves slot src to slot dst.
+        group_num_blocks = groups.group_num_blocks(group, num_blocks)
         seen: set[tuple[Any, ...]] = set()
         for cache in groups.views[group]:
             key = _view_key(cache)
             if key in seen:
                 continue
             seen.add(key)
-            ratio = _kernel_blocks_per_block(cache, num_blocks)
+            ratio = _kernel_blocks_per_block(cache, group_num_blocks)
             by_prefix: dict[int, list[tuple[int, int]]] = defaultdict(list)
             for copy, num_local in zip(group_copies, local):
                 if block_size % ratio:
@@ -1124,7 +1173,7 @@ def _bounded_copy_views(
                     by_prefix[prefix].append((copy.src_block_id, copy.dst_block_id))
             # Fold virtual block splitting into the shape so that dim 0 counts
             # scheduler blocks; unflatten of dim 0 is always a view.
-            blocks = cache.unflatten(0, (num_blocks, ratio))
+            blocks = cache.unflatten(0, (group_num_blocks, ratio))
             for prefix, block_pairs in by_prefix.items():
                 pairs.append(
                     (blocks[:, :prefix], np.array(block_pairs, dtype=np.int64).T)

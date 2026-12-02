@@ -3,22 +3,30 @@
 
 import copy
 import functools
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 import torch
 
-from tests.v1.core.utils import full_layer, new_kv_cache_group
+from tests.v1.core.utils import full_layer, new_kv_cache_group, sliding_window_layer
 from vllm.config import ModelConfig, VllmConfig
 from vllm.device_allocator.alloc_conf import expandable_segments_enabled
 from vllm.platforms import current_platform
 from vllm.platforms.interface import Platform
 from vllm.utils.vmm_driver import vmm_unavailable_reason
-from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
+from vllm.v1.core.kv_cache_planning import (
+    _get_kv_cache_bytes_per_block,
+    get_group_slot_alignment,
+    get_group_slot_bytes,
+    get_kv_cache_config_from_groups,
+    get_slots_per_pool_block,
+)
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheGroup,
     KVCacheTensor,
+    MambaSpec,
     MLAAttentionSpec,
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
@@ -1129,3 +1137,119 @@ def test_drafter_capture_writes_kv_only_to_the_null_block(
         speculative_config={"method": "mtp", "num_speculative_tokens": 3},
     ) as runner:
         runner.generate_greedy(["The capital of France is"], max_tokens=16)
+
+
+def _make_slot_packed_config(num_blocks: int = NUM_BLOCKS):
+    """K3.1 C1 decode's block-outermost groups at TP16/DCP16 with a 1024-token
+    packed block (--enable-kv-slot-packing --packed-kv-block-size 1024): a DSA
+    group (FP8 latents + FP8 indexer keys), a KDA state group (FP32 recurrent
+    + BF16 conv states) and the DSpark GQA draft's 128-token sliding-window
+    blocks packed as slots of the pool blocks."""
+    layout = KVCacheLayout.BLHNC
+    latent = MLAAttentionSpec(
+        block_size=1024, num_kv_heads=1, head_size=656, dtype=torch.uint8
+    )
+    indexer = MLAAttentionSpec(
+        block_size=1024, num_kv_heads=1, head_size=132, dtype=torch.uint8
+    )
+    kda = MambaSpec(
+        block_size=1024,
+        shapes=((6, 128, 128), (3, 2304)),
+        dtypes=(torch.float32, torch.bfloat16),
+    )
+    draft = AttentionSpec(
+        block_size=128, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
+    )
+    dsa_group = KVCacheGroup.from_layers(
+        {f"mla.{i}": full_layer(latent) for i in range(4)}
+        | {f"indexer.{i}": full_layer(indexer) for i in range(4)}
+    )
+    kda_group = new_kv_cache_group([f"kda.{i}" for i in range(6)], kda)
+    draft_group = new_kv_cache_group(
+        [f"draft.{i}" for i in range(5)],
+        sliding_window_layer(draft, sliding_window=2048),
+    )
+    pool_block_bytes = _get_kv_cache_bytes_per_block([dsa_group, kda_group], layout)
+    slots = get_slots_per_pool_block(
+        get_group_slot_bytes(draft_group),
+        pool_block_bytes,
+        get_group_slot_alignment(draft_group),
+    )
+    assert slots > 1
+    draft_group.blocks_per_pool_block = slots
+    vllm_config = SimpleNamespace(
+        attention_config=SimpleNamespace(hisparse_config=None),
+        cache_config=SimpleNamespace(
+            num_gpu_blocks_override=None,
+            prefix_cache_retention_interval=None,
+            kv_cache_layout=layout.name,
+            get_resolved_kv_cache_layout=lambda: layout,
+        ),
+    )
+    config = get_kv_cache_config_from_groups(
+        vllm_config, [dsa_group, kda_group, draft_group], num_blocks
+    )
+    return config, layout, pool_block_bytes, slots
+
+
+@pytest.mark.cpu_test
+def test_slot_packed_tensors_share_the_block_outermost_segment():
+    """Slot-packed tensors (block stride = pool block / S) beside the pool's
+    other tensors form the one block-outermost segment, strided by the pool
+    block, instead of being refused for their different block stride."""
+    config, layout, pool_block_bytes, slots = _make_slot_packed_config()
+    tensors = config.kv_cache_tensors
+    assert {t.block_stride for t in tensors} == {
+        pool_block_bytes,
+        pool_block_bytes // slots,
+    }
+    size = tensors[0].size
+    assert size == NUM_BLOCKS * pool_block_bytes
+    stub = SimpleNamespace(capacity_blocks=NUM_BLOCKS, size=size)
+    offsets, strides = ExtensibleKVCache._segments(stub, tensors, layout)
+    assert offsets == [0]
+    assert strides == [pool_block_bytes]
+
+    # A slot tensor that does not tile the pool block is still refused.
+    bad = [
+        replace(t, blocks_per_pool_block=slots - 1)
+        if t.blocks_per_pool_block > 1
+        else t
+        for t in tensors
+    ]
+    with pytest.raises(ValueError, match="different block strides"):
+        ExtensibleKVCache._segments(stub, bad, layout)
+
+
+@requires_vmm_device
+def test_slot_packed_views_follow_committed_pool_blocks(vmm):
+    """Commits count pool blocks; the draft's slot views address S slots per
+    committed pool block, over storage spanning exactly the committed rows."""
+    config, layout, pool_block_bytes, slots = _make_slot_packed_config()
+    device = DEVICE
+    kv_cache = ExtensibleKVCache(config, device, layout)
+    try:
+        assert kv_cache.bytes_per_block == pool_block_bytes
+        assert kv_cache.buffer.num_segments == 1
+        capacity_views = allocate_kv_cache(
+            config, device, layout, allocate=kv_cache.allocate
+        )
+        committed = 3
+        kv_cache.commit(committed)
+        final_config = copy.copy(config)
+        final_config.num_blocks = committed
+        views = kv_cache.committed_views(final_config, layout)
+        assert views is not None and views.keys() == capacity_views.keys()
+        for name, view in views.items():
+            if not name.startswith(("mla.", "draft.")):
+                continue  # State layers are viewed per state by their backend.
+            assert view.data_ptr() == capacity_views[name].data_ptr()
+            assert view.untyped_storage().nbytes() == committed * pool_block_bytes
+            expected = committed * slots if name.startswith("draft.") else committed
+            assert view.shape[0] == expected
+        draft_view = views["draft.4"]
+        draft_view.fill_(1.0)
+        torch.accelerator.synchronize()
+        assert torch.all(draft_view == 1.0)
+    finally:
+        kv_cache.free()

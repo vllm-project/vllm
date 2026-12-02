@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import itertools
 import weakref
 from collections import deque
 from collections.abc import Callable, Container, Iterable, Iterator, Sequence
@@ -16,6 +17,7 @@ from vllm.distributed.kv_events import (
 from vllm.logger import init_logger
 from vllm.multimodal.utils import get_mm_features_in_window
 from vllm.utils.gc_utils import gc_untrack
+from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
@@ -287,6 +289,15 @@ class BlockPool:
         # other than "stock" (``CacheConfig.prefix_cache_policy``) or its
         # retention options set any, so it stays empty on the stock path.
         self._free_marks: dict[int, int] = {}
+        # Slot-packed groups (`SlotBlockPool`) only. Free blocks a slot pool
+        # gave back while their slots hold cached blocks: reusing one evicts
+        # those (block id -> slot pool).
+        self._slot_rows: dict[int, SlotBlockPool] = {}
+        # When each cached free block joined the LRU end of the free queue, on
+        # a clock shared with this pool's slot pools, so a slot pool can tell
+        # whose cached contents are older. None (stock): not tracked.
+        self._lru_ticks: dict[int, int] | None = None
+        self._lru_clock: Iterator[int] = itertools.count(1)
 
     def get_cached_block(
         self, block_hash: BlockHash, kv_cache_group_ids: list[int]
@@ -847,6 +858,14 @@ class BlockPool:
             # `unpin_blocks`) must not follow it into its next one.
             for block in ret:
                 self._free_marks.pop(block.block_id, None)
+        if self._slot_rows:
+            for block in ret:
+                slot_pool = self._slot_rows.pop(block.block_id, None)
+                if slot_pool is not None:
+                    slot_pool.drop_row(block.block_id)
+        if self._lru_ticks:
+            for block in ret:
+                self._lru_ticks.pop(block.block_id, None)
 
         # In order to only iterate the list once, we duplicated code a bit
         if self.enable_caching:
@@ -877,6 +896,14 @@ class BlockPool:
         False without a `free_clock` (no connector asked for one)."""
         clock = self.free_clock
         return clock is not None and clock.is_recent(block.free_epoch)
+
+    def has_settled_free_block(self) -> bool:
+        """Whether a free block is not `freed_recently` (recent ones sit at
+        the front of the free queue, so this usually stops early)."""
+        return any(
+            not self.freed_recently(block)
+            for block in self.free_block_queue.iter_blocks_after(None)
+        )
 
     def _pop_settled(self, num_blocks: int) -> list[KVCacheBlock]:
         """Pop `num_blocks` free blocks in queue order, passing over blocks
@@ -927,6 +954,8 @@ class BlockPool:
             if block.ref_cnt == 0:
                 if self.free_clock is not None:
                     block.free_epoch = self.free_clock.stamp()
+                if self._lru_ticks:
+                    self._lru_ticks.pop(block.block_id, None)
                 released.append(block)
         self.free_block_queue.append_n(released)
 
@@ -954,6 +983,8 @@ class BlockPool:
                 if block.prev_free_block is not None:
                     self.free_block_queue.remove(block)
                     moved.append(block)
+                    if self._lru_ticks:
+                        self._lru_ticks.pop(block.block_id, None)
             elif (
                 on_last_free
                 and self.enable_caching
@@ -1025,6 +1056,8 @@ class BlockPool:
             if block.prev_free_block is not None:
                 self.free_block_queue.remove(block)
                 to_front.append(block)
+                if self._lru_ticks:
+                    self._lru_ticks.pop(block_id, None)
         self.free_block_queue.prepend_n(to_front)
         return len(seen)
 
@@ -1183,6 +1216,15 @@ class BlockPool:
                     # FIFO reuse of cached blocks for LRU eviction behavior.
                     blocks_to_evict_last.append(block)
 
+        if self._lru_ticks is not None:
+            if blocks_to_evict_last:
+                tick = next(self._lru_clock)
+                for block in blocks_to_evict_last:
+                    self._lru_ticks[block.block_id] = tick
+            # A cached block freed to the evict-first end (a hit's tick from an
+            # earlier LRU stint may remain) is reused before LRU blocks.
+            for block in blocks_to_evict_first:
+                self._lru_ticks.pop(block.block_id, None)
         # Blocks to reuse first are prepended to the front of the free queue.
         self.free_block_queue.prepend_n(blocks_to_evict_first)
         # Marked cached blocks go behind the uncached ones and ahead of every
@@ -1235,6 +1277,11 @@ class BlockPool:
             )
             return False
 
+        for row, slot_pool in self._slot_rows.items():
+            slot_pool.drop_row(row)
+        self._slot_rows.clear()
+        if self._lru_ticks:
+            self._lru_ticks.clear()
         # Remove all hashes so that no new blocks will hit. Clear in place: a
         # new map created after the startup gc.freeze() would not be frozen.
         self.cached_block_hash_to_block.clear()
@@ -1274,11 +1321,61 @@ class BlockPool:
         """Count, up to `limit`, the leading uncached free blocks that
         `get_new_blocks` hands out before any cached prefix block."""
         count = 0
+        slot_rows = self._slot_rows
         for block in self.free_block_queue.iter_blocks_after(None):
-            if count >= limit or block.block_hash is not None:
+            if (
+                count >= limit
+                or block.block_hash is not None
+                or (slot_rows and block.block_id in slot_rows)
+            ):
                 break
             count += 1
         return count
+
+    def track_lru_ticks(self) -> Iterator[int]:
+        """Start recording when cached free blocks join the LRU end (for a
+        slot pool on this pool) and return the clock to share."""
+        if self._lru_ticks is None:
+            self._lru_ticks = {}
+        return self._lru_clock
+
+    def release_slot_row(self, block: KVCacheBlock, slot_pool: "SlotBlockPool") -> None:
+        """Take back a block a `SlotBlockPool` held whose slots are all free
+        but some cached: it ages in the LRU like a cached block, and reusing
+        it evicts those slots (`reclaim_slot_row` takes it back on a hit)."""
+        assert block.ref_cnt == 1 and block.block_hash is None
+        block.ref_cnt = 0
+        if self.free_clock is not None:
+            block.free_epoch = self.free_clock.stamp()
+        self._slot_rows[block.block_id] = slot_pool
+        if self._lru_ticks is not None:
+            self._lru_ticks[block.block_id] = next(self._lru_clock)
+        self.free_block_queue.append(block)
+
+    def reclaim_slot_row(self, block: KVCacheBlock) -> None:
+        """Hand a block given back by `release_slot_row` to its slot pool
+        again, its cached slots intact."""
+        assert block.ref_cnt == 0
+        del self._slot_rows[block.block_id]
+        self.touch([block])
+
+    def is_cheap_to_reuse(self, age: int | None) -> bool:
+        """Whether the next block `get_new_blocks` hands out is free without
+        evicting anything, or evicts cached contents that joined the LRU
+        before `age` (a tick of `track_lru_ticks`'s clock; None: compare as
+        the newest)."""
+        queue = self.free_block_queue
+        head = queue.fake_free_list_head.next_free_block
+        if head is None or head is queue.fake_free_list_tail:
+            return False
+        if head.block_hash is None and head.block_id not in self._slot_rows:
+            return True
+        ticks = self._lru_ticks
+        head_age = None if ticks is None else ticks.get(head.block_id)
+        if head_age is None:
+            # Deprioritized or released for reuse: evicted before LRU blocks.
+            return True
+        return age is not None and head_age < age
 
     def get_usage(self) -> float:
         """Get the KV cache usage.
@@ -1305,3 +1402,259 @@ class BlockPool:
         events = self.kv_event_queue
         self.kv_event_queue = []
         return events
+
+
+class SlotBlockPool(BlockPool):
+    """The blocks of one KV cache group packed `slots_per_block` to a block of
+    `parent`: slot `j` lives in parent block `j // slots_per_block`.
+
+    Used for a group whose `KVCacheGroup.blocks_per_pool_block` is above 1
+    (e.g. a small-block draft group packed into a block-outermost row).
+
+    Parent blocks (rows) are taken on demand and given back once none of their
+    slots is referenced: to the parent's evict-first end if no slot is cached,
+    else to its LRU end, where reusing the block evicts the cached slots and a
+    hit on one of them takes it back. A new slot is a free uncached slot of a
+    held row, else a slot of a new row when that evicts nothing or older
+    contents than this pool's next cached slot, else that cached slot: one LRU
+    order across both pools.
+
+    Slots are not zeroed: a row keeps its previous owner's bytes, which
+    attention never reads (a position is read only once written).
+    """
+
+    def __init__(self, parent: BlockPool, slots_per_block: int) -> None:
+        assert slots_per_block > 1
+        # One block: slot 0 of the parent's null block is the null slot.
+        super().__init__(
+            num_gpu_blocks=1,
+            enable_caching=parent.enable_caching,
+            hash_block_size=parent.hash_block_size,
+            enable_kv_cache_events=parent.enable_kv_cache_events,
+            num_hash_lookahead_tokens=parent.num_hash_lookahead_tokens,
+            medium=parent.medium,
+        )
+        self.parent = parent
+        self.slots_per_block = slots_per_block
+        self.num_gpu_blocks = parent.num_gpu_blocks * slots_per_block
+        # Slot blocks are created with their row's first use.
+        self.blocks: list[KVCacheBlock | None] = [  # type: ignore[assignment]
+            self.null_block
+        ] + [None] * (self.num_gpu_blocks - 1)
+        # The hash map resolves cached block ids through the slot list.
+        self.cached_block_hash_to_block = BlockHashToBlockMap(
+            self.blocks  # type: ignore[arg-type]
+        )
+        # One LRU clock with the parent.
+        self._lru_ticks = {}
+        self._lru_clock = parent.track_lru_ticks()
+        # Held rows (parent blocks) and the referenced slots in each.
+        self._held: dict[int, KVCacheBlock] = {}
+        self._num_used: dict[int, int] = {}
+        # Rows given back with cached slots, until the parent reuses them or a
+        # hit takes them back.
+        self._released: dict[int, KVCacheBlock] = {}
+
+    @property  # type: ignore[override]
+    def kv_event_queue(self) -> list[KVCacheEvent]:
+        # The KV cache manager drains the parent's queue.
+        return self.parent.kv_event_queue
+
+    @kv_event_queue.setter
+    def kv_event_queue(self, events: list[KVCacheEvent]) -> None:
+        pass
+
+    def take_events(self) -> list[KVCacheEvent]:
+        # Taken with the parent's.
+        return []
+
+    def _slots(self, row: int) -> list[KVCacheBlock]:
+        start = row * self.slots_per_block
+        end = start + self.slots_per_block
+        if self.blocks[end - 1] is None:
+            for slot_id in range(start, end):
+                self.blocks[slot_id] = KVCacheBlock(slot_id, pool=self._weak_self)
+        return self.blocks[start:end]  # type: ignore[return-value]
+
+    def _take_row(self) -> None:
+        (row_block,) = self.parent.get_new_blocks(1)
+        row = row_block.block_id
+        self._held[row] = row_block
+        self._num_used[row] = 0
+        slots = self._slots(row)
+        assert all(
+            slot.ref_cnt == 0
+            and slot.block_hash is None
+            and slot.prev_free_block is None
+            for slot in slots
+        )
+        self.free_block_queue.prepend_n(slots)
+
+    def _release_row(self, row: int) -> None:
+        row_block = self._held.pop(row)
+        del self._num_used[row]
+        cached = False
+        for slot in self._slots(row):
+            self.free_block_queue.remove(slot)
+            self._lru_ticks.pop(slot.block_id, None)
+            cached |= slot.block_hash is not None
+        if cached:
+            self._released[row] = row_block
+            self.parent.release_slot_row(row_block, self)
+        else:
+            self.parent.free_blocks([row_block])
+
+    def _reclaim_row(self, row: int) -> None:
+        row_block = self._released.pop(row)
+        self.parent.reclaim_slot_row(row_block)
+        self._held[row] = row_block
+        self._num_used[row] = 0
+        slots = self._slots(row)
+        cached = [slot for slot in slots if slot.block_hash is not None]
+        self.free_block_queue.prepend_n(
+            [slot for slot in slots if slot.block_hash is None]
+        )
+        tick = next(self._lru_clock)
+        for slot in cached:
+            self._lru_ticks[slot.block_id] = tick
+        self.free_block_queue.append_n(cached)
+
+    def row_block(self, slot_id: int) -> KVCacheBlock | None:
+        """The parent block holding `slot_id` while this pool holds it."""
+        return self._held.get(slot_id // self.slots_per_block)
+
+    def drop_row(self, row: int) -> None:
+        """The parent reuses a row given back with cached slots: evict them."""
+        self._released.pop(row, None)
+        for slot in self._slots(row):
+            self._maybe_evict_cached_block(slot)
+
+    def freed_recently(self, block: KVCacheBlock) -> bool:
+        """A slot is recent if it or its row was freed recently."""
+        if super().freed_recently(block):
+            return True
+        if self.free_clock is None or block.is_null:
+            return False
+        row_block = self.row_block(block.block_id)
+        return row_block is None or self.parent.freed_recently(row_block)
+
+    def get_num_new_parent_blocks(
+        self, num_new_blocks: int, touched_blocks: Sequence[KVCacheBlock]
+    ) -> int:
+        """Parent blocks an allocation of `num_new_blocks` slots that first
+        touches `touched_blocks` takes at most."""
+        free_touched = {
+            block.block_id
+            for block in touched_blocks
+            if not block.is_null and block.ref_cnt == 0
+        }
+        rows = {slot_id // self.slots_per_block for slot_id in free_touched}
+        released = rows & self._released.keys()
+        num_free = self.free_block_queue.num_free_blocks - sum(
+            slot_id // self.slots_per_block in self._held for slot_id in free_touched
+        )
+        return len(released) + cdiv(
+            max(0, num_new_blocks - num_free), self.slots_per_block
+        )
+
+    def _has_settled_free_slot(self) -> bool:
+        return any(
+            not self.freed_recently(slot)
+            for slot in self.free_block_queue.iter_blocks_after(None)
+        )
+
+    def get_new_blocks(self, num_blocks: int) -> list[KVCacheBlock]:
+        ret: list[KVCacheBlock] = []
+        queue = self.free_block_queue
+        clock = self.free_clock
+        for _ in range(num_blocks):
+            head = queue.fake_free_list_head.next_free_block
+            if (
+                head is queue.fake_free_list_tail
+                or (
+                    head is not None
+                    and head.block_hash is not None
+                    and self.parent.is_cheap_to_reuse(
+                        self._lru_ticks.get(head.block_id)
+                    )
+                )
+                or (
+                    # A load written outside the GPU stream order needs a slot
+                    # no in-flight step uses: open a settled row when every
+                    # free slot is in a recent one. Only a settled row helps
+                    # (a recent row's slots are recent too, `freed_recently`),
+                    # so do not take rows the parent can only hand out recent.
+                    clock is not None
+                    and clock.wants_settled
+                    and not self._has_settled_free_slot()
+                    and self.parent.has_settled_free_block()
+                )
+            ):
+                self._take_row()
+            (block,) = super().get_new_blocks(1)
+            self._num_used[block.block_id // self.slots_per_block] += 1
+            ret.append(block)
+        return ret
+
+    def touch(self, blocks: Sequence[KVCacheBlock]) -> None:
+        newly_used: dict[int, KVCacheBlock] = {}
+        for block in blocks:
+            if block.is_null or block.ref_cnt:
+                continue
+            newly_used[block.block_id] = block
+            row = block.block_id // self.slots_per_block
+            if row in self._released:
+                self._reclaim_row(row)
+        super().touch(blocks)
+        for slot_id in newly_used:
+            self._num_used[slot_id // self.slots_per_block] += 1
+
+    def free_blocks(
+        self, ordered_blocks: Iterable[KVCacheBlock], evict_first: bool = False
+    ) -> None:
+        blocks = list(ordered_blocks)
+        num_frees: dict[int, int] = {}
+        for block in blocks:
+            if not block.is_null and block.pool is self._weak_self:
+                num_frees[block.block_id] = num_frees.get(block.block_id, 0) + 1
+        emptied: list[int] = []
+        for slot_id, count in num_frees.items():
+            slot = self.blocks[slot_id]
+            assert slot is not None and slot.ref_cnt >= count
+            if slot.ref_cnt == count:
+                row = slot_id // self.slots_per_block
+                self._num_used[row] -= 1
+                if not self._num_used[row]:
+                    emptied.append(row)
+        super().free_blocks(blocks, evict_first=evict_first)
+        for row in emptied:
+            self._release_row(row)
+
+    def evict_blocks(self, block_ids: set[int]) -> None:
+        for block_id in block_ids:
+            block = self.blocks[block_id]
+            if block is not None:
+                self._maybe_evict_cached_block(block)
+
+    def reset_prefix_cache(self) -> bool:
+        if self._held:
+            logger.warning(
+                "Failed to reset prefix cache because %d packed blocks are in use",
+                sum(self._num_used.values()),
+            )
+            return False
+        for row, row_block in list(self._released.items()):
+            self.drop_row(row)
+            self.parent._slot_rows.pop(row_block.block_id, None)
+        self.cached_block_hash_to_block.clear()
+        self.cached_block_hashes_by_block.clear()
+        self._unmaterialized_block_ids.clear()
+        self._lru_ticks.clear()
+        return True
+
+    def get_num_uncached_free_blocks(self, limit: int) -> int:
+        # Slots come with rows: count the parent's.
+        return self.parent.get_num_uncached_free_blocks(limit)
+
+    def get_usage(self) -> float:
+        return self.parent.get_usage()

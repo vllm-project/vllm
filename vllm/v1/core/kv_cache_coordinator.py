@@ -4,7 +4,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Sequence
 
 from vllm.utils.math_utils import cdiv, round_down
-from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.block_pool import BlockPool, SlotBlockPool
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
@@ -138,7 +138,11 @@ class KVCacheCoordinator(ABC):
                 kv_cache_group,
                 max_in_flight_tokens=max_in_flight_tokens,
                 max_model_len=max_model_len,
-                block_pool=self.block_pool,
+                block_pool=(
+                    SlotBlockPool(self.block_pool, kv_cache_group.blocks_per_pool_block)
+                    if kv_cache_group.blocks_per_pool_block > 1
+                    else self.block_pool
+                ),
                 enable_caching=enable_caching,
                 kv_cache_group_id=i,
                 dcp_world_size=dcp_world_size,
@@ -151,6 +155,46 @@ class KVCacheCoordinator(ABC):
         self.group_block_sizes = tuple(
             manager.block_size for manager in self.single_type_managers
         )
+        # Groups packed into slots of the shared pool's blocks
+        # (`KVCacheGroup.blocks_per_pool_block`, `SlotBlockPool`) take their
+        # blocks after the other groups of a request have theirs: a slot pool
+        # may take more pool blocks than admission counted when that evicts
+        # nothing. Stock configs have none and keep the group order.
+        self._slot_group_ids = frozenset(
+            i
+            for i, manager in enumerate(self.single_type_managers)
+            if isinstance(manager.block_pool, SlotBlockPool)
+        )
+        self._allocation_order = sorted(
+            range(len(self.single_type_managers)),
+            key=lambda i: i in self._slot_group_ids,
+        )
+        # (request, slot group) -> external-hit arguments, taken in the
+        # `allocate_new_blocks` that follows `allocate_new_computed_blocks`.
+        self._deferred_external: dict[tuple[str, int], tuple[int, int, bool, int]] = (
+            {}
+        )
+        # A window group packed into slots beside Mamba groups caches only the
+        # window tails a hit can resume at: where the Mamba states are kept.
+        self._state_boundary_managers: list[MambaManager] = [
+            manager
+            for manager in self.single_type_managers
+            if isinstance(manager, MambaManager) and manager.enable_caching
+        ]
+        self._state_tail_managers: list[SlidingWindowManager] = [
+            manager
+            for i, manager in enumerate(self.single_type_managers)
+            if isinstance(manager, SlidingWindowManager)
+            and i in self._slot_group_ids
+            and manager.enable_caching
+        ]
+        if not (self._state_boundary_managers and self._state_tail_managers):
+            self._state_boundary_managers = []
+            self._state_tail_managers = []
+        for manager in self._state_boundary_managers:
+            manager.record_state_boundaries = True
+        for manager in self._state_tail_managers:
+            manager.tails_at_state_boundaries = True
 
     def get_num_blocks_to_allocate(
         self,
@@ -227,9 +271,13 @@ class KVCacheCoordinator(ABC):
                         request_id, num_tokens
                     )
                     if reservation is not None:
+                        if i in self._slot_group_ids:
+                            reservation = manager.get_num_pool_blocks(
+                                request_id, reservation
+                            )
                         num_blocks_to_allocate += reservation
                         continue
-                num_blocks_to_allocate += manager.get_num_blocks_to_allocate(
+                num_blocks = manager.get_num_blocks_to_allocate(
                     request_id,
                     num_tokens,
                     new_computed_blocks[i],
@@ -239,6 +287,15 @@ class KVCacheCoordinator(ABC):
                     apply_admission_cap=apply_admission_cap,
                     prefill_end=prefill_end,
                 )
+                if i in self._slot_group_ids:
+                    # Counted in the shared pool's blocks the slots come from.
+                    num_blocks = manager.get_num_pool_blocks(
+                        request_id,
+                        num_blocks,
+                        new_computed_blocks[i],
+                        total_computed_tokens,
+                    )
+                num_blocks_to_allocate += num_blocks
         return num_blocks_to_allocate
 
     def allocate_new_computed_blocks(
@@ -286,6 +343,16 @@ class KVCacheCoordinator(ABC):
             )
         if num_external_computed_tokens > 0:
             for i, manager in enumerate(self.single_type_managers):
+                if i in self._slot_group_ids:
+                    # Taken with the group's new blocks (`allocate_new_blocks`),
+                    # after every other group's.
+                    self._deferred_external[request_id, i] = (
+                        num_local_computed_tokens,
+                        num_external_computed_tokens,
+                        i not in skip_zeroing_group_ids,
+                        num_tokens_main_model,
+                    )
+                    continue
                 manager.allocate_external_computed_blocks(
                     request_id,
                     num_local_computed_tokens,
@@ -318,15 +385,46 @@ class KVCacheCoordinator(ABC):
             The new allocated blocks.
 
         """
-        return tuple(
-            manager.allocate_new_blocks(
+        if not self._slot_group_ids:
+            return tuple(
+                manager.allocate_new_blocks(
+                    request_id,
+                    num_encoder_tokens
+                    if isinstance(manager, CrossAttentionManager)
+                    else num_tokens,
+                    num_tokens_main_model,
+                )
+                for manager in self.single_type_managers
+            )
+        new_blocks: list[list[KVCacheBlock]] = [[] for _ in self.single_type_managers]
+        for i in self._allocation_order:
+            manager = self.single_type_managers[i]
+            self._allocate_deferred_external(request_id, i)
+            new_blocks[i] = manager.allocate_new_blocks(
                 request_id,
                 num_encoder_tokens
                 if isinstance(manager, CrossAttentionManager)
                 else num_tokens,
                 num_tokens_main_model,
             )
-            for manager in self.single_type_managers
+        return tuple(new_blocks)
+
+    def _allocate_deferred_external(self, request_id: str, group_id: int) -> None:
+        """Take a slot group's external blocks deferred by
+        `allocate_new_computed_blocks`. A slot pool may take more pool blocks
+        than admission counted (it opens a row when its free slots are recent
+        or cached and the pool's next block is cheap to reuse), so it must
+        not take them before the other groups' new blocks."""
+        deferred = self._deferred_external.pop((request_id, group_id), None)
+        if deferred is None:
+            return
+        num_local, num_external, record_for_zeroing, num_main = deferred
+        self.single_type_managers[group_id].allocate_external_computed_blocks(
+            request_id,
+            num_local,
+            num_external,
+            record_for_zeroing=record_for_zeroing,
+            num_tokens_main_model=num_main,
         )
 
     def get_num_cacheable_tokens(self, num_computed_tokens: int) -> int:
@@ -348,14 +446,33 @@ class KVCacheCoordinator(ABC):
             num_hash_lookahead_tokens=self.block_pool.num_hash_lookahead_tokens,
         )
         num_cacheable_tokens = self.get_num_cacheable_tokens(num_computed_tokens)
+        for manager in self._state_boundary_managers:
+            # Only this request's states count (frees register states too).
+            manager.take_new_state_boundaries()
         for manager in self.single_type_managers:
-            if not manager.enable_caching:
+            if not manager.enable_caching or manager in self._state_tail_managers:
                 continue
             manager.cache_blocks(
                 request,
                 num_cacheable_tokens,
                 retention_interval=self.retention_interval,
                 replay_boundaries=boundaries,
+            )
+        if not self._state_tail_managers:
+            return
+        # The window tails follow the states just registered (cached up to the
+        # same token count, so their blocks are still in the window).
+        state_boundaries = tuple(
+            boundary
+            for manager in self._state_boundary_managers
+            for boundary in manager.take_new_state_boundaries()
+        )
+        for manager in self._state_tail_managers:
+            manager.cache_blocks(
+                request,
+                num_cacheable_tokens,
+                retention_interval=self.retention_interval,
+                replay_boundaries=(*boundaries, *state_boundaries),
             )
 
     def emit_cached_block_events(
@@ -389,9 +506,15 @@ class KVCacheCoordinator(ABC):
             request: The request.
 
         """
+        self._drop_deferred_external(request.request_id)
         for manager in self.single_type_managers:
             manager.cache_blocks_on_free(request)
             manager.free(request.request_id)
+
+    def _drop_deferred_external(self, request_id: str) -> None:
+        if self._deferred_external:
+            for group_id in self._slot_group_ids:
+                self._deferred_external.pop((request_id, group_id), None)
 
     def pop_blocks_for_free(self, request: Request) -> list[KVCacheBlock]:
         """Pop the request's bookkeeping from all single-type managers and
@@ -407,6 +530,7 @@ class KVCacheCoordinator(ABC):
             The request's blocks in allocation order.
 
         """
+        self._drop_deferred_external(request.request_id)
         blocks: list[KVCacheBlock] = []
         for manager in self.single_type_managers:
             manager.cache_blocks_on_free(request)

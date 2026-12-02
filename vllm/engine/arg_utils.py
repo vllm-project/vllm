@@ -875,6 +875,11 @@ class EngineArgs:
     mamba_conversation_max_turns_mode: TurnRetireMode | None = (
         CacheConfig.mamba_conversation_max_turns_mode
     )
+    enable_kv_slot_packing: bool = CacheConfig.enable_kv_slot_packing
+    packed_kv_state_groups: int | None = get_field(
+        CacheConfig, "packed_kv_state_groups"
+    )
+    packed_kv_block_size: int | None = get_field(CacheConfig, "packed_kv_block_size")
     replayssm_buffer_len: int = CacheConfig.replayssm_buffer_len
     use_replayssm: bool = CacheConfig.use_replayssm
 
@@ -1532,6 +1537,15 @@ class EngineArgs:
         cache_group.add_argument(
             "--mamba-extra-tail-checkpoint-tokens",
             **cache_kwargs["mamba_extra_tail_checkpoint_tokens"],
+        )
+        cache_group.add_argument(
+            "--enable-kv-slot-packing", **cache_kwargs["enable_kv_slot_packing"]
+        )
+        cache_group.add_argument(
+            "--packed-kv-state-groups", **cache_kwargs["packed_kv_state_groups"]
+        )
+        cache_group.add_argument(
+            "--packed-kv-block-size", **cache_kwargs["packed_kv_block_size"]
         )
         cache_group.add_argument(
             "--mamba-extra-tail-checkpoint-min-span",
@@ -2551,6 +2565,9 @@ class EngineArgs:
             ),
             mamba_conversation_max_turns=self.mamba_conversation_max_turns,
             mamba_conversation_max_turns_mode=self.mamba_conversation_max_turns_mode,
+            enable_kv_slot_packing=self.enable_kv_slot_packing,
+            packed_kv_state_groups=self.packed_kv_state_groups,
+            packed_kv_block_size=self.packed_kv_block_size,
             replayssm_buffer_len=self.replayssm_buffer_len,
             use_replayssm=self.use_replayssm,
             kv_offloading_size=self.kv_offloading_size,

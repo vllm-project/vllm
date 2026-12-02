@@ -433,10 +433,74 @@ def _get_layer_block_stride(spec: KVCacheSpec) -> int:
     return round_up(spec.page_size_bytes, spec.get_block_stride_alignment())
 
 
+# Slots packed into a pool block start at multiples of this many bytes.
+SLOT_STRIDE_ALIGNMENT = 128
+
+
+def get_group_slot_bytes(group: KVCacheGroup) -> int:
+    """Bytes of one block of `group` with its layers side by side, as one slot
+    of a block-outermost pool block holds it."""
+    return group.page_size_bytes
+
+
+def get_group_slot_alignment(group: KVCacheGroup) -> int:
+    """Byte alignment of the slots `group`'s blocks are packed into."""
+    return math.lcm(
+        SLOT_STRIDE_ALIGNMENT,
+        *(spec.get_block_stride_alignment() for spec in group.kv_cache_specs.values()),
+    )
+
+
+def get_slots_per_pool_block(
+    slot_bytes: int, pool_block_bytes: int, alignment: int
+) -> int:
+    """Most equal slots of at least `slot_bytes` that tile a pool block of
+    `pool_block_bytes` exactly, each starting `alignment`-aligned (1 if fewer
+    than 2 fit)."""
+    for slots in range(pool_block_bytes // max(slot_bytes, 1), 1, -1):
+        stride, rest = divmod(pool_block_bytes, slots)
+        if rest == 0 and stride % alignment == 0:
+            return slots
+    return 1
+
+
+def _packs_slots(group: KVCacheGroup) -> bool:
+    return group.blocks_per_pool_block > 1
+
+
+def _get_slot_stride(
+    group: KVCacheGroup, pool_block_bytes: int, layout: KVCacheLayout
+) -> int:
+    """Byte stride between the slots `group`'s blocks occupy, or raise if its
+    `blocks_per_pool_block` slots do not tile the pool block."""
+    slots = group.blocks_per_pool_block
+    stride, rest = divmod(pool_block_bytes, slots)
+    if (
+        not layout.is_block_outermost
+        or rest
+        or stride < get_group_slot_bytes(group)
+        or stride % get_group_slot_alignment(group)
+    ):
+        raise ValueError(
+            f"KV cache group {group.layer_names[0]}...: {slots} slots of "
+            f"{get_group_slot_bytes(group)} bytes do not tile a "
+            f"{pool_block_bytes}-byte {layout.name} block."
+        )
+    return stride
+
+
 def _get_kv_cache_bytes_per_block(
     kv_cache_groups: list[KVCacheGroup], layout: KVCacheLayout
 ) -> int:
-    """Return the largest cache group's bytes per block."""
+    """Return the largest cache group's bytes per block.
+
+    Groups that pack several blocks into each pool block
+    (`KVCacheGroup.blocks_per_pool_block`) live inside the other groups' pool
+    blocks, so they do not size them.
+    """
+    kv_cache_groups = [
+        group for group in kv_cache_groups if not _packs_slots(group)
+    ] or kv_cache_groups
     if not layout.is_block_outermost:
         # Each layer's block stride is its own padded page.
         return max(
@@ -567,19 +631,27 @@ def get_kv_cache_config_from_groups(
     # layer-outer (overlaid layers must have equal block strides):
     # group 0: | A [ blk 0 | blk 1 | ... ] | B [ blk 0 | blk 1 | ... ] |
     # group 1: | C [ blk 0 | blk 1 | ... ] | D [ blk 0 | blk 1 | ... ] |
+    #
+    # A group packing S blocks per pool block (block-outer only) splits each
+    # pool block into S equal slots, its block j living in slot j % S of pool
+    # block j // S:
+    # group 2: | blk 0 [ E F | E F | E F ] | blk 1 [ E F | E F | E F ] | ...
 
     kv_cache_tensors = []
     for group in kv_cache_groups:
+        group_block_stride = interleaved_block_stride
+        if _packs_slots(group):
+            group_block_stride = _get_slot_stride(group, bytes_per_block, layout)
         byte_offset = 0
         for spec, layer_names in _group_layers_by_spec(group).items():
-            block_stride = interleaved_block_stride
+            block_stride = group_block_stride
             padded_page = _get_layer_block_stride(spec)
             if block_stride is None and padded_page != spec.page_size_bytes:
                 assert layout.is_block_compact, f"{layout.name} cannot pad pages"
                 block_stride = padded_page
             layer_stride, block_stride, _, _, _ = compute_layout_strides(
                 spec,
-                num_blocks,
+                num_blocks * group.blocks_per_pool_block,
                 len(layer_names),
                 layout,
                 fixed_strides=(None, block_stride, None, None, None),
@@ -591,6 +663,7 @@ def get_kv_cache_config_from_groups(
                     layer_stride=layer_stride,
                     block_stride=block_stride,
                     offset=byte_offset,
+                    blocks_per_pool_block=group.blocks_per_pool_block,
                 )
             )
             # Block-outer layers share each block; layer-outer ones own regions.
@@ -781,6 +854,7 @@ def _approximate_gcd(values: Sequence[int], *, lower_bound: int | None = None) -
 def _get_packed_kv_cache_groups(
     vllm_config: VllmConfig,
     layer_configs: dict[str, KVCacheLayerConfig],
+    fewest_state_groups: bool = False,
 ) -> list[KVCacheGroup] | None:
     """Group mixed-page-size layers for contiguous block-outermost packing.
 
@@ -789,7 +863,11 @@ def _get_packed_kv_cache_groups(
     per page size) and split into groups covering the same number of pattern
     repeats (picked by `_approximate_gcd` to minimize padding), so all
     groups pack into the same per-block layout. Mamba buckets are additionally
-    split to fit the block the attention buckets already need.
+    split to fit the block the attention buckets already need; with
+    `fewest_state_groups` only that fit splits them, not the repeat pattern
+    (each Mamba group holds a state block per request).
+    `CacheConfig.packed_kv_state_groups` fixes the number of groups of each
+    state bucket instead (it must be at least the fit).
     Returns None when the layout is not block-outermost or all layers already
     share one page size.
     """
@@ -872,9 +950,16 @@ def _get_packed_kv_cache_groups(
         default=0,
     )
 
+    fixed_state_groups = getattr(
+        vllm_config.cache_config, "packed_kv_state_groups", None
+    )
     groups = []
     for spec, page_size_layers, balanced in bucketed:
-        num_groups = num_groups_for(page_size_layers, balanced)
+        num_groups = (
+            1
+            if fewest_state_groups and issubclass(spec.manager_cls, MambaManager)
+            else num_groups_for(page_size_layers, balanced)
+        )
         # Cap a state group at the states a block already fits rather than let
         # it widen the block.
         if anchor_bytes and is_state_bucket(spec):
@@ -883,6 +968,17 @@ def _get_packed_kv_cache_groups(
             num_groups = max(
                 num_groups, cdiv(len(spec.kv_cache_specs), states_per_block)
             )
+        if fixed_state_groups and is_state_bucket(spec):
+            # State pages scale with 1/TP, so the split above can depend on TP.
+            # P/D connectors hand blocks off by group: a prefiller and a
+            # decoder with different TP must fix the same count.
+            if fixed_state_groups < num_groups:
+                raise ValueError(
+                    f"packed_kv_state_groups={fixed_state_groups}: the "
+                    f"{len(spec.kv_cache_specs)} state layers need at least "
+                    f"{num_groups} groups at this TP"
+                )
+            num_groups = fixed_state_groups
         if num_groups == 1:
             groups.append(spec)
             continue
@@ -948,12 +1044,16 @@ def _ensure_min_page_size(
 def get_kv_cache_groups(
     vllm_config: VllmConfig,
     layer_configs: dict[str, KVCacheLayerConfig],
+    *,
+    fewest_state_groups: bool = False,
 ) -> list[KVCacheGroup]:
     """Split the layers in the model into groups that share a block table.
 
     Args:
         vllm_config: The global VllmConfig
         layer_configs: The KV cache config of each attention layer in the model
+        fewest_state_groups: Split block-outermost Mamba buckets only as far
+            as the block fits them (see `_get_packed_kv_cache_groups`).
 
     Returns:
         The generated KVCacheGroups
@@ -987,7 +1087,9 @@ def get_kv_cache_groups(
         if not isinstance(v.spec, HiddenStateCacheSpec)
     }
 
-    if packed_groups := _get_packed_kv_cache_groups(vllm_config, filtered_spec):
+    if packed_groups := _get_packed_kv_cache_groups(
+        vllm_config, filtered_spec, fewest_state_groups
+    ):
         # Block-outermost blocks are strided by the widest group, so hidden
         # groups need no page alignment.
         packed_groups += [
@@ -1109,7 +1211,8 @@ def _max_memory_usage_bytes_from_groups(
         builder, vllm_config, kv_cache_groups
     )
     total_blocks = sum(
-        group.max_allocated_blocks_per_request(vllm_config) for group in kv_cache_groups
+        group.max_allocated_pool_blocks_per_request(vllm_config)
+        for group in kv_cache_groups
     )
 
     return bytes_per_block * total_blocks
@@ -1639,16 +1742,25 @@ def shrink_kv_cache_configs(
         ]
         groups = kv_cache_config.kv_cache_groups
         if groups:
-            # The null block is held back by the BlockPool, as in the capacity
-            # check of `get_kv_cache_configs`.
-            _check_enough_kv_cache_memory(
-                builder,
-                vllm_config,
-                groups,
-                (num_blocks - 1)
-                * _pool_bytes_per_block_from_builder(builder, vllm_config, groups),
-                after_warmup=True,
-            )
+            try:
+                pool_bytes = _pool_bytes_per_block_from_builder(
+                    builder, vllm_config, groups
+                )
+            except ValueError as e:
+                # Final slot-packed groups (blocks_per_pool_block > 1) may not
+                # be re-planned by the builder; their capacity was checked at
+                # planning on the projected groups.
+                logger.warning("Skipping the max_model_len fit re-check: %s", e)
+            else:
+                # The null block is held back by the BlockPool, as in the
+                # capacity check of `get_kv_cache_configs`.
+                _check_enough_kv_cache_memory(
+                    builder,
+                    vllm_config,
+                    groups,
+                    (num_blocks - 1) * pool_bytes,
+                    after_warmup=True,
+                )
         kv_cache_config.num_blocks = num_blocks
 
 

@@ -213,6 +213,7 @@ from vllm.v1.worker.lora_model_runner_mixin import LoRAModelRunnerMixin
 from vllm.v1.worker.utils import (
     KVBlockCopyGroups,
     KVBlockZeroer,
+    build_kv_block_copy_groups,
     clear_layer_kv_caches,
     copy_kv_cache_blocks_inplace,
     get_uniform_decode_token_count,
@@ -981,23 +982,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if self.pcp_manager is not None:
             # PCP's token placement is not modeled: copy whole pages.
             return None
-        groups = self.kv_cache_config.kv_cache_groups
-        views: list[list[torch.Tensor]] = []
-        for group in groups:
-            group_views: list[torch.Tensor] = []
-            for name in group.layer_names:
-                cache = kv_caches_dict.get(name)
-                caches = cache if isinstance(cache, (list, tuple)) else [cache]
-                group_views += [
-                    c
-                    for c in caches
-                    if isinstance(c, torch.Tensor) and c.device == self.device
-                ]
-            views.append(group_views)
-        return KVBlockCopyGroups(
-            views=views,
-            block_sizes=[group.block_size for group in groups],
-            dcp_sharded=[group.dcp_sharded for group in groups],
+        return build_kv_block_copy_groups(
+            self.kv_cache_config.kv_cache_groups,
+            kv_caches_dict,
+            self.device,
             cp_size=self.dcp_size,
             cp_rank=self.dcp_rank,
             cp_interleave=self.cp_interleave,

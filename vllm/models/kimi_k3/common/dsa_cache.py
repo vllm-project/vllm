@@ -9,6 +9,7 @@ from typing import Self
 import torch
 
 from vllm.config import VllmConfig
+from vllm.logger import init_logger
 from vllm.model_executor.layers.sparse_attn_indexer import MXFP4_BLOCK_SIZE
 from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
 from vllm.platforms import current_platform
@@ -32,6 +33,8 @@ from vllm.v1.kv_cache_interface import (
     get_kv_quant_mode,
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
+
+logger = init_logger(__name__)
 
 
 def kimi_k3_indexer_uses_fp4(vllm_config: VllmConfig) -> bool:
@@ -210,6 +213,11 @@ def packed_dsa_block_size(
     Block sizes of different TP sizes stay divisible, and the rounding stays
     fine: a power of two would leave up to half the row empty once spec
     decoding grows the conv state past one.
+
+    `CacheConfig.packed_kv_block_size` pins the block instead: the KV cache
+    planner then splits the KDA states into enough groups to fit that block,
+    which depends on TP, so a KV transfer config also needs
+    `CacheConfig.packed_kv_state_groups`, set the same on P and D.
     """
     text_config = vllm_config.model_config.hf_text_config
     dsa_config = getattr(text_config, "dsa_config", None)
@@ -233,4 +241,29 @@ def packed_dsa_block_size(
         states_per_row * state_bytes * tp_size,
         alignment * reference_tp * row_bytes_per_token,
     )
-    return alignment * reference_units * (reference_tp // tp_size)
+    block_size = alignment * reference_units * (reference_tp // tp_size)
+    cache_config = vllm_config.cache_config
+    if (pinned := cache_config.packed_kv_block_size) is None:
+        return block_size
+    if pinned % alignment:
+        raise ValueError(
+            f"packed_kv_block_size={pinned} must be a positive multiple of the "
+            f"block alignment {alignment}"
+        )
+    if (
+        vllm_config.kv_transfer_config is not None
+        and cache_config.packed_kv_state_groups is None
+    ):
+        # Unset, each side's planner picks the fewest groups at its own TP, and
+        # P/D connectors refuse peers whose state groups differ.
+        raise ValueError(
+            "packed_kv_block_size with a KV transfer config needs "
+            "packed_kv_state_groups, set the same on P and D"
+        )
+    logger.info_once(
+        "Kimi K3 packed DSA block pinned to %d tokens by packed_kv_block_size "
+        "(unpinned: %d).",
+        pinned,
+        block_size,
+    )
+    return pinned

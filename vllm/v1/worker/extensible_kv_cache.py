@@ -172,10 +172,16 @@ class ExtensibleKVCache:
 
         Block-compact layer-outermost layouts give each layer a num_blocks-block
         region, which may be padded apart. Otherwise the segments are implied by
-        the one block stride.
+        the one pool block stride. A tensor whose group packs S blocks into each
+        pool block (`KVCacheTensor.blocks_per_pool_block`, block-outermost only)
+        has a block stride of a pool block / S and addresses S times the pool's
+        blocks, so its pool block stride is S times its block stride.
         """
         if not layout.is_block_compact or layout.is_block_outermost:
-            block_strides = {tensor.block_stride for tensor in tensors}
+            block_strides = {
+                tensor.block_stride * tensor.blocks_per_pool_block
+                for tensor in tensors
+            }
             if len(block_strides) != 1:
                 raise ValueError(
                     "KV cache tensors with different block strides need a "
@@ -195,6 +201,10 @@ class ExtensibleKVCache:
             ] * num_segments
         segments: dict[int, int] = {}
         for tensor in tensors:
+            # The planner packs slots only into block-outermost pool blocks.
+            assert tensor.blocks_per_pool_block == 1, (
+                f"{layout.name} cannot hold slot-packed KV cache tensors."
+            )
             for layer_idx in range(len(tensor.layers)):
                 offset = tensor.offset + layer_idx * tensor.layer_stride
                 stride = segments.setdefault(offset, tensor.block_stride)
@@ -291,7 +301,7 @@ class ExtensibleKVCache:
                 (view,) = create_kv_cache_views(
                     self.buffer.segment_view(segment),
                     spec,
-                    kv_cache_config.num_blocks,
+                    kv_cache_config.num_blocks_of(tensor),
                     layout,
                     replace(tensor, layers=[layer_name], offset=offset),
                     kernel_block_size=kernel_block_size,

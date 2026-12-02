@@ -507,6 +507,7 @@ def _group(block_size: int, replay: int = 0, dcp_sharded: bool = False):
         block_size=block_size,
         prefix_replay_tokens=replay,
         dcp_sharded=dcp_sharded,
+        blocks_per_pool_block=1,
         manager_config=FullAttentionManager.config(),
     )
 

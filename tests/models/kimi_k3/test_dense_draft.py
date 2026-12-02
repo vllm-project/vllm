@@ -196,11 +196,24 @@ def _kda_state(tp: int, num_spec: int) -> MambaSpec:
     )
 
 
-def _packed_block_size(monkeypatch, tp, state_bytes, speculative_config=None):
+def _packed_block_size(
+    monkeypatch,
+    tp,
+    state_bytes,
+    speculative_config=None,
+    *,
+    pinned=None,
+    state_groups=None,
+    kv_transfer_config=None,
+):
     monkeypatch.setattr(dsa_cache, "kimi_k3_indexer_uses_fp4", lambda _: False)
     vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(hf_text_config=K31_PACKED_TEXT_CONFIG),
         parallel_config=SimpleNamespace(tensor_parallel_size=tp),
+        cache_config=SimpleNamespace(
+            packed_kv_block_size=pinned, packed_kv_state_groups=state_groups
+        ),
+        kv_transfer_config=kv_transfer_config,
         speculative_config=speculative_config,
     )
     block_size = dsa_cache.packed_dsa_block_size(
@@ -208,6 +221,30 @@ def _packed_block_size(monkeypatch, tp, state_bytes, speculative_config=None):
     )
     assert block_size is not None and block_size % 64 == 0
     return block_size
+
+
+def test_packed_dsa_block_size_pin(monkeypatch):
+    """`packed_kv_block_size` pins the block; P/D also needs the state group
+    count fixed, since the fitted count depends on TP."""
+    state = _kda_state(8, 5).page_size_bytes
+    assert _packed_block_size(monkeypatch, 8, state, pinned=1024) == 1024
+    with pytest.raises(ValueError, match="multiple of the block alignment"):
+        _packed_block_size(monkeypatch, 8, state, pinned=1000)
+    with pytest.raises(ValueError, match="packed_kv_state_groups"):
+        _packed_block_size(
+            monkeypatch, 8, state, pinned=1024, kv_transfer_config=object()
+        )
+    assert (
+        _packed_block_size(
+            monkeypatch,
+            8,
+            state,
+            pinned=1024,
+            state_groups=5,
+            kv_transfer_config=object(),
+        )
+        == 1024
+    )
 
 
 @pytest.mark.parametrize("num_spec", [0, 5, 7])

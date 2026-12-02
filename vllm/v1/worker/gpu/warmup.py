@@ -149,11 +149,22 @@ def _run_step(
 class _WarmupBlockIds:
     """Hands out block IDs within each KV block pool, from 1: block 0 is the
     null block. IDs wrap within the blocks warmup may address, so a request
-    too large for a pool shares blocks rather than leaving it."""
+    too large for a pool shares blocks rather than leaving it.
+
+    A slot-packed group (`KVCacheGroup.blocks_per_pool_block` S > 1, e.g. a
+    draft's small blocks packed into block-outermost rows) addresses slot `j`
+    in pool block `j // S`, as the scheduler's `SlotBlockPool` does: each
+    `alloc` of its blocks takes whole pool blocks, `cdiv(count, S)` of them,
+    and hands out the slots inside them. Block counts summed over several
+    `alloc` calls are charged per call (`pool_slot_counts`)."""
 
     def __init__(self, model_runner: GPUModelRunner) -> None:
         kv_cache_config = model_runner.kv_cache_config
         self._pool_ids = kv_cache_config.block_pool_ids
+        self._slots = [
+            max(1, group.blocks_per_pool_block)
+            for group in kv_cache_config.kv_cache_groups
+        ]
         num_pools = max(self._pool_ids, default=0) + 1
         self._model_runner = model_runner
         self._capacities = [num_committable_kv_blocks(model_runner)] + [
@@ -163,9 +174,27 @@ class _WarmupBlockIds:
 
     def _blocks_per_pool(self, block_counts: Sequence[int]) -> list[int]:
         per_pool = [0] * len(self._capacities)
-        for pool_id, num_blocks in zip(self._pool_ids, block_counts):
-            per_pool[pool_id] += num_blocks
+        for pool_id, num_blocks, slots in zip(
+            self._pool_ids, block_counts, self._slots
+        ):
+            per_pool[pool_id] += cdiv(num_blocks, slots)
         return per_pool
+
+    def pool_slot_counts(self, block_counts: Sequence[int]) -> list[int]:
+        """`block_counts` of one `alloc` call rounded up to whole pool blocks
+        (in blocks): summed over calls, they charge each call's pool blocks."""
+        return [cdiv(n, s) * s for n, s in zip(block_counts, self._slots)]
+
+    def grown_slot_counts(
+        self, start: Sequence[int], end: Sequence[int]
+    ) -> list[int]:
+        """Upper bound, in blocks, of a request allocated `start` blocks and
+        then grown to `end` by `alloc` calls of the deltas: each nonzero delta
+        of a slot-packed group takes at least one pool block."""
+        return [
+            cdiv(a, s) * s + (b - a) * s if s > 1 else b
+            for a, b, s in zip(start, end, self._slots)
+        ]
 
     def num_reqs_fitting(self, block_counts: Sequence[int]) -> int:
         """Requests holding `block_counts` blocks that every pool can hold."""
@@ -193,14 +222,18 @@ class _WarmupBlockIds:
 
     def alloc(self, block_counts: Sequence[int]) -> tuple[list[int], ...]:
         block_ids = []
-        for pool_id, num_blocks in zip(self._pool_ids, block_counts):
+        for pool_id, num_blocks, slots in zip(
+            self._pool_ids, block_counts, self._slots
+        ):
             num_usable = self._capacities[pool_id] - 1
             start = self._num_allocated[pool_id]
-            self._num_allocated[pool_id] += num_blocks
+            self._num_allocated[pool_id] += cdiv(num_blocks, slots)
             block_ids.append(
                 [
-                    1 + i % num_usable if num_usable else 0
-                    for i in range(start, start + num_blocks)
+                    (1 + (start + j // slots) % num_usable) * slots + j % slots
+                    if num_usable
+                    else 0
+                    for j in range(num_blocks)
                 ]
             )
         return tuple(block_ids)
@@ -361,8 +394,16 @@ def run_mixed_prefill_decode_warmup(
     blocks = _WarmupBlockIds(model_runner)
 
     def _required_block_counts() -> list[int]:
+        # One `alloc` per list (slot-packed groups take whole pool blocks).
         return [
-            sum(counts) for counts in zip(decode_block_counts, *prefill_block_counts)
+            sum(counts)
+            for counts in zip(
+                *map(
+                    blocks.pool_slot_counts,
+                    [decode_prefill_block_counts, decode_block_deltas]
+                    + prefill_block_counts,
+                )
+            )
         ]
 
     # Drop extra prefill requests the KV cache cannot hold.
@@ -747,8 +788,12 @@ def _warmup_kernels(
     )
     if any(decode_block_counts) and not null_blocks:
         # Encoder-only models allocate no KV blocks, so this cap doesn't apply.
-        num_reqs = min(num_reqs, max(1, blocks.num_reqs_fitting(decode_block_counts)))
-        blocks.ensure(num_reqs, decode_block_counts)
+        # A request takes its prefill blocks, then the decode deltas.
+        grown_block_counts = blocks.grown_slot_counts(
+            prefill_block_counts, decode_block_counts
+        )
+        num_reqs = min(num_reqs, max(1, blocks.num_reqs_fitting(grown_block_counts)))
+        blocks.ensure(num_reqs, grown_block_counts)
 
     req_ids = [f"_warmup_{i}_" for i in range(num_reqs)]
 
@@ -1033,28 +1078,37 @@ def _serving_ladder_shapes(
 class _ServingBlocks:
     """Block ids of a hand-built serving-shape step set, counted per KV cache
     group as the scheduler reserves them (`_reserved_block_count`); block 0
-    (the null block) is never handed out."""
+    (the null block) is never handed out.
+
+    A slot-packed group (`blocks_per_pool_block` S > 1) addresses slot `j` in
+    pool block `j // S` and takes pool blocks on demand, so its blocks cost
+    `cdiv(count, S)` pool blocks: `num_blocks` (the cost against the KV pool)
+    and `alloc` (each request's group takes whole pool blocks from one cursor
+    and its block ids are the slots inside them) use that one rule."""
 
     def __init__(self, model_runner: GPUModelRunner) -> None:
         self._count = _warmup_block_counter(model_runner)
         self.groups = model_runner.kv_cache_config.kv_cache_groups
+        self.slots = [max(1, group.blocks_per_pool_block) for group in self.groups]
         self.next_block_id = 1
 
     def counts(self, num_tokens: int) -> list[int]:
         return [self._count(num_tokens, group) for group in self.groups]
 
     def num_blocks(self, num_tokens: int) -> int:
-        return sum(self.counts(num_tokens))
+        """Pool blocks a request of `num_tokens` tokens takes."""
+        return sum(cdiv(n, s) for n, s in zip(self.counts(num_tokens), self.slots))
 
     def alloc(self, num_tokens: int) -> tuple[list[int], ...]:
         block_ids = []
-        for n in self.counts(num_tokens):
-            block_ids.append(list(range(self.next_block_id, self.next_block_id + n)))
-            self.next_block_id += n
+        for n, s in zip(self.counts(num_tokens), self.slots):
+            first = self.next_block_id * s
+            block_ids.append(list(range(first, first + n)))
+            self.next_block_id += cdiv(n, s)
         return tuple(block_ids)
 
     def num_used_device_blocks(self) -> int:
-        """Block IDs handed out so far, plus the null block (as
+        """Pool blocks handed out so far, plus the null block (as
         `_WarmupBlockIds.num_used_device_blocks`)."""
         return self.next_block_id
 

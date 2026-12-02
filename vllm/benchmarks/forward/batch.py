@@ -118,9 +118,17 @@ def build_batch(
             skipped, live = _num_blocks(
                 group, computed, req.kv_len + lookahead, dcp_size
             )
-            block_ids.append([0] * skipped + list(range(cursor, cursor + live)))
-            ranges.append((cursor, cursor + live))
-            cursor += live
+            # A slot-packed group (`blocks_per_pool_block` S > 1) addresses slot
+            # j in pool block j // S: reserve whole pool blocks from the shared
+            # cursor and hand out the slot ids inside them. `ranges` stays in
+            # pool-block units, which kv_init's per-tensor factor (S) expands
+            # to those pool blocks' slots.
+            slots = group.blocks_per_pool_block
+            rows = -(-live // slots)
+            first = cursor * slots
+            block_ids.append([0] * skipped + list(range(first, first + live)))
+            ranges.append((cursor, cursor + rows))
+            cursor += rows
         tokens = rng.integers(0, vocab_size, req.kv_len, dtype=np.int64)
         prompt = tokens[: req.prefix_len] if req.is_decode else tokens
         query_token_ids[req_id] = tokens[computed:]

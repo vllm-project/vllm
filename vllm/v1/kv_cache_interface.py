@@ -795,6 +795,12 @@ class KVCacheTensor:
     block_stride: int
     offset: int = 0  # byte offset of layers[0]'s block 0
     host_resident: bool = False
+    # Blocks of this tensor's group per pool block when the group packs
+    # several into each (`KVCacheGroup.blocks_per_pool_block`): the tensor
+    # addresses that many times the pool's blocks. A factor, not a count, so
+    # it follows `KVCacheConfig.num_blocks` when the pool shrinks or an
+    # extensible KV cache commits fewer blocks.
+    blocks_per_pool_block: int = 1
 
 
 class KVCacheGroupRole(StrEnum):
@@ -848,6 +854,11 @@ class KVCacheGroup:
     # source group after a connector load.
     enable_kv_transfer: bool = True
     role: KVCacheGroupRole = KVCacheGroupRole.DEFAULT
+    # Blocks of this group one block-outermost pool block holds. Above 1, the
+    # group's blocks are equal slots of pool blocks it takes from the shared
+    # pool on demand (`SlotBlockPool`), so its block IDs index slots (pool
+    # block = ID // this). Set by a model's KV cache grouping; 1 is stock.
+    blocks_per_pool_block: int = 1
     # The whole group's distinct specs, set on a group projected onto a
     # pipeline stage.
     unprojected_specs: tuple[KVCacheSpec, ...] = field(default=(), compare=False)
@@ -918,6 +929,14 @@ class KVCacheGroup:
         """Blocks one request at `max_model_len` holds in this group."""
         return self.manager_cls.max_allocated_blocks_per_request(
             self.manager_config, self.block_size, self.dcp_sharded, vllm_config
+        )
+
+    def max_allocated_pool_blocks_per_request(self, vllm_config: VllmConfig) -> int:
+        """Pool blocks one request at `max_model_len` takes for this group: its
+        blocks, packed `blocks_per_pool_block` to a pool block."""
+        return cdiv(
+            self.max_allocated_blocks_per_request(vllm_config),
+            self.blocks_per_pool_block,
         )
 
     def max_num_blocks_per_req(
@@ -1116,7 +1135,11 @@ class KVCacheConfig:
         )
 
     def num_blocks_of(self, tensor: KVCacheTensor) -> int:
-        """Number of blocks addressable by the pool backing `tensor`."""
+        """Number of blocks addressable by the pool backing `tensor`; a
+        slot-packed device tensor addresses `blocks_per_pool_block` blocks per
+        pool block."""
+        if not tensor.host_resident:
+            return self.num_blocks * tensor.blocks_per_pool_block
         return self.pool_num_blocks(int(tensor.host_resident))
 
     @property

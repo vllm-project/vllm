@@ -377,6 +377,28 @@ class CacheConfig:
     evicts them from the prefix cache; "demote" deprioritizes them (still
     hit-able until reused; a hit cancels it). None: "demote" under
     `prefix_cache_policy` "v2", else "drop"."""
+    enable_kv_slot_packing: bool = False
+    """Let a model whose KV cache grouping supports it pack a small-block KV
+    group into equal slots of the block-outermost pool blocks
+    (`KVCacheGroup.blocks_per_pool_block`, allocated by `SlotBlockPool`)
+    instead of giving each of its blocks a whole pool block. E.g. Kimi K3's
+    sliding-window GQA draft: its blocks are cut to `prefix_match_unit` and
+    packed into the DSA rows, so a request's draft window takes a fraction of
+    a row and prefix-cache hits keep the hit unit. Off by default (each group
+    block takes a pool block)."""
+    packed_kv_state_groups: int | None = Field(default=None, gt=0)
+    """Number of KV cache groups each state (Mamba / linear-attention) bucket
+    splits into on block-outermost packed layouts, instead of the fewest that
+    fit the block. State pages scale with 1/TP, so the fitted count can differ
+    between a prefiller and a decoder with different TP; P/D connectors pair
+    blocks by group, so both sides must then set the same value. None
+    (default) keeps the fitted count."""
+    packed_kv_block_size: int | None = Field(default=None, gt=0)
+    """Pin the block size (tokens) of models that size a packed
+    block-outermost KV block themselves (e.g. Kimi K3's DSA rows), instead of
+    the size the model derives. Must be a multiple of the model's block
+    alignment. With a KV transfer config, set `packed_kv_state_groups` too,
+    the same on P and D. None (default) keeps the model's size."""
     replayssm_buffer_len: int = Field(default=16, gt=0)
     """ReplaySSM logical history length B. Mamba2 Triton standard decode and
     Gated DeltaNet (Qwen3.5, Qwen4Exp) use B physical rows, at most 32 for Gated

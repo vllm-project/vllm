@@ -297,3 +297,50 @@ def test_kernel_config_defaults_are_stock():
     config = KernelConfig()
     assert config.serving_shape_warmup is False
     assert config.enable_cutedsl_linear_tactic_warmup is False
+
+
+def _slot_group(slots: int, name: str = "draft"):
+    group = _group(block_size=16, name=name)
+    group.blocks_per_pool_block = slots
+    return group
+
+
+def test_slot_packed_group_is_charged_in_pool_blocks():
+    """A slot-packed group's blocks cost cdiv(count, S) pool blocks, not
+    count; unpacked groups are charged as before."""
+    flat = _runner(kv_cache_groups=[_group(name="a"), _slot_group(1)])
+    packed = _runner(kv_cache_groups=[_group(name="a"), _slot_group(4)])
+    shapes = warmup._serving_step_shapes(flat, 0)
+    flat_required, flat_per_decode = warmup._serving_step_blocks(flat, shapes)
+    required, per_decode = warmup._serving_step_blocks(packed, shapes)
+    # A decode request holds one block per group (no spec tokens: 4 tokens), so
+    # packing cannot lower its charge; the prefill steps' blocks drop.
+    assert required < flat_required and per_decode <= flat_per_decode
+    blocks = warmup._ServingBlocks(packed)
+    counts = blocks.counts(1000)
+    assert blocks.num_blocks(1000) == counts[0] + cdiv(counts[1], 4)
+
+
+def test_slot_packed_rows_are_distinct_and_never_the_null_block():
+    slots = 4
+    runner = _runner(kv_cache_groups=[_group(name="a"), _slot_group(slots)])
+    for variant in range(warmup.NUM_SERVING_WARMUP_VARIANTS + 1):
+        seen: set[int] = set()
+        for step in _run(runner, variant)[:3]:
+            for req in step.scheduled_new_reqs:
+                pool_ids, slot_ids = req.block_ids
+                rows = set(pool_ids) | {i // slots for i in slot_ids}
+                assert 0 not in rows
+                assert not seen & rows
+                seen.update(rows)
+
+
+def test_unpacked_warmup_block_ids_are_unchanged():
+    """Without slot-packed groups, ids are handed out one per pool block in
+    group order, as before."""
+    runner = _runner(kv_cache_groups=[_group(name="a"), _group(name="b")])
+    blocks = warmup._ServingBlocks(runner)
+    blocks.counts = lambda num_tokens: [2, 3] if num_tokens else [0, 1]
+    assert blocks.alloc(1) == ([1, 2], [3, 4, 5])
+    assert blocks.alloc(0) == ([], [6])
+    assert blocks.num_used_device_blocks() == 7
