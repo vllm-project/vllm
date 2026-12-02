@@ -321,6 +321,32 @@ def test_prefill_warmup_sizes():
     assert akr_warmup.model_sizes(1024, 1024) == []
 
 
+@pytest.mark.skipif(not torch.accelerator.is_available(), reason="needs a GPU")
+def test_linear_warmup_reuses_its_largest_output():
+    """The warm-up's outputs come from one cached block, not one per size."""
+    n = 8192
+
+    class Method:
+        def apply(self, layer, x, bias=None):
+            return torch.empty(x.shape[0], n, dtype=x.dtype, device=x.device)
+
+    layer = types.SimpleNamespace(input_size=64, quant_method=Method())
+    sizes = list(range(256, 16384 + 1, 256))
+    largest = max(sizes) * n * 2
+    torch.accelerator.synchronize()
+    torch.accelerator.empty_cache()
+    base = torch.accelerator.memory_reserved()
+    torch.accelerator.reset_peak_memory_stats()
+    calls = akr_warmup._warm_linears(
+        [layer], sizes, torch.accelerator.current_accelerator()
+    )
+    grown = torch.accelerator.max_memory_reserved() - base
+    torch.accelerator.empty_cache()
+    assert calls == len(sizes)
+    # Smallest first, the cache would hold every size: 32x the largest here.
+    assert grown < 2 * largest
+
+
 def test_serving_transient_floor(monkeypatch):
     """With routes on, KV cache sizing keeps at least `serving_transient_gib`
     free for serving transients; a larger measured value is kept."""

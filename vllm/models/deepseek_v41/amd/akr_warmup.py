@@ -81,17 +81,31 @@ def _linear_groups(models: list[torch.nn.Module]) -> list[torch.nn.Module]:
     return list(seen.values())
 
 
+def _largest_first(sizes: list[int]) -> list[int]:
+    """Warm-up order. Each call allocates its output; walking up from the
+    smallest size, every request is larger than any block the caching
+    allocator holds, so it maps a new one and keeps the old: 272 sizes of
+    wq_b grew the cache to 180 GiB and left every DEP8 rank within 1 GiB of
+    full. Largest first, each later output fits the first block."""
+    return sorted(sizes, reverse=True)
+
+
 def _warm_linears(layers: list[torch.nn.Module], sizes: list[int], device) -> int:
     calls = 0
     for layer in layers:
         k = int(getattr(layer, "input_size_per_partition", layer.input_size))
-        x = torch.randn(sizes[-1], k, dtype=torch.bfloat16, device=device) * 0.1
-        for m in sizes:
+        x = torch.randn(max(sizes), k, dtype=torch.bfloat16, device=device) * 0.1
+        for m in _largest_first(sizes):
             try:
                 layer.quant_method.apply(layer, x[:m], bias=None)
             except Exception as e:
-                logger.debug("prefill warm-up skips %s: %s", type(layer).__name__, e)
-                break
+                logger.debug(
+                    "prefill warm-up skips %s at %d tokens: %s",
+                    type(layer).__name__,
+                    m,
+                    e,
+                )
+                continue
             calls += 1
     return calls
 
@@ -117,12 +131,12 @@ def _warm_wo_a(models: list[torch.nn.Module], sizes: list[int], device) -> int:
             seen.add(key)
             width = groups * w.shape[1]
             a = torch.zeros(
-                sizes[-1], width, dtype=current_platform.fp8_dtype(), device=device
+                max(sizes), width, dtype=current_platform.fp8_dtype(), device=device
             )
             s = torch.full(
-                (sizes[-1], width // 32), 127, dtype=torch.uint8, device=device
+                (max(sizes), width // 32), 127, dtype=torch.uint8, device=device
             )
-            for m in sizes:
+            for m in _largest_first(sizes):
                 rocm_mxfp8_wo_a_bmm(a[:m], s[:m], wo_a, groups, rank)
                 calls += 1
     return calls
