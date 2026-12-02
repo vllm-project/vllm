@@ -97,10 +97,15 @@ class _HeapLRUReference(CachePolicy):
         return self.chunks.get(key)
 
     def insert(
-        self, key: OffloadKey, chunk: ChunkStatus, req_context: ReqContext
+        self,
+        key: OffloadKey,
+        chunk: ChunkStatus,
+        req_context: ReqContext | None,
     ) -> None:
         self.chunks[key] = chunk
-        position = req_context.get_offload_key_position(key)
+        position = (
+            None if req_context is None else req_context.get_offload_key_position(key)
+        )
         if position is None:
             self._next_rank += 1
             self._ranks[key] = (self._next_rank, 0)
@@ -118,8 +123,10 @@ class _HeapLRUReference(CachePolicy):
     def on_request_access(
         self,
         keys: Iterable[OffloadKey],
-        req_context: ReqContext,
+        req_context: ReqContext | None,
     ) -> None:
+        if req_context is None:
+            return
         request_rank = self._get_request_rank(req_context)
         updated_evictable = []
         for key in keys:
