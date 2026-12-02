@@ -465,6 +465,41 @@ def _flashinfer_autotune_token_counts(runner: "GPUModelRunner") -> tuple[int, ..
     return tuple(dict.fromkeys(token_counts))
 
 
+# Dense GEMMs only ever see one rank's tokens, which the max-token pass covers.
+_FLASHINFER_DENSE_GEMM_OPS = frozenset(
+    {"bf16_gemm", "bf16_gemm_pdl_auto", "fp4_gemm", "fp8_gemm", "mxfp8_gemm"}
+)
+
+
+def _flashinfer_dp_gathered_moe_buckets(runner: "GPUModelRunner") -> tuple[int, ...]:
+    """Return MoE token buckets above the max-token pass that DP can reach.
+
+    Under data parallelism one MoE call receives the tokens of every DP rank,
+    up to `fi_moe_largest_bucket`, which is the range FlashInfer MoE ops map
+    serving sizes into. The max-token pass only profiles buckets up to
+    `max_num_batched_tokens`, so prefill steps above it would run the
+    fallback tactic. Experts that split larger calls clamp that range to the
+    single-launch size they set as `defer_moe_finalize_max_num_tokens`.
+    """
+    import vllm.utils.flashinfer as fi_utils
+    from vllm.model_executor.layers.fused_moe import MoERunner
+    from vllm.model_executor.layers.fused_moe.utils import fi_moe_largest_bucket
+
+    max_tokens = runner.scheduler_config.max_num_batched_tokens
+    buckets: set[int] = set()
+    for module in runner.get_model().modules():
+        if not isinstance(module, MoERunner):
+            continue
+        moe_config = module.moe_config
+        largest = fi_moe_largest_bucket(moe_config)
+        launch_limit = moe_config.defer_moe_finalize_max_num_tokens
+        if 0 < launch_limit < largest:
+            largest = launch_limit
+        if largest > max_tokens:
+            buckets.update(fi_utils.flashinfer_get_hybrid_num_tokens_buckets(largest))
+    return tuple(sorted(b for b in buckets if b > max_tokens))
+
+
 def _flashinfer_mm_encoder_autotune_num_items(
     num_items: int, mm_config: "MultiModalConfig", tp_size: int
 ) -> int:
@@ -567,6 +602,28 @@ def _run_flashinfer_autotune_dummy_runs(
                 **dummy_run_kwargs,
             )
             autotune_indexer_wq_b(runner.get_model(), max_tuning_tokens)
+
+    # The max-token pass gathers every DP rank's tokens into each MoE call, so
+    # repeating it with the gathered buckets profiles the MoE ops at the sizes
+    # prefill reaches. Dense GEMMs are skipped: their M stays per-rank.
+    gathered_buckets = _flashinfer_dp_gathered_moe_buckets(runner)
+    if gathered_buckets:
+        logger.info(
+            "Running FlashInfer MoE autotune for DP-gathered token buckets %s.",
+            gathered_buckets,
+        )
+        with fi_utils.autotune(
+            tuning_buckets=gathered_buckets,
+            round_up=True,
+            skip_ops=set(_FLASHINFER_DENSE_GEMM_OPS),
+        ):
+            runner._dummy_run(
+                num_tokens=runner.scheduler_config.max_num_batched_tokens,
+                skip_eplb=True,
+                is_profile=True,
+                randomize_inputs=True,
+                **dummy_run_kwargs,
+            )
 
 
 def _autotune_cache_fingerprint(path: Path) -> tuple[str, int] | None:
