@@ -192,19 +192,14 @@ def _silu_mul_quant_fp8_packed_kernel(
     # persistent with grid_m-stride loop
     while row_start < M:
         if SKIP_EMPTY_ROW_TILES:
-            tile_rows = row_start + row_offsets
-            live_rows = (
-                tl.load(expert_ids_ptr + tile_rows, mask=tile_rows < M, other=-1) >= 0
-            )
-            process_tile = tl.max(live_rows.to(tl.int32), axis=0) != 0
+            # Expert segments start on tile boundaries, with live rows first.
+            process_tile = tl.load(expert_ids_ptr + row_start) >= 0
         else:
             process_tile = True
 
         if process_tile:
             rows = row_start + row_offsets
             row_mask = rows < M
-            if SKIP_EMPTY_ROW_TILES:
-                row_mask = row_mask & live_rows
             input_mask = row_mask
             if HAS_EXPERT_IDS:
                 input_mask = input_mask & (
@@ -322,8 +317,8 @@ def silu_mul_quant_fp8_packed_triton(
     An expert starts at the preceding end rounded up to `expert_alignment`.
     Padding outputs are left unwritten and must not be consumed as live rows.
     `expert_ids` instead marks live rows directly for already grouped input.
-    `row_expert_ids` marks padding with negative expert IDs and leaves its
-    outputs unwritten.
+    `row_expert_ids` is for tile-aligned expert segments with live rows first.
+    It skips tiles whose first ID is negative and writes mixed tiles in full.
     Without either IDs tensor or `expert_ends`, every row is quantized.
 
     `relu2` applies the non-gated `relu(x)²` to all `N` columns instead of the
