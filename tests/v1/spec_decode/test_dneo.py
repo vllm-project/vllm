@@ -11,6 +11,8 @@ from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.models.qwen3_dneo import DNeoCausalHead, DNeoFeatureEncoder
 from vllm.platforms import current_platform
 from vllm.transformers_utils.configs.speculators.algos import update_dneo
+from vllm.v1.attention.backends.registry import AttentionBackendEnum
+from vllm.v1.worker.gpu.spec_decode.dneo import config as dneo_config_module
 from vllm.v1.worker.gpu.spec_decode.dneo.config import DNeoSpeculatorConfig
 
 
@@ -133,3 +135,31 @@ def test_num_speculative_tokens_at_most_the_block_minus_the_anchor(requested, ex
         return
     DNeoSpeculatorConfig.resolve_num_speculative_tokens(spec)
     assert spec.num_speculative_tokens == expected
+
+
+ROCM_ATTN = AttentionBackendEnum.ROCM_ATTN
+TRITON_ATTN = AttentionBackendEnum.TRITON_ATTN
+
+
+@pytest.mark.parametrize(
+    ("prefix_only", "requested", "expected"),
+    [
+        (True, None, TRITON_ATTN),
+        (True, ROCM_ATTN, TRITON_ATTN),
+        (False, None, None),
+        (False, ROCM_ATTN, ROCM_ATTN),
+    ],
+)
+def test_rocm_draft_backend_is_triton_only_under_prefix_only_attention(
+    monkeypatch, prefix_only, requested, expected
+):
+    monkeypatch.setattr(
+        dneo_config_module, "current_platform", SimpleNamespace(is_rocm=lambda: True)
+    )
+    hf_config = SimpleNamespace(dneo_config={"prefix_only_attention": prefix_only})
+    spec = SimpleNamespace(
+        draft_model_config=SimpleNamespace(hf_config=hf_config),
+        attention_backend=requested,
+    )
+    DNeoSpeculatorConfig.apply_options(spec)
+    assert spec.attention_backend == expected
