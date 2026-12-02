@@ -139,11 +139,6 @@ def fused_ssmax_scaling(
         max(1024 // out_block, 1), triton.next_power_of_2(num_heads)
     )
     td, tuned = launch_path(use_td, q, out)
-    if num_heads >= 64 and num_tokens == 1:
-        # FIXME(triton-xpu): single-token decode with 64 heads measured 1.50x
-        # slower on the descriptor path than on the pointer path (both
-        # autotuned) on an Arc Pro B70; opt-in there until it is no slower.
-        td = td_opt_in(td, use_td)
     grid = (num_tokens, triton.cdiv(num_heads, heads_per_program))
     args = (
         q,
