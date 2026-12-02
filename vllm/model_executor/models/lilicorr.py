@@ -508,6 +508,11 @@ class LiLiCorrForCausalLM(DFlashQwen3ForCausalLM):
 
         super().load_weights(normalized_weights())
         AutoWeightsLoader(self.model.lilicorr).load_weights(head_weights)
+
+    def process_weights_after_loading(self) -> None:
+        # Here rather than in load_weights: a dummy start never calls
+        # load_weights, and an update reruns only this hook.
+        super().process_weights_after_loading()
         head = self.model.lilicorr
         parameter = head.slot_embedding
         head.materialize_inference_buffers(parameter.device, parameter.dtype)
