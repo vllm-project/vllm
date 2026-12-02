@@ -2,8 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """End-to-end NIXL descriptor geometry invariants for hybrid MLA+SSM models
 under heterogeneous P/D block geometry (TP-sharded KDA-style state, so
-the mamba-aligned logical block size differs between P and D while the
-kernel-granularity pages stay equal).
+the mamba-aligned block size differs between P and D).
 
 The invariant under test: every LOCAL byte range a request's READ transfers
 into must lie within that request's own blocks. A violation means an
@@ -11,7 +10,6 @@ incoming transfer can overwrite a co-resident request's KV or mamba state
 mid-decode (silent corruption of an unrelated request).
 """
 
-import contextlib
 import dataclasses
 import math
 from collections import defaultdict
@@ -47,14 +45,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.push_worker import (
     NixlPushConnectorWorker,
 )
 from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
-from vllm.models.kimi_k3.common.dsa_cache import KimiK3IndexerBackend
-from vllm.v1.attention.backend import MultipleOf
 from vllm.v1.attention.backends.mla.indexer import (
     DeepseekV32IndexerBackend,
-    Glm5NextIndexerBackend,
 )
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
-from vllm.v1.attention.backends.triton_attn import TritonAttentionBackend
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
@@ -66,7 +60,6 @@ from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
     KVCacheGroup,
-    KVCacheLayerConfig,
     KVCacheLayout,
     KVCacheTensor,
     MambaSpec,
@@ -83,7 +76,6 @@ from .utils import (
     create_vllm_config,
     expand_strided_descs,
     gdn_spec,
-    make_kv_cache_group,
     pair_groups,
     pair_locals,
     pair_remotes,
@@ -541,7 +533,6 @@ def _register_overlaid_mla_worker(
     worker.kv_caches_base_addr = defaultdict(dict)
     worker.kv_cache_layout = "LBNHC"
     worker.host_buffer_kv_cache_layout = "LBNHC"
-    worker._physical_blocks_per_logical_kv_block = 1
     worker.region_mem_types = []
     worker.region_group_ids = []
     worker._mixed_mem_types = False
@@ -679,13 +670,13 @@ class _MlaHybridWorkerFixture:
 
 def _make_mla_hybrid_worker(
     local_block_size,
-    kernel_block_size,
     num_logical_blocks,
     worker_cls=None,
     kda_only_tensor=False,
+    mamba=True,
 ):
     """Build a real worker (pull by default) with a hybrid MLA + 2xKDA HMA
-    layout.
+    layout, or a pure MLA one without `mamba`.
 
     `kda_only_tensor` adds a third layer to the first KDA group in a tensor
     no other group uses, as when a model has more SSM than MLA layers."""
@@ -725,6 +716,7 @@ def _make_mla_hybrid_worker(
     layer_names = {
         prefix: [f"{prefix}.{i}" for i in range(num_layers)]
         for prefix, num_layers in (("mla", 2), ("kda_a", num_tensors), ("kda_b", 2))
+        if mamba or prefix == "mla"
     }
     kv_cache_config = KVCacheConfig(
         num_blocks=num_logical_blocks,
@@ -738,9 +730,8 @@ def _make_mla_hybrid_worker(
             for names in layer_names.values()
         ],
         kv_cache_groups=[
-            KVCacheGroupSpec(layer_names["mla"], mla_spec),
-            KVCacheGroupSpec(layer_names["kda_a"], kda_spec),
-            KVCacheGroupSpec(layer_names["kda_b"], kda_spec),
+            KVCacheGroupSpec(names, mla_spec if prefix == "mla" else kda_spec)
+            for prefix, names in layer_names.items()
         ],
     )
 
@@ -754,7 +745,6 @@ def _make_mla_hybrid_worker(
     vllm_config.kv_transfer_config.kv_buffer_device = "cuda"
 
     fake_backend = MagicMock()
-    fake_backend.get_supported_kernel_block_sizes.return_value = [kernel_block_size]
     fake_backend.get_name.return_value = "FLASHMLA"
     fake_backend.full_cls_name.return_value = "fake.FLASHMLA"
     fake_platform = MagicMock()
@@ -780,18 +770,13 @@ def _make_mla_hybrid_worker(
         )
         worker.use_mla = True
 
-        # Attention caches are kernel-block granular on dim 0, as the
-        # receive post-process assumes.
-        ppl = local_block_size // kernel_block_size
         tensors = [
-            torch.zeros(
-                num_logical_blocks * ppl, unified_page // ppl, dtype=torch.uint8
-            )
+            torch.zeros(num_logical_blocks, unified_page, dtype=torch.uint8)
             for _ in range(num_tensors)
         ]
-        # MLA caches are [B, 1, N, C] kernel blocks, tokens on dim 2; KDA
-        # caches are [B, 1, 1, C] state blocks, one per logical block.
-        mla_views = [t.view(t.shape[0], 1, kernel_block_size, -1) for t in tensors]
+        # MLA caches are [B, 1, N, C] blocks, tokens on dim 2; KDA caches
+        # are [B, 1, 1, C] state blocks.
+        mla_views = [t.view(t.shape[0], 1, local_block_size, -1) for t in tensors]
         state_bytes = kda_spec.state_content_size_bytes
         kda_views = [
             t.view(-1).as_strided(
@@ -842,7 +827,6 @@ def test_mla_hybrid_groups_read_only_their_own_regions(kda_only_tensor):
     KDA group skips SSM regions holding none of its layers."""
     fixture = _make_mla_hybrid_worker(
         local_block_size=16,
-        kernel_block_size=16,
         num_logical_blocks=4,
         kda_only_tensor=kda_only_tensor,
     )
@@ -866,457 +850,18 @@ def test_mla_hybrid_groups_read_only_their_own_regions(kda_only_tensor):
     assert len(regions_of_mla) == 2
 
 
-@pytest.mark.cpu_test
-@pytest.mark.parametrize(
-    ("indexer_backend", "tokens_per_state"),
-    [
-        # GLM-5.3-Flash: a compressed kpool indexer.
-        (Glm5NextIndexerBackend, 4),
-        # Kimi-K3.1: a token indexer, written at kernel slots.
-        (KimiK3IndexerBackend, 1),
-    ],
-)
-def test_nixl_keeps_packed_sparse_mla_manager_block(indexer_backend, tokens_per_state):
-    """Like the worker, NIXL keeps packed sparse MLA + indexer manager blocks."""
-    from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
-    from vllm.v1.attention.backends.mla.flashmla_sparse import FlashMLASparseBackend
-
-    specs = {
-        "mla": MLAAttentionSpec(
-            1152, num_kv_heads=1, head_size=512, dtype=torch.bfloat16
-        ),
-        "indexer": MLAAttentionSpec(
-            1152,
-            num_kv_heads=1,
-            head_size=128,
-            dtype=torch.uint8,
-            tokens_per_state=tokens_per_state,
-        ),
-    }
-    backends = {"mla": FlashMLASparseBackend, "indexer": indexer_backend}
-    layers = {
-        name: MagicMock(spec=AttentionLayerBase, **{"get_attn_backend.return_value": b})
-        for name, b in backends.items()
-    }
-    worker = object.__new__(bw.NixlBaseConnectorWorker)
-    worker.block_size, worker.attn_backends = 1152, []
-    worker._physical_blocks_per_logical_kv_block = 1
-    worker.vllm_config = SimpleNamespace(
-        cache_config=SimpleNamespace(
-            get_resolved_kv_cache_layout=lambda: KVCacheLayout.BLHNC
-        ),
-        compilation_config=SimpleNamespace(static_forward_context=layers),
-    )
-    worker.kv_cache_config = KVCacheConfig(
-        2, [], [make_kv_cache_group_from_specs(specs)]
-    )
-
-    worker._sync_block_size_with_kernel()
-
-    assert worker.block_size == 1152
-    assert worker._physical_blocks_per_logical_kv_block == 1
-
-
-@pytest.mark.parametrize(
-    "layout,kernel_block_size,raises",
-    [
-        (KVCacheLayout.LBHNC, 384, False),
-        (KVCacheLayout.LBHNC, 64, True),
-        (KVCacheLayout.BLHNC, 64, False),
-    ],
-)
-def test_nixl_compressed_kernel_split(layout, kernel_block_size, raises):
-    """NIXL keeps compressed pages whole or rejects a layer-outer split."""
-    from vllm.config import set_current_vllm_config
-    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.worker import (
-        NixlConnectorWorker,
-    )
-
-    spec = MLAAttentionSpec(
-        384, num_kv_heads=1, head_size=128, dtype=torch.uint8, tokens_per_state=8
-    )
-    kv_cache_config = KVCacheConfig(2, [], [make_kv_cache_group(["summary"], spec)])
-    vllm_config = create_vllm_config(block_size=384)
-    vllm_config.cache_config.kv_cache_layout = layout.name
-    assert vllm_config.kv_transfer_config is not None
-    vllm_config.kv_transfer_config.kv_buffer_device = "cpu"
-    backend = MagicMock()
-    backend.get_name.return_value = "TEST"
-    ctx = pytest.raises(NotImplementedError) if raises else contextlib.nullcontext()
-    with (
-        patch.object(bw, "NixlWrapper", _RecordingNixl),
-        patch.object(bw, "get_tensor_model_parallel_rank", return_value=0),
-        patch.object(bw, "get_tensor_model_parallel_world_size", return_value=1),
-        patch.object(bw, "get_current_attn_backends", return_value=[backend]),
-        patch.object(bw, "select_common_block_size", return_value=kernel_block_size),
-        set_current_vllm_config(vllm_config),
-        ctx,
-    ):
-        worker = NixlConnectorWorker(vllm_config, "local-engine", kv_cache_config)
-        worker.shutdown()
-
-
-# Padded page bytes per token: 4 heads x 64 x K/V x bf16 = 1024, plus a pad.
-_PADDED_ROW_PAGE_FACTOR = 1152
-
-
-def _register_kernel_rows_worker(layer, layout, transfer_block_size):
-    """Register HMA views whose kernel rows are `transfer_block_size` tokens,
-    the way the allocator builds them when a backend picks a smaller kernel
-    block than the manager's (e.g. for a drafter in another group)."""
-    spec = layer.spec if isinstance(layer, KVCacheLayerConfig) else layer
-    num_blocks, layer_names = 3, ["layer.0", "layer.1"]
-    layer_stride = num_blocks * spec.page_size_bytes
-    tensor = KVCacheTensor(
-        size=len(layer_names) * layer_stride,
-        layers=layer_names,
-        layer_stride=layer_stride,
-        block_stride=spec.page_size_bytes,
-    )
-    caches = create_kv_cache_views(
-        torch.zeros(tensor.size, dtype=torch.int8),
-        spec,
-        num_blocks,
-        layout,
-        tensor,
-        kernel_block_size=transfer_block_size,
-    )
-    vllm_config = create_vllm_config(block_size=spec.block_size)
-    vllm_config.cache_config.kv_cache_layout = layout.name
-    assert vllm_config.kv_transfer_config is not None
-    vllm_config.kv_transfer_config.kv_buffer_device = "cpu"
-    backend = MagicMock()
-    backend.get_name.return_value = "TEST"
-    with (
-        patch.object(bw, "NixlWrapper", _RecordingNixl),
-        patch.object(bw, "get_tensor_model_parallel_rank", return_value=0),
-        patch.object(bw, "get_tensor_model_parallel_world_size", return_value=1),
-        patch.object(bw, "get_current_attn_backends", return_value=[backend]),
-        patch.object(bw, "select_common_block_size", return_value=transfer_block_size),
-        patch("threading.Thread"),
-        set_current_vllm_config(vllm_config),
-    ):
-        worker = NixlPullConnectorWorker(
-            vllm_config,
-            "local-engine",
-            KVCacheConfig(
-                num_blocks, [tensor], [make_kv_cache_group(layer_names, layer)]
-            ),
-        )
-        worker.use_mla = isinstance(spec, MLAAttentionSpec)
-        # Stage through host buffers as an accelerator does; a CPU platform
-        # would not.
-        worker.use_host_buffer = True
-        worker.register_kv_caches(dict(zip(layer_names, caches)))
-    return worker, caches
-
-
-@pytest.mark.cpu_test
-@pytest.mark.parametrize("kernel_block_size", [128, 256])
-@pytest.mark.parametrize(
-    "make_layer, layout",
-    [
-        (
-            lambda bs: MLAAttentionSpec(
-                block_size=bs, num_kv_heads=1, head_size=576, dtype=torch.bfloat16
-            ),
-            KVCacheLayout.LBHNC,
-        ),
-        (
-            lambda bs: SlidingWindowManager.layer_config(
-                MLAAttentionSpec(
-                    block_size=bs, num_kv_heads=1, head_size=576, dtype=torch.bfloat16
-                ),
-                sliding_window=128,
-            ),
-            KVCacheLayout.LBHNC,
-        ),
-        (
-            lambda bs: AttentionSpec(
-                block_size=bs, num_kv_heads=4, head_size=64, dtype=torch.bfloat16
-            ),
-            KVCacheLayout.LBNHC,
-        ),
-        (
-            # A drafter padded to a target's page size (e.g. Kimi K3 + DSpark).
-            lambda bs: AttentionSpec(
-                block_size=bs,
-                num_kv_heads=4,
-                head_size=64,
-                dtype=torch.bfloat16,
-                page_size_padded=_PADDED_ROW_PAGE_FACTOR * bs,
-            ),
-            KVCacheLayout.LBNHC,
-        ),
-    ],
-    ids=["mla", "sliding-window-mla", "attention-lbnhc", "padded-attention-lbnhc"],
-)
-def test_token_major_kernel_rows_split_into_transfer_blocks(
-    make_layer, layout, kernel_block_size
-):
-    """NIXL pages tile a token-major kernel row larger than NIXL's block."""
-    transfer_block_size = 64
-    worker, caches = _register_kernel_rows_worker(
-        make_layer(kernel_block_size), layout, transfer_block_size
-    )
-
-    split = kernel_block_size // transfer_block_size
-    # Host staging keeps blocks compact: a page holds the KV, not the spec's
-    # padding, and every transfer block is one such page.
-    layer = make_layer(kernel_block_size)
-    spec = layer.spec if isinstance(layer, KVCacheLayerConfig) else layer
-    page = spec.real_page_size_bytes // split
-    assert worker.block_size == transfer_block_size
-    assert set(worker.region_num_blocks) == {caches[0].shape[0]} == {3 * split}
-    assert set(worker.block_len_per_layer) == {page}
-    assert set(worker.block_stride_per_layer) == {page}
-
-
-@pytest.mark.cpu_test
-@pytest.mark.parametrize("peer", [{"remote_tp_size": 2}, {"remote_dcp_size": 2}])
-def test_padded_kernel_rows_transfer_only_their_kv(peer):
-    """A padded row's page is larger than the KV it holds. A peer holding other
-    heads (TP) or tokens (DCP) pairs only the KV byte ranges its views cover,
-    so the extra page bytes never leave the host block, and the peer is paired
-    instead of refusing the handshake."""
-    spec = AttentionSpec(
-        block_size=128,
-        num_kv_heads=4,
-        head_size=64,
-        dtype=torch.bfloat16,
-        page_size_padded=_PADDED_ROW_PAGE_FACTOR * 128,
-    )
-    worker, caches = _register_kernel_rows_worker(spec, KVCacheLayout.LBNHC, 64)
-    views, _ = worker._layer_views["layer.0"]
-    used = next(iter(views.values()))[0].numel()
-    # Host staging keeps blocks compact, so the block length is the KV extent.
-    assert used == worker.block_len_per_layer[0] == worker.block_stride_per_layer[0]
-    meta = msgspec.msgpack.decode(
-        worker.xfer_handshake_metadata.agent_metadata_bytes, type=NixlAgentMetadata
-    )
-    meta = dataclasses.replace(meta, engine_id="remote-engine")
-    worker.add_remote_agent(meta, remote_tp_rank=0, **peer)
-    stage = remote_stage(worker, "remote-engine")
-    for pair_ranges in stage.byte_ranges:
-        for ranges in pair_ranges.values():
-            assert all(offset + size <= used for offset, _, size in ranges)
-
-
-# Kimi K3 with a FLASH_ATTN DSpark draft, scaled down: the MLA target takes
-# 4-token kernel blocks, the draft keeps one 16-token row per block (2 heads x
-# 5 B, token-major), padded from 160 B to the shared 192 B page.
-_ROW_BLOCK, _ROW_KERNEL_BLOCK, _ROW_PAGE = 16, 4, 192
-_ROW_DRAFT_HEADS, _ROW_DRAFT_WIDTH = 2, 5
-# The draft keeps 2 heads x 16 tokens x 5 B = 160 B per row; the remaining
-# 32 B of its 192 B page is padding shared with the target's page size.
-_ROW_DRAFT_USED = _ROW_DRAFT_HEADS * _ROW_BLOCK * _ROW_DRAFT_WIDTH
-
-
-def _row_used(name):
-    """Bytes of a row that hold KV; the draft's page is padded to the target's."""
-    return _ROW_PAGE if name == "target" else _ROW_DRAFT_USED
-
-
-def _whole_row_draft_worker(
-    engine_id, num_blocks=6, *, layers=("target", "draft"), pp_stage=None
-):
-    """Worker holding `layers`; `pp_stage=(pp_rank, pp_size)` makes it that
-    prefill PP stage, which keeps both groups but only its own layers."""
-    from vllm.config import set_current_vllm_config
-    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.worker import (
-        NixlConnectorWorker,
-    )
-
-    ratio = _ROW_BLOCK // _ROW_KERNEL_BLOCK
-    target = MLAAttentionSpec(
-        block_size=_ROW_BLOCK,
-        num_kv_heads=1,
-        head_size=_ROW_PAGE // _ROW_BLOCK,
-        dtype=torch.uint8,
-    )
-    draft = AttentionSpec(
-        block_size=_ROW_BLOCK,
-        num_kv_heads=_ROW_DRAFT_HEADS,
-        head_size=3,
-        head_size_v=2,
-        dtype=torch.uint8,
-        page_size_padded=_ROW_PAGE,
-    )
-    raw = {
-        name: torch.zeros(num_blocks * _ROW_PAGE, dtype=torch.uint8) for name in layers
-    }
-    views = {
-        "target": lambda t: t.view(num_blocks * ratio, 1, _ROW_KERNEL_BLOCK, -1),
-        "draft": lambda t: t.as_strided(
-            (num_blocks, _ROW_DRAFT_HEADS, _ROW_BLOCK, _ROW_DRAFT_WIDTH),
-            (_ROW_PAGE, _ROW_DRAFT_WIDTH, _ROW_DRAFT_HEADS * _ROW_DRAFT_WIDTH, 1),
-        ),
-    }
-    caches = {name: views[name](t) for name, t in raw.items()}
-    kv_cache_config = KVCacheConfig(
-        num_blocks=num_blocks,
-        kv_cache_tensors=[
-            KVCacheTensor(
-                size=t.nbytes,
-                layers=[name],
-                layer_stride=t.nbytes,
-                block_stride=_ROW_PAGE,
-            )
-            for name, t in raw.items()
-        ],
-        kv_cache_groups=[
-            KVCacheGroup(
-                {name: spec} if name in layers else {},
-                FullAttentionManager.config(),
-                _ROW_BLOCK,
-                unprojected_specs=(spec,),
-            )
-            for name, spec in (("target", target), ("draft", draft))
-        ],
-    )
-    vllm_config = create_vllm_config(
-        block_size=_ROW_BLOCK, kv_role="kv_producer" if pp_stage else "kv_both"
-    )
-    vllm_config.cache_config.enable_prefix_caching = False
-    assert vllm_config.kv_transfer_config is not None
-    vllm_config.kv_transfer_config.kv_buffer_device = "cuda"
-    if pp_stage:
-        vllm_config.parallel_config.pipeline_parallel_size = pp_stage[1]
-    backend = MagicMock()
-    backend.get_name.return_value = "FLASHMLA"
-    backend.full_cls_name.return_value = "fake.FLASHMLA"
-    platform = MagicMock()
-    platform.device_type = "cuda"
-    platform.get_nixl_memory_type.return_value = "VRAM"
-    with (
-        patch.object(bw, "NixlWrapper", _RecordingNixl),
-        patch.object(bw, "get_tensor_model_parallel_rank", return_value=0),
-        patch.object(bw, "get_tensor_model_parallel_world_size", return_value=1),
-        patch.object(bw, "get_current_attn_backends", return_value=[backend]),
-        patch.object(bw, "select_common_block_size", return_value=_ROW_KERNEL_BLOCK),
-        patch.object(bw, "current_platform", platform),
-        patch("threading.Thread"),
-        set_current_vllm_config(vllm_config),
-    ):
-        worker = NixlConnectorWorker(vllm_config, engine_id, kv_cache_config)
-        worker.use_mla = True
-        worker.register_kv_caches(caches)
-    return worker, raw
-
-
-@pytest.mark.cpu_test
-def test_whole_row_draft_next_to_split_target_pulls_every_row_byte():
-    """The draft's rows are registered as byte ranges covering only their KV,
-    so a pull lands every KV byte of both groups and moves no padding."""
-    p, p_raw = _whole_row_draft_worker("P")
-    d, d_raw = _whole_row_draft_worker("D")
-    names = ["target", "draft"]
-    p_ids, d_ids = [[1, 2], [3, 4]], [[5, 4], [1, 0]]
-    for name, ids in zip(names, p_ids):
-        for pos, block in enumerate(ids):
-            row = p_raw[name][block * _ROW_PAGE : (block + 1) * _ROW_PAGE]
-            used = _row_used(name)
-            row[:used].copy_(_tag(row[:used], name, pos))
-
-    meta = msgspec.msgpack.Decoder(NixlAgentMetadata).decode(
-        p.xfer_handshake_metadata.agent_metadata_bytes
-    )
-    _register_remote_agents(d, meta, 1)
-    metadata = NixlConnectorMetadata()
-    metadata.add_new_req_to_recv(
-        request_id="req",
-        local_block_ids=tuple(d_ids),
-        kv_transfer_params={
-            "remote_block_ids": p_ids,
-            "remote_engine_id": "P",
-            "remote_request_id": "prefill-req",
-            "remote_host": "remote-host",
-            "remote_port": 1234,
-            "tp_size": 1,
-        },
-    )
-    req = metadata.reqs_to_recv["req"]
-    req.local_physical_block_ids = d._logical_to_kernel_block_ids(
-        req.local_block_ids, d._physical_blocks_per_group
-    )
-    d._recving_metadata["req"] = req
-    d._read_blocks_for_req("req", req)
-    _run_recorded_copies(d.nixl_wrapper)
-
-    for name, ids in zip(names, d_ids):
-        for pos, block in enumerate(ids):
-            row = d_raw[name][block * _ROW_PAGE : (block + 1) * _ROW_PAGE]
-            used = _row_used(name)
-            assert torch.equal(row[:used], _tag(row[:used], name, pos)), (name, pos)
-            assert not row[used:].any(), f"{name} block {pos}: padding moved"
-            row.zero_()
-    assert not any(t.any() for t in d_raw.values()), "bytes outside the rows changed"
-
-
-@pytest.mark.cpu_test
-def test_whole_row_draft_pulls_every_row_byte_from_prefill_pp_stages():
-    """PP splits layers and leaves each row's layout alone, so a PP=1 decoder
-    reads the target from stage 0 and the draft's KV from stage 1, and no
-    stage moves the draft's padding."""
-    d, d_raw = _whole_row_draft_worker("decode")
-    stages, p_raw = zip(
-        *(
-            _whole_row_draft_worker("prefill", layers=(name,), pp_stage=(rank, 2))
-            for rank, name in enumerate(("target", "draft"))
-        )
-    )
-    names = ["target", "draft"]
-    p_ids, d_ids = [[1, 2], [3, 4]], [[5, 4], [1, 0]]
-    for raw, name, ids in zip(p_raw, names, p_ids):
-        for pos, block in enumerate(ids):
-            row = raw[name][block * _ROW_PAGE : (block + 1) * _ROW_PAGE]
-            used = _row_used(name)
-            row[:used].copy_(_tag(row[:used], name, pos))
-
-    _pull_page_pairs(d, stages, tuple(d_ids), p_ids)
-    _run_recorded_copies(d.nixl_wrapper)
-
-    for name, ids in zip(names, d_ids):
-        for pos, block in enumerate(ids):
-            row = d_raw[name][block * _ROW_PAGE : (block + 1) * _ROW_PAGE]
-            used = _row_used(name)
-            assert torch.equal(row[:used], _tag(row[:used], name, pos)), (name, pos)
-            assert not row[used:].any(), f"{name} block {pos}: padding moved"
-            row.zero_()
-    assert not any(t.any() for t in d_raw.values()), "bytes outside the rows changed"
-
-
-@pytest.mark.cpu_test
-def test_head_major_kernel_rows_larger_than_transfer_block_tile_densely():
-    """A head-major row split into NIXL's smaller blocks is still one
-    contiguous page per transfer block: a page holds whole tokens of every
-    head, so no head is cut."""
-    spec = AttentionSpec(
-        block_size=128, num_kv_heads=4, head_size=64, dtype=torch.bfloat16
-    )
-    worker, caches = _register_kernel_rows_worker(spec, KVCacheLayout.LBHNC, 64)
-    page = caches[0].stride(0) * caches[0].element_size()
-    assert set(worker.block_len_per_layer) == {page}
-    assert set(worker.block_stride_per_layer) == {page}
-    assert all(contiguous for _, contiguous in worker._layer_views.values())
-
-
 def _make_remote_meta(
     worker,
     remote_block_size,
-    remote_kernel_block_size,
     remote_num_logical,
     region_group_ids=None,
     layer_group_ids=None,
 ):
-    """The metadata of a remote MLA-hybrid worker at another block size: its
-    MLA regions split into kernel blocks, its KDA regions whole blocks."""
-    remote_ppl = remote_block_size // remote_kernel_block_size
-    local_kernel = worker.block_size
+    """The metadata of a remote MLA-hybrid worker at another block size."""
     remote_page = (
         worker._test_unified_page  # type: ignore[union-attr]
         * remote_block_size
-        // (local_kernel * worker._physical_blocks_per_logical_kv_block)
+        // worker.block_size
     )
     group_by_layer = worker.kv_cache_config.transfer_group_index_by_layer
     tensor_ranges = [
@@ -1332,15 +877,14 @@ def _make_remote_meta(
             # Per-token block bytes are TP-independent for MLA hybrids.
             block_lens.append(
                 worker.block_len_per_layer[region]
-                * remote_kernel_block_size
-                // local_kernel
+                * remote_block_size
+                // worker.block_size
             )
-            num_blocks.append(remote_num_logical * remote_ppl)
         else:
             # A page holds at least its state.
             state = worker._layer_specs[names[0]].real_page_size_bytes
             block_lens.append(max(remote_page, state))
-            num_blocks.append(remote_num_logical)
+        num_blocks.append(remote_num_logical)
     if layer_group_ids is None:
         layer_group_ids = {
             name: group_by_layer[name]
@@ -1356,9 +900,8 @@ def _make_remote_meta(
         # Non-interleaved remote: consecutive blocks abut, so stride == page length.
         block_strides=list(block_lens),
         kv_cache_layout=worker.kv_cache_layout,
-        block_size=remote_kernel_block_size,
+        block_size=remote_block_size,
         attn_backend_name=worker.backend_name,
-        physical_blocks_per_group=[remote_ppl, 1, 1],
         region_num_blocks=num_blocks,
         region_members=worker.region_members,
         region_group_ids=region_group_ids,
@@ -1367,10 +910,11 @@ def _make_remote_meta(
 
 
 def _register_remote_agents(worker, metadata, tp_size):
-    """Mirror the async handshake callback that publishes prepared agents."""
+    """Mirror the async handshake callback that publishes prepared agents;
+    each rank's handshake decodes its own metadata."""
     worker._remote_agents[metadata.engine_id] = {
         (0, rank): worker.add_remote_agent(
-            metadata, remote_tp_rank=rank, remote_tp_size=tp_size
+            dataclasses.replace(metadata), remote_tp_rank=rank, remote_tp_size=tp_size
         )
         for rank in range(tp_size)
     }
@@ -1411,84 +955,15 @@ def _assert_local_writes_within(worker, owned_ranges):
 
 
 @pytest.mark.cpu_test
-def test_hetero_ppl_multi_read_writes_stay_within_request_blocks():
-    """MLA-hybrid hetero geometry: local (D, TP1) logical blocks of 12 tokens
-    (kernel 4, ppl=3) vs remote (P, TP2) logical blocks of 8 tokens (ppl=2),
-    equal kernel pages, tp_ratio=-2 multi-read with replicated MLA and
-    TP-sharded KDA state. Every local descriptor of the request's reads must
-    stay within its own blocks."""
-    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
-        NixlConnectorMetadata,
-    )
-
-    fixture = _make_mla_hybrid_worker(
-        local_block_size=12, kernel_block_size=4, num_logical_blocks=8
-    )
-    worker = fixture.worker
-    assert worker._physical_blocks_per_logical_kv_block == 3
-
-    meta_r = _make_remote_meta(
-        worker,
-        remote_block_size=8,
-        remote_kernel_block_size=4,
-        remote_num_logical=12,
-    )
-    _register_remote_agents(worker, meta_r, 2)
-
-    # Request B: 17 matched tokens. Local: 2 logical blocks (24 tok
-    # capacity); remote: 16 prefilled tokens -> 2 remote logical blocks.
-    # Sparse, non-contiguous ids so neighbor blocks exist on all sides.
-    local_ids = ([2, 5], [1], [7])
-    remote_ids = [[1, 4], [5], [2]]
-
-    metadata = NixlConnectorMetadata()
-    metadata.add_new_req_to_recv(
-        request_id="req-b",
-        local_block_ids=local_ids,
-        kv_transfer_params={
-            "remote_block_ids": remote_ids,
-            "remote_engine_id": "remote-engine",
-            "remote_request_id": "prefill-req-b",
-            "remote_host": "remote-host",
-            "remote_port": 1234,
-            "tp_size": 2,
-            "remote_num_tokens": 16,
-        },
-    )
-    meta = metadata.reqs_to_recv["req-b"]
-    meta.local_physical_block_ids = worker._logical_to_kernel_block_ids(
-        meta.local_block_ids, worker._physical_blocks_per_group
-    )
-    worker._recving_metadata["req-b"] = meta
-
-    assert isinstance(worker, NixlPullConnectorWorker)
-    worker._read_blocks_for_req("req-b", meta)
-
-    owned = _owned_byte_ranges(fixture, local_ids)
-    total = _assert_local_writes_within(worker, owned)
-    # Multi-read: rank 0 carries the replicated MLA + its SSM shard,
-    # rank 1 carries only its SSM shard.
-    assert len(worker.nixl_wrapper.xfers) == 2
-    assert total > 0
-
-
-@pytest.mark.cpu_test
-def test_hetero_ppl_pull_without_remote_num_tokens_fails():
+def test_hetero_block_size_pull_without_remote_num_tokens_fails():
     """Without remote_num_tokens D cannot pair blocks across block sizes by
     token, so the pull fails instead of reading mismatched blocks."""
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
         NixlConnectorMetadata,
     )
 
-    worker = _make_mla_hybrid_worker(
-        local_block_size=12, kernel_block_size=4, num_logical_blocks=8
-    ).worker
-    meta_r = _make_remote_meta(
-        worker,
-        remote_block_size=8,
-        remote_kernel_block_size=4,
-        remote_num_logical=12,
-    )
+    worker = _make_mla_hybrid_worker(local_block_size=12, num_logical_blocks=8).worker
+    meta_r = _make_remote_meta(worker, remote_block_size=8, remote_num_logical=12)
     _register_remote_agents(worker, meta_r, 2)
 
     metadata = NixlConnectorMetadata()
@@ -1520,10 +995,7 @@ def test_mla_hybrid_peer_with_other_cache_groups_is_refused():
     group's blocks, and region-mapped reads cannot serve SSM state, so the
     handshake refuses the peer before any transfer."""
     fixture = _make_mla_hybrid_worker(
-        local_block_size=16,
-        kernel_block_size=16,
-        num_logical_blocks=4,
-        kda_only_tensor=True,
+        local_block_size=16, num_logical_blocks=4, kda_only_tensor=True
     )
     worker = fixture.worker
     layer_groups = dict(worker.kv_cache_config.transfer_group_index_by_layer)
@@ -1534,7 +1006,6 @@ def test_mla_hybrid_peer_with_other_cache_groups_is_refused():
     meta_r = _make_remote_meta(
         worker,
         remote_block_size=16,
-        remote_kernel_block_size=16,
         remote_num_logical=4,
         region_group_ids=remote_groups,
         layer_group_ids=layer_groups,
@@ -1557,7 +1028,7 @@ def _resolve(
     """Resolve a desc id to (region, kind, token_start) where kind is 'attn'
     (desc-page sized, sub-block-aligned, in the request's attention blocks)
     or 'mamba'. token_start is the request-relative token offset, so local
-    and remote are comparable even when their kernel blocks differ in size."""
+    and remote are comparable even when their blocks differ in size."""
     addr, length, _ = (int(x) for x in desc_arr[int(idx)])
     for region, base in enumerate(bases):
         off = addr - base
@@ -1574,30 +1045,27 @@ def _resolve(
 
 
 def _run_hetero_case(
-    local_block, kernel, remote_block, num_tokens, tp_size=2, remote_kernel=None
+    local_block, remote_block, num_tokens, tp_size=2, mamba=True, cached=0
 ):
     """Full pull-path run for one geometry; returns pairing records.
 
-    `remote_kernel` defaults to the local kernel block size; a smaller
-    value additionally exercises block_size_ratio > 1.
+    Without `mamba` the model is pure MLA, whose local prefix hit of `cached`
+    blocks is not pulled.
     """
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
         NixlConnectorMetadata,
     )
 
-    remote_kernel = remote_kernel or kernel
-    # Transfer unit: the remote kernel block when it divides the local one.
-    unit = math.gcd(kernel, remote_kernel)
-    remote_ppl = remote_block // remote_kernel
-    matched = num_tokens - 1  # mamba N-1 rule
-    # D allocates for the pulled tokens (matched), not the prompt length.
-    n_local = -(-matched // local_block)
+    # Transfer unit: the remote block when it divides the local one.
+    unit = math.gcd(local_block, remote_block)
+    matched = num_tokens - 1 if mamba else num_tokens  # mamba N-1 rule
+    n_local = -(-matched // local_block)  # D allocates for the pulled tokens
     n_remote = -(-matched // remote_block)
 
     fixture = _make_mla_hybrid_worker(
         local_block_size=local_block,
-        kernel_block_size=kernel,
         num_logical_blocks=max(2 * n_local + 4, 8),
+        mamba=mamba,
     )
     worker = fixture.worker
     # Local KDA state pages are (48, 64) bytes; the remote holds 1/tp_size
@@ -1605,7 +1073,6 @@ def _run_hetero_case(
     meta_r = _make_remote_meta(
         worker,
         remote_block_size=remote_block,
-        remote_kernel_block_size=remote_kernel,
         remote_num_logical=max(2 * n_remote + 4, 8),
     )
     _register_remote_agents(worker, meta_r, tp_size)
@@ -1613,8 +1080,12 @@ def _run_hetero_case(
     # Sparse ids so neighbors exist between the request's blocks.
     local_attn = [2 * i + 1 for i in range(n_local)]
     remote_attn = [2 * i + 2 for i in range(n_remote)]
-    local_ids = (local_attn, [0], [2 * n_local + 2])
-    remote_ids = [remote_attn, [1], [0]]
+    if mamba:
+        local_ids: tuple[list[int], ...] = (local_attn, [0], [2 * n_local + 2])
+        remote_ids = [remote_attn, [1], [0]]
+    else:
+        local_ids = (local_attn[cached:],)
+        remote_ids = [remote_attn]
 
     metadata = NixlConnectorMetadata()
     metadata.add_new_req_to_recv(
@@ -1631,9 +1102,6 @@ def _run_hetero_case(
         },
     )
     meta = metadata.reqs_to_recv["req-b"]
-    meta.local_physical_block_ids = worker._logical_to_kernel_block_ids(
-        meta.local_block_ids, worker._physical_blocks_per_group
-    )
     worker._recving_metadata["req-b"] = meta
 
     # Sentinel-fill the local KV so untouched bytes are detectable.
@@ -1654,11 +1122,10 @@ def _run_hetero_case(
     local_unified = fixture.unified_page
     remote_unified = (local_unified // local_block) * remote_block
     # The local page is split into sub-descs of one transfer unit each.
-    mla_page = local_unified // worker._physical_blocks_per_logical_kv_block
-    desc_page = mla_page * unit // kernel
-    meta_r_num_blocks_bytes = max(2 * n_remote + 4, 8) * remote_unified
+    desc_page = worker.block_len_per_layer[0] * unit // local_block
+    meta_r_num_blocks_bytes = meta_r.region_num_blocks[0] * remote_unified
     covered_tokens = set()
-    for _op, lh, lids, rh, rids in nixl.xfers:
+    for _, lh, lids, rh, rids in nixl.xfers:
         larr, rarr = nixl.dlists[lh], nixl.dlists[rh]
         for li, ri in zip(lids, rids):
             lreg, lkind, ltok = _resolve(
@@ -1700,7 +1167,7 @@ def _run_hetero_case(
 
     # Invariant 3: full coverage of the matched tokens, at the finest
     # transfer granularity.
-    needed = {t for t in range(0, matched - matched % unit, unit)}
+    needed = set(range(cached * local_block, matched - matched % unit, unit))
     missing = needed - covered_tokens
     assert not missing, (
         f"tokens never transferred: {sorted(missing)[:8]} "
@@ -1714,7 +1181,7 @@ def _run_hetero_case(
     # those blocks must be either written by the transfer or zeroed by the
     # receive post-process. Stale bytes surface as mid-response garbage
     # once decode grows into the untransferred tail.
-    for _op, lh, lids, _rh, _rids in nixl.xfers:
+    for _, lh, lids, _, _ in nixl.xfers:
         larr = nixl.dlists[lh]
         for li in lids:
             addr, length, _ = (int(x) for x in larr[int(li)])
@@ -1727,8 +1194,8 @@ def _run_hetero_case(
     assert "req-b" in done_recving
     n_excluded = -(-matched // local_block)
     stale = []
-    for b in local_attn[:n_excluded]:
-        for region, t in enumerate(worker._test_tensors):  # type: ignore[attr-defined]
+    for b in local_attn[cached:n_excluded]:
+        for region, t in enumerate(fixture.tensors):
             page = t[b * local_unified : (b + 1) * local_unified]
             n_stale = int((page == 0xAA).sum())
             if n_stale:
@@ -1742,41 +1209,15 @@ def _run_hetero_case(
 
 
 @pytest.mark.cpu_test
-@pytest.mark.parametrize(
-    "local_block,remote_block",
-    [
-        (12, 8),  # ppl 3 vs 2
-        (36, 8),  # ppl 9 vs 2 (large ppl asymmetry, scaled)
-        (24, 4),  # ppl 6 vs 1
-        (16, 24),  # remote larger than local (D_TP > P_TP direction)
-    ],
-)
-@pytest.mark.parametrize("num_tokens", list(range(2, 40)))
-def test_hetero_ppl_token_alignment_sweep(local_block, remote_block, num_tokens):
-    """Sweep prompt lengths across block-boundary residues for several
-    hetero-ppl geometries; assert neighbor-safety, token alignment, and
-    coverage of every transferred kernel block."""
-    _run_hetero_case(
-        local_block, kernel=4, remote_block=remote_block, num_tokens=num_tokens
-    )
-
-
-@pytest.mark.cpu_test
 @pytest.mark.parametrize("local_block,remote_block", [(36, 20), (20, 36)])
 @pytest.mark.parametrize(
     "num_tokens", [2, 4, 5, 19, 20, 21, 36, 37, 40, 41, 72, 73, 80, 81]
 )
 def test_hetero_non_divisible_block_sizes(local_block, remote_block, num_tokens):
     """Hybrid MLA blocks follow the TP-sharded SSM page, so on backends that
-    take any kernel block size P and D may have blocks neither of which
-    divides the other; they pair in gcd-sized units."""
-    _run_hetero_case(
-        local_block,
-        kernel=local_block,
-        remote_block=remote_block,
-        remote_kernel=remote_block,
-        num_tokens=num_tokens,
-    )
+    take any block size P and D may have blocks neither of which divides
+    the other; they pair in gcd-sized units."""
+    _run_hetero_case(local_block, remote_block, num_tokens)
 
 
 @pytest.mark.cpu_test
@@ -1788,16 +1229,12 @@ def test_hetero_block_split_is_declined(worker_cls, local_block, remote_block):
     """Pull pairs whose gcd would split each block into very many transfers,
     and every push pair, fail the handshake instead of being split."""
     fixture = _make_mla_hybrid_worker(
-        local_block_size=local_block,
-        kernel_block_size=local_block,
-        num_logical_blocks=8,
-        worker_cls=worker_cls,
+        local_block_size=local_block, num_logical_blocks=8, worker_cls=worker_cls
     )
     worker = fixture.worker
     meta_r = _make_remote_meta(
         worker,
         remote_block_size=remote_block,
-        remote_kernel_block_size=remote_block,
         remote_num_logical=8,
     )
     with pytest.raises(AssertionError, match="not divisible"):
@@ -1808,99 +1245,39 @@ def test_hetero_block_split_is_declined(worker_cls, local_block, remote_block):
 @pytest.mark.cpu_test
 @pytest.mark.parametrize(
     "num_tokens",
-    # Residues around the remote kernel block (4), the local kernel block
-    # (8), the remote logical block (8) and the local logical block (24).
+    # Residues around the remote block (8) and the local block (24).
     [2, 5, 8, 9, 13, 16, 17, 21, 24, 25, 29, 32, 33, 41, 48, 49],
 )
-def test_hetero_ppl_with_block_size_ratio(num_tokens):
-    """Both hetero regimes at once: kernel blocks differ (local 8 / remote
-    4, block_size_ratio=2) *and* physical_blocks_per_logical differs (3 vs
-    2). The transfer is clipped at remote sub-block granularity by the
-    pairing and front-trimmed by _apply_prefix_caching, so the
-    untransferred tail can span both a partial block and whole blocks —
-    the case each of the two former zeroing paths handled only half of."""
+@pytest.mark.parametrize("mamba,cached", [(True, 0), (False, 2)])
+def test_hetero_block_size_ratio(num_tokens, mamba, cached):
+    """Local blocks 3x the remote ones (block_size_ratio=3): the transfer is
+    clipped at remote sub-block granularity by the pairing, and the
+    untransferred tail of the last local block is zeroed."""
     _run_hetero_case(
         local_block=24,
-        kernel=8,
         remote_block=8,
-        remote_kernel=4,
-        num_tokens=num_tokens,
+        num_tokens=num_tokens + cached * 24,
+        mamba=mamba,
+        cached=cached,
     )
 
 
 @pytest.mark.cpu_test
-@pytest.mark.parametrize(
-    "num_tokens",
-    # Residues around every geometric boundary: kernel block (64), remote
-    # logical block (768), local logical block (5760), plus odd offsets.
-    [
-        2,
-        63,
-        64,
-        65,
-        127,
-        128,
-        300,
-        640,
-        767,
-        768,
-        769,
-        831,
-        832,
-        1000,
-        1535,
-        1536,
-        1537,
-        2303,
-        2304,
-        2305,
-        3001,
-        5759,
-        5760,
-        5761,
-        5824,
-        6528,
-        6529,
-    ],
-)
-def test_mla_hybrid_large_ppl_geometry(num_tokens):
-    """KimiLinear-scale MLA-hybrid geometry (TP8 prefill -> TP1 decode):
-    decode (local) logical block 5760 / kernel 64 (ppl=90), prefill
-    (remote) logical block 768 (ppl=12), tp_ratio=-8 multi-read with
-    replicated MLA and 8-way TP-sharded KDA state."""
-    _run_hetero_case(
-        local_block=5760,
-        kernel=64,
-        remote_block=768,
-        num_tokens=num_tokens,
-        tp_size=8,
-    )
-
-
-@pytest.mark.cpu_test
-def test_mismatched_mla_kernel_page_rejected_for_mla_hybrid():
+def test_mismatched_mla_page_rejected_for_mla_hybrid():
     """The MLA per-token page is TP-independent, so a remote whose page is
     another size must fail the handshake loudly rather than transfer at
     mismatched geometry."""
-    fixture = _make_mla_hybrid_worker(
-        local_block_size=12, kernel_block_size=4, num_logical_blocks=8
-    )
+    fixture = _make_mla_hybrid_worker(local_block_size=12, num_logical_blocks=8)
     worker = fixture.worker
-    meta_r = _make_remote_meta(
-        worker,
-        remote_block_size=8,
-        remote_kernel_block_size=4,
-        remote_num_logical=12,
-    )
-    # Equal kernel block sizes (ratio 1), but a half-sized per-token page.
+    meta_r = _make_remote_meta(worker, remote_block_size=12, remote_num_logical=8)
+    # Equal block sizes (ratio 1), but a half-sized per-token page.
     meta_r.block_lens = [x // 2 for x in worker.block_len_per_layer]
     layout = KVCacheLayout[meta_r.kv_cache_layout].layer_view_order
     for (name, *_), block_len in zip(worker.region_members, meta_r.block_lens):
         spec = worker._layer_specs[name]
         if isinstance(spec, MLAAttentionSpec):
             half = replace(spec, head_size=spec.head_size // 2)
-            group = worker.kv_cache_config.transfer_group_index_by_layer[name]
-            block = worker._transfer_block(half, group, block_len, layout)
+            block = worker._transfer_block(half, block_len, layout)
             meta_r.layer_meta_tensors[name] = serialize_layer_meta_tensors(
                 half.slice_for_tp_transfer(block)
             )
@@ -1911,14 +1288,9 @@ def test_mismatched_mla_kernel_page_rejected_for_mla_hybrid():
 @pytest.mark.cpu_test
 def test_dcp_rejects_different_logical_block_sizes():
     worker = _make_mla_hybrid_worker(
-        local_block_size=12, kernel_block_size=4, num_logical_blocks=8
+        local_block_size=12, num_logical_blocks=8, mamba=False
     ).worker
-    meta_r = _make_remote_meta(
-        worker,
-        remote_block_size=8,
-        remote_kernel_block_size=4,
-        remote_num_logical=12,
-    )
+    meta_r = _make_remote_meta(worker, remote_block_size=4, remote_num_logical=24)
     with pytest.raises(NotImplementedError, match="matching P/D logical block sizes"):
         worker.add_remote_agent(
             meta_r, remote_tp_rank=0, remote_tp_size=2, remote_dcp_size=2
@@ -2362,47 +1734,6 @@ def test_shared_base_regions_with_distinct_block_lens_stay_separate():
     )
 
 
-@pytest.mark.parametrize(
-    ("layout", "transfer_block_size"),
-    [(KVCacheLayout.BLHNC, 1024), (KVCacheLayout.LBNHC, 64)],
-)
-def test_packed_blocks_transfer_whole_for_small_kernel_block_drafts(
-    monkeypatch, layout, transfer_block_size
-):
-    """A Kimi-K3.1 DSpark draft's FLASHINFER_MLA takes 32/64-token kernel
-    blocks. In a packed layout it views them inside each block, so transfers
-    keep whole blocks; otherwise its block size splits them."""
-    from vllm.distributed.kv_transfer.kv_connector import utils as kv_utils
-    from vllm.v1.worker.utils import select_common_block_size
-
-    class _DraftBackend(TritonAttentionBackend):
-        @staticmethod
-        def get_supported_kernel_block_sizes(
-            kv_cache_spec=None,
-        ) -> list[int | MultipleOf]:
-            return [32, 64]
-
-    spec = MLAAttentionSpec(
-        block_size=1024, num_kv_heads=1, head_size=576, dtype=torch.uint8
-    )
-    layer = SimpleNamespace(get_attn_backend=lambda: _DraftBackend)
-    monkeypatch.setattr(
-        kv_utils, "get_layers_from_vllm_config", lambda *_: {"draft": layer}
-    )
-    vllm_config = SimpleNamespace(
-        cache_config=SimpleNamespace(get_resolved_kv_cache_layout=lambda: layout)
-    )
-    kv_cache_config = SimpleNamespace(
-        transfer_groups=[make_kv_cache_group(["draft"], spec)]
-    )
-
-    backends, specs, _ = kv_utils.get_current_attn_backends_and_specs(
-        vllm_config, kv_cache_config, [_DraftBackend]
-    )
-
-    assert select_common_block_size(1024, backends, specs) == transfer_block_size
-
-
 # Real model KV layouts, end to end on CPU: vLLM's planner and allocator build
 # P's and D's caches, D reads one request from P, and the recorded descriptors
 # are run as memory copies so every byte can be checked. Each case is the
@@ -2627,12 +1958,7 @@ def _real_model_side(model, layout):
         vllm_config, [layer_configs], [1 << 40], groups
     )[0]
     kv_cache_config.kv_cache_layout = vllm_config.cache_config.kv_cache_layout
-    caches = allocate_kv_cache(
-        kv_cache_config,
-        torch.device("cpu"),
-        resolved,
-        [g.block_size for g in kv_cache_config.kv_cache_groups],
-    )
+    caches = allocate_kv_cache(kv_cache_config, torch.device("cpu"), resolved)
     return vllm_config, kv_cache_config, caches
 
 
@@ -2662,7 +1988,6 @@ def _real_model_worker(engine_id, vllm_config, kv_cache_config, caches):
         patch.object(bw, "get_tensor_model_parallel_rank", return_value=0),
         patch.object(bw, "get_tensor_model_parallel_world_size", return_value=1),
         patch.object(bw, "get_current_attn_backends", return_value=[fake_backend]),
-        patch.object(bw, "select_common_block_size", lambda size, *_: size),
         patch.object(bw, "current_platform", fake_platform),
         patch(
             "vllm.model_executor.layers.mamba.mamba_utils.get_conv_state_layout",
@@ -2767,9 +2092,6 @@ def test_real_model_layout_pull_copies_every_page(model, p_layout, d_layout):
         },
     )
     req = metadata.reqs_to_recv["req"]
-    req.local_physical_block_ids = d._logical_to_kernel_block_ids(
-        req.local_block_ids, d._physical_blocks_per_group
-    )
     d._recving_metadata["req"] = req
     d._read_blocks_for_req("req", req)
     assert d.nixl_wrapper.xfers
@@ -2856,7 +2178,6 @@ def _make_pp_attn_worker(
     pp_stage=None,
     num_blocks=8,
     block_size=4,
-    kernel_block_size=4,
     nixl_wrapper=_RecordingNixl,
     layout=KVCacheLayout.LBHNC,
 ):
@@ -2914,14 +2235,7 @@ def _make_pp_attn_worker(
             else page,
         )
         tensors.append(tensor)
-        views = create_kv_cache_views(
-            raw,
-            spec,
-            num_blocks,
-            layout,
-            tensor,
-            kernel_block_size,
-        )
+        views = create_kv_cache_views(raw, spec, num_blocks, layout, tensor)
         caches.update(zip(group.layer_names, views))
 
     config = create_vllm_config(
@@ -2934,7 +2248,6 @@ def _make_pp_attn_worker(
     if pp_stage:
         config.parallel_config.pipeline_parallel_size = pp_stage[1]
     backend = MagicMock()
-    backend.get_supported_kernel_block_sizes.return_value = [kernel_block_size]
     backend.get_name.return_value = "TEST_ATTN"
     backend.full_cls_name.return_value = "fake.TEST_ATTN"
     platform = MagicMock(device_type="cuda")
@@ -2944,11 +2257,6 @@ def _make_pp_attn_worker(
         patch.object(bw, "get_tensor_model_parallel_rank", return_value=0),
         patch.object(bw, "get_tensor_model_parallel_world_size", return_value=1),
         patch.object(bw, "get_current_attn_backends", return_value=[backend]),
-        patch.object(
-            bw,
-            "get_current_attn_backends_and_specs",
-            return_value=([backend], [None], None),
-        ),
         patch.object(bw, "current_platform", platform),
         patch("threading.Thread"),
     ):
@@ -3207,7 +2515,6 @@ def test_pull_pp_failure_releases_blocks_after_all_workers_finish(
             hma=False,
             pp_stage=(rank, 2),
             block_size=16,
-            kernel_block_size=16,
             num_blocks=16,
             nixl_wrapper=_NotifyingNixl,
         )
@@ -3218,7 +2525,6 @@ def test_pull_pp_failure_releases_blocks_after_all_workers_finish(
         _PP_TARGET_LAYERS,
         hma=False,
         block_size=16,
-        kernel_block_size=16,
         num_blocks=16,
         nixl_wrapper=_NotifyingNixl,
     )
@@ -3436,10 +2742,10 @@ def test_pull_from_hma_pp_stages_only_notifies_a_stage_without_blocks_to_read(
 def test_pull_from_hma_pp_stages_pairs_unequal_blocks_after_prefix_hit():
     """PP stages pair the uncached token suffix and leave no stale padding.
 
-    D's 8-token manager blocks split into two 4-token kernel pages; P's
-    manager blocks are 4 tokens. With 9 tokens and an 8-token D prefix hit,
-    only the last P page belongs in the first half of D's uncached block.
-    Its second half is allocation padding and must be zeroed on completion.
+    D's 8-token blocks are read as two 4-token pages; P's blocks are 4
+    tokens. With 9 tokens and an 8-token D prefix hit, only the last P page
+    belongs in the first half of D's uncached block. Its second half is
+    allocation padding and must be zeroed on completion.
     """
     decode = _make_pp_attn_worker(
         "decode", [*_PP_TARGET_LAYERS, _PP_DRAFT_LAYER], block_size=8
@@ -3460,20 +2766,21 @@ def test_pull_from_hma_pp_stages_pairs_unequal_blocks_after_prefix_hit():
         ([2, 4, 6], [1, 7]),
         remote_num_tokens=9,
     )
-    assert pairs == _expected_page_pairs(decode, stages, ([10], [6]), ([6], [7]))
+    # A D block's first 4-token page starts at the block.
+    assert pairs == _expected_page_pairs(decode, stages, ([5], [3]), ([6], [7]))
     assert decode._recving_metadata["req"].covered_sub_blocks == [range(1), range(1)]
 
     group_of = decode.kv_cache_config.transfer_group_index_by_layer
     for name, cache in decode.device_kv_caches.items():
-        block = 10 if group_of[name] == 0 else 6
-        cache[block].fill_(0.75)  # Simulate the recorded NIXL write.
+        block = 5 if group_of[name] == 0 else 3
+        cache[block, :, :4].fill_(0.75)  # Simulate the recorded NIXL write.
     _, recved = decode.get_finished()
     assert recved == {"req"}
     for name, cache in decode.device_kv_caches.items():
-        block = 10 if group_of[name] == 0 else 6
+        block = 5 if group_of[name] == 0 else 3
         expected = torch.full_like(cache, 0.125)
-        expected[block].fill_(0.75)
-        expected[block + 1].zero_()
+        expected[block, :, :4].fill_(0.75)
+        expected[block, :, 4:].zero_()
         assert torch.equal(cache, expected), name
 
 

@@ -299,13 +299,13 @@ def test_hisparse_packs_hot_layers_up_to_largest_device_page(
     (indexer_group,) = (
         g for g in groups if g.role == KVCacheGroupRole.HISPARSE_INDEXER
     )
-    assert indexer_group.block_size == 2048
+    assert (indexer_group.block_size, indexer_group.blocks_per_slab) == (64, 32)
 
 
 @pytest.mark.parametrize(
-    ("kv_cache_layout", "indexer_block_size"), [(None, 4096), ("BLHNC", 2304)]
+    ("kv_cache_layout", "blocks_per_slab"), [(None, 64), ("BLHNC", 36)]
 )
-def test_hisparse_indexer_pages_divide_pool_block(kv_cache_layout, indexer_block_size):
+def test_hisparse_indexer_pages_divide_pool_block(kv_cache_layout, blocks_per_slab):
     """A block-outer pool block is whole hot rows, and indexer kernel pages
     spread out to divide it when growing it to whole pages costs more."""
     mla = dict(block_size=64, num_kv_heads=1, dtype=torch.bfloat16)
@@ -338,7 +338,10 @@ def test_hisparse_indexer_pages_divide_pool_block(kv_cache_layout, indexer_block
     (indexer_group,) = (
         g for g in groups if g.role == KVCacheGroupRole.HISPARSE_INDEXER
     )
-    assert indexer_group.block_size == indexer_block_size
+    assert (indexer_group.block_size, indexer_group.blocks_per_slab) == (
+        64,
+        blocks_per_slab,
+    )
     if kv_cache_layout is not None:
         assert _pool_bytes_per_block(config, groups) == 1_049_472
 
@@ -2230,6 +2233,19 @@ def test_prefix_match_unit_allows_supported_and_fallback_unset(
         kv_cache_config, vllm_config, scheduler_bs, hash_bs
     )
     assert (scheduler_bs, hash_bs, hit_align) == expected
+
+
+def test_partial_hits_reject_several_blocks_per_slab():
+    """A hit that ends inside a block is copied on write, one block per slab."""
+    kv_cache_config = _hybrid_prefix_match_config(1024, 8192, None, 1)
+    groups = kv_cache_config.kv_cache_groups
+    groups[0] = replace(groups[0], blocks_per_slab=2)
+    vllm_config = VllmConfig(
+        cache_config=CacheConfig(enable_prefix_caching=True, prefix_match_unit=128)
+    )
+
+    with pytest.raises(ValueError, match="several blocks per slab"):
+        kv_cache_utils.resolve_kv_cache_block_sizes(kv_cache_config, vllm_config)
 
 
 def _swa_mla_spec(head_size=576):

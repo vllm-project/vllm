@@ -319,7 +319,6 @@ class DFlashSpeculator(DraftModelSpeculator):
         block_tables: BlockTables,
         target_input_buffers: InputBuffers,
         target_attn_groups: list[list[AttentionGroup]],
-        kernel_block_sizes: list[int],
     ) -> None:
         super().set_attn(
             model_state,
@@ -327,7 +326,6 @@ class DFlashSpeculator(DraftModelSpeculator):
             block_tables,
             target_input_buffers,
             target_attn_groups,
-            kernel_block_sizes,
         )
 
         # FlashAttention's AOT split schedule is wrong for a windowed drafter,
@@ -593,10 +591,6 @@ class DFlashSpeculator(DraftModelSpeculator):
         # Support multiple draft KV cache groups by preparing inputs once for each
         for i, gid in enumerate(self.draft_kv_cache_group_ids):
             block_stride = self.block_tables.block_sizes[gid]
-            group = self.attn_groups[gid][0]
-            if group.kernel_block_stride:
-                assert group.kernel_block_size is not None
-                block_stride = group.kernel_block_stride * group.kernel_block_size
             prepare_dflash_inputs(
                 self.input_buffers,
                 self.block_tables.slot_mappings[gid],
@@ -697,8 +691,6 @@ class DFlashSpeculator(DraftModelSpeculator):
                 step=self.num_query_per_req,
                 causal=self._group_causal,
             )
-        else:
-            self._map_kernel_block_tables()
 
         # DFlash processes all speculative tokens in one forward pass,
         # so the real token count is num_query_tokens.

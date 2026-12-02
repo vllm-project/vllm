@@ -5845,7 +5845,7 @@ def test_tp_shared_registration_follows_cache_group_layer_order():
 
 def test_registration_uses_each_group_block_count():
     vllm_config = VllmConfig(model_config=ModelConfig(max_model_len=16))
-    vllm_config.cache_config.kv_cache_layout = "LBNHC"
+    vllm_config.cache_config.kv_cache_layout = "BLNHC"
     vllm_config.cache_config.prefix_cache_retention_interval = None
     specs = {f"full.{i}": new_kv_cache_layer() for i in range(2)}
     specs |= {f"sw.{i}": new_sliding_window_layer() for i in range(4)}

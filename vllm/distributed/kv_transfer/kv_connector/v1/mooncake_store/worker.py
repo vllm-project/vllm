@@ -69,11 +69,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.layout import (
     LayerRangeStoreLayout,
     MambaStoreLayout,
     PoolKey,
-    RankLocalStoreLayout,
     StoreLayout,
     StoreShardId,
     TokenMajorStoreLayout,
-    group_compact_kernel_blocks,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.protocol import (  # noqa: E501
     LOOKUP_MSG,
@@ -110,7 +108,6 @@ from vllm.v1.kv_cache_interface import (
     KVCacheSpec,
     MambaSpec,
     MLAAttentionSpec,
-    group_kernel_blocks,
 )
 
 from .metrics import MooncakeStoreConnectorStats
@@ -2378,8 +2375,6 @@ class MooncakeStoreWorker:
                 for layer_name in group.layer_names
             }
             seen_storage_ptrs: set[int] = set()
-            # Kernel-block views: RankLocalStoreLayout groups them itself,
-            # after checking that each manager block is one gapless byte run.
             cache_by_layer = {
                 layer_name: _layer_views(cache)
                 for layer_name, cache in kv_caches.items()
@@ -2429,11 +2424,6 @@ class MooncakeStoreWorker:
                     db.store_layout, LayerRangeStoreLayout
                 ):
                     group_tensors = cache_tensors
-                if not isinstance(db.store_layout, RankLocalStoreLayout):
-                    group_tensors = [
-                        group_kernel_blocks(cache, num_blocks)
-                        for cache in group_tensors
-                    ]
                 db.store_layout.register_kv_caches(
                     group_tensors,
                     num_blocks,
@@ -2468,7 +2458,6 @@ class MooncakeStoreWorker:
             for layer_name, value in group_caches:
                 cache = _layer_views(value)[0]
                 is_host_resident = group.host_resident
-                cache, block_compact = group_compact_kernel_blocks(cache, num_blocks)
                 cache_storage = cache.untyped_storage()
                 if is_host_resident:
                     base_addr = cache.data_ptr()
@@ -2502,7 +2491,7 @@ class MooncakeStoreWorker:
                     )
 
                 regions: list[tuple[int, int]] = []
-                if not block_compact:
+                if not is_non_overlapping_and_dense(cache[0]):
                     for head_idx in range(cache.shape[1]):
                         head_cache = cache[:, head_idx]
                         assert is_non_overlapping_and_dense(head_cache[0])

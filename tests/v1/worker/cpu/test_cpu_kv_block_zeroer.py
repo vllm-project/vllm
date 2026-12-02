@@ -43,7 +43,6 @@ def test_cpu_zeroes_exactly_one_block_per_layer(layout: KVCacheLayout):
     zeroer = CPUKVBlockZeroer(
         device,
         attn_groups_iter=iter(groups),
-        kernel_block_sizes=[spec.block_size],
         static_forward_context={
             f"layer.{i}": SimpleNamespace(kv_cache=views[i]) for i in range(num_layers)
         },
@@ -56,37 +55,6 @@ def test_cpu_zeroes_exactly_one_block_per_layer(layout: KVCacheLayout):
         assert (view[2] == 0).all(), layout
         assert (view[[0, 1, 3]].view(torch.int8) == 1).all(), layout
     assert int((raw == 0).sum()) == num_layers * spec.page_size_bytes, layout
-
-
-def test_cpu_zeroes_every_kernel_block_in_a_logical_block():
-    device = torch.device("cpu")
-    num_blocks = 4
-    spec = AttentionSpec(
-        block_size=4, num_kv_heads=2, head_size=8, dtype=torch.bfloat16
-    )
-    raw = torch.ones(num_blocks * spec.page_size_bytes, dtype=torch.int8)
-    cache = dense_kv_cache_views(
-        raw,
-        spec,
-        num_blocks,
-        num_layers=1,
-        layout=KVCacheLayout.LBNHC,
-        kernel_block_size=2,
-    )[0]
-    zeroer = CPUKVBlockZeroer(
-        device,
-        attn_groups_iter=iter(
-            [AttentionGroup(None, ["layer"], spec, kv_cache_group_id=0)]
-        ),
-        kernel_block_sizes=[2],
-        static_forward_context={"layer": SimpleNamespace(kv_cache=cache)},
-        num_blocks=[num_blocks],
-    )
-
-    zeroer.zero_block_ids(([1, 3],))
-
-    assert (cache[[2, 3, 6, 7]] == 0).all()
-    assert (cache[[0, 1, 4, 5]].view(torch.int8) == 1).all()
 
 
 def test_cpu_zeroes_block_ids_through_their_own_group():
@@ -110,7 +78,6 @@ def test_cpu_zeroes_block_ids_through_their_own_group():
                 for g in range(2)
             ]
         ),
-        kernel_block_sizes=[spec.block_size for spec in specs],
         static_forward_context={
             f"layer.{g}": SimpleNamespace(kv_cache=views[g]) for g in range(2)
         },

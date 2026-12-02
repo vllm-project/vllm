@@ -86,8 +86,7 @@ class UltraQuantAttentionBackend(TurboQuantAttentionBackend):
 
     @classmethod
     def get_preferred_block_size(cls, default_block_size: int) -> int:
-        # FlyDSL D=256 decode geometry requires a 64-token KV block; pin it so
-        # the KV-cache manager pages stay dense and splittable into kernel blocks.
+        # FlyDSL D=256 decode geometry requires a 64-token KV block.
         return 64
 
     @staticmethod

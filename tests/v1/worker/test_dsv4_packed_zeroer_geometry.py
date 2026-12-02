@@ -73,7 +73,6 @@ def test_packed_dsv4_zeroer_zeroes_only_each_layers_page():
                 )
             ]
         ),
-        kernel_block_sizes=[spec.block_size],
         static_forward_context={
             f"layer.{i}": SimpleNamespace(kv_cache=views[i]) for i in range(NUM_LAYERS)
         },
@@ -129,7 +128,7 @@ def test_overlaid_zeroer_keeps_segments_per_group():
     vllm_config.cache_config.kv_cache_layout = "BLHNC"
     vllm_config.attention_config.hisparse_config = None
     config = get_kv_cache_config_from_groups(vllm_config, groups, num_blocks=16)
-    views = allocate_kv_cache(config, torch.device("cpu"), KVCacheLayout.BLHNC, None)
+    views = allocate_kv_cache(config, torch.device("cpu"), KVCacheLayout.BLHNC)
     buf_ptr = views["g1.big"].data_ptr()
 
     attn_groups = [
@@ -144,7 +143,6 @@ def test_overlaid_zeroer_keeps_segments_per_group():
     zeroer = KVBlockZeroer(
         torch.device("cpu"),
         attn_groups_iter=iter(attn_groups),
-        kernel_block_sizes=[64, 64],
         static_forward_context={
             name: SimpleNamespace(kv_cache=views[name]) for name in views
         },

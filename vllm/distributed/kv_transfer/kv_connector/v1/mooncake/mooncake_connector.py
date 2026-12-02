@@ -30,9 +30,7 @@ from vllm.config.kv_transfer import KVCacheAccess
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     EngineId,
     TransferTopology,
-    check_compressed_kernel_split,
     get_current_attn_backends,
-    get_current_attn_backends_and_specs,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
@@ -100,7 +98,6 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import RequestStatus
-from vllm.v1.worker.utils import select_common_block_size
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheManager
@@ -1667,8 +1664,6 @@ class MooncakeConnectorWorker:
         self.cache_config = vllm_config.cache_config
         self.kv_cache_config = kv_cache_config
         self.use_mla = self.model_config.use_mla
-        self._physical_blocks_per_logical_kv_block = 1
-        self._sync_block_size_with_kernel()
 
         self.attn_backends = get_current_attn_backends(vllm_config)
         logger.debug(
@@ -1698,34 +1693,6 @@ class MooncakeConnectorWorker:
         self._xfer_meta_decoder = msgspec.msgpack.Decoder(MooncakeXferMetadata)
         self._xfer_resp_decoder = msgspec.msgpack.Decoder(MooncakeXferResponse)
         self._heartbeat_decoder = msgspec.msgpack.Decoder(MooncakeLeaseHeartbeat)
-
-    def _sync_block_size_with_kernel(self) -> None:
-        # When speculative decoding (e.g. Eagle) is enabled, the main model
-        # and draft model may use different attention backends with different
-        # physical block sizes. Pick the common (smallest) block size so that
-        # KV-cache registration and transfer work correctly for both models.
-        backends = get_current_attn_backends(self.vllm_config)
-        backends, specs, layer_names = get_current_attn_backends_and_specs(
-            self.vllm_config, self.kv_cache_config, backends
-        )
-        kernel_block_size = select_common_block_size(
-            self.block_size, backends, specs, layer_names
-        )
-        check_compressed_kernel_split(
-            self.vllm_config, self.kv_cache_config, kernel_block_size
-        )
-        if self.block_size != kernel_block_size:
-            logger.info_once(
-                "User-specified logical block size (%s) does not match"
-                " physical kernel block size (%s). Using the latter.",
-                self.block_size,
-                kernel_block_size,
-            )
-            assert self.block_size > kernel_block_size
-            self._physical_blocks_per_logical_kv_block = (
-                self.block_size // kernel_block_size
-            )
-            self.block_size = kernel_block_size
 
     def __del__(self):
         # A constructor that raised before the ZeroMQ context existed still
@@ -2150,33 +2117,6 @@ class MooncakeConnectorWorker:
             remote_tp_ranks,
         )
 
-    def _logical_to_kernel_block_ids(
-        self, block_ids: list[list[int]]
-    ) -> list[list[int]]:
-        # For example, if a 544-token logical block is served by 32-token
-        # FA kernel blocks, FA block id k expands to [17k, ..., 17k + 16],
-        # while the matching Mamba/GDN state block remains k. Only attention
-        # groups need logical block ids expanded to kernel block ids; Mamba/GDN
-        # state block ids stay in the logical/page-id space.
-        if self._physical_blocks_per_logical_kv_block == 1:
-            return block_ids
-
-        block_arange = np.arange(self._physical_blocks_per_logical_kv_block).reshape(
-            1, -1
-        )
-        group_specs = self.kv_cache_config.transfer_groups
-        return [
-            (
-                np.array(group)[:, None] * self._physical_blocks_per_logical_kv_block
-                + block_arange
-            )
-            .reshape(-1)
-            .tolist()
-            if not issubclass(group_specs[i].manager_cls, MambaManager)
-            else group
-            for i, group in enumerate(block_ids)
-        ]
-
     async def _build_transfer_params(
         self,
         ready_reqs: list[tuple[ReqId, SendBlockMeta]],
@@ -2375,8 +2315,7 @@ class MooncakeConnectorWorker:
                 local_block_ids_by_group.append(local_group)
                 remote_block_ids_by_group.append(remote_group)
 
-            # Normalize before kernel expansion so _contiguous_runs can
-            # coalesce the resulting ascending kernel runs.
+            # Normalize so _contiguous_runs can coalesce ascending runs.
             for group_index, (local_group, remote_group) in enumerate(
                 zip(local_block_ids_by_group, remote_block_ids_by_group)
             ):
@@ -2385,13 +2324,6 @@ class MooncakeConnectorWorker:
                         local_block_ids_by_group[group_index],
                         remote_block_ids_by_group[group_index],
                     ) = _normalize_paired_block_order(local_group, remote_group)
-
-            local_block_ids_by_group = self._logical_to_kernel_block_ids(
-                local_block_ids_by_group
-            )
-            remote_block_ids_by_group = self._logical_to_kernel_block_ids(
-                remote_block_ids_by_group
-            )
 
         block_runs: dict[
             tuple[int, tuple[int, ...], int, tuple[int, ...]],
@@ -2454,13 +2386,8 @@ class MooncakeConnectorWorker:
         local: list[TransferRegion],
         remote: list[TransferRegion],
     ) -> str | None:
-        if (
-            self.pp_size != 1
-            or meta.remote_pp_size != 1
-            or self._physical_blocks_per_logical_kv_block != 1
-            or not self.use_mla
-        ):
-            return "Region-mapped imports require PP1 and unsplit MLA pages"
+        if self.pp_size != 1 or meta.remote_pp_size != 1 or not self.use_mla:
+            return "Region-mapped imports require PP1 and MLA pages"
         if len(local) != len(remote):
             return "Region-mapped imports require the same layers on both endpoints"
         for region in local + remote:
@@ -2600,7 +2527,6 @@ class MooncakeConnectorWorker:
                 else num_blocks_per_group[
                     self.kv_cache_config.transfer_group_ids[group_index]
                 ]
-                * self._physical_blocks_per_logical_kv_block
             )
             if cache.ndim == 1:
                 # A flat buffer is block-major only when it is an integral run
@@ -2708,17 +2634,9 @@ class MooncakeConnectorWorker:
                 block_len = region_cache.stride(0) * region_cache.element_size()
                 region_base_addresses.append(base_addr)
 
-                if isinstance(layer_spec, AttentionSpec) and block_is_contiguous:
-                    assert (
-                        layer_spec.page_size_bytes
-                        % self._physical_blocks_per_logical_kv_block
-                        == 0
-                    )
-                    kv_block_len = (
-                        layer_spec.page_size_bytes
-                        // self._physical_blocks_per_logical_kv_block
-                    )
-                elif isinstance(layer_spec, MambaSpec) and block_is_contiguous:
+                if isinstance(layer_spec, AttentionSpec | MambaSpec) and (
+                    block_is_contiguous
+                ):
                     kv_block_len = layer_spec.page_size_bytes
                 else:
                     kv_block_len = block_len

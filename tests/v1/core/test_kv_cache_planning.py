@@ -926,9 +926,7 @@ def test_sparse_mla_preserves_physical_row_addressing(with_draft, indexer_alignm
     cache_config = kv_cache_planning.get_kv_cache_config_from_groups(
         config, groups, num_blocks=16
     )
-    caches = allocate_kv_cache(
-        cache_config, torch.device("cpu"), KVCacheLayout.BLHNC, [64] * len(groups)
-    )
+    caches = allocate_kv_cache(cache_config, torch.device("cpu"), KVCacheLayout.BLHNC)
     cache = caches["target"].squeeze(1)
     if indexer_alignment is not None:
         assert caches["indexer"].stride(0) % indexer_alignment == 0
