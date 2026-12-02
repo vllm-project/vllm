@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""DNeo speculator: DFlash's single-pass block drafting with prefix-only attention
-and DSpark's left-to-right sampling through DNeo's causal head."""
+"""DNeo speculator: DFlash block drafting, sampled left to right through DNeo's
+causal head."""
 
 import torch
 
@@ -16,15 +16,16 @@ class DNeoSpeculator(DSparkSpeculator):
         super().__init__(vllm_config, device)
         dneo_config = getattr(self.draft_model_config.hf_config, "dneo_config", {})
         if dneo_config.get("prefix_only_attention", True):
-            # A draft query sees the context and its block's anchor only: with
-            # non-causal attention, the first query key and no other.
+            # draft queries see the context and the anchor's key only
             self.num_query_kv_per_req = 1
-            # The rejected suffix's features, attended as K/V only.
             self.rejection_memory = bool(dneo_config.get("rejection_memory", False))
         elif dneo_config.get("rejection_memory", False):
             raise ValueError("DNeo's rejection memory needs prefix-only attention")
-        # Query offset of draft step 0, the block slot whose head scales it uses.
-        self._first_slot = 0 if self.sample_from_anchor else 1
+
+    @property
+    def _first_slot(self) -> int:
+        """Block slot of draft step 0."""
+        return 0 if self.sample_from_anchor else 1
 
     def _sample_markov_chain(
         self,
@@ -37,8 +38,7 @@ class DNeoSpeculator(DSparkSpeculator):
         *,
         prev_indices: torch.Tensor | None = None,
     ) -> torch.Tensor | None:
-        """Sample the drafts left to right, each conditioned on the previous one
-        through the causal head. DNeo has no confidence head."""
+        """Sample the drafts left to right, each conditioned on the previous one."""
         if prev_indices is not None:
             prev = prev[prev_indices]
         num_rows, num_steps = out_tokens.shape

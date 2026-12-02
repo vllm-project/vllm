@@ -23,10 +23,6 @@ class DNeoSpeculatorConfig(DFlashSpeculatorConfig):
     supports_watermarking = False
 
     @classmethod
-    def matches(cls, spec: "SpeculativeConfig") -> bool:
-        return "dneo" in spec.draft_model_config.model.lower()
-
-    @classmethod
     def resolve_num_speculative_tokens(cls, spec: "SpeculativeConfig") -> None:
         hf_config = spec.draft_model_config.hf_config
         # the anchor is the bonus token: block_size - 1 drafts
