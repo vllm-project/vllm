@@ -29,21 +29,26 @@ SWEEP_MODEL_NAME = "vllm/tiny-random-LlamaForCausalLM"
 
 
 @pytest.mark.parametrize(
-    "custom_cleanup,flags,enabled",
+    "custom_cleanup,flags,enabled,config",
     [
-        (True, [], False),
-        (True, ["--no-enable-cache-reset"], False),
-        (False, ["--no-enable-cache-reset"], False),
-        (False, [], True),
+        (True, [], False, False),
+        (True, ["--no-enable-cache-reset"], False, False),
+        (False, ["--no-enable-cache-reset"], False, False),
+        (False, [], True, False),
+        pytest.param(False, [], False, True, id="yaml-opt-out"),
     ],
 )
 def test_sweep_start_respects_cache_reset_policy(
-    tmp_path, monkeypatch, custom_cleanup, flags, enabled
+    tmp_path, monkeypatch, custom_cleanup, flags, enabled, config
 ):
     """Sweep startup honors the operator's route policy on a real server."""
     monkeypatch.setenv("VLLM_SERVER_DEV_MODE", "0")
     monkeypatch.setenv("OPENAI_API_KEY", "test")
     port = get_open_port()
+    if config:
+        config_path = tmp_path / "server_config.yaml"
+        config_path.write_text("enable-cache-reset: false\n")
+        flags = [*flags, "--config", str(config_path)]
     server = ServerProcess(
         [
             "vllm",
@@ -317,6 +322,25 @@ def test_sweep_retries_failed_cleanup_results(sweep_server, tmp_path, monkeypatc
         assert "raise SystemExit(1)" in failure["error"]
 
     recovered = ServerProcess(server_cmd, [], show_stdout=True)
+    empty_kwargs = {**kwargs, "base_path": tmp_path / "empty", "num_runs": 1}
+    assert (
+        run_comb(
+            recovered, [*bench_cmd, "--model", "missing-sweep-model"], **empty_kwargs
+        )
+        == []
+    )
+    empty_path = tmp_path / "empty" / "run=0.json"
+    assert not empty_path.exists()
+    empty_failure = json.loads(empty_path.with_name("run=0.failure.json").read_text())
+    assert empty_failure["error_type"] == "ValueError"
+    assert "Invalid benchmark metrics" in empty_failure["error"]
+    repaired_empty = run_comb(recovered, bench_cmd, **empty_kwargs)
+    assert repaired_empty and repaired_empty[0]["completed"] == 1
+    empty_path.write_text(json.dumps({**repaired_empty[0], "completed": 0}))
+    repaired_empty = run_comb(recovered, bench_cmd, **empty_kwargs)
+    assert repaired_empty and repaired_empty[0]["completed"] == 1
+    assert json.loads(empty_path.read_text()) == repaired_empty[0]
+    assert not empty_path.with_name("run=0.failure.json").exists()
     results = run_comb(recovered, bench_cmd, **kwargs)
     assert [run["run_number"] for run in results] == [0, 1]
     for number, result in enumerate(results):

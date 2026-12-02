@@ -8,6 +8,7 @@ import signal
 import socket
 import subprocess
 import sys
+from collections.abc import Callable
 
 import pandas as pd
 import pybase64 as base64
@@ -35,18 +36,23 @@ pytestmark = [
 
 @pytest.mark.parametrize("custom_cleanup", [False, True])
 @pytest.mark.parametrize(
-    "flags,enabled",
+    "flags,config,enabled",
     [
-        ([], None),
-        (["--enable-cache-reset"], True),
-        (["--no-enable-cache-reset"], False),
-        (["--disable-cache-reset"], False),
-        (["--no_enable_cache_reset"], False),
-        (["--enable-cache-reset", "--disable-cache-reset"], False),
+        ([], None, None),
+        (["--enable-cache-reset"], None, True),
+        (["--no-enable-cache-reset"], None, False),
+        (["--disable-cache-reset"], None, False),
+        (["--no_enable_cache_reset"], None, False),
+        (["--enable-cache-reset", "--disable-cache-reset"], None, False),
+        ([], "enable-cache-reset: false", False),
+        ([], "enable-cache-reset: true", True),
+        (["--enable-cache-reset"], "enable-cache-reset: false", True),
+        (["--no-enable-cache-reset"], "enable-cache-reset: true", False),
+        ([], "{}", None),
     ],
 )
 def test_server_start_preserves_cache_reset_setting(
-    tmp_path, custom_cleanup, flags, enabled
+    tmp_path, custom_cleanup, flags, config, enabled
 ):
     """Automatic reset enablement must preserve the operator's route policy."""
     script = tmp_path / "vllm"
@@ -59,6 +65,10 @@ def test_server_start_preserves_cache_reset_setting(
     )
     script.chmod(0o755)
     command = [str(script), "serve", "model", *flags]
+    if config is not None:
+        config_path = tmp_path / "server_config.yaml"
+        config_path.write_text(config)
+        command.extend(["--config", str(config_path)])
     server = ServerProcess(
         command, ["custom-cleanup"] if custom_cleanup else [], show_stdout=True
     )
@@ -75,7 +85,7 @@ def test_server_start_preserves_cache_reset_setting(
     args = parser.parse_args(launched)
     expected = enabled if enabled is not None else (None if custom_cleanup else True)
     assert args.enable_cache_reset is expected
-    if custom_cleanup or flags:
+    if custom_cleanup or flags or enabled is not None:
         assert launched == command[1:]
     assert server.server_cmd == command
 
@@ -500,8 +510,8 @@ def test_cached_workload_resume_needs_no_server(
     assert events.read_text() == before
 
 
-@pytest.mark.parametrize("workload_var", ["request_rate", "max_concurrency"])
-def test_workload_zero_completed_results_remain_retryable(
+@pytest.mark.parametrize("workload_var", [None, "request_rate", "max_concurrency"])
+def test_zero_completed_results_remain_retryable(
     tmp_path, sweep_commands, workload_var
 ):
     """Successful cleanup cannot make an all-failed inference result complete."""
@@ -524,27 +534,45 @@ def test_workload_zero_completed_results_remain_retryable(
         serve_comb=ParameterSweepItem(),
         bench_comb=ParameterSweepItem(),
         link_vars=[],
-        experiment_dir=tmp_path / "results",
         num_runs=1,
         dry_run=False,
         warmup_num_prompts=0,
         continue_on_error=True,
-        workload_var=workload_var,
-        workload_value=1,
     )
+    run: Callable[..., list[dict[str, object]] | None]
+    if workload_var is None:
+        run = run_comb
+        kwargs["base_path"] = tmp_path / "results"
+    else:
+        run = run_comb_workload
+        kwargs.update(
+            experiment_dir=tmp_path / "results",
+            workload_var=workload_var,
+            workload_value=1,
+        )
     with ServerProcess(command, [], show_stdout=True) as server:
         server.wait_until_ready(timeout=10)
-        assert (
-            run_comb_workload(server, bench_cmd + ["--completed", "0"], **kwargs) == []
-        )
+        assert run(server, bench_cmd + ["--completed", "0"], **kwargs) == []
         output = tmp_path / "results"
         assert not list(output.rglob("run=0.json"))
         assert len(list(output.rglob("run=0.failure.json"))) == 1
-        rows = run_comb_workload(server, bench_cmd, **kwargs)
+        rows = run(server, bench_cmd, **kwargs)
         assert rows and rows[0]["completed"] == 1
         assert not list(output.rglob("*.failure.json"))
         before = events.read_text()
-        assert run_comb_workload(None, bench_cmd, **kwargs) == rows
+        assert run(None, bench_cmd, **kwargs) == rows
+        assert events.read_text() == before
+        result = next(output.rglob("run=0.json"))
+        cached = json.loads(result.read_text())
+        result.write_text(json.dumps({**cached, "completed": 0}))
+        assert run(None, bench_cmd, **kwargs) == []
+        assert run(server, bench_cmd, **kwargs) == rows
+        assert events.read_text() != before
+        assert json.loads(result.read_text()) == cached
+        cached.pop("completed")
+        result.write_text(json.dumps(cached))
+        before = events.read_text()
+        assert run(None, bench_cmd, **kwargs) == [cached]
         assert events.read_text() == before
 
 
@@ -602,6 +630,18 @@ def test_resume_after_interruption_runs_missing_measurements(tmp_path, sweep_com
     before = events.read_text()
     assert list(run_combs(**kwargs)["run_number"]) == [0, 1, 2, 3]
     assert events.read_text() == before
+    empty = next(output.rglob("run=2.json"))
+    empty.write_text(json.dumps({**json.loads(empty.read_text()), "completed": 0}))
+    repaired = run_combs(**kwargs)
+    assert list(repaired["completed"]) == [1, 1, 1, 1]
+    assert (
+        sum(
+            json.loads(event)[0] == "inference"
+            for event in events.read_text().splitlines()[len(before.splitlines()) :]
+        )
+        == 1
+    )
+    assert json.loads(empty.read_text())["completed"] == 1
     # A summary also cannot hide malformed results or a newly requested run/warmup.
     next(output.rglob("run=2.json")).write_text("[]")
     assert list(run_combs(**kwargs)["run_number"]) == [0, 1, 2, 3]

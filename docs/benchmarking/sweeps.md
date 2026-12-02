@@ -93,6 +93,9 @@ You can optionally run an unmeasured warmup before each parameter combination by
 You can use `--continue-on-error` to record a failed warmup, benchmark run, or server configuration and continue processing the remaining sweep combinations. Failure details are saved in `.failure.json` files.
 
 Run results become complete only after the benchmark and its cleanup succeed.
+Both sweep modes reject results that explicitly report `completed: 0`, even
+when cleanup succeeds. These runs remain retryable with `--resume`; older files
+that omit `completed` remain reusable if their other required metrics are valid.
 Failed attempts do not publish a new final result file. With `--resume`, runs
 marked by `.failure.json` are retried even if an older result file exists;
 successful retries clear that marker. Partial summaries do not prevent retries.
@@ -110,8 +113,6 @@ require server startup for the affected workload plan.
 Workload results with missing, nonnumeric, nonfinite, or negative
 `request_throughput` (or `mean_e2el_ms` when exploring `max_concurrency`) are
 rerun rather than reused.
-Results that explicitly report `completed: 0` are also retried and are never
-published as complete, even when cleanup succeeds.
 In either sweep mode, an unrecovered built-in reset failure stops measurements
 on the current server. With `--continue-on-error`, the sweep then starts the next
 server configuration; without it, the error stops the sweep.
@@ -128,7 +129,9 @@ cleanup scope.
     We only start the server once for each `--serve-params`, and keep it running for multiple `--bench-params`.
     Between each benchmark run, we call all `/reset_*_cache` endpoints to get a clean slate for the next run.
     With built-in cleanup, the sweep adds `--enable-cache-reset` to `vllm` server commands
-    unless a cache-reset flag is explicitly supplied. An explicit
+    unless a cache-reset setting is explicitly supplied in the server YAML
+    (`--config`, for example `enable-cache-reset: false`) or CLI.
+    CLI settings take precedence over YAML. An explicit
     `--no-enable-cache-reset` (or `--disable-cache-reset`) is preserved;
     built-in cleanup then fails if reset routes are unavailable.
     A custom `--after-bench-cmd` does not enable cache-reset routes automatically.
