@@ -179,8 +179,7 @@ def aux_object_cache_salt(key_prefix: str, cache_salt: str | None) -> str:
 
 def client_cache_salt(cache_salt: str | None) -> str | None:
     """The client cache salt `aux_object_cache_salt` folded into `cache_salt`.
-    A salt that is no such fold, of a request that did not pass the input
-    processor, is its own client salt."""
+    A salt that is no such fold is its own client salt."""
     if cache_salt is None or not cache_salt.startswith(_SALT_MARKER):
         return cache_salt
     try:

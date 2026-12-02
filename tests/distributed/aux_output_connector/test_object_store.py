@@ -25,9 +25,11 @@ from vllm.distributed.aux_output_connector.object_store import (
     DEFAULT_AUX_SALT_DIR,
     AuxObjectWriter,
     MooncakeAuxObjectStore,
+    aux_object_cache_salt,
     aux_prefix,
     aux_salt_dir,
     aux_salt_prefix,
+    client_cache_salt,
     create_aux_object_store,
     read_aux_rows,
 )
@@ -223,6 +225,16 @@ def test_salt_prefix_removes_only_its_own_salt():
         store.put_batch(keys, [b"r"] * len(keys))
         store.remove_prefix(aux_salt_prefix("p", salt))
         assert [k for k in keys if k not in store.objects] == [key]
+
+
+def test_object_cache_salt_separates_scopes():
+    salts = [None, "", "user", "a/g", '["a", "g"]', '["a", null]']
+    outputs = salts + [
+        aux_object_cache_salt(prefix, salt) for prefix in ("a", "b") for salt in salts
+    ]
+    assert len(set(outputs)) == len(outputs)
+    for salt in salts:
+        assert client_cache_salt(aux_object_cache_salt("a", salt)) == salt
 
 
 def test_writer_retry_drop_marker_and_close(monkeypatch):

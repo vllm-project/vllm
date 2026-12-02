@@ -39,6 +39,7 @@ from vllm.distributed.aux_output_connector.worker import (
     PendingAuxOutput,
     _ObjectRun,
 )
+from vllm.exceptions import VLLMValidationError
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
@@ -48,8 +49,14 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
     SlidingWindowManager,
 )
-from vllm.v1.engine import CheckpointState, FinishReason
+from vllm.v1.engine import (
+    CheckpointState,
+    EngineCoreRequest,
+    FinishReason,
+    PrefixHashConfig,
+)
 from vllm.v1.engine.core import EngineCore, EngineCoreProc
+from vllm.v1.engine.input_processor import InputProcessor
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.worker.gpu.async_utils import AsyncOutput
@@ -736,3 +743,90 @@ def test_worker_connector_follows_the_key_prefix(monkeypatch, key_prefix, expect
         max_concurrent_batches=2,
     )
     assert type(aux_worker.get_aux_output_connector(Mock(), config)) is expected
+
+
+@pytest.mark.parametrize(
+    "key_prefix,enabled,cache_salt,stop,resumable,error",
+    [
+        ("job", True, "user", [], False, None),
+        ("job", True, None, [], False, None),
+        (None, True, "user", [], False, None),
+        ("job", False, "user", [], False, None),
+        ("job", True, "user", ["END"], False, "stop strings"),
+        ("job", True, None, [], True, "streaming input"),
+    ],
+    ids=[
+        "objects",
+        "objects-without-cache-salt",
+        "inline",
+        "aux-disabled",
+        "stop-strings",
+        "streaming-input",
+    ],
+)
+def test_engine_core_checks_and_salts_object_requests(
+    key_prefix, enabled, cache_salt, stop, resumable, error
+):
+    # The engine core folds the salt of every request on an objects engine,
+    # including one whose frontend hashed the prompt with the client's salt.
+    init_none_hash(sha256)
+    core = object.__new__(EngineCore)
+    core.vllm_config = SimpleNamespace(
+        aux_output_config=AuxOutputConfig(
+            enable_return_routed_experts=enabled, object_key_prefix=key_prefix
+        ),
+        watermark_config=None,
+    )
+    core.mm_receiver_cache = None
+    core.request_block_hasher = get_request_block_hasher(_BLOCK, sha256)
+    core.prefix_hash_config = PrefixHashConfig("sha256", _BLOCK, b"")
+    params = SamplingParams(max_tokens=1)
+    params.stop = stop
+    frontend_hashes = [b"frontend"] * 2
+    request = EngineCoreRequest(
+        request_id="r",
+        prompt_token_ids=[0] * 40,
+        mm_features=None,
+        sampling_params=params,
+        pooling_params=None,
+        arrival_time=0.0,
+        lora_request=None,
+        cache_salt=cache_salt,
+        data_parallel_rank=None,
+        resumable=resumable,
+        block_hashes=frontend_hashes,
+    )
+    if error is not None:
+        with pytest.raises(VLLMValidationError, match=error) as exc_info:
+            core.preprocess_add_request(request)
+        assert "object_key_prefix" in str(exc_info.value)
+        return
+    req, _ = core.preprocess_add_request(request)
+    if key_prefix is None or not enabled:
+        assert req.cache_salt == cache_salt and req.block_hashes == frontend_hashes
+        return
+    (expected,) = _requests(["r"], 40, 1, cache_salt=cache_salt)
+    assert req.cache_salt == expected.cache_salt
+    assert client_cache_salt(req.cache_salt) == cache_salt
+    assert req.block_hashes == expected.block_hashes
+
+
+@pytest.mark.parametrize("key_prefix", [None, "job"], ids=["inline", "objects"])
+def test_frontend_rejects_parallel_sampling_on_objects_engine(key_prefix):
+    # The engine core receives each of the n samples as its own request.
+    processor = Mock(spec=InputProcessor)
+    processor.tokenizer = None
+    processor.generation_config_fields = {}
+    processor.renderer = Mock()
+    processor.renderer.get_eos_token_id.return_value = None
+    processor.vllm_config = Mock()
+    processor.vllm_config.aux_output_config = AuxOutputConfig(
+        enable_return_routed_experts=True, object_key_prefix=key_prefix
+    )
+    prompt = {"type": "token", "prompt_token_ids": [1, 2, 3], "cache_salt": "user"}
+    args = (processor, "r", prompt, SamplingParams(n=2), ("generate",))
+    if key_prefix is None:
+        assert InputProcessor.process_inputs(*args).cache_salt == "user"
+        return
+    with pytest.raises(VLLMValidationError, match="object_key_prefix .* n > 1"):
+        InputProcessor.process_inputs(*args)

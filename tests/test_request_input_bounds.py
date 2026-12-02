@@ -20,11 +20,6 @@ from pydantic import ValidationError
 
 import vllm.envs as envs
 from vllm import SamplingParams
-from vllm.config import AuxOutputConfig
-from vllm.distributed.aux_output_connector.object_store import (
-    aux_object_cache_salt,
-    client_cache_salt,
-)
 from vllm.engine.arg_utils import EngineArgs
 from vllm.entrypoints.generate.beam_search.utils import get_beam_search_score
 from vllm.entrypoints.openai.chat_completion.protocol import (
@@ -63,7 +58,6 @@ def prompt_embeds_processor():
         model_config=model_config,
         speculative_config=None,
         structured_outputs_config=None,
-        aux_output_config=AuxOutputConfig(),
     )
     renderer = Mock(tokenizer=None)
     renderer.get_eos_token_id.return_value = None
@@ -172,22 +166,15 @@ def test_rejected_mm_request_invalidates_sender_cache(monkeypatch):
     assert invalidated == ["a", "b", "c"]
 
 
-def _mock_input_processor() -> Mock:
+@pytest.mark.parametrize("offset", [-1, 0, 2, 3, 4, 2**127])
+def test_routed_experts_offset_validated_before_engine_submission(offset):
+    """Reject invalid offsets even when routed-expert output is disabled."""
     processor = Mock(spec=InputProcessor)
     processor.tokenizer = None
     processor.generation_config_fields = {}
     processor.renderer = Mock()
     processor.renderer.get_eos_token_id.return_value = None
     processor.vllm_config = Mock()
-    processor.vllm_config.aux_output_config = AuxOutputConfig()
-    return processor
-
-
-@pytest.mark.parametrize("offset", [-1, 0, 2, 3, 4, 2**127])
-def test_routed_experts_offset_validated_before_engine_submission(offset):
-    """Reject invalid offsets even when routed-expert output is disabled."""
-    processor = _mock_input_processor()
-    processor.vllm_config.aux_output_config = AuxOutputConfig()
     params = SamplingParams(routed_experts_prompt_start=offset)
     prompt = {"type": "token", "prompt_token_ids": [1, 2, 3]}
 
@@ -207,66 +194,15 @@ def test_routed_experts_offset_validated_before_engine_submission(offset):
     )
 
 
-@pytest.mark.parametrize(
-    "key_prefix,enabled,cache_salt,kwargs,resumable,error",
-    [
-        ("job", True, "user", {}, False, None),
-        ("job", True, None, {}, False, None),
-        (None, True, "user", {}, False, None),
-        ("job", False, "user", {}, False, None),
-        ("job", True, "user", {}, True, "streaming input"),
-        ("job", True, "user", {"stop": ["END"]}, False, "stop strings"),
-        ("job", True, None, {"n": 2}, False, "n > 1"),
-    ],
-    ids=[
-        "objects",
-        "objects-without-cache-salt",
-        "inline",
-        "aux-disabled",
-        "resumable",
-        "stop-strings",
-        "parallel-sampling",
-    ],
-)
-def test_object_requests_validated_before_engine_submission(
-    key_prefix, enabled, cache_salt, kwargs, resumable, error
-):
-    # With a key prefix every request delivers objects, with or without a
-    # cache salt: its salt is folded with the key prefix.
-    processor = _mock_input_processor()
-    processor.vllm_config.aux_output_config = AuxOutputConfig(
-        enable_return_routed_experts=enabled, object_key_prefix=key_prefix
-    )
-    prompt = {"type": "token", "prompt_token_ids": [1, 2, 3], "cache_salt": cache_salt}
-    params = SamplingParams(n=kwargs.get("n", 1))
-    params.stop = kwargs.get("stop", [])
-    args = ("request", prompt, params, ("generate",))
-    if error is None:
-        request = InputProcessor.process_inputs(processor, *args, resumable=resumable)
-        folded = key_prefix is not None and enabled
-        assert request.cache_salt == (
-            aux_object_cache_salt(key_prefix, cache_salt) if folded else cache_salt
-        )
-        return
-    with pytest.raises(VLLMValidationError, match=error) as exc_info:
-        InputProcessor.process_inputs(processor, *args, resumable=resumable)
-    assert "object_key_prefix" in str(exc_info.value)
-
-
-def test_object_cache_salt_separates_scopes():
-    salts = [None, "", "user", "a/g", '["a", "g"]', '["a", null]']
-    outputs = salts + [
-        aux_object_cache_salt(prefix, salt) for prefix in ("a", "b") for salt in salts
-    ]
-    assert len(set(outputs)) == len(outputs)
-    for salt in salts:
-        assert client_cache_salt(aux_object_cache_salt("a", salt)) == salt
-
-
 def _process_inputs_with_max_model_len(
     params: SamplingParams, max_model_len: int = 2048
 ):
-    processor = _mock_input_processor()
+    processor = Mock(spec=InputProcessor)
+    processor.tokenizer = None
+    processor.generation_config_fields = {}
+    processor.renderer = Mock()
+    processor.renderer.get_eos_token_id.return_value = None
+    processor.vllm_config = Mock()
     processor.model_config = Mock()
     processor.model_config.max_model_len = max_model_len
     prompt = {"type": "token", "prompt_token_ids": [1, 2, 3]}

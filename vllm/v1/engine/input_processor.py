@@ -8,7 +8,7 @@ from typing import Any, Literal
 import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.config.utils import hash_factors
-from vllm.distributed.aux_output_connector.params import prepare_aux_request
+from vllm.distributed.aux_output_connector.params import check_object_request_n
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs import (
     EngineInput,
@@ -479,7 +479,6 @@ class InputProcessor:
 
         sampling_params = None
         pooling_params = None
-        cache_salt = decoder_input.get("cache_salt")
         if isinstance(params, SamplingParams):
             # TODO: can we avoid cloning here in multiproc case?
             sampling_params = params.clone()
@@ -497,11 +496,8 @@ class InputProcessor:
                     parameter="routed_experts_prompt_start",
                     value=sampling_params.routed_experts_prompt_start,
                 )
-            aux_config = self.vllm_config.aux_output_config
-            if aux_config.enabled:
-                cache_salt = prepare_aux_request(
-                    aux_config, sampling_params, resumable, cache_salt
-                )
+            if self.vllm_config.aux_output_config.object_key_prefix is not None:
+                check_object_request_n(self.vllm_config, sampling_params)
             start = sampling_params.prompt_logprob_start or 0
             if start and start >= prompt_len - 1:
                 raise VLLMValidationError(
@@ -593,7 +589,7 @@ class InputProcessor:
             pooling_params=pooling_params,
             arrival_time=arrival_time,
             lora_request=lora_request,
-            cache_salt=cache_salt,
+            cache_salt=decoder_input.get("cache_salt"),
             priority=priority,
             data_parallel_rank=data_parallel_rank,
             trace_headers=trace_headers,
