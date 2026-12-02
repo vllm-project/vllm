@@ -1815,6 +1815,7 @@ class TestSafeArgPrefix:
             ('{"k": 1, "v":2}', '{"k": 1, "v":'),
             ('{"k":"value"}', '{"k":"value'),
             ('{"k":"unterminated', '{"k":"unterminated'),
+            ('{"command": "cat file.py"', '{"command": "cat file.py"'),
             (r'{"k":"escaped \" quote"}', r'{"k":"escaped \" quote'),
         ],
     )
@@ -2423,3 +2424,126 @@ class TestMistralStreamingSchemaCoercion:
         assert parsed == expected
         for key, value in expected.items():
             assert type(parsed[key]) is type(value)
+
+    def test_malformed_empty_name_emits_closing_quote_before_brace(self):
+        from vllm.parser.mistral import MistralParser
+
+        tokenizer = make_mock_tokenizer(self._VOCAB)
+        tokenizer.supports_grammar = True
+        parser = MistralParser(tokenizer, None)
+        request = MagicMock(
+            spec=ChatCompletionRequest,
+            tools=None,
+            tool_choice="auto",
+            include_reasoning=True,
+        )
+        model_output = 'bash[TOOL_CALLS]{"command": "cat file.py"}'
+        mid_delta = parser.extract_tool_calls_streaming(
+            previous_text="",
+            current_text=model_output,
+            delta_text=model_output,
+            previous_token_ids=[],
+            current_token_ids=[],
+            delta_token_ids=[],
+            request=request,
+        )
+        assert mid_delta is not None
+        assert mid_delta.content == "bash"
+        assert mid_delta.tool_calls is not None and len(mid_delta.tool_calls) == 1
+        assert mid_delta.tool_calls[0].function is not None
+        assert mid_delta.tool_calls[0].function.name == ""
+        assert mid_delta.tool_calls[0].function.arguments == '{"command": "cat file.py"'
+
+        final_delta = parser.finish_streaming()
+        assert final_delta is not None
+        assert final_delta.tool_calls is not None and len(final_delta.tool_calls) == 1
+        assert final_delta.tool_calls[0].function is not None
+        assert final_delta.tool_calls[0].function.name is None
+        assert final_delta.tool_calls[0].function.arguments == "}"
+
+    def test_streaming_linear_scaling_and_edge_cases(self, monkeypatch):
+        from vllm.parser.mistral import MistralParser
+
+        tokenizer = make_mock_tokenizer(self._VOCAB)
+        tokenizer.supports_grammar = True
+
+        coerce_calls = 0
+        orig_coerce = ParserEngine._coerce_member_json
+
+        def counting_coerce(val_text, schema):
+            nonlocal coerce_calls
+            coerce_calls += 1
+            return orig_coerce(val_text, schema)
+
+        monkeypatch.setattr(
+            ParserEngine, "_coerce_member_json", staticmethod(counting_coerce)
+        )
+
+        def stream_mistral(text, tools):
+            parser = MistralParser(tokenizer, tools)
+            req = MagicMock(
+                spec=ChatCompletionRequest,
+                tools=tools,
+                tool_choice="auto",
+                include_reasoning=True,
+            )
+            streamed = ""
+            for i, ch in enumerate(text):
+                delta = parser.parse_delta(ch, [], req, finished=(i == len(text) - 1))
+                for tc in (delta.tool_calls or []) if delta else []:
+                    if tc.function and tc.function.arguments:
+                        streamed += tc.function.arguments
+            _, _, ns_calls = MistralParser(tokenizer, tools).parse(
+                text, req, enable_auto_tools=True
+            )
+            assert ns_calls and len(ns_calls) == 1
+            return streamed, ns_calls[0].arguments
+
+        # 1. Long open string with escapes: 0 member-coercion calls char-by-char.
+        coerce_calls = 0
+        long_str = 'line \\"quoted\\" \\\\ ' * 80
+        streamed, ns = stream_mistral(
+            "[TOOL_CALLS]f[ARGS]" + json.dumps({"city": long_str}),
+            self._TOOLS,
+        )
+        assert streamed == ns
+        assert coerce_calls == 0
+
+        # 2. Large array of coercible elements: 1 member-coercion call total.
+        arr_tools = [
+            _make_tool(
+                "f",
+                {"arr": {"type": "array", "items": {"type": "integer"}}},
+            )
+        ]
+        coerce_calls = 0
+        streamed, ns = stream_mistral(
+            "[TOOL_CALLS]f[ARGS]" + json.dumps({"arr": [str(i) for i in range(200)]}),
+            arr_tools,
+        )
+        assert streamed == ns
+        assert json.loads(streamed) == {"arr": list(range(200))}
+        assert coerce_calls == 1
+
+        # 3. Many top-level keys: 1 coercion call per key (O(K), not O(K^2)).
+        key_count = 120
+        many_tools = [
+            _make_tool(
+                "f",
+                {f"k{i}": {"type": "integer"} for i in range(key_count)},
+            )
+        ]
+        coerce_calls = 0
+        streamed, ns = stream_mistral(
+            "[TOOL_CALLS]f[ARGS]"
+            + json.dumps({f"k{i}": str(i) for i in range(key_count)}),
+            many_tools,
+        )
+        assert streamed == ns
+        assert json.loads(streamed) == {f"k{i}": i for i in range(key_count)}
+        assert coerce_calls == key_count
+
+        # 4. Empty object, non-object array, and malformed JSON fall back cleanly.
+        for payload in ("{}", "[1, 2]", '{"count": "5", }', '{"count": "5", bad}'):
+            streamed, ns = stream_mistral("[TOOL_CALLS]f[ARGS]" + payload, self._TOOLS)
+            assert streamed == ns

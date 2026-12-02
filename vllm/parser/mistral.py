@@ -306,6 +306,7 @@ def mistral_config(
             ),
         },
         arg_converter=_mistral_arg_converter,
+        incremental_json_args=True,
         stream_arg_deltas=True,
         tool_args_json=True,
         strip_trailing_reasoning_whitespace=True,

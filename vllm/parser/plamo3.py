@@ -165,6 +165,7 @@ def plamo3_config(thinking: bool = True) -> ParserEngineConfig:
         strip_trailing_reasoning_whitespace=False,
         preserve_tokens=PLAMO_MARKER_TOKENS,
         arg_converter=_plamo3_arg_converter,
+        incremental_json_args=True,
         tool_args_json=True,
     )
 
