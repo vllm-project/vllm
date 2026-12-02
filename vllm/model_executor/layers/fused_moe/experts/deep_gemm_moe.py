@@ -191,6 +191,11 @@ class DeepGemmExperts(mk.FusedMoEExpertsModular):
         return mk.FusedMoEActivationFormat.PaddedStandard
 
     @staticmethod
+    def _supports_activation_dtype(dtype: torch.dtype) -> bool:
+        """DeepGEMM's grouped GEMMs write BF16 only."""
+        return dtype == torch.bfloat16
+
+    @staticmethod
     def _supports_current_device() -> bool:
         return is_deep_gemm_supported()
 
@@ -489,6 +494,11 @@ class DeepGemmFP4Experts(mk.FusedMoEExpertsModular):
     @staticmethod
     def activation_format() -> mk.FusedMoEActivationFormat:
         return mk.FusedMoEActivationFormat.PaddedStandard
+
+    @staticmethod
+    def _supports_activation_dtype(dtype: torch.dtype) -> bool:
+        """DeepGEMM's grouped GEMMs write BF16 only."""
+        return dtype == torch.bfloat16
 
     @staticmethod
     def _supports_current_device() -> bool:

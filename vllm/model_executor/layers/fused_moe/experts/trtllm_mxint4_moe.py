@@ -42,6 +42,11 @@ class TrtLlmMxint4ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
         self.routing_method = moe_config.routing_method
 
     @staticmethod
+    def _supports_activation_dtype(dtype: torch.dtype) -> bool:
+        """FlashInfer's TRTLLM MoE kernels take and write BF16 only."""
+        return dtype == torch.bfloat16
+
+    @staticmethod
     def _supports_current_device() -> bool:
         from vllm.model_executor.layers.quantization.utils.flashinfer_mxint4_moe import (  # noqa: E501
             is_flashinfer_mxint4_moe_available,

@@ -201,6 +201,11 @@ class TrtLlmFp8ExpertsBase:
         return mk.FusedMoEActivationFormat.Standard
 
     @staticmethod
+    def _supports_activation_dtype(dtype: torch.dtype) -> bool:
+        """FlashInfer's TRTLLM MoE kernels take and write BF16 only."""
+        return dtype == torch.bfloat16
+
+    @staticmethod
     def _supports_current_device() -> bool:
         """Supports only Blackwell-family GPUs."""
         p = current_platform
