@@ -10,14 +10,20 @@ import itertools
 import pytest
 import torch
 
-from vllm.config import CacheConfig
-from vllm.model_executor.layers.attention.mla_attention import MLAAttention
+from vllm.config import CacheConfig, HiSparseConfig
 from vllm.model_executor.layers.linear import ColumnParallelLinear
+from vllm.models.hy_v4_flash.nvidia.attention import HYV4FlashMLAAttention
 from vllm.models.hy_v4_flash.nvidia.sm120 import (
     FlashSM120Impl,
     FlashSM120SparseBackend,
+    FlashSM120SWABackend,
 )
 from vllm.platforms import current_platform
+from vllm.v1.attention.backends.mla.index_group import (
+    HiSparseMLAIndexGroup,
+    SparseMLAIndexGroup,
+)
+from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 
 pytestmark = pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA only")
 
@@ -51,12 +57,16 @@ def _unpack_fp8_ds_mla(rows: torch.Tensor) -> torch.Tensor:
     return out
 
 
-def _sm120_impl(
-    heads: int, topk: int, sinks: torch.Tensor, prefix: str
-) -> FlashSM120Impl:
-    """The impl a Hy4-flash sparse layer builds, with Hy4-flash's MLA dimensions."""
+def _sm120_layer(
+    heads: int,
+    topk: int,
+    sinks: torch.Tensor,
+    prefix: str,
+    sliding_window: int | None = None,
+) -> HYV4FlashMLAAttention:
+    """Build a Hy4-flash sparse layer with Hy4-flash's MLA dimensions."""
     nope, rope, v_dim, kv_lora_rank = 192, 64, 256, 512
-    layer = MLAAttention(
+    layer = HYV4FlashMLAAttention(
         num_heads=heads,
         scale=(kv_lora_rank + rope) ** -0.5,
         qk_nope_head_dim=nope,
@@ -68,14 +78,19 @@ def _sm120_impl(
             kv_lora_rank, heads * (nope + v_dim), bias=False
         ),
         cache_config=CacheConfig(cache_dtype="fp8_ds_mla"),
-        attn_backend=FlashSM120SparseBackend,
+        attn_backend=(
+            FlashSM120SWABackend
+            if sliding_window is not None
+            else FlashSM120SparseBackend
+        ),
         use_sparse=True,
         topk_indices_buffer=torch.empty(64, topk, dtype=torch.int32, device="cuda"),
         sinks=sinks,
+        sliding_window=sliding_window,
         prefix=prefix,
     )
     assert isinstance(layer.impl, FlashSM120Impl)
-    return layer.impl
+    return layer
 
 
 def _check_sink(heads: int, topk: int, num_tokens: int) -> None:
@@ -95,7 +110,8 @@ def _check_sink(heads: int, topk: int, num_tokens: int) -> None:
     sinks = torch.randn(heads, device=dev) * 2.0 + 6.0
 
     # One layer per shape, each under its own name in the forward context.
-    impl = _sm120_impl(heads, topk, sinks, f"sink.{heads}.{topk}.{num_tokens}")
+    impl = _sm120_layer(heads, topk, sinks, f"sink.{heads}.{topk}.{num_tokens}").impl
+    assert isinstance(impl, FlashSM120Impl)
     out = impl._run_mqa_kernel(q, rows.view(num_blocks, block_size, 656), indices)
 
     # Reference: softmax over the selected keys plus one sink logit per head.
@@ -125,3 +141,24 @@ def test_sm120_flash_impl_applies_the_sink_on_gpu(
         [4, 16, 64, 128], [512, 2048], [1, 32, 128]
     ):
         _check_sink(heads, topk, num_tokens)
+
+
+def test_sm120_swa_does_not_register_an_unbound_hisparse_cache(
+    dist_init, default_vllm_config
+) -> None:
+    default_vllm_config.attention_config.hisparse_config = HiSparseConfig()
+    sinks = torch.zeros(4, dtype=torch.float32, device="cuda")
+    swa = _sm120_layer(4, 512, sinks, "swa", sliding_window=512)
+
+    assert isinstance(swa.impl, FlashSM120Impl)
+    assert type(swa.impl.index_group) is SparseMLAIndexGroup
+    assert swa.hisparse_cache is None
+    assert swa.sliding_window == 512
+    assert issubclass(
+        swa.get_kv_cache_config(default_vllm_config).manager_cls, SlidingWindowManager
+    )
+
+    sparse = _sm120_layer(4, 2048, sinks, "sparse")
+    assert isinstance(sparse.impl, FlashSM120Impl)
+    assert isinstance(sparse.impl.index_group, HiSparseMLAIndexGroup)
+    assert sparse.hisparse_cache is not None
