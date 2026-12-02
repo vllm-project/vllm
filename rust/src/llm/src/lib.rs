@@ -39,6 +39,7 @@ pub use output::{
 };
 pub use request::GenerateRequest;
 pub use request_metrics::{RequestTimestamps, current_unix_timestamp_secs};
+pub use vllm_engine_core_client::NotReady;
 pub use vllm_engine_core_client::protocol::logprobs::{Logprobs, PositionLogprobs, TokenLogprob};
 pub use weight_versions::{WeightVersionSpan, WeightVersions};
 
@@ -67,9 +68,8 @@ pub struct LlmInfo {
     pub allow_missing_mm_embeddings: bool,
     /// vLLM version of the engine.
     pub vllm_version: String,
-    /// The engine configuration that the `system_fingerprint` of responses
-    /// describes.
-    pub fingerprint: LlmFingerprint,
+    /// Engine configuration used for `system_fingerprint`, when available.
+    pub fingerprint: Option<LlmFingerprint>,
 }
 
 /// Token-level generation: a [`GenerateRequest`] in, a [`GenerateOutput`]
@@ -102,6 +102,12 @@ pub trait Llm: Any + Send + Sync {
     fn is_healthy(&self) -> bool {
         *self.subscribe_health().borrow()
     }
+
+    /// Check that this `Llm` can run the model now, for a generation
+    /// readiness probe, waiting at most `timeout` for an answer.
+    // TODO: unify with `subscribe_readiness`: both report whether this `Llm`
+    // can serve now, one pushed without a reason, one pulled from a fresh probe.
+    async fn check_health_generate(&self, timeout: Duration) -> std::result::Result<(), NotReady>;
 
     /// Submit one tokenized request and stream its outputs. Dropping the
     /// stream before the terminal output aborts the request.
@@ -173,10 +179,10 @@ impl EngineCoreLlm {
             supports_lora: client.ready_response().supports_lora,
             allow_missing_mm_embeddings: client.ready_response().allow_missing_mm_embeddings,
             vllm_version: client.vllm_version().to_string(),
-            fingerprint: LlmFingerprint::from_engines(
+            fingerprint: Some(LlmFingerprint::from_engines(
                 &client.ready_responses(),
                 client.data_parallel_size(),
-            ),
+            )),
         };
         let admission = Admission::new(client.model_name(), AdmissionLimits::default());
         Self {
@@ -447,6 +453,10 @@ impl Llm for EngineCoreLlm {
 
     fn subscribe_readiness(&self) -> watch::Receiver<bool> {
         self.client.subscribe_readiness()
+    }
+
+    async fn check_health_generate(&self, timeout: Duration) -> std::result::Result<(), NotReady> {
+        self.client.check_health_generate(timeout).await
     }
 
     async fn generate_n(

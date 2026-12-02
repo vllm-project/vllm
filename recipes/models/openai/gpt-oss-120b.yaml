@@ -55,6 +55,8 @@ variants:
     precision: mxfp4
     vram_minimum_gb: 80
     description: "Quark-quantized MXFP4 weights with FP8 activations for MI355X (gfx950)"
+    supported_hardware:
+      - mi355x
 
 compatible_strategies:
   - single_node_tp

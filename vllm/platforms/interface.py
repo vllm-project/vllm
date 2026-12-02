@@ -250,6 +250,13 @@ class Platform:
 
         return cumem_available
 
+    def defer_lora_linear_bias(self) -> bool:
+        """Whether row-parallel LoRA adds bias after the TP all-reduce.
+
+        Platforms that require matching GEMM graphs across TP ranks can opt in.
+        """
+        return False
+
     @classmethod
     def is_confidential_compute(cls) -> bool:
         """Whether the device runs in a confidential-computing mode that makes

@@ -561,6 +561,110 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unset_template_kwargs_leave_defaults_in_place() {
+        // `null` leaves a key unset, like Python's `merge_kwargs`; `"auto"` is
+        // an ordinary value (Python unsets it too).
+        let unset_kwargs = || {
+            HashMap::from([
+                ("enable_thinking".to_string(), serde_json::Value::Null),
+                ("mode".to_string(), serde_json::json!("auto")),
+                ("extra".to_string(), serde_json::Value::Null),
+            ])
+        };
+
+        const TOKENIZER_CONFIG: &str =
+            r#"{"chat_template":"{{ enable_thinking }}|{{ mode }}|{{ extra is defined }}"}"#;
+        let backend = HfChatBackend::from_resolved_model_files(
+            resolved_files(r#"{"model_type":"llama"}"#, TOKENIZER_CONFIG),
+            "test-model".to_string(),
+            LoadModelBackendsOptions {
+                default_chat_template_kwargs: HashMap::from([
+                    ("enable_thinking".to_string(), serde_json::json!(false)),
+                    ("mode".to_string(), serde_json::json!("strict")),
+                ]),
+                ..Default::default()
+            },
+            test_tokenizer(),
+        )
+        .unwrap();
+        let mut request = request_with_user_text("hello");
+        request.chat_options.template_kwargs = unset_kwargs();
+        let prepared = crate::ChatRequestProcessor::new(Arc::new(backend), None, None)
+            .prepare_for_tokenization(request)
+            .await
+            .unwrap();
+        assert_eq!(
+            prepared.prompt,
+            Prompt::Text("False|auto|False".to_string())
+        );
+
+        // Native renderers read the same canonical kwargs, so an unset toggle
+        // is not a malformed one.
+        let backend = backend_for_selection(
+            RendererSelection::Auto,
+            r#"{"model_type":"deepseek_v4"}"#,
+            "{}",
+        );
+        let mut request = request_with_user_text("hello");
+        request.chat_options.template_kwargs = unset_kwargs();
+        crate::ChatRequestProcessor::new(Arc::new(backend), None, None)
+            .prepare_for_tokenization(request)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn template_kwargs_chat_template_is_the_request_template() {
+        const TOKENIZER_CONFIG: &str = r#"{"chat_template":"model"}"#;
+        let prepare = async |trusted, chat_template: Option<&str>, kwarg: serde_json::Value| {
+            let backend = HfChatBackend::from_resolved_model_files(
+                resolved_files(r#"{"model_type":"llama"}"#, TOKENIZER_CONFIG),
+                "test-model".to_string(),
+                LoadModelBackendsOptions {
+                    trust_request_chat_template: trusted,
+                    ..Default::default()
+                },
+                test_tokenizer(),
+            )
+            .unwrap();
+            let mut request = request_with_user_text("hello");
+            request.chat_options.chat_template = chat_template.map(str::to_string);
+            request.chat_options.template_kwargs =
+                HashMap::from([("chat_template".to_string(), kwarg)]);
+            crate::ChatRequestProcessor::new(Arc::new(backend), None, None)
+                .prepare_for_tokenization(request)
+                .await
+                .map(|prepared| prepared.prompt.into_text().unwrap())
+        };
+        let kwarg = || serde_json::json!("from kwargs");
+
+        assert!(matches!(
+            prepare(false, None, kwarg()).await,
+            Err(crate::Error::UntrustedRequestChatTemplate)
+        ));
+        assert_eq!(prepare(true, None, kwarg()).await.unwrap(), "from kwargs");
+        // The top-level field wins over the kwarg, which is then not read.
+        assert_eq!(
+            prepare(true, Some("top-level"), kwarg()).await.unwrap(),
+            "top-level"
+        );
+        assert_eq!(
+            prepare(true, Some("top-level"), serde_json::json!(42)).await.unwrap(),
+            "top-level"
+        );
+        // `null` leaves it unset, so the model's template renders untrusted.
+        assert_eq!(
+            prepare(false, None, serde_json::Value::Null).await.unwrap(),
+            "model"
+        );
+        let error = prepare(true, None, serde_json::json!(42)).await.unwrap_err();
+        assert_eq!(
+            error.kind(),
+            crate::ErrorKind::invalid_param("chat_template_kwargs")
+        );
+    }
+
+    #[tokio::test]
     async fn only_hf_renderer_accepts_chat_template() {
         use RendererSelection::Auto;
 

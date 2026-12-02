@@ -488,6 +488,7 @@ vllm/models/minimax_m3/nvidia/model.py:unused-attribute:MiniMaxM3SparseAttention
 vllm/models/muse_spark/amd/dspark.py:unused-attribute:MuseSparkDSparkDecoderLayer.is_sequence_parallel_input
 vllm/models/muse_spark/amd/dspark.py:unused-variable:EntryClass
 vllm/models/muse_spark/common/audio.py:unused-attribute:AutoEncoder.latent_channels
+vllm/models/muse_spark/common/moe.py:unused-attribute:MuseSparkRouter._precomputed_routes
 vllm/models/muse_spark/nvidia/dspark.py:unused-variable:EntryClass
 vllm/models/muse_spark/nvidia/ops/all_reduce_dual_norm.py:unused-attribute:AllReduceDualNorm._collectives
 vllm/models/muse_spark/nvidia/ops/all_reduce_dual_norm.py:unused-attribute:AllReduceDualNorm._mailbox_multicast

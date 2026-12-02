@@ -511,6 +511,20 @@ class LoRAModelManager:
 
             is_classifier_head = module_name in self.supported_modules_to_save
 
+            # Rewire aliases of an already-wrapped module before any
+            # target/supported filtering: an alias's attribute name may differ
+            # from the adapter-visible name, so it would otherwise be skipped
+            # by the filter below and silently bypass LoRA. Only the canonical
+            # path stays in `self.modules`; tracking the alias would make
+            # `activate_adapter` reset it and wipe the canonical weights.
+            # `lm_head` is exempt so its branch still rewires
+            # `logits_processor`.
+            existing_wrapper = wrapped_by_id.get(id(module))
+            if existing_wrapper is not None and "lm_head" not in module_name:
+                parent = self.model.get_submodule(_parent_module(module_name))
+                setattr(parent, module_name.rpartition(".")[-1], existing_wrapper)
+                continue
+
             if self.lora_config.target_modules is None:
                 if not is_supported_lora_module(
                     module_name,
@@ -548,23 +562,6 @@ class LoRAModelManager:
                     " %s will be ignored.",
                     module_name,
                 )
-                continue
-
-            existing_wrapper = wrapped_by_id.get(id(module))
-            if existing_wrapper is not None and "lm_head" not in module_name:
-                # Same underlying module was already wrapped under another
-                # path (e.g. a MoE gate held both directly on the block and
-                # inside the MoE runner). The adapter targets the canonical
-                # path (`mlp.gate`); rewire the alias attribute
-                # (`runner.gate`) to the SAME wrapper so the forward path
-                # through the alias still applies LoRA, but do NOT add a
-                # second entry to self.modules — otherwise `activate_adapter`
-                # would call `reset_lora` on the alias and wipe the weights
-                # just set under the canonical name,  because the alias can't
-                # load LoRA weights due to name mismatch.
-                parent = self.model.get_submodule(_parent_module(module_name))
-                # reference
-                setattr(parent, module_name.rpartition(".")[-1], existing_wrapper)
                 continue
 
             parts = module_name.split(".")[-1]
@@ -797,6 +794,14 @@ class LoRAModelManager:
         sharded MoE wrappers additionally require the dummy rank to be divisible
         by tensor parallel size because they shard W13 along the rank axis.
         """
+        max_rank: int = self.lora_config.max_lora_rank
+        expert_rank = self.lora_config.max_expert_lora_rank
+        if expert_rank is not None and any(
+            isinstance(module, FusedMoEWithLoRA) for module in self.modules.values()
+        ):
+            max_rank = expert_rank
+            default_rank = min(default_rank, max_rank)
+
         if not self.lora_config.fully_sharded_loras:
             return default_rank
 
@@ -812,13 +817,13 @@ class LoRAModelManager:
         adjusted_rank = (
             (default_rank + required_multiple - 1) // required_multiple
         ) * required_multiple
-        if adjusted_rank > self.lora_config.max_lora_rank:
+        if adjusted_rank > max_rank:
             raise ValueError(
                 "Unable to choose a dummy LoRA warmup rank compatible with "
                 "fully sharded MoE modules: "
                 f"default_rank={default_rank}, "
                 f"required_multiple={required_multiple}, "
-                f"max_lora_rank={self.lora_config.max_lora_rank}"
+                f"slot rank limit={max_rank}"
             )
         return adjusted_rank
 
@@ -954,6 +959,25 @@ class LoRAModelManager:
                     self._convert_3d_to_2d_moe_lora(lora_model, module, module_name)
                 else:
                     self._slice_moe_lora_ep(lora_model, module, module_name)
+
+            if self.lora_config.max_expert_lora_rank is not None and isinstance(
+                module, FusedMoEWithLoRA
+            ):
+                weights = self._get_lora_layer_weights(lora_model, module_name)
+                if weights is None:
+                    continue
+                ranks: list[int] = []
+                for factors, axis in ((weights.lora_a, -2), (weights.lora_b, -1)):
+                    tensors = factors if isinstance(factors, list) else [factors]
+                    ranks.extend(t.shape[axis] for t in tensors if t is not None)
+                adapter_rank = max(ranks, default=0)
+                slot_rank = module.expert_lora_slot_rank
+                if adapter_rank > slot_rank:
+                    raise ValueError(
+                        f"LoRA adapter {lora_model.id}: {module_name} has rank "
+                        f"{adapter_rank}, above the MoE expert LoRA slot rank "
+                        f"{slot_rank} (max_expert_lora_rank)."
+                    )
 
         first_lora: LoRALayerWeights = next(iter(lora_model.loras.values()))
         assert first_lora.lora_a is not None
