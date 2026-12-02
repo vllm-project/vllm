@@ -131,7 +131,7 @@ def test_start_waits_for_staging_and_drops_a_failed_stage():
     worker.stage_weights({"fail": True})
     while not worker.staging_status()[0]:
         pass
-    assert "stage failed" in worker.staging_status()[1]
+    assert "stage failed" in str(worker.staging_status()[1])
     # Never raised at start: ranks whose stage succeeded would be left mid-update.
     worker.start_weight_update()
     assert worker._weight_update_active
@@ -166,7 +166,7 @@ def test_staging_rejected_inside_update_and_on_live_model():
     worker.stage_weights({"touch_live_model": True})
     while not worker.staging_status()[0]:
         pass
-    assert "cannot run in stage_weights" in worker.staging_status()[1]
+    assert "cannot run in stage_weights" in str(worker.staging_status()[1])
 
 
 def test_reload_weights_sets_current_config():
