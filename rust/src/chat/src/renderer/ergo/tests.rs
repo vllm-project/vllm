@@ -9,6 +9,7 @@ use std::sync::Arc;
 use expect_test::expect;
 use serde_json::{Value, json};
 use vllm_text::Prompt;
+use vllm_text::backend::hf::{ResolvedModelFiles, TokenizerSource};
 use vllm_text::tokenizer::{DynTokenizer, Tokenizer};
 use vllm_tokenizer::HuggingFaceTokenizer;
 use vllm_tokenizer::test_utils::TestTokenizer;
@@ -391,17 +392,16 @@ fn typed_control_tokens_stay_plain_text() {
     assert_eq!(specials, 2 + 2 + 2, "{ids:?}");
 }
 
-/// Text never encodes to a CONTROL token with the converted Ergo tokenizer.
-///
-/// Set `VLLM_ERGO_TOKENIZER_DIR` to a directory holding the converted
-/// `tokenizer.json` and `tokenizer_config.json` to run it.
-#[test]
-fn real_tokenizer_never_encodes_text_to_control_tokens() {
-    let Some(dir) = std::env::var_os("VLLM_ERGO_TOKENIZER_DIR") else {
-        eprintln!("skipped: VLLM_ERGO_TOKENIZER_DIR is not set");
-        return;
+/// Text never encodes to a CONTROL token with the released Ergo tokenizer.
+#[tokio::test]
+#[serial_test::file_serial(hf_ergo)]
+async fn real_tokenizer_never_encodes_text_to_control_tokens() {
+    let files = ResolvedModelFiles::new("Amazon-FMR/Ergo", None)
+        .await
+        .expect("resolve Ergo tokenizer files");
+    let Some(TokenizerSource::HuggingFace(path)) = files.tokenizer else {
+        panic!("Ergo ships `tokenizer.json`");
     };
-    let path = std::path::Path::new(&dir).join("tokenizer.json");
     for tokenizer in [
         HuggingFaceTokenizer::new_hf(&path).unwrap(),
         HuggingFaceTokenizer::new_fastokens(&path).unwrap(),
