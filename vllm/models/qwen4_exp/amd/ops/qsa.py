@@ -355,9 +355,8 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     IS_FP8: tl.constexpr,
-    FP8_DOTS: tl.constexpr,
-    FP8_PV: tl.constexpr,
-    FP8_MAX: tl.constexpr,
+    FP8_QK_DOTS: tl.constexpr,
+    FP8_PV_DOTS: tl.constexpr,
     P_SCALE: tl.constexpr,
 ) -> None:
     row = tl.program_id(0)
@@ -379,15 +378,15 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
         other=0.0,
     )
     softmax_scale_log2: tl.constexpr = (HEAD_DIM**-0.5) * 1.4426950408889634
-    score_scale = tl.full((BLOCK_M,), softmax_scale_log2, dtype=tl.float32)
     fp8_dtype: tl.constexpr = k_cache_ptr.dtype.element_ty
-    query_lo = query
-    if FP8_DOTS:
-        # e4m3 keeps 3 mantissa bits. Scale each query row to the e4m3 max and
-        # split it into hi + lo parts: about 7 bits, and it cannot overflow.
+    if FP8_QK_DOTS:
+        # e4m3 keeps 3 mantissa bits, so split each query row into hi + lo
+        # parts. A power-of-two row scale keeps BF16's 8 significant bits
+        # intact, so hi + lo holds them almost exactly. The row max lands in
+        # (64, 128], below both e4m3 maxima (240, 448) even if log2 rounds.
         query_f32 = query.to(tl.float32)
-        query_scale = tl.max(tl.abs(query_f32), axis=1) / FP8_MAX
-        query_scale = tl.maximum(query_scale, 1.0e-30)
+        query_amax = tl.maximum(tl.max(tl.abs(query_f32), axis=1), 1.0e-30)
+        query_scale = tl.math.exp2(tl.math.ceil(tl.math.log2(query_amax)) - 7.0)
         query_f32 = query_f32 / query_scale[:, None]
         query = query_f32.to(fp8_dtype)
         query_lo = (query_f32 - query.to(tl.float32)).to(fp8_dtype)
@@ -444,34 +443,36 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
             mask=valid[:, None],
             other=0.0,
         )
-        if IS_FP8 and not FP8_DOTS:
+        if IS_FP8 and not FP8_QK_DOTS:
             # e4m3 -> Q dtype is exact; keep the QK dot in Q's dtype (an fp8
             # QK dot measured slower and less accurate on the NVIDIA port).
             keys = keys.to(query.dtype)
-        if IS_FP8 and not FP8_PV:
+        if IS_FP8 and not FP8_PV_DOTS:
             # Dequant V to fp16 for the PV dot: P <= 1 (online softmax) so
             # fp16 has the range, its wider mantissa is more accurate, and
             # the fp8->fp16 upcast with an fp16 PV dot is faster.
             values = values.to(tl.float16)
         scores = tl.dot(query, keys)
-        if FP8_DOTS:
+        if FP8_QK_DOTS:
             scores = tl.dot(query_lo, keys, acc=scores)
-        # Scaling scores avoids re-quantizing a scaled query to BF16.
-        scores *= score_scale[:, None]
+            scores *= score_scale[:, None]
+        else:
+            # Scaling scores avoids re-quantizing a scaled query to BF16.
+            scores *= softmax_scale_log2
         scores = tl.where(valid[None, :], scores, -1.0e20)
         next_max = tl.maximum(max_value, tl.max(scores, axis=1))
         alpha = tl.math.exp2(max_value - next_max)
         probabilities = tl.where(
             valid[None, :], tl.math.exp2(scores - next_max[:, None]), 0.0
         )
-        if FP8_PV:
-            # The same hi + lo split for P; P_SCALE keeps small P out of the
-            # e4m3 subnormals and is divided out after the loop.
+        if FP8_PV_DOTS:
+            # The same hi + lo split for P; P_SCALE keeps small P and the lo
+            # part out of the e4m3 subnormals and is divided out after the loop.
             p_scaled = probabilities * P_SCALE
             p_hi = p_scaled.to(fp8_dtype)
-            p_lo = ((p_scaled - p_hi.to(tl.float32)) * 16.0).to(fp8_dtype)
+            p_lo = (p_scaled - p_hi.to(tl.float32)).to(fp8_dtype)
             accumulator = tl.dot(p_hi, values, acc=accumulator * alpha[:, None])
-            accumulator += tl.dot(p_lo, values) * 0.0625
+            accumulator = tl.dot(p_lo, values, acc=accumulator)
         else:
             accumulator = tl.dot(
                 probabilities.to(values.dtype),
@@ -481,7 +482,7 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
         normalizer = normalizer * alpha + tl.sum(probabilities, axis=1)
         max_value = next_max
 
-    if FP8_PV:
+    if FP8_PV_DOTS:
         accumulator = accumulator * (1.0 / P_SCALE)
     has_values = normalizer > 0
     normalized_output = tl.where(
@@ -1115,28 +1116,28 @@ def qsa_sparse_paged_attention(
     # parts of the query, and K is never widened. On CDNA4 the PV dot does the
     # same with P; on CDNA3 those two dots cost more than widening V to FP16.
     # A full head group under 32 programs runs faster on CDNA3 with K/V widened.
-    fp8_dots = (
+    fp8_qk_dots = (
         cdna_version in (3, 4)
         and is_fp8
         and not (cdna_version == 3 and base_programs < 32 and block_m >= 16)
     )
-    fp8_pv = fp8_dots and cdna_version == 4
-    if cdna_bf16 or fp8_dots:
+    fp8_pv_dots = fp8_qk_dots and cdna_version == 4
+    if cdna_bf16 or fp8_qk_dots:
         # tl.dot with fewer than 16 rows is slow on CDNA3/4; pad the head group.
         block_m = max(block_m, 16)
     small_profile_limit = 8 if block_m <= 8 else 4
 
-    if fp8_dots and base_programs < 32:
+    if fp8_qk_dots and base_programs < 32:
         block_n, partial_warps = 32, 4
         target_splits = 64 if base_programs <= small_profile_limit else 32
-    elif fp8_dots and cdna_version == 3:
+    elif fp8_qk_dots and cdna_version == 3:
         # 64-wide tiles and one warp, with enough splits for about 1024 programs.
         block_n, partial_warps = 64, 1
         target_splits = min(16, triton.next_power_of_2(-(-1024 // base_programs)))
-    elif fp8_dots and base_programs <= 128:
+    elif fp8_qk_dots and base_programs <= 128:
         block_n, partial_warps = 32, 2
         target_splits = triton.next_power_of_2(-(-1024 // base_programs))
-    elif fp8_dots:
+    elif fp8_qk_dots:
         block_n, partial_warps = 64, 1
         target_splits = min(4, triton.next_power_of_2(-(-2048 // base_programs)))
     elif cdna_bf16 and base_programs >= 32:
@@ -1223,10 +1224,10 @@ def qsa_sparse_paged_attention(
         BLOCK_M=block_m,
         BLOCK_N=block_n,
         IS_FP8=is_fp8,
-        FP8_DOTS=fp8_dots,
-        FP8_PV=fp8_pv,
-        FP8_MAX=torch.finfo(k_cache.dtype).max if fp8_dots else 1.0,
-        P_SCALE=128.0 if fp8_pv else 1.0,
+        FP8_QK_DOTS=fp8_qk_dots,
+        FP8_PV_DOTS=fp8_pv_dots,
+        # P <= 1: the largest power of two below both e4m3 maxima (240, 448).
+        P_SCALE=128.0 if fp8_pv_dots else 1.0,
         num_warps=partial_warps,
         num_stages=partial_stages,
     )

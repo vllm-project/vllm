@@ -728,6 +728,10 @@ def test_qsa_sparse_paged_attention_matches_reference(
     )
 
     torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
+    # The elementwise bound misses a dropped hi/lo half of the FP8 dots
+    # (rel L2 about 2e-2); the kernel stays under 2.5e-3 here.
+    diff = (actual.float() - expected.float()).norm() / expected.float().norm()
+    assert diff < 5e-3, f"rel L2 {diff:.2e}"
 
 
 @requires_qsa_kernels
