@@ -38,6 +38,14 @@ GROUPINGS = [
     [MAMBA2_IN_PROJ_SLICES],
 ]
 
+
+def project(mixer, x):
+    """The mixer's in_proj output in row order (z, x, B, C, dt)."""
+    gate, ssm_in = mixer._project_in(x)
+    rest = sum(SIZES[name] for name in MAMBA2_IN_PROJ_SLICES[1:])
+    return torch.cat([gate, ssm_in[..., -rest:]], dim=-1)
+
+
 pytestmark = pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA only")
 
 
@@ -176,7 +184,24 @@ def test_per_slice_tensors_load_into_groups(bf16_cuda, groups):
     mapper = WeightsMapper(orig_to_new_stacked=mamba2_in_proj_stacked_mapping(groups))
     AutoWeightsLoader(model).load_weights(weights, mapper=mapper)
     x = torch.randn(3, HIDDEN)
-    torch.testing.assert_close(model.layer.mixer._project_in(x), fused._project_in(x))
+    torch.testing.assert_close(project(model.layer.mixer, x), project(fused, x))
+
+
+def test_split_z_skips_the_concatenation(bf16_cuda):
+    """With z in its own group, the conv + SSM input is the x_B_C_dt GEMM output
+    itself and the gate is z's, so nothing is concatenated or copied."""
+    groups = [("z",), ("x", "B", "C", "dt")]
+    mixer = make_mixer(FormatConfig(groups))
+    outputs: dict[str, torch.Tensor] = {}
+    for group in groups:
+        name = mamba2_in_proj_group_name(group)
+        getattr(mixer, name).register_forward_hook(
+            lambda module, args, out, name=name: outputs.__setitem__(name, out[0])
+        )
+    gate, ssm_in = mixer._project_in(torch.randn(3, HIDDEN))
+    assert gate.data_ptr() == outputs["z_proj"].data_ptr()
+    assert ssm_in.data_ptr() == outputs["x_B_C_dt_proj"].data_ptr()
+    assert ssm_in.shape[-1] == mixer.tped_conv_size + mixer.tped_dt_size
 
 
 @pytest.mark.parametrize(
