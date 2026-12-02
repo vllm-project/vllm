@@ -701,13 +701,8 @@ class TestPromotionLatency:
         """P2P load results omit transfer_time; the manager records promotion
         latency from job creation to completion."""
         p2p_tier = _make_manager(manager_lock)
-        primary_kv_view = memoryview(np.zeros((5, 16), dtype=np.uint8))
-
-        primary_tier = SimpleNamespace(
-            _num_chunks=5,
-            get_kv_memoryview=lambda: primary_kv_view,
-            complete_write=lambda *args: None,
-            get_stats=lambda: None,
+        primary_tier = CPUPrimaryTierOffloadingManager(
+            num_chunks=5, mmap_region=_mock_mmap_region(5)
         )
         tiering_manager = TieringOffloadingManager(
             lock=manager_lock,
@@ -717,8 +712,7 @@ class TestPromotionLatency:
         )
 
         def primary_alloc_fn(keys, ctx):
-            tiering_manager._metrics.on_promotion_allocated(0, 1)
-            return (list(keys), np.array([0]))
+            return tiering_manager._promotion_allocation(0, keys, ctx)
 
         ctx = _req_context(_remote_prefiller_kv_params())
         tiering_manager.on_new_request(ctx)

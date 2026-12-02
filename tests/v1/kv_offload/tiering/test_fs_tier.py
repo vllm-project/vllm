@@ -57,13 +57,10 @@ from vllm.v1.kv_offload.tiering.fs.manager import (
     FileSystemTierManager,
 )
 from vllm.v1.kv_offload.tiering.fs.thread_pool import DualQueueThreadPool
-<<<<<<< HEAD
-from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
-=======
 from vllm.v1.kv_offload.tiering.manager import (
     TieringTransferJob,
 )
->>>>>>> 2de26b23aa (lazy cpu allocation)
+from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -1406,7 +1403,7 @@ def test_canonical_fs_upgrade_isolates_legacy_files(
                 tiers.append(
                     FileSystemTierManager(
                         offloading_spec=spec,
-                        primary_kv_view=memoryview(tensor.numpy()),
+                        parent_ctx=_parent_ctx(memoryview(tensor.numpy())),
                         tier_type="fs",
                         root_dir=str(tmp_path),
                     )
@@ -1438,6 +1435,7 @@ def test_canonical_fs_upgrade_isolates_legacy_files(
     finally:
         for tier in tiers:
             tier.shutdown()
+
 
 class TestFSPromotion:
     """Test deferred promotion. FS tier defers allocation by default."""

@@ -2812,7 +2812,7 @@ def test_cascade_store_feeds_backpressure_only_written_bytes(
     assert detector._completions == 2
 
 
-def test_tiering_forwards_hints_and_schedule_end_to_primary(monkeypatch):
+def test_tiering_forwards_hints_and_schedule_end_to_primary(monkeypatch, manager_lock):
     from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
     from vllm.v1.kv_offload.cpu import retention as retention_module
     from vllm.v1.kv_offload.cpu.policies.factory import CachePolicyFactory
@@ -2835,11 +2835,11 @@ def test_tiering_forwards_hints_and_schedule_end_to_primary(monkeypatch):
     )
     secondary = ExampleSecondaryTierManager(
         offloading_spec=_MOCK_OFFLOADING_SPEC,
-        primary_kv_view=primary.get_kv_memoryview(),
+        parent_ctx=_parent_ctx(primary.get_kv_memoryview(), manager_lock),
         tier_type="example",
     )
     manager = TieringOffloadingManager(
-        primary_tier=primary, secondary_tiers=[secondary]
+        lock=manager_lock, primary_tier=primary, secondary_tiers=[secondary]
     )
     k1, k2, k3, k4 = to_keys([1, 2, 3, 4])
     trigger = StoreTrigger.ON_COMPUTE
@@ -2886,7 +2886,7 @@ def test_tiering_forwards_hints_and_schedule_end_to_primary(monkeypatch):
     secondary.shutdown()
 
 
-def test_tiering_promotion_restores_lease(monkeypatch):
+def test_tiering_promotion_restores_lease(monkeypatch, manager_lock):
     from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
     from vllm.v1.kv_offload.cpu import retention as retention_module
 
@@ -2900,11 +2900,11 @@ def test_tiering_promotion_restores_lease(monkeypatch):
         )
         sec = MetricsSecondaryTierManager(
             offloading_spec=_MOCK_OFFLOADING_SPEC,
-            primary_kv_view=primary.get_kv_memoryview(),
+            parent_ctx=_parent_ctx(primary.get_kv_memoryview(), manager_lock),
             tier_type="test_metrics",
         )
         return TieringOffloadingManager(
-            primary_tier=primary, secondary_tiers=[sec]
+            lock=manager_lock, primary_tier=primary, secondary_tiers=[sec]
         ), sec
 
     def env(msg: str, actions):
@@ -2955,9 +2955,9 @@ def test_tiering_promotion_restores_lease(monkeypatch):
     mgr.on_new_request(promo)
     assert mgr.lookup(k1, promo) is LookupResult.HIT_PENDING
     mgr.on_schedule_end(step)
-    sec.finished_jobs.append(
-        JobResult(job_id=sec.submitted_loads.pop().job_id, success=True)
-    )
+    job = sec.submitted_loads.pop()
+    assert job.materialize()
+    sec.finished_jobs.append(JobResult(job_id=job.job_id, success=True))
     mgr.on_schedule_end(step)
     mgr.on_request_finished(promo)
 
@@ -2976,6 +2976,7 @@ def test_tiering_promotion_restores_lease(monkeypatch):
     # k1 is now older than k4, but the promotion restored its lease.
     out = mgr.prepare_store(to_keys([5]), evict_ctx, trigger=trigger)
     assert out is not None and out.evicted_keys == to_keys([4])
+
 
 # ---------------------------------------------------------------------------
 # FS-tier integration tests

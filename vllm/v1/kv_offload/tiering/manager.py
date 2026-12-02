@@ -222,7 +222,6 @@ class TieringTransferJob(TransferJob):
         if self._keys_chunks is None:
             raise ValueError("TransferJob not materialized; call materialize() first")
         return self._keys_chunks[1]
->>>>>>> 2de26b23aa (lazy cpu allocation)
 
 
 class JobMetadata(NamedTuple):
@@ -1080,7 +1079,6 @@ class TieringOffloadingManager(OffloadingManager):
 
         # Record load_sources
         state.plan_sources[key] = self.secondary_tiers[tier_idx].cache_hit_source
-
 
         # Defer submit_load to on_schedule_end(). Group by (tier, request) so
         # each request's chunks are submitted as one batched job per tier.
