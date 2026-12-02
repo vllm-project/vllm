@@ -823,6 +823,24 @@ class BaseRenderer(ABC, Generic[_T]):
     ) -> tuple[list["ConversationMessage"], DictPrompt]:
         return self.render_messages(messages, params)
 
+    def _render_messages_with_budget(
+        self,
+        messages: list["ChatCompletionMessageParam"],
+        params: ChatParams,
+        prompt_embeds_budget: TensorDecodeBudget,
+        tok_params: TokenizeParams,
+    ) -> tuple[list["ConversationMessage"], DictPrompt]:
+        return self.render_messages(messages, params)
+
+    async def _render_messages_async_with_budget(
+        self,
+        messages: list["ChatCompletionMessageParam"],
+        params: ChatParams,
+        prompt_embeds_budget: TensorDecodeBudget,
+        tok_params: TokenizeParams,
+    ) -> tuple[list["ConversationMessage"], DictPrompt]:
+        return await self.render_messages_async(messages, params)
+
     # Step 2: Tokenize prompts if necessary
     def _can_produce_offsets(self) -> bool:
         """Whether this renderer's tokenizer can emit char-level offsets.
@@ -1728,8 +1746,11 @@ class BaseRenderer(ABC, Generic[_T]):
         prompt_extras = dict(prompt_extras or {})
         chat_params = self._prepare_chat_params(chat_params, prompt_extras)
 
+        prompt_embeds_budget = TensorDecodeBudget()
         rendered = [
-            self.render_messages(conversation, chat_params)
+            self._render_messages_with_budget(
+                conversation, chat_params, prompt_embeds_budget, tok_params
+            )
             for conversation in conversations
         ]
 
@@ -1770,8 +1791,11 @@ class BaseRenderer(ABC, Generic[_T]):
         prompt_extras = dict(prompt_extras or {})
         chat_params = self._prepare_chat_params(chat_params, prompt_extras)
 
+        prompt_embeds_budget = TensorDecodeBudget()
         rendered = [
-            self.render_messages_async(conversation, chat_params)
+            self._render_messages_async_with_budget(
+                conversation, chat_params, prompt_embeds_budget, tok_params
+            )
             for conversation in conversations
         ]
 

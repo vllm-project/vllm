@@ -22,6 +22,7 @@ from vllm.config import ModelConfig
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs import MultiModalDataDict, MultiModalUUIDDict
 from vllm.logger import init_logger
+from vllm.utils.sparse_utils import TensorDecodeBudget
 
 from .content_parser import (
     MODALITY_PLACEHOLDERS_MAP,
@@ -787,6 +788,7 @@ def parse_chat_messages(
     media_io_kwargs: dict[str, dict[str, Any]] | None = None,
     mm_processor_kwargs: dict[str, Any] | None = None,
     normalize_for_jinja: bool = True,
+    prompt_embeds_budget: TensorDecodeBudget | None = None,
 ) -> tuple[
     list[ConversationMessage],
     MultiModalDataDict | None,
@@ -796,6 +798,7 @@ def parse_chat_messages(
     mm_tracker = MultiModalItemTracker(
         model_config,
         media_io_kwargs=media_io_kwargs,
+        prompt_embeds_budget=prompt_embeds_budget,
     )
 
     for msg in messages:
@@ -828,6 +831,7 @@ async def parse_chat_messages_async(
     media_io_kwargs: dict[str, dict[str, Any]] | None = None,
     mm_processor_kwargs: dict[str, Any] | None = None,
     normalize_for_jinja: bool = True,
+    prompt_embeds_budget: TensorDecodeBudget | None = None,
 ) -> tuple[
     list[ConversationMessage],
     MultiModalDataDict | None,
@@ -837,6 +841,7 @@ async def parse_chat_messages_async(
     mm_tracker = AsyncMultiModalItemTracker(
         model_config,
         media_io_kwargs=media_io_kwargs,
+        prompt_embeds_budget=prompt_embeds_budget,
     )
 
     for msg in messages:
