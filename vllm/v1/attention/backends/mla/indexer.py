@@ -1496,6 +1496,19 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
 
         prefill_metadata = None
         if num_prefills > 0:
+            if (
+                current_platform.is_rocm()
+                and self.dcp_world_size == 8
+                and self.compress_ratio == 1
+                and self.vllm_config.attention_config.sparse_mla_shard_q
+            ):
+                from vllm.v1.attention.ops.dcp_shardq.context import (
+                    validate_rocm_gather_metadata,
+                )
+
+                validate_rocm_gather_metadata(
+                    common_attn_metadata, self.kv_cache_spec.block_size, self.device
+                )
             compressed_seq_lens = (
                 seq_lens // self.compress_ratio if self.compress_ratio > 1 else seq_lens
             )

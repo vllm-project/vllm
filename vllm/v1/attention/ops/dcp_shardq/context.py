@@ -278,6 +278,63 @@ def reserve_workspace(
     _workspace(layout, capacity_pages(max_tokens, max_reqs), device)
 
 
+def validate_rocm_gather_caches(attn_groups, layers, device) -> None:
+    """Check each layer's bound pool once, including reinitialization/rebinding."""
+    for group in attn_groups:
+        planner = getattr(group.get_metadata_builder(), "dcp_shardq", None)
+        if planner is None:
+            continue
+        layout = planner.layout
+        for name in group.layer_names:
+            layer = layers[name]
+            for cache, row_bytes, index in (
+                (layer.kv_cache, layout.mla_row_bytes, False),
+                (
+                    layer.indexer.k_cache.kv_cache,
+                    layout.index_row_bytes + layout.index_scale_bytes,
+                    True,
+                ),
+            ):
+                shape, stride = cache.shape, cache.stride()
+                if (
+                    cache.device != device
+                    or len(shape) != 3
+                    or stride[2] != 1
+                    or stride[1] != shape[2]
+                    or stride[0] < shape[1] * shape[2]
+                    or shape[2] * cache.element_size() != row_bytes
+                    or shape[1] <= 0
+                    or shape[1] % PAGE_TOKENS
+                    or (index and shape[1] != PAGE_TOKENS)
+                ):
+                    raise ValueError(f"Invalid ROCm ShardQ cache layout: {name}")
+
+
+def validate_rocm_gather_metadata(common, block_size: int, device) -> None:
+    """Validate a group's batch metadata, before it is shared by its layers."""
+    table = common.block_table_tensor
+    n = common.num_reqs
+    if (
+        table.device != device
+        or table.dtype != torch.int32
+        or table.ndim != 2
+        or table.stride(1) != 1
+        or table.shape[0] < n
+        or table.shape[1] * block_size * 8 < common.max_seq_len
+    ):
+        raise ValueError("Invalid ROCm ShardQ source block table or capacity")
+    for vector in (common.seq_lens, common.query_start_loc):
+        if (
+            vector.device != device
+            or vector.dtype != torch.int32
+            or vector.ndim != 1
+            or not vector.is_contiguous()
+        ):
+            raise ValueError("ROCm ShardQ lengths/offsets must be contiguous int32")
+    if common.seq_lens.numel() < n or common.query_start_loc.numel() < n + 1:
+        raise ValueError("ROCm ShardQ metadata does not cover the batch")
+
+
 # The (group, step shape) keys warm_up_dcp_fallback ran.
 _WARMED_UP_DCP_FALLBACK: set[tuple[Any, ...]] = set()
 
@@ -494,6 +551,10 @@ class DcpShardQContext:
                 dst_index_offset=self.pages * self.layout.mla_page_bytes,
                 index_row_bytes=self.layout.index_row_bytes,
                 tiled_fp4=self.layout.tiled_fp4,
+                # Pools are checked after binding; builders validate each batch.
+                # The destination table/split are constructed below from bounded
+                # CPU lengths. Do not repeat these checks for every layer.
+                validate=False,
             )
             return index_view
         # Peers may still read the previous layer from their workspaces.

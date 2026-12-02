@@ -546,6 +546,14 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
                 common_attn_metadata, prefill is not None and prefill.use_dense_mha
             )
             if plan is not None:
+                if current_platform.is_rocm():
+                    from vllm.v1.attention.ops.dcp_shardq.context import (
+                        validate_rocm_gather_metadata,
+                    )
+
+                    validate_rocm_gather_metadata(
+                        common_attn_metadata, self.kv_cache_spec.block_size, self.device
+                    )
                 split, gathered_context = plan
                 num_dcp_decode_tokens = gathered_context.num_decode_tokens
                 rows_cpu, rows = indexer_rows(split, num_dcp_decode_tokens)

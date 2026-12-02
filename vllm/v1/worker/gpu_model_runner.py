@@ -6958,6 +6958,14 @@ class GPUModelRunner(
             kv_cache_groups=kv_cache_config.kv_cache_groups,
             layer_kv_caches=map_kv_caches_to_kernel_blocks(kv_caches, attn_groups),
         )
+        if current_platform.is_rocm():
+            from vllm.v1.attention.ops.dcp_shardq.context import (
+                validate_rocm_gather_caches,
+            )
+
+            validate_rocm_gather_caches(
+                attn_groups, self.compilation_config.static_forward_context, self.device
+            )
         return kv_caches
 
     def maybe_add_kv_sharing_layers_to_kv_cache_groups(
