@@ -2592,12 +2592,15 @@ class EngineCoreProc(EngineCore):
         aux_objects: dict[str, list[tuple[str, int, int]]] | None = None,
     ) -> None:
         outputs = [
-            EngineCoreOutput(req_id, [], finish_reason=finish_reason, error=error)
+            EngineCoreOutput(
+                req_id,
+                [],
+                finish_reason=finish_reason,
+                error=error,
+                aux_objects=None if aux_objects is None else aux_objects.get(req_id),
+            )
             for req_id in req_ids
         ]
-        if aux_objects is not None:
-            for output in outputs:
-                output.aux_objects = aux_objects.get(output.request_id)
         eco = EngineCoreOutputs(finished_requests=req_ids, outputs=outputs)
         self.output_queue.put_nowait((client_index, eco))
 
