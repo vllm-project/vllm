@@ -64,6 +64,11 @@ pub struct MmFeatureSpec {
     /// The hash for caching processor outputs (without LoRA prefix).
     #[serde(default)]
     pub mm_hash: Option<String>,
+
+    /// Whether `data` only supplies the layout, not inputs for the encoder, so
+    /// the embedding must come from an EC or KV transfer.
+    #[serde(default)]
+    pub is_metadata_only: bool,
 }
 
 /// Placeholder location information for multi-modal data.
