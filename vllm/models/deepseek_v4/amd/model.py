@@ -907,7 +907,8 @@ class DeepseekV4MoE(nn.Module):
         self, hidden_states: torch.Tensor, input_ids: torch.Tensor | None
     ) -> torch.Tensor:
         shared_experts = self.shared_experts
-        if shared_experts is None:
+        # With shared_in the routed call returns routed + shared.
+        if shared_experts is None or self.experts.shared_in is not None:
             return self._forward_mega_moe_routed(hidden_states, input_ids)
         events = self.shared_experts_events
         if (
