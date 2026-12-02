@@ -697,9 +697,17 @@ def _verify_mma(
     BLOCK_M: gl.constexpr,
     BLOCK_N: gl.constexpr,
     STAGES: gl.constexpr,
+    OBSERVE_O_DONE: gl.constexpr,
 ):
-    """Issue S = Q K^T for block i, then O += P V for block i - 1."""
+    """Issue S = Q K^T for block i, then O += P V for block i - 1.
+
+    `OBSERVE_O_DONE`: wait for P V i - 2 before issuing S i. Every o_done phase
+    is then observed, and a softmax that waits on o_done only to rescale
+    (after s_ready i) finds P V i - 2's arrive there.
+    """
     for i in range(num_iters + 1):
+        if OBSERVE_O_DONE and i > 1:
+            _bw.mbarrier.wait(o_done, i - 2 & 1)
         if i < num_iters:
             stage = i % STAGES
             _bw.mbarrier.wait(kv_ready.index(stage), i // STAGES & 1)
@@ -1408,6 +1416,7 @@ def _rel_verify_kernel(
                     BLOCK_M,
                     BLOCK_N,
                     STAGES,
+                    FA4_ORDER,
                 ),
             ),
         ],
