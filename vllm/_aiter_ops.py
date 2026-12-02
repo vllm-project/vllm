@@ -1122,9 +1122,17 @@ def _rocm_aiter_preshuffled_per_token_w8a8_gemm_impl(
     bias: torch.Tensor | None = None,
     output_dtype: torch.dtype = torch.float16,
 ) -> torch.Tensor:
-    from aiter import gemm_a8w8_bpreshuffle
+    from vllm.platforms.rocm import on_gfx1201
 
-    output = gemm_a8w8_bpreshuffle(A, B, As, Bs, None, output_dtype)
+    if on_gfx1201():
+        # B was preshuffled with shuffle_weight_gfx1201.
+        from aiter import gemm_a8w8_bpreshuffle_gfx1201
+
+        output = gemm_a8w8_bpreshuffle_gfx1201(A, B, As, Bs, output_dtype)
+    else:
+        from aiter import gemm_a8w8_bpreshuffle
+
+        output = gemm_a8w8_bpreshuffle(A, B, As, Bs, None, output_dtype)
     if bias is not None:
         output.add_(bias)
     return output
