@@ -10,6 +10,7 @@ default).
 from types import SimpleNamespace
 
 import pytest
+import torch
 
 from vllm.model_executor.models.qwen3_dspark import Qwen3DSparkDecoderLayer
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
@@ -153,3 +154,32 @@ def test_full_context_impl_has_no_window():
     impl = _impl(None, 0)
     assert impl.draft_window == 0
     assert impl.sliding_window == (-1, -1)
+
+
+def _metadata(num_decodes, num_prefills=0, num_extends=0):
+    return SimpleNamespace(
+        num_decodes=num_decodes,
+        num_prefills=num_prefills,
+        num_extends=num_extends,
+        block_table=torch.zeros((num_decodes + num_prefills + num_extends, 4)),
+        seq_lens=torch.ones(num_decodes + num_prefills + num_extends),
+    )
+
+
+@pytest.mark.parametrize(("prefills", "extends"), [(1, 0), (0, 1), (2, 3)])
+def test_windowed_draft_refuses_prefill_and_extend_rows(prefills, extends):
+    """The window gather rewrites only decode rows, and the cache manager frees
+    the middle of the draft's pages, so a prefill or extend row would read
+    freed blocks. The draft layers never receive them (a stress run with
+    chunked 32k prefills saw only decode rows), so say so loudly."""
+    impl = _impl(2048, DSPARK_DRAFT_SINK)
+    with pytest.raises(AssertionError, match="prefill/extend rows"):
+        impl.forward(
+            layer=None,
+            query=None,
+            key=None,
+            value=None,
+            kv_cache=None,
+            attn_metadata=_metadata(2, prefills, extends),
+            output=None,
+        )
