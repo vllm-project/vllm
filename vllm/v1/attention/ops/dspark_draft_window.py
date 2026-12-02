@@ -76,8 +76,8 @@ def resolve_draft_window(
     if not windowed_backend:
         if requested:
             logger.warning_once(
-                "dspark_draft_window=%d is ignored: only the "
-                "ROCM_AITER_FA_DSPARK draft backend windows the draft.",
+                "dspark_draft_window=%d is ignored: the draft's attention "
+                "backend does not gather a KV sink plus a recent window.",
                 requested,
             )
         return 0

@@ -697,10 +697,11 @@ class SpeculativeConfig:
     top-k base-logit candidates. Requires draft tensor parallel size 1."""
 
     dspark_draft_window: int | None = Field(default=None, ge=0)
-    """For Qwen3 DSpark drafting with the `ROCM_AITER_FA_DSPARK` backend, the
-    number of recent tokens the draft attends to. The draft also keeps one whole
-    KV page at the start of the sequence as a sink (784 tokens with an
-    UltraQuant target). When unset it is 2048 for an UltraQuant target and the
+    """For Qwen3 DSpark drafting on an attention backend that gathers a KV sink
+    plus a recent window, the number of recent tokens the draft attends to. The
+    draft also keeps one whole KV page at the start of the sequence as a sink
+    (784 tokens with an UltraQuant target). When unset it is 2048 for an
+    UltraQuant target, whose draft uses such a backend by default, and the
     draft is not windowed otherwise. 0 turns the window off: the draft attends
     to the full context, its KV cache grows linearly with the sequence, and
     beside an UltraQuant target that takes pool blocks from the target. Target
