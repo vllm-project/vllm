@@ -300,8 +300,8 @@ class OffloadingConnectorWorker:
         current_step = kv_connector_metadata.current_step
         jobs_to_flush = kv_connector_metadata.jobs_to_flush or set()
 
-        # Pop the flushed jobs out of store_jobs, so the submission loop below
-        # covers them and prepare_store_kv does not defer them to a later step.
+        # Pop the flushed jobs out of store_jobs: their copies come first, and
+        # prepare_store_kv must not defer them to a later step.
         flushed: list[tuple[int, GPULoadStoreSpec, LoadStoreSpec, int | None]] = []
         for job_id in jobs_to_flush:
             entry = kv_connector_metadata.store_jobs.pop(job_id, None)
@@ -318,7 +318,9 @@ class OffloadingConnectorWorker:
         self._unsubmitted_store_jobs = []
 
         if jobs_to_flush:
-            self.worker.wait(jobs_to_flush)
+            # The fence makes this step's forward wait for the copies, on the
+            # device: the host does not sleep here.
+            self.worker.fence_stream(jobs_to_flush)
 
     def start_kv_transfers(self, metadata: OffloadingConnectorMetadata):
         assert self.worker is not None

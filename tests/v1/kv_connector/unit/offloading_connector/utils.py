@@ -184,8 +184,10 @@ class MockOffloadingWorker(OffloadingWorker):
         self._failing_jobs: set[int] = set()
         self.completed_jobs: list[int] = []
         self.flushed_jobs: set[int] = set()
-        # Jobs whose copies were submitted with the host blocked.
+        # Jobs whose copies were submitted with the host blocked, and jobs
+        # that a device fence covered instead.
         self.waited_jobs: set[int] = set()
+        self.fenced_jobs: set[int] = set()
         # job_id -> the compute-stream position the copy had to follow.
         self.store_ready_events: dict[int, torch.Event | None] = {}
 
@@ -240,6 +242,10 @@ class MockOffloadingWorker(OffloadingWorker):
         self.flushed_jobs |= job_ids
         self.complete_jobs(job_ids)
 
+    def fence_stream(self, job_ids: set[int]) -> None:
+        self.fenced_jobs |= job_ids
+        self.flushed_jobs |= job_ids
+        self.complete_jobs(job_ids)
 
 
 class MockOffloadingSpec(OffloadingSpec):

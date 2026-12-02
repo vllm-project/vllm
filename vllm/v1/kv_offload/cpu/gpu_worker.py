@@ -770,6 +770,17 @@ class SingleDirectionOffloadingHandler:
                         job_id,
                     )
 
+    def fence_stream(self, job_ids: set[int]) -> None:
+        """Wait on this handler's stream for its newest job in job_ids.
+
+        Every transfer waits for the previous one on the same stream, so the
+        end event of the newest job implies the end of the rest.
+        """
+        for transfer in reversed(self._transfers):
+            if transfer.job_id in job_ids:
+                current_platform.current_stream().wait_event(transfer.end_event)
+                return
+
     def shutdown(self) -> None:
         """Drain this direction and release its transfer-side resources."""
         sync_error: Exception | None = None
@@ -1002,6 +1013,11 @@ class CPUOffloadingWorker(OffloadingWorker):
         self._store_handler.wait(job_ids)
         self._load_handler.wait(job_ids)
         self._expedited_load_handler.wait(job_ids)
+
+    def fence_stream(self, job_ids: set[int]) -> None:
+        self._store_handler.fence_stream(job_ids)
+        self._load_handler.fence_stream(job_ids)
+        self._expedited_load_handler.fence_stream(job_ids)
 
     def shutdown(self) -> None:
         # The region must outlive the setup thread that touches it.

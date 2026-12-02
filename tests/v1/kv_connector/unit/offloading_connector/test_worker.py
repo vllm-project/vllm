@@ -306,7 +306,8 @@ def test_handle_preemptions_non_writer_acks_flushed_store():
 
     assert worker.worker is not None
     worker.worker.submit_store.assert_not_called()
-    worker.worker.wait.assert_called_once_with({10})
+    worker.worker.fence_stream.assert_called_once_with({10})
+    worker.worker.wait.assert_not_called()
     assert metadata.store_jobs == {}
     meta = worker.build_connector_worker_meta()
     assert meta is not None
@@ -979,3 +980,64 @@ def test_blocking_mode_holds_a_store_that_is_not_a_flush():
 
     assert worker.worker is not None
     assert worker.worker.submit_store.call_args.kwargs["ready_event"] is worker._tail
+
+
+def _cpu_worker(worker):
+    from vllm.v1.kv_offload.cpu.gpu_worker import CPUOffloadingWorker
+
+    return CPUOffloadingWorker(
+        worker._kv_caches, blocks_per_chunk=1, num_cpu_chunks=NUM_BLOCKS
+    )
+
+
+def test_a_fence_covers_every_direction_handler():
+    """Store, regular load and expedited load leave the host unblocked."""
+    connector_worker, _ = _make_worker(_kv_cache_config(1))
+    worker = _cpu_worker(connector_worker)
+    handlers = (
+        worker._store_handler,
+        worker._load_handler,
+        worker._expedited_load_handler,
+    )
+    for handler in handlers:
+        handler.fence_stream = MagicMock()
+
+    worker.fence_stream({3})
+
+    for handler in handlers:
+        handler.fence_stream.assert_called_once_with({3})
+
+
+def test_a_flush_fences_on_the_device_and_not_the_host():
+    worker, _ = _make_worker(_kv_cache_config(1))
+    metadata = _store_metadata(25, record_step=5, step=5)
+    metadata.jobs_to_flush = {25}
+
+    worker.handle_preemptions(metadata)
+
+    assert worker.worker is not None
+    worker.worker.fence_stream.assert_called_once_with({25})
+    worker.worker.wait.assert_not_called()
+
+
+def test_a_flushed_load_job_gets_a_fence():
+    """A cache reset and a preempted sync load put load ids in jobs_to_flush."""
+    worker, _ = _make_worker(_kv_cache_config(1))
+
+    worker.handle_preemptions(_empty_metadata(jobs_to_flush={77}))
+
+    assert worker.worker is not None
+    worker.worker.fence_stream.assert_called_once_with({77})
+    worker.worker.wait.assert_not_called()
+
+
+def test_the_fence_covers_only_the_flush_jobs():
+    worker, _ = _make_worker(_kv_cache_config(1))
+    worker.prepare_store_kv(_store_metadata(50, record_step=0, step=1))
+    metadata = _store_metadata(51, record_step=2, step=2)
+    metadata.jobs_to_flush = {51}
+
+    worker.handle_preemptions(metadata)
+
+    assert worker.worker is not None
+    worker.worker.fence_stream.assert_called_once_with({51})

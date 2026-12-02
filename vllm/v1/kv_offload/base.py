@@ -795,6 +795,15 @@ class OffloadingWorker(ABC):
     @abstractmethod
     def wait(self, job_ids: set[int]) -> None: ...
 
+    def fence_stream(self, job_ids: set[int]) -> None:
+        """Make the current stream wait for these transfers to finish.
+
+        A backend with its own device stream inserts a wait on that stream, so
+        the host does not block. The default blocks the host until every job
+        finished.
+        """
+        self.wait(job_ids)
+
     def start_deferred_setup(self) -> None:
         """Start setup deferred by async_init.
 
