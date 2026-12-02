@@ -30,10 +30,7 @@ from vllm.distributed import (
     cleanup_dist_env_and_memory,
     stateless_destroy_torch_distributed_process_group,
 )
-from vllm.distributed.aux_output_connector.connector import (
-    finished_aux_objects,
-    flush_aux_output,
-)
+from vllm.distributed.aux_output_connector.connector import finished_aux_objects
 from vllm.distributed.ec_transfer.ec_connector.encoder_output_width import (
     measure_encoder_output_widths,
 )
@@ -1039,7 +1036,9 @@ class EngineCore:
                 self._reset_caches(reset_connector=reset_connector)
                 self._set_kv_cache_reclaimable(True)
             if self.vllm_config.aux_output_config.enabled:
-                flush_aux_output(self.scheduler, self.collective_rpc)
+                aux_connector = self.scheduler.aux_output_connector  # type: ignore
+                if (metadata := aux_connector.flush_metadata()) is not None:
+                    self.collective_rpc("flush_aux_output", args=(metadata,))
             if preparing:
                 self.release_kv_cache_memory()
                 self.collective_rpc("checkpoint_prepare")

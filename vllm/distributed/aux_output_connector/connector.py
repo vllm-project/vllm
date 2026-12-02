@@ -7,7 +7,7 @@ from __future__ import annotations
 import uuid
 from abc import ABC, abstractmethod
 from collections import OrderedDict
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from itertools import chain, islice
 from typing import TYPE_CHECKING, Any
@@ -37,14 +37,6 @@ if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
-
-
-def flush_aux_output(scheduler: object, collective_rpc: Callable[..., Any]) -> None:
-    """Queue the object writes due when the engine pauses; the pause does not
-    wait for them."""
-    connector = getattr(scheduler, "aux_output_connector", None)
-    if connector is not None and (metadata := connector.flush_metadata()) is not None:
-        collective_rpc("flush_aux_output", args=(metadata,))
 
 
 def finished_aux_objects(
