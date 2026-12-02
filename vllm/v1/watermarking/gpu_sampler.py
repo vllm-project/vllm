@@ -6,15 +6,17 @@ from typing import Literal
 import numpy as np
 import torch
 
-from vllm.logger import init_logger
 from vllm.sampling_params import SamplingParams
 from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
-from vllm.v1.watermarking.watermarker import RandomSampler, Watermarker
+from vllm.v1.watermarking.watermarker import (
+    RandomSampler,
+    Watermarker,
+    resolve_watermark_context_starts,
+    warn_greedy_not_watermarked,
+)
 from vllm.v1.worker.gpu.buffer_utils import UvaBackedTensor
 from vllm.v1.worker.gpu.sample.sampler import Sampler
 from vllm.v1.worker.gpu.sample.watermark import repeated_context_mask
-
-logger = init_logger(__name__)
 
 
 class GPUWatermarkSampler(Sampler):
@@ -35,24 +37,30 @@ class GPUWatermarkSampler(Sampler):
         )
         self.watermarking.np.fill(True)
         self.watermarking.copy_to_uva()
+        # -1 marks "unset": the context start is the request prompt length.
+        self.watermark_context_start = UvaBackedTensor(
+            self.sampling_states.max_num_reqs, dtype=torch.int32
+        )
+        self.watermark_context_start.np.fill(-1)
+        self.watermark_context_start.copy_to_uva()
 
     def add_request(self, req_idx: int, sampling_params: SamplingParams) -> None:
         super().add_request(req_idx, sampling_params)
         self.watermarking.np[req_idx] = sampling_params.watermarking
+        context_start = sampling_params._watermark_context_start
+        if context_start is not None:
+            self.watermark_context_start.np[req_idx] = context_start
         if (
             sampling_params.watermarking
             and sampling_params.temperature == 0
             and not self.watermarker.supports_greedy
         ):
-            logger.warning_once(
-                "Watermarking is enabled, but greedy decoding "
-                "(temperature=0) is not supported by this watermarker. "
-                "This request will use ordinary greedy sampling."
-            )
+            warn_greedy_not_watermarked()
 
     def apply_staged_writes(self) -> None:
         super().apply_staged_writes()
         self.watermarking.copy_to_uva()
+        self.watermark_context_start.copy_to_uva()
 
     def sample(
         self,
@@ -66,7 +74,7 @@ class GPUWatermarkSampler(Sampler):
         seq_lens_upper_bound_np: np.ndarray,
         return_logprobs: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Apply SBW bias on raw logits before sampling-param processing.
+        """Bias raw logits before sampling-param processing.
 
         Bias-based watermarkers (supports_greedy=True) must see raw logits so
         that the green-list bias is applied before top-k/top-p filtering: a
@@ -80,22 +88,8 @@ class GPUWatermarkSampler(Sampler):
             watermarking = self.watermarking.np[idx_mapping_np]
             if np.any(watermarking):
                 contexts = self._get_contexts(expanded_idx_mapping)
-                # Per-row delta: 0.0 for non-watermarked rows so they are
-                # unaffected; self.watermarker.delta for watermarked rows.
-                enabled_gpu = self.watermarking.gpu[expanded_idx_mapping]
-                delta_vec = torch.where(
-                    enabled_gpu,
-                    torch.full(
-                        (1,),
-                        self.watermarker.delta,  # type: ignore[attr-defined]
-                        dtype=logits.dtype,
-                        device=logits.device,
-                    ),
-                    torch.zeros(1, dtype=logits.dtype, device=logits.device),
-                )
-                logits = self.watermarker.bias(  # type: ignore[attr-defined]
-                    logits, contexts, delta_vec
-                )
+                enabled = self.watermarking.gpu[expanded_idx_mapping]
+                logits = self.watermarker.bias(logits, contexts, enabled)
         return super().sample(
             logits,
             expanded_idx_mapping,
@@ -129,7 +123,6 @@ class GPUWatermarkSampler(Sampler):
                 pos,
                 top_k,
                 top_p,
-                has_topp_only_rows,
                 use_fused_sampler,
             )
 
@@ -195,10 +188,14 @@ class GPUWatermarkSampler(Sampler):
         contexts: torch.Tensor,
         expanded_local_pos: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        boundary_lens = resolve_watermark_context_starts(
+            self.watermark_context_start.gpu.to(torch.int64),
+            self.req_states.prompt_len.gpu.to(torch.int64),
+        )
         repeated = repeated_context_mask(
             self.req_states.all_token_ids.gpu,
             expanded_idx_mapping,
-            self.req_states.prompt_len.gpu,
+            boundary_lens,
             self.req_states.total_len.gpu,
             contexts,
             self.deduplicate_contexts_max_history,
@@ -232,6 +229,10 @@ class GPUWatermarkSampler(Sampler):
         safe_req_indices = req_indices.clamp_min(0)
         total_lens = self.req_states.total_len.gpu[safe_req_indices].to(torch.int64)
         prompt_lens = self.req_states.prompt_len.gpu[safe_req_indices].to(torch.int64)
+        context_starts = self.watermark_context_start.gpu[safe_req_indices].to(
+            torch.int64
+        )
+        context_starts = resolve_watermark_context_starts(context_starts, prompt_lens)
         if expanded_local_pos is None:
             expanded_local_pos = torch.zeros_like(req_indices)
         else:
@@ -246,7 +247,7 @@ class GPUWatermarkSampler(Sampler):
         valid_committed = (
             valid_reqs.unsqueeze(-1)
             & committed
-            & (positions >= prompt_lens.unsqueeze(-1))
+            & (positions >= context_starts.unsqueeze(-1))
         )
         committed_contexts = self.req_states.all_token_ids.gpu[
             safe_req_indices.unsqueeze(-1),
