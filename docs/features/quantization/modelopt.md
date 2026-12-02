@@ -62,12 +62,6 @@ module prefix and decoder layer indices before constructing quantized layers.
     use `--linear-backend flashinfer_trtllm` to select FlashInfer's TensorRT-LLM
     GEMM backend.
 
-For Nemotron Shortcut's CuTe-DSL MXFP8 experts on SM100 and SM103, enable
-ordered expert sums with
-`--additional-config '{"nemotron_mxfp8_ordered_finalize":true}'` (off by default).
-This option can reduce throughput and orders only the expert sum; it does not
-make attention, routing, or collectives deterministic.
-
 For Muse Spark NVFP4 on NVIDIA, the prepared-input FlashInfer TRT-LLM path
 skips CUDA-graph padding rows when routing runs outside the expert kernel.
 The router writes expert IDs of `-1` and zero weights in its existing fused
