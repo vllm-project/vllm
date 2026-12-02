@@ -750,7 +750,12 @@ class MambaMixer2(MambaBase, PluggableLayer):
             if quant_config is not None and quant_config.get_linear_format(
                 f"{prefix}.{name}"
             ) != quant_config.get_linear_format(f"{prefix}.{group[0]}_proj"):
-                quant_config.packed_modules_mapping[name] = [f"{s}_proj" for s in group]
+                # Copy before adding the group: the mapping can be the model
+                # class's own dict, which configure_quant_config passes by reference.
+                quant_config.packed_modules_mapping = {
+                    **quant_config.packed_modules_mapping,
+                    name: [f"{s}_proj" for s in group],
+                }
             layer = MergedColumnParallelLinear(
                 input_size=input_size,
                 output_sizes=output_sizes,
