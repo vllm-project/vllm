@@ -10,6 +10,8 @@ from unittest.mock import patch
 import pytest
 import torch
 import torch.nn.functional as F
+from compressed_tensors.compressors.pack_quantized.helpers import pack_to_int32
+from compressed_tensors.quantization import QuantizationArgs
 
 from vllm.config.lora import LoRAConfig
 from vllm.lora.layers import (
@@ -50,6 +52,9 @@ from vllm.model_executor.layers.linear import (
     RowParallelLinear,
 )
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
+from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_embedding import (  # noqa: E501
+    CompressedTensorsEmbeddingWNA16Int,
+)
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -479,49 +484,6 @@ def check_punica_wrapper(punica_wrapper) -> bool:
         return False
 
 
-@pytest.mark.parametrize("num_bits", [None, 2, 4, 8])
-def test_embedding_lora_loads_with_packed_weights(
-    default_vllm_config, dist_init, num_bits
-):
-    """Embedding adapters must not require a dense base weight tensor."""
-    from compressed_tensors.quantization import QuantizationArgs
-
-    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_embedding import (  # noqa: E501
-        CompressedTensorsEmbeddingWNA16Int,
-    )
-
-    quant_method = (
-        CompressedTensorsEmbeddingWNA16Int(
-            QuantizationArgs(
-                num_bits=num_bits,
-                type="int",
-                symmetric=True,
-                strategy="group",
-                group_size=16,
-            )
-        )
-        if num_bits is not None
-        else None
-    )
-    with torch.device("cpu"):
-        base = VocabParallelEmbedding(
-            64, 32, params_dtype=torch.float16, quant_method=quant_method
-        )
-        config = LoRAConfig(max_lora_rank=8, lora_dtype=torch.bfloat16)
-        layer = from_layer(base, 1, config, [])
-        assert isinstance(layer, VocabParallelEmbeddingWithLoRA)
-        assert layer.lora_a_stacked.shape == (1, 64, 8)
-        assert layer.lora_b_stacked.shape == (1, 1, 32, 8)
-        for buffer in (layer.lora_a_stacked, layer.lora_b_stacked):
-            assert buffer.device == next(base.parameters()).device
-            assert buffer.dtype == torch.bfloat16
-        lora_a = torch.arange(8 * 64, dtype=torch.bfloat16).reshape(8, 64)
-        lora_b = torch.arange(32 * 8, dtype=torch.bfloat16).reshape(32, 8)
-        layer.set_lora(0, lora_a, lora_b)
-        torch.testing.assert_close(layer.lora_a_stacked[0], lora_a.T, rtol=0, atol=0)
-        torch.testing.assert_close(layer.lora_b_stacked[0, 0], lora_b, rtol=0, atol=0)
-
-
 class _ScaledVocabParallelEmbedding(VocabParallelEmbedding):
     """Scales its lookup, like a Transformers `*ScaledWordEmbedding`."""
 
@@ -536,11 +498,29 @@ class _ScaledVocabParallelEmbedding(VocabParallelEmbedding):
 @torch.inference_mode()
 @pytest.mark.parametrize("num_loras", [1, 2, 4])
 @pytest.mark.parametrize("device", DEVICES)
-@pytest.mark.parametrize("vocab_size", [512, 32000, 64000, 128000])
 @pytest.mark.parametrize("stage", STAGES)
-@pytest.mark.parametrize("embed_scale", [None, 16.0])
+@pytest.mark.parametrize(
+    "vocab_size, embed_scale, packed",
+    [
+        (vocab_size, embed_scale, False)
+        for vocab_size in (512, 32000, 64000, 128000)
+        for embed_scale in (None, 16.0)
+    ]
+    + (
+        [pytest.param(512, None, True, id="packed_int4")]
+        if current_platform.is_cuda_alike() or current_platform.is_xpu()
+        else []
+    ),
+)
 def test_embeddings(
-    default_vllm_config, dist_init, num_loras, device, vocab_size, stage, embed_scale
+    default_vllm_config,
+    dist_init,
+    num_loras,
+    device,
+    vocab_size,
+    stage,
+    embed_scale,
+    packed,
 ) -> None:
     # For multi-GPU testing of Triton kernel, we must explicitly set the CUDA
     # device, see: https://github.com/triton-lang/triton/issues/2925
@@ -557,18 +537,40 @@ def test_embeddings(
     assert check_punica_wrapper(punica_wrapper)
 
     def create_random_embedding_layer():
-        if embed_scale is None:
+        if packed:
+            quant_method = CompressedTensorsEmbeddingWNA16Int(
+                QuantizationArgs(
+                    num_bits=4, type="int", symmetric=True, strategy="channel"
+                )
+            )
+            embedding = VocabParallelEmbedding(
+                vocab_size, 256, quant_method=quant_method
+            )
+            codes = torch.randint(-8, 8, (vocab_size, 256), dtype=torch.int8)
+            scales = torch.rand_like(embedding.weight_scale)
+            for name, value in (
+                ("weight_packed", pack_to_int32(codes, 4)),
+                ("weight_scale", scales),
+                ("weight_shape", torch.tensor(codes.shape)),
+            ):
+                embedding.weight_loader(getattr(embedding, name), value)
+            reference = torch.nn.Embedding.from_pretrained(
+                (codes.float() * scales.float()).to(scales.dtype)
+            )
+        elif embed_scale is None:
             embedding = VocabParallelEmbedding(vocab_size, 256)
         else:
             embedding = _ScaledVocabParallelEmbedding(
                 vocab_size, 256, embed_scale=embed_scale
             )
-        embedding.weight.data = torch.rand_like(embedding.weight.data)
-        embedding.weight.data[vocab_size:, :] = 0
+        if not packed:
+            embedding.weight.data = torch.rand_like(embedding.weight.data)
+            embedding.weight.data[vocab_size:, :] = 0
+            reference = embedding
         lora_embedding = VocabParallelEmbeddingWithLoRA(embedding)
         lora_embedding.create_lora_weights(max_loras, lora_config)
 
-        return embedding, lora_embedding
+        return reference, lora_embedding
 
     for i in range(NUM_RANDOM_SEEDS):
         set_random_seed(i)
