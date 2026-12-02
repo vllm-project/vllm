@@ -284,12 +284,12 @@ class AiterHipbMMPerTokenFp8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
         # shuffle_weight needs K % 32 == 0; CDNA3 hipb_mm is wrong at
         # K % 64 == 32 (ROCm/aiter#8523).
         k_align = 64 if get_cdna_version() == 3 else 32
-        if not (N >= 16 and N % 16 == 0 and K % k_align == 0):
+        if not (N % 16 == 0 and K % k_align == 0):
             return (
                 False,
                 (
-                    "requires N >= 16, N divisible by 16 and K divisible by "
-                    f"{k_align}, received N={N} and K={K}."
+                    f"requires N divisible by 16 and K divisible by {k_align}, "
+                    f"received N={N} and K={K}."
                 ),
             )
 

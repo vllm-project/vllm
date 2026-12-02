@@ -201,7 +201,9 @@ def test_hipb_mm_kernel_can_implement_rejects_unsupported_configs(
 
 
 @pytest.mark.parametrize(("cdna_version", "k_align"), [(3, 64), (4, 32)])
-@pytest.mark.parametrize("weight_shape", [(8, 4096), (512, 4112), (512, 4128)])
+@pytest.mark.parametrize(
+    "weight_shape", [(512, 4096), (8, 4096), (512, 4112), (512, 4128)]
+)
 def test_hipb_mm_kernel_can_implement_k_alignment(
     enable_hipb_mm_kernel,
     monkeypatch: pytest.MonkeyPatch,
@@ -217,12 +219,12 @@ def test_hipb_mm_kernel_can_implement_k_alignment(
         _make_config(weight_shape=weight_shape)
     )
 
-    expected = N >= 16 and K % k_align == 0
+    expected = N % 16 == 0 and K % k_align == 0
     assert can_implement == expected
     if not expected:
         assert reason == (
-            "requires N >= 16, N divisible by 16 and K divisible by "
-            f"{k_align}, received N={N} and K={K}."
+            f"requires N divisible by 16 and K divisible by {k_align}, "
+            f"received N={N} and K={K}."
         )
 
 
