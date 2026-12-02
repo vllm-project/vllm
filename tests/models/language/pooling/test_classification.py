@@ -58,21 +58,19 @@ def test_gliner2_decide_classifies_requested_labels(vllm_runner):
         "fastino/GLiNER2.5-Decide", max_model_len=128, dtype="float32"
     ) as runner:
         tokenizer = runner.llm.get_tokenizer()
-        schema = ["(", "[P]", "route: Which action?", "("]
-        schema += ["[L]", "cancel", "[L]", "refund", ")", ")", "[SEP_TEXT]"]
-        pieces = schema + ["please", "cancel", "the", "order", "."]
-        encoded = tokenizer(pieces, add_special_tokens=False)["input_ids"]
-        ids = [token for piece in encoded for token in piece]
+        ids = tokenizer.encode(
+            "( [P] route: Which action? ( [L] cancel [L] refund ) ) "
+            "[SEP_TEXT] please cancel the order .",
+            add_special_tokens=False,
+        )
         label_id = tokenizer.convert_tokens_to_ids("[L]")
-        labels = [i for i, token in enumerate(ids) if token == label_id]
+        labels = [i for i, t in enumerate(ids) if t == label_id]
         assert len(labels) == 2
         outputs = runner.llm.classify(
             [{"prompt_token_ids": ids}] * 2,
             pooling_params=[
                 PoolingParams(
-                    task="classify",
-                    use_activation=False,
-                    extra_kwargs={"label_positions": rows},
+                    use_activation=False, extra_kwargs={"label_positions": rows}
                 )
                 for rows in (labels, labels[1:])
             ],

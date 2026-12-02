@@ -12,17 +12,14 @@ def test_gliner2_decide_serves_both_endpoints_with_default_flags():
     choices = ("cancel", "refund")
     decision = dict(question, name="intent", choices=[{"value": x} for x in choices])
     systemone = dict(question, criteria=dict.fromkeys(choices))
+    cases = (
+        ("decisions", {"input": text, "questions": [decision]}, 0),
+        ("systemone", {"state": text, "questions": {"intent": systemone}}, "intent"),
+    )
     with RemoteOpenAIServer(
         model, [], env_dict={"VLLM_GPU_SYNC_CHECK": "error"}
     ) as server:
-        for endpoint, body, key in (
-            ("decisions", {"input": text, "questions": [decision]}, 0),
-            (
-                "systemone",
-                {"state": text, "questions": {"intent": systemone}},
-                "intent",
-            ),
-        ):
+        for endpoint, body, key in cases:
             response = requests.post(
                 server.url_for(f"v1/{endpoint}"),
                 json={"model": model, **body},
