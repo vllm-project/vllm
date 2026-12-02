@@ -305,26 +305,20 @@ Manual external Elastic EP launch arguments remain supported without this flag.
 
 ### Local Rank Ranges
 
-One client can bootstrap several local engines together. Set
-`--data-parallel-size-local` to its local count. For uniform fixed-width
-allocations, use `--elastic-ep-allocation-index` instead of an explicit first
-rank: `first_rank = allocation_index × local_count`. The index is zero-based;
-with four local engines, indices 0, 1 and 2 start at ranks 0, 4 and 8.
+One client can bootstrap several local engines together. Use the same
+`--data-parallel-size-local` on every client; it defaults to one. Set
+`--data-parallel-rank` to the client's first global rank, or use
+`--elastic-ep-allocation-index` to derive it from the shared local count:
+`first_rank = allocation_index × local_count`. With four local engines,
+indices 0, 1 and 2 start at ranks 0, 4 and 8. The initial ranges must be
+disjoint and cover the initial DP world.
 
-This option is unset by default and requires automatic bootstrap. Use a
-nonnegative index and `1 < initial DP size <= maximum DP size`. Local count
-defaults to one; keep it fixed across allocations. The initial and maximum DP
-sizes still count native ranks and must be multiples of the local count. Do not
-combine the index with explicit rank, start-rank or load-balancer flags. It does
-not create capacity or specify the live target; native discovery resolves that
+The allocation index is unset by default and requires automatic bootstrap.
+Use a nonnegative index and `1 < initial DP size <= maximum DP size`. The
+initial and maximum DP sizes count native ranks and must be multiples of the
+local count when using the index. Do not combine the index with explicit
+rank, start-rank or load-balancer flags. Native discovery resolves the live
 target before engine configuration.
-
-For uneven local counts, use explicit `--data-parallel-rank` values. An initial
-DP6 world can use rank 0 with local count 4 and rank 4 with local count 2.
-The ranges must be disjoint, fit in the target world, and together cover every
-initial rank. Each client discovers the same global target independently;
-allocation indices require a uniform width and should not be mixed with
-uneven allocations. Local counts remain fixed for each client.
 
 Do not enable
 `--data-parallel-multi-port-external-lb`: that option starts separate clients.
