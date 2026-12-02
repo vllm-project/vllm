@@ -3,7 +3,8 @@
 
 import inspect
 import os
-from collections.abc import Callable, Generator, Hashable
+import threading
+from collections.abc import Callable, Generator, Hashable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
 from itertools import accumulate
@@ -63,8 +64,12 @@ class WorkspaceManager:
         num_ubatches: int | None = None,
         num_lanes: int = 1,
         alloc_context: Callable[[], AbstractContextManager] = nullcontext,
+        release_on_grow: bool = True,
     ):
         self._device = device
+        # Emptying the allocator cache synchronizes the whole device, which a
+        # manager serving a thread beside the main forward must never do.
+        self._release_on_grow = release_on_grow
         self._alloc_context = alloc_context
         # Cache num ubatches at init based on configuration (default to 1)
         self._num_ubatches = num_ubatches if num_ubatches is not None else 1
@@ -306,7 +311,8 @@ class WorkspaceManager:
             # allocation below. Without this, each resize may leave a
             # dead segment in reserved memory which can cause higher peak
             # memory usage.
-            torch.accelerator.empty_cache()
+            if self._release_on_grow:
+                torch.accelerator.empty_cache()
             # In sleep mode, entering the pool also trims outgrown buffers.
             with self._alloc_context():
                 self._current_workspaces[workspace_id] = torch.empty(
@@ -328,6 +334,21 @@ class WorkspaceManager:
         return current_workspace
 
 
+# A thread running its own forward concurrently with the main one (the prefill
+# lane) takes its scratch from a manager of its own.
+_thread_manager = threading.local()
+
+
+@contextmanager
+def use_thread_workspace_manager(manager: "WorkspaceManager") -> Iterator[None]:
+    """Route this thread's workspace requests to ``manager``."""
+    _thread_manager.manager = manager
+    try:
+        yield
+    finally:
+        del _thread_manager.manager
+
+
 def is_workspace_manager_initialized() -> bool:
     """Check if workspace manager has been initialized.
 
@@ -345,6 +366,9 @@ def current_workspace_manager() -> "WorkspaceManager":
         AssertionError: If workspace manager has not been initialized.
 
     """
+    manager = _thread_manager.__dict__.get("manager")
+    if manager is not None:
+        return manager
     assert _manager is not None, (
         "WorkspaceManager not initialized. Call init_workspace_manager() "
         "with a device before using workspace functions."

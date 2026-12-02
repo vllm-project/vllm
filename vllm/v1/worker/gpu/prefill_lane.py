@@ -40,6 +40,7 @@ from vllm.v1.worker.gpu.cudagraph_utils import ModelCudaGraphManager
 from vllm.v1.worker.gpu.kv_connector import NO_OP_KV_CONNECTOR
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
+from vllm.v1.worker.workspace import WorkspaceManager, use_thread_workspace_manager
 
 logger = init_logger(__name__)
 
@@ -251,7 +252,17 @@ class PrefillLane:
     def _loop(self) -> None:
         torch.accelerator.set_device_index(self.device)
         use_thread_local_forward_context()
-        with use_tp_lane(), torch.cuda.stream(self.stream), torch.inference_mode():
+        # The main runner's scratch is in use by its own forward; the lane runs
+        # eager, so its manager may grow as it goes, without the device-wide
+        # sync of releasing the old buffer: the lane holds the GIL through it
+        # while the main thread waits to launch the collectives that sync needs.
+        workspace = WorkspaceManager(self.device, release_on_grow=False)
+        with (
+            use_tp_lane(),
+            use_thread_workspace_manager(workspace),
+            torch.cuda.stream(self.stream),
+            torch.inference_mode(),
+        ):
             while True:
                 job, ready = self.jobs.get()
                 req_id = job.new_req.req_id
