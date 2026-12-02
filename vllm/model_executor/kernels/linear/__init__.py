@@ -296,7 +296,7 @@ def _get_linear_backend(*, quantization: str) -> str:
 def _batch_invariant_fp8_kernel(kernel, config, quantization: str):
     can_implement, reason = is_supported_and_can_implement_kernel(kernel, config, None)
     if not can_implement:
-        raise ValueError(f"Batch invariance on ROCm: {reason}")
+        raise ValueError(f"Batch-invariant FP8: {reason}")
     linear_backend = _get_linear_backend(quantization=quantization)
     if linear_backend not in ("auto", "triton"):
         logger.warning_once(
@@ -871,7 +871,9 @@ def init_fp8_linear_kernel(
     )
 
     if activation_quant_key.scale.group_shape.is_per_group():
-        if envs.VLLM_BATCH_INVARIANT and current_platform.is_rocm():
+        if envs.VLLM_BATCH_INVARIANT and (
+            current_platform.is_rocm() or current_platform.is_xpu()
+        ):
             force_kernel = _batch_invariant_fp8_kernel(
                 TritonFp8BlockScaledMMKernel,
                 scaled_mm_linear_kernel_config,
@@ -1045,6 +1047,12 @@ def choose_mp_linear_kernel(
         quantization="mixed_precision",
         compute_capability=compute_capability,
     )
+
+    prefer_batch_invariant = envs.VLLM_BATCH_INVARIANT and current_platform.is_cuda()
+    if prefer_batch_invariant:
+        platform_kernels = sorted(
+            platform_kernels, key=lambda k: not k.supports_batch_invariance()
+        )
 
     failure_reasons = []
     for kernel in platform_kernels:
