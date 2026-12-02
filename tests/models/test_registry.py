@@ -382,6 +382,22 @@ def test_fill_model_info_cache(monkeypatch, tmp_path):
     assert registry.models[arch].inspect_model_cls().is_text_generation_model
 
 
+@pytest.mark.parametrize("model_impl", ["auto", "transformers"])
+def test_deberta_fallback_only_matches_base_encoder(tmp_path, model_impl):
+    from transformers import DebertaV2Config
+
+    from vllm.config import ModelConfig
+
+    DebertaV2Config(architectures=["DebertaV2Model"]).save_pretrained(tmp_path)
+    config = ModelConfig(str(tmp_path), model_impl=model_impl)
+    adapter = "TransformersPaddedEmbeddingModel"
+    for select in (ModelRegistry.inspect_model_cls, ModelRegistry.resolve_model_cls):
+        assert select(config.architectures, config)[1] == adapter
+        for arch in (adapter, "TransformersPaddedForTextEncoding"):
+            with pytest.raises(ValueError, match="not supported|not compatible"):
+                select(arch, config)
+
+
 def test_hf_registry_coverage():
     untested_archs = (
         ModelRegistry.get_supported_archs() - HF_EXAMPLE_MODELS.get_supported_archs()
