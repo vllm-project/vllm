@@ -492,6 +492,7 @@ vllm serve <model> --max-num-batched-tokens <tokens>
   question returns 400.
 - A request has up to the checkpoint's `max_questions` questions and a
   question up to 256 options, the number of token logprobs a read returns.
+  More of either returns 400.
   `/v1/decisions` keeps its own limits: a request has up to 200 questions, a
   choice up to 255 options and a score up to 10 levels.
 - The option codes are a question's whole answer space, so `label_mass` is 1,
@@ -533,8 +534,9 @@ does not read.
 A server runs packed reads when the checkpoint's `config.json` has
 `state_end_token_id`, the id of the token the prompt writes right after the
 state value, and the model's FlashAttention backend can run: FlashAttention is
-available, `--dtype` is float16 or bfloat16, and no other
-`--attention-backend` is set. Any other server reads one question at a time:
+available in a version the platform runs, `--dtype` is float16 or bfloat16,
+and the attention backend of the encoder-only layers is not set to another
+one. Any other server reads one question at a time:
 its startup log says why, a request for a packed read returns 400, and it
 does not start when `state_sees_no_questions` is the layout of a request that
 names none.

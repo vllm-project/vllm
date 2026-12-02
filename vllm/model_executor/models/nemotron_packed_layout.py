@@ -121,21 +121,32 @@ def key_rows(lengths: Sequence[int]) -> int:
 def cannot_pack(vllm_config: "VllmConfig") -> str | None:
     """Why this server cannot run packed reads, or None when it can: they split
     the prompt at the state-end token and run on the model's FlashAttention
-    backend."""
+    backend, which then is the backend of every read."""
+    from vllm.config import set_current_vllm_config
     from vllm.v1.attention.backends.fa_utils import (
+        get_flash_attn_version,
         is_flash_attn_varlen_func_available,
     )
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
+    from vllm.v1.kv_cache_interface import KVCacheSpecKind
 
     model_config = vllm_config.model_config
-    if state_end_token_id(model_config.hf_config) is None:
+    hf_config = model_config.hf_config
+    if state_end_token_id(hf_config) is None:
         return (
             "they split the prompt at a state-end token, and the checkpoint's "
             f"config.json has no {STATE_END_TOKEN_ID}"
         )
-    backend = vllm_config.attention_config.backend
+    # The backend the selector resolves for the layers: their kind's first.
+    attention_config = vllm_config.attention_config
+    backend = attention_config.backend_per_kind.get(
+        KVCacheSpecKind.ENCODER_ONLY_ATTENTION.value, attention_config.backend
+    )
     if backend is not None and backend != AttentionBackendEnum.FLASH_ATTN:
-        return f"they run on FLASH_ATTN, not on --attention-backend {backend.name}"
+        return (
+            "they run on FLASH_ATTN, and the attention backend of the "
+            f"encoder-only layers is set to {backend.name}"
+        )
     if model_config.dtype not in (torch.float16, torch.bfloat16):
         return (
             "they run on FLASH_ATTN, which takes float16 and bfloat16, not "
@@ -143,6 +154,11 @@ def cannot_pack(vllm_config: "VllmConfig") -> str | None:
         )
     if not is_flash_attn_varlen_func_available():
         return "they need FlashAttention, which is not available on this platform"
+    # The attention calls assert a version, which the config can choose.
+    with set_current_vllm_config(vllm_config):
+        version = get_flash_attn_version()
+    if version is None:
+        return "they need a FlashAttention version that this platform runs"
     return None
 
 

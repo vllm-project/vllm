@@ -1681,9 +1681,12 @@ def nemotron(engine_and_renderer, tmp_path, monkeypatch, request):
         "vllm.v1.attention.backends.fa_utils.is_flash_attn_varlen_func_available",
         lambda: True,
     )
+    monkeypatch.setattr(
+        "vllm.v1.attention.backends.fa_utils.get_flash_attn_version", lambda: 2
+    )
     engine.vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(hf_config=hf_config, dtype=torch.bfloat16),
-        attention_config=SimpleNamespace(backend=None),
+        attention_config=SimpleNamespace(backend=None, backend_per_kind={}),
         scheduler_config=SimpleNamespace(
             max_num_batched_tokens=512, max_num_scheduled_tokens=None
         ),

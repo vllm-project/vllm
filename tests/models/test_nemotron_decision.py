@@ -84,6 +84,7 @@ has no state-end token, and on servers that run them."""
 FLASH_ATTENTION_AVAILABLE = (
     "vllm.v1.attention.backends.fa_utils.is_flash_attn_varlen_func_available"
 )
+FLASH_ATTENTION_VERSION = "vllm.v1.attention.backends.fa_utils.get_flash_attn_version"
 VALIDATORS = {
     packs: f"{cls.__module__}:{cls.__name__}"
     for packs, cls in (
@@ -106,6 +107,7 @@ def config(tmp_path, request, monkeypatch):
     import vllm.model_executor.models.nemotron_decision  # noqa: F401
 
     monkeypatch.setattr(FLASH_ATTENTION_AVAILABLE, lambda: True)
+    monkeypatch.setattr(FLASH_ATTENTION_VERSION, lambda: 2)
     return VllmConfig(
         model_config=ModelConfig(
             model=str(tmp_path), skip_tokenizer_init=True, enforce_eager=True
@@ -528,7 +530,7 @@ def test_server_without_packed_reads_is_the_stock_encoder_only_model(config, bac
         (
             "bfloat16",
             "TRITON_ATTN",
-            "they run on FLASH_ATTN, not on --attention-backend TRITON_ATTN",
+            "the attention backend of the encoder-only layers is set to TRITON_ATTN",
         ),
     ],
     ids=["float32", "TRITON_ATTN"],
@@ -542,6 +544,7 @@ def test_server_starts_without_packed_reads_where_they_cannot_run(
     from vllm.config.attention import AttentionConfig
 
     monkeypatch.setattr(FLASH_ATTENTION_AVAILABLE, lambda: True)
+    monkeypatch.setattr(FLASH_ATTENTION_VERSION, lambda: 2)
 
     def start(**checkpoint):
         save_checkpoint(tmp_path, **checkpoint)
@@ -717,8 +720,9 @@ def test_packed_reads_run_on_the_model_backend_only(monkeypatch, caplog_vllm):
         NemotronDecisionConfig.verify_and_update_config(config)
         return config
 
-    def flash_attention(available):
+    def flash_attention(available, version=2):
         monkeypatch.setattr(FLASH_ATTENTION_AVAILABLE, lambda: available)
+        monkeypatch.setattr(FLASH_ATTENTION_VERSION, lambda: version)
 
     flash_attention(True)
     for checkpoint, layout in ((STATE_END, OWN_QUESTION), (PACKED, NO_QUESTIONS)):
@@ -739,14 +743,18 @@ def test_packed_reads_run_on_the_model_backend_only(monkeypatch, caplog_vllm):
         (
             AttentionBackendEnum.TRITON_ATTN,
             torch.bfloat16,
-            "not on --attention-backend TRITON_ATTN",
+            "encoder-only layers is set to TRITON_ATTN",
         ),
         # The selector would have skipped FlashAttention for float32.
         (None, torch.float32, "float16 and bfloat16"),
         (AttentionBackendEnum.FLASH_ATTN, torch.float32, "float16 and bfloat16"),
-        (None, torch.bfloat16, "need FlashAttention"),
+        (None, torch.bfloat16, "need FlashAttention, which is not available"),
+        # A platform with the function and no version its calls can name.
+        (None, torch.bfloat16, "need a FlashAttention version"),
     ):
-        flash_attention(reason != "need FlashAttention")
+        flash_attention(
+            "not available" not in reason, None if "version" in reason else 2
+        )
         # Requests are read one question at a time: the server starts.
         config = verify(backend, dtype, **STATE_END)
         assert reason in (cannot_pack(config) or "")
@@ -794,3 +802,76 @@ def test_segment_lengths_are_checked_when_a_request_is_admitted(
     else:
         with pytest.raises(VLLMValidationError, match=refusal):
             processor.process_inputs("read", prompt, params, ("generate",))
+
+
+@pytest.mark.parametrize(
+    ("backend", "per_kind", "reason"),
+    [
+        (None, {"encoder_only_attention": "TRITON_ATTN"}, "is set to TRITON_ATTN"),
+        ("FLASH_ATTN", {"encoder_only_attention": "TRITON_ATTN"}, "TRITON_ATTN"),
+        ("TRITON_ATTN", {"encoder_only_attention": "FLASH_ATTN"}, None),
+        ("TRITON_ATTN", {"full_attention": "FLASH_ATTN"}, "is set to TRITON_ATTN"),
+        (None, {"full_attention": "TRITON_ATTN"}, None),
+    ],
+    ids=[
+        "kind-triton",
+        "kind-triton-over-flash",
+        "kind-flash-over-triton",
+        "another-kind-flash",
+        "another-kind-triton",
+    ],
+)
+def test_packed_reads_follow_the_backend_of_the_encoder_only_layers(
+    tmp_path, monkeypatch, backend, per_kind, reason
+):
+    """The backend selector takes the override of a layer's kind before the
+    server's backend. Packed reads replace what it selects for every read, so
+    they are on only where that is FlashAttention or left to the selector."""
+    from vllm.config.attention import AttentionConfig
+
+    monkeypatch.setattr(FLASH_ATTENTION_AVAILABLE, lambda: True)
+    monkeypatch.setattr(FLASH_ATTENTION_VERSION, lambda: 2)
+
+    def start(**checkpoint):
+        save_checkpoint(tmp_path, **checkpoint)
+        return VllmConfig(
+            model_config=ModelConfig(
+                model=str(tmp_path), skip_tokenizer_init=True, dtype="bfloat16"
+            ),
+            attention_config=AttentionConfig(
+                backend=backend, backend_per_kind=per_kind
+            ),
+        )
+
+    config = start(**STATE_END)
+    if reason is None:
+        assert cannot_pack(config) is None
+        assert config.model_config.logits_processors == [VALIDATORS[True]]
+        start(**PACKED)
+    else:
+        assert reason in (cannot_pack(config) or "")
+        assert config.model_config.logits_processors == [VALIDATORS[False]]
+        with pytest.raises(ValueError, match=reason):
+            start(**PACKED)
+
+
+def test_packed_reads_need_a_flash_attention_version(tmp_path, monkeypatch):
+    """A platform can have FlashAttention's function without a version that the
+    attention calls can name. Packed reads are off there, as without the
+    function."""
+    monkeypatch.setattr(FLASH_ATTENTION_AVAILABLE, lambda: True)
+    monkeypatch.setattr(FLASH_ATTENTION_VERSION, lambda: None)
+
+    def start(**checkpoint):
+        save_checkpoint(tmp_path, **checkpoint)
+        return VllmConfig(
+            model_config=ModelConfig(
+                model=str(tmp_path), skip_tokenizer_init=True, dtype="bfloat16"
+            )
+        )
+
+    config = start(**STATE_END)
+    assert "need a FlashAttention version" in (cannot_pack(config) or "")
+    assert config.model_config.logits_processors == [VALIDATORS[False]]
+    with pytest.raises(ValueError, match="need a FlashAttention version"):
+        start(**PACKED)
