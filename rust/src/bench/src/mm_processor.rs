@@ -237,6 +237,7 @@ async fn run_mm_processor_with_engine(
         client_index: 0,
         engine_stats_enabled: true,
         assign_kv_event_addresses: false,
+        data_parallel_lb_policy: Default::default(),
     })
     .await
     .context("failed to connect to engine core")?;

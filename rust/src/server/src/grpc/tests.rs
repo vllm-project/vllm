@@ -2841,6 +2841,7 @@ async fn control_aggregates_multi_engine_capacity() {
             client_index: 0,
             engine_stats_enabled: true,
             assign_kv_event_addresses: false,
+            data_parallel_lb_policy: Default::default(),
         };
         let client_task = tokio::spawn(EngineCoreClient::connect(client_config));
         let mut engine_sockets = Vec::new();

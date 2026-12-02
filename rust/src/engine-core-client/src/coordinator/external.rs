@@ -101,6 +101,7 @@ mod tests {
     use zeromq::{RouterSocket, SocketEvent, XPubSocket, XSubSocket, ZmqMessage};
 
     use super::ExternalCoordinatorService;
+    use crate::DataParallelLbPolicy;
     use crate::client::imp::ClientInner;
     use crate::coordinator::handle::{CoordinatorStateSnapshot, CoordinatorStateUpdate};
     use crate::mock_engine::default_ready_response;
@@ -147,6 +148,7 @@ mod tests {
             "test-model".to_string(),
             0,
             false,
+            DataParallelLbPolicy::Load,
             &[ConnectedEngine {
                 engine_id: EngineId::from(b"engine-0"),
                 ready_response: default_ready_response(),

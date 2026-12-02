@@ -22,6 +22,7 @@ from transformers import AutoTokenizer
 
 from tests.utils import multi_gpu_test
 from vllm import SamplingParams
+from vllm.config import ParallelConfig, VllmConfig
 from vllm.distributed.kv_events import BlockStored, KVEventBatch, ZmqEventPublisher
 from vllm.engine.arg_utils import EngineArgs
 from vllm.platforms import current_platform
@@ -446,6 +447,16 @@ def test_dplb_streaming_session_abort_goes_to_all_engines(final_sent: bool):
         expected[client.core_engines[1]].append("live")
     assert sent == expected
     assert not client.streaming_reqs
+
+
+def test_dplb_client_refuses_prefix_affinity():
+    """Only the Rust frontend implements prefix affinity, so the Python DP load
+    balancer fails at startup instead of silently balancing by load."""
+    vllm_config = VllmConfig(
+        parallel_config=ParallelConfig(data_parallel_lb_policy="prefix-affinity")
+    )
+    with pytest.raises(ValueError, match="Rust frontend"):
+        DPLBAsyncMPClient(vllm_config, Executor, collect_stats=False)
 
 
 @pytest.mark.parametrize(
