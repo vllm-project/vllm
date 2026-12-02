@@ -633,6 +633,7 @@ class AiterFlashAttentionMetadataBuilder(
         self._verify_kv_heads: int | None = None
         swa_tables_needed = False
         fp8_query: list[bool] = []
+        windowed: list[bool] = []
         layers = get_layers_from_vllm_config(self.vllm_config, Attention)
         for name, layer in layers.items():
             if name not in layer_names:
@@ -642,6 +643,7 @@ class AiterFlashAttentionMetadataBuilder(
                 "with Aiter Flash Attention Impl."
             )
             sliding_window_configs.add(layer.impl.sliding_window)
+            windowed.append(layer.impl.sliding_window[0] != -1)
             if vllm_config.kernel_config.enable_jit_warmup:
                 _AITER_FA_EXTEND_KERNEL.register_warmup(
                     dtype=self.model_config.dtype,
@@ -678,6 +680,11 @@ class AiterFlashAttentionMetadataBuilder(
                     "Aiter Flash ATTENTION can only support one valid sliding window!"
                 )
                 self.aot_sliding_window = sliding_window_config
+
+        # Sliding-window layers extend through extend_for_sliding_window, which
+        # reads only swa_metadata. When every layer of this builder has a window,
+        # the chunked-context metadata is never read, so build() skips it.
+        self.all_layers_sliding_window = bool(windowed) and all(windowed)
 
         # Persistent so full CUDA graphs keep reading the same storage. Layers on
         # the `rocm_gqa_verify` kernels apply the window themselves.
@@ -975,7 +982,7 @@ class AiterFlashAttentionMetadataBuilder(
             max_context_chunk = _CP_TOKENS_PER_ITER_ROCM // num_extends_with_context
             num_chunks = (
                 0
-                if self.fp8_extend_query
+                if self.fp8_extend_query or self.all_layers_sliding_window
                 else cdiv(computed_kv_lens.max().item(), max_context_chunk)
             )
 
