@@ -16,7 +16,8 @@ characters / 157K tokens): encode p50 152 -> 9 ms, p90 525 -> 103 ms, ids equal 
 every request; 98% of the characters are reused at the median.
 
 Used only when every added token matches the raw text (no `lstrip` / `rstrip`
-/ `single_word` / `normalized`), for prompts of at least `MIN_CHARS` encoded
+/ `single_word`; `normalized` only under an identity normalizer and when no two
+added tokens can overlap in a text), for prompts of at least `MIN_CHARS` encoded
 without special tokens and without offsets. The first `VERIFY_FIRST` prompts it
 serves are also encoded whole and compared; a mismatch turns it off for the
 process.
@@ -24,6 +25,7 @@ process.
 
 import array
 import hashlib
+import json
 import threading
 from collections import OrderedDict
 
@@ -36,6 +38,34 @@ logger = init_logger(__name__)
 MIN_CHARS = 16384  # shorter prompts encode in a few ms
 MAX_TOKENS = 32 << 20  # cached ids, 4 bytes each (128 MiB)
 VERIFY_FIRST = 8
+
+
+def _is_identity(normalizer: dict | None) -> bool:
+    """Whether a tokenizer.json normalizer leaves every text unchanged."""
+    if normalizer is None:
+        return True
+    return normalizer.get("type") == "Sequence" and all(
+        _is_identity(n) for n in normalizer.get("normalizers", [])
+    )
+
+
+def _may_overlap(contents: list[str]) -> bool:
+    """Whether two different added tokens can overlap in a text: one inside
+    the other, or a proper suffix of one a proper prefix of the other."""
+    tokens = set(contents)
+    starts: dict[str, set[str]] = {}
+    for c in contents:
+        for i in range(1, len(c)):
+            starts.setdefault(c[:i], set()).add(c)
+    for c in contents:
+        for i in range(1, len(c)):
+            if starts.get(c[i:], set()) - {c}:
+                return True
+        for i in range(len(c)):
+            for j in range(i + 1, len(c) + 1):
+                if j - i < len(c) and c[i:j] in tokens:
+                    return True
+    return False
 
 
 class PrefixTokenCache:
@@ -64,14 +94,23 @@ class PrefixTokenCache:
         ):
             return None
         added = list(backend.get_added_tokens_decoder().values())
-        if not added or any(
-            a.lstrip or a.rstrip or a.single_word or a.normalized for a in added
+        if not added or any(a.lstrip or a.rstrip or a.single_word for a in added):
+            return None
+        spec = backend.to_str()
+        contents = sorted({a.content for a in added}, key=len, reverse=True)
+        # The backend splits the raw text on the non-normalized added tokens,
+        # normalizes the pieces, then splits them on the normalized ones. With
+        # an identity normalizer that equals one split on all of them unless two
+        # added tokens can overlap in a text (DeepSeek-V4.1 marks its chat
+        # tokens normalized under an empty normalizer).
+        if any(a.normalized for a in added) and (
+            not _is_identity(json.loads(spec).get("normalizer"))
+            or _may_overlap(contents)
         ):
             return None
-        own = Tokenizer.from_str(backend.to_str())
+        own = Tokenizer.from_str(spec)
         own.no_truncation()
         own.no_padding()
-        contents = sorted({a.content for a in added}, key=len, reverse=True)
         pattern = re.compile("|".join(re.escape(c) for c in contents))
         logger.info(
             "Prefix token cache on for prompts of %d+ characters (%d added tokens)",
