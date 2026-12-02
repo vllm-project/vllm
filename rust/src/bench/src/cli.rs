@@ -619,6 +619,7 @@ pub struct BenchServeArgs {
 
     // --- Compare mode ---
     /// Compare two benchmark result JSON files (e.g. --compare a.json b.json).
+    /// Accepts a JSON object or the final nonblank object from a JSONL file.
     /// Prints side-by-side metrics with delta and % change. Skips benchmarking.
     #[arg(long = "compare", num_args = 2, value_names = ["FILE_A", "FILE_B"])]
     pub compare: Option<Vec<String>>,

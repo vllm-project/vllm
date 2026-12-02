@@ -716,7 +716,7 @@ With `--multi-turn`, `--num-prompts` controls the number of **conversations**, n
 | `--num-runs` | `1` | Run benchmark N times; report mean/std/min/max with CV |
 | `--compare` | — | Compare two result JSON files side-by-side (skips benchmarking) |
 
-`--num-runs` aggregates metrics across runs and reports the coefficient of variation (CV) for throughput stability. `--compare` reads two previously-saved result files and prints a diff with delta, % change, and improvement/regression markers.
+`--num-runs` aggregates metrics across runs and reports the coefficient of variation (CV) for throughput stability. `--compare` reads two previously-saved result files and prints a diff with delta, % change, and improvement/regression markers. Each input can be a JSON object (including indented output) or a JSONL file, in which case the last nonblank object is compared.
 
 </details>
 
