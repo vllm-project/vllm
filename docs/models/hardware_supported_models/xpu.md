@@ -72,10 +72,13 @@ experimental on XPU. Its accuracy was compared with CUDA on truncated
 checkpoints of `mistralai/Mistral-Large-4-1T-A52B` (FP8); truncated checkpoints
 of `mistralai/Mistral-Large-4-1T-A52B-NVFP4` (NVFP4 experts run on a W4A16
 Triton kernel) and `RedHatAI/Mistral-Large-4-1T-A52B-MXFP4xFP8` load and
-decode. Known limitations:
+decode; the latter's dense MXFP4 linears run with MXFP4 instead of FP8
+activations on XPU, and its outputs differ from CUDA more than those of the
+FP8 checkpoint. Known limitations:
 
 - the latent KV cache stays in bfloat16 (FP8 latent caches such as
-  `--kv-cache-dtype fp8_ds_mla` are not supported on XPU yet);
+  `--kv-cache-dtype fp8_ds_mla`, also for the DSpark draft through
+  `speculative_config.kv_cache_dtype`, are not supported on XPU yet);
 - image inputs are not supported yet (the Pixtral vision encoder output differs
   from CUDA on XPU): serve the multimodal checkpoint with
   `--language-model-only`;
