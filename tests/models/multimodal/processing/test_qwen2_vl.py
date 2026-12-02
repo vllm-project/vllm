@@ -7,17 +7,23 @@ from typing import Any
 
 import numpy as np
 import pytest
+import regex as re
 import torch
 from PIL import Image
 
 from vllm.config.multimodal import MultiModalConfig
+from vllm.entrypoints.scale_out.token_in_token_out.mm_features import (
+    extract_mm_features,
+)
 from vllm.exceptions import VLLMValidationError
 from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
+from vllm.model_executor.models import qwen2_vl
 from vllm.model_executor.models.qwen2_vl import Qwen2VLProcessingInfo
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.cache import MultiModalProcessorOnlyCache
 from vllm.multimodal.inputs import batched_tensors_equal
-from vllm.multimodal.processing.context import InputProcessingContext
+from vllm.multimodal.processing.context import InputProcessingContext, TimingContext
+from vllm.multimodal.processing.inputs import ProcessorInputs
 from vllm.platforms import current_platform
 
 from ....conftest import ImageTestAssets
@@ -690,3 +696,611 @@ def test_mm_device_do_normalize(
     torch.testing.assert_close(
         pixel_values_with_normalize.to(device), pixel_values_do_input_norm
     )
+
+
+@pytest.fixture(autouse=True)
+def _fresh_probe_results():
+    # Tests patch saved settings on shared processors, so earlier probes must not leak.
+    qwen2_vl._PROBE_RESULTS.clear()
+    yield
+    qwen2_vl._PROBE_RESULTS.clear()
+
+
+def _process_images(
+    processor,
+    images: list[Image.Image | None],
+    mm_processor_kwargs: dict[str, object],
+    *,
+    metadata_only: bool,
+    cache: MultiModalProcessorOnlyCache | None = None,
+    uuids: list[str | None] | None = None,
+    timing_ctx: TimingContext | None = None,
+):
+    tokenizer = processor.info.get_tokenizer()
+    placeholder = "<|vision_start|><|image_pad|><|vision_end|>"
+    prompt = tokenizer.encode(f"<|im_start|>user\n{placeholder * len(images)}hi")
+    return processor.apply(
+        ProcessorInputs(
+            prompt,
+            processor.info.parse_mm_data({"image": images}),
+            mm_uuid_items=None if uuids is None else {"image": uuids},
+            hf_processor_mm_kwargs=mm_processor_kwargs,
+            cache=cache,
+            metadata_only=metadata_only,
+        ),
+        timing_ctx or TimingContext(),
+    )
+
+
+def _rendered_features(engine_input):
+    return extract_mm_features(engine_input, mm_payload="metadata")
+
+
+def _process_outcome(processor, images, mm_processor_kwargs, *, metadata_only):
+    # Some Transformers versions accept an input that others reject.
+    # Callers compare the two paths instead of assuming one outcome.
+    try:
+        engine_input = _process_images(
+            processor, images, mm_processor_kwargs, metadata_only=metadata_only
+        )
+    except Exception as exc:
+        # The message repeats the input, including the object address of each image.
+        return None, (type(exc), re.sub(r" at 0x[0-9a-fA-F]+", "", str(exc)))
+    return engine_input, None
+
+
+@pytest.mark.parametrize(
+    "model_id",
+    [
+        "Qwen/Qwen2-VL-2B-Instruct",
+        "Qwen/Qwen2.5-VL-3B-Instruct",
+        "Qwen/Qwen3-VL-4B-Instruct",
+        "Qwen/Qwen3-VL-30B-A3B-Instruct",
+    ],
+)
+def test_metadata_only_matches_full_processing(
+    image_assets: ImageTestAssets,
+    model_id: str,
+):
+    """Metadata-only processing skips pixel_values and renders identically."""
+    ctx = build_model_context(model_id, limit_mm_per_prompt={"image": 2})
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    images = [image_assets[0].pil_image, image_assets[1].pil_image.resize((300, 900))]
+
+    full = _process_images(processor, images, {}, metadata_only=False)
+    meta = _process_images(processor, images, {}, metadata_only=True)
+
+    assert all("pixel_values" in item for item in full["mm_kwargs"]["image"])
+    assert not any("pixel_values" in item for item in meta["mm_kwargs"]["image"])
+    assert meta["prompt_token_ids"] == full["prompt_token_ids"]
+    assert meta["mm_hashes"] == full["mm_hashes"]
+    assert meta["mm_placeholders"] == full["mm_placeholders"]
+    # The serialized metadata (image_grid_thw) must match byte for byte.
+    assert _rendered_features(meta) == _rendered_features(full)
+
+
+@pytest.mark.parametrize(
+    ("image_size", "mm_processor_kwargs"),
+    [
+        ((1120, 672), {"do_resize": False}),
+        ((640, 480), {"images_kwargs": {"patch_size": 14}}),
+        ((640, 480), {"images_kwargs": {"image_mean": [0.5, 0.5, 0.5]}}),
+        # An allowed key in a scope that also reaches other processors.
+        ((640, 480), {"common_kwargs": {"do_normalize": True}}),
+        # Transformers versions resolve call-time size options differently.
+        ((896, 896), {"max_pixels": 512**2}),
+        ((640, 480), {"images_kwargs": {"min_pixels": 1024**2}}),
+        (
+            (896, 896),
+            {
+                "images_kwargs": {
+                    "size": {"shortest_edge": 3136, "longest_edge": 1024**2},
+                    "max_pixels": 512**2,
+                }
+            },
+        ),
+    ],
+)
+def test_metadata_only_falls_back_for_unmodeled_options(
+    image_size: tuple[int, int],
+    mm_processor_kwargs: dict[str, object],
+):
+    """Options that change the grid and are not modeled run the HF processor."""
+    ctx = build_model_context(
+        "Qwen/Qwen2.5-VL-3B-Instruct", limit_mm_per_prompt={"image": 1}
+    )
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    images = [Image.new("RGB", image_size, color=(0, 128, 255))]
+
+    full = _process_images(processor, images, mm_processor_kwargs, metadata_only=False)
+    meta = _process_images(processor, images, mm_processor_kwargs, metadata_only=True)
+
+    assert "pixel_values" in meta["mm_kwargs"]["image"][0]
+    assert meta["prompt_token_ids"] == full["prompt_token_ids"]
+    assert _rendered_features(meta) == _rendered_features(full)
+
+
+@pytest.mark.parametrize("metadata_first", [True, False])
+def test_metadata_only_results_do_not_enter_the_cache(metadata_first: bool):
+    """A tensor request after a metadata-only one still gets pixel_values."""
+    ctx = build_model_context(
+        "Qwen/Qwen2.5-VL-3B-Instruct",
+        limit_mm_per_prompt={"image": 1},
+        mm_processor_cache_gb=1,
+    )
+    cache = MultiModalProcessorOnlyCache(ctx.model_config)
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    images = [Image.new("RGB", (640, 480), color=(10, 200, 30))]
+
+    order = [True, False] if metadata_first else [False, True]
+    results = {
+        metadata_only: _process_images(
+            processor, images, {}, metadata_only=metadata_only, cache=cache
+        )
+        for metadata_only in order
+    }
+
+    assert "pixel_values" in results[False]["mm_kwargs"]["image"][0]
+    assert "pixel_values" not in results[True]["mm_kwargs"]["image"][0]
+    assert results[True]["mm_hashes"] == results[False]["mm_hashes"]
+
+
+@pytest.mark.parametrize(
+    ("attribute", "value"),
+    [
+        ("do_resize", False),
+        ("input_data_format", "channels_last"),
+        ("patch_size", 16),
+        ("merge_size", 3),
+        ("size", {"longest_edge": 12845056}),
+    ],
+)
+def test_metadata_only_falls_back_for_saved_processor_settings(
+    monkeypatch: pytest.MonkeyPatch,
+    attribute: str,
+    value: object,
+):
+    """Saved settings that change how HF sizes or patchifies the image fall back."""
+    ctx = build_model_context(
+        "Qwen/Qwen2.5-VL-3B-Instruct", limit_mm_per_prompt={"image": 1}
+    )
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    info = processor.info
+    assert isinstance(info, Qwen2VLProcessingInfo)
+    image_processor = info.get_image_processor()
+    assert info.get_image_processor() is image_processor
+    monkeypatch.setattr(image_processor, attribute, value)
+    # Patch-aligned and above the default max_pixels, so resizing changes the grid.
+    images = [Image.new("RGB", (4480, 3136), color=(0, 128, 255))]
+
+    full, full_error = _process_outcome(processor, images, {}, metadata_only=False)
+    meta, meta_error = _process_outcome(processor, images, {}, metadata_only=True)
+
+    # Some Transformers versions reject this layout for the image.
+    assert meta_error == full_error
+    if full_error is not None:
+        return
+
+    assert "pixel_values" in meta["mm_kwargs"]["image"][0]
+    assert _rendered_features(meta) == _rendered_features(full)
+
+
+@pytest.mark.parametrize("mode", ["L", "RGBA"])
+def test_metadata_only_falls_back_without_rgb_conversion(
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+):
+    """A processor saved without RGB conversion runs the HF processor."""
+    ctx = build_model_context(
+        "Qwen/Qwen2.5-VL-3B-Instruct", limit_mm_per_prompt={"image": 1}
+    )
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    info = processor.info
+    assert isinstance(info, Qwen2VLProcessingInfo)
+    monkeypatch.setattr(info.get_image_processor(), "do_convert_rgb", False)
+    images = [Image.new(mode, (280, 280))]
+
+    full, full_error = _process_outcome(processor, images, {}, metadata_only=False)
+    meta, meta_error = _process_outcome(processor, images, {}, metadata_only=True)
+
+    assert meta_error == full_error
+    if full_error is not None:
+        return
+
+    assert "pixel_values" in meta["mm_kwargs"]["image"][0]
+    assert _rendered_features(meta) == _rendered_features(full)
+
+
+def test_metadata_only_keeps_uuid_reuse_through_the_cache():
+    """A metadata-only request may name a cached image by UUID alone."""
+    ctx = build_model_context(
+        "Qwen/Qwen2.5-VL-3B-Instruct",
+        limit_mm_per_prompt={"image": 1},
+        mm_processor_cache_gb=1,
+    )
+    cache = MultiModalProcessorOnlyCache(ctx.model_config)
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    image = Image.new("RGB", (640, 480), color=(10, 200, 30))
+
+    # A metadata-only request with a user UUID still fills the cache.
+    first = _process_images(
+        processor, [image], {}, metadata_only=True, cache=cache, uuids=["img-1"]
+    )
+    reused = _process_images(
+        processor, [None], {}, metadata_only=True, cache=cache, uuids=["img-1"]
+    )
+
+    assert "pixel_values" in first["mm_kwargs"]["image"][0]
+    assert reused["mm_hashes"] == first["mm_hashes"]
+    assert reused["prompt_token_ids"] == first["prompt_token_ids"]
+    assert _rendered_features(reused) == _rendered_features(first)
+
+
+def test_metadata_only_keeps_the_fast_path_for_uuids_without_a_cache():
+    """Without a cache, UUIDs cannot be reused, so they do not force the full path."""
+    ctx = build_model_context(
+        "Qwen/Qwen2.5-VL-3B-Instruct", limit_mm_per_prompt={"image": 1}
+    )
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    images = [Image.new("RGB", (640, 480), color=(10, 200, 30))]
+
+    full = _process_images(processor, images, {}, metadata_only=False, uuids=["r-0"])
+    meta = _process_images(processor, images, {}, metadata_only=True, uuids=["r-0"])
+
+    assert "pixel_values" not in meta["mm_kwargs"]["image"][0]
+    assert meta["mm_hashes"] == full["mm_hashes"]
+    assert _rendered_features(meta) == _rendered_features(full)
+
+
+@pytest.mark.parametrize("mm_device_do_normalize", [False, True])
+@pytest.mark.parametrize(
+    ("name", "value"), [("image_mean", [0.5, 0.5]), ("rescale_factor", 0.0)]
+)
+def test_metadata_only_keeps_the_hf_result_for_saved_settings(
+    monkeypatch: pytest.MonkeyPatch,
+    mm_device_do_normalize: bool,
+    name: str,
+    value: object,
+):
+    """A saved setting HF rejects fails render the same way with metadata only."""
+    ctx = build_model_context(
+        "Qwen/Qwen2.5-VL-3B-Instruct",
+        limit_mm_per_prompt={"image": 1},
+        model_config_kwargs={"mm_device_do_normalize": mm_device_do_normalize},
+    )
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    info = processor.info
+    assert isinstance(info, Qwen2VLProcessingInfo)
+    monkeypatch.setattr(info.get_image_processor(), name, value)
+    images = [Image.new("RGB", (280, 280))]
+
+    full, full_error = _process_outcome(processor, images, {}, metadata_only=False)
+    meta, meta_error = _process_outcome(processor, images, {}, metadata_only=True)
+
+    # HF only normalizes, and so only checks these, without device normalization.
+    assert (full_error is None) == mm_device_do_normalize
+    assert meta_error == full_error
+    if full_error is None:
+        assert _rendered_features(meta) == _rendered_features(full)
+
+
+def _probe_sizes(seen_sizes: list[tuple[int, int]], side: int) -> int:
+    return sum(size == (side, side) for size in seen_sizes)
+
+
+def test_metadata_only_reuses_probe_results_per_option_set(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A probe result, passing or failing, is reused only for the same options."""
+    ctx = build_model_context(
+        "Qwen/Qwen2.5-VL-3B-Instruct",
+        limit_mm_per_prompt={"image": 1},
+        model_config_kwargs={"mm_device_do_normalize": False},
+    )
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    info = processor.info
+    assert isinstance(info, Qwen2VLProcessingInfo)
+    image_processor = info.get_image_processor()
+    side = image_processor.patch_size * image_processor.merge_size
+    seen_sizes: list[tuple[int, int]] = []
+    preprocess = image_processor.preprocess
+
+    def spy(images, *args, **kwargs):
+        image_list = images if isinstance(images, list) else [images]
+        seen_sizes.extend(image.size for image in image_list)
+        return preprocess(images, *args, **kwargs)
+
+    monkeypatch.setattr(image_processor, "preprocess", spy)
+    images = [Image.new("RGB", (280, 280))]
+
+    for _ in range(2):
+        meta, meta_error = _process_outcome(processor, images, {}, metadata_only=True)
+        assert meta_error is None
+        assert "pixel_values" not in meta["mm_kwargs"]["image"][0]
+    assert _probe_sizes(seen_sizes, side) == 1
+
+    # Other options get their own probe.
+    no_rescale = {"do_rescale": False}
+    _process_outcome(processor, images, no_rescale, metadata_only=True)
+    assert _probe_sizes(seen_sizes, side) == 2
+
+    # A failed probe is reused as well, and HF still reports the error.
+    monkeypatch.setattr(image_processor, "rescale_factor", 0.0)
+    normalize = {"do_normalize": True}
+    full, full_error = _process_outcome(
+        processor, images, normalize, metadata_only=False
+    )
+    for _ in range(2):
+        _, meta_error = _process_outcome(
+            processor, images, normalize, metadata_only=True
+        )
+        assert full_error is not None and meta_error == full_error
+    assert _probe_sizes(seen_sizes, side) == 3
+
+
+@pytest.mark.parametrize("invalid_first", [False, True])
+def test_metadata_only_keeps_probe_results_per_image_processor(invalid_first: bool):
+    """A processor that HF rejects is not covered by another processor's probe."""
+    ctx = build_model_context(
+        "Qwen/Qwen2.5-VL-3B-Instruct", limit_mm_per_prompt={"image": 1}
+    )
+    info = MULTIMODAL_REGISTRY.create_processor(ctx.model_config).info
+    assert isinstance(info, Qwen2VLProcessingInfo)
+    valid = info.get_image_processor()
+    invalid = deepcopy(valid)
+    invalid.rescale_factor = 0.0
+    side = valid.patch_size * valid.merge_size
+    options = {"do_normalize": True}
+    order = [(invalid, False), (valid, True)]
+
+    for image_processor, accepted in order if invalid_first else order[::-1]:
+        assert (
+            qwen2_vl._hf_accepts_saved_settings(image_processor, options, side)
+            is accepted
+        )
+
+
+def test_metadata_only_falls_back_for_other_model_types(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Models that reuse the Qwen-VL processor but are not listed use HF grids."""
+    ctx = build_model_context(
+        "Qwen/Qwen2.5-VL-3B-Instruct", limit_mm_per_prompt={"image": 1}
+    )
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    monkeypatch.setattr(processor.info.get_hf_config(), "model_type", "other_vl")
+    images = [Image.new("RGB", (640, 480))]
+
+    meta = _process_images(processor, images, {}, metadata_only=True)
+
+    assert "pixel_values" in meta["mm_kwargs"]["image"][0]
+
+
+def test_metadata_only_falls_back_for_tensor_images():
+    """HF reads a (3, H, 3) tensor as CHW, so tensors run the HF processor."""
+    ctx = build_model_context(
+        "Qwen/Qwen2.5-VL-3B-Instruct", limit_mm_per_prompt={"image": 1}
+    )
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    images = [torch.zeros(3, 280, 3, dtype=torch.uint8)]
+
+    full = _process_images(processor, images, {}, metadata_only=False)
+    meta = _process_images(processor, images, {}, metadata_only=True)
+
+    assert "pixel_values" in meta["mm_kwargs"]["image"][0]
+    assert _rendered_features(meta) == _rendered_features(full)
+
+
+def test_metadata_only_keeps_image_embeddings():
+    """Image embeddings pass through as on the full path."""
+    ctx = build_model_context(
+        "Qwen/Qwen2.5-VL-3B-Instruct", limit_mm_per_prompt={"image": 1}
+    )
+    ctx.model_config.get_multimodal_config().enable_mm_embeds = True
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    hidden_size = ctx.model_config.hf_config.vision_config.out_hidden_size
+    embeds = {
+        "image_embeds": torch.randn(4, hidden_size),
+        "image_grid_thw": torch.tensor([[1, 4, 4]]),
+    }
+
+    def process(metadata_only: bool):
+        tokenizer = processor.info.get_tokenizer()
+        prompt = tokenizer.encode(
+            "<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>hi"
+        )
+        return processor.apply(
+            ProcessorInputs(
+                prompt,
+                processor.info.parse_mm_data({"image": embeds}),
+                hf_processor_mm_kwargs={},
+                metadata_only=metadata_only,
+            ),
+            TimingContext(),
+        )
+
+    full = process(metadata_only=False)
+    meta = process(metadata_only=True)
+
+    assert torch.equal(
+        meta["mm_kwargs"]["image"][0]["image_embeds"].data, embeds["image_embeds"]
+    )
+    assert meta["prompt_token_ids"] == full["prompt_token_ids"]
+    assert meta["mm_placeholders"] == full["mm_placeholders"]
+    assert _rendered_features(meta) == _rendered_features(full)
+
+
+def test_metadata_only_falls_back_for_images_sent_only_by_uuid():
+    """An image sent only by UUID gives the HF result, here without a cache."""
+    ctx = build_model_context(
+        "Qwen/Qwen2.5-VL-3B-Instruct", limit_mm_per_prompt={"image": 1}
+    )
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+
+    def outcome(metadata_only: bool):
+        try:
+            _process_images(
+                processor, [None], {}, metadata_only=metadata_only, uuids=["img-a"]
+            )
+        except Exception as exc:
+            return type(exc), str(exc)
+        return None
+
+    full_error = outcome(metadata_only=False)
+
+    assert full_error is not None
+    assert outcome(metadata_only=True) == full_error
+
+
+@pytest.mark.parametrize(
+    "model_id",
+    [
+        "Qwen/Qwen2-VL-2B-Instruct",
+        "Qwen/Qwen2.5-VL-3B-Instruct",
+        "Qwen/Qwen3-VL-4B-Instruct",
+        "Qwen/Qwen3-VL-30B-A3B-Instruct",
+    ],
+)
+def test_metadata_only_does_not_transform_the_input_images(
+    monkeypatch: pytest.MonkeyPatch, model_id: str
+):
+    """Only the settings probe reaches the image processor, and only once."""
+    ctx = build_model_context(model_id, limit_mm_per_prompt={"image": 2})
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    info = processor.info
+    assert isinstance(info, Qwen2VLProcessingInfo)
+    image_processor = info.get_image_processor()
+    seen_sizes: list[tuple[int, int]] = []
+    preprocess = image_processor.preprocess
+
+    def spy(images, *args, **kwargs):
+        image_list = images if isinstance(images, list) else [images]
+        seen_sizes.extend(image.size for image in image_list)
+        return preprocess(images, *args, **kwargs)
+
+    monkeypatch.setattr(image_processor, "preprocess", spy)
+    images = [Image.new("RGB", (640, 480)), Image.new("RGB", (333, 999))]
+
+    _process_images(processor, images, {}, metadata_only=False)
+    # The spy sees the full path's images, so it is wired to the real transform.
+    assert set(seen_sizes) >= {(640, 480), (333, 999)}
+
+    seen_sizes.clear()
+    timing_ctx = TimingContext()
+    _process_images(processor, images, {}, metadata_only=True, timing_ctx=timing_ctx)
+    _process_images(processor, images, {}, metadata_only=True)
+    assert (640, 480) not in seen_sizes and (333, 999) not in seen_sizes
+    # The metadata-only result still reports its processing time.
+    assert "apply_hf_processor" in timing_ctx.stage_secs
+    # The probe runs once per option set, not once per request.
+    assert len(seen_sizes) == 1
+
+
+@pytest.mark.parametrize(
+    "model_id",
+    [
+        "Qwen/Qwen2-VL-2B-Instruct",
+        "Qwen/Qwen2.5-VL-3B-Instruct",
+        "Qwen/Qwen3-VL-4B-Instruct",
+        "Qwen/Qwen3-VL-30B-A3B-Instruct",
+    ],
+)
+@pytest.mark.parametrize(
+    "size", [(1, 1), (27, 29), (200, 1), (1, 201), (57, 3001), (4000, 3000)]
+)
+def test_metadata_only_matches_full_processing_at_size_edges(
+    model_id: str, size: tuple[int, int]
+):
+    """Tiny, odd, extreme aspect ratio and large images keep the HF result."""
+    ctx = build_model_context(model_id, limit_mm_per_prompt={"image": 1})
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    images = [Image.new("RGB", size)]
+
+    full, full_error = _process_outcome(processor, images, {}, metadata_only=False)
+    meta, meta_error = _process_outcome(processor, images, {}, metadata_only=True)
+
+    assert meta_error == full_error
+    if full_error is None:
+        assert meta["prompt_token_ids"] == full["prompt_token_ids"]
+        assert _rendered_features(meta) == _rendered_features(full)
+
+
+@pytest.mark.parametrize(
+    "mm_processor_kwargs",
+    [
+        {"max_pixels": 0},
+        {"images_kwargs": {"size": {"shortest_edge": 0, "longest_edge": 1024**2}}},
+        {"images_kwargs": {"do_normalize": "invalid"}},
+        {"images_kwargs": {"do_rescale": 1}},
+        {"common_kwargs": {"size": {"shortest_edge": 3136, "longest_edge": 0}}},
+        {"videos_kwargs": {"do_resize": "invalid"}},
+        # The metadata path never passes video options to HF, which still checks them.
+        {"videos_kwargs": {"do_normalize": "invalid"}},
+        {"images_kwargs": []},
+    ],
+)
+@pytest.mark.parametrize("mm_device_do_normalize", [False, True])
+def test_metadata_only_keeps_the_hf_result_for_invalid_options(
+    mm_processor_kwargs: dict[str, object],
+    mm_device_do_normalize: bool,
+):
+    """Invalid image options give the same HF result with and without metadata only."""
+    ctx = build_model_context(
+        "Qwen/Qwen2.5-VL-3B-Instruct",
+        model_config_kwargs={"mm_device_do_normalize": mm_device_do_normalize},
+        limit_mm_per_prompt={"image": 1},
+    )
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    images = [Image.new("RGB", (640, 480))]
+
+    full, full_error = _process_outcome(
+        processor, images, mm_processor_kwargs, metadata_only=False
+    )
+    meta, meta_error = _process_outcome(
+        processor, images, mm_processor_kwargs, metadata_only=True
+    )
+
+    # Transformers 5.16 ignores a lone max_pixels, so not every case fails.
+    assert meta_error == full_error
+    if full_error is None:
+        assert "pixel_values" in meta["mm_kwargs"]["image"][0]
+        assert _rendered_features(meta) == _rendered_features(full)
+
+
+def test_metadata_only_falls_back_for_configured_sizes():
+    """Server-configured size options take the HF processor."""
+    ctx = build_model_context(
+        "Qwen/Qwen2-VL-2B-Instruct",
+        mm_processor_kwargs={"images_kwargs": {"max_pixels": 512**2}},
+        limit_mm_per_prompt={"image": 1},
+    )
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    images = [Image.new("RGB", (896, 896))]
+    request = {
+        "images_kwargs": {"size": {"shortest_edge": 3136, "longest_edge": 1024**2}}
+    }
+
+    full = _process_images(processor, images, request, metadata_only=False)
+    meta = _process_images(processor, images, request, metadata_only=True)
+    configured_full = _process_images(processor, images, {}, metadata_only=False)
+    configured_meta = _process_images(processor, images, {}, metadata_only=True)
+
+    assert "pixel_values" in meta["mm_kwargs"]["image"][0]
+    assert _rendered_features(meta) == _rendered_features(full)
+    assert "pixel_values" in configured_meta["mm_kwargs"]["image"][0]
+    assert _rendered_features(configured_meta) == _rendered_features(configured_full)
+
+
+def test_metadata_only_accepts_an_empty_image_list():
+    """An empty image list renders like the full path."""
+    ctx = build_model_context(
+        "Qwen/Qwen2.5-VL-3B-Instruct", limit_mm_per_prompt={"image": 1}
+    )
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+
+    full = _process_images(processor, [], {}, metadata_only=False)
+    meta = _process_images(processor, [], {}, metadata_only=True)
+
+    assert meta["prompt_token_ids"] == full["prompt_token_ids"]
+    assert meta["mm_hashes"] == full["mm_hashes"]
+    assert meta["mm_placeholders"] == full["mm_placeholders"]

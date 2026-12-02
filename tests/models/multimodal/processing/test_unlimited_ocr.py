@@ -316,7 +316,12 @@ async def test_v2_async_rendering_rejects_bad_layout_and_preserves_image_cache()
         }
         first = await renderer.process_for_engine_async(prompt, 0)
         cached = await renderer.process_for_engine_async(prompt, 0)
+        # Chat render passes `mm_metadata_only`, which this model renders in full.
+        metadata = await renderer.process_for_engine_async(
+            prompt, 0, mm_metadata_only=True
+        )
         assert first["prompt_token_ids"] == cached["prompt_token_ids"]
+        assert metadata["prompt_token_ids"] == first["prompt_token_ids"]
         assert len(first["mm_placeholders"]["image"]) == 1
     finally:
         renderer.shutdown()
