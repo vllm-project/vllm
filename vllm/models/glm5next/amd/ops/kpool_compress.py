@@ -389,7 +389,8 @@ def kpool_compress_and_write_cache(
 
 
 @triton.jit(
-    do_not_specialize=["n_tokens"], do_not_specialize_on_alignment=["tslot_ptr"]
+    do_not_specialize=["n_tokens", "num_tail_blocks"],
+    do_not_specialize_on_alignment=["tslot_ptr"],
 )
 def _kpool_tail_seed_kernel(
     key_ptr,
@@ -397,6 +398,7 @@ def _kpool_tail_seed_kernel(
     tslot_ptr,
     tail_ptr,
     n_tokens,
+    num_tail_blocks,
     TAIL_BLOCK_ELEMS: tl.constexpr,
     KPOOL_HEAD: tl.constexpr,
     HEAD_DIM: tl.constexpr,
@@ -416,6 +418,9 @@ def _kpool_tail_seed_kernel(
     if t < 0:
         return
     blk = t // RING  # t >= 0 here, so trunc == floor
+    # Never store outside the tail cache, whatever the slot mapping holds.
+    if blk >= num_tail_blocks:
+        return
     ahead = tl.load(tslot_ptr + i + KPOOL, mask=i + KPOOL < n_tokens, other=-1).to(
         tl.int64
     )
@@ -452,6 +457,7 @@ def _kpool_tail_seed_warmup_inputs(
             torch.bfloat16, ptr_range_bytes=tail_ptr_range_bytes
         ),
         n_tokens=1,
+        num_tail_blocks=tail_kv_cache.shape[0],
         tail_block_elems=tail_block_elems,
         kpool_head=kpool_head,
         head_dim=head_dim,
@@ -470,6 +476,7 @@ def kpool_tail_seed_dispatch(
     tslot_ptr,
     tail_ptr,
     n_tokens: int,
+    num_tail_blocks: int,
     tail_block_elems: int,
     kpool_head: int,
     head_dim: int,
@@ -506,6 +513,7 @@ def kpool_seed_tail_cache(
         tslot,
         tail_kv_cache,
         n,
+        tail_kv_cache.shape[0],
         tail_kv_cache.stride(0),
         tail_kv_cache.stride(1),
         head_dim,
@@ -517,7 +525,7 @@ def kpool_seed_tail_cache(
 # Update each request's tail during decode and write completed pools.
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_tail_blocks"])
 def _kpool_decode_update_batched_kernel(
     buf_fp8_ptr,
     buf_fp32_ptr,
@@ -534,6 +542,7 @@ def _kpool_decode_update_batched_kernel(
     slot_mapping_ptr,  # [B, NEXT_N] int32
     positions_ptr,  # [B, NEXT_N] int32 or int64
     NEXT_N,  # runtime token count per request (no .item() needed)
+    num_tail_blocks,
     PAGE_SIZE: tl.constexpr,
     BUF_NUMEL_PER_PAGE: tl.constexpr,
     POOL_SIZE: tl.constexpr,
@@ -575,9 +584,12 @@ def _kpool_decode_update_batched_kernel(
         # is constant across a pool, but a padded / invalid entry carries a
         # negative sentinel -- reading it from token 0 would poison every
         # token's base address). Clamp so an invalid entry can never form an
-        # out-of-bounds base; the accesses below are gated on pos_valid anyway.
+        # out-of-bounds base: a negative or too-large slot reads block 0 and
+        # skips the stash.
         tail_slot = tl.load(tail_slot_mapping_ptr + idx)
         block = tl.maximum(tail_slot, 0).to(tl.int64) // RING
+        tail_valid = (tail_slot >= 0) & (block < num_tail_blocks)
+        block = tl.where(tail_valid, block, 0)
         block_base = block * TAIL_BLOCK_ELEMS
 
         # The tail-ring stash must run for EVERY real token, so it is gated on
@@ -586,7 +598,7 @@ def _kpool_decode_update_batched_kernel(
         # last token. Gating the stash on pos_valid dropped every intra-pool
         # token, so a decode-built pool compressed 3 stale ring entries (the
         # prefill-seeded prompt tail, frozen forever) plus the current token.
-        stash_valid = (pos >= 0) & (tail_slot >= 0)
+        stash_valid = (pos >= 0) & tail_valid
 
         key = tl.load(
             key_ptr + req * key_stride_b + t * key_stride_t + offs,
@@ -782,6 +794,7 @@ def kpool_decode_update_and_maybe_write_cache_batched(
         slot_mapping,
         positions,
         next_n,
+        tail_kv_cache.shape[0],
         PAGE_SIZE=page_size,
         BUF_NUMEL_PER_PAGE=buf.stride(0),
         POOL_SIZE=pool_size,
@@ -911,7 +924,8 @@ def append_tail_to_topk(
     return out
 
 
-@triton.jit
+# Prefill chunks pass `positions[token_start:]`, whose alignment varies.
+@triton.jit(do_not_specialize_on_alignment=["seq_lens_ptr"])
 def _expand_pools_and_append_tail_kernel(
     pool_ids_ptr,  # [rows, n_groups], int (any int dtype)
     seq_lens_ptr,  # [rows], int32 or int64 (seq_len - SEQ_LEN_OFFSET)
