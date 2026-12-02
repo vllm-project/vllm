@@ -680,13 +680,15 @@ class TestPostToolContentDeferral:
 # ── TestFixArgTypes ──────────────────────────────────────────────────
 
 
-def _make_tool(name: str, properties: dict) -> ChatCompletionToolsParam:
+def _make_tool(
+    name: str, properties: dict, defs: dict | None = None
+) -> ChatCompletionToolsParam:
+    parameters: dict = {"type": "object", "properties": properties}
+    if defs is not None:
+        parameters["$defs"] = defs
     return ChatCompletionToolsParam(
         type="function",
-        function=FunctionDefinition(
-            name=name,
-            parameters={"type": "object", "properties": properties},
-        ),
+        function=FunctionDefinition(name=name, parameters=parameters),
     )
 
 
@@ -771,6 +773,81 @@ class TestFixArgTypes:
         engine = _make_engine(tools=[tool])
         result = engine._fix_arg_types(input_json, "f")
         assert expected_substr in result
+
+    @pytest.mark.parametrize(
+        "properties, defs, input_json, expected",
+        [
+            (
+                {"count": {"$ref": "#/$defs/Count"}},
+                {"Count": {"type": "integer"}},
+                '{"count": "7"}',
+                {"count": 7},
+            ),
+            (
+                {"count": {"$ref": "#/$defs/Count"}},
+                {"Count": {"type": "integer"}},
+                '{"count": 7}',
+                {"count": 7},
+            ),
+            (
+                {"level": {"allOf": [{"$ref": "#/$defs/Level"}], "description": "d"}},
+                {"Level": {"type": "integer"}},
+                '{"level": "3"}',
+                {"level": 3},
+            ),
+            (
+                {"home": {"$ref": "#/$defs/Address"}},
+                {
+                    "Address": {
+                        "type": "object",
+                        "properties": {"zip": {"type": "integer"}},
+                    }
+                },
+                '{"home": {"zip": "12345"}}',
+                {"home": {"zip": 12345}},
+            ),
+            (
+                {"home": {"anyOf": [{"$ref": "#/$defs/Address"}, {"type": "null"}]}},
+                {
+                    "Address": {
+                        "type": "object",
+                        "properties": {"zip": {"type": "integer"}},
+                    }
+                },
+                '{"home": {"zip": 12345}}',
+                {"home": {"zip": 12345}},
+            ),
+            (
+                {"ids": {"type": "array", "items": {"$ref": "#/$defs/Id"}}},
+                {"Id": {"type": "integer"}},
+                '{"ids": [1, 2]}',
+                {"ids": [1, 2]},
+            ),
+            (
+                {"count": {"$ref": "#/definitions/Count"}},
+                None,
+                '{"count": "7"}',
+                {"count": 7},
+            ),
+        ],
+        ids=[
+            "ref_string_to_int",
+            "ref_int_preserved",
+            "all_of_ref_scalar",
+            "ref_nested_object",
+            "any_of_ref_nested_object",
+            "ref_array_items_preserved",
+            "pydantic_v1_definitions",
+        ],
+    )
+    def test_ref_schemas_resolved(self, properties, defs, input_json, expected):
+        tool = _make_tool("f", properties, defs)
+        if defs is None:
+            # pydantic v1 / JSON Schema draft-07 keep definitions here.
+            assert tool.function.parameters is not None
+            tool.function.parameters["definitions"] = {"Count": {"type": "integer"}}
+        engine = _make_engine(tools=[tool])
+        assert json.loads(engine._fix_arg_types(input_json, "f")) == expected
 
     def test_mixed_types_coerced(self):
         tool = _make_tool(
