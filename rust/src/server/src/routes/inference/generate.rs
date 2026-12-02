@@ -31,7 +31,7 @@ use vllm_text::{
 
 use self::convert::{ResponseOptions, prepare_generate_request};
 pub(crate) use self::features::{MmPayload, MultiModalFeatures};
-use self::npy_logprobs::{TopKLogprobsAccumulator, top_k_response};
+use self::npy_logprobs::{NpyLogprobsAccumulator, npy_logprobs_response};
 use self::types::{
     GenerateChoiceLogProbs, GenerateLogProb, GenerateLogProbs, GenerateLogProbsContent,
     GenerateLogprob, GenerateOutputMode, GenerateResponse, GenerateResponseChoice,
@@ -199,17 +199,17 @@ async fn collect_response(
     )
     .await
     .map_err(|error| text_request_error("failed to collect raw generate response", error))?;
-    let (collected, top_k): (Vec<_>, Vec<_>) = collected.into_iter().unzip();
-    let top_k = top_k
+    let (collected, npy): (Vec<_>, Vec<_>) = collected.into_iter().unzip();
+    let npy = npy
         .into_iter()
         .flatten()
-        .map(TopKLogprobsAccumulator::finish)
+        .map(NpyLogprobsAccumulator::finish)
         .collect::<Result<Vec<_>, _>>()
         .map_err(ApiError::server_error)?;
 
-    // The top-k block replaces the rendered `content`.
+    // The `npy` block replaces the rendered `content`.
     let render_options = ResponseOptions {
-        include_logprobs: options.include_logprobs && options.packed_top_k_logprobs.is_none(),
+        include_logprobs: options.include_logprobs && options.npy_logprobs.is_none(),
         ..options
     };
     let responses = collected
@@ -227,38 +227,38 @@ async fn collect_response(
         })
         .collect::<Result<Vec<_>, _>>()?;
     let response = merge_choice_responses(responses);
-    Ok(match options.packed_top_k_logprobs {
+    Ok(match options.npy_logprobs {
         None => Json(response).into_response(),
-        Some(_) => top_k_response(response, top_k),
+        Some(_) => npy_logprobs_response(response, npy),
     })
 }
 
-/// Collect one choice, encoding its packed top-k logprobs as they arrive when
+/// Collect one choice, encoding its `npy` logprobs as they arrive when
 /// requested.
 async fn collect_choice(
     text_stream: impl TextOutputStream,
     options: ResponseOptions,
-) -> vllm_text::Result<(CollectedTextOutput, Option<TopKLogprobsAccumulator>)> {
+) -> vllm_text::Result<(CollectedTextOutput, Option<NpyLogprobsAccumulator>)> {
     // Shared because `collect_output` takes a `'static` stream.
-    let top_k = (options.packed_top_k_logprobs)
-        .map(|k| Arc::new(std::sync::Mutex::new(TopKLogprobsAccumulator::new(k))));
-    let sink = top_k.clone();
+    let npy = (options.npy_logprobs)
+        .map(|k| Arc::new(std::sync::Mutex::new(NpyLogprobsAccumulator::new(k))));
+    let sink = npy.clone();
     let collected = text_stream
         .map_ok(move |mut event| {
             if let (Some(sink), DecodedTextEvent::TextDelta { sampled, .. }) = (&sink, &mut event) {
-                (sink.lock().expect("top-k accumulator lock"))
+                (sink.lock().expect("npy accumulator lock"))
                     .push(sampled.token_ids.len(), sampled.logprobs.take());
             }
             event
         })
         .collect_output()
         .await?;
-    let top_k = top_k.map(|top_k| {
-        (Arc::into_inner(top_k).expect("the collected stream is dropped"))
+    let npy = npy.map(|npy| {
+        (Arc::into_inner(npy).expect("the collected stream is dropped"))
             .into_inner()
-            .expect("top-k accumulator lock")
+            .expect("npy accumulator lock")
     });
-    Ok((collected, top_k))
+    Ok((collected, npy))
 }
 
 impl ChoiceResponse for GenerateResponse {
@@ -318,7 +318,7 @@ async fn generate_chunk_stream(
         return_token_ids,
         output_mode,
         // Rejected for streaming at validation.
-        packed_top_k_logprobs: _,
+        npy_logprobs: _,
     }: ResponseOptions,
     mut mm_info: Option<MmResponseInfo>,
     mut y: TryYielder<GenerateStreamResponse, ApiError>,
@@ -497,8 +497,8 @@ fn collect_generate(
         prompt_logprob_start,
         return_token_ids,
         output_mode,
-        // The caller renders output logprobs as the top-k block instead.
-        packed_top_k_logprobs: _,
+        // The caller renders output logprobs as the `npy` block instead.
+        npy_logprobs: _,
     }: ResponseOptions,
     mm_info: Option<MmResponseInfo>,
 ) -> Result<GenerateResponse, ApiError> {
@@ -773,7 +773,7 @@ mod tests {
     use vllm_text::tokenizer::UnavailableTokenizer;
     use vllm_text::{DecodedTokenLogprob, TextDecodeOptions};
 
-    use super::npy_logprobs::tests::{decode_top_k, engine_top_k};
+    use super::npy_logprobs::tests::{decode_npy, engine_slots};
     use super::*;
 
     pub(super) fn position(entries: &[(u32, f32, u32)]) -> DecodedPositionLogprobs {
@@ -1647,7 +1647,7 @@ mod tests {
     ) -> Result<String, axum::http::StatusCode> {
         let response = collect_response(
             choices.into_iter().map(text_events).collect(),
-            "top-k-1".to_string(),
+            "npy-1".to_string(),
             "model".to_string(),
             0,
             ApiServerOptions::default(),
@@ -1664,7 +1664,7 @@ mod tests {
             "application/json"
         );
         // Every response carries a Content-Length: set explicitly for the
-        // streamed top-k body, from the exact size of a buffered one.
+        // streamed `npy` body, from the exact size of a buffered one.
         let length = (response.headers().get("content-length"))
             .map(|length| length.to_str().unwrap().parse().unwrap())
             .or(http_body::Body::size_hint(response.body()).exact());
@@ -1673,16 +1673,16 @@ mod tests {
         Ok(String::from_utf8(body.to_vec()).unwrap())
     }
 
-    fn top_k_options(k: usize) -> ResponseOptions {
+    fn npy_options(k: usize) -> ResponseOptions {
         ResponseOptions {
             include_logprobs: true,
-            packed_top_k_logprobs: Some(k),
+            npy_logprobs: Some(k),
             ..Default::default()
         }
     }
 
     #[tokio::test]
-    async fn top_k_body_is_exact() {
+    async fn npy_body_is_exact() {
         let steps = |row: &[(u32, f32, u32)]| {
             vec![vec![step(
                 Some(&[11]),
@@ -1693,18 +1693,18 @@ mod tests {
         };
         let body = response_body(
             steps(&[(7, -0.5, 1), (3, -1.0, 2), (9, -2.0, 3)]),
-            top_k_options(1),
+            npy_options(1),
         )
         .await
-        .expect("top-k response");
+        .expect("npy response");
         assert_eq!(
             body,
             [
-                r#"{"request_id":"top-k-1","model":"model","created":0,"usage":{"#,
+                r#"{"request_id":"npy-1","model":"model","created":0,"usage":{"#,
                 r#""prompt_tokens":1,"total_tokens":2,"completion_tokens":1,"#,
                 r#""completion_tokens_details":null},"output_mode":"tokens","#,
                 r#""choices":[{"index":0,"logprobs":{"#,
-                r#""content":null,"top_k":{"#,
+                r#""content":null,"npy":{"#,
                 // numpy2base64(np.array([[3]], "<i4")), (np.array([[-1.0]], "<f4"))
                 r#""token_ids":"k05VTVBZAQB2AHsnZGVzY3InOiAnPGk0JywgJ2ZvcnRyYW5fb3JkZXInOiBGYWxzZSwgJ3NoYXBlJzogKDEsIDEpLCB9ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIAoDAAAA","#,
                 r#""logprobs":"k05VTVBZAQB2AHsnZGVzY3InOiAnPGY0JywgJ2ZvcnRyYW5fb3JkZXInOiBGYWxzZSwgJ3NoYXBlJzogKDEsIDEpLCB9ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIAoAAIC/"}},"#,
@@ -1719,13 +1719,13 @@ mod tests {
         // Raw engine bits: the -inf candidate is not clamped.
         let body = response_body(
             steps(&[(7, f32::NAN, 0), (3, f32::NEG_INFINITY, 1)]),
-            top_k_options(1),
+            npy_options(1),
         )
         .await
-        .expect("top-k response");
+        .expect("npy response");
         assert!(
             body.contains(concat!(
-                r#""logprobs":{"content":null,"top_k":{"#,
+                r#""logprobs":{"content":null,"npy":{"#,
                 r#""token_ids":"k05VTVBZAQB2AHsnZGVzY3InOiAnPGk0JywgJ2ZvcnRyYW5fb3JkZXInOiBGYWxzZSwgJ3NoYXBlJzogKDEsIDEpLCB9ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIAoDAAAA","#,
                 // numpy2base64(np.array([[-np.inf]], "<f4"))
                 r#""logprobs":"k05VTVBZAQB2AHsnZGVzY3InOiAnPGY0JywgJ2ZvcnRyYW5fb3JkZXInOiBGYWxzZSwgJ3NoYXBlJzogKDEsIDEpLCB9ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIAoAAID/"}},"#
@@ -1735,9 +1735,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn top_k_matches_default_render_of_the_same_rows() {
+    async fn npy_matches_default_render_of_the_same_rows() {
         // Greedy rows (sampled token = top-1), so the default `top_logprobs`
-        // and the `top_k` engine slots 1..=k name the same candidates.
+        // and the `npy` engine slots 1..=k name the same candidates.
         let rows: Vec<DecodedPositionLogprobs> = (0..300_u32)
             .map(|i| {
                 let mut entries = vec![(i, -0.1 - i as f32 * 1e-3, 1)];
@@ -1766,7 +1766,7 @@ mod tests {
             .unwrap(),
         );
         // Two choices (n = 2), each with its own block.
-        let packed = parse(response_body(vec![steps(), steps()], top_k_options(3)).await.unwrap());
+        let npy = parse(response_body(vec![steps(), steps()], npy_options(3)).await.unwrap());
 
         let content = default["choices"][0]["logprobs"]["content"].as_array().unwrap();
         let default_top: Vec<(i32, f32)> = content
@@ -1779,25 +1779,24 @@ mod tests {
                 )
             })
             .collect();
-        let choices = packed["choices"].as_array().unwrap();
+        let choices = npy["choices"].as_array().unwrap();
         assert_eq!(choices.len(), 2);
         for choice in choices {
             let logprobs = &choice["logprobs"];
             assert!(logprobs["content"].is_null());
             assert_eq!(choice["token_ids"], default["choices"][0]["token_ids"]);
             assert_eq!(choice["finish_reason"], "abort");
-            let top_k = &logprobs["top_k"];
-            let (token_ids, bits) = decode_top_k(top_k, [300, 3]);
-            assert_eq!((token_ids.clone(), bits.clone()), engine_top_k(&rows, 3));
-            let packed_top: Vec<(i32, f32)> =
+            let (token_ids, bits) = decode_npy(&logprobs["npy"], [300, 3]);
+            assert_eq!((token_ids.clone(), bits.clone()), engine_slots(&rows, 3));
+            let npy_top: Vec<(i32, f32)> =
                 token_ids.into_iter().zip(bits.into_iter().map(f32::from_bits)).collect();
-            assert_eq!(packed_top, default_top);
+            assert_eq!(npy_top, default_top);
         }
     }
 
     /// Outputs the layout cannot represent fail the request with a 500.
     #[tokio::test]
-    async fn top_k_malformed_outputs_fail_the_request() {
+    async fn npy_malformed_outputs_fail_the_request() {
         let row = |id: u32, width: u32| {
             position(
                 &(0..width)
@@ -1839,7 +1838,7 @@ mod tests {
                 last(1, &[DecodedPositionLogprobs { entries: vec![] }]),
             ),
         ];
-        // Only emitted (top-k) ids must fit int32; the sampled slot and the
+        // Only emitted (slots `1..=k`) ids must fit int32; the sampled slot and the
         // padding are not checked.
         let wide = position(&[
             (u32::MAX, -0.1, 1),
@@ -1847,9 +1846,9 @@ mod tests {
             (2, -0.3, 2),
             (u32::MAX, -1.0, 3),
         ]);
-        assert!(response_body(vec![last(1, &[wide])], top_k_options(2)).await.is_ok());
+        assert!(response_body(vec![last(1, &[wide])], npy_options(2)).await.is_ok());
         for (name, steps) in cases {
-            let status = response_body(vec![steps], top_k_options(2)).await.expect_err(name);
+            let status = response_body(vec![steps], npy_options(2)).await.expect_err(name);
             assert_eq!(
                 status,
                 axum::http::StatusCode::INTERNAL_SERVER_ERROR,

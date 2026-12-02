@@ -79,11 +79,9 @@ pub struct GenerateRequest {
     /// expanded placeholders in `token_ids`.
     pub features: Option<MultiModalFeatures>,
     pub return_token_ids: Option<bool>,
-    /// Encode the top `sampling_params.logprobs` candidates of every position
-    /// as the base64 arrays of `logprobs.top_k` instead of per-token
-    /// `logprobs.content`; non-streaming only, requires
-    /// `sampling_params.logprobs >= 1`.
-    pub packed_top_k_logprobs: Option<bool>,
+    /// Encoding of the output logprobs that `sampling_params` requests;
+    /// `json` when absent.
+    pub logprobs_format: Option<LogprobsFormat>,
     pub output_mode: Option<GenerateOutputMode>,
     /// Whether reasoning has ended before the first generated token, as
     /// resolved by `/render`. `true` applies structured outputs from the first
@@ -106,6 +104,19 @@ pub enum GenerateOutputMode {
     /// Token IDs plus detokenized text and logprobs with decoded token
     /// strings.
     Text,
+}
+
+/// Encoding of a choice's output logprobs, mirroring Python's
+/// `logprobs_format`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogprobsFormat {
+    /// Per-token `logprobs.content`.
+    #[default]
+    Json,
+    /// The base64 `.npy` arrays of `logprobs.npy`; non-streaming `tokens`
+    /// output only, without prompt logprobs.
+    Npy,
 }
 
 /// Output logprobs of one choice, shaped by the response level.
@@ -232,18 +243,18 @@ pub struct PlaceholderRangeInfo {
 #[derive(Debug, Clone, Default, Serialize)]
 pub(super) struct GenerateLogProbs {
     pub content: Option<Vec<GenerateLogProbsContent>>,
-    /// Set instead of `content` for `packed_top_k_logprobs`.
+    /// Set instead of `content` for `logprobs_format='npy'`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub top_k: Option<PackedTopK>,
+    pub npy: Option<NpyLogprobs>,
 }
 
-/// Mirrors the Python vLLM `PackedTopK` class: the top-k candidates of every
-/// generated position (engine slots `1..=k`, in engine order), each array a
-/// base64 `.npy` of shape `(num_positions, k)`, as `numpy2base64` writes it.
-/// In a response, `token_ids` and `logprobs` hold placeholders that
-/// `top_k_response` replaces with the encoded arrays.
+/// Mirrors Python's `logprobs.npy` block: engine slots `1..=k` of every
+/// generated position (the top-k in rank order, or the `logprob_token_ids` in
+/// request order), each array a base64 `.npy` of shape `(num_positions, k)`,
+/// as `numpy2base64` writes it. In a response, `token_ids` and `logprobs` hold
+/// placeholders that `npy_logprobs_response` replaces with the encoded arrays.
 #[derive(Debug, Clone, Serialize)]
-pub(super) struct PackedTopK {
+pub(super) struct NpyLogprobs {
     /// `<i4` token ids.
     pub token_ids: String,
     /// `<f4` raw engine logprobs (not clamped).

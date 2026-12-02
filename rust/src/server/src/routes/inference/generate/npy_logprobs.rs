@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-//! `packed_top_k_logprobs` encoding of raw generate output logprobs (the
-//! `PackedTopK` layout, base64 `.npy` arrays). Every engine step is encoded as
+//! `logprobs_format='npy'` encoding of raw generate output logprobs (the
+//! `NpyLogprobs` layout, base64 `.npy` arrays). Every engine step is encoded as
 //! it arrives, and the encoded segments are sent in the response body without
 //! being copied into one buffer.
 
@@ -19,7 +19,7 @@ use base64::write::EncoderWriter;
 use bytes::Bytes;
 use vllm_text::DecodedLogprobs;
 
-use super::types::{GenerateChoiceLogProbs, GenerateLogProbs, GenerateResponse, PackedTopK};
+use super::types::{GenerateChoiceLogProbs, GenerateLogProbs, GenerateResponse, NpyLogprobs};
 use crate::error::ApiError;
 use crate::utils::npy_header;
 
@@ -112,8 +112,8 @@ impl NpyEncoder {
     }
 }
 
-/// Accumulates sample logprobs directly into the `top_k` encoding.
-pub(super) struct TopKLogprobsAccumulator {
+/// Accumulates sample logprobs directly into the `npy` encoding.
+pub(super) struct NpyLogprobsAccumulator {
     /// Engine row width `k + 1`. Wider (padded) rows are truncated to it;
     /// narrower rows are an error.
     width: usize,
@@ -124,8 +124,8 @@ pub(super) struct TopKLogprobsAccumulator {
     error: Option<String>,
 }
 
-impl TopKLogprobsAccumulator {
-    /// `k` is the requested `sampling_params.logprobs`.
+impl NpyLogprobsAccumulator {
+    /// `k` is the request's `num_logprobs`.
     pub(super) fn new(k: usize) -> Self {
         Self {
             width: k + 1,
@@ -170,56 +170,58 @@ impl TopKLogprobsAccumulator {
                 self.width
             ));
         }
-        let top_k = || rows.iter().flat_map(|p| &p.entries[1..self.width]);
-        if let Some(id) = top_k().map(|e| e.token_id).find(|&id| i32::try_from(id).is_err()) {
+        let slots = || rows.iter().flat_map(|p| &p.entries[1..self.width]);
+        if let Some(id) = slots().map(|e| e.token_id).find(|&id| i32::try_from(id).is_err()) {
             return Err(format!(
                 "raw generate logprobs token id {id} does not fit int32"
             ));
         }
         self.row.clear();
-        self.row.extend(top_k().flat_map(|e| e.token_id.to_le_bytes()));
+        self.row.extend(slots().flat_map(|e| e.token_id.to_le_bytes()));
         self.token_ids.write(&self.row);
         self.row.clear();
-        self.row.extend(top_k().flat_map(|e| e.logprob.to_le_bytes()));
+        self.row.extend(slots().flat_map(|e| e.logprob.to_le_bytes()));
         self.logprobs.write(&self.row);
         self.num_positions += positions;
         Ok(())
     }
 
     /// Finish encoding and return the logprobs of the choice.
-    pub(super) fn finish(self) -> Result<TopKLogprobs, String> {
+    pub(super) fn finish(self) -> Result<NpySegments, String> {
         if let Some(error) = self.error {
             return Err(error);
         }
         let shape = [self.num_positions, self.width - 1];
-        Ok(TopKLogprobs {
+        Ok(NpySegments {
             token_ids: self.token_ids.finish(&shape),
             logprobs: self.logprobs.finish(&shape),
         })
     }
 }
 
-/// Finished `packed_top_k_logprobs` output for one choice, with the arrays as
-/// base64 segments.
-pub(super) struct TopKLogprobs {
+/// Finished `npy` output for one choice, with the arrays as base64 segments.
+pub(super) struct NpySegments {
     pub token_ids: Vec<Bytes>,
     pub logprobs: Vec<Bytes>,
 }
 
 /// Build the HTTP response for a non-streaming generate request whose choices
-/// carry `logprobs` as `top_k` blocks, one per choice in order.
+/// carry `logprobs` as `npy` blocks, one per choice in order.
 ///
 /// The response is serialized by serde with a random placeholder for each
 /// encoded array; the body then sends the encoded segments in place of the
 /// placeholders, with an exact `Content-Length`.
-pub(super) fn top_k_response(mut response: GenerateResponse, top_k: Vec<TopKLogprobs>) -> Response {
+pub(super) fn npy_logprobs_response(
+    mut response: GenerateResponse,
+    npy: Vec<NpySegments>,
+) -> Response {
     let tag = uuid::Uuid::new_v4().simple();
-    let mut arrays = Vec::with_capacity(2 * top_k.len());
-    for (index, (choice, logprobs)) in response.choices.iter_mut().zip(top_k).enumerate() {
-        let ids_placeholder = format!("vllm-top-k-{index}-token-ids-{tag}");
-        let logprobs_placeholder = format!("vllm-top-k-{index}-logprobs-{tag}");
+    let mut arrays = Vec::with_capacity(2 * npy.len());
+    for (index, (choice, logprobs)) in response.choices.iter_mut().zip(npy).enumerate() {
+        let ids_placeholder = format!("vllm-npy-{index}-token-ids-{tag}");
+        let logprobs_placeholder = format!("vllm-npy-{index}-logprobs-{tag}");
         choice.logprobs = Some(GenerateChoiceLogProbs::Tokens(GenerateLogProbs {
-            top_k: Some(PackedTopK {
+            npy: Some(NpyLogprobs {
                 token_ids: ids_placeholder.clone(),
                 logprobs: logprobs_placeholder.clone(),
             }),
@@ -272,11 +274,8 @@ pub(super) mod tests {
     use super::super::tests::position;
     use super::*;
 
-    /// Decoded `top_k` arrays: (token_ids, logprob bits).
-    pub(crate) fn decode_top_k(
-        block: &serde_json::Value,
-        shape: [usize; 2],
-    ) -> (Vec<i32>, Vec<u32>) {
+    /// Decoded `npy` arrays: (token_ids, logprob bits).
+    pub(crate) fn decode_npy(block: &serde_json::Value, shape: [usize; 2]) -> (Vec<i32>, Vec<u32>) {
         let words = |key: &str, descr: &str| {
             let bytes = STANDARD
                 .decode(block[key].as_str().expect("base64 string"))
@@ -294,7 +293,7 @@ pub(super) mod tests {
     }
 
     /// Engine slots `1..=k` of each row: (ids, logprob bits).
-    pub(crate) fn engine_top_k(rows: &[DecodedPositionLogprobs], k: usize) -> (Vec<i32>, Vec<u32>) {
+    pub(crate) fn engine_slots(rows: &[DecodedPositionLogprobs], k: usize) -> (Vec<i32>, Vec<u32>) {
         let slots = || rows.iter().flat_map(|p| &p.entries[1..=k]);
         (
             slots().map(|e| e.token_id as i32).collect(),
@@ -302,7 +301,7 @@ pub(super) mod tests {
         )
     }
 
-    fn push_rows(accumulator: &mut TopKLogprobsAccumulator, rows: Vec<DecodedPositionLogprobs>) {
+    fn push_rows(accumulator: &mut NpyLogprobsAccumulator, rows: Vec<DecodedPositionLogprobs>) {
         accumulator.push(rows.len(), Some(DecodedLogprobs { positions: rows }));
     }
 
@@ -331,7 +330,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn top_k_round_trip_preserves_engine_rows_and_raw_bits() {
+    fn npy_round_trip_preserves_engine_rows_and_raw_bits() {
         let nan_payload = f32::from_bits(0x7fc0_1234);
         // The first row is padded to a wider batch-wide top-k and truncated.
         let rows = [
@@ -349,7 +348,7 @@ pub(super) mod tests {
                 (3, nan_payload, 3),
             ]),
         ];
-        let mut accumulator = TopKLogprobsAccumulator::new(3);
+        let mut accumulator = NpyLogprobsAccumulator::new(3);
         push_rows(&mut accumulator, rows[..1].to_vec());
         push_rows(&mut accumulator, rows[1..].to_vec());
         let logprobs = accumulator.finish().unwrap();
@@ -357,9 +356,9 @@ pub(super) mod tests {
             "token_ids": String::from_utf8(logprobs.token_ids.concat()).unwrap(),
             "logprobs": String::from_utf8(logprobs.logprobs.concat()).unwrap(),
         });
-        let (token_ids, bits) = decode_top_k(&value, [2, 3]);
-        assert_eq!((token_ids.clone(), bits.clone()), engine_top_k(&rows, 3));
-        // Top-k slots only, in engine order.
+        let (token_ids, bits) = decode_npy(&value, [2, 3]);
+        assert_eq!((token_ids.clone(), bits.clone()), engine_slots(&rows, 3));
+        // Engine slots `1..=k` only, in engine order.
         assert_eq!(token_ids, vec![9, 7, 5, 1, 2, 3]);
         // No clamp: -0.0 sign, -inf and the NaN payload are preserved.
         assert_eq!(bits[3], (-0.0_f32).to_bits());

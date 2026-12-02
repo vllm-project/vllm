@@ -16765,11 +16765,33 @@ async fn raw_http_post(addr: &str, path: &str, body: String) -> (String, Vec<u8>
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn raw_generate_top_k_http_framing_through_production_serve_loop() {
+async fn raw_generate_npy_logprobs_http_framing_through_production_serve_loop() {
     // 20,000 positions: several encoded segments.
     let tokens: Vec<u32> = (100..20_100).collect();
+    // Caller order, not rank order: the engine scores these in slots `1..=k`.
+    let label_ids = [50_u32, 3, 41];
+    let rows = Logprobs {
+        positions: tokens
+            .iter()
+            .map(|&token_id| PositionLogprobs {
+                entries: [
+                    (token_id, -0.1, 1),
+                    (50, -3.0, 9),
+                    (3, -0.5, 2),
+                    (41, -2.0, 5),
+                ]
+                .into_iter()
+                .map(|(token_id, logprob, rank)| TokenLogprob {
+                    token_id,
+                    logprob,
+                    rank,
+                })
+                .collect(),
+            })
+            .collect(),
+    };
     let (chat, engine_task) = test_models_with_engine_outputs_and_backend_inner(
-        b"engine-raw-generate-top-k-framing".to_vec(),
+        b"engine-raw-generate-npy-framing".to_vec(),
         move |request_id| {
             RequestBatchOutputs {
                 outputs: vec![request_output_with_logprobs(
@@ -16777,14 +16799,19 @@ async fn raw_generate_top_k_http_framing_through_production_serve_loop() {
                     tokens.clone(),
                     Some(EngineCoreFinishReason::Stop),
                     None,
-                    Some(sample_logprobs_for_tokens(&tokens)),
+                    Some(rows),
                     None,
                 )],
                 ..Default::default()
             }
             .into()
         },
-        |_| {},
+        move |request| {
+            // `logprob_token_ids` alone reaches the engine, which derives `k`.
+            let params = request.sampling_params.as_ref().unwrap();
+            assert_eq!(params.logprobs, None);
+            assert_eq!(params.logprob_token_ids.as_deref(), Some(&label_ids[..]));
+        },
         Arc::new(FakeChatBackend::new()),
     )
     .await;
@@ -16818,12 +16845,12 @@ async fn raw_generate_top_k_http_framing_through_production_serve_loop() {
         },
     ));
 
-    // Top-k block: exact Content-Length.
+    // `npy` block: exact Content-Length.
     let request = json!({
         "model": "Qwen/Qwen1.5-0.5B-Chat",
         "token_ids": [11, 22],
-        "sampling_params": {"max_tokens": 20_000, "logprobs": 1},
-        "packed_top_k_logprobs": true
+        "sampling_params": {"max_tokens": 20_000, "logprob_token_ids": label_ids},
+        "logprobs_format": "npy"
     });
     let (head, body) = raw_http_post(&addr, "/inference/v1/generate", request.to_string()).await;
     assert!(head.starts_with("http/1.1 200"), "{head}");
@@ -16836,13 +16863,14 @@ async fn raw_generate_top_k_http_framing_through_production_serve_loop() {
     let logprobs = &json["choices"][0]["logprobs"];
     assert!(logprobs["content"].is_null());
     let npy = BASE64
-        .decode(logprobs["top_k"]["token_ids"].as_str().expect("token_ids"))
+        .decode(logprobs["npy"]["token_ids"].as_str().expect("token_ids"))
         .expect("base64");
     let ids = npy
-        .strip_prefix(crate::utils::npy_header("<i4", &[20_000, 1]).as_slice())
+        .strip_prefix(crate::utils::npy_header("<i4", &[20_000, 3]).as_slice())
         .expect("npy header");
-    assert_eq!(ids.len(), 4 * 20_000);
-    assert_eq!(ids[..4], 101_i32.to_le_bytes());
+    assert_eq!(ids.len(), 4 * 3 * 20_000);
+    let row: Vec<u8> = label_ids.iter().flat_map(|&id| (id as i32).to_le_bytes()).collect();
+    assert!(ids.chunks_exact(row.len()).all(|chunk| chunk == row));
 
     shutdown.cancel();
     server.await.expect("serve task").expect("serve_connections");

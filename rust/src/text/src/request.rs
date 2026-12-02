@@ -222,6 +222,16 @@ impl SamplingParams {
         }
     }
 
+    /// Sample logprobs per output token, as Python's `num_logprobs`:
+    /// `logprobs`, else the length of a non-empty `logprob_token_ids`.
+    pub fn num_logprobs(&self) -> Option<i32> {
+        self.logprobs.or_else(|| {
+            (self.logprob_token_ids.as_ref())
+                .filter(|ids| !ids.is_empty())
+                .map(|ids| ids.len() as i32)
+        })
+    }
+
     /// Validate explicit sampling-parameter invariants that do not depend on
     /// model defaults, vocabulary size, or prompt length.
     ///
