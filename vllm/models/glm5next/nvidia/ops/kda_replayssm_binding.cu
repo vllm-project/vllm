@@ -90,7 +90,7 @@ void step_impl(TensorView x, TensorView beta, TensorView f_a, TensorView g_a,
   check_tensor(u_ring, "u_ring", {S, H, R, D}, kDLFloat, 32, device, true);
   TVM_FFI_CHECK(u_ring.stride(1) == R * D && u_ring.stride(2) == D, ValueError)
       << "u_ring: inner dims not contiguous";
-  check_tensor(k_ring, "k_ring", {S, H, R, D}, kDLBfloat, 16, device, true);
+  check_tensor(k_ring, "k_ring", {S, H, R, D}, kDLFloat, 32, device, true);
   TVM_FFI_CHECK(k_ring.stride(1) == R * D && k_ring.stride(2) == D, ValueError)
       << "k_ring: inner dims not contiguous";
   check_tensor(g_ring, "g_ring", {S, H, R, D}, kDLFloat, 32, device, true);
@@ -162,8 +162,8 @@ void step_impl(TensorView x, TensorView beta, TensorView f_a, TensorView g_a,
   args.u_ring = reinterpret_cast<float*>(static_cast<char*>(u_ring.data_ptr()) +
                                          u_ring.byte_offset());
   args.u_ring_stride0 = u_ring.stride(0);
-  args.k_ring = reinterpret_cast<__nv_bfloat16*>(
-      static_cast<char*>(k_ring.data_ptr()) + k_ring.byte_offset());
+  args.k_ring = reinterpret_cast<float*>(static_cast<char*>(k_ring.data_ptr()) +
+                                         k_ring.byte_offset());
   args.k_ring_stride0 = k_ring.stride(0);
   args.g_ring = reinterpret_cast<float*>(static_cast<char*>(g_ring.data_ptr()) +
                                          g_ring.byte_offset());

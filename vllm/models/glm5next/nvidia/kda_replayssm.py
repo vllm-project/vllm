@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""GLM-5.3-Flash KDA ReplaySSM verify step (CUDA, sm_90a/100a/103a)."""
+"""GLM-5.3-Flash KDA ReplaySSM verify step (CUDA, sm_90a/100a/103a).
+
+FP32 checkpoint and (u, k, g) rings use FP16×FP16→FP32 record folds and TF32 readout.
+"""
 
 import functools
 import math
@@ -27,7 +30,7 @@ from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
 RING_LEN = 32
 WINDOW = 16
-RING_DTYPES = (torch.float32, torch.bfloat16, torch.float32)
+RING_DTYPES = (torch.float32, torch.float32, torch.float32)
 MATERIALIZE_LAYERS = 8
 _OPS = Path(__file__).parent / "ops"
 
@@ -238,10 +241,10 @@ def _materialize_kernel(
             i = 4 * layer
             ring_slot = tl.load(ring_slots + slot_offset).to(tl.int64)
             u = _slot_base(ptrs, strides, i + 1, ring_slot, tl.float32)
-            k = _slot_base(ptrs, strides, i + 2, ring_slot, tl.bfloat16)
+            k = _slot_base(ptrs, strides, i + 2, ring_slot, tl.float32)
             g = _slot_base(ptrs, strides, i + 3, ring_slot, tl.float32)
             u = tl.load(u + ring, mask=records, other=0.0)
-            k = tl.load(k + ring, mask=records, other=0.0).to(tl.float32)
+            k = tl.load(k + ring, mask=records, other=0.0)
             g = tl.load(g + ring, mask=records, other=0.0)
             # S_n = S_0 e^{G} + sum_j u_j (k_j e^{gates after j})^T, G the gate sum.
             after = tl.cumsum(g, axis=0, reverse=True) - g

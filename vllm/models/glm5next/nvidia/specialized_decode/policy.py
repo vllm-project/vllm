@@ -88,7 +88,7 @@ def _kda_restrictions(vllm_config) -> list[str]:
             "state (mamba cache dtype)"
         )
     if cache.use_kda_recoverssm:
-        reasons.append("ReplaySSM / RecoverSSM (--use-replayssm)")
+        reasons.append("RecoverSSM (--use-replayssm)")
     return reasons
 
 

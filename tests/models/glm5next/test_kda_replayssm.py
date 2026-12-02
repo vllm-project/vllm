@@ -42,7 +42,7 @@ class _Case:
         state0 = rand(n, h, D, D, scale=0.05)
 
         conv_bytes, state_bytes = conv0[0].nbytes, state0[0].nbytes
-        ring_bytes = h * R * D * (4 + 2 + 4)  # fp32 u, bf16 k, fp32 g
+        ring_bytes = h * R * D * 12  # fp32 u, k, g
         page = max(conv_bytes + state_bytes, ring_bytes)
         pages = torch.empty(2 * n + 1, page, dtype=torch.int8, device="cuda")
         pages.view(torch.bfloat16).normal_(generator=g)
@@ -199,6 +199,9 @@ def test_kda_replayssm_matches_per_token_state(t, heads, n):
         atol=3e-3,
         rtol=1e-2,
     )
+    records = (case.r0[0] + torch.arange(int(case.c[0]), device="cuda")) % R
+    keys = case.rings[1][int(case.ring_slot[0]), :, records]
+    assert (keys != keys.bfloat16().float()).any(), "keys stored at bf16 precision"
 
 
 def test_materialize_matches_fp64_replay():

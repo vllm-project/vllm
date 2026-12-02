@@ -35,7 +35,7 @@ struct Args {
   int64_t checkpoint_stride[4];     // in elements; checkpoint_stride[3] == 1
   float* u_ring;                    // inout [S, H, R, D] view
   int64_t u_ring_stride0;           // in elements; the other dims contiguous
-  __nv_bfloat16* k_ring;            // inout [S, H, R, D] view
+  float* k_ring;                    // inout [S, H, R, D] view
   int64_t k_ring_stride0;
   float* g_ring;  // inout [S, H, R, D] view
   int64_t g_ring_stride0;

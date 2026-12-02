@@ -254,7 +254,7 @@ struct PreBuf {
   __nv_bfloat16 hist[3][3][D];
   __nv_bfloat16 xw[T][3][D];  // rows q .. T - 1 zero
   float rec_g[L][D];
-  __nv_bfloat16 rec_k[L][D];
+  float rec_k[L][D];
 };
 template <int T>
 struct TokBuf {
@@ -389,8 +389,11 @@ __global__ void __launch_bounds__(NTHR, FZ ? 1 : 2)
         ptx::cp_async_16(
             sa(&s.B.pre.rec_g[j][64 + 4 * e]),
             a.g_ring + x.rslot * a.g_ring_stride0 + row + 64 + 4 * e);
-        ptx::cp_async_16(sa(&s.B.pre.rec_k[j][8 * e]),
-                         a.k_ring + x.rslot * a.k_ring_stride0 + row + 8 * e);
+        ptx::cp_async_16(sa(&s.B.pre.rec_k[j][4 * e]),
+                         a.k_ring + x.rslot * a.k_ring_stride0 + row + 4 * e);
+        ptx::cp_async_16(
+            sa(&s.B.pre.rec_k[j][64 + 4 * e]),
+            a.k_ring + x.rslot * a.k_ring_stride0 + row + 64 + 4 * e);
       }
       ptx::cp_async_commit();
       // the records' u in a second group: read only by the record product
@@ -567,7 +570,7 @@ __global__ void __launch_bounds__(NTHR, FZ ? 1 : 2)
 #pragma unroll
         for (int j = L - 1; j >= 0; --j) {
           const float gj = j < c ? s.B.pre.rec_g[j][d] : 0.f;
-          const float kj = j < c ? __bfloat162float(s.B.pre.rec_k[j][d]) : 0.f;
+          const float kj = j < c ? s.B.pre.rec_k[j][d] : 0.f;
           kw[j] = kj * fexp(suf);
           suf += gj;
         }
@@ -610,8 +613,7 @@ __global__ void __launch_bounds__(NTHR, FZ ? 1 : 2)
           s.B.tok.kt[t][d] = khat[t] * fexp(-gcum[t]);
           if (t < q) {
             const int64_t row = (ring_base + ((r0 + c + t) & (R - 1))) * D + d;
-            a.k_ring[rslot * a.k_ring_stride0 + row] =
-                __float2bfloat16_rn(khat[t]);
+            a.k_ring[rslot * a.k_ring_stride0 + row] = khat[t];
             a.g_ring[rslot * a.g_ring_stride0 + row] = gk[t];
           }
         }
