@@ -296,6 +296,9 @@ class OpenAIServingResponses(GenerateBaseServing):
             )
             if stored_messages is not None:
                 previous_messages = stored_messages.copy()
+                if not self.use_harmony and prev_response.instructions:
+                    # construct_input_messages prepends one instructions message.
+                    previous_messages = previous_messages[1:]
             previous_response_outputs = list(prev_response.output)
 
         return await self.online_renderer.render_responses(
