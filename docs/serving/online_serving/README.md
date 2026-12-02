@@ -116,11 +116,10 @@ The `timeout_s` query parameter sets how long to wait for each engine rank befor
 
 Use `/health_generate` for readiness checks and keep `/health` for liveness checks, so that a sleeping or temporarily slow server is taken out of rotation instead of restarted. `/health_generate` is not authenticated with `--api-key`, like `/health`.
 
-While elastic EP is scaling, inference routes and `/health_generate` return 503
-with an `{"error": ...}` body. `/health` and `/is_scaling_elastic_ep` remain
-queryable; `/scale_elastic_ep` remains available for correlated external
-operations. The Rust frontend (`VLLM_USE_RUST_FRONTEND=1`) does not serve
-`/health_generate` yet.
+In the Python frontend, inference routes and `/health_generate` return 503
+with an `{"error": ...}` body during Elastic EP scaling. `/health` and
+`/is_scaling_elastic_ep` remain queryable. `/scale_elastic_ep` remains
+available for correlated external operations.
 
 ### Metrics APIs
 

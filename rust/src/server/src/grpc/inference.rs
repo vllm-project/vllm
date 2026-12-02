@@ -398,7 +398,9 @@ pub(super) fn chat_error_to_status(error: vllm_chat::Error) -> Status {
 
 fn kind_to_status(kind: vllm_text::ErrorKind, message: String) -> Status {
     match kind {
-        vllm_text::ErrorKind::InvalidRequest { .. } => Status::invalid_argument(message),
+        vllm_text::ErrorKind::InvalidRequest { .. } | vllm_text::ErrorKind::Unprocessable => {
+            Status::invalid_argument(message)
+        }
         vllm_text::ErrorKind::Unavailable => Status::unavailable(message),
         vllm_text::ErrorKind::Internal => Status::internal(message),
     }
