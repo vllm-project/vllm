@@ -362,7 +362,7 @@ mod tests {
 
     fn unique_name() -> String {
         let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        format!("vllm_ring_{}_{id}", std::process::id())
+        format!("vllm-mm-shm-test-ring-{}-{id}", std::process::id())
     }
 
     fn create_buffer(size: usize) -> SingleWriterShmRingBuffer {
@@ -380,7 +380,7 @@ mod tests {
         };
         assert!(error.to_string().contains("File exists"), "{error}");
         assert!(
-            shm_name_exists(&name),
+            std::path::Path::new(&format!("/dev/shm/{name}")).exists(),
             "a failed create must not unlink the existing segment"
         );
     }
@@ -392,16 +392,17 @@ mod tests {
         // segment was created.
         let result = SingleWriterShmRingBuffer::create(usize::MAX / 2, &name);
         assert!(result.is_err());
-        assert!(!shm_name_exists(&name));
+        assert!(!std::path::Path::new(&format!("/dev/shm/{name}")).exists());
     }
 
     #[test]
     fn drop_unlinks_the_segment() {
         let name = unique_name();
         let buffer = SingleWriterShmRingBuffer::create(1024, &name).unwrap();
-        assert!(shm_name_exists(&name));
+        let path = format!("/dev/shm/{name}");
+        assert!(std::path::Path::new(&path).exists());
         drop(buffer);
-        assert!(!shm_name_exists(&name));
+        assert!(!std::path::Path::new(&path).exists());
     }
 
     fn shm_name_exists(name: &str) -> bool {
