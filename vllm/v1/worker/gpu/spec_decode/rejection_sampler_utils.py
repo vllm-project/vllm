@@ -3,13 +3,17 @@
 import torch
 
 from vllm.triton_utils import tl, tldevice, triton
-from vllm.v1.spec_decode.fly import compute_fly_entropy
 from vllm.v1.worker.gpu.sample.gumbel import (
     gumbel_block_argmax,
     spec_step_seed,
     tl_rand32,
 )
 from vllm.v1.worker.gpu.sample.watermark import philox_gumbel_block_argmax
+from vllm.v1.worker.gpu.spec_decode.draft_logits import (
+    DraftLogitsCache,
+    draft_logits_row,
+)
+from vllm.v1.worker.gpu.spec_decode.fly import compute_fly_entropy
 
 
 @triton.jit
@@ -141,6 +145,8 @@ def _compute_global_logprobs_and_logsumexp(
     draft_logits_ptr,
     draft_logits_stride_0,
     draft_logits_stride_1,
+    draft_vocab_size,
+    draft_logits_row_mapping_ptr,
     # [num_logits, num_blocks]
     draft_local_max_ptr,
     draft_local_max_stride,
@@ -170,10 +176,13 @@ def _compute_global_logprobs_and_logsumexp(
         draft_logit = (
             tl.load(
                 draft_logits_ptr
-                + req_state_idx * draft_logits_stride_0
+                + tl.maximum(
+                    draft_logits_row(req_state_idx, draft_logits_row_mapping_ptr), 0
+                )
+                * draft_logits_stride_0
                 + draft_step * draft_logits_stride_1
                 + token,
-                mask=mask,
+                mask=mask & (token < draft_vocab_size),
                 other=float("-inf"),
             ).to(tl.float32)
             / temp
@@ -205,7 +214,8 @@ def _is_bonus_logit(expanded_local_pos_ptr, logit_idx, num_logits):
     return next_local_pos == 0
 
 
-@triton.jit
+# num_logits only bounds the bonus-logit lookahead; one kernel serves every value.
+@triton.jit(do_not_specialize=["num_logits"])
 def _compute_local_logits_stats_kernel(
     # [num_logits, num_blocks]
     target_local_argmax_ptr,
@@ -229,6 +239,8 @@ def _compute_local_logits_stats_kernel(
     draft_logits_ptr,
     draft_logits_stride_0,
     draft_logits_stride_1,
+    draft_vocab_size,
+    draft_logits_row_mapping_ptr,
     # [num_logits]
     expanded_idx_mapping_ptr,
     # [num_logits]
@@ -252,13 +264,14 @@ def _compute_local_logits_stats_kernel(
 
     block_idx = tl.program_id(1)
     block_offsets = block_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    mask = block_offsets < vocab_size
+    target_mask = block_offsets < vocab_size
+    draft_mask = block_offsets < draft_vocab_size
 
     if temp == 0.0:
         # Greedy sampling. Only the target max/argmax are needed.
         target_logits = tl.load(
             target_logits_ptr + logit_idx * target_logits_stride + block_offsets,
-            mask=mask,
+            mask=target_mask,
             other=float("-inf"),
         ).to(tl.float32)
         value, idx = tl.max(target_logits, axis=0, return_indices=True)
@@ -277,7 +290,7 @@ def _compute_local_logits_stats_kernel(
         # Get local target max and summed exponentials.
         target_logits = tl.load(
             target_logits_ptr + logit_idx * target_logits_stride + block_offsets,
-            mask=mask,
+            mask=target_mask,
             other=float("-inf"),
         ).to(tl.float32)
         target_max, target_sumexp = _compute_max_and_sumexp(target_logits)
@@ -297,10 +310,13 @@ def _compute_local_logits_stats_kernel(
             draft_logits = (
                 tl.load(
                     draft_logits_ptr
-                    + req_state_idx * draft_logits_stride_0
+                    + tl.maximum(
+                        draft_logits_row(req_state_idx, draft_logits_row_mapping_ptr), 0
+                    )
+                    * draft_logits_stride_0
                     + draft_step_idx * draft_logits_stride_1
                     + block_offsets,
-                    mask=mask,
+                    mask=draft_mask,
                     other=float("-inf"),
                 ).to(tl.float32)
                 / temp
@@ -337,6 +353,8 @@ def _compute_cumulative_log_p_kernel(
     draft_logits_ptr,
     draft_logits_stride_0,
     draft_logits_stride_1,
+    draft_vocab_size,
+    draft_logits_row_mapping_ptr,
     # [num_logits, num_blocks]
     draft_local_max_ptr,
     draft_local_max_stride,
@@ -386,6 +404,8 @@ def _compute_cumulative_log_p_kernel(
                     draft_logits_ptr,
                     draft_logits_stride_0,
                     draft_logits_stride_1,
+                    draft_vocab_size,
+                    draft_logits_row_mapping_ptr,
                     draft_local_max_ptr,
                     draft_local_max_stride,
                     draft_local_sumexp_ptr,
@@ -399,7 +419,7 @@ def _compute_cumulative_log_p_kernel(
         tl.store(cumulative_log_p_ptr + logit_idx, log_p)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_logits"])
 def _compute_local_residual_mass_kernel(
     # [num_logits, num_blocks]
     local_residual_mass_ptr,
@@ -419,6 +439,8 @@ def _compute_local_residual_mass_kernel(
     draft_logits_ptr,
     draft_logits_stride_0,
     draft_logits_stride_1,
+    draft_vocab_size,
+    draft_logits_row_mapping_ptr,
     # [num_logits, num_blocks]
     draft_local_max_ptr,
     draft_local_max_stride,
@@ -479,6 +501,8 @@ def _compute_local_residual_mass_kernel(
         draft_logits_ptr,
         draft_logits_stride_0,
         draft_logits_stride_1,
+        draft_vocab_size,
+        draft_logits_row_mapping_ptr,
         draft_local_max_ptr,
         draft_local_max_stride,
         draft_local_sumexp_ptr,
@@ -528,6 +552,8 @@ def _rejection_kernel(
     draft_logits_ptr,
     draft_logits_stride_0,
     draft_logits_stride_1,
+    draft_vocab_size,
+    draft_logits_row_mapping_ptr,
     # [num_logits, num_blocks]
     draft_local_max_ptr,
     draft_local_max_stride,
@@ -676,6 +702,8 @@ def _rejection_kernel(
                         draft_logits_ptr,
                         draft_logits_stride_0,
                         draft_logits_stride_1,
+                        draft_vocab_size,
+                        draft_logits_row_mapping_ptr,
                         draft_local_max_ptr,
                         draft_local_max_stride,
                         draft_local_sumexp_ptr,
@@ -716,8 +744,11 @@ def _rejection_kernel(
                     else:
                         rejected_argmax = target_argmax
                         entropy = tl.load(fly_entropy_ptr + logit_idx)
+                        # Synthetic acceptance never defers, so the pinned
+                        # acceptance length is unchanged by the FLy overlay.
                         verifying = (
-                            can_defer
+                            (not SYNTHETIC_MODE)
+                            and can_defer
                             and i + FLY_WINDOW_SIZE < num_draft_tokens
                             and entropy >= fly_entropy_threshold
                         )
@@ -793,6 +824,7 @@ def _seeded_resample_argmax(
         None,  # logits_cache_col_ptr
         None,  # logits_cache_source_ptr
         0,  # logits_cache_source_stride
+        None,  # logits_cache_row_mapping_ptr
         vocab_size,
         IS_DRAFTING=False,
         APPLY_TEMPERATURE=False,
@@ -817,6 +849,8 @@ def _resample_kernel(
     draft_logits_ptr,
     draft_logits_stride_0,
     draft_logits_stride_1,
+    draft_vocab_size,
+    draft_logits_row_mapping_ptr,
     # [num_reqs]
     draft_rejected_logsumexp_ptr,
     # [num_reqs]
@@ -851,6 +885,7 @@ def _resample_kernel(
     CONTEXT_WIDTH: tl.constexpr,
     WATERMARK: tl.constexpr,
     DEDUPLICATE_CONTEXTS: tl.constexpr,
+    SKIP_MASKED_BLOCKS: tl.constexpr,
 ):
     req_idx = tl.program_id(0)
     resample_idx = tl.load(rejected_step_ptr + req_idx)
@@ -875,12 +910,28 @@ def _resample_kernel(
 
     block_idx = tl.program_id(1)
     block = block_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    mask = block < vocab_size
+    target_mask = block < vocab_size
+    draft_mask = block < draft_vocab_size
     target_logits = tl.load(
         target_logits_ptr + resample_token_idx * target_logits_stride + block,
-        mask=mask,
+        mask=target_mask,
         other=float("-inf"),
     ).to(tl.float32)
+
+    if SKIP_MASKED_BLOCKS and tl.max(target_logits, axis=0) == float("-inf"):
+        # No target token survives in this block (e.g. top-k/top-p masked it),
+        # so neither does the residual: skip the draft load and the Gumbel draw.
+        tl.store(
+            resampled_local_argmax_ptr
+            + req_idx * resampled_local_argmax_stride
+            + block_idx,
+            block_idx * BLOCK_SIZE,
+        )
+        tl.store(
+            resampled_local_max_ptr + req_idx * resampled_local_max_stride + block_idx,
+            float("-inf"),
+        )
+        return
 
     # Compute the residual logits to resample the rejected token from.
     is_watermarked = False
@@ -911,10 +962,13 @@ def _resample_kernel(
         draft_logits = (
             tl.load(
                 draft_logits_ptr
-                + req_state_idx * draft_logits_stride_0
+                + tl.maximum(
+                    draft_logits_row(req_state_idx, draft_logits_row_mapping_ptr), 0
+                )
+                * draft_logits_stride_0
                 + resample_idx * draft_logits_stride_1
                 + block,
-                mask=mask,
+                mask=draft_mask,
                 other=float("-inf"),
             ).to(tl.float32)
             / temp
@@ -966,7 +1020,7 @@ def _resample_kernel(
         if is_watermarked & (temp != 0.0) & ~skip_watermarking:
             watermark_value, idx = philox_gumbel_block_argmax(
                 residual_logits,
-                mask,
+                target_mask,
                 block_idx,
                 contexts_ptr + resample_token_idx * contexts_stride,
                 watermark_key_0.to(tl.uint32),
@@ -980,7 +1034,7 @@ def _resample_kernel(
             value, idx = _seeded_resample_argmax(
                 residual_logits,
                 block,
-                mask,
+                target_mask,
                 resample_token_idx,
                 expanded_idx_mapping_ptr,
                 temp_ptr,
@@ -993,7 +1047,7 @@ def _resample_kernel(
         value, idx = _seeded_resample_argmax(
             residual_logits,
             block,
-            mask,
+            target_mask,
             resample_token_idx,
             expanded_idx_mapping_ptr,
             temp_ptr,
@@ -1085,8 +1139,7 @@ def _insert_resampled_kernel(
 def rejection_sample(
     # [num_logits, V]
     target_logits: torch.Tensor,
-    # [max_num_reqs, num_speculative_steps, V]
-    draft_logits: torch.Tensor | None,
+    draft_logits_cache: DraftLogitsCache | None,
     # [num_logits]
     draft_sampled: torch.Tensor,
     # [num_reqs + 1]
@@ -1115,8 +1168,14 @@ def rejection_sample(
     fly_window_size: int = 0,
     fly_entropy_threshold: float = 0.3,
     fly_entropy_top_k: int = 3,
+    skip_masked_vocab_blocks: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     assert target_logits.ndim == 2 and target_logits.stride(-1) == 1
+    draft_logits = None
+    draft_logits_row_mapping = None
+    if draft_logits_cache is not None:
+        draft_logits = draft_logits_cache.values
+        draft_logits_row_mapping = draft_logits_cache.row_mapping
     assert draft_logits is None or (
         draft_logits.ndim == 3 and draft_logits.stride(-1) == 1
     )
@@ -1158,16 +1217,16 @@ def rejection_sample(
         watermark_key_1 = watermark_key >> 32
     draft_logits_stride_0 = 0
     draft_logits_stride_1 = 0
+    draft_vocab_size = vocab_size
     if has_draft_logits := draft_logits is not None:
+        draft_vocab_size = draft_logits.size(-1)
+        assert draft_vocab_size <= vocab_size
         draft_logits_stride_0 = draft_logits.stride(0)
         draft_logits_stride_1 = draft_logits.stride(1)
-        # In some cases (e.g. MiMo v2.5 Pro + DFlash) the target model's
-        # vocab size is larger than the draft's due to padding.
-        vocab_size = min(vocab_size, draft_logits.size(-1))
 
     fly_entropy = None
     if fly_window_size > 0:
-        assert synthetic_conditional_rates is None and not use_block_verification
+        assert not use_block_verification
         fly_entropy = compute_fly_entropy(
             target_logits[:, :vocab_size], fly_entropy_top_k, from_logits=True
         )
@@ -1209,6 +1268,8 @@ def rejection_sample(
         draft_logits,
         draft_logits_stride_0,
         draft_logits_stride_1,
+        draft_vocab_size,
+        draft_logits_row_mapping,
         expanded_idx_mapping,
         expanded_local_pos,
         temperature,
@@ -1241,6 +1302,8 @@ def rejection_sample(
             draft_logits,
             draft_logits_stride_0,
             draft_logits_stride_1,
+            draft_vocab_size,
+            draft_logits_row_mapping,
             draft_local_max,
             draft_local_max.stride(0),
             draft_local_sumexp,
@@ -1275,6 +1338,8 @@ def rejection_sample(
                 draft_logits,
                 draft_logits_stride_0,
                 draft_logits_stride_1,
+                draft_vocab_size,
+                draft_logits_row_mapping,
                 draft_local_max,
                 draft_local_max.stride(0),
                 draft_local_sumexp,
@@ -1321,6 +1386,8 @@ def rejection_sample(
         draft_logits,
         draft_logits_stride_0,
         draft_logits_stride_1,
+        draft_vocab_size,
+        draft_logits_row_mapping,
         draft_local_max,
         draft_local_max.stride(0),
         draft_local_sumexp,
@@ -1368,6 +1435,8 @@ def rejection_sample(
         draft_logits,
         draft_logits_stride_0,
         draft_logits_stride_1,
+        draft_vocab_size,
+        draft_logits_row_mapping,
         draft_rejected_logsumexp,
         num_sampled,
         cu_num_logits,
@@ -1391,6 +1460,7 @@ def rejection_sample(
         CONTEXT_WIDTH=context_width,
         WATERMARK=watermark,
         DEDUPLICATE_CONTEXTS=watermarking_skip_mask is not None,
+        SKIP_MASKED_BLOCKS=skip_masked_vocab_blocks,
     )
 
     # Insert the resampled tokens into the output sampled.
@@ -1407,5 +1477,8 @@ def rejection_sample(
         expanded_idx_mapping,
         temperature,
         PADDED_RESAMPLE_NUM_BLOCKS=padded_resample_num_blocks,
+        # The kernel reads and updates num_sampled in place. Multiple warps can
+        # observe the increment before loading the original resampling index.
+        num_warps=1,
     )
     return sampled, num_sampled
