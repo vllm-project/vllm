@@ -539,28 +539,22 @@ def byte_view(cache: torch.Tensor) -> torch.Tensor:
     )
 
 
-# Dims of a `KVCacheSpec.slice_for_tp_transfer` view: its blocks, what TP
-# shards (a rank holds a run of it, or a copy of all of it) and its states,
-# from the end as head slots add a dim before them.
-_VIEW_DIM_B, _VIEW_DIM_TP, _VIEW_DIM_N = 0, 1, -2
-
-
 def view_block_size_ratio(
     views: dict[str, torch.Tensor], other_views: dict[str, torch.Tensor]
 ) -> int:
     """How many blocks of the other side a block of ours holds, from the
-    states of both sides' `KVCacheSpec.slice_for_tp_transfer` views of a
-    layer."""
+    states (dim -2) of both sides' `KVCacheSpec.slice_for_tp_transfer` views
+    of a layer."""
     for name, view in views.items():
         if name in other_views:
-            num_states = other_views[name].shape[_VIEW_DIM_N]
-            if view.shape[_VIEW_DIM_N] % num_states:
+            num_states = other_views[name].shape[-2]
+            if view.shape[-2] % num_states:
                 raise NotImplementedError(
-                    f"A block of {name!r} holds {view.shape[_VIEW_DIM_N]} states "
+                    f"A block of {name!r} holds {view.shape[-2]} states "
                     f"here, which is not a multiple of the other side's "
                     f"{num_states}."
                 )
-            return view.shape[_VIEW_DIM_N] // num_states
+            return view.shape[-2] // num_states
     return 1
 
 
@@ -596,7 +590,7 @@ def pair_shards(
     """Pair a TP rank's `KVCacheSpec.slice_for_tp_transfer` views with those of
     the ranks of another TP size: other rank -> `(shard, other shard)` pairs.
 
-    Both sides cut what TP shards of a view into shards of one length, the
+    Both sides cut what TP shards of a view (dim 1) into shards of one length, the
     longest that fits both, so equal TP sizes leave the views whole. Side by
     side in rank order, the shards of a side are the whole layer:
 
@@ -616,9 +610,9 @@ def pair_shards(
                 "layer the same way."
             )
         other_view = other_views[name]
-        length = math.gcd(view.shape[_VIEW_DIM_TP], other_view.shape[_VIEW_DIM_TP])
-        shards = view.split(length, dim=_VIEW_DIM_TP)
-        other_shards = other_view.split(length, dim=_VIEW_DIM_TP)
+        length = math.gcd(view.shape[1], other_view.shape[1])
+        shards = view.split(length, dim=1)
+        other_shards = other_view.split(length, dim=1)
         num_shards = tp_size * len(shards)
         other_num_shards = other_tp_size * len(other_shards)
         copies = shards if num_shards > other_num_shards else other_shards
