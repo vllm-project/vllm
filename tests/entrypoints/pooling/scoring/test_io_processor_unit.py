@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Unit tests for ScoringIOProcessor helpers."""
 
+import asyncio
 import json
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -20,6 +21,8 @@ from transformers import (
 
 from vllm import PoolingParams, TokensPrompt
 from vllm.config import ModelConfig, VllmConfig
+from vllm.connections import MediaRequestDownloadSizeExceededError
+from vllm.entrypoints.pooling.base.io_processor import PoolingIOProcessor
 from vllm.entrypoints.pooling.scoring.io_processor import (
     BiEncoderIOProcessor,
     CrossEncoderIOProcessor,
@@ -27,19 +30,31 @@ from vllm.entrypoints.pooling.scoring.io_processor import (
     LateInteractionIOProcessor,
     _apply_post_tokenization_to_token_type_ids,
 )
-from vllm.entrypoints.pooling.scoring.types import ScoringData
+from vllm.entrypoints.pooling.scoring.types import ScoreContentPartParam, ScoringData
 from vllm.entrypoints.pooling.scoring.utils import compress_token_type_ids
 from vllm.entrypoints.pooling.types import (
+    EncodeCMPLRenderParams,
     OfflineScoringInputsContext,
+    PoolingEngineInput,
     ScoringRenderParams,
 )
+from vllm.exceptions import VLLMValidationError
 from vllm.model_executor.models.jina_vl import JinaVLForSequenceClassification
 from vllm.multimodal.utils import encode_image_url
 from vllm.outputs import PoolingOutput, PoolingRequestOutput, RequestError
 from vllm.renderers import TokenizeParams
-from vllm.renderers.chat_utils import ChatTemplateConfig
+from vllm.renderers.chat_utils import (
+    AsyncMultiModalItemTracker,
+    ChatTemplateConfig,
+    MultiModalItemTracker,
+)
+from vllm.renderers.chat_utils.item_tracker import (
+    MediaRequestBudgets,
+    use_media_request_budgets,
+)
 from vllm.renderers.hf import HfRenderer
 from vllm.tokenizers import TokenizerLike
+from vllm.tokenizers.hf import get_cached_tokenizer
 
 pytestmark = pytest.mark.skip_global_cleanup
 
@@ -93,11 +108,79 @@ def llm_reranker_processor(tmp_path, scoring_tokenizer):
             enforce_eager=True,
         )
     )
-    renderer = HfRenderer(config, TokenizersBackend.from_pretrained(tmp_path))
+    tokenizer = get_cached_tokenizer(TokenizersBackend.from_pretrained(tmp_path))
+    renderer = HfRenderer(config, tokenizer)
     try:
         yield CrossEncoderIOProcessor(config, renderer, ChatTemplateConfig())
     finally:
         renderer.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("budget_attr", "limit_env", "limit_setting", "limit_bytes", "error_type"),
+    [
+        ("decoded_budget", "VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES", "8", 8, ValueError),
+        (
+            "download_budget",
+            "VLLM_MAX_MEDIA_REQUEST_DOWNLOAD_SIZE_MB",
+            "1",
+            1 << 20,
+            MediaRequestDownloadSizeExceededError,
+        ),
+    ],
+)
+async def test_pooling_workers_share_only_their_request_media_budget(
+    llm_reranker_processor,
+    monkeypatch,
+    budget_attr,
+    limit_env,
+    limit_setting,
+    limit_bytes,
+    error_type,
+):
+    monkeypatch.setenv(limit_env, limit_setting)
+
+    class AccountingProcessor(PoolingIOProcessor):
+        def render(self, render_params):
+            tracker = MultiModalItemTracker(self.model_config)
+            getattr(tracker, budget_attr).charge(limit_bytes)
+            return super().render(render_params)
+
+    processor = AccountingProcessor(
+        llm_reranker_processor.vllm_config,
+        llm_reranker_processor.renderer,
+        ChatTemplateConfig(),
+    )
+    params = EncodeCMPLRenderParams(
+        prompts=TokensPrompt(prompt_token_ids=[3]),
+        tok_params=TokenizeParams(max_total_tokens=64),
+        prompt_extras=None,
+        skip_mm_cache=False,
+        params=PoolingParams(),
+        lora_requests=None,
+        priorities=0,
+    )
+
+    budget = MediaRequestBudgets()
+    with use_media_request_budgets(budget):
+        tracker = AsyncMultiModalItemTracker(processor.model_config)
+        getattr(tracker, budget_attr).charge(1)
+
+    rejected: PoolingEngineInput | BaseException
+    accepted: PoolingEngineInput | BaseException
+    rejected, accepted = await asyncio.gather(
+        processor.render_async(params, budget),
+        processor.render_async(params, MediaRequestBudgets()),
+        return_exceptions=True,
+    )
+    assert isinstance(rejected, error_type)
+    assert limit_env in str(rejected)
+    assert not isinstance(accepted, BaseException)
+    prompt = accepted["prompts"]
+    assert prompt["type"] == "token"
+    assert prompt["prompt_token_ids"] == [3]
+    assert getattr(MultiModalItemTracker(processor.model_config), budget_attr).used == 0
 
 
 def test_llm_reranker_tokenization_is_independent_of_nonbinding_doc_limit(
@@ -157,6 +240,29 @@ def test_offline_scoring_uses_default_template_unless_overridden(
 
     assert text == expected
     assert prompt["prompt_token_ids"] == processor.tokenizer.encode(expected)
+
+
+@pytest.mark.parametrize(
+    "request_kwargs,expected",
+    [(None, "a a bc"), ({"instruction": "bc"}, "bc a bc")],
+)
+def test_scoring_uses_default_chat_template_kwargs_unless_overridden(
+    llm_reranker_processor, request_kwargs, expected
+):
+    """`--default-chat-template-kwargs` reaches `/score` and `/rerank` templates,
+    and request-level `chat_template_kwargs` still take precedence."""
+    processor = llm_reranker_processor
+    processor.template_kwargs = {"instruction": "a"}
+    text, _ = processor.get_score_prompt(
+        "a",
+        "bc",
+        {},
+        chat_template="{{ instruction }} {{ messages[0].content }} "
+        "{{ messages[1].content }}",
+        chat_template_kwargs=request_kwargs,
+    )
+
+    assert text == expected
 
 
 @pytest.mark.parametrize(
@@ -371,7 +477,8 @@ def multimodal_reranker_processor(tmp_path, request, scoring_tokenizer):
             enforce_eager=True,
         )
     )
-    renderer = HfRenderer(config, TokenizersBackend.from_pretrained(tmp_path))
+    tokenizer = get_cached_tokenizer(TokenizersBackend.from_pretrained(tmp_path))
+    renderer = HfRenderer(config, tokenizer)
     try:
         yield CrossEncoderIOProcessor(
             config,
@@ -443,15 +550,30 @@ def test_scoring_text_limits_share_budget_across_blocks_and_keep_images(
 def test_scoring_text_limit_is_independent_of_adjacent_block_boundaries(
     multimodal_reranker_processor,
 ):
+    processor = multimodal_reranker_processor
     # This tokenizer splits "abc" into three tokens, but "a" and "bc" into one each.
     for document in (
         "abc",
         [{"type": "text", "text": "a"}, {"type": "text", "text": "bc"}],
     ):
-        prompt, _ = multimodal_reranker_processor.get_score_prompt(
+        prompt, _ = processor.get_score_prompt(
             "a", document, {}, chat_template=_BLOCK_TEMPLATE, max_tokens_per_doc=2
         )
         assert prompt == "query:adocument:ab"
+
+    max_chars = 2 * processor.model_config.max_model_len
+    max_chars *= processor.tokenizer.max_chars_per_token
+    split_document: list[ScoreContentPartParam] = [
+        {"type": "text", "text": "a" * (max_chars // 2)},
+        {"type": "text", "text": "b" * (max_chars - max_chars // 2)},
+    ]
+    assert processor.valid_inputs("a", {"content": split_document}).data_2 == [
+        split_document
+    ]
+
+    split_document.append({"type": "text", "text": "b"})
+    with pytest.raises(VLLMValidationError, match="Scoring document contains"):
+        processor.valid_inputs("a", {"content": split_document})
 
 
 @pytest.mark.parametrize("multimodal_reranker_processor", ["qwen3_vl"], indirect=True)
@@ -477,7 +599,19 @@ def test_string_scoring_templates_keep_model_placeholders(
 def test_scoring_detects_structured_content_with_saved_template(
     multimodal_reranker_processor,
 ):
-    prompt, _ = multimodal_reranker_processor.get_score_prompt(
+    processor = multimodal_reranker_processor
+    prompt, _ = processor.get_score_prompt(
         "a", "bc", {}, chat_template_content_format="auto"
     )
     assert prompt == "query:adocument:bc"
+
+    document = "bc"
+    max_chars = 2 * processor.model_config.max_model_len
+    max_chars *= processor.tokenizer.max_chars_per_token
+    # The inputs fit before the saved template adds the role labels.
+    query = "a" * (max_chars - len(document))
+    assert processor.valid_inputs(query, document).data_1 == [query]
+    with pytest.raises(VLLMValidationError, match="Scoring prompt contains"):
+        processor.get_score_prompt(
+            query, document, {}, chat_template_content_format="auto"
+        )

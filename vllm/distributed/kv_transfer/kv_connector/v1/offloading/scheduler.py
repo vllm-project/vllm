@@ -61,6 +61,7 @@ from vllm.v1.kv_offload.base import (
     TierFilter,
     TierMatcher,
 )
+from vllm.v1.kv_offload.config import OffloadAccessMode
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
@@ -191,10 +192,13 @@ class _StoreJobSink:
             keys, req_context, trigger=self._trigger
         )
         if output is None:
-            self._scheduler._connector_stats.increase_counter(
-                _ConnectorMetricName.ALLOCATION_FAILURE
-            )
+            self.record_allocation_failure()
         return output
+
+    def record_allocation_failure(self) -> None:
+        self._scheduler._connector_stats.increase_counter(
+            _ConnectorMetricName.ALLOCATION_FAILURE
+        )
 
     def add_job(
         self,
@@ -253,6 +257,10 @@ class OffloadingConnectorScheduler:
         self._ready_ranks: set[int] = set()
         if not self._offloading_enabled:
             logger.info("KV offloading is off until every worker is ready")
+        # Direction(s) in which this manager may transfer data. Lookups are
+        # skipped when it cannot read, and the store handlers do not run when
+        # it cannot write.
+        self.access_mode: OffloadAccessMode = spec.access_mode
         self._connector_stats = OffloadingConnectorStats()
         self.num_hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens
 
@@ -291,8 +299,12 @@ class OffloadingConnectorScheduler:
         self._current_batch_sync_loads: set[ReqId] = set()
         self._current_batch_sync_load_bytes = 0
         self._current_batch_jobs_to_flush: set[int] = set()
-        # GPU block IDs allocated in the current engine step
-        self._current_batch_allocated_block_ids: set[int] = set()
+        # Blocks that may be written in the current engine step.
+        # update_state_after_alloc adds this connector's load destinations.
+        # Every step also takes zeroing and CoW ids from SchedulerOutput.
+        # A scheduled forward, including a same-step sync load, also adds
+        # every post-prefix block in its block table, including MTP reservations.
+        self._current_batch_write_candidate_block_ids: set[int] = set()
         # if GPU prefix caching is enabled,
         # Track loaded chunks to avoid redundant loads.
         self._chunks_being_loaded: set[OffloadKey] | None = (
@@ -959,7 +971,11 @@ class OffloadingConnectorScheduler:
             request.skip_reading_external_kv
             or req_status.load_failed
             or not self._offloading_enabled
+            or not self.access_mode.can_read
         ):
+            # A manager that cannot read is never queried, so it serves no
+            # external hits; nor does an engine still waiting for its workers
+            # (async_init).
             num_hit_tokens = 0
         else:
             lookup_start = time.monotonic()
@@ -1066,22 +1082,20 @@ class OffloadingConnectorScheduler:
         self, request: Request, blocks: KVCacheBlocks, num_external_tokens: int
     ):
         req_status = self._req_status[request.request_id]
-        # Include allocations made by other connectors in a MultiConnector.
-        # Full-attention prefix hits were touched, not allocated.
         num_locally_computed_tokens = req_status.num_locally_computed_tokens
-        for group_idx, group_blocks in enumerate(blocks.blocks):
-            if group_idx not in self._groups_sharing_offload_pool:
-                continue
-            num_prefix_blocks = self._num_prefix_blocks(
-                group_idx, num_locally_computed_tokens
-            )
-            self._current_batch_allocated_block_ids.update(
-                block.block_id
-                for block in group_blocks[num_prefix_blocks:]
-                if block.block_id != 0
-            )
-
         if num_external_tokens == 0:
+            # Includes sibling-managed loads, whose destinations are unknown here.
+            for group_idx, group_blocks in enumerate(blocks.blocks):
+                if group_idx not in self._groups_sharing_offload_pool:
+                    continue
+                num_prefix_blocks = self._num_prefix_blocks(
+                    group_idx, num_locally_computed_tokens
+                )
+                self._current_batch_write_candidate_block_ids.update(
+                    block.block_id
+                    for block in group_blocks[num_prefix_blocks:]
+                    if block.block_id != 0
+                )
             return
 
         # prepare_load() below pins keys that get_num_new_matched_tokens()
@@ -1186,6 +1200,11 @@ class OffloadingConnectorScheduler:
             dst_block_ids, group_sizes=group_sizes, block_indices=block_indices
         )
 
+        # Null slots preserve transfer offsets and are excluded from fences.
+        self._current_batch_write_candidate_block_ids.update(
+            bid for bid in dst_block_ids if bid != 0
+        )
+
         load_job_id = self._generate_job_id()
         self._current_batch_load_jobs[load_job_id] = TransferJob(
             req_id=request.request_id,
@@ -1246,12 +1265,15 @@ class OffloadingConnectorScheduler:
                     num_prefix_blocks = self._num_prefix_blocks(
                         group_idx, local_prefix_tokens
                     )
-                    self._current_batch_allocated_block_ids.update(
+                    self._current_batch_write_candidate_block_ids.update(
                         bid for bid in group_blocks[num_prefix_blocks:] if bid != 0
                     )
 
+        self._current_batch_write_candidate_block_ids.update(
+            bid for bid in scheduler_output.new_block_ids_to_zero or () if bid != 0
+        )
         for copy in scheduler_output.kv_cache_block_copies or ():
-            self._current_batch_allocated_block_ids.add(copy.dst_block_id)
+            self._current_batch_write_candidate_block_ids.add(copy.dst_block_id)
 
         # Zero out stale block_ids in sliding window groups' pending-store
         # positions. Only sliding window groups can have stale entries (blocks
@@ -1260,7 +1282,10 @@ class OffloadingConnectorScheduler:
         # pending chunk is the lowest over the handlers and end is the
         # pre-extend length: earlier positions were already offloaded, later
         # ones are fresh allocations from this step.
-        if self._sliding_window_groups and self._current_batch_allocated_block_ids:
+        if (
+            self._sliding_window_groups
+            and self._current_batch_write_candidate_block_ids
+        ):
             blocks_per_chunk = self.config.blocks_per_chunk
             for req_id, req_status in self._req_status.items():
                 ends = new_block_ids_end.get(req_id)
@@ -1281,7 +1306,7 @@ class OffloadingConnectorScheduler:
                     for j in range(start, end):
                         if (
                             group_state.block_ids[j]
-                            in self._current_batch_allocated_block_ids
+                            in self._current_batch_write_candidate_block_ids
                         ):
                             group_state.block_ids[j] = 0
 
@@ -1330,7 +1355,7 @@ class OffloadingConnectorScheduler:
             # Register non-sliding-window blocks for flush detection.
             for bid in job_status.deferred_fence_block_ids or ():
                 self._block_id_to_pending_jobs.setdefault(bid, set()).add(job_id)
-                if bid in self._current_batch_allocated_block_ids:
+                if bid in self._current_batch_write_candidate_block_ids:
                     self._current_batch_jobs_to_flush.add(job_id)
         return job_id
 
@@ -1384,24 +1409,26 @@ class OffloadingConnectorScheduler:
             assert any_job.is_store or any_job.is_sync_load
             self._current_batch_jobs_to_flush.update(jobs_to_flush)
 
-        # Flush jobs that contain re-allocated blocks.
+        # Fence stores whose source blocks may be written in this step.
         if (
             self._block_id_to_pending_jobs
             and not self._block_id_to_pending_jobs.keys().isdisjoint(
-                self._current_batch_allocated_block_ids
+                self._current_batch_write_candidate_block_ids
             )
         ):
             self._current_batch_jobs_to_flush.update(
                 jid
-                for bid in self._current_batch_allocated_block_ids
+                for bid in self._current_batch_write_candidate_block_ids
                 if bid in self._block_id_to_pending_jobs
                 for jid in self._block_id_to_pending_jobs[bid]
             )
 
         store_jobs: dict[int, TransferJob] = {}
-        if self._offloading_enabled:
+        if self._offloading_enabled and self.access_mode.can_write:
             # Chunks skipped while offloading was off are still offered:
-            # stored indices have not moved.
+            # stored indices have not moved. A manager that cannot write is
+            # offered no chunks, so it issues no store, and no GPU block is
+            # fenced for a transfer that would never happen.
             for handler in self._store_handlers.values():
                 sink = _StoreJobSink(self, handler.trigger)
                 handler.build_store_jobs(scheduler_output, self._req_status, sink)
@@ -1427,7 +1454,7 @@ class OffloadingConnectorScheduler:
         self._current_batch_sync_loads = set()
         self._current_batch_sync_load_bytes = 0
         self._current_batch_jobs_to_flush = set()
-        self._current_batch_allocated_block_ids = set()
+        self._current_batch_write_candidate_block_ids = set()
 
         # Last manager call of the step, after every prepare_store and
         # on_request_finished above. on_schedule_end is documented as running at
@@ -1690,7 +1717,7 @@ class OffloadingConnectorScheduler:
         # set if no step ran since; the new ids are merged into it.
         assert not self._current_batch_load_jobs
         assert not self._current_batch_sync_loads
-        assert not self._current_batch_allocated_block_ids
+        assert not self._current_batch_write_candidate_block_ids
 
         # Held for the whole reset. manager.reset_cache() drains tiers by
         # polling them itself, so a tier-poll thread locked out here loses

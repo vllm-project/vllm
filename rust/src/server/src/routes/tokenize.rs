@@ -12,24 +12,17 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::State;
+use axum::extract::rejection::JsonRejection;
 use axum::http::HeaderMap;
 
-use crate::error::{ApiError, chat_submit_error, text_submit_error};
+use crate::error::{ApiError, chat_request_error, text_request_error};
 use crate::routes::openai::utils::types::{ChatMessage, ContentPart, MessageContent};
-use crate::routes::openai::utils::validated_json::ValidatedJson;
 use crate::routes::tokenize::types::{
     DetokenizeRequest, DetokenizeResponse, TokenizeChatRequest, TokenizeCompletionRequest,
     TokenizeRequest, TokenizeResponse,
 };
 use crate::state::AppState;
-use crate::utils::{header_value, resolve_base_request_id};
-
-/// Match Python `tokenize-{base}` where base is `X-Request-Id` or a new UUID.
-fn tokenize_request_id(headers: &HeaderMap) -> Result<String, ApiError> {
-    let header: Option<String> = header_value(headers, "X-Request-Id")?;
-    let base = resolve_base_request_id(header.as_deref(), None);
-    Ok(format!("tokenize-{base}"))
-}
+use crate::utils::resolve_request_id;
 
 /// Build the `token_strs` vector when requested, via the tokenizer vocab.
 fn token_strs(tokenizer: &vllm_text::tokenizer::DynTokenizer, ids: &[u32]) -> Vec<String> {
@@ -128,12 +121,18 @@ fn estimate_content_tokens(
     }
 }
 
+async fn check_model(state: &AppState, model: Option<&str>) -> Result<(), ApiError> {
+    state.resolve_model_with_loras(model).await.model_names.check(model)
+}
+
 pub async fn tokenize(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    ValidatedJson(body): ValidatedJson<TokenizeRequest>,
+    body: Result<Json<TokenizeRequest>, JsonRejection>,
 ) -> Result<Json<TokenizeResponse>, ApiError> {
-    let request_id = tokenize_request_id(&headers)?;
+    let Json(body) = body?;
+    // Python names it `tokenize-<X-Request-Id or a random ID>`.
+    let request_id = resolve_request_id(&headers, "tokenize-", None)?;
     let tokenizer = state.chat.text().tokenizer();
     let max_model_len = state.llm().info().max_model_len;
     let max_tokenize_tokens =
@@ -141,7 +140,7 @@ pub async fn tokenize(
 
     let (tokens, want_strs) = match body {
         TokenizeRequest::Completion(req) => {
-            tokenize_completion(&state, &request_id, req, max_tokenize_tokens)?
+            tokenize_completion(&state, &request_id, req, max_tokenize_tokens).await?
         }
         TokenizeRequest::Chat(req) => {
             tokenize_chat(&state, &request_id, req, max_tokenize_tokens).await?
@@ -157,13 +156,13 @@ pub async fn tokenize(
     }))
 }
 
-fn tokenize_completion(
+async fn tokenize_completion(
     state: &AppState,
     request_id: &str,
     req: TokenizeCompletionRequest,
     max_tokenize_tokens: Option<usize>,
 ) -> Result<(Vec<u32>, bool), ApiError> {
-    state.base_model_names().check(req.model.as_deref())?;
+    check_model(state, req.model.as_deref()).await?;
     let tokenizer = state.chat.text().tokenizer();
     if let Some(limit) = max_tokenize_tokens {
         let estimated = tokenizer.estimate_min_token(&req.prompt);
@@ -175,7 +174,7 @@ fn tokenize_completion(
         .text()
         .request_processor()
         .tokenize(req.into_text_request(request_id.to_string()))
-        .map_err(|error| text_submit_error("tokenize failed", error))?;
+        .map_err(|error| text_request_error("tokenize failed", error))?;
     if let Some(limit) = max_tokenize_tokens {
         check_max_tokenize_tokens(tokens.len(), limit, "")?;
     }
@@ -192,7 +191,7 @@ async fn tokenize_chat(
     req: TokenizeChatRequest,
     max_tokenize_tokens: Option<usize>,
 ) -> Result<(Vec<u32>, bool), ApiError> {
-    state.base_model_names().check(req.model.as_deref())?;
+    check_model(state, req.model.as_deref()).await?;
     let tokenizer = state.chat.text().tokenizer();
     if let Some(limit) = max_tokenize_tokens {
         let estimated = estimate_chat_tokens(&tokenizer, &req.messages);
@@ -206,13 +205,13 @@ async fn tokenize_chat(
         .request_processor()
         .prepare_for_tokenization(req.into_chat_request(request_id.to_string())?)
         .await
-        .map_err(|error| chat_submit_error("tokenize failed", error))?;
+        .map_err(|error| chat_request_error("tokenize failed", error))?;
     let tokens = state
         .chat
         .text()
         .request_processor()
         .tokenize(text_request)
-        .map_err(|error| text_submit_error("tokenize failed", error))?;
+        .map_err(|error| text_request_error("tokenize failed", error))?;
     if let Some(limit) = max_tokenize_tokens {
         check_max_tokenize_tokens(tokens.len(), limit, "")?;
     }
@@ -221,9 +220,10 @@ async fn tokenize_chat(
 
 pub async fn detokenize(
     State(state): State<Arc<AppState>>,
-    ValidatedJson(body): ValidatedJson<DetokenizeRequest>,
+    body: Result<Json<DetokenizeRequest>, JsonRejection>,
 ) -> Result<Json<DetokenizeResponse>, ApiError> {
-    state.base_model_names().check(body.model.as_deref())?;
+    let Json(body) = body?;
+    check_model(&state, body.model.as_deref()).await?;
     let max_model_len = state.llm().info().max_model_len;
     let max_tokenize_tokens =
         resolve_max_tokenize_tokens(state.api_server_options.max_tokenize_tokens, max_model_len);
@@ -233,7 +233,7 @@ pub async fn detokenize(
     let tokenizer = state.chat.text().tokenizer();
     let prompt = tokenizer
         .decode(&body.tokens, /* skip_special_tokens = */ false)
-        .map_err(|error| text_submit_error("detokenize failed", error.into()))?;
+        .map_err(|error| text_request_error("detokenize failed", error.into()))?;
     Ok(Json(DetokenizeResponse { prompt }))
 }
 
@@ -241,13 +241,9 @@ pub async fn detokenize(
 mod tests {
     use std::sync::Arc;
 
-    use axum::http::{HeaderMap, HeaderValue};
     use vllm_tokenizer::Tokenizer;
 
-    use super::{
-        check_max_tokenize_tokens, estimate_chat_tokens, resolve_max_tokenize_tokens,
-        tokenize_request_id,
-    };
+    use super::{check_max_tokenize_tokens, estimate_chat_tokens, resolve_max_tokenize_tokens};
     use crate::error::ApiError;
     use crate::routes::openai::utils::types::{ChatMessage, ContentPart, MessageContent, ToolCall};
 
@@ -276,24 +272,6 @@ mod tests {
             }
             _ => panic!("unexpected error type"),
         }
-    }
-
-    #[test]
-    fn tokenize_request_id_prefers_x_request_id_header() {
-        let mut headers = HeaderMap::new();
-        headers.insert("X-Request-Id", HeaderValue::from_static("client-req-1"));
-        assert_eq!(
-            tokenize_request_id(&headers).unwrap(),
-            "tokenize-client-req-1"
-        );
-    }
-
-    #[test]
-    fn tokenize_request_id_generates_uuid_when_header_missing() {
-        let headers = HeaderMap::new();
-        let id = tokenize_request_id(&headers).unwrap();
-        assert!(id.starts_with("tokenize-"));
-        assert_ne!(id, "tokenize-");
     }
 
     #[test]
