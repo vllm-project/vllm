@@ -566,7 +566,13 @@ __global__ void Marlin(
       // the negative value, and then atomicAdd 1 to it.
       // After all SMs are processed, the lock value would back to 0 again.
       __syncthreads();
-      if (threadIdx.x == 0) locks[locks_off] = 1 - slice_count;
+      if (threadIdx.x == 0) {
+        int val = 1 - slice_count;
+        asm volatile("st.release.gpu.global.b32 [%0], %1;\n"
+                     :
+                     : "l"(&locks[locks_off]), "r"(val)
+                     : "memory");
+      }
     }
 
     if (slice_col == n_tiles) {
