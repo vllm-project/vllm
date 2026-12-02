@@ -1031,22 +1031,27 @@ def test_qsa_sparse_attention_warmup_covers_different_cache_pools(fp8: bool) -> 
 
 @requires_qsa_kernels
 @pytest.mark.parametrize(
-    ("decode_query_len", "num_requests"),
+    ("query_lens", "max_query_len"),
     [
-        (1, 2),
-        (2, 2),
-        (3, 2),
-        (4, 2),
-        (4, 33),
+        ([1, 1], 1),
+        ([2, 2], 2),
+        ([3, 3], 3),
+        ([4, 4], 4),
+        ([4] * 33, 4),
+        # Adaptive verification: ragged lengths and zero-length padding requests.
+        ([3, 1, 4, 2], 4),
+        ([1, 4, 0, 0], 4),
+        ([1] * 33, 4),
     ],
 )
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
 def test_qsa_decode_selection_correctness(
-    decode_query_len: int, num_requests: int, dtype: torch.dtype
+    query_lens: list[int], max_query_len: int, dtype: torch.dtype
 ) -> None:
     torch.manual_seed(1)
     heads, head_dim = 4, 128
-    rows = num_requests * decode_query_len
+    num_requests = len(query_lens)
+    rows = sum(query_lens)
     q = torch.randn(rows, heads, head_dim, device="cuda", dtype=torch.bfloat16).to(
         dtype
     )
@@ -1065,22 +1070,18 @@ def test_qsa_decode_selection_correctness(
     page_table = torch.randperm(num_pages, device="cuda", dtype=torch.int32).reshape(
         num_requests, pages_per_request
     )
+    query_lens_gpu = torch.tensor(query_lens, device="cuda", dtype=torch.int32)
     token_to_req = torch.repeat_interleave(
-        torch.arange(num_requests, device="cuda", dtype=torch.int32),
-        decode_query_len,
+        torch.arange(num_requests, device="cuda", dtype=torch.int32), query_lens_gpu
     )
+    query_start_loc = torch.nn.functional.pad(query_lens_gpu.cumsum(0), (1, 0)).int()
     sequence_lengths = max_sequence_length - 4 * (
         torch.arange(num_requests, device="cuda", dtype=torch.int32) % 8
     )
     query_positions = torch.cat(
         [
-            torch.arange(
-                length - decode_query_len,
-                length,
-                device="cuda",
-                dtype=torch.int32,
-            )
-            for length in sequence_lengths.tolist()
+            torch.arange(length - query_len, length, device="cuda", dtype=torch.int32)
+            for length, query_len in zip(sequence_lengths.tolist(), query_lens)
         ]
     )
     visible_blocks = torch.minimum(
@@ -1096,10 +1097,11 @@ def test_qsa_decode_selection_correctness(
         q,
         cache,
         page_table,
+        query_start_loc,
         visible_blocks,
         token_topk,
         compress_ratio,
-        decode_query_len,
+        max_query_len,
         actual,
     )
     expected = _qsa_select_paged_reference(
@@ -1135,6 +1137,70 @@ def test_qsa_decode_selection_correctness(
         return
 
     torch.testing.assert_close(actual.sort().values, expected.sort().values)
+
+
+@requires_qsa_kernels
+def test_qsa_decode_selection_replays_ragged_lengths() -> None:
+    """A decode graph captured on uniform verification lengths replays the ragged
+    lengths that adaptive verification writes to the device query_start_loc."""
+    torch.manual_seed(3)
+    num_requests, max_query_len, head_dim = 4, 4, 128
+    rows = num_requests * max_query_len
+    token_topk, compress_ratio = 2048, 4
+    q = torch.randn(rows, 4, head_dim, device="cuda", dtype=torch.bfloat16)
+    cache = torch.randn(160, 16, 1, head_dim, device="cuda", dtype=torch.bfloat16)
+    page_table = torch.randperm(160, device="cuda", dtype=torch.int32).view(4, 40)
+    seq_lens = torch.tensor([2560, 2500, 2400, 1000], device="cuda").int()
+    query_start_loc = torch.empty(num_requests + 1, device="cuda", dtype=torch.int32)
+    visible_blocks = torch.zeros(rows, device="cuda", dtype=torch.int32)
+    out = torch.empty(rows, token_topk // compress_ratio, device="cuda").int()
+
+    def set_lengths(query_lens: list[int]) -> tuple[torch.Tensor, torch.Tensor]:
+        """Write a batch into the graph inputs; padding rows see no blocks."""
+        lens = torch.tensor(query_lens, device="cuda", dtype=torch.int32)
+        query_start_loc.copy_(torch.nn.functional.pad(lens.cumsum(0), (1, 0)))
+        req = torch.repeat_interleave(torch.arange(num_requests, device="cuda"), lens)
+        local = torch.arange(req.numel(), device="cuda") - query_start_loc[req]
+        positions = seq_lens[req] - lens[req] + local
+        visible_blocks.zero_()
+        visible_blocks[: req.numel()] = torch.minimum(
+            (positions + 1) // compress_ratio, seq_lens[req] // compress_ratio
+        )
+        return req, positions
+
+    def select() -> None:
+        qsa_indexer_ops.qsa_select_paged_decode(
+            q,
+            cache,
+            page_table,
+            query_start_loc,
+            visible_blocks,
+            token_topk,
+            compress_ratio,
+            max_query_len,
+            out,
+        )
+
+    set_lengths([max_query_len] * num_requests)
+    select()  # Compile before capture.
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        select()
+
+    req, positions = set_lengths([3, 1, 4, 0])
+    graph.replay()
+    num_tokens = req.numel()
+    expected = _qsa_select_paged_reference(
+        q[:num_tokens],
+        cache,
+        page_table,
+        req,
+        positions,
+        seq_lens,
+        token_topk,
+        compress_ratio,
+    )
+    torch.testing.assert_close(out[:num_tokens].sort().values, expected.sort().values)
 
 
 @requires_qsa_kernels
@@ -2090,6 +2156,7 @@ def test_qsa_split_selection_correctness(workspace_init, decode_query_len: int) 
         q[decode_slice],
         cache,
         page_table[:2],
+        query_start_loc[:3],
         visible_blocks[decode_slice],
         token_topk,
         compress_ratio,

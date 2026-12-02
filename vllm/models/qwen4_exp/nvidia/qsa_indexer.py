@@ -417,22 +417,20 @@ class QSAIndexer(nn.Module):
             raise ValueError("QSA selection output has an invalid shape")
 
         num_decode_tokens = compressed_metadata.num_decode_tokens
-        decode_query_len = compressed_metadata.decode_query_len
         visible_blocks = compressed_metadata.visible_blocks[:num_tokens]
-        # Decode requests occupy the leading rows and share one query length.
+        # Decode requests occupy the leading rows.
         if num_decode_tokens:
             num_decodes = compressed_metadata.num_decodes
-            if num_decodes * decode_query_len != num_decode_tokens:
-                raise ValueError("QSA decode rows must form a uniform request batch")
             decode_slice = slice(0, num_decode_tokens)
             qsa_select_paged_decode(
                 q[decode_slice],
                 compressed_key_cache,
                 compressed_metadata.block_table[:num_decodes],
+                compressed_metadata.query_start_loc[: num_decodes + 1],
                 visible_blocks[decode_slice],
                 self.token_topk,
                 self.compress_ratio,
-                decode_query_len,
+                compressed_metadata.max_decode_query_len,
                 block_indices[decode_slice],
                 self.topk_backend,
             )
