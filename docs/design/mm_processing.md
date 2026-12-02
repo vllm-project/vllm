@@ -109,6 +109,7 @@ GPU-side fusion is controlled by `multimodal_config.mm_device_do_normalize`:
 | `qwen3.5`                  | `Qwen3_5ForConditionalGeneration`             | `Qwen/Qwen3.5-0.8B`, etc.                             |
 | `qwen3.5-moe`              | `Qwen3_5MoeForConditionalGeneration`          | `Qwen/Qwen3.5-35B-A3B`, etc.                          |
 | `qwen4-exp`                | `Qwen4ExpForConditionalGeneration`            | `Qwen/Qwen3.8-Flash-Next`                             |
+| `siglip`                   | `SiglipModel`                                 | `google/siglip-base-patch16-224`, etc.                |
 
 #### Key Properties and Gains
 
