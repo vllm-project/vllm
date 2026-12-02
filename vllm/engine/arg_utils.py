@@ -86,6 +86,7 @@ from vllm.config.kernel import (
     LinearBackend,
     MoEBackend,
     SparseIndexerTopkBackend,
+    normalize_sparse_indexer_topk_backend,
 )
 from vllm.config.load import SafetensorsLoadStrategy
 from vllm.config.logging import LogLevel
@@ -1972,7 +1973,7 @@ class EngineArgs:
         linear_backend_kwargs["type"] = lambda s: s.lower().replace("-", "_")
         kernel_group.add_argument("--linear-backend", **linear_backend_kwargs)
         sparse_indexer_topk_kwargs = kernel_kwargs["sparse_indexer_topk_backend"]
-        sparse_indexer_topk_kwargs["type"] = lambda s: s.lower().replace("-", "_")
+        sparse_indexer_topk_kwargs["type"] = normalize_sparse_indexer_topk_backend
         kernel_group.add_argument(
             "--sparse-indexer-topk-backend", **sparse_indexer_topk_kwargs
         )

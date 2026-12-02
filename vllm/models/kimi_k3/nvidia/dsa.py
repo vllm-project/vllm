@@ -36,7 +36,10 @@ from vllm.model_executor.layers.mla import (
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.rotary_embedding import get_rope
-from vllm.model_executor.layers.sparse_attn_indexer import dcp_shardq_context
+from vllm.model_executor.layers.sparse_attn_indexer import (
+    dcp_shardq_context,
+    register_decode_logits_workspace,
+)
 from vllm.model_executor.utils import is_weights_pre_processed
 from vllm.models.kimi_k3.common.dsa_cache import (
     KimiK3IndexerCache,
@@ -222,6 +225,9 @@ class KimiK3DSAIndexer(nn.Module):
         # Set by KimiK3DSAAttention to skip scoring dense-MHA prefills.
         self.dense_mha_metadata_layer_name = ""
         self.topk_backend = vllm_config.kernel_config.sparse_indexer_topk_backend
+        self.prefill_logits_schedule = (
+            vllm_config.kernel_config.indexer_prefill_schedule == "cost_balanced"
+        )
         self.logits_dtype = STR_DTYPE_TO_TORCH_DTYPE[
             vllm_config.attention_config.resolve_indexer_logits_dtype("float32")
         ]
@@ -246,6 +252,19 @@ class KimiK3DSAIndexer(nn.Module):
         # steps take it too.
         self.dcp_local_topk = init_dcp_topk_merge(vllm_config, index_topk)
         register_one_round_exchange(vllm_config, index_topk, self.dcp_local_topk)
+        # The extensible KV cache sizing keeps the eager decode logits peak
+        # free (the configured interleave; the lazy property above finalizes
+        # the same value before warmup).
+        register_decode_logits_workspace(
+            vllm_config,
+            self.max_model_len,
+            self.logits_dtype,
+            self.topk_backend,
+            index_topk,
+            self.use_pcp,
+            self.dcp_world_size,
+            self._parallel_config.cp_kv_cache_interleave_size,
+        )
         # Decode steps the one-round merge does not cover take the generic
         # merge: warm its kernels as the stock SparseAttnIndexer does, or the
         # first such step compiles them while serving.
@@ -442,6 +461,7 @@ class KimiK3DSAIndexer(nn.Module):
             skip_topk_buffer_clear=self.use_fused_k_insert,
             topk_backend=self.topk_backend,
             logits_dtype=self.logits_dtype,
+            prefill_logits_schedule=self.prefill_logits_schedule,
         )
 
 

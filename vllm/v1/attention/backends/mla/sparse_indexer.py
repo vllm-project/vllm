@@ -87,6 +87,9 @@ class DeepseekV41SparseIndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder)
     rather than falling back to the dense path per step.
     """
 
+    # Its layers keep the FP32-counted prefill logits budget.
+    prefill_runs_dense_indexer = False
+
     def __init__(
         self,
         kv_cache_spec: AttentionSpec,

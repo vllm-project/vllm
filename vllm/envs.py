@@ -1153,7 +1153,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Maximum size (in MB) for logits tensor in sparse MLA indexer prefill chunks.
     # Bounds the [M, N] float32 logits tensor to prevent CUDA OOM.
-    # Default: 512 MB
+    # Default: 512 MB. For the DSA indexer (sparse_attn_indexer), a set
+    # KernelConfig.sparse_indexer_max_logits_mb takes precedence.
     "VLLM_SPARSE_INDEXER_MAX_LOGITS_MB": lambda: int(
         os.getenv("VLLM_SPARSE_INDEXER_MAX_LOGITS_MB", "512")
     ),

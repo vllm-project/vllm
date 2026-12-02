@@ -44,6 +44,11 @@ except ImportError:
     _HAS_DEEP_SELECT_C = False
 
 
+def deep_select_built() -> bool:
+    """Whether vllm._deepselect_C (DeepSelect) was built and imports."""
+    return _HAS_DEEP_SELECT_C
+
+
 @functools.lru_cache(maxsize=1)
 def get_deep_select_stride_requirement() -> tuple[int, int]:
     """Stride alignment requirement (input, output) in bytes."""
@@ -314,12 +319,28 @@ class SparseIndexerTopk(torch.nn.Module):
     ) -> bool:
         """Whether a prefill chunk ranks its BF16 logits with DeepSelect instead
         of an FP32 copy: for "deep_select", and for "auto" unless batch-invariant
-        mode is on. The DCP top-k merge reads FP32 logits."""
+        mode is on. Under DCP only "deep_select" does; the DCP
+        top-k merge then reads the BF16 scores (the others keep the FP32
+        per-row prefill kernel and merge)."""
         return (
             self._prefill_deep_select
             and logits.dtype == torch.bfloat16
-            and dcp_world_size == 1
+            and (dcp_world_size == 1 or self._backend == "deep_select")
             and is_deep_select_supported(logits, topk_tokens)
+        )
+
+    def decode_takes_bf16_logits_under_dcp(
+        self, logits_dtype: torch.dtype, topk_tokens: int
+    ) -> bool:
+        """Whether a DCP decode step ranks (and merges) its BF16 logits without
+        an FP32 copy: "deep_select" on SM100 (DeepSelect selects the exact
+        top-k in a fixed set and order; the merge reads the BF16 scores)."""
+        return (
+            self._backend == "deep_select"
+            and logits_dtype == torch.bfloat16
+            and self._has_deep_select
+            and _HAS_DEEP_SELECT_C
+            and topk_tokens <= 4096
         )
 
     def _resolve_auto(

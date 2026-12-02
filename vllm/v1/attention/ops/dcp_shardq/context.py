@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import torch
 
-import vllm.envs as envs
+from vllm.config.kernel import sparse_indexer_max_logits_bytes
 from vllm.distributed import get_dcp_group
 from vllm.distributed.parallel_state import get_tp_group
 from vllm.logger import init_logger
@@ -378,9 +378,22 @@ def build_dcp_shardq_context(
         max_local_pages=max_local_pages,
         block_table=block_table_gpu,
         slot_mapping=to_device(slot_mapping, torch.int64),
-        indexer_chunks=[chunk for chunk in indexer_chunks if chunk is not None],
+        indexer_chunks=[
+            _with_logits_budget(chunk, max_logits_bytes)
+            for chunk in indexer_chunks
+            if chunk is not None
+        ],
         gather_indices=to_device(gather_indices, torch.int64),
     )
+
+
+def _with_logits_budget(
+    chunk: DeepseekV32IndexerPrefillChunkMetadata, max_logits_bytes: int
+) -> DeepseekV32IndexerPrefillChunkMetadata:
+    """Record the logits budget the chunk was planned with; the indexer
+    row-splits its dense logits by the same value."""
+    chunk.max_logits_bytes = max_logits_bytes
+    return chunk
 
 
 def make_dcp_shardq_planner(
@@ -410,7 +423,7 @@ def make_dcp_shardq_planner(
         index_token_bytes=index_bytes,
         max_pages=workspace_pages(vllm_config),
         max_indexer_keys=get_max_prefill_buffer_size(vllm_config),
-        max_logits_bytes=envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024,
+        max_logits_bytes=sparse_indexer_max_logits_bytes(vllm_config.kernel_config),
         world=world,
         rank=get_dcp_group().rank_in_group,
         device=device,

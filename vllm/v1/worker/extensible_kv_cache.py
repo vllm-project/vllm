@@ -85,6 +85,27 @@ KV_CACHE_NON_TORCH_RESERVE_BYTES = (2 if current_platform.is_rocm() else 1) << 2
 # activation peak, for transients the profiling run does not exercise.
 KV_CACHE_WARMUP_RESERVE_FRACTION = 0.1
 
+# Eager per-step workspaces whose size the warmup does not reach: e.g. a sparse
+# indexer's decode logits, [decode rows, max_model_len], allocated outside the
+# CUDA graphs at every eager step and sized by max_model_len, not by the context
+# warmup uses. Layers run one at a time, so the largest one is kept free in
+# full, on top of the measured transient and its margin. Measured on Kimi K3.1
+# EP16 decode: sizing kept 2.32 GiB for transients and the 336-row decode
+# logits (1.31 GiB) ran out of memory with 1.06 GiB free under load.
+_UNPROFILED_WORKSPACES: dict[str, int] = {}
+
+
+def register_unprofiled_workspace(name: str, num_bytes: int) -> None:
+    """Record an eager per-step workspace the sizing must keep free."""
+    _UNPROFILED_WORKSPACES[name] = max(
+        _UNPROFILED_WORKSPACES.get(name, 0), int(num_bytes)
+    )
+
+
+def unprofiled_workspace_bytes() -> int:
+    """The largest registered workspace (0 when none registered)."""
+    return max(_UNPROFILED_WORKSPACES.values(), default=0)
+
 
 class ExtensibleKVCache:
     """Growable backing allocation for the KV cache.
@@ -699,6 +720,14 @@ def measure_kv_cache_blocks(
         torch_reserve_growth_bytes=kv_cache.torch_reserve_growth_bytes,
     )
     available = measure_kv_cache_bytes(requested_memory=requested_memory, **measured)
+    if unprofiled := unprofiled_workspace_bytes():
+        available = max(available - unprofiled, 0)
+        logger.info(
+            "Keeping %s GiB free for eager per-step workspaces warmup does not "
+            "reach: %s.",
+            format_gib(unprofiled),
+            {k: format_gib(v) for k, v in _UNPROFILED_WORKSPACES.items()},
+        )
     utilization = vllm_config.cache_config.gpu_memory_utilization
     # Explicit values just under 1.0 are mostly habits from estimate-based
     # sizing, which needed that headroom; this sizing measures it instead. Some

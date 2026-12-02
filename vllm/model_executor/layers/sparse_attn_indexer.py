@@ -21,6 +21,7 @@ from vllm.config import (
     get_current_vllm_config,
     get_current_vllm_config_or_none,
 )
+from vllm.config.kernel import sparse_indexer_max_logits_bytes
 from vllm.distributed import (
     get_dcp_group,
     get_pcp_group,
@@ -45,6 +46,7 @@ from vllm.model_executor.layers.indexer_topk import (
     RADIX_TOPK_WORKSPACE_SIZE,
     deep_select_topk,
     get_indexer_topk,
+    is_deep_select_supported,
 )
 from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
@@ -62,6 +64,7 @@ from vllm.triton_utils import tl, triton
 from vllm.utils.deep_gemm import (
     fp8_fp4_mqa_logits,
     fp8_fp4_paged_mqa_logits,
+    get_mqa_logits_metadata,
     get_paged_mqa_logits_metadata,
     has_deep_gemm,
     mqa_logits_mx_inputs,
@@ -80,7 +83,9 @@ from vllm.utils.torch_utils import (
 from vllm.v1.attention.backends.mla.indexer import (
     DeepSeekV32IndexerDecodeMetadata,
     DeepseekV32IndexerMetadata,
+    DeepseekV32IndexerPrefillChunkMetadata,
     dense_logits_rows,
+    prefill_logits_reserved_bytes,
 )
 from vllm.v1.attention.backends.mla.sparse_utils import SparseMLAPrefillRoute
 from vllm.v1.attention.ops.common import pack_seq_triton, unpack_seq_triton
@@ -117,9 +122,11 @@ def _assert_cutedsl_dcp_merge_supported(
         )
     if logits.device.type != "cuda":
         raise RuntimeError("DCP sparse-indexer merge requires CUDA tensors.")
-    if logits.dtype != torch.float32 or topk_indices.dtype != torch.int32:
+    if logits.dtype not in (torch.float32, torch.bfloat16) or (
+        topk_indices.dtype != torch.int32
+    ):
         raise RuntimeError(
-            "DCP sparse-indexer merge requires fp32 logits and int32 indices."
+            "DCP sparse-indexer merge requires fp32 or bf16 logits and int32 indices."
         )
     if k not in (512, 1024, 2048):
         raise RuntimeError(
@@ -240,6 +247,34 @@ def _merge_dcp_topk_global(
         score_bits=score_bits,
         id_bits=id_bits,
     )
+
+
+def _chunk_logits_schedule(
+    chunk: DeepseekV32IndexerPrefillChunkMetadata,
+    rows: slice,
+    cu_seqlen_ks: torch.Tensor,
+    cu_seqlen_ke: torch.Tensor,
+    num_kv_tokens: int,
+    num_heads: int,
+) -> torch.Tensor | None:
+    """The cost-balanced DeepGEMM MQA logits schedule of one row window of a
+    prefill chunk (KernelConfig.indexer_prefill_schedule="cost_balanced").
+
+    It depends only on the window's K bounds, the K rows and the head count,
+    which every DSA layer of a step shares, so the step's first layer builds it
+    and the others reuse it (cached on the chunk metadata).
+    """
+    key = ("schedule", rows.start, rows.stop, num_kv_tokens, num_heads)
+    cached = chunk.logits_inputs.get(key)
+    if cached is None:
+        cached = get_mqa_logits_metadata(
+            cu_seqlen_ks.contiguous(),
+            cu_seqlen_ke.contiguous(),
+            num_kv_tokens,
+            num_heads,
+        )
+        chunk.logits_inputs[key] = cached
+    return cached
 
 
 def dcp_gather_kv_rows(
@@ -560,6 +595,88 @@ def dcp_decode_logits_width(
     return cdiv(max_model_len, dcp_world_size * interleave) * interleave
 
 
+def max_decode_rows(vllm_config) -> int:
+    """Most rows one decode step can hold: every sequence padded to
+    1 + num_speculative_tokens, within the step's token budget."""
+    sched = vllm_config.scheduler_config
+    spec = vllm_config.speculative_config
+    k = spec.num_speculative_tokens if spec is not None else 0
+    return min(sched.max_num_seqs * (1 + k), sched.max_num_batched_tokens)
+
+
+def decode_logits_reserve_bytes(
+    num_rows: int,
+    max_model_len: int,
+    logits_dtype: torch.dtype,
+    topk_backend: str,
+    topk_tokens: int,
+    use_pcp: bool,
+    dcp_world_size: int,
+    cp_kv_cache_interleave_size: int,
+) -> int:
+    """Peak bytes of a `num_rows` eager decode step's top-k inputs, as the op
+    allocates them and as its profile run bounds them: the paged-MQA logits in
+    `logits_dtype` at the KV-split row stride, plus their FP32 copy unless the
+    top-k ranks 16-bit logits in place; a chunked decode holds at most its
+    budget."""
+    split_kv = 384 if current_platform.is_device_capability_family(100) else 256
+    row_align = math.lcm(split_kv, 1024 // logits_dtype.itemsize)
+    copy_bytes = 0 if logits_dtype == torch.float32 else torch.float32.itemsize
+    decode_copy_bytes = copy_bytes if topk_backend != "deep_select" else 0
+    decode_budget = envs.VLLM_SPARSE_INDEXER_MAX_DECODE_LOGITS_MB * 1024 * 1024
+    if (
+        decode_budget > 0
+        and current_platform.is_device_capability_family(100)
+        and not use_pcp
+        and dcp_world_size == 1
+        and topk_backend in ("auto", "persistent")
+        and topk_tokens in (512, 1024, 2048)
+    ):
+        num_rows = min(
+            num_rows, decode_budget // (logits_dtype.itemsize * max_model_len)
+        )
+        decode_copy_bytes = 0
+    decode_width = max_model_len
+    if not use_pcp:
+        decode_width = dcp_decode_logits_width(
+            max_model_len, dcp_world_size, cp_kv_cache_interleave_size
+        )
+    return (
+        num_rows
+        * round_up(decode_width, row_align)
+        * (logits_dtype.itemsize + decode_copy_bytes)
+    )
+
+
+def register_decode_logits_workspace(
+    vllm_config,
+    max_model_len: int,
+    logits_dtype: torch.dtype,
+    topk_backend: str,
+    topk_tokens: int,
+    use_pcp: bool,
+    dcp_world_size: int,
+    cp_kv_cache_interleave_size: int,
+) -> int:
+    """Register the decode paged-MQA logits peak with the extensible KV cache
+    sizing, which then keeps it free: eager decode steps allocate these logits
+    at [rows, max_model_len], a size warmup never reaches. Returns the bytes."""
+    from vllm.v1.worker.extensible_kv_cache import register_unprofiled_workspace
+
+    num_bytes = decode_logits_reserve_bytes(
+        max_decode_rows(vllm_config),
+        max_model_len,
+        logits_dtype,
+        topk_backend,
+        topk_tokens,
+        use_pcp,
+        dcp_world_size,
+        cp_kv_cache_interleave_size,
+    )
+    register_unprofiled_workspace("sparse_indexer_decode_logits", num_bytes)
+    return num_bytes
+
+
 def kv_cache_as_quant_view(
     kv_cache: torch.Tensor,
     head_dim: int,
@@ -647,6 +764,7 @@ def sparse_attn_indexer(
     topk_backend: str = "auto",
     logits_dtype: torch.dtype = torch.float32,
     dcp_direct_topk_max_rows: int = 0,
+    prefill_logits_schedule: bool = False,
 ) -> torch.Tensor:
     # careful! this will be None in dummy run
     forward_context = get_forward_context()
@@ -670,9 +788,10 @@ def sparse_attn_indexer(
         candidate_selection=candidate_blocks is not None,
     )
 
-    # DeepSelect ranks BF16 decode logits directly; other top-k backends and
-    # the DCP merge read an FP32 copy.
-    fp32_decode_logits = topk_backend != "deep_select" or dcp_world_size != 1
+    # DeepSelect (also under DCP, whose merge then reads the BF16 scores)
+    # ranks BF16 decode logits directly; the other top-k backends and the DCP
+    # merge read an FP32 copy.
+    fp32_decode_logits = topk_backend != "deep_select"
 
     decode_budget = envs.VLLM_SPARSE_INDEXER_MAX_DECODE_LOGITS_MB * 1024 * 1024
     chunk_decode = (
@@ -726,7 +845,9 @@ def sparse_attn_indexer(
         # stride; an FP32 copy of BF16 logits keeps that stride. The chunk
         # splitter caps prefill logits at the budget in FP32. DeepSelect ranks
         # BF16 logits without the copy, but the bound keeps it for chunks that
-        # DeepSelect does not take (e.g. under DCP).
+        # DeepSelect does not take (e.g. under DCP); with the "deep_select"
+        # top-k the planner fills it with BF16 logits instead
+        # (prefill_topk_ranks_bf16_in_place).
         split_kv = 384 if current_platform.is_device_capability_family(100) else 256
         row_align = math.lcm(split_kv, 1024 // logits_dtype.itemsize)
         copy_bytes = 0 if logits_dtype == torch.float32 else torch.float32.itemsize
@@ -744,11 +865,11 @@ def sparse_attn_indexer(
             decode_width = dcp_decode_logits_width(
                 max_model_len, dcp_world_size, cp_kv_cache_interleave_size
             )
-        prefill_budget = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024
+        prefill_budget = sparse_indexer_max_logits_bytes(
+            cfg.kernel_config if cfg is not None else None
+        )
         max_logits_bytes = max(
-            prefill_budget
-            // torch.float32.itemsize
-            * (logits_dtype.itemsize + copy_bytes),
+            prefill_logits_reserved_bytes(prefill_budget, logits_dtype),
             max_decode_tokens
             * round_up(decode_width, row_align)
             * (logits_dtype.itemsize + decode_copy_bytes),
@@ -965,8 +1086,11 @@ def sparse_attn_indexer(
             # DeepGEMM returns compressed logits: row i starts at K position
             # cu_seqlen_ks[i]. None means every row starts at column zero.
             row_starts: torch.Tensor | None = None
-            # Rows per dense logits call under the logits budget.
-            dense_rows = dense_logits_rows(chunk.max_seqlen_k)
+            # Rows per dense logits call under the logits budget the chunk was
+            # planned with.
+            dense_rows = dense_logits_rows(
+                chunk.max_seqlen_k, chunk.max_logits_bytes or None
+            )
             use_deep_select = False
             if chunk.local_total_seq_lens == 0 or q_slice.shape[0] == 0:
                 logits = q_slice.new_empty((q_slice.shape[0], 0), dtype=torch.float32)
@@ -1034,6 +1158,23 @@ def sparse_attn_indexer(
                             logits_dtype,
                         )
                         row_ends = cu_seqlen_ke[rows] - cu_seqlen_ks[rows]
+                        # Round-robin Q blocks leave SMs idle when a chunk has
+                        # few rows or uneven KV; the cost-balanced schedule
+                        # splits the KV work evenly over the SMs (same logits).
+                        schedule_meta = (
+                            _chunk_logits_schedule(
+                                chunk,
+                                rows,
+                                cu_seqlen_ks[rows],
+                                cu_seqlen_ke[rows],
+                                k_quant_cast.shape[0],
+                                q_slice_cast.shape[1],
+                            )
+                            if prefill_logits_schedule
+                            and mqa_logits_use_mx_scales()
+                            and q_scale_rows is not None
+                            else None
+                        )
                         logits = fp8_fp4_mqa_logits(
                             (q_slice_cast[rows], q_scale_rows),
                             (k_quant_cast, k_scale_cast),
@@ -1042,6 +1183,7 @@ def sparse_attn_indexer(
                             cu_seqlen_ke[rows],
                             chunk.max_seqlen_k,
                             logits_dtype=logits_dtype,
+                            schedule_meta=schedule_meta,
                         )
                         # DeepSelect ranks the bf16 logits in place of their exact
                         # fp32 copy; fp32 logits keep the per-row top-k.
@@ -1285,13 +1427,23 @@ def sparse_attn_indexer(
                     is not None
                 )
             # Keeping bf16 halves top-k/candidate reads. SM100 decode is varlen:
-            # one context length per row.
-            if not decode_topk_done and (
-                dcp_world_size != 1
-                or not get_indexer_topk(topk_backend).takes_bf16_logits(
-                    logits, topk_tokens, logits.shape[0]
-                )
-            ):
+            # one context length per row. Under DCP only DeepSelect keeps them
+            # (the merge packs the BF16 scores; exact, as their upcast is).
+            # A registered DCP top-k exchange that took the step already
+            # consumed the logits as DeepGEMM emitted them.
+            if not decode_topk_done:
+                selector = get_indexer_topk(topk_backend)
+                if dcp_world_size != 1:
+                    keeps_bf16 = selector.decode_takes_bf16_logits_under_dcp(
+                        logits.dtype, topk_tokens
+                    ) and is_deep_select_supported(logits, topk_tokens)
+                else:
+                    keeps_bf16 = selector.takes_bf16_logits(
+                        logits, topk_tokens, logits.shape[0]
+                    )
+            else:
+                keeps_bf16 = True
+            if not keeps_bf16:
                 logits = as_fp32_logits(logits, seq_lens.view(-1))
         num_rows = logits.shape[0]
         if candidate_blocks is not None:
@@ -1398,6 +1550,7 @@ def sparse_attn_indexer_fake(
     topk_backend: str = "auto",
     logits_dtype: torch.dtype = torch.float32,
     dcp_direct_topk_max_rows: int = 0,
+    prefill_logits_schedule: bool = False,
 ) -> torch.Tensor:
     return topk_indices_buffer
 

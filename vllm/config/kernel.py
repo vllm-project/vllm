@@ -212,6 +212,13 @@ SparseIndexerTopkBackend = Literal[
     "aiter",
 ]
 
+# Deprecated spellings of SparseIndexerTopkBackend values, accepted and mapped
+# when the config is parsed. "trtllm_gvr2" named a DSA indexer top-k that ranked
+# every row with DeepSelect (deterministic set and order).
+SPARSE_INDEXER_TOPK_BACKEND_ALIASES: Final = {"trtllm_gvr2": "deep_select"}
+
+IndexerPrefillSchedule = Literal["stock", "cost_balanced"]
+
 FlashInferSparseMLAKernel = Literal["auto", "trtllm", "prims_ts"]
 SparseIndexerDcpTopkExchange = Literal["auto", "one_round"]
 
@@ -325,6 +332,36 @@ LinearBackend = Literal[
 RDNAHybridW4A16PrefillDequantMode = Literal["enable", "disable"]
 
 GemmCommFusion = Literal["auto", "off", "rs", "ar", "rs_ar"]
+
+
+def normalize_sparse_indexer_topk_backend(value: str) -> str:
+    """Lower-case `value`, use underscores and map a deprecated alias
+    (SPARSE_INDEXER_TOPK_BACKEND_ALIASES) to its value, with a warning."""
+    value = value.lower().replace("-", "_")
+    alias = SPARSE_INDEXER_TOPK_BACKEND_ALIASES.get(value)
+    if alias is None:
+        return value
+    logger.warning_once(
+        "sparse_indexer_topk_backend=%r is deprecated; using %r.", value, alias
+    )
+    return alias
+
+
+def sparse_indexer_max_logits_bytes(kernel_config: "KernelConfig | None") -> int:
+    """Bytes of FP32 logits one DSA indexer prefill chunk may hold:
+    `kernel_config.sparse_indexer_max_logits_mb`, or
+    `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB` when that is unset (or there is no
+    config)."""
+    mb = (
+        kernel_config.sparse_indexer_max_logits_mb
+        if kernel_config is not None
+        else None
+    )
+    if mb is None:
+        import vllm.envs as envs
+
+        mb = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB
+    return mb * 1024 * 1024
 
 
 def gemm_comm_fusion_enabled(
@@ -572,7 +609,14 @@ class KernelConfig:
     - "aiter": Use AITER's top_k_per_row_decode kernel (ROCm gfx950 only,
       requires VLLM_ROCM_USE_AITER)
 
+    "trtllm_gvr2" is accepted as a deprecated alias of "deep_select".
+
     Explicit values raise RuntimeError when their constraints are not met.
+
+    "deep_select" also ranks the BF16 prefill logits with DeepSelect under DCP
+    (the DCP top-k merge reads the BF16 scores; "auto" keeps the FP32 per-row
+    prefill kernel there), and its prefill chunks without DCP / PCP may fill
+    the whole logits reservation with BF16 logits (no FP32 copy).
 
     On SM100 decode without DCP, cooperative and persistent (including auto
     selecting them) read BF16 logits directly and widen scores inside the
@@ -598,6 +642,24 @@ class KernelConfig:
       Where the merge cannot run (other platforms, fp32 indexer logits) Kimi
       K3 warns and keeps the "auto" exchange; other models keep the "auto"
       exchange.
+    """
+
+    sparse_indexer_max_logits_mb: int | None = Field(default=None, ge=1)
+    """Budget, in MiB of FP32 logits, of one DSA indexer prefill chunk (the
+    prefill chunk planner splits requests and query rows to fit it, and the
+    memory profile reserves it). None (default) reads
+    `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB` (512). Applies to the DeepSeek-V3.2
+    style indexer (`sparse_attn_indexer` and its metadata builder)."""
+
+    indexer_prefill_schedule: IndexerPrefillSchedule = "stock"
+    """CTA schedule of the DSA indexer's SM100 prefill MQA logits (DeepGEMM
+    `fp8_fp4_mqa_logits` with MX scales). Available options:
+
+    - "stock": DeepGEMM's default round-robin Q-block schedule
+    - "cost_balanced": a `get_mqa_logits_metadata` schedule that splits each
+      chunk's KV work evenly over the SMs, built once per prefill chunk by the
+      step's first indexer layer and reused by the others. Helps chunks with
+      few rows or uneven KV. The logits are bit-identical either way.
     """
 
     flashinfer_sparse_mla_kernel: FlashInferSparseMLAKernel = "auto"
@@ -730,6 +792,13 @@ class KernelConfig:
     @field_validator("sparse_indexer_topk_backend", mode="before")
     @classmethod
     def _normalize_sparse_indexer_topk_backend(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return normalize_sparse_indexer_topk_backend(value)
+        return value
+
+    @field_validator("indexer_prefill_schedule", mode="before")
+    @classmethod
+    def _normalize_indexer_prefill_schedule(cls, value: Any) -> Any:
         if isinstance(value, str):
             return value.lower().replace("-", "_")
         return value

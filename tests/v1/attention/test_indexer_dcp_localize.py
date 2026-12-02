@@ -688,6 +688,122 @@ def test_cutedsl_gathered_select_compact_keys_match_reference(
         assert sorted(compact[row].tolist()) == want
 
 
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not has_cutedsl(),
+    reason="This test requires CUDA and CuteDSL",
+)
+@pytest.mark.parametrize("rows", [512, 1000])
+def test_cutedsl_gathered_select_is_deterministic(rows: int):
+    """The DCP top-k merge feeds the order-sensitive sparse MLA, so the
+    selector must emit the same ids in the same order on every call (an atomic
+    slot counter made DCP8 prefill steps without ShardQ non-reproducible),
+    and still select the exact top-k."""
+    from vllm.model_executor.kernels.attention.dsa.dcp_indexer_cutedsl import (
+        dcp_topk_id_bits,
+        stable_topk_from_gathered_candidates_cutedsl,
+    )
+
+    torch.manual_seed(11)
+    device = torch.device("cuda")
+    world, topk, num_positions = 8, 2048, 1 << 20
+    num_candidates = world * topk
+    scores = torch.randn((rows, num_candidates), device=device)
+    scores[::2, : num_candidates // 2] = 0.0  # zero-KV ties across the cutoff
+    scores = scores.bfloat16().float()
+    ids = torch.stack(
+        [
+            torch.randperm(num_positions, device=device)[:num_candidates]
+            for _ in range(rows)
+        ]
+    ).to(torch.int32)
+    ids[1::3, ::5] = -1  # padding
+    # Rank-major [world, rows, topk, 2], as a dim-0 all-gather produces.
+    gathered = (
+        torch.stack((scores, ids.float()), dim=-1)
+        .view(rows, world, topk, 2)
+        .transpose(0, 1)
+        .contiguous()
+    )
+    outs = []
+    for score_bits, id_bits in ((16, dcp_topk_id_bits(num_positions)), (32, 32)):
+        for _ in range(4):
+            out = torch.full((rows, topk), -7, device=device, dtype=torch.int32)
+            stable_topk_from_gathered_candidates_cutedsl(
+                gathered, topk, out=out, score_bits=score_bits, id_bits=id_bits
+            )
+            outs.append(out)
+        torch.accelerator.synchronize()
+        for out in outs[1:]:
+            assert torch.equal(out, outs[0]), (
+                f"{int((out != outs[0]).any(1).sum())} of {rows} rows differ "
+                f"between calls (score_bits={score_bits})"
+            )
+        outs = []
+    out = torch.empty((rows, topk), device=device, dtype=torch.int32)
+    stable_topk_from_gathered_candidates_cutedsl(gathered, topk, out=out)
+    expected = _ref_stable_topk_from_candidates_fp64(scores, ids, topk)
+    for row in range(0, rows, 37):
+        assert sorted(out[row].tolist()) == sorted(expected[row].tolist())
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not has_cutedsl(),
+    reason="This test requires CUDA and CuteDSL",
+)
+@pytest.mark.parametrize("score_bits,id_bits", [(32, 32), (16, 14), (16, 20)])
+def test_cutedsl_pingpong_select_is_deterministic(score_bits: int, id_bits: int):
+    """The direct-exchange (ping-pong inbox) selector of the DCP decode top-k
+    emits the same ids in the same order on every call, boundary ties and
+    padding included: the sparse MLA sums in key order."""
+    from vllm.model_executor.kernels.attention.dsa.dcp_topk_pingpong_cutedsl import (  # noqa: E501
+        stable_topk_from_pingpong_candidates_cutedsl,
+    )
+
+    torch.manual_seed(13)
+    device = torch.device("cuda")
+    world, topk, max_rows = 8, 2048, 8
+    num_candidates = world * topk
+    gathered = torch.empty((max_rows, num_candidates, 2), device=device)
+    gathered[..., 0] = torch.randn((max_rows, num_candidates), device=device)
+    # Unique ids per row below 2**14 (every id_bits case holds them).
+    gathered[..., 1] = torch.stack(
+        [torch.randperm(num_candidates, device=device) for _ in range(max_rows)]
+    ).float()
+    # Row 1: coarse scores, so ties straddle the top-k boundary.
+    gathered[1, :, 0] = torch.randint(0, 64, (num_candidates,), device=device).float()
+    # Row 2: fewer valid candidates than topk (no radix pass).
+    gathered[2, 1000:, 1] = -1
+    # Row 4: negative scores and padding mixed in.
+    gathered[4, :, 0] = -gathered[4, :, 0].abs()
+    gathered[4, ::3, 1] = -1
+    # Row 5: half of the scores tied at zero across the cutoff.
+    gathered[5, : num_candidates // 2, 0] = 0.0
+    if score_bits == 16:
+        gathered[..., 0] = gathered[..., 0].bfloat16().float()
+    inboxes = torch.full((2, max_rows, num_candidates, 2), float("nan"), device=device)
+    inboxes[0] = gathered
+    write_seq = torch.tensor([1], device=device, dtype=torch.int64)
+    outs = []
+    for _ in range(4):
+        out = torch.full((max_rows, topk), -7, device=device, dtype=torch.int32)
+        stable_topk_from_pingpong_candidates_cutedsl(
+            inboxes,
+            write_seq,
+            topk,
+            out=out,
+            use_pdl=False,
+            score_bits=score_bits,
+            id_bits=id_bits,
+        )
+        outs.append(out)
+    torch.accelerator.synchronize()
+    for out in outs[1:]:
+        assert torch.equal(out, outs[0]), (
+            f"{int((out != outs[0]).any(1).sum())} of {max_rows} rows differ "
+            "between calls"
+        )
+
+
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="This test requires CUDA")
 @pytest.mark.parametrize("world", [2, 8])
 @pytest.mark.parametrize("interleave", [1, 64])
@@ -1677,3 +1793,139 @@ def test_rocm_sparse_mla_pcp_dcp_mixed_batch_matches_full_attention(
         for got in actual:
             # The FP8 kernels round the probabilities to FP8.
             torch.testing.assert_close(got, expected, atol=5e-2, rtol=5e-2)
+
+
+def _run_decode_metadata_kernel(
+    outputs, qsl, seq_lens, block_table, num_tokens, dcp=None, write_global=False
+):
+    from vllm.v1.attention.ops.metadata import _indexer_decode_metadata_kernel
+
+    out_seq, out_bt, out_lens, indices, per_req, global_seq = outputs
+    num_reqs = block_table.shape[0]
+    capacity = out_seq.numel()
+    localize = dcp is not None
+    world, rank, interleave = dcp if localize else (1, 0, 1)
+    _indexer_decode_metadata_kernel[
+        (max(num_reqs, num_tokens + (capacity - num_tokens + 255) // 256),)
+    ](
+        qsl,
+        seq_lens,
+        block_table,
+        out_seq,
+        out_bt,
+        out_lens,
+        indices,
+        per_req,
+        num_reqs,
+        num_tokens,
+        capacity,
+        block_table.stride(0),
+        out_bt.stride(0),
+        BLOCK_COLS=block_table.shape[1],
+        global_seq_lens=global_seq if write_global else None,
+        dcp_size=world,
+        dcp_rank=rank,
+        interleave=interleave,
+        DCP_LOCALIZE=localize,
+        WRITE_GLOBAL=write_global,
+        num_warps=4,
+    )
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="This test requires CUDA")
+@pytest.mark.parametrize("world", [8, 16])
+@pytest.mark.parametrize("interleave", [1, 1024])
+def test_indexer_decode_metadata_kernel_localizes_like_torch(world, interleave):
+    """The decode metadata kernel's DCP localization equals the unlocalized
+    kernel followed by get_dcp_local_seq_lens, bit for bit and on every rank:
+    graph padding and negative bounds (a sequence shorter than its query)
+    included; the global bounds land where the old copy put them."""
+    device = torch.device("cuda")
+    gen = torch.Generator().manual_seed(world + interleave)
+    query_lens = [8, 8, 3, 8, 1, 8, 8, 0, 0]
+    seq_lens = [1_100_000, 1, 7, 1024 * world + 5, 1, 9, 65536, 0, 0]
+    qsl = torch.zeros(len(query_lens) + 1, dtype=torch.int32)
+    qsl[1:] = torch.tensor(query_lens).cumsum(0)
+    num_tokens = int(qsl[-1]) + 5
+    qsl = qsl.to(device)
+    seq = torch.tensor(seq_lens, dtype=torch.int32, device=device)
+    block_table = torch.randint(
+        0, 1 << 20, (len(query_lens), 72), generator=gen, dtype=torch.int32
+    ).to(device)[:, :65]
+    capacity = 600
+
+    def outputs():
+        torch.manual_seed(0)
+        return [
+            torch.randint(-(1 << 30), 1 << 30, shape, dtype=torch.int32, device=device)
+            for shape in [
+                (capacity,),
+                (num_tokens, 69),
+                (capacity,),
+                (capacity,),
+                (capacity,),
+                (capacity,),
+            ]
+        ]
+
+    for rank in range(world):
+        for write_global in (False, True):
+            fused, ref = outputs(), outputs()
+            _run_decode_metadata_kernel(
+                fused,
+                qsl,
+                seq,
+                block_table,
+                num_tokens,
+                (world, rank, interleave),
+                write_global,
+            )
+            _run_decode_metadata_kernel(ref, qsl, seq, block_table, num_tokens)
+            ref_seq = ref[0][:num_tokens]
+            assert (ref_seq < 0).any()
+            if write_global:
+                ref[5][:num_tokens].copy_(ref_seq)
+            ref_seq.copy_(
+                get_dcp_local_seq_lens(
+                    ref_seq,
+                    world,
+                    torch.tensor(rank, dtype=torch.int32, device=device),
+                    interleave,
+                )
+            )
+            for got, want in zip(fused, ref):
+                assert torch.equal(got, want)
+
+
+@pytest.mark.skipif(
+    not (current_platform.is_cuda() and has_cutedsl()),
+    reason="requires CUDA and CuTe DSL",
+)
+@pytest.mark.parametrize("has_row_starts", [False, True])
+def test_dcp_candidate_pack_of_bf16_logits_matches_fp32_copy(has_row_starts):
+    """The "deep_select" top-k keeps BF16 logits under DCP and the merge packs
+    them directly: the packed candidates equal those of their exact FP32 copy,
+    so the merged top-k is the same."""
+    from vllm.model_executor.kernels.attention.dsa.dcp_indexer_cutedsl import (
+        pack_dcp_topk_candidates_cutedsl,
+    )
+
+    torch.manual_seed(0)
+    rows, width, topk, world, rank = 6, 8192, 2048, 4, 1
+    logits = torch.randn(rows, width, device="cuda").to(torch.bfloat16)
+    row_starts = (
+        torch.randint(0, 64, (rows,), dtype=torch.int32, device="cuda")
+        if has_row_starts
+        else None
+    )
+    topk_indices = torch.randint(
+        -1, width - 64, (rows, topk), dtype=torch.int32, device="cuda"
+    )
+    packed = []
+    for scores in (logits, logits.float()):
+        out = torch.empty((rows, topk, 2), dtype=torch.float32, device="cuda")
+        pack_dcp_topk_candidates_cutedsl(
+            scores, topk_indices, out, rank, world, 1, row_starts
+        )
+        packed.append(out)
+    assert torch.equal(packed[0], packed[1])

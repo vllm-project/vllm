@@ -269,6 +269,12 @@ class StableTopKFromPingPongCandidatesKernel:
 
         threshold = threshold_bin_smem.load()
         should_include_threshold = include_threshold_bin_smem.load() != Int32(0)
+        # Emit the selected keys at fixed positions (thread-major, then key
+        # order): a block scan of the per-thread counts, not an atomic slot
+        # counter, whose order changes per call. The sparse MLA consumer sums
+        # in key order, so an atomic order made DCP decode steps
+        # non-reproducible (the same fix as the all-gather selector's).
+        num_selected = Int32(0)
         for key_idx in cutlass.range_constexpr(self.keys_per_thread):
             token_id = token_ids[key_idx]
             key = score_keys[key_idx]
@@ -282,14 +288,35 @@ class StableTopKFromPingPongCandidatesKernel:
                 if should_include_threshold:
                     selected = selected or bin_idx == threshold
                 if selected:
-                    dst = cute.arch.atomic_add(
-                        committed_count_smem,
-                        Int32(1),
-                        sem="relaxed",
-                        scope="cta",
-                    )
+                    num_selected += Int32(1)
+        committed = committed_count_smem.load()
+        selected_inclusive = _block_scan_inclusive_i32(
+            num_selected,
+            lane,
+            warp_id,
+            warp_totals_smem,
+            self.warps_per_block,
+        )
+        dst = committed + selected_inclusive - num_selected
+        for key_idx in cutlass.range_constexpr(self.keys_per_thread):
+            token_id = token_ids[key_idx]
+            key = score_keys[key_idx]
+            valid = token_id >= Int32(0)
+            if cutlass.const_expr(use_token_id_key):
+                valid = valid and key == score_threshold
+                key = self._token_id_key(token_id)
+            if valid and self._prefix_matches(key, prefix, prefix_bits):
+                bin_idx = Int32((key >> Uint32(shift)) & bin_mask)
+                selected = bin_idx > threshold
+                if should_include_threshold:
+                    selected = selected or bin_idx == threshold
+                if selected:
                     if dst < Int32(self.topk):
                         output[dst] = token_id
+                    dst += Int32(1)
+        # Every thread has read committed_count above (the scan synced).
+        if tid == Int32(self.tb_size - 1):
+            committed_count_smem.store(committed + selected_inclusive)
         cute.arch.sync_threads()
 
         pass_finished = include_threshold_bin_smem.load()

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
@@ -8,6 +8,7 @@ import torch
 
 import vllm.envs as envs
 from vllm.config import VllmConfig, get_current_vllm_config
+from vllm.config.kernel import sparse_indexer_max_logits_bytes
 from vllm.distributed import get_dcp_group, get_pcp_group
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.attention.dsa.fused_mqa_topk import (
@@ -249,6 +250,31 @@ class DeepseekV32IndexerBackend(AttentionBackend):
     def get_builder_cls() -> type["DeepseekV32IndexerMetadataBuilder"]:
         return DeepseekV32IndexerMetadataBuilder
 
+    @classmethod
+    def warmup(cls, worker: Any) -> None:
+        """With a specialized backend selected, compile DeepGEMM's paged MQA
+        logits metadata kernel for every row-count class a decode step can
+        build (otherwise the first step of a new class compiles it while
+        serving). Stock deployments skip it."""
+        from vllm.v1.specialized_backend.selection import selected_backends
+
+        vllm_config = worker.vllm_config
+        if not (
+            selected_backends(vllm_config)
+            and current_platform.is_cuda()
+            and has_deep_gemm()
+        ):
+            return
+        from vllm.model_executor.warmup.dsa_indexer_metadata_warmup import (
+            warmup_paged_mqa_logits_metadata,
+        )
+
+        warmup_paged_mqa_logits_metadata(
+            getattr(worker.model_runner, "attn_groups", None) or (),
+            vllm_config,
+            backend=cls,
+        )
+
 
 class Glm5NextIndexerBackend(DeepseekV32IndexerBackend):
     @staticmethod
@@ -435,6 +461,14 @@ class DeepseekV32IndexerPrefillChunkMetadata:
     max_local_total_seq_lens: int = 0
 
     pcp_deinterleave_idx: torch.Tensor | None = None
+    # FP32-counted logits budget (bytes, 4 per logit) the chunk was planned
+    # with; the indexer row-splits its dense logits by the same value. 0: the
+    # default budget (KernelConfig.sparse_indexer_max_logits_mb).
+    max_logits_bytes: int = 0
+    # Logits inputs derived from this chunk's rows alone (the DeepGEMM
+    # prefill schedule of each row window): the step's first indexer layer
+    # builds them and the later layers reuse them (sparse_attn_indexer).
+    logits_inputs: dict = field(default_factory=dict, repr=False, compare=False)
 
 
 class BuildPrefillChunkMetadataKernel(
@@ -919,9 +953,70 @@ def get_max_prefill_buffer_size(vllm_config: VllmConfig):
     return max_model_len * (576 * 2 // 132) * factor
 
 
+def prefill_logits_reserved_bytes(
+    max_logits_bytes: int, logits_dtype: torch.dtype
+) -> int:
+    """Bytes the memory profile reserves for one prefill chunk's logits:
+    `max_logits_bytes` budgets FP32 logits (4 bytes each); with 16-bit logits
+    the reservation holds them plus the FP32 copy the top-k kernels read."""
+    copy_bytes = 0 if logits_dtype == torch.float32 else torch.float32.itemsize
+    per_logit = logits_dtype.itemsize + copy_bytes
+    return max_logits_bytes // torch.float32.itemsize * per_logit
+
+
+def prefill_logits_budget_bytes(
+    max_logits_bytes: int, logits_dtype: torch.dtype, ranks_in_place: bool
+) -> int:
+    """FP32-counted logits budget (bytes, 4 per logit) of one prefill chunk.
+
+    A top-k that ranks 16-bit logits in place (no FP32 copy) may fill the
+    whole `prefill_logits_reserved_bytes` reservation with them: 3x the logits
+    of the FP32-counted budget for BF16. Otherwise the budget is unchanged.
+    """
+    if logits_dtype == torch.float32 or not ranks_in_place:
+        return max_logits_bytes
+    reserved = prefill_logits_reserved_bytes(max_logits_bytes, logits_dtype)
+    return torch.float32.itemsize * (reserved // logits_dtype.itemsize)
+
+
+def prefill_topk_ranks_bf16_in_place(vllm_config: VllmConfig) -> bool:
+    """Whether every prefill chunk's BF16 logits are ranked in place by
+    DeepSelect: the explicit "deep_select" top-k backend with BF16 indexer
+    logits on SM100, without DCP / PCP, where DeepSelect's static constraints
+    hold (topk <= 4096, rows narrower than 2**23; DeepGEMM pads each logits
+    row to a 1024-byte stride), for indexers that run `sparse_attn_indexer`.
+    "auto" keeps the FP32-counted chunk budget."""
+    from vllm.model_executor.layers.indexer_topk import deep_select_built
+
+    kernel_config = getattr(vllm_config, "kernel_config", None)
+    parallel_config = vllm_config.parallel_config
+    model_config = vllm_config.model_config
+    if (
+        kernel_config is None
+        or kernel_config.sparse_indexer_topk_backend != "deep_select"
+        or parallel_config.decode_context_parallel_size > 1
+        or parallel_config.prefill_context_parallel_size > 1
+        or model_config is None
+        or not current_platform.is_cuda()
+        or not current_platform.is_device_capability_family(100)
+        or vllm_config.attention_config.resolve_indexer_logits_dtype("float32")
+        != "bfloat16"
+        or not deep_select_built()
+    ):
+        return False
+    hf_text_config = model_config.hf_text_config
+    # Pooled (kpool) indexers run their own prefill op, which reads an FP32
+    # copy of the logits.
+    if (getattr(hf_text_config, "index_kpool", None) or 1) != 1:
+        return False
+    topk = getattr(hf_text_config, "index_topk", None)
+    return topk is not None and 0 < topk <= 4096 and model_config.max_model_len < 2**23
+
+
 def dense_logits_rows(max_seqlen_k: int, max_logits_bytes: int | None = None) -> int:
     """Query rows per dense MQA-logits call whose fp32 [rows, max_seqlen_k]
-    logits fit max_logits_bytes (default: VLLM_SPARSE_INDEXER_MAX_LOGITS_MB).
+    logits fit max_logits_bytes (default: VLLM_SPARSE_INDEXER_MAX_LOGITS_MB;
+    a chunk carries the budget it was planned with in `max_logits_bytes`).
 
     The prefill chunk planner sub-chunks requests with it; the indexers split
     the rows of chunks planned for fused_mqa_topk (not bounded by the budget)
@@ -1016,6 +1111,11 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
     # so this is None; its own split uses self.decode_threshold.
     reorder_batch_threshold: int | None = None
     requires_block_table_width = True
+    # Whether the indexer layers this builder plans for run
+    # `sparse_attn_indexer`'s dense prefill (so a DeepSelect prefill top-k that
+    # ranks BF16 logits in place may fill the logits reservation with them).
+    # Builders whose layers score prefill chunks with another op opt out.
+    prefill_runs_dense_indexer: bool = True
 
     @classmethod
     def get_cudagraph_support(
@@ -1069,6 +1169,17 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             and self.vllm_config.speculative_config.enable_adaptive_verification
         )
         self.indexer_uses_fp4 = dsa_indexer_uses_fp4(self.vllm_config)
+        # FP32-counted logits budget of one prefill chunk. A DeepSelect prefill
+        # top-k that ranks BF16 logits in place fills the whole profiled
+        # reservation with them (3x the logits).
+        self.max_prefill_logits_bytes = prefill_logits_budget_bytes(
+            sparse_indexer_max_logits_bytes(
+                getattr(self.vllm_config, "kernel_config", None)
+            ),
+            torch.bfloat16,
+            self.prefill_runs_dense_indexer
+            and prefill_topk_ranks_bf16_in_place(self.vllm_config),
+        )
         # Plan prefill chunks for the fused MQA+top-k kernel (not bounded by
         # the logits budget). v4.1 candidate selection is not excluded: its
         # pre-candidate indexers take fused_mqa_topk and the others row-split
@@ -1650,7 +1761,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             prefill_query_lens_cpu = torch.diff(
                 query_start_loc_cpu[num_decodes : num_decodes + num_prefills + 1]
             )
-            max_logits_bytes = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024
+            max_logits_bytes = self.max_prefill_logits_bytes
             # Upper bound is exact for prefill rows (the `[num_decodes:]`
             # slice below).
             assert common_attn_metadata.seq_lens_cpu_upper_bound is not None
@@ -1723,6 +1834,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 )
                 # Skip when total_seq_lens is 0 (i.e., no compressed token).
                 if metadata is not None:
+                    metadata.max_logits_bytes = max_logits_bytes
                     chunks.append(metadata)
             prefill_metadata = DeepseekV32IndexerPrefillMetadata(
                 chunks,
@@ -1807,11 +1919,23 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 )
 
             decode_indices = None
+            # The varlen kernel localizes the expanded bounds itself (and writes
+            # the global ones it localizes) when no compression follows: one
+            # launch instead of the copies and integer ops of the generic path.
+            localize_in_kernel = (
+                self.supports_varlen
+                and global_seq_lens_for_decode is not None
+                and self.dcp_world_size > 1
+                and self.compress_ratio == 1
+            )
             if self.supports_varlen:
                 from vllm.v1.attention.ops.metadata import (
                     _indexer_decode_metadata_kernel,
                 )
 
+                write_global = (
+                    global_seq_lens_for_decode is not None and max_decode_len > 1
+                )
                 capacity = self.decode_seq_lens_buffer.numel()
                 grid = max(
                     num_decodes,
@@ -1832,6 +1956,14 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                     block_table.stride(0),
                     self.expanded_block_table_buffer.stride(0),
                     BLOCK_COLS=block_table.shape[1],
+                    global_seq_lens=self.global_decode_seq_lens_buffer
+                    if localize_in_kernel and write_global
+                    else None,
+                    dcp_size=self.dcp_world_size if localize_in_kernel else 1,
+                    dcp_rank=self.dcp_rank,
+                    interleave=self.cp_kv_cache_interleave_size,
+                    DCP_LOCALIZE=localize_in_kernel,
+                    WRITE_GLOBAL=localize_in_kernel and write_global,
                     num_warps=4,
                 )
                 seq_lens = self.decode_seq_lens_buffer[:num_decode_tokens]
@@ -1839,10 +1971,11 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 decode_lens = self.decode_lens_buffer[:num_decode_tokens]
                 decode_indices = self.decode_indices_buffer[:num_decode_tokens]
                 requires_padding = False
-                if global_seq_lens_for_decode is not None and max_decode_len > 1:
-                    self.global_decode_seq_lens_buffer[:num_decode_tokens].copy_(
-                        seq_lens
-                    )
+                if write_global:
+                    if not localize_in_kernel:
+                        self.global_decode_seq_lens_buffer[:num_decode_tokens].copy_(
+                            seq_lens
+                        )
                     global_seq_lens_for_decode = self.global_decode_seq_lens_buffer[
                         :num_decode_tokens
                     ]
@@ -1876,7 +2009,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             # DCP: localize the now-expanded per-token global bounds to this
             # rank's owned KV. Done here (after expansion) so each token's global
             # causal length is localized individually; see the comment above.
-            if dcp_local_seq_lens is not None:
+            if dcp_local_seq_lens is not None and not localize_in_kernel:
                 seq_lens = self._dcp_localize_decode_seq_lens(
                     seq_lens, num_decodes, seq_lens_is_buffer_view
                 )

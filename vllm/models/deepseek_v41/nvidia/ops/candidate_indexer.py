@@ -174,6 +174,9 @@ class CandidateIndexerBackend(DeepseekV41IndexerBackend):
 
 
 class CandidateIndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
+    # Its layers keep the FP32-counted prefill logits budget.
+    prefill_runs_dense_indexer = False
+
     def __init__(
         self,
         kv_cache_spec: KVCacheSpec,
