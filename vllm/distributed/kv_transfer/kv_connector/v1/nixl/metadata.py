@@ -68,7 +68,8 @@ HB_NOTIF_PREFIX = "HB:"
 #      physical_blocks_per_logical_kv_block, ssm_sizes and ple_block_len with
 #      physical_blocks_per_group, and layer_num_kv_heads with each layer's
 #      slice_for_tp_transfer views
-#  19: Replace num_blocks with the now required per-region region_num_blocks
+#  19: Replace num_blocks with the now required per-region region_num_blocks,
+#      remove physical_blocks_per_group
 #
 NIXL_CONNECTOR_VERSION: int = 19
 
@@ -85,8 +86,6 @@ class NixlAgentMetadata:
     kv_cache_layout: str
     block_size: int
     attn_backend_name: str
-    # Kernel blocks each logical block of each cache group spans.
-    physical_blocks_per_group: list[int]
     region_group_ids: list[int] | None = None
     region_mem_types: list[str] | None = None
     dcp_size: int = 1
@@ -276,8 +275,6 @@ class RemoteMeta:
 @dataclass(slots=True)
 class ReqMeta:
     local_block_ids: BlockIds
-    # To be used when logical block size does not match the kernel block size
-    local_physical_block_ids: BlockIds
     tp_size: int
     dcp_size: int = 1
     # Per-KV-cache-group logical blocks this rank already holds, i.e. its
@@ -329,7 +326,6 @@ class NixlConnectorMetadata(KVConnectorMetadata):
     ) -> ReqMeta:
         return ReqMeta(
             local_block_ids=local_block_ids,
-            local_physical_block_ids=local_block_ids,
             # P workers don't need to receive these from proxy here.
             tp_size=kv_transfer_params.get("tp_size", 1),
             dcp_size=kv_transfer_params.get("dcp_size", 1),

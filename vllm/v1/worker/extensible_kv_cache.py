@@ -39,7 +39,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.gpu.attn_utils import bind_kv_caches
 from vllm.v1.worker.gpu.kv_connector import get_kv_connector
-from vllm.v1.worker.utils import layer_kernel_block_size, layer_spec_for_tensor
+from vllm.v1.worker.utils import layer_spec_for_tensor
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -227,7 +227,6 @@ class ExtensibleKVCache:
         self,
         kv_cache_config: KVCacheConfig,
         layout: KVCacheLayout,
-        kernel_block_sizes: list[int] | None = None,
     ) -> dict[str, torch.Tensor] | None:
         """Per-layer views whose storage spans exactly the committed blocks.
 
@@ -243,7 +242,7 @@ class ExtensibleKVCache:
         for tensor in kv_cache_config.kv_cache_tensors:
             if tensor.host_resident:
                 continue
-            group_id, spec = layer_spec_for_tensor(kv_cache_config, tensor)
+            _, spec = layer_spec_for_tensor(kv_cache_config, tensor)
             if not spec.has_layer_views:
                 # Laid out by the layer itself over the raw buffer, as at
                 # allocation, now over just the committed blocks.
@@ -251,7 +250,6 @@ class ExtensibleKVCache:
                 raw_view = self.buffer.segment_view(0)
                 kv_caches.update((name, raw_view) for name in tensor.layers)
                 continue
-            kernel_block_size = layer_kernel_block_size(group_id, kernel_block_sizes)
             for layer_idx, layer_name in enumerate(tensor.layers):
                 segment, offset = self._locate(
                     tensor.offset + layer_idx * tensor.layer_stride
@@ -262,7 +260,6 @@ class ExtensibleKVCache:
                     kv_cache_config.num_blocks_of(tensor),
                     layout,
                     replace(tensor, layers=[layer_name], offset=offset),
-                    kernel_block_size=kernel_block_size,
                 )
                 kv_caches[layer_name] = view
         return kv_caches
@@ -557,7 +554,6 @@ def extend_kv_cache(
     committed = kv_cache.committed_views(
         runner.kv_cache_config,
         runner.cache_config.get_resolved_kv_cache_layout(),
-        runner.kernel_block_sizes,
     )
     if committed is not None:
         if runner.vllm_config.attention_config.hisparse_config is not None:
@@ -566,13 +562,6 @@ def extend_kv_cache(
                 kv_cache_config=runner.kv_cache_config,
                 kv_caches=committed,
             )
-        # As in `initialize_kv_cache`, draft groups map their views too.
-        attn_groups = [
-            group
-            for groups in runner.attn_groups
-            + getattr(runner.speculator, "attn_groups", [])
-            for group in groups
-        ]
         # Host-resident layers do not move: they stay bound as at allocation,
         # and their views resolve the layers sharing their KV.
         host_resident_layers: set[str] = set()
@@ -589,7 +578,6 @@ def extend_kv_cache(
             layers_to_rebind,
             runner.kv_cache_config,
             runner.vllm_config,
-            attn_groups,
         )
     runner.kv_connector = get_kv_connector(
         runner.vllm_config, runner.kv_caches_by_layer

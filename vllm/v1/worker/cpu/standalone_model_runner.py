@@ -394,7 +394,7 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
             )
 
         with self.jit_warmup_registry.activate():
-            self.attn_groups, self.kernel_block_sizes = init_attn_backend(
+            self.attn_groups = init_attn_backend(
                 self.kv_cache_config,
                 self.vllm_config,
                 self.device,
@@ -422,10 +422,8 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
                 self.compilation_config.static_forward_context,
                 self.kv_cache_config,
                 self.device,
-                self.kernel_block_sizes,
                 self.vllm_config,
                 kv_cache_allocation_context=kv_cache_allocation_context,
-                attn_groups=(group for groups in self.attn_groups for group in groups),
             )
         self.model_state.initialize_kv_cache(self.kv_cache_config, self.block_tables)
         self.kv_caches_by_layer = kv_caches_dict
@@ -438,7 +436,6 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
         self.kv_block_zeroer = CPUKVBlockZeroer(
             self.device,
             attn_groups_iter=(group for groups in self.attn_groups for group in groups),
-            kernel_block_sizes=self.kernel_block_sizes,
             static_forward_context=self.compilation_config.static_forward_context,
             num_blocks=self.kv_cache_config.num_blocks_per_group(),
         )

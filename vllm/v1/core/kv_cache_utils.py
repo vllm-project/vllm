@@ -959,6 +959,16 @@ def resolve_kv_cache_block_sizes(
         if has_mamba_partial_hits and not unsupported_managers
         else scheduler_block_size
     )
+    if any(
+        group.blocks_per_slab > 1 and cache_hit_alignment % block_size
+        for group, block_size in zip(groups, group_block_sizes)
+    ):
+        raise ValueError(
+            "Prefix-cache hits can end inside a block of a KV cache group that "
+            "holds several blocks per slab, which cannot be copied on write. Got "
+            f"group block sizes={group_block_sizes}, hits every "
+            f"{cache_hit_alignment} tokens."
+        )
     if (
         cache_config.enable_prefix_caching
         and requested is not None

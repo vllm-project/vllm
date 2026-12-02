@@ -559,10 +559,10 @@ def test_hisparse_registration_chunks_end_between_host_blocks(page_size, split):
 
 
 def test_copy_cpu_kv_cache_logical_blocks_ignores_storage_padding():
-    backing = torch.full((10, 2, 3), -1, dtype=torch.float32)
-    cache = backing[1:9]
-    cache[2:4] = 7
-    cache[6:8] = 11
+    backing = torch.full((6, 2, 3), -1, dtype=torch.float32)
+    cache = backing[1:5]
+    cache[1] = 7
+    cache[3] = 11
 
     copy_kv_cache_blocks_inplace(
         [cache],
@@ -573,47 +573,10 @@ def test_copy_cpu_kv_cache_logical_blocks_ignores_storage_padding():
         ],
     )
 
-    torch.testing.assert_close(cache[0:2], torch.full_like(cache[0:2], 7))
-    torch.testing.assert_close(cache[4:6], torch.full_like(cache[4:6], 11))
+    torch.testing.assert_close(cache[0], torch.full_like(cache[0], 7))
+    torch.testing.assert_close(cache[2], torch.full_like(cache[2], 11))
     assert (backing[0] == -1).all()
-    assert (backing[9] == -1).all()
-
-
-def test_bind_kv_cache_keeps_scheduler_block_views_for_runner():
-    """Block copies index scheduler blocks, so the runner keeps the unmapped
-    views while a packed layer is bound with kernel blocks."""
-
-    class _Layer:
-        def bind_kv_cache(self, kv_cache):
-            self.kv_cache = kv_cache
-
-    num_blocks, row = 4, 64
-    storage = torch.zeros(num_blocks * row)
-    # Two layers packed into one block row: an 8x4 page, then a 4x2 page
-    # split into two 2-row kernel blocks.
-    mla = storage.as_strided((num_blocks, 8, 4), (row, 4, 1))
-    indexer = storage.as_strided((num_blocks, 1, 4, 2), (row, 8, 2, 1), 40)
-    # The indexer in 2-row kernel blocks: block b's kernel block j is b * 16 + j.
-    mapped = indexer.as_strided((50, 1, 2, 2), (4, 8, 2, 1))
-    kv_caches = {"layers.0.attn": mla, "layers.1.indexer": indexer}
-    ctx = {name: _Layer() for name in kv_caches}
-    runner_kv_caches: list[torch.Tensor] = []
-
-    bind_kv_cache(
-        kv_caches,
-        ctx,
-        runner_kv_caches,
-        layer_kv_caches={**kv_caches, "layers.1.indexer": mapped},
-    )
-
-    assert ctx["layers.1.indexer"].kv_cache is mapped
-    assert runner_kv_caches == [mla, indexer]
-    copies = [KVCacheBlockCopy(1, 3)]
-    with pytest.raises(AssertionError, match="not divisible"):
-        copy_kv_cache_blocks_inplace([mapped], num_blocks, copies)
-    storage[row : 2 * row] = 7
-    copy_kv_cache_blocks_inplace(runner_kv_caches, num_blocks, copies)
-    assert (mla[3] == 7).all() and (indexer[3] == 7).all()
+    assert (backing[5] == -1).all()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")

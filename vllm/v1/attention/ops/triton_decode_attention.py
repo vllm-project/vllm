@@ -528,8 +528,8 @@ def _decode_grouped_att_m_fwd_warmup_inputs(
     # TritonMLAImpl.forward_mqa: one latent KV head whose cache row holds the
     # latent (Lv = kv_lora_rank) then the RoPE part (Lk = head_size). K and V
     # view the same [num_blocks, page_size, 1, Lk] cache. The block-table row
-    # width depends on the runner's kernel block size split, which the layer
-    # cannot see, so warm both of its integer classes (generic, multiple of 16).
+    # width depends on the KV cache group, which the layer cannot see, so warm
+    # both of its integer classes (generic, multiple of 16).
     splits: Any = WarmupChoices(*num_kv_splits)
     block_table_width: Any = WarmupChoices(2, 16)
     kv_strides = (kv_block_stride, kv_token_stride, head_size, 1)

@@ -685,7 +685,6 @@ class FakeNixlConnectorWorker(NixlConnectorWorker):
                     kv_cache_layout="LBHNC",
                     block_size=self.block_size,
                     attn_backend_name=self.backend_name,
-                    physical_blocks_per_group=[1],
                     region_num_blocks=self.region_num_blocks,
                     region_group_ids=self.region_group_ids,
                     region_mem_types=self.region_mem_types,
@@ -1365,7 +1364,6 @@ class TestNixlHandshake:
                 kv_cache_layout=mismatched_layout,
                 block_size=worker.block_size,
                 attn_backend_name=worker.backend_name,
-                physical_blocks_per_group=[1],
             )
             _advertise_one_layer_per_region(worker, meta)
 
@@ -1429,7 +1427,6 @@ class TestNixlHandshake:
                 kv_cache_layout="LBHNC",
                 block_size=worker.block_size,
                 attn_backend_name=worker.backend_name,
-                physical_blocks_per_group=[1],
             )
             _advertise_one_layer_per_region(worker, meta)
 
@@ -1468,7 +1465,6 @@ class TestNixlHandshake:
             kv_cache_layout="LBHNC",
             block_size=worker.block_size,
             attn_backend_name=worker.backend_name,
-            physical_blocks_per_group=[1],
         )
         _advertise_one_layer_per_region(worker, meta)
 
@@ -1527,7 +1523,6 @@ class TestNixlHandshake:
                 kv_cache_layout=worker.kv_cache_layout,
                 block_size=worker.block_size,
                 attn_backend_name=worker.backend_name,
-                physical_blocks_per_group=[1],
             )
             _advertise_one_layer_per_region(worker, meta)
             worker.add_remote_agent(meta, remote_tp_size=1)
@@ -1595,7 +1590,6 @@ class TestNixlHandshake:
             kv_cache_layout=worker.kv_cache_layout,
             block_size=worker.block_size,
             attn_backend_name=worker.backend_name,
-            physical_blocks_per_group=[1],
         )
         _advertise_one_layer_per_region(worker, meta)
         return worker, meta, mla_len, draft_len
@@ -1741,7 +1735,6 @@ class TestNixlHandshake:
                 kv_cache_layout="LBHNC",
                 block_size=worker.block_size,
                 attn_backend_name=worker.backend_name,
-                physical_blocks_per_group=[1],
             )
             _advertise_one_layer_per_region(worker, meta)
 
@@ -1804,18 +1797,16 @@ class TestNixlHandshake:
                 kv_cache_layout="LBHNC",
                 block_size=worker.block_size,
                 attn_backend_name=worker.backend_name,
-                physical_blocks_per_group=[1],
             )
             # A peer advertises its block geometry through its layer views. Give
             # it twice the heads in the same bytes, as a P_TP=2 peer holding 16
             # heads would: its per-rank shard (8 heads) is not ours (2 heads).
-            worker._physical_blocks_per_group = [1]
             layer0 = worker._layer_specs["layer0"]
             assert isinstance(layer0, AttentionSpec)
             remote_spec = dataclasses.replace(layer0, num_kv_heads=16)
             layout = KVCacheLayout[bad_meta.kv_cache_layout].layer_view_order
             remote_block = worker._transfer_block(
-                remote_spec, 0, worker.block_len_per_layer[0], layout
+                remote_spec, worker.block_len_per_layer[0], layout
             )
             bad_meta.layer_meta_tensors = {
                 "layer0": serialize_layer_meta_tensors(
@@ -1900,7 +1891,6 @@ class TestNixlHandshake:
             kv_cache_layout=worker.kv_cache_layout,
             block_size=worker.block_size,
             attn_backend_name=worker.backend_name,
-            physical_blocks_per_group=[1],
         )
         _advertise_one_layer_per_region(worker, meta)
 
@@ -2564,8 +2554,6 @@ def recv_worker():
     worker.transfer_topo.get_engine_info.return_value = SimpleNamespace(
         remote_block_size=16, remote_physical_blocks_per_logical=1
     )
-    worker._physical_blocks_per_logical_kv_block = 1
-    worker._physical_blocks_per_group = [1]
     worker._recving_metadata = {"request": MagicMock(local_block_ids=([1, 2, 3],))}
     worker._engine_clock_offset = {}
     worker._remote_leases = {}
@@ -3642,7 +3630,6 @@ class TestPeerReplacement:
         metadata = NixlConnectorMetadata()
         metadata.reqs_to_recv[req_id or f"{engine_id}-req"] = ReqMeta(
             local_block_ids=(blocks,),
-            local_physical_block_ids=(blocks,),
             tp_size=1,
             remote=RemoteMeta(
                 ([2],), "localhost", 1234, engine_id, f"{engine_id}-prefill"
@@ -5186,7 +5173,6 @@ def test_compatibility_hash_validation(
         kv_cache_layout="LBHNC",
         block_size=prefill_block_size,
         attn_backend_name=decode_worker.backend_name,
-        physical_blocks_per_group=[1],
     )
     handshake_payload = NixlHandshakePayload(
         compatibility_hash=remote_hash,

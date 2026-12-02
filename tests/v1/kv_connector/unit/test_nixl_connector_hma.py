@@ -15,7 +15,6 @@ import pytest
 import torch
 
 from tests.v1.attention.utils import MockMambaBuilder
-from tests.v1.core.utils import uniform_spec
 from tests.v1.kv_connector.unit.utils import (
     KVCacheGroupSpec,
 )
@@ -90,9 +89,7 @@ def region_pull_worker():
     worker.engine_id = "D"
     worker.tp_rank = 0
     worker.block_size = 64
-    worker._physical_blocks_per_logical_kv_block = 1
-    worker._physical_blocks_per_group = [1, 1]
-    worker._remote_physical_blocks_per_group = {"P": [2]}
+    worker._remote_group_splits = {"P": [2]}
     worker.enable_permute_local_kv = False
     worker.enable_heterogeneous_attn_post_process = False
     worker._engine_last_active = {}
@@ -153,11 +150,11 @@ def region_pull_worker():
 
 
 @pytest.mark.cpu_test
-@pytest.mark.parametrize("local_ratio,remote_ratio", [(1, 2), (2, 1), (2, 2)])
+@pytest.mark.parametrize("remote_ratio", [1, 2])
 @pytest.mark.parametrize("num_tokens", [160, 224])
 @pytest.mark.parametrize("cached", [0, 1])
 def test_region_pull_ignores_allocation_padding(
-    region_pull_worker, local_ratio, remote_ratio, num_tokens, cached
+    region_pull_worker, remote_ratio, num_tokens, cached
 ):
     """Padded capacity must not shift either the host or indexer token range."""
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
@@ -166,16 +163,14 @@ def test_region_pull_ignores_allocation_padding(
     from vllm.utils.math_utils import cdiv
 
     worker = region_pull_worker
-    worker._physical_blocks_per_logical_kv_block = local_ratio
-    worker._physical_blocks_per_group = [local_ratio] * 2
-    worker._remote_physical_blocks_per_group = {"P": [remote_ratio]}
+    worker._remote_group_splits = {"P": [remote_ratio]}
     worker.transfer_topo.get_engine_info.return_value = SimpleNamespace(
         remote_tp_size=4,
         remote_dcp_size=1,
         remote_block_size=64,
         remote_physical_blocks_per_logical=remote_ratio,
     )
-    local_count = cdiv(num_tokens, 64 * local_ratio)
+    local_count = cdiv(num_tokens, 64)
     remote_count = cdiv(num_tokens, 64 * remote_ratio)
     # The host has a cached prefix, while the indexer still needs the full range.
     local = [
@@ -197,43 +192,21 @@ def test_region_pull_ignores_allocation_padding(
             "remote_block_ids": [list(range(10, 10 + remote_count))],
         },
     )
-    meta = metadata.reqs_to_recv["request"]
-    meta.local_physical_block_ids = worker._logical_to_kernel_block_ids(
-        local, [local_ratio] * 2
-    )
-    worker._read_blocks_for_req("request", meta)
+    worker._read_blocks_for_req("request", metadata.reqs_to_recv["request"])
     read = worker._read_blocks_mixed.call_args.kwargs
     source_start = 10 * remote_ratio
-    # Equal layouts move whole allocated kernel blocks, padding included.
-    # Otherwise `_pair_blocks` clips the transferred range at the last token.
-    valid_pages = cdiv(num_tokens, 64)
-    local_group0_end = (
-        30 * local_ratio + valid_pages
-        if local_ratio != remote_ratio
-        else (30 + local_count) * local_ratio
-    )
-    local_group1_end = (
-        100 + 40 * local_ratio + valid_pages
-        if local_ratio != remote_ratio
-        else 100 + (40 + local_count) * local_ratio
-    )
-    remote_group0_end = (
-        source_start + valid_pages
-        if local_ratio != remote_ratio
-        else source_start + remote_count * remote_ratio
-    )
-    remote_group1_end = (
-        100 + source_start + valid_pages
-        if local_ratio != remote_ratio
-        else 100 + source_start + remote_count * remote_ratio
+    # Equal layouts move whole allocated blocks, padding included. Otherwise
+    # `_pair_blocks` clips the transferred range at the last token.
+    remote_end = (
+        cdiv(num_tokens, 64) if remote_ratio != 1 else remote_count * remote_ratio
     )
     assert read["remote_block_descs_ids"].tolist() == (
-        list(range(source_start + cached * local_ratio, remote_group0_end))
-        + list(range(100 + source_start, remote_group1_end))
+        list(range(source_start + cached, source_start + remote_end))
+        + list(range(100 + source_start, 100 + source_start + remote_end))
     )
     assert read["local_block_descs_ids"].tolist() == (
-        list(range((30 + cached) * local_ratio, local_group0_end))
-        + list(range(100 + 40 * local_ratio, local_group1_end))
+        list(range(30 + cached, 30 + local_count))
+        + list(range(100 + 40, 100 + 40 + local_count))
     )
 
 
@@ -260,7 +233,7 @@ def test_dcp_region_pull(region_pull_worker, num_pages, region_groups):
     remote = worker.transfer_topo.get_engine_info.return_value
     remote.remote_tp_size = remote.remote_dcp_size = 8
     remote.remote_physical_blocks_per_logical = 1
-    worker._remote_physical_blocks_per_group = {"P": [1]}
+    worker._remote_group_splits = {"P": [1]}
     ranks = tuple(range(8))
     worker.source_ranks["P"] = [ranks, ranks]
     remote_stage(worker, "P").xfer_side_handles = {r: 1000 + r for r in ranks}
@@ -273,7 +246,6 @@ def test_dcp_region_pull(region_pull_worker, num_pages, region_groups):
         else []
     )
     meta = ReqMeta(
-        local,
         local,
         tp_size=8,
         local_num_computed_blocks=(0, 1, 2),
@@ -361,7 +333,7 @@ def test_dcp_pull_reads_replicated_draft_group_from_one_rank(
     remote = worker.transfer_topo.get_engine_info.return_value
     remote.remote_tp_size = remote.remote_dcp_size = 4
     remote.remote_physical_blocks_per_logical = 1
-    worker._remote_physical_blocks_per_group = {"P": [1, 1]}
+    worker._remote_group_splits = {"P": [1, 1]}
     ranks = tuple(range(4))
     worker.source_ranks["P"] = [ranks, ranks]
     remote_stage(worker, "P").xfer_side_handles = {r: 1000 + r for r in ranks}
@@ -372,7 +344,6 @@ def test_dcp_pull_reads_replicated_draft_group_from_one_rank(
     local = [list(range(30, 38)), [45, 46, 47]]
     remote_draft = [22, 23] if short_remote_draft else [20, 21, 22, 23]
     meta = ReqMeta(
-        local,
         local,
         tp_size=4,
         local_num_computed_blocks=(0, 0),
@@ -422,7 +393,6 @@ def test_region_pull_completion_zeros_only_own_padding(region_pull_worker):
     worker._recving_metadata = {
         "request": ReqMeta(
             local_block_ids=[[1, 2], [0, 1]],
-            local_physical_block_ids=[[1, 2], [0, 1]],
             tp_size=1,
             remote=RemoteMeta([[3]], "localhost", 1, "P", "request-P"),
         )
@@ -609,8 +579,7 @@ def test_pair_blocks_matches_global_dcp_positions(
 
     worker = object.__new__(NixlConnectorWorker)
     worker.dcp_size, worker.dcp_rank = local_dcp_size, local_dcp_rank
-    worker._physical_blocks_per_group = [1]
-    worker._remote_physical_blocks_per_group = {"remote": [1]}
+    worker._remote_group_splits = {"remote": [1]}
     worker.transfer_topo = MagicMock()
     worker.transfer_topo.block_size_ratio.return_value = 1
     worker.transfer_topo.get_engine_info.return_value.remote_dcp_size = remote_dcp_size
@@ -618,7 +587,6 @@ def test_pair_blocks_matches_global_dcp_positions(
     actual_local, actual_remote, _ = worker._pair_blocks(
         "remote",
         remote_rank,
-        0,
         local_ids,
         0,
         remote_ids,
@@ -674,27 +642,22 @@ def test_sync_device_after_direct_recv_gates(
 
 @pytest.mark.cpu_test
 @pytest.mark.parametrize(
-    "group_spec_types,remote_physical_per_logical,"
-    "local_physical_per_logical,tp_ratio,remote_block_ids,"
+    "group_spec_types,remote_physical_per_logical,tp_ratio,remote_block_ids,"
     "expected_remote_block_ids",
     [
         pytest.param(
             ("AttentionSpec", "AttentionSpec"),
-            2,
             2,
             1,
             ([0, 1, 2], [3, 4]),
             [[0, 1, 2, 3, 4, 5], [6, 7, 8, 9]],
             id="dense_fa_swa",
         ),
-        # Nemotron-3-Nano-30B-A3B 4p1d (P_TP=4, D_TP=1):
-        # remote_physical_per_logical=34, local_physical_per_logical=66.
-        # FA logical block 5 → kernel [170..203], block 6 → [204..237].
-        # Mamba block unchanged.
+        # Remote blocks split in 34: FA block 5 → [170..203], block 6 →
+        # [204..237]. Mamba block unchanged.
         pytest.param(
             ("AttentionSpec", "MambaSpec"),
             34,
-            66,
             -4,
             ([5, 6], [2]),
             [list(range(170, 238)), [2]],
@@ -705,17 +668,12 @@ def test_sync_device_after_direct_recv_gates(
 def test_read_blocks_for_req_expands_remote_ids(
     group_spec_types,
     remote_physical_per_logical,
-    local_physical_per_logical,
     tp_ratio,
     remote_block_ids,
     expected_remote_block_ids,
 ):
-    """_read_blocks_for_req must expand remote logical block IDs to kernel
-    block IDs when kernel block size != logical block size.
-
-    The hot path always calls _logical_to_kernel_block_ids with
-    remote_info.remote_physical_blocks_per_logical (model-agnostic).
-    """
+    """_read_blocks_for_req must expand the ids of split remote blocks
+    (remote_info.remote_physical_blocks_per_logical)."""
     from unittest.mock import MagicMock
 
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
@@ -736,8 +694,6 @@ def test_read_blocks_for_req_expands_remote_ids(
     resolved_types = tuple(spec_name_to_type[n] for n in group_spec_types)
 
     worker = object.__new__(NixlConnectorWorker)
-    worker._physical_blocks_per_logical_kv_block = local_physical_per_logical
-    worker._physical_blocks_per_group = [local_physical_per_logical] * 2
     worker._invalid_remote_engines = set()
     worker._remote_registration_generations = {}
     worker._remote_agents = {"remote-engine": {}}
@@ -758,9 +714,8 @@ def test_read_blocks_for_req_expands_remote_ids(
     )
 
     remote_engine_id = "remote-engine"
-    # The remote advertises the physical blocks per logical block of each of
-    # its cache groups; a Mamba state is one block per logical block.
-    worker._remote_physical_blocks_per_group = {
+    # Remote token blocks split; a Mamba state block moves whole.
+    worker._remote_group_splits = {
         remote_engine_id: [
             1 if t is MambaSpec else remote_physical_per_logical for t in resolved_types
         ]
@@ -811,40 +766,34 @@ def test_read_blocks_for_req_expands_remote_ids(
 
 @pytest.mark.cpu_test
 @pytest.mark.parametrize(
-    "local_physical_per_logical,remote_physical_per_logical,"
+    "remote_physical_per_logical,"
     "local_block_ids,remote_block_ids,"
     "expected_local,expected_remote",
     [
-        # 10 kernel blocks of data, local has more logical blocks.
-        # remote physical_per_logical=10 → 1 logical → 10 kernel blocks
-        # local  physical_per_logical=6  → 2 logical → 12 kernel blocks
+        # 10 blocks of data, local has 2 more (recomputed final token).
+        # Remote blocks split in 10 → 1 remote block → 10 blocks.
         # Trim local from 12 to 10.
         pytest.param(
-            6,
             10,
             [list(range(12)), [42]],
             [list(range(10)), [42]],
             [list(range(10)), [42]],
             [list(range(10)), [42]],
-            id="align_local6_remote10",
+            id="align_remote10",
         ),
-        # 10 kernel blocks of data, remote has more logical blocks.
-        # remote physical_per_logical=6  → 2 logical → 12 kernel blocks
-        # local  physical_per_logical=10 → 1 logical → 10 kernel blocks
-        # Trim remote from 12 to 10.
+        # 10 blocks of data, remote blocks split in 6 → 2 remote blocks
+        # → 12 blocks. Trim remote from 12 to 10.
         pytest.param(
-            10,
             6,
             [list(range(10)), [42]],
             [list(range(12)), [42]],
             [list(range(10)), [42]],
             [list(range(10)), [42]],
-            id="align_local10_remote6",
+            id="align_remote6",
         ),
     ],
 )
 def test_apply_prefix_caching_mamba_hybrid(
-    local_physical_per_logical,
     remote_physical_per_logical,
     local_block_ids,
     remote_block_ids,
@@ -861,15 +810,11 @@ def test_apply_prefix_caching_mamba_hybrid(
 
     worker = object.__new__(NixlConnectorWorker)
     worker._has_mamba = True
-    worker._physical_blocks_per_logical_kv_block = local_physical_per_logical
     worker._group_spec_types = (AttentionSpec, MambaSpec)
     worker.kv_cache_config = make_kv_cache_config(block_size=16, mamba_enabled=True)
 
     aligned_local, aligned_remote = worker._apply_prefix_caching(
-        local_block_ids,
-        remote_block_ids,
-        local_physical_per_logical,
-        remote_physical_per_logical,
+        local_block_ids, remote_block_ids, remote_physical_per_logical
     )
 
     assert aligned_local == expected_local, (
@@ -882,15 +827,11 @@ def test_apply_prefix_caching_mamba_hybrid(
 
 @pytest.mark.cpu_test
 @pytest.mark.parametrize(
-    "local_physical_per_logical,remote_physical_per_logical,"
-    "local_block_ids,remote_block_ids,"
-    "expected_local,expected_remote",
+    "local_block_ids,remote_block_ids,expected_local,expected_remote",
     [
         # SSM prefix caching: remote has 3 placeholder + 1 real block,
         # local has only the 1 real block. FA blocks are equal (no trim).
         pytest.param(
-            10,
-            10,
             [list(range(10)), [42]],
             [list(range(10)), [40, 41, 42, 43]],
             [list(range(10)), [42]],
@@ -900,8 +841,6 @@ def test_apply_prefix_caching_mamba_hybrid(
         # FA partial prefix cache hit with homogeneous TP: local has 4 FA
         # blocks (prefix cached), remote has full 10. SSM equal (no trim).
         pytest.param(
-            10,
-            10,
             [list(range(6, 10)), [42]],
             [list(range(10)), [42]],
             [list(range(6, 10)), [42]],
@@ -912,8 +851,6 @@ def test_apply_prefix_caching_mamba_hybrid(
         # local FA=[6..9] (4 blocks, prefix cached), remote FA=[0..9]
         # local SSM=[99], remote SSM=[10, 20, 99] (2 placeholders + real)
         pytest.param(
-            10,
-            10,
             [[6, 7, 8, 9], [99]],
             [list(range(10)), [10, 20, 99]],
             [[6, 7, 8, 9], [99]],
@@ -923,16 +860,11 @@ def test_apply_prefix_caching_mamba_hybrid(
     ],
 )
 def test_apply_prefix_caching_ssm_prefix_cache_hit(
-    local_physical_per_logical,
-    remote_physical_per_logical,
-    local_block_ids,
-    remote_block_ids,
-    expected_local,
-    expected_remote,
+    local_block_ids, remote_block_ids, expected_local, expected_remote
 ):
     """_apply_prefix_caching end-trims SSM remote blocks to match the single
     local block (placeholders dropped) and end-trims FA remote blocks on
-    partial prefix cache hits when physical_per_logical matches.
+    partial prefix cache hits.
     """
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.worker import (
         NixlConnectorWorker,
@@ -941,15 +873,11 @@ def test_apply_prefix_caching_ssm_prefix_cache_hit(
 
     worker = object.__new__(NixlConnectorWorker)
     worker._has_mamba = True
-    worker._physical_blocks_per_logical_kv_block = local_physical_per_logical
     worker._group_spec_types = (AttentionSpec, MambaSpec)
     worker.kv_cache_config = make_kv_cache_config(block_size=16, mamba_enabled=True)
 
     aligned_local, aligned_remote = worker._apply_prefix_caching(
-        local_block_ids,
-        remote_block_ids,
-        local_physical_per_logical,
-        remote_physical_per_logical,
+        local_block_ids, remote_block_ids
     )
 
     assert aligned_local == expected_local, (
@@ -972,109 +900,13 @@ def test_apply_prefix_caching_ssm_unpairable_slots_rejected():
 
     worker = object.__new__(NixlConnectorWorker)
     worker._has_mamba = True
-    worker._physical_blocks_per_logical_kv_block = 10
     worker._group_spec_types = (AttentionSpec, MambaSpec)
     worker.kv_cache_config = make_kv_cache_config(block_size=16, mamba_enabled=True)
 
     with pytest.raises(AssertionError, match="unpairable SSM state slots"):
         worker._apply_prefix_caching(
-            [list(range(10)), [4, 5, 6, 7]], [list(range(10)), [8, 9]], 10, 10
+            [list(range(10)), [4, 5, 6, 7]], [list(range(10)), [8, 9]]
         )
-
-
-@pytest.mark.cpu_test
-@pytest.mark.parametrize(
-    "local_physical_per_logical,remote_physical_per_logical,"
-    "remote_fa_blocks,local_fa_blocks,ssm_blocks,"
-    "correct_remote_fa,correct_local_fa",
-    [
-        # 10 kernel blocks of data (640 tokens).
-        # remote physical_per_logical=10 → 1 logical → 10 kernel [0..9]
-        # local  physical_per_logical=6  → 2 logical → 12 kernel [0..11]
-        # 1st local logical block cached → suffix [6..11]
-        # Correct: transfer only uncached suffix tokens (384-639)
-        #   = remote [6,7,8,9] → local [6,7,8,9].
-        # Actual (front-trim): remote[:6]=[0..5] → local [6..11]. Wrong.
-        pytest.param(
-            6,
-            10,
-            [0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
-            [6, 7, 8, 9, 10, 11],
-            [42],
-            [6, 7, 8, 9],
-            [6, 7, 8, 9],
-            id="local6_remote10_fail",
-        ),
-        # 15 kernel blocks of data (960 tokens).
-        # remote physical_per_logical=6  → 3 logical → 18 kernel [0..17]
-        # local  physical_per_logical=10 → 2 logical → 20 kernel [0..19]
-        # 1st local logical block cached → suffix [10..19]
-        # Correct: transfer only uncached suffix tokens (640-959)
-        #   = remote [10,11,12,13,14] → local [10,11,12,13,14].
-        # Actual (front-trim): remote[:10]=[0..9] → local [10..19]. Wrong.
-        pytest.param(
-            10,
-            6,
-            list(range(18)),
-            list(range(10, 20)),
-            [42],
-            [10, 11, 12, 13, 14],
-            [10, 11, 12, 13, 14],
-            id="local10_remote6_fail",
-        ),
-    ],
-)
-def test_mismatched_physical_per_logical_fails_with_prefix_caching(
-    local_physical_per_logical,
-    remote_physical_per_logical,
-    remote_fa_blocks,
-    local_fa_blocks,
-    ssm_blocks,
-    correct_remote_fa,
-    correct_local_fa,
-):
-    """Demonstrate that _apply_prefix_caching front-trims ([:N])
-    in the Mamba hybrid path, which fails when prefix caching produces
-    suffix-only local blocks.
-
-    Prefix caching operates at logical block granularity. When a logical
-    block is cached locally, the decode side only allocates kernel blocks
-    for the uncached suffix. The front-trim pairs remote prefix blocks
-    with local suffix slots — a silent data corruption.
-    """
-    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.worker import (
-        NixlConnectorWorker,
-    )
-
-    worker = object.__new__(NixlConnectorWorker)
-    worker._physical_blocks_per_logical_kv_block = local_physical_per_logical
-    worker.kv_cache_config = make_kv_cache_config(
-        block_size=16,
-        mamba_enabled=True,
-    )
-    worker._has_mamba = True
-    worker._group_spec_types = tuple(
-        type(uniform_spec(g)) for g in worker.kv_cache_config.kv_cache_groups
-    )
-
-    local_block_ids = (local_fa_blocks, ssm_blocks)
-    remote_block_ids = (remote_fa_blocks, ssm_blocks)
-
-    aligned_local, aligned_remote = worker._apply_prefix_caching(
-        local_block_ids,
-        remote_block_ids,
-        local_physical_per_logical,
-        remote_physical_per_logical,
-    )
-
-    assert (
-        aligned_remote[0] != correct_remote_fa or aligned_local[0] != correct_local_fa
-    ), (
-        f"Prefix caching with mismatched physical_per_logical should not "
-        f"produce correct transfer ids: "
-        f"remote={aligned_remote[0]}, local={aligned_local[0]}, "
-        f"correct_remote={correct_remote_fa}, correct_local={correct_local_fa}"
-    )
 
 
 @pytest.mark.parametrize("model_name, sw_size", [("google/gemma-3-1b-it", 512)])
@@ -1289,14 +1121,14 @@ def test_post_process_zeroes_untransferred_tail(
 @pytest.mark.cpu_test
 def test_nixl_metadata_hybrid_ssm_block_ids():
     """Test NixlConnectorMetadata correctly stores block IDs for FA + SSM
-    groups with different block counts (kernel mismatch active)."""
+    groups with different block counts."""
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
         NixlConnectorMetadata,
     )
 
     metadata = NixlConnectorMetadata()
 
-    # FA: 8 kernel blocks (2 logical * ratio=4), SSM: 2 logical blocks
+    # FA: 8 blocks, SSM: 2 blocks
     fa_blocks = [0, 1, 2, 3, 4, 5, 6, 7]
     ssm_blocks = [0, 1]
 
@@ -1653,8 +1485,7 @@ def test_exchange_clipped_blocks_ssm_single_state():
 
 
 @pytest.mark.cpu_test
-@pytest.mark.parametrize("kernel_block_size", [16, 8])
-def test_nixl_keeps_device_block_count_with_hisparse_host_pool(kernel_block_size):
+def test_nixl_keeps_device_block_count_with_hisparse_host_pool():
     host_num_blocks = 4
     gpu_num_blocks = 9
     spec = MLAAttentionSpec(
@@ -1694,21 +1525,14 @@ def test_nixl_keeps_device_block_count_with_hisparse_host_pool(kernel_block_size
     assert vllm_config.kv_transfer_config is not None
     vllm_config.kv_transfer_config.kv_buffer_device = "cuda"
     fake_backend = MagicMock()
-    fake_backend.get_supported_kernel_block_sizes.return_value = [kernel_block_size]
     fake_backend.get_name.return_value = "FLASHMLA"
     fake_backend.full_cls_name.return_value = "fake.FLASHMLA"
-    fake_backend.get_kv_cache_shape.return_value = (1, kernel_block_size, 1, 1)
+    fake_backend.get_kv_cache_shape.return_value = (1, spec.block_size, 1, 1)
     fake_platform = MagicMock()
     fake_platform.device_type = "cuda"
     fake_platform.get_nixl_memory_type.return_value = "VRAM"
-    physical_per_logical = spec.block_size // kernel_block_size
-    physical_page_bytes = spec.page_size_bytes // physical_per_logical
-    host_cache = torch.zeros(
-        host_num_blocks * physical_per_logical, physical_page_bytes, dtype=torch.uint8
-    )
-    device_cache = torch.zeros(
-        gpu_num_blocks * physical_per_logical, physical_page_bytes, dtype=torch.uint8
-    )
+    host_cache = torch.zeros(host_num_blocks, spec.page_size_bytes, dtype=torch.uint8)
+    device_cache = torch.zeros(gpu_num_blocks, spec.page_size_bytes, dtype=torch.uint8)
 
     with (
         patch.object(bw, "NixlWrapper"),
@@ -1724,14 +1548,14 @@ def test_nixl_keeps_device_block_count_with_hisparse_host_pool(kernel_block_size
         worker.register_kv_caches({"mla.host": host_cache, "mla.device": device_cache})
 
     assert dict(zip(worker.region_group_ids, worker.region_num_blocks)) == {
-        0: host_num_blocks * physical_per_logical,
-        1: gpu_num_blocks * physical_per_logical,
+        0: host_num_blocks,
+        1: gpu_num_blocks,
     }
     caches = {"mla.host": host_cache, "mla.device": device_cache}
     assert worker.kv_caches_base_addr[worker.engine_id][0] == [
         caches[name].data_ptr() for (name,) in worker.region_members
     ]
-    assert worker.block_stride_per_layer == [physical_page_bytes] * 2
+    assert worker.block_stride_per_layer == [spec.page_size_bytes] * 2
 
 
 def _make_host_buffer_worker(copy_op):
@@ -1781,13 +1605,11 @@ def test_host_buffer_copies_each_group_own_layers(group_block_ids, direction):
 
     meta = ReqMeta(
         local_block_ids=group_block_ids,
-        local_physical_block_ids=group_block_ids,
         tp_size=1,
     )
     if direction == "h2d":
         worker.sync_recved_kv_to_device("req", meta)
     else:
-        worker._physical_blocks_per_logical_kv_block = 1
         metadata = NixlConnectorMetadata()
         metadata.reqs_to_save["req"] = meta
         worker.save_kv_to_host(metadata)
@@ -1799,10 +1621,10 @@ def test_host_buffer_copies_each_group_own_layers(group_block_ids, direction):
 
 
 @pytest.mark.cpu_test
-def test_logical_to_kernel_block_ids_expands_each_group_by_its_pages():
-    """Each group's block ids expand to the blocks its own views split a
-    block into; a group of whole-block state blocks is left as is."""
-    assert NixlConnectorWorker._logical_to_kernel_block_ids([[0, 2], [3]], [3, 1]) == [
+def test_split_block_ids_expands_each_group_by_its_splits():
+    """Each group's ids of split blocks expand to the blocks they move as; a
+    group of whole-block state blocks is left as is."""
+    assert NixlConnectorWorker._split_block_ids([[0, 2], [3]], [3, 1]) == [
         [0, 1, 2, 6, 7, 8],
         [3],
     ]

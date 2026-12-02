@@ -7,100 +7,11 @@ from types import SimpleNamespace
 import pytest
 
 from vllm.config.attention import AttentionConfig, HiSparseConfig
-from vllm.model_executor.layers.attention.attention import _largest_kernel_block_within
-from vllm.v1.attention.backend import AttentionType, MultipleOf
+from vllm.v1.attention.backend import AttentionType
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.attention.selector import get_attn_spec_kind
 from vllm.v1.hisparse.runtime import ResolvedHiSparseConfig
 from vllm.v1.kv_cache_interface import KVCacheSpecKind
-
-
-@pytest.mark.parametrize(
-    "supported_sizes,expected",
-    [
-        ([MultipleOf(16)], 1536),
-        ([16, 32], 32),
-        ([2048], 2048),
-        ([MultipleOf(2048)], 2048),
-    ],
-)
-def test_largest_kernel_block_within(supported_sizes, expected):
-    class Backend:
-        @staticmethod
-        def get_supported_kernel_block_sizes(kv_cache_spec=None):
-            return supported_sizes
-
-    assert _largest_kernel_block_within(Backend, 1024, 1024 * 1536, 2048) == expected
-
-
-@pytest.mark.parametrize(
-    "supported_sizes,divisor_of,expected",
-    [
-        # FlashInfer on sm_120 next to a 1648-token hybrid (GDN) block: neither
-        # 64 nor 32 divides 1648, so only 16 lets ``unify`` scale the page.
-        ([16, 32, 64], 1648, 16),
-        ([16, 32, 64], 1536, 64),
-        ([MultipleOf(16)], 1648, 1648),
-        # No supported block divides it: keep the largest fitting block.
-        ([MultipleOf(32)], 1648, 1632),
-        ([2048], 1648, 2048),
-    ],
-)
-def test_largest_kernel_block_within_divisor_of(supported_sizes, divisor_of, expected):
-    class Backend:
-        @staticmethod
-        def get_supported_kernel_block_sizes(kv_cache_spec=None):
-            return supported_sizes
-
-    per_token = 1024
-    got = _largest_kernel_block_within(
-        Backend, per_token, per_token * divisor_of, divisor_of, divisor_of=divisor_of
-    )
-    assert got == expected
-
-
-@pytest.mark.parametrize(
-    "skip_page_size_padded,expected_padded",
-    [
-        # 36 KiB > 16 * 2 KiB = 32 KiB: target SWA keeps padding.
-        (36864, 36864),
-        # 32 KiB == 16 * 2 KiB: exact match drops redundant page_size_padded.
-        (32768, None),
-    ],
-)
-def test_target_sliding_window_skip_page_size_padded(
-    skip_page_size_padded, expected_padded
-):
-    backend = SimpleNamespace(
-        is_mla=lambda: False,
-        customize_spec=lambda spec: spec,
-        get_supported_kernel_block_sizes=lambda kv_cache_spec=None: [16, 32, 64],
-        get_supported_kernel_block_sizes_for_layers=lambda *_: [16, 32, 64],
-    )
-    layer = SimpleNamespace(
-        attn_type=AttentionType.DECODER,
-        kv_cache_dtype="auto",
-        kv_cache_torch_dtype=torch.bfloat16,
-        sliding_window=2048,
-        attn_backend=backend,
-        num_kv_heads=4,
-        head_size=128,
-        head_size_v=128,
-        layer_name="layer.0",
-        is_draft_layer=False,
-    )
-    vllm_config = SimpleNamespace(
-        cache_config=SimpleNamespace(
-            block_size=64, skip_page_size_padded=skip_page_size_padded
-        ),
-        speculative_config=None,
-    )
-    sw_config = Attention.get_kv_cache_config(layer, vllm_config)
-    assert sw_config is not None
-    assert isinstance(sw_config.spec, AttentionSpec)
-    assert sw_config.spec.block_size == 16
-    assert sw_config.spec.page_size_padded == expected_padded
-    assert sw_config.spec.page_size_bytes == skip_page_size_padded
 
 
 @pytest.mark.parametrize(

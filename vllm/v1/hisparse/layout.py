@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from dataclasses import dataclass, replace
+from math import lcm
 
 from vllm.config import VllmConfig
 from vllm.config.kv_transfer import hisparse_host_pool_gib
@@ -140,7 +141,10 @@ def _lay_out_hisparse_groups(
         key=lambda groups: (
             _pool_bytes_per_block(vllm_config, groups)
             * sum(
-                group.max_allocated_blocks_per_request(vllm_config)
+                cdiv(
+                    group.max_allocated_blocks_per_request(vllm_config),
+                    group.blocks_per_slab,
+                )
                 for group in groups
                 if not group.host_resident
             )
@@ -251,18 +255,20 @@ def _fill_hisparse_groups(
             name: replace(
                 sparse_layers[name],
                 spec=replace(
-                    spec.copy_with_new_block_size(spec.block_size * pages_per_block),
-                    page_size_padded=page_stride and page_stride * pages_per_block,
-                    block_stride_alignment=page_stride or spec.block_stride_alignment,
+                    spec,
+                    page_size_padded=page_stride,
+                    block_stride_alignment=page_stride
+                    or lcm(spec.get_block_stride_alignment(), _INDEXER_PAGE_ALIGNMENT),
                 ),
             )
             for name, spec in indexer_specs.items()
         },
         enable_kv_transfer=True,
         role=KVCacheGroupRole.HISPARSE_INDEXER,
+        blocks_per_slab=pages_per_block,
     )
 
-    hot_group_page_limit = max(block_bytes, indexer_group.page_size_bytes)
+    hot_group_page_limit = max(block_bytes, pages_per_block * indexer_page_bytes)
     hot_units: list[list[tuple[str, AttentionSpec]]] = []
     for layer_name, layer_spec in source_specs.items():
         if layer_spec.is_index_group_leader or not hot_units:
@@ -403,10 +409,14 @@ def _build_hisparse_kv_cache_tensors(
 ) -> list[KVCacheTensor]:
     from vllm.v1.core.kv_cache_planning import _group_layers_by_spec
 
-    interleaved_block_stride = bytes_per_block if layout.is_block_outermost else None
     tensors: list[KVCacheTensor] = []
     for group in kv_cache_groups:
         byte_offset = 0
+        interleaved_block_stride = (
+            bytes_per_block // group.blocks_per_slab
+            if layout.is_block_outermost
+            else None
+        )
         for spec, layer_names in _group_layers_by_spec(group).items():
             if isinstance(spec, HiSparsePageSpec):
                 if not layout.is_block_outermost:
@@ -416,7 +426,7 @@ def _build_hisparse_kv_cache_tensors(
             else:
                 layer_stride, block_stride, _, _, _ = compute_layout_strides(
                     spec,
-                    num_blocks,
+                    num_blocks * group.blocks_per_slab,
                     len(layer_names),
                     layout,
                     fixed_strides=(None, interleaved_block_stride, None, None, None),
@@ -434,6 +444,7 @@ def _build_hisparse_kv_cache_tensors(
                     block_stride=block_stride,
                     offset=offset,
                     host_resident=host_resident,
+                    blocks_per_slab=group.blocks_per_slab,
                 )
             )
             byte_offset += len(layer_names) * spec.page_size_bytes
@@ -508,7 +519,9 @@ def get_hisparse_steady_state_concurrency(
     steady_blocks = 0
     host_blocks = 0
     for group in kv_cache_config.kv_cache_groups:
-        required = group.max_allocated_blocks_per_request(vllm_config)
+        required = cdiv(
+            group.max_allocated_blocks_per_request(vllm_config), group.blocks_per_slab
+        )
         if group.host_resident:
             host_blocks += required
             continue

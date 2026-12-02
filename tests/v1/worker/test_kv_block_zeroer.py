@@ -35,7 +35,6 @@ def test_attention_blocks_are_zeroed():
     zeroer = KVBlockZeroer(
         device,
         attn_groups_iter=[AttentionGroup(None, [layer_name], spec, 0)],
-        kernel_block_sizes=[2],
         static_forward_context={
             layer_name: SimpleNamespace(kv_cache=storage),
         },
@@ -48,58 +47,6 @@ def test_attention_blocks_are_zeroed():
     expected = torch.ones_like(storage)
     expected[1] = 0
     assert torch.equal(storage, expected)
-
-
-@pytest.mark.skipif(
-    not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
-    reason="CUDA or XPU required",
-)
-def test_layers_in_one_group_may_use_different_kernel_pages_per_block():
-    """Derive kernel pages per block from each layer's allocation."""
-    device = torch.device(DEVICE)
-    num_blocks = 4
-    spec = AttentionSpec(
-        block_size=2,
-        num_kv_heads=1,
-        head_size=1,
-        dtype=torch.int32,
-    )
-    # Two kernel pages per logical block.
-    wide = torch.ones((num_blocks * 2, 3), dtype=torch.int32, device=device)
-    # One kernel page per logical block, carved out of a larger allocation so
-    # an over-strided write lands in the guard region instead of faulting or
-    # silently hitting another tensor.
-    narrow_backing = torch.ones((num_blocks * 3, 5), dtype=torch.int32, device=device)
-    narrow = narrow_backing[:num_blocks]
-
-    zeroer = KVBlockZeroer(
-        device,
-        attn_groups_iter=[
-            AttentionGroup(
-                None,
-                ["wide", "narrow"],
-                spec,
-                0,
-            )
-        ],
-        kernel_block_sizes=[1],
-        static_forward_context={
-            "wide": SimpleNamespace(kv_cache=wide),
-            "narrow": SimpleNamespace(kv_cache=narrow),
-        },
-        num_blocks=[num_blocks],
-    )
-
-    zeroer.zero_block_ids(([num_blocks - 1],))
-    torch.accelerator.synchronize()
-
-    expected_wide = torch.ones_like(wide)
-    expected_wide[2 * (num_blocks - 1) :] = 0
-    assert torch.equal(wide, expected_wide)
-
-    expected_narrow = torch.ones_like(narrow_backing)
-    expected_narrow[num_blocks - 1] = 0
-    assert torch.equal(narrow_backing, expected_narrow)
 
 
 @pytest.mark.skipif(
@@ -252,7 +199,6 @@ def test_large_dsv4_launch_geometry(monkeypatch):
     zeroer = KVBlockZeroer(
         device,
         attn_groups_iter=[AttentionGroup(None, layer_names, spec, 0)],
-        kernel_block_sizes=[1],
         static_forward_context={
             name: SimpleNamespace(kv_cache=storage)
             for name, storage in storages.items()
@@ -395,7 +341,6 @@ def test_zeroes_exactly_one_block_per_layer(layout: KVCacheLayout):
     zeroer = KVBlockZeroer(
         device,
         attn_groups_iter=iter(groups),
-        kernel_block_sizes=[spec.block_size],
         static_forward_context=ctx,
         num_blocks=[num_blocks],
     )

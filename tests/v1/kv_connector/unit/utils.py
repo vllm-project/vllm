@@ -992,13 +992,13 @@ def fake_remote_layer_meta_tensors(worker, meta, regions, remote_tp_size: int) -
         block_len = worker.block_len_per_layer[local]
         if name not in worker._layer_views:
             own = KVCacheLayout[worker.kv_cache_layout].layer_view_order
-            block = worker._transfer_block(own_spec, group, block_len, own)
+            block = worker._transfer_block(own_spec, block_len, own)
             worker._layer_views[name] = (own_spec.slice_for_tp_transfer(block), True)
         spec = remote_layer_spec(own_spec, tp_size, remote_tp_size, heads.get(name))
         if not _is_ssm_spec(worker._group_spec_types[group]):
             spec = replace(spec, block_size=spec.block_size // ratio)
             block_len //= ratio
-        block = worker._transfer_block(spec, group, block_len, layout)
+        block = worker._transfer_block(spec, block_len, layout)
         meta.layer_meta_tensors.setdefault(
             name, serialize_layer_meta_tensors(spec.slice_for_tp_transfer(block))
         )

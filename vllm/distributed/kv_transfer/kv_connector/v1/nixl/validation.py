@@ -60,16 +60,11 @@ def validate_csa_linear_tp_layout(
 def validate_push_block_sizes(
     worker: "NixlBaseConnectorWorker", agent_metadata: NixlAgentMetadata
 ) -> None:
-    local = (worker.block_size, worker._physical_blocks_per_logical_kv_block)
-    remote = (
-        agent_metadata.block_size,
-        max(agent_metadata.physical_blocks_per_group, default=1),
-    )
-    if local != remote:
+    if worker.block_size != agent_metadata.block_size:
         raise NotImplementedError(
-            "NixlPushConnector requires identical P/D block sizes. Kernel "
-            "block size and kernel blocks per logical block: local "
-            f"{local}, remote engine {agent_metadata.engine_id} {remote}."
+            "NixlPushConnector requires identical P/D block sizes: local "
+            f"{worker.block_size}, remote engine {agent_metadata.engine_id} "
+            f"{agent_metadata.block_size}."
         )
 
 
@@ -135,14 +130,12 @@ def validate_remote_agent_handshake(
             "NIXL push mode requires the same DCP size on both sides: "
             f"local={worker.dcp_size}, remote={remote_dcp_size}."
         )
-    remote_physical_per_logical = max(
-        nixl_agent_meta.physical_blocks_per_group, default=1
-    )
-    # DCP shares out a request's logical blocks among ranks, and they are only
-    # paired with blocks of the same size.
+    # Blocks each remote block is split into (`_split_remote_blocks`).
+    remote_split = remote_info.remote_physical_blocks_per_logical
+    # DCP shares out a request's blocks among ranks, and they are only paired
+    # with blocks of the same size.
     if (worker.dcp_size > 1 or remote_dcp_size > 1) and (
-        worker.block_size * worker._physical_blocks_per_logical_kv_block
-        != nixl_agent_meta.block_size * remote_physical_per_logical
+        worker.block_size != nixl_agent_meta.block_size * remote_split
     ):
         raise NotImplementedError("DCP requires matching P/D logical block sizes")
     if worker._has_mamba and worker.dcp_size != remote_dcp_size:
@@ -167,8 +160,7 @@ def validate_remote_agent_handshake(
         # remote that puts some layer in another cache group.
         if worker.block_size != nixl_agent_meta.block_size:
             raise NotImplementedError(
-                "Different NIXL cache-group layouts require matching physical "
-                "block sizes"
+                "Different NIXL cache-group layouts require matching block sizes"
             )
         if (
             worker.dcp_size > 1 or remote_dcp_size > 1
@@ -180,25 +172,19 @@ def validate_remote_agent_handshake(
     if (
         (worker.dcp_size > 1 or remote_dcp_size > 1)
         and not groups_match
-        and (
-            worker._physical_blocks_per_logical_kv_block != 1
-            or remote_physical_per_logical != 1
-        )
+        and remote_split != 1
     ):
         raise NotImplementedError(
-            "Different NIXL cache-group layouts with DCP require matching "
-            "logical and physical block sizes"
+            "Different NIXL cache-group layouts with DCP require matching block sizes"
         )
     if (
         worker._has_mamba
-        and remote_physical_per_logical != worker._physical_blocks_per_logical_kv_block
+        and remote_split != 1
         and worker.vllm_config.cache_config.enable_prefix_caching
     ):
         raise RuntimeError(
-            "Prefix caching with heterogeneous physical_blocks_per_logical "
-            "is not supported for Mamba hybrid models. "
-            f"Local: {worker._physical_blocks_per_logical_kv_block}, "
-            f"Remote: {remote_physical_per_logical}. "
+            "Prefix caching with split remote blocks is not supported for "
+            f"Mamba hybrid models (remote blocks split in {remote_split}). "
             "Disable prefix caching with --disable-prefix-caching."
         )
 
