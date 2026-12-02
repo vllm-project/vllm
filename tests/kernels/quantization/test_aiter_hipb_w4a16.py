@@ -219,8 +219,11 @@ def test_can_implement_declines(
 ):
     """The kernel steps aside when AITER or its linear ops are disabled, and
     when RDNAHybrid is asked to cache a dense prefill copy."""
+    import vllm.model_executor.kernels.linear.mixed_precision.aiter_hipb_w4a16 as mod
     from vllm.config import KernelConfig, VllmConfig, set_current_vllm_config
 
+    # Reach the prefill-dequant check on any GPU; none of these rows asks AITER.
+    monkeypatch.setattr(mod, "_on_gfx115x", lambda: True)
     monkeypatch.setenv("VLLM_ROCM_USE_AITER", use_aiter)
     monkeypatch.setenv("VLLM_ROCM_USE_AITER_LINEAR", use_linear)
     rocm_aiter_ops.refresh_env_variables()
