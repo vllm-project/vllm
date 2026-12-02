@@ -3,7 +3,7 @@
 
 mod convert;
 mod features;
-mod top_k;
+mod npy_logprobs;
 mod types;
 mod validate;
 
@@ -31,7 +31,7 @@ use vllm_text::{
 
 use self::convert::{ResponseOptions, prepare_generate_request};
 pub(crate) use self::features::{MmPayload, MultiModalFeatures};
-use self::top_k::{TopKLogprobsAccumulator, top_k_response};
+use self::npy_logprobs::{TopKLogprobsAccumulator, top_k_response};
 use self::types::{
     GenerateChoiceLogProbs, GenerateLogProb, GenerateLogProbs, GenerateLogProbsContent,
     GenerateLogprob, GenerateOutputMode, GenerateResponse, GenerateResponseChoice,
@@ -773,7 +773,7 @@ mod tests {
     use vllm_text::tokenizer::UnavailableTokenizer;
     use vllm_text::{DecodedTokenLogprob, TextDecodeOptions};
 
-    use super::top_k::tests::{decode_top_k, engine_top_k};
+    use super::npy_logprobs::tests::{decode_top_k, engine_top_k};
     use super::*;
 
     pub(super) fn position(entries: &[(u32, f32, u32)]) -> DecodedPositionLogprobs {
