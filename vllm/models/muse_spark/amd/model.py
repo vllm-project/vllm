@@ -273,9 +273,9 @@ class MuseSparkMoE(nn.Module):
             eplb_config.use_async or eplb_config.communicator == "nixl"
         ):
             logger.warning_once(
-                "Async EPLB or the NIXL communicator left Muse Spark rearrangements "
-                "overlapping on MI300X, and serving was 9-68% slower than with EPLB "
-                "off. Rearrangements still complete. On ROCm set --eplb-config to "
+                "Async EPLB or the NIXL communicator leaves Muse Spark rearrangements "
+                "overlapping on MI300X, and serving is much slower than with EPLB "
+                "off. On ROCm set --eplb-config to "
                 '{"communicator":"pynccl","use_async":false}.'
             )
         self.n_redundant_experts = eplb_config.num_redundant_experts
