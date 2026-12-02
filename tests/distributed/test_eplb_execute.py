@@ -1127,9 +1127,10 @@ def test_stateless_eplb_communicator_xccl():
     """
     if not current_platform.is_xpu():
         pytest.skip("torch_xccl requires XPU")
+    name = "stateless_init_device_torch_dist_pg"
     if (
-        current_platform.stateless_init_device_torch_dist_pg.__func__
-        is Platform.stateless_init_device_torch_dist_pg.__func__
+        getattr(type(current_platform), name).__func__
+        is getattr(Platform, name).__func__
     ):
         pytest.skip(
             "XPUPlatform.stateless_init_device_torch_dist_pg is not "
