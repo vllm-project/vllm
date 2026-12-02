@@ -17,6 +17,7 @@ meta:
     gb200: verified
     b300: verified
     h200: verified
+    mi350x: verified
 
 model:
   model_id: "Amazon-FMR/Ergo"
@@ -43,20 +44,30 @@ model:
 
 features:
   tool_calling:
-    description: "Ergo tool-call parser with automatic tool choice. Constrains the tool-call envelope and declared tool names in the structural tag (--tool-strict-level function, matching the reference serving configuration); per-tool argument schemas are pinned when a tool sets strict: true."
+    description: "Ergo tool-call parser with automatic tool choice. On NVIDIA, function-level strictness constrains the tool-call envelope and declared tool names."
     args: ["--enable-auto-tool-choice", "--tool-call-parser", "ergo", "--tool-strict-level", "function"]
+    hardware_overrides:
+      amd:
+        args: ["--enable-auto-tool-choice", "--tool-call-parser", "ergo"]
   reasoning:
     description: "Ergo reasoning parser (thinking on by default, as in the reference chat format). Strict thinking is always on for Ergo: inside the block no special id but the close, and no empty block."
     args: ["--reasoning-parser", "ergo"]
   spec_decoding:
-    description: "DSpark speculative decoding with the released draft Amazon-FMR/Ergo-dspark: 8 draft tokens per step, sampled drafts (probabilistic) verified with lossless block verification. The draft's sliding-window KV gets its own block pool (`--draft-kv-pool`)."
+    description: "DSpark speculative decoding with Amazon-FMR/Ergo-dspark and lossless block verification. The NVIDIA configuration uses eight draft tokens and a separate draft KV pool. MI350X uses six draft tokens with Triton attention for the draft."
     # Fixed K. enable_adaptive_verification gives +4-13% throughput at c32-128 on GB300 but turns off balanced decode and is slower at c1.
     args:
       - "--speculative-config"
       - '{"method":"dspark","model":"Amazon-FMR/Ergo-dspark","num_speculative_tokens":8,"attention_backend":"FLASH_ATTN","draft_sample_method":"probabilistic","rejection_sample_method":"block"}'
       - "--draft-kv-pool"
+    hardware_overrides:
+      amd:
+        args:
+          - "--speculative-config"
+          - '{"method":"dspark","model":"Amazon-FMR/Ergo-dspark","num_speculative_tokens":6,"attention_backend":"TRITON_ATTN","draft_sample_method":"probabilistic","rejection_sample_method":"block"}'
 
 opt_in_features: []
+hardware_opt_in_features:
+  mi350x: [spec_decoding]
 
 variants:
   default:
@@ -97,11 +108,55 @@ variants:
       - "online"
       - "--quantization-config"
       - '{"moe":"mxfp8"}'
+  mxfp4_rocm:
+    label: "MXFP4 (ROCm)"
+    precision: mxfp4
+    supported_hardware: [mi350x]
+    supported_frontends: [python]
+    vram_minimum_gb: 980
+    description: "The Ergo MXFP4 checkpoint on eight MI350X GPUs, with BF16 activations for the AITER experts."
+    tp: 8
+    base_args:
+      - "--revision"
+      - "5700ec7df58ec686f71aff5705e640c03aa530f9"
+      - "--max-model-len"
+      - "65536"
+      - "--max-num-seqs"
+      - "256"
+      - "--max-num-batched-tokens"
+      - "8192"
+      - "--enable-prefix-caching"
+      - "--async-scheduling"
+      - "--moe-backend"
+      - "aiter"
+      - "--attention-backend"
+      - "ROCM_AITER_FA"
+      - "--kv-cache-dtype"
+      - "fp8"
+      - "--kv-cache-dtype-skip-layers"
+      - "sliding_window"
+    extra_env:
+      VLLM_ROCM_USE_AITER: "1"
+      VLLM_ENGINE_READY_TIMEOUT_S: "3600"
+    install:
+      docker:
+        command: "docker pull haihub007/vllm-rocm-ergo-day0@sha256:0da458e2e44cba78d3414ecc6d9b1531a05b1a12eee88bf28ec06c6a15913724"
+        note: "This pinned ROCm image contains the Ergo model implementation and AITER MXFP4 patch."
+      pip: false
+    hardware_overrides:
+      mi350x:
+        docker_image: "haihub007/vllm-rocm-ergo-day0@sha256:0da458e2e44cba78d3414ecc6d9b1531a05b1a12eee88bf28ec06c6a15913724"
 
 compatible_strategies:
   - single_node_tep
   - single_node_dep
   - multi_node_dep
+
+strategy_hardware:
+  single_node_dep:
+    mi350x: unsupported
+  multi_node_dep:
+    mi350x: unsupported
 
 hardware_overrides: {}
 
@@ -365,7 +420,9 @@ presets:
 guide: |
   ## Runtime
 
-  Use the dedicated Ergo image `vllm/vllm-openai:amazon-fmr-ergo` until Ergo support is in a vLLM release. The tag is multi-arch: x86_64 (B300, H200) and arm64 (GB300, GB200).
+  On NVIDIA, use `vllm/vllm-openai:amazon-fmr-ergo` until Ergo support is in a vLLM release. The tag is multi-arch: x86_64 (B300, H200) and arm64 (GB300, GB200).
+
+  On AMD, the pinned ROCm image uses the vLLM Ergo model implementation from [#71117](https://github.com/vllm-project/vllm/pull/71117) and the [AITER MXFP4 patch and build instructions](https://github.com/andyluo7/ergo/tree/d47597b6a705370b8f65d69bab14eef797d736f8). The tested setup uses one node with eight MI350X GPUs, TP8 attention, EP8 experts, the Python frontend and a configured context of 65,536 tokens. Global-attention layers use FP8 KV cache, while sliding-window layers use BF16. Allow about 626 GB for the model download and another 6 GB for the optional DSpark draft.
 
   ## Overview
 
@@ -383,7 +440,7 @@ guide: |
 
   ## Tokenizer
 
-  The repos ship `tokenizer.json`, `tokenizer_config.json` and `tokenizer.model`, so no `--tokenizer` flag is needed. The Rust frontend, which this recipe uses, loads `tokenizer.json`; the Python side reads `tokenizer.model`. Control tokens such as `<ctrl100>` spelled in text never encode to that token (`split_special_tokens`, on by default for Ergo). To serve with the Python frontend, set `VLLM_USE_RUST_FRONTEND=0`.
+  The repos ship `tokenizer.json`, `tokenizer_config.json` and `tokenizer.model`, so no `--tokenizer` flag is needed. The Rust frontend used on NVIDIA loads `tokenizer.json`, while the Python frontend used on MI350X reads `tokenizer.model`. Control tokens such as `<ctrl100>` spelled in text never encode to that token (`split_special_tokens`, on by default for Ergo).
 
   ## References
 
