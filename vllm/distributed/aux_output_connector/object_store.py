@@ -241,8 +241,8 @@ class AuxObjectWriter:
     `_RETRY_INTERVAL_S`), or it was still queued behind a put that had not
     returned. A batch whose put fails otherwise is dropped at once. Each of
     its objects gets a drop marker that readers stop at, which names the cause.
-    While the store refuses a batch, a warning every
-    `_FULL_WARNING_INTERVAL_S` says how long it has waited.
+    Once a batch the store refuses has waited `_FULL_WARNING_INTERVAL_S`, a
+    warning at most that often says how long it has waited.
     Queuing waits while `_MAX_QUEUED_BATCHES` batches are queued or being
     written, at most until the first of them is written or misses its deadline.
     Once a batch has missed its deadline, until a put succeeds, queuing never
@@ -418,7 +418,8 @@ class AuxObjectWriter:
 
     def _warn_full(self, keys: list[str], deadline: float) -> None:
         now = time.monotonic()
-        if now - self._full_warned_at < _FULL_WARNING_INTERVAL_S:
+        waited = now - deadline + self._timeout_s
+        if min(waited, now - self._full_warned_at) < _FULL_WARNING_INTERVAL_S:
             return
         self._full_warned_at = now
         logger.warning(
@@ -426,7 +427,7 @@ class AuxObjectWriter:
             "waited %.1f s of %g s to be written.",
             len(keys),
             keys[0],
-            now - deadline + self._timeout_s,
+            waited,
             self._timeout_s,
         )
 

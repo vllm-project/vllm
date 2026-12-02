@@ -306,12 +306,13 @@ def test_writer_names_the_cause_of_a_drop(monkeypatch, cause, expected):
     assert re.search(expected, logger.error.call_args.args[-1])
     with pytest.raises(BlockObjectStoreError, match=expected):
         read_aux_rows(store, ["g/0"], "routed_experts", timeout_s=1)
-    # While the store is full, a warning at most every interval.
+    # While the store is full, a warning once the batch has waited one
+    # interval, then at most every interval.
     warnings = [call.args for call in logger.warning.call_args_list]
     if cause == "full":
         assert 1 <= len(warnings) <= 2 < attempts.count(["g/0"])
         assert all("store is full" in w[0] and w[1:3] == (1, "g/0") for w in warnings)
-        assert warnings[0][3] < 0.1 and [w[3] for w in warnings] == sorted(
+        assert warnings[0][3] >= 0.25 and [w[3] for w in warnings] == sorted(
             w[3] for w in warnings
         )
     else:
