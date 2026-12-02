@@ -288,6 +288,7 @@ from vllm.v1.attention.backend import (
     AttentionType,
     CommonAttentionMetadata,
     MLAAttentionImpl,
+    MLALayerConfig,
 )
 from vllm.v1.attention.backends.mla.index_group import HiSparseMLAIndexGroup
 from vllm.v1.attention.backends.mla.prefill import (
@@ -491,25 +492,14 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         **extra_impl_args,
     ):
         super().__init__()
-        self.num_heads = num_heads
-        self.scale = scale
-        self.qk_nope_head_dim = qk_nope_head_dim
-        self.qk_rope_head_dim = qk_rope_head_dim
-        self.v_head_dim = v_head_dim
-        self.q_lora_rank = q_lora_rank
-        self.kv_lora_rank = kv_lora_rank
         self.kv_b_proj = kv_b_proj
         self.dcp_q_replicate = dcp_q_replicate
         self.W_UK_T_dcp_qrep: torch.Tensor | None = None
         self.W_UV_dcp: torch.Tensor | None = None
-        self.head_size = kv_lora_rank + qk_rope_head_dim
+        head_size = kv_lora_rank + qk_rope_head_dim
         self.layer_name = prefix
-        self.kv_sharing_target_layer_name = kv_sharing_target_layer_name
         self.indexer = indexer
         self.non_causal_multi_token_decode = non_causal_multi_token_decode
-        self.sliding_window = sliding_window
-        self.num_kv_heads = 1
-        self.qk_head_dim = self.qk_nope_head_dim + self.qk_rope_head_dim
 
         if cache_config is not None:
             kv_cache_dtype: CacheDType | str = cache_config.cache_dtype
@@ -530,7 +520,9 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             )
 
         requested_kv_cache_dtype = kv_cache_dtype
-        self._check_sliding_window_kv_cache_dtype(kv_cache_dtype, kv_cache_dtype)
+        self._check_sliding_window_kv_cache_dtype(
+            sliding_window, kv_cache_dtype, kv_cache_dtype
+        )
         dtype = torch.get_default_dtype()
         self.act_dtype = dtype
         if attn_backend is not None:
@@ -541,12 +533,12 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             self.attn_backend = attn_backend
         else:
             self.attn_backend = get_attn_backend(
-                self.head_size,
+                head_size,
                 dtype,
                 kv_cache_dtype,
                 use_mla=True,
                 use_sparse=use_sparse,
-                num_heads=self.num_heads,
+                num_heads=num_heads,
                 has_sliding_window=sliding_window is not None,
             )
 
@@ -555,7 +547,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         )
         # Sparse backends may serve fp8 / fp8_e4m3 / auto as fp8_ds_mla.
         self._check_sliding_window_kv_cache_dtype(
-            requested_kv_cache_dtype, normalized_kv_cache_dtype
+            sliding_window, requested_kv_cache_dtype, normalized_kv_cache_dtype
         )
         if normalized_kv_cache_dtype != kv_cache_dtype:
             if cache_config is not None:
@@ -577,8 +569,22 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 "KV cache format, please set `--attention-backend FLASHMLA_SPARSE`"
             )
 
-        # Initialize KV cache quantization attributes
-        self.kv_cache_dtype = kv_cache_dtype
+        self.layer_config = MLALayerConfig(
+            num_heads=num_heads,
+            num_kv_heads=1,
+            head_size=head_size,
+            head_size_v=kv_lora_rank,
+            scale=scale,
+            attn_type=AttentionType.DECODER,
+            kv_cache_dtype=kv_cache_dtype,
+            sliding_window=sliding_window,
+            kv_sharing_target_layer_name=kv_sharing_target_layer_name,
+            q_lora_rank=q_lora_rank,
+            kv_lora_rank=kv_lora_rank,
+            qk_nope_head_dim=qk_nope_head_dim,
+            qk_rope_head_dim=qk_rope_head_dim,
+            v_head_dim=v_head_dim,
+        )
         _init_kv_cache_quant(self, quant_config, prefix)
 
         if (
@@ -614,27 +620,8 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 extra_impl_args["index_group_builder"] = index_group_builder
 
         impl_cls = cast(type[MLAAttentionImpl], self.attn_backend.get_impl_cls())
-        impl = impl_cls(
-            num_heads=self.num_heads,
-            head_size=self.head_size,
-            scale=self.scale,
-            num_kv_heads=1,
-            alibi_slopes=None,
-            sliding_window=sliding_window,
-            kv_cache_dtype=self.kv_cache_dtype,
-            logits_soft_cap=None,
-            attn_type=AttentionType.DECODER,
-            kv_sharing_target_layer_name=kv_sharing_target_layer_name,
-            # MLA Args
-            q_lora_rank=self.q_lora_rank,
-            kv_lora_rank=self.kv_lora_rank,
-            qk_nope_head_dim=self.qk_nope_head_dim,
-            qk_rope_head_dim=self.qk_rope_head_dim,
-            qk_head_dim=self.qk_nope_head_dim + self.qk_rope_head_dim,
-            v_head_dim=self.v_head_dim,
-            kv_b_proj=kv_b_proj,
-            indexer=indexer,
-            **extra_impl_args,
+        impl = impl_cls.from_layer_config(
+            self.layer_config, kv_b_proj=kv_b_proj, indexer=indexer, **extra_impl_args
         )
         self.impl = impl  # type: ignore[assignment]
         # ShardQ (see vllm.v1.attention.ops.shardq), if the impl supports it.
@@ -876,10 +863,65 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 block_stride_rows=self.kv_cache.stride(0) // row_width,
             )
 
+    @property
+    def num_heads(self) -> int:
+        return self.layer_config.num_heads
+
+    @property
+    def num_kv_heads(self) -> int:
+        return self.layer_config.num_kv_heads
+
+    @property
+    def head_size(self) -> int:
+        return self.layer_config.head_size
+
+    @property
+    def scale(self) -> float:
+        return self.layer_config.scale
+
+    @property
+    def kv_cache_dtype(self) -> str:
+        return self.layer_config.kv_cache_dtype
+
+    @property
+    def sliding_window(self) -> int | None:
+        return self.layer_config.sliding_window
+
+    @property
+    def kv_sharing_target_layer_name(self) -> str | None:
+        return self.layer_config.kv_sharing_target_layer_name
+
+    @property
+    def q_lora_rank(self) -> int | None:
+        return self.layer_config.q_lora_rank
+
+    @property
+    def kv_lora_rank(self) -> int:
+        return self.layer_config.kv_lora_rank
+
+    @property
+    def qk_nope_head_dim(self) -> int:
+        return self.layer_config.qk_nope_head_dim
+
+    @property
+    def qk_rope_head_dim(self) -> int:
+        return self.layer_config.qk_rope_head_dim
+
+    @property
+    def qk_head_dim(self) -> int:
+        return self.layer_config.qk_head_dim
+
+    @property
+    def v_head_dim(self) -> int:
+        return self.layer_config.v_head_dim
+
     def _check_sliding_window_kv_cache_dtype(
-        self, requested: CacheDType | str, served: CacheDType | str
+        self,
+        sliding_window: int | None,
+        requested: CacheDType | str,
+        served: CacheDType | str,
     ) -> None:
-        if self.sliding_window is None:
+        if sliding_window is None:
             return
         if served == "nvfp4_ds_mla" or (
             served == "fp8_ds_mla" and not self.supports_fp8_ds_mla_sliding_window

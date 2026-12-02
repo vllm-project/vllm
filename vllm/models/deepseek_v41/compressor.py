@@ -34,9 +34,6 @@ from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig, KVCach
 
 
 class CompressorBackend(AttentionBackend):
-    def __init__(self):
-        super().__init__()
-
     @staticmethod
     def get_name() -> str:
         return "CompressorBackend"

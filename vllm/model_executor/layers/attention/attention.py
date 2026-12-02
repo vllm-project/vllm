@@ -40,8 +40,10 @@ from vllm.utils.torch_utils import (
 )
 from vllm.v1.attention.backend import (
     AttentionBackend,
+    AttentionImpl,
     AttentionMetadata,
     AttentionType,
+    LayerConfig,
 )
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.attention.selector import get_attn_backend
@@ -356,7 +358,6 @@ class Attention(nn.Module, AttentionLayerBase):
         self.kv_cache_torch_dtype = kv_cache_dtype_str_to_dtype(
             kv_cache_dtype, vllm_config.model_config
         )
-        self.kv_cache_dtype = kv_cache_dtype
         if num_kv_heads is None:
             num_kv_heads = num_heads
         assert num_heads % num_kv_heads == 0, (
@@ -365,11 +366,6 @@ class Attention(nn.Module, AttentionLayerBase):
         self.quant_config = quant_config
         self.layer_name = prefix
 
-        self.num_heads = num_heads
-        self.head_size = head_size
-        self.head_size_v = self.head_size if head_size_v is None else head_size_v
-        self.num_kv_heads = num_kv_heads
-        self.sliding_window = sliding_window
         self.has_sink = extra_impl_args.get("sinks") is not None
 
         # NOTE: model_config may be None during certain tests
@@ -459,20 +455,21 @@ class Attention(nn.Module, AttentionLayerBase):
             if block_n is not None:
                 extra_impl_args.setdefault("block_n", block_n)
 
-        impl_cls = self.attn_backend.get_impl_cls()
-        self.impl = impl_cls(  # type: ignore[assignment]  # impl_cls always returns an AttentionImpl subclass
-            num_heads,
-            head_size,
-            scale,
-            num_kv_heads,
-            alibi_slopes,
-            sliding_window,
-            kv_cache_dtype,
-            logits_soft_cap,
-            attn_type,
-            kv_sharing_target_layer_name,
-            **extra_impl_args,
+        self.layer_config = LayerConfig(
+            num_heads=num_heads,
+            num_kv_heads=num_kv_heads,
+            head_size=head_size,
+            head_size_v=head_size if head_size_v is None else head_size_v,
+            scale=scale,
+            attn_type=attn_type,
+            kv_cache_dtype=kv_cache_dtype,
+            sliding_window=sliding_window,
+            logits_soft_cap=logits_soft_cap,
+            alibi_slopes=None if alibi_slopes is None else tuple(alibi_slopes),
+            kv_sharing_target_layer_name=kv_sharing_target_layer_name,
         )
+        impl_cls = cast(type[AttentionImpl], self.attn_backend.get_impl_cls())
+        self.impl = impl_cls.from_layer_config(self.layer_config, **extra_impl_args)
         self.backend = AttentionBackendEnum[self.attn_backend.get_name()]
         self.dtype = dtype
 
@@ -486,7 +483,6 @@ class Attention(nn.Module, AttentionLayerBase):
         if prefix in compilation_config.static_forward_context:
             raise ValueError(f"Duplicate layer name: {prefix}")
         compilation_config.static_forward_context[prefix] = self
-        self.attn_type = attn_type
 
         if kv_sharing_target_layer_name is not None:
             validate_kv_sharing_target(
@@ -494,7 +490,6 @@ class Attention(nn.Module, AttentionLayerBase):
                 kv_sharing_target_layer_name,
                 compilation_config.static_forward_context,
             )
-        self.kv_sharing_target_layer_name = kv_sharing_target_layer_name
         # Set by models that write KV before calling attention with key=None.
         self.kv_cache_update_bypass = False
         # Gemma4: clamp mm_prefix bidirectional ranges by the sliding window
@@ -533,6 +528,38 @@ class Attention(nn.Module, AttentionLayerBase):
                 if is_per_head
                 else GroupShape.PER_TENSOR,
             )
+
+    @property
+    def num_heads(self) -> int:
+        return self.layer_config.num_heads
+
+    @property
+    def num_kv_heads(self) -> int:
+        return self.layer_config.num_kv_heads
+
+    @property
+    def head_size(self) -> int:
+        return self.layer_config.head_size
+
+    @property
+    def head_size_v(self) -> int:
+        return self.layer_config.head_size_v
+
+    @property
+    def attn_type(self) -> str:
+        return self.layer_config.attn_type
+
+    @property
+    def kv_cache_dtype(self) -> str:
+        return self.layer_config.kv_cache_dtype
+
+    @property
+    def sliding_window(self) -> int | None:
+        return self.layer_config.sliding_window
+
+    @property
+    def kv_sharing_target_layer_name(self) -> str | None:
+        return self.layer_config.kv_sharing_target_layer_name
 
     def forward(
         self,

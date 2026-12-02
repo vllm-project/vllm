@@ -39,7 +39,12 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import GroupShape
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE, set_random_seed
-from vllm.v1.attention.backend import CommonAttentionMetadata, MLAAttentionImpl
+from vllm.v1.attention.backend import (
+    AttentionType,
+    CommonAttentionMetadata,
+    MLAAttentionImpl,
+    MLALayerConfig,
+)
 from vllm.v1.attention.backends.fa_utils import flash_attn_supports_mla
 from vllm.v1.attention.backends.mla import flashmla as flashmla_module
 from vllm.v1.attention.backends.mla import tokenspeed_mla as tokenspeed_mla_module
@@ -384,6 +389,29 @@ if AttentionBackendEnum.TOKENSPEED_MLA in BACKENDS_TO_TEST:
         BACKENDS_TO_TEST.remove(AttentionBackendEnum.TOKENSPEED_MLA)
 
 
+def _mla_layer_config(
+    num_heads: int,
+    qk_nope_head_dim: int,
+    qk_rope_head_dim: int,
+    v_head_dim: int,
+    kv_lora_rank: int,
+) -> MLALayerConfig:
+    return MLALayerConfig(
+        num_heads=num_heads,
+        num_kv_heads=1,
+        head_size=kv_lora_rank + qk_rope_head_dim,
+        head_size_v=kv_lora_rank,
+        scale=1.0,
+        attn_type=AttentionType.DECODER,
+        kv_cache_dtype="auto",
+        q_lora_rank=None,
+        kv_lora_rank=kv_lora_rank,
+        qk_nope_head_dim=qk_nope_head_dim,
+        qk_rope_head_dim=qk_rope_head_dim,
+        v_head_dim=v_head_dim,
+    )
+
+
 def _bare_mla_layer(
     monkeypatch,
     kv_b_weight: torch.Tensor,
@@ -395,10 +423,9 @@ def _bare_mla_layer(
     _v_up_proj use, around an unquantized kv_b_proj weight [N*(P+V), L]."""
     layer = MLAAttention.__new__(MLAAttention)
     torch.nn.Module.__init__(layer)
-    layer.kv_lora_rank = kv_b_weight.shape[1]
-    layer.num_heads = num_heads
-    layer.qk_nope_head_dim = qk_nope_head_dim
-    layer.v_head_dim = v_head_dim
+    layer.layer_config = _mla_layer_config(
+        num_heads, qk_nope_head_dim, 64, v_head_dim, kv_b_weight.shape[1]
+    )
     layer.kv_b_proj = torch.nn.Module()
     layer.kv_b_proj.weight = torch.nn.Parameter(kv_b_weight)
     layer.kv_b_proj.quant_method = None
@@ -1065,13 +1092,9 @@ class MockMLAAttentionLayer(MLAAttention):
     ):
         torch.nn.Module.__init__(self)
         self.impl = impl
-        self.num_heads = num_heads
-        self.qk_nope_head_dim = qk_nope_head_dim
-        self.qk_rope_head_dim = qk_rope_head_dim
-        self.v_head_dim = v_head_dim
-        self.q_lora_rank = None
-        self.kv_lora_rank = kv_lora_rank
-        self.sliding_window = None
+        self.layer_config = _mla_layer_config(
+            num_heads, qk_nope_head_dim, qk_rope_head_dim, v_head_dim, kv_lora_rank
+        )
 
         # Compute weight matrices from kv_b_proj (like MLAAttention does)
         # This replicates MLAAttention.process_weights_after_loading logic

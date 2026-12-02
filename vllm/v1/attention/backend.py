@@ -4,7 +4,7 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, replace
 from enum import Enum, StrEnum
-from typing import TYPE_CHECKING, Any, ClassVar, Final, Generic, Protocol, TypeVar
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Generic, Protocol, Self, TypeVar
 
 import numpy as np
 import torch
@@ -44,6 +44,36 @@ class AttentionType(StrEnum):
     """Encoder attention between previous layer Q/K/V."""
     ENCODER_DECODER = "encoder_decoder"
     """Attention between dec. Q and enc. K/V for encoder-decoder."""
+
+
+@dataclass(frozen=True, kw_only=True)
+class LayerConfig:
+    """An attention layer's settings, fixed when the layer is constructed."""
+
+    num_heads: int
+    num_kv_heads: int
+    head_size: int
+    head_size_v: int
+    scale: float
+    attn_type: str
+    kv_cache_dtype: str
+    sliding_window: int | None = None
+    logits_soft_cap: float | None = None
+    alibi_slopes: tuple[float, ...] | None = None
+    kv_sharing_target_layer_name: str | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class MLALayerConfig(LayerConfig):
+    q_lora_rank: int | None
+    kv_lora_rank: int
+    qk_nope_head_dim: int
+    qk_rope_head_dim: int
+    v_head_dim: int
+
+    @property
+    def qk_head_dim(self) -> int:
+        return self.qk_nope_head_dim + self.qk_rope_head_dim
 
 
 @dataclass(frozen=True, slots=True)
@@ -1016,6 +1046,25 @@ class AttentionImpl(AttentionImplBase[T], Generic[T]):
     ) -> None:
         raise NotImplementedError
 
+    @classmethod
+    def from_layer_config(cls, config: LayerConfig, **kwargs: Any) -> Self:
+        """Build the impl of a layer from its config and the extra arguments the
+        model passed the layer."""
+        alibi_slopes = config.alibi_slopes
+        return cls(
+            config.num_heads,
+            config.head_size,
+            config.scale,
+            config.num_kv_heads,
+            None if alibi_slopes is None else list(alibi_slopes),
+            config.sliding_window,
+            config.kv_cache_dtype,
+            config.logits_soft_cap,
+            config.attn_type,
+            config.kv_sharing_target_layer_name,
+            **kwargs,
+        )
+
     @abstractmethod
     def forward(
         self,
@@ -1174,6 +1223,31 @@ class MLAAttentionImpl(AttentionImplBase[T], Generic[T]):
         q_pad_num_heads: int | None = None,
     ) -> None:
         raise NotImplementedError
+
+    @classmethod
+    def from_layer_config(cls, config: MLALayerConfig, **kwargs: Any) -> Self:
+        """Build the impl of a layer from its config and the extra arguments the
+        layer passes on, such as `kv_b_proj`."""
+        alibi_slopes = config.alibi_slopes
+        return cls(
+            num_heads=config.num_heads,
+            head_size=config.head_size,
+            scale=config.scale,
+            num_kv_heads=config.num_kv_heads,
+            alibi_slopes=None if alibi_slopes is None else list(alibi_slopes),
+            sliding_window=config.sliding_window,
+            kv_cache_dtype=config.kv_cache_dtype,
+            logits_soft_cap=config.logits_soft_cap,
+            attn_type=config.attn_type,
+            kv_sharing_target_layer_name=config.kv_sharing_target_layer_name,
+            q_lora_rank=config.q_lora_rank,
+            kv_lora_rank=config.kv_lora_rank,
+            qk_nope_head_dim=config.qk_nope_head_dim,
+            qk_rope_head_dim=config.qk_rope_head_dim,
+            qk_head_dim=config.qk_head_dim,
+            v_head_dim=config.v_head_dim,
+            **kwargs,
+        )
 
     def forward_mha(
         self,

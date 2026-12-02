@@ -30,6 +30,7 @@ from vllm.v1.attention.backend import (
     AttentionMetadataBuilder,
     AttentionType,
     CommonAttentionMetadata,
+    LayerConfig,
 )
 from vllm.v1.attention.backends.mamba_attn import (
     BaseMambaAttentionMetadata,
@@ -203,7 +204,15 @@ def registered_attention_layers(
     for name in layer_names:
         layer = Attention.__new__(Attention)
         torch.nn.Module.__init__(layer)
-        layer.attn_type = attn_type
+        layer.layer_config = LayerConfig(
+            num_heads=1,
+            num_kv_heads=1,
+            head_size=64,
+            head_size_v=64,
+            scale=1.0,
+            attn_type=attn_type,
+            kv_cache_dtype="auto",
+        )
         layer.impl = SimpleNamespace(sliding_window=sliding_window)
         forward_context[name] = layer
     try:

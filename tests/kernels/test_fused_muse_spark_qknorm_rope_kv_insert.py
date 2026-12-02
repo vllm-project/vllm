@@ -501,17 +501,23 @@ def test_query_fusion_respects_attention_metadata(
 def test_attention_accepts_fused_fp8_query_without_requantizing(monkeypatch):
     """The model's FP8 Q must reach attention unchanged with BF16 output."""
     from vllm.model_executor.layers.attention import attention as attention_module
+    from vllm.v1.attention.backend import AttentionType, LayerConfig
 
     layer = attention_module.Attention.__new__(attention_module.Attention)
     torch.nn.Module.__init__(layer)
-    layer.kv_cache_dtype = "fp8"
+    layer.layer_config = LayerConfig(
+        num_heads=16,
+        num_kv_heads=16,
+        head_size=HEAD_DIM,
+        head_size_v=HEAD_DIM,
+        scale=1.0,
+        attn_type=AttentionType.DECODER,
+        kv_cache_dtype="fp8",
+    )
     layer.impl = SimpleNamespace(supports_quant_query_input=True)
-    layer.num_heads = 16
-    layer.head_size = layer.head_size_v = HEAD_DIM
     layer.layer_name = "layer"
     layer.use_direct_call = True
     layer.attn_backend = SimpleNamespace(forward_includes_kv_cache_update=False)
-    layer.kv_sharing_target_layer_name = None
 
     def unexpected_quant(*args):
         pytest.fail("an already quantized query must not be quantized again")
