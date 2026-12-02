@@ -12,6 +12,9 @@ service Inference {
   rpc Generate (GenerateRequest) returns (GenerateResponse) {}
   // Generates text given a prompt, streaming the outputs
   rpc GenerateStream (GenerateRequest) returns (stream GenerateResponse) {}
+  // Embeds a prompt with the model's `embed` pooler. Models without that
+  // task return UNIMPLEMENTED.
+  rpc Embed (EmbedRequest) returns (EmbedResponse) {}
 }
 
 // ======================================================================================
@@ -294,6 +297,46 @@ message CandidateTokenInfo {
 // Token ids used for prompt
 message TokenIds {
   repeated uint32 ids = 1;
+}
+
+// ======================================================================================
+// Embed
+// ======================================================================================
+
+message EmbedRequest {
+  string request_id = 1;
+  string model = 2;
+
+  oneof prompt {
+    string text = 3;
+    TokenIds token_ids = 4;
+  }
+
+  // Matryoshka output dimensions; omitted uses the model's default.
+  optional uint32 dimensions = 5;
+  // Whether to apply the pooler's activation, such as normalization; omitted
+  // uses the pooler's default.
+  optional bool use_activation = 6;
+
+  // Prompt tokens to keep, dropping the excess from the right like the HTTP
+  // embeddings API; default (0) means no truncation
+  uint32 truncate_prompt_tokens = 7;
+
+  int32 priority = 8;
+
+  optional string session_id = 9;
+
+  // Loaded LoRA name; empty selects the base model.
+  string lora_name = 10;
+
+  // Isolates prefix-cache entries across users; empty means no salt.
+  string cache_salt = 11;
+}
+
+message EmbedResponse {
+  repeated float embedding = 1;
+  uint32 num_prompt_tokens = 2;
+  uint32 num_cached_tokens = 3;
 }
 
 // ======================================================================================

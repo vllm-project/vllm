@@ -12,8 +12,9 @@ use tonic::{Request, Response, Status};
 use tracing::{Span, info, info_span, warn};
 use tracing_futures::Instrument as _;
 use uuid::Uuid;
+use vllm_engine_core_client::protocol::lora::LoraRequest;
 use vllm_engine_core_client::protocol::sampling_mask::SamplingMask;
-use vllm_llm::current_unix_timestamp_secs;
+use vllm_llm::{EngineTask, PoolingTask, current_unix_timestamp_secs};
 use vllm_text::{
     DecodedTextEvent, Prompt, SampledDelta, TextOutputStream, TextOutputStreamExt as _, TextRequest,
 };
@@ -140,17 +141,7 @@ impl InferenceServiceImpl {
             text_request.arrival_time = Some(arrival_time);
             text_request.data_parallel_rank = data_parallel_rank;
 
-            if !lora_name.is_empty() {
-                if !self.state.llm().info().supports_lora {
-                    return Err(Status::failed_precondition(
-                        "engine was not started with LoRA enabled",
-                    ));
-                }
-                let resolution = self.state.resolve_model_with_loras(Some(&lora_name)).await;
-                text_request.lora_request = Some(resolution.lora_request.ok_or_else(|| {
-                    Status::not_found(format!("LoRA adapter `{lora_name}` is not loaded"))
-                })?);
-            }
+            text_request.lora_request = self.resolve_lora(&lora_name).await?;
 
             let media = super::media::from_proto(media, media_io_kwargs.as_ref())?;
             if !media.is_empty() {
@@ -195,11 +186,26 @@ impl InferenceServiceImpl {
             started_at,
         })
     }
+
+    /// Resolve a loaded LoRA adapter by name; empty selects the base model.
+    async fn resolve_lora(&self, lora_name: &str) -> Result<Option<LoraRequest>, Status> {
+        if lora_name.is_empty() {
+            return Ok(None);
+        }
+        if !self.state.llm().info().supports_lora {
+            return Err(Status::failed_precondition(
+                "engine was not started with LoRA enabled",
+            ));
+        }
+        let resolution = self.state.resolve_model_with_loras(Some(lora_name)).await;
+        let lora_request = resolution.lora_request.ok_or_else(|| {
+            Status::not_found(format!("LoRA adapter `{lora_name}` is not loaded"))
+        })?;
+        Ok(Some(lora_request))
+    }
 }
 
-fn data_parallel_rank_from_metadata(
-    request: &Request<pb::GenerateRequest>,
-) -> Result<Option<u32>, Status> {
+fn data_parallel_rank_from_metadata<T>(request: &Request<T>) -> Result<Option<u32>, Status> {
     let Some(value) = request.metadata().get(DATA_PARALLEL_RANK_METADATA_KEY) else {
         return Ok(None);
     };
@@ -312,6 +318,72 @@ impl pb::inference_server::Inference for InferenceServiceImpl {
                 .instrument(request_span);
         Ok(Response::new(Box::pin(response_stream)))
     }
+
+    /// Unary embed: pool one prompt into one vector.
+    async fn embed(
+        &self,
+        request: Request<pb::EmbedRequest>,
+    ) -> Result<Response<pb::EmbedResponse>, Status> {
+        // Like the HTTP router, which serves `/v1/embeddings` only for such models.
+        let embed_task = EngineTask::Pooling(PoolingTask::Embed);
+        if !self.state.llm().info().supported_tasks.contains(&embed_task) {
+            return Err(Status::unimplemented(
+                "the served model does not support the `embed` task",
+            ));
+        }
+        let data_parallel_rank = data_parallel_rank_from_metadata(&request)?;
+        let mut proto_request = request.into_inner();
+        let started_at = Instant::now();
+        let arrival_time = current_unix_timestamp_secs();
+        if proto_request.request_id.is_empty() {
+            proto_request.request_id = Uuid::new_v4().to_string();
+        }
+        let request_span = info_span!(
+            "grpc_inference",
+            request_id = %proto_request.request_id,
+            rpc = "Embed",
+            model = %proto_request.model,
+            lora_name = %proto_request.lora_name,
+            ?data_parallel_rank,
+        );
+        info!(parent: &request_span, "gRPC inference request received");
+
+        let result: Result<_, Status> = async {
+            let lora_request = self.resolve_lora(&proto_request.lora_name).await?;
+            let mut embedding_request =
+                convert::to_embedding_request(proto_request, &self.state.base_model_names())?;
+            embedding_request.lora_request = lora_request;
+            embedding_request.data_parallel_rank = data_parallel_rank;
+            embedding_request.arrival_time = Some(arrival_time);
+            let output = self
+                .state
+                .chat
+                .text()
+                .embed(embedding_request)
+                .await
+                .map_err(text_error_to_status)?;
+            Ok(pb::EmbedResponse {
+                num_prompt_tokens: output.prompt_token_ids.len() as u32,
+                num_cached_tokens: output.cached_token_count as u32,
+                embedding: output.embedding,
+            })
+        }
+        .instrument(request_span.clone())
+        .await;
+
+        let elapsed_ms = started_at.elapsed().as_millis() as u64;
+        match &result {
+            Ok(_) => info!(parent: &request_span, elapsed_ms, "gRPC inference request completed"),
+            Err(status) => warn!(
+                parent: &request_span,
+                grpc_code = ?status.code(),
+                elapsed_ms,
+                error = %status.message(),
+                "gRPC inference request failed"
+            ),
+        }
+        result.map(Response::new)
+    }
 }
 
 /// Convert one decoded text stream into gRPC streaming responses.
@@ -387,6 +459,16 @@ async fn generate_stream_responses(
 }
 
 pub(super) fn text_error_to_status(error: vllm_text::Error) -> Status {
+    // Like a generation that finishes with an engine error, report the
+    // engine's message for errors the client can act on.
+    if let vllm_text::Error::Llm(vllm_llm::Error::EngineRequestFailed {
+        error: Some(engine_error),
+        ..
+    }) = &error
+        && (engine_error.is_validation_error() || engine_error.retryable)
+    {
+        return kind_to_status(error.kind(), engine_error.message.clone());
+    }
     kind_to_status(error.kind(), error.to_report_string())
 }
 
