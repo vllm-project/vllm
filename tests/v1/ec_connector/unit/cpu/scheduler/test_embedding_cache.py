@@ -12,6 +12,7 @@ import pytest
 from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler.embedding_cache import (
     EmbeddingCache,
 )
+from vllm.distributed.ec_transfer.ec_events import ECRemoved, ECStored
 
 
 def _cache(num_blocks: int = 8) -> EmbeddingCache:
@@ -393,3 +394,35 @@ def test_pin_if_ready_returns_unpinned_entry_when_not_ready():
     entry = cache.pin_if_ready("h")
     assert entry is not None and not entry.ready
     assert cache.alloc("h2", 4) is None  # not-ready ⇒ still not evictable
+
+
+# ── events ───────────────────────────────────────────────────────────────────
+
+
+def test_events_disabled_by_default():
+    cache = _cache(num_blocks=1)
+    cache.alloc("a", 1)
+    cache.mark_ready("a")
+    cache.alloc("b", 1)
+    assert cache.take_events() == []
+
+
+def test_events_report_store_on_ready_and_removal_on_eviction():
+    cache = EmbeddingCache(1, enable_events=True)
+    cache.alloc("a", 1)
+    # Not loadable until ready, so not announced yet.
+    assert cache.take_events() == []
+    cache.mark_ready("a")
+    cache.alloc("b", 1)
+    assert cache.take_events() == [
+        ECStored(["a"], "CPU"),
+        ECRemoved(["a"], "CPU"),
+    ]
+    assert cache.take_events() == []
+
+
+def test_events_skip_discarded_entry():
+    cache = EmbeddingCache(1, enable_events=True)
+    cache.alloc("a", 1)
+    cache.discard("a")
+    assert cache.take_events() == []
