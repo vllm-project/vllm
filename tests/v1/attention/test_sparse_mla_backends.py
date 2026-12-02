@@ -5805,6 +5805,49 @@ def test_bf16_flash_mla_kernel_limits_non_shardq_head_width(workspace_init):
     torch.testing.assert_close(lse, reference_lse, atol=2e-4, rtol=2e-4)
 
 
+def test_bf16_flash_mla_kernel_small_head_out_keeps_workspace_layout(workspace_init):
+    """The ShardQ-local call reads its output through padded_out[:, :heads].
+    On the SM90 small-head kernel, the kernel must write that strided layout
+    rather than a packed one."""
+    from vllm.v1.attention.ops import flashmla
+
+    supported, reason = flashmla.is_flashmla_sparse_supported()
+    if not supported:
+        pytest.skip(reason)
+    if not current_platform.is_device_capability_family(90):
+        pytest.skip("small-head sparse prefill kernel is SM90-only")
+
+    num_tokens = 16
+    heads = 32
+    head_dim = 512
+    q_head_size = 576
+    device = torch.device("cuda")
+
+    impl = object.__new__(FlashMLASparseImpl)
+    impl.prefill_padding = 64
+    impl.softmax_scale = 0.1
+    impl._sm_count = 1  # 16 tokens > 2 * 1 selects the small-head kernel
+    assert impl._should_use_bf16_small_head_kernel(num_tokens, heads)
+
+    gen = torch.Generator(device=device).manual_seed(0)
+    q = torch.randn(
+        num_tokens, heads, q_head_size, generator=gen, device=device
+    ).bfloat16()
+    kv = torch.randn(128, 1, q_head_size, generator=gen, device=device).bfloat16()
+    indices = torch.arange(128, dtype=torch.int32, device=device).expand(
+        num_tokens, 1, -1
+    )
+
+    reference, _ = impl._bf16_flash_mla_kernel(q, kv, indices)
+    padded_out = torch.full(
+        (num_tokens, 64, head_dim), float("nan"), dtype=torch.bfloat16, device=device
+    )
+    attn_out = padded_out[:, :heads]
+    output, _ = impl._bf16_flash_mla_kernel(q, kv, indices, out=padded_out)
+    attn_out.copy_(output)
+    torch.testing.assert_close(attn_out, reference, atol=0, rtol=0)
+
+
 @pytest.mark.parametrize("use_mixed_batch", [False, True])
 def test_flashmla_fp8_paths_accept_decode_subset(monkeypatch, use_mixed_batch: bool):
     num_decode_tokens = 2

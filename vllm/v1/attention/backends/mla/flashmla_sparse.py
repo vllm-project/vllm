@@ -1689,9 +1689,11 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
             q = q_padded
 
         q = q[:, :kernel_num_heads]
-        if out is not None:
-            # out is scratch copied into compact_out; pack it so the kernel
-            # receives a contiguous view even when the workspace is wider.
+        if out is not None and use_small_head_kernel:
+            out = out[:, :kernel_num_heads]
+        elif out is not None:
+            # The padded kernel needs a contiguous out. A wider workspace only
+            # reaches here as scratch, so pack the call into its leading rows.
             out = out.view(-1)[: num_tokens * kernel_num_heads * out.shape[-1]].view(
                 num_tokens, kernel_num_heads, out.shape[-1]
             )
