@@ -108,6 +108,7 @@ steps:
       - vllm/v1/worker/
       - tests/v1/fault_tolerance/
       - tests/v1/distributed/test_external_lb_dp.py
+      - vllm/model_executor/models/interfaces.py
       # TODO: Add test_fault_tolerance_e2e.py once a ROCm all2all backend masks
       # timed-out ranks (nixl_ep is CUDA-only; ROCm DeepEP LL ignores its mask).
       commands:

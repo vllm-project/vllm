@@ -99,7 +99,7 @@ class Lfm2MoeSparseMoeBlock(nn.Module):
         config: Lfm2MoeConfig,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
-        enable_eplb: bool = False,
+        enable_eplb: bool | None = None,
     ):
         super().__init__()
         self.tp_size = get_tensor_model_parallel_world_size()
@@ -271,7 +271,7 @@ class Lfm2MoeAttentionDecoderLayer(nn.Module):
         cache_config: CacheConfig | None = None,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
-        enable_eplb: bool = False,
+        enable_eplb: bool | None = None,
     ) -> None:
         super().__init__()
         self.prefix = prefix
@@ -336,7 +336,7 @@ class Lfm2MoeShortConvDecoderLayer(nn.Module):
         cache_config: CacheConfig | None = None,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
-        enable_eplb: bool = False,
+        enable_eplb: bool | None = None,
     ) -> None:
         super().__init__()
         self.layer_idx = layer_idx

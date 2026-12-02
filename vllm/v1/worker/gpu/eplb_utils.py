@@ -14,8 +14,8 @@ from vllm.distributed.eplb.eplb_state import EplbState
 from vllm.logger import init_logger
 from vllm.model_executor.models.interfaces import (
     MixtureOfExperts,
+    _EplbLayersMixtureOfExperts,
     get_mixture_of_experts_model,
-    is_mixture_of_experts,
 )
 from vllm.utils import is_moe_layer
 
@@ -162,7 +162,7 @@ class EPLBController:
             # Elastic EP rejects only drafts that implement MixtureOfExperts.
             or (
                 self.parallel_config.enable_elastic_ep
-                and not is_mixture_of_experts(draft_model)
+                and isinstance(draft_moe_model, _EplbLayersMixtureOfExperts)
             )
         ):
             # Disabled after the target registers, as a draft may share its layers.
@@ -211,9 +211,20 @@ class EPLBController:
             else []
         )
         without_eplb = [layer for layer in moe_layers if layer.eplb_state is None]
+        reason = None
+        if moe_model is None and isinstance(model, nn.Module):
+            reason = _EplbLayersMixtureOfExperts.decline_reason(model)
+        elif moe_model is not None and any(
+            is_moe_layer(layer) and layer.eplb_state is None
+            for layer in moe_model.moe_layers
+        ):
+            # EPLB would move their weights without remapping their routers.
+            moe_model = None
         if moe_layers and (moe_model is None or without_eplb):
             msg = f"EPLB does not support {type(model).__name__}"
-            if without_eplb:
+            if reason is not None:
+                msg += f": {reason}"
+            elif without_eplb:
                 msg += (
                     f": {len(without_eplb)} MoE layer(s) were built without it, "
                     f"e.g. {without_eplb[0].layer_name}"

@@ -32,6 +32,7 @@ from vllm.distributed.eplb.rebalance_execute import (
 from vllm.distributed.eplb.weight_loading import _current_placement
 from vllm.distributed.parallel_state import GroupCoordinator
 from vllm.model_executor.models.interfaces import (
+    MixtureOfExperts,
     SupportsMultiModal,
     get_mixture_of_experts_model,
 )
@@ -899,7 +900,7 @@ def test_generic_registration_starts_from_the_placement_used_at_load(monkeypatch
     controller = EPLBController(vllm_config.parallel_config, torch.device("cpu"))
     controller.prepare_load()
 
-    assert controller.maybe_register_model(model, _EplbTestModelConfig("target"))
+    assert controller.maybe_register_model(model, _EPLB_TEST_MODEL_CONFIGS[0])
 
     for layer, placement in zip(model, placement_at_load):
         assert layer.eplb_state.expert_load_view is not None
@@ -981,8 +982,32 @@ def test_layers_with_different_expert_counts_fail_startup_with_elastic_ep():
     vllm_config.parallel_config.enable_elastic_ep = True
     controller = EPLBController(vllm_config.parallel_config, torch.device("cpu"))
 
-    with pytest.raises(ValueError, match="EPLB does not support ModuleList"):
+    with pytest.raises(
+        ValueError,
+        match="EPLB does not support ModuleList: its MoE layers differ in expert",
+    ):
         controller.maybe_register_model(model, vllm_config.model_config)
+
+
+@override_parallel_groups(SingleRankGroup())
+def test_moe_interface_over_layers_without_eplb_is_not_registered(caplog_vllm):
+    """A model can implement `MixtureOfExperts` over MoE layers built without
+    EPLB. Rearranging would move their weights without remapping their
+    routers, so the model runs without EPLB, with a warning."""
+    vllm_config = make_eplb_vllm_config(num_redundant_experts=0)
+
+    class InterfaceModel(torch.nn.Module, MixtureOfExperts):
+        def __init__(self):
+            super().__init__()
+            self.layers = _moe_stack(vllm_config, enable_eplb=False)
+            self.moe_layers = list(self.layers)
+            self.num_moe_layers = len(self.moe_layers)
+
+    model = InterfaceModel()
+    controller = EPLBController(vllm_config.parallel_config, torch.device("cpu"))
+
+    assert not controller.maybe_register_model(model, vllm_config.model_config)
+    assert "EPLB does not support InterfaceModel" in caplog_vllm.text
 
 
 class _TextModelWithoutMoEInterface(torch.nn.Module):
@@ -1018,3 +1043,41 @@ def test_multimodal_model_without_moe_interface_is_registered_from_its_layers(
     assert moe_model is not None
     assert list(moe_model.moe_layers) == list(layers)
     assert moe_model.num_physical_experts == 8
+
+
+class _TextModelWithMoEInterface(_TextModelWithoutMoEInterface, MixtureOfExperts):
+    def __init__(self, layers: torch.nn.ModuleList):
+        super().__init__(layers)
+        self.moe_layers = list(layers)
+        self.num_moe_layers = len(layers)
+
+
+@pytest.mark.parametrize("own_interface", [True, False])
+@override_parallel_groups(SingleRankGroup())
+def test_elastic_ep_rejects_drafts_with_their_own_moe_interface(own_interface: bool):
+    """Elastic EP never resizes a draft. A draft whose language model
+    implements `MixtureOfExperts` is rejected; other MoE drafts are not
+    registered and run without EPLB."""
+    vllm_config = make_eplb_vllm_config(num_redundant_experts=4)
+    vllm_config.parallel_config.enable_elastic_ep = True
+    layers = _moe_stack(vllm_config, (4,), prefix="draft")
+    text_model = (
+        _TextModelWithMoEInterface if own_interface else _TextModelWithoutMoEInterface
+    )(layers)
+    speculator = SimpleNamespace(model=_MultiModalModelWithoutMoEInterface(text_model))
+    speculative_config = fake_speculative_config(
+        method="eagle3",
+        draft_enable_eplb=True,
+        draft_model_config=_EPLB_TEST_MOE_DRAFT_CONFIG,
+    )
+    controller = EPLBController(vllm_config.parallel_config, torch.device("cpu"))
+
+    if own_interface:
+        with pytest.raises(AssertionError, match="Elastic EP is not supported"):
+            controller.maybe_register_speculator(
+                speculator, speculative_config, load_dummy_weights=False
+            )
+    else:
+        assert not controller.maybe_register_speculator(
+            speculator, speculative_config, load_dummy_weights=False
+        )

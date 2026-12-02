@@ -61,7 +61,10 @@ steps:
   source_file_dependencies:
   - vllm/distributed/eplb
   - vllm/v1/worker/gpu_worker.py
+  - vllm/v1/worker/gpu/eplb_utils.py
+  - vllm/config/speculative.py
   - tests/distributed/test_eplb_execute.py
+  - tests/distributed/test_eplb_spec_decode.py
   commands:
   - pytest -v -s tests/distributed/test_eplb_execute.py
   - pytest -v -s tests/distributed/test_eplb_spec_decode.py
@@ -79,6 +82,8 @@ steps:
       source_file_dependencies:
       - vllm/distributed/eplb
       - vllm/v1/worker/gpu_worker.py
+      - vllm/v1/worker/gpu/eplb_utils.py
+      - vllm/config/speculative.py
       - tests/distributed/test_eplb_execute.py
       - tests/distributed/test_eplb_spec_decode.py
       - vllm/platforms/rocm.py

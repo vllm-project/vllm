@@ -101,7 +101,7 @@ class AfmoeMoE(nn.Module):
         config,  # AfmoeConfig
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
-        enable_eplb: bool = False,
+        enable_eplb: bool | None = None,
     ):
         super().__init__()
         self.tp_size = get_tensor_model_parallel_world_size()
@@ -327,7 +327,7 @@ class AfmoeDecoderLayer(nn.Module):
         cache_config: CacheConfig | None = None,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
-        enable_eplb: bool = False,
+        enable_eplb: bool | None = None,
     ) -> None:
         super().__init__()
         self.hidden_size = config.hidden_size

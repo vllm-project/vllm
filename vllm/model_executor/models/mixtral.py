@@ -88,7 +88,7 @@ class MixtralMoE(nn.Module):
         tp_size: int | None = None,
         dp_size: int | None = None,
         prefix: str = "",
-        enable_eplb: bool = False,
+        enable_eplb: bool | None = None,
     ):
         super().__init__()
         self.hidden_size = hidden_size
@@ -229,7 +229,7 @@ class MixtralDecoderLayer(nn.Module):
         cache_config: CacheConfig | None = None,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
-        enable_eplb: bool = False,
+        enable_eplb: bool | None = None,
     ) -> None:
         super().__init__()
         self.hidden_size = config.hidden_size

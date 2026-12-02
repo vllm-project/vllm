@@ -1239,10 +1239,17 @@ class _EplbLayersMixtureOfExperts(MixtureOfExperts):
         """The cached instance for `model`, or None if EPLB can't serve it."""
         if "_eplb_layers_moe" not in model.__dict__:
             model.__dict__["_eplb_layers_moe"] = cls._build(model)
-        return model.__dict__["_eplb_layers_moe"]
+        built = model.__dict__["_eplb_layers_moe"]
+        return built if isinstance(built, cls) else None
+
+    @staticmethod
+    def decline_reason(model: nn.Module) -> str | None:
+        """Why `of(model)` is None, if its MoE layers can't be served."""
+        built = model.__dict__.get("_eplb_layers_moe")
+        return built if isinstance(built, str) else None
 
     @classmethod
-    def _build(cls, model: nn.Module) -> "_EplbLayersMixtureOfExperts | None":
+    def _build(cls, model: nn.Module) -> "_EplbLayersMixtureOfExperts | str | None":
         moe_layers = [module for module in model.modules() if is_moe_layer(module)]
         eplb_layers = [layer for layer in moe_layers if layer.eplb_state is not None]
         if not eplb_layers:
@@ -1252,17 +1259,9 @@ class _EplbLayersMixtureOfExperts(MixtureOfExperts):
             for layer in eplb_layers
         ):
             # Their redundant slots aren't filled from the checkpoint.
-            logger.warning(
-                "EPLB is disabled for %s: its MoE layers fuse shared experts.",
-                type(model).__name__,
-            )
-            return None
+            return "its MoE layers fuse shared experts"
         if len(eplb_layers) < len(moe_layers):
-            logger.warning(
-                "EPLB is disabled for %s: only some of its MoE layers support it.",
-                type(model).__name__,
-            )
-            return None
+            return "only some of its MoE layers support it"
         # EplbState sizes one transfer buffer for all layers.
         layouts = {
             (
@@ -1277,12 +1276,7 @@ class _EplbLayersMixtureOfExperts(MixtureOfExperts):
             for layer in eplb_layers
         }
         if len(layouts) > 1:
-            logger.warning(
-                "EPLB is disabled for %s: its MoE layers differ in expert counts "
-                "or expert weight shapes.",
-                type(model).__name__,
-            )
-            return None
+            return "its MoE layers differ in expert counts or expert weight shapes"
         return cls(eplb_layers)
 
     def update_physical_experts_metadata(
