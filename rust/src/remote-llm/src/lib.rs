@@ -58,6 +58,7 @@ impl GrpcLlm {
             model_dtype: None,
             supports_lora: false,
             allow_missing_mm_embeddings: false,
+            is_kv_consumer: false,
             vllm_version: "unknown".to_owned(),
             fingerprint: None,
         };
