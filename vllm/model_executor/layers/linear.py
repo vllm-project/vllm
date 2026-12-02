@@ -15,9 +15,9 @@ from vllm.distributed import (
     divide,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
+    get_tp_group,
+    model_parallel_is_initialized,
     split_tensor_along_last_dim,
-    tensor_model_parallel_all_gather,
-    tensor_model_parallel_all_reduce,
 )
 from vllm.logger import init_logger
 from vllm.model_executor.custom_op import PluggableLayer
@@ -318,6 +318,11 @@ class LinearBase(PluggableLayer):
                 if tp_size is not None
                 else get_tensor_model_parallel_world_size()
             )
+        self.tp_group = (
+            get_tp_group()
+            if not disable_tp and model_parallel_is_initialized()
+            else None
+        )
 
     def update_param_tp_status(self):
         # Single source of truth for a parameter's TP state. BasevLLMParameter
@@ -635,8 +640,9 @@ class ColumnParallelLinear(LinearBase):
         output_parallel = apply_flattened(apply, input_)
 
         if self.gather_output and self.tp_size > 1:
+            assert self.tp_group is not None
             # All-gather across the partitions.
-            output = tensor_model_parallel_all_gather(output_parallel)
+            output = self.tp_group.all_gather(output_parallel)
         else:
             output = output_parallel
 
@@ -1885,7 +1891,8 @@ class RowParallelLinear(LinearBase):
         output_parallel = apply_flattened(apply, input_parallel)
 
         if self.reduce_results and self.tp_size > 1:
-            output = tensor_model_parallel_all_reduce(output_parallel)
+            assert self.tp_group is not None
+            output = self.tp_group.all_reduce(output_parallel)
         else:
             output = output_parallel
 
