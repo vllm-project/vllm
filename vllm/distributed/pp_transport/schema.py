@@ -4,13 +4,19 @@
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from enum import StrEnum
 from types import MappingProxyType
 
 import torch
 
-from vllm.distributed.pp_transport.fields import PPTransportField
 from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import cdiv
+
+
+class PPTransportField(StrEnum):
+    HIDDEN_STATES = "hidden_states"
+    RESIDUAL = "residual"
+    POSITIONS = "pp_positions"
 
 
 @dataclass(frozen=True)

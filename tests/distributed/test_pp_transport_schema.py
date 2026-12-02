@@ -13,9 +13,9 @@ from vllm.distributed.device_communicators.base_device_communicator import (
     DeviceCommunicatorBase,
 )
 from vllm.distributed.parallel_state import GroupCoordinator
-from vllm.distributed.pp_transport.fields import PPTransportField
 from vllm.distributed.pp_transport.ops import copy_intermediate_tensors
 from vllm.distributed.pp_transport.schema import (
+    PPTransportField,
     PPTransportSchema,
     PPTransportTensorSpec,
 )

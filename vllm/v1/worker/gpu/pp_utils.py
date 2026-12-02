@@ -10,7 +10,7 @@ import torch
 
 import vllm.envs as envs
 from vllm.distributed.parallel_state import get_pp_group
-from vllm.distributed.pp_transport.fields import PPTransportField
+from vllm.distributed.pp_transport.schema import PPTransportField
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.torch_utils import async_tensor_h2d

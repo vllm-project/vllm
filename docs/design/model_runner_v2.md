@@ -207,8 +207,8 @@ channel and is separate from the `PPTransport` communication-backend interface.
 
 ```python
 from vllm.distributed import get_tp_group
-from vllm.distributed.pp_transport.fields import PPTransportField
 from vllm.distributed.pp_transport.schema import (
+    PPTransportField,
     PPTransportSchema,
     PPTransportTensorSpec,
 )
