@@ -493,15 +493,175 @@ def test_publication_waits_for_gpu_watermark_and_ignores_partial_keys(
     assert channel.acquire_exact([full]) is None
 
 
+@pytest.mark.parametrize("single_layer", [False, True])
+@pytest.mark.parametrize(
+    "layout_name", ["LHBNC", "BHLNC", "BLHNC", "LBNHC", "LBHNC", "BLNHC"]
+)
+def test_peer_copy_ranges_with_unequal_pools(
+    layout_name, single_layer, scheduler_resources, monkeypatch
+):
+    """Copy mapped rows and preserve every other byte in the target allocation."""
+    import ctypes
+    from copy import deepcopy
+    from dataclasses import replace
+
+    import msgspec
+    import torch
+
+    from tests.v1.core.utils import new_kv_cache_group
+    from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1 import rdma, worker
+    from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.async_load import (
+        AsyncReceives,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.data import (
+        CopyJob,
+        PeerMemory,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.ranges import (
+        ByteRanges,
+        RangePlan,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.registry import (
+        Domain,
+        compatible,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.transport import ReadState
+    from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
+    from vllm.v1.kv_cache_interface import (
+        AttentionSpec,
+        create_kv_cache_views,
+    )
+    from vllm.v1.kv_cache_layout import KVCacheLayout
+
+    layout = KVCacheLayout[layout_name]
+    config = deepcopy(scheduler_resources[0].config)
+    config.cache_config.kv_cache_layout = layout_name
+    spec = AttentionSpec(block_size=16, num_kv_heads=2, head_size=8, dtype=torch.uint8)
+    large = AttentionSpec(
+        block_size=16, num_kv_heads=2, head_size=16, dtype=torch.uint8
+    )
+    groups = [new_kv_cache_group(["a"] if single_layer else ["a", "b", "c"], spec)]
+    if layout.is_block_compact and not single_layer:
+        # The planner groups a and c into one tensor, with b stored after it.
+        groups[0].kv_cache_specs["b"] = large
+    group = groups[0]
+
+    def allocate(rows, tag):
+        cache = get_kv_cache_config_from_groups(config, groups, rows)
+        cache.kv_cache_layout = layout_name
+        size = cache.kv_cache_tensors[0].size
+        backing = ((torch.arange(size) % 251 + tag) % 251).to(torch.uint8)
+        return cache, backing
+
+    def layers(cache, backing):
+        return [
+            view
+            for tensor in cache.kv_cache_tensors
+            for view in create_kv_cache_views(
+                backing.view(torch.int8),
+                group.kv_cache_specs[tensor.layers[0]],
+                cache.num_blocks,
+                layout,
+                tensor,
+            )
+        ]
+
+    source, src_backing = allocate(7, 11)
+    target, dst_backing = allocate(10, 47)
+    expected = dst_backing.clone()
+    rows = ((0, 1, 3), (0, 2, 4), (0, 5, 7))
+    for src, dst in zip(layers(source, src_backing), layers(target, expected)):
+        for _, src_row, dst_row in rows:
+            dst[dst_row].copy_(src[src_row])
+
+    domain = Domain(
+        instance_id="test", compatibility_id="weights", host="127.0.0.1", port=29000
+    )
+
+    def describe(cache, rank):
+        config.parallel_config.data_parallel_rank = rank
+        return replace(
+            worker.memory_description(config, cache, domain, rank),
+            session_kinds=("rdma",),
+            rdma=b"test memory",
+            rdma_transport="test",
+        )
+
+    remote, local = describe(source, 1), describe(target, 0)
+    assert worker.validated_members([local, remote], rank=0, implicit=False)
+    remote = msgspec.json.decode(msgspec.json.encode(remote), type=PeerMemory)
+    assert compatible(local, remote)
+
+    original = dst_backing.clone()
+
+    def copy(src, dst, sizes):
+        for s, d, n in zip(src.tolist(), dst.tolist(), sizes.tolist(), strict=True):
+            ctypes.memmove(d, s, n)
+
+    monkeypatch.setattr(worker.ops, "swap_blocks_batch", copy)
+    plan = RangePlan.pair(remote, local)
+    ipc = plan.ranges(rows)
+    worker.LoadStoreMover.copy(
+        ByteRanges(
+            ipc.source + src_backing.data_ptr(),
+            ipc.target + dst_backing.data_ptr(),
+            ipc.sizes,
+        )
+    )
+    torch.testing.assert_close(dst_backing, expected, rtol=0, atol=0)
+    dst_backing.copy_(original)
+
+    class Provider:
+        def prepare(self, ranges):
+            assert ranges.sizes.max() <= 101
+            return Batch(*ranges)
+
+        def post(self, ranges):
+            copy(
+                ranges.source + src_backing.data_ptr(),
+                ranges.target + dst_backing.data_ptr(),
+                ranges.sizes,
+            )
+
+    # Posting is synchronous in this fake provider.
+    class Batch(ByteRanges):
+        def state(self):
+            return ReadState.SUCCEEDED
+
+        def quiesced(self):
+            return True
+
+    monkeypatch.setattr(
+        rdma, "description", lambda *args, **kw: msgspec.json.encode(remote)
+    )
+    grant = Grant(remote.endpoint, remote.epoch, 1, 1, (), time.monotonic(), 30)
+    receives = AsyncReceives(lambda grant: None)
+    read = receives.add(CopyJob(1, grant, rows, "copy", remote), 1)
+    session = rdma.RdmaReadSession(
+        Provider(),
+        plan,
+        remote,
+        b"",
+        max_ranges_per_post=64,
+        max_range_bytes=101,
+    )
+    session.run(read, lambda: True, threading.Event())
+    assert receives.poll().failed_recving == set()
+    torch.testing.assert_close(dst_backing, expected, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("block_first", [True, False])
 def test_group_byte_regions_exclude_overlaid_group_padding(block_first):
     import torch
 
     from tests.v1.core.utils import new_kv_cache_group
-    from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.worker import (
-        cache_segments,
+    from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.ranges import (
+        Run,
+        cache_geometry,
+        expand_geometry,
     )
     from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheTensor
+    from vllm.v1.kv_cache_layout import KVCacheLayout
 
     spec = AttentionSpec(
         block_size=16, num_kv_heads=1, head_size=8, dtype=torch.bfloat16
@@ -517,10 +677,16 @@ def test_group_byte_regions_exclude_overlaid_group_padding(block_first):
         tensors,
         [new_kv_cache_group(["a", "b"], spec), new_kv_cache_group(["c"], spec)],
     )
-    assert cache_segments(cache) == (
-        ((0, block_stride, page), (layer_stride, block_stride, page)),
-        ((0, block_stride, page),),
+    layout = KVCacheLayout.BLHNC if block_first else KVCacheLayout.LBNHC
+    geometry = cache_geometry(cache)
+    assert expand_geometry(geometry, layout, 8, page * 24) == (
+        (Run(0, 0, 0, block_stride, page), Run(1, 0, layer_stride, block_stride, page)),
+        (Run(0, 0, 0, block_stride, page),),
     )
+    with pytest.raises(ValueError, match="backing allocation"):
+        expand_geometry(geometry, layout, 8, page)
+    with pytest.raises(ValueError, match="ambiguous geometry"):
+        expand_geometry(((geometry[0][0], geometry[0][0]),), layout, 8, page * 24)
 
 
 @pytest.mark.parametrize("queued", [False, True])
@@ -1490,6 +1656,7 @@ def test_pro_async_read_starts_transfer_budget_after_the_step_fence(
         MoRIIOWrapper,
     )
     from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1 import async_load, rdma
+    from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.ranges import RangePlan
     from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 
     scheduler, request, scheduled, owner, _ = async_scheduler()
@@ -1497,8 +1664,15 @@ def test_pro_async_read_starts_transfer_budget_after_the_step_fence(
     job = scheduled.kv_connector_metadata.jobs[0]
     assert {group for group, _, _ in job.blocks} == set(range(5))
     rows = scheduler.kv_cache_config.num_blocks
-    segments = tuple(((group * rows, 1, 1),) for group in range(5))
-    memory = replace(job.memory, segments=segments)
+    from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.data import TensorGeometry
+
+    geometry = tuple(
+        (TensorGeometry((0,), group * rows, rows, 1, (1, 1, 1), 1),)
+        for group in range(5)
+    )
+    memory = replace(
+        job.memory, geometry=geometry, num_blocks=rows, backing_bytes=5 * rows
+    )
     publish([(owner, memory)])
     source = bytes(i % 251 for i in range(5 * rows))
     target = bytearray(5 * rows)
@@ -1535,8 +1709,7 @@ def test_pro_async_read_starts_transfer_budget_after_the_step_fence(
             engine.create_session(wrapper.local_memory_metadata, remote),
             remote,
         ),
-        rows,
-        segments,
+        RangePlan.pair(memory, memory),
         memory,
         credential,
         max_ranges_per_post=64,
@@ -1807,9 +1980,14 @@ def test_dp_identity_agrees_with_rank_suffixed_engine_ids(
         memory_description,
         validated_members,
     )
+    from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
     from vllm.v1.engine.utils import _apply_dp_identity_suffix
 
     base, _, _ = scheduler_resources
+    base.config.cache_config.kv_cache_layout = "BLHNC"
+    cache = get_kv_cache_config_from_groups(
+        base.config, base.cache.kv_cache_groups, base.cache.num_blocks
+    )
     members = []
     monkeypatch.setenv("PEER_L1_TEST_SECRET", "identity test secret")
     for rank in range(2):
@@ -1831,7 +2009,7 @@ def test_dp_identity_agrees_with_rank_suffixed_engine_ids(
             )
         )
         members.append(
-            memory_description(config, base.cache, Domain.from_options(options), rank)
+            memory_description(config, cache, Domain.from_options(options), rank)
         )
     if field is not None:
         members[1] = replace(
@@ -2413,7 +2591,13 @@ def test_native_credential_bootstrap(case, request, tmp_path):
         )
         peer = PeerScheduler(base.config, base.cache, base.supported)
         peer.bind(manager)
-        local = memory_description(base.config, base.cache, Domain(), 0)
+        from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
+
+        base.config.cache_config.kv_cache_layout = "BLHNC"
+        cache = get_kv_cache_config_from_groups(
+            base.config, base.cache.kv_cache_groups, base.cache.num_blocks
+        )
+        local = memory_description(base.config, cache, Domain(), 0)
         try:
             if not with_credential:
                 with pytest.raises(

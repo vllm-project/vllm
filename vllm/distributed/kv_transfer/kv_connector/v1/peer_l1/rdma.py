@@ -16,6 +16,7 @@ from vllm.logger import init_logger
 from .async_load import AsyncRead
 from .data import PeerMemory
 from .native import description
+from .ranges import RangePlan
 from .registry import Domain
 from .stats import PeerL1Stats
 from .transport import ReadBatch, ReadState, RemoteSession, get_transport
@@ -35,8 +36,7 @@ class RdmaReadSession:
     def __init__(
         self,
         session: RemoteSession,
-        local_rows: int,
-        local_segments: tuple[tuple[tuple[int, int, int], ...], ...],
+        plan: RangePlan,
         remote: PeerMemory,
         credential: bytes,
         *,
@@ -44,47 +44,10 @@ class RdmaReadSession:
         max_range_bytes: int,
     ):
         self.session = session
-        self.local_rows, self.local_segments = local_rows, local_segments
+        self.plan = plan
         self.remote, self.credential = remote, credential
         self.max_ranges_per_post = max_ranges_per_post
         self.max_range_bytes = max_range_bytes
-
-    def _segments(self, read: AsyncRead) -> list[tuple[int, int, int]]:
-        segments: list[tuple[int, int, int]] = []
-        for group, source, target in read.job.blocks:
-            if not (
-                0 < source < self.remote.num_blocks and 0 < target < self.local_rows
-            ):
-                raise ValueError("RDMA peer row outside registered geometry")
-            for src, dst in zip(
-                self.remote.segments[group], self.local_segments[group], strict=True
-            ):
-                offset, stride, size = src
-                local_offset, local_stride, local_size = dst
-                if size != local_size:
-                    raise ValueError("RDMA peer pages differ")
-                copied = 0
-                while copied < size:
-                    width = min(size - copied, self.max_range_bytes)
-                    entry = (
-                        local_offset + target * local_stride + copied,
-                        offset + source * stride + copied,
-                        width,
-                    )
-                    if (
-                        segments
-                        and segments[-1][2] + width <= self.max_range_bytes
-                        and segments[-1][0] + segments[-1][2] == entry[0]
-                        and segments[-1][1] + segments[-1][2] == entry[1]
-                    ):
-                        local, remote, previous = segments.pop()
-                        segments.append((local, remote, previous + width))
-                    else:
-                        segments.append(entry)
-                    copied += width
-        if not segments:
-            raise ValueError("RDMA receive has no byte regions")
-        return segments
 
     def run(
         self, read: AsyncRead, ready: Callable[[], bool], stop: threading.Event
@@ -99,7 +62,9 @@ class RdmaReadSession:
         success = False
         reason = "exception"
         try:
-            segments = self._segments(read)
+            segments = self.plan.ranges(read.job.blocks, self.max_range_bytes)
+            if not segments.sizes.size:
+                raise ValueError("RDMA receive has no byte regions")
             # Queueing can span an owner restart. Revalidate its epoch before
             # posting through a cached memory registration into our targets.
             try:
@@ -117,8 +82,8 @@ class RdmaReadSession:
                     reason = "cancelled" if stop.is_set() else "deadline_before_post"
                     return
                 stop.wait(0.001)
-            for begin in range(0, len(segments), self.max_ranges_per_post):
-                ranges = segments[begin : begin + self.max_ranges_per_post]
+            for begin in range(0, len(segments.sizes), self.max_ranges_per_post):
+                ranges = segments.slice(begin, begin + self.max_ranges_per_post)
                 batch = self.session.prepare(ranges)
                 # Keep-alives only: the provider can retain descriptor/status
                 # pointers after post() returns or raises.
@@ -126,7 +91,7 @@ class RdmaReadSession:
                 if stop.is_set():
                     reason = "cancelled"
                     return
-                if not read.begin(sum(size for _, _, size in ranges)):
+                if not read.begin(int(ranges.sizes.sum())):
                     return
                 batches.append(batch)
                 # An exception may follow partial posting without returning a status.
@@ -167,11 +132,10 @@ class RdmaReadMover:
         self,
         domain: Domain,
         storage: torch.UntypedStorage,
-        rows: int,
-        segments: tuple[tuple[tuple[int, int, int], ...], ...],
+        local: PeerMemory,
         stats: PeerL1Stats,
     ):
-        self.domain, self.rows, self.segments = domain, rows, segments
+        self.domain, self.local = domain, local
         self.storage, self.stats = storage, stats
         transport = get_transport(domain.rdma_transport)
         self.transport = transport(storage, domain.host)
@@ -192,10 +156,10 @@ class RdmaReadMover:
         if key not in self._sessions:
             if remote.rdma_transport != self.transport.name:
                 raise ValueError("RDMA transport differs from the peer advertisement")
+            plan = RangePlan.pair(remote, self.local)
             self._sessions[key] = RdmaReadSession(
                 self.transport.open(remote.rdma),
-                self.rows,
-                self.segments,
+                plan,
                 remote,
                 self.domain.credential,
                 max_ranges_per_post=self.transport.max_ranges_per_post,

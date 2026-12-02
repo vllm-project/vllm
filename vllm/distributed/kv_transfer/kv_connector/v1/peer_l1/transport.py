@@ -3,11 +3,13 @@
 """Byte-range reads with explicit completion and DMA quiescence."""
 
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from enum import Enum
 from typing import ClassVar, Protocol
 
 import torch
+
+from .ranges import ByteRanges
 
 
 class ReadState(Enum):
@@ -38,8 +40,8 @@ class ReadBatch(Protocol):
 class RemoteSession(Protocol):
     """Prepare and post reads on the worker process's dedicated RDMA I/O thread."""
 
-    def prepare(self, ranges: Sequence[tuple[int, int, int]]) -> ReadBatch:
-        """Prepare `(local offset, remote offset, bytes)` ranges without posting."""
+    def prepare(self, ranges: ByteRanges) -> ReadBatch:
+        """Prepare offset and length arrays for a read from the remote source."""
         ...
 
     def post(self, batch: ReadBatch) -> None:

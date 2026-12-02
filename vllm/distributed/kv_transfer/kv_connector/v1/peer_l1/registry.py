@@ -361,7 +361,7 @@ class Resolver:
         if members != (() if current is None else current.members):
             replica = PlacementReplica(
                 [
-                    (m.endpoint, m.epoch, m.num_blocks * max(1, len(m.segments)))
+                    (m.endpoint, m.epoch, m.num_blocks * max(1, len(m.geometry)))
                     for m in members
                 ],
                 credential=self.domain.credential,

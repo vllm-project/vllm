@@ -17,6 +17,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.native import (
     CleanupQueue,
     NativeOwner,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.ranges import ByteRanges
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.session import (
     NativeOwnerChannel,
     peer_key,
@@ -89,14 +90,16 @@ def _copy_rank(rank, rendezvous, endpoint_prefix, group_bytes):
         source[17:25].fill_(-1)
         transfer = mover.submit(
             grants,
-            [
-                (
-                    imported[(row - 1) // 4].data_ptr() + row * row_bytes,
-                    storage.data_ptr() + (row + 16) * row_bytes,
-                    group_bytes[row % len(group_bytes)],
-                )
-                for row in range(1, 9)
-            ],
+            ByteRanges.from_rows(
+                [
+                    (
+                        imported[(row - 1) // 4].data_ptr() + row * row_bytes,
+                        storage.data_ptr() + (row + 16) * row_bytes,
+                        group_bytes[row % len(group_bytes)],
+                    )
+                    for row in range(1, 9)
+                ]
+            ),
         )
         for row in range(1, 9):
             peer = peers[(row - 1) // 4]
@@ -151,10 +154,12 @@ def _descriptor_rank(rank):
         mover = LoadStoreMover(cleanup, stream)
         transfer = mover.submit(
             [grant],
-            [
-                (source.data_ptr() + i * 8, target.data_ptr() + i * 8, 8)
-                for i in range(source.numel())
-            ],
+            ByteRanges.from_rows(
+                [
+                    (source.data_ptr() + i * 8, target.data_ptr() + i * 8, 8)
+                    for i in range(source.numel())
+                ]
+            ),
         )
         assert torch.equal(source, target)
         deadline = time.monotonic() + 5

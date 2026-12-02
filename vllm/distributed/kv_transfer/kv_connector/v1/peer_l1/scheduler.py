@@ -299,7 +299,7 @@ class PeerScheduler:
         self._local_count = len(peers)
         self._local_replica = PlacementReplica(
             [
-                (m.endpoint, m.epoch, m.num_blocks * max(1, len(m.segments)))
+                (m.endpoint, m.epoch, m.num_blocks * max(1, len(m.geometry)))
                 for m in peers
             ],
             credential=self.domain.credential,

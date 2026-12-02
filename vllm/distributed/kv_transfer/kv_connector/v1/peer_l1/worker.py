@@ -22,11 +22,19 @@ from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
 from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.simple_kv_offload.cuda_mem_ops import _resolve_max_batch_descriptors
 
 from .async_load import AsyncReceives
 from .data import CopyJob, PeerHandshake, PeerMemory, PeerMetadata, PeerWorkerMetadata
 from .native import CleanupQueue
+from .ranges import (
+    GEOMETRY_VERSION,
+    ByteRanges,
+    RangePlan,
+    cache_geometry,
+    expand_geometry,
+)
 from .registry import IPC_LEASE_MS, Domain
 from .session import Grant, release_grant
 from .stats import PeerL1Stats
@@ -45,13 +53,23 @@ def memory_description(
     assert transfer is not None and transfer.engine_id is not None
     rank = config.parallel_config.data_parallel_rank
     instance = hashlib.sha256(transfer.engine_id.encode()).hexdigest()[:24]
+    layout = (
+        KVCacheLayout[cache.kv_cache_layout]
+        if cache.kv_cache_layout is not None
+        else config.cache_config.get_resolved_kv_cache_layout()
+    )
+    geometry = cache_geometry(cache)
+    backing_bytes = max((tensor.size for tensor in cache.kv_cache_tensors), default=0)
+    runs = expand_geometry(geometry, layout, cache.num_blocks, backing_bytes)
     signature = repr(
         (
             domain.compatibility_id or config.model_config.model,
             config.model_config.revision,
             config.model_config.dtype,
-            cache.kv_cache_layout,
+            layout.name,
             [(g.manager_config, g.kv_cache_specs) for g in cache.kv_cache_groups],
+            GEOMETRY_VERSION,
+            tuple(tuple((r.layer, r.run, r.size) for r in group) for group in runs),
         )
     )
     return PeerMemory(
@@ -64,11 +82,13 @@ def memory_description(
         device,
         hashlib.sha256(signature.encode()).hexdigest(),
         cache.num_blocks,
-        cache_segments(cache),
+        geometry,
         {},
         instance_id=domain.instance_id or instance,
         kv_compatibility_id=domain.compatibility_id,
         role=domain.role,
+        layout=layout.name,
+        backing_bytes=backing_bytes,
         hash_settings=hashlib.sha256(
             repr(
                 (
@@ -181,26 +201,6 @@ class CompletionWatermark:
         return None
 
 
-def cache_segments(
-    cache: KVCacheConfig,
-) -> tuple[tuple[tuple[int, int, int], ...], ...]:
-    """Byte regions per group, preserving layer order and excluding padding."""
-    result: list[list[tuple[int, int, int]]] = [[] for _ in cache.kv_cache_groups]
-    for group_id, group in enumerate(cache.kv_cache_groups):
-        for tensor in cache.kv_cache_tensors:
-            for index, name in enumerate(tensor.layers):
-                spec = group.kv_cache_specs.get(name)
-                if spec is not None:
-                    result[group_id].append(
-                        (
-                            tensor.offset + index * tensor.layer_stride,
-                            tensor.block_stride,
-                            spec.page_size_bytes,
-                        )
-                    )
-    return tuple(tuple(regions) for regions in result)
-
-
 class LoadStoreMover:
     """Submit IPC copies from the model thread onto a dedicated copy stream.
 
@@ -228,7 +228,7 @@ class LoadStoreMover:
     def submit(
         self,
         grants: list[Grant],
-        copies: list[tuple[int, int, int]],
+        copies: ByteRanges,
     ) -> torch.cuda.Event:
         """Order target reuse, copies and grant release; return a completion event.
 
@@ -247,14 +247,7 @@ class LoadStoreMover:
         done = torch.cuda.Event()
         with torch.cuda.stream(self.stream):
             self.stream.wait_event(previous)
-            max_batch = _resolve_max_batch_descriptors() or max(1, len(copies))
-            for start in range(0, len(copies), max_batch):
-                src, dst, sizes = zip(*copies[start : start + max_batch])
-                ops.swap_blocks_batch(
-                    torch.tensor(src, dtype=torch.int64),
-                    torch.tensor(dst, dtype=torch.int64),
-                    torch.tensor(sizes, dtype=torch.int64),
-                )
+            self.copy(copies)
             done.record(self.stream)
             if node:
                 result = self._launch_host(
@@ -265,6 +258,18 @@ class LoadStoreMover:
         main = torch.cuda.current_stream()
         main.wait_event(done)
         return done
+
+    @staticmethod
+    def copy(copies: ByteRanges) -> None:
+        count = len(copies.sizes)
+        max_batch = _resolve_max_batch_descriptors() or max(1, count)
+        for start in range(0, count, max_batch):
+            ops.swap_blocks_batch(
+                *(
+                    torch.from_numpy(col)
+                    for col in copies.slice(start, start + max_batch)
+                )
+            )
 
 
 def check_rocm_copy_environment() -> bool:
@@ -319,6 +324,7 @@ class PeerWorker:
         # alive until close() has synchronized the copy stream.
         self._imported_storages: dict[int | str, torch.UntypedStorage] = {}
         self._members: dict[int | str, PeerMemory] = {}
+        self._ipc_plans: dict[int | str, RangePlan] = {}
         self._watermark = CompletionWatermark()
         self._handshake: PeerHandshake | None = None
         self._stream: torch.cuda.Stream | None = None
@@ -346,6 +352,8 @@ class PeerWorker:
         parallel = self.config.parallel_config
         world = parallel.data_parallel_size
         local = memory_description(self.config, self.cache, self.domain, device)
+        if local.backing_bytes > self._storage.nbytes():
+            raise ValueError("Peer L1 KV geometry exceeds the actual storage")
         if self.domain.instance_id:
             from .rdma import RdmaReadMover
 
@@ -353,8 +361,7 @@ class PeerWorker:
             self._rdma = RdmaReadMover(
                 self.domain,
                 self._storage,
-                self.cache.num_blocks,
-                local.segments,
+                local,
                 self._stats,
             )
         handles = {
@@ -391,8 +398,11 @@ class PeerWorker:
                 if not member.rdma:
                     raise ValueError("Remote DP worker has no RDMA memory session")
                 continue
+            self._ipc_plans[member.rank] = RangePlan.pair(member, local)
             handle = member.handles[self.rank]
             storage = torch.UntypedStorage._new_shared_cuda(device, *handle[1:])
+            if member.backing_bytes > storage.nbytes():
+                raise ValueError("Peer L1 KV geometry exceeds the imported storage")
             self._imported_storages[member.rank] = storage
         self._handshake = PeerHandshake(
             [replace(m, handles={}) for m in members], handshake.credential
@@ -408,51 +418,34 @@ class PeerWorker:
         RDMA submission waits until `save` records the step's last writer.
         """
         assert self._storage is not None
-        local = self._members[self.rank]
         local_base = self._storage.data_ptr()
-        copies: list[tuple[int, int, int]] = []
+        copies: list[ByteRanges] = []
         self._async_jobs = tuple(
             job for job in meta.jobs if job.grant.lease_s is not None
         )
         for job in meta.jobs:
             if job.grant.lease_s is not None:
                 continue
-            num_bytes = 0
-            storage = self._imported_storages[job.peer]
             remote = self._members[job.peer]
-            remote_base = storage.data_ptr()
-            for group, source, target in job.blocks:
-                if not (
-                    0 < source < remote.num_blocks and 0 < target < local.num_blocks
-                ):
-                    raise RuntimeError("Peer L1 copy row is outside its memory session")
-                for src, dst in zip(
-                    remote.segments[group], local.segments[group], strict=True
-                ):
-                    src_offset, src_stride, length = src
-                    dst_offset, dst_stride, dst_length = dst
-                    if length != dst_length:
-                        raise RuntimeError(
-                            "Peer L1 source and destination pages differ"
-                        )
-                    num_bytes += length
-                    source_ptr = remote_base + src_offset + source * src_stride
-                    target_ptr = local_base + dst_offset + target * dst_stride
-                    if copies and (
-                        copies[-1][0] + copies[-1][2] == source_ptr
-                        and copies[-1][1] + copies[-1][2] == target_ptr
-                    ):
-                        s, d, n = copies.pop()
-                        copies.append((s, d, n + length))
-                    else:
-                        copies.append((source_ptr, target_ptr, length))
+            source_base = self._imported_storages[job.peer].data_ptr()
+            ranges = self._ipc_plans[job.peer].ranges(job.blocks)
+            copies.append(
+                ByteRanges(
+                    ranges.source + source_base,
+                    ranges.target + local_base,
+                    ranges.sizes,
+                )
+            )
             self._stats.inc(
-                "worker_copy_bytes", num_bytes, transport="ipc", owner_role=remote.role
+                "worker_copy_bytes",
+                int(ranges.sizes.sum()),
+                transport="ipc",
+                owner_role=remote.role,
             )
         synchronous = [job.grant for job in meta.jobs if job.grant.lease_s is None]
         if synchronous:
             assert self._mover is not None
-            self._mover.submit(synchronous, copies)
+            self._mover.submit(synchronous, ByteRanges.join(copies).coalesce())
 
     def save(self, meta: PeerMetadata) -> None:
         """Fence all step writers and queue RDMA reads without waiting on the host.

@@ -342,7 +342,10 @@ def tcp_members(unused_tcp_port_factory, clock):
 
     import msgspec
 
-    from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.data import PeerMemory
+    from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.data import (
+        PeerMemory,
+        TensorGeometry,
+    )
     from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.registry import Manifest
 
     auth = hashlib.sha256(b"deployment secret").digest()
@@ -391,7 +394,7 @@ def tcp_members(unused_tcp_port_factory, clock):
                 0,
                 "geometry",
                 128,
-                (((0, 1, 1),),),
+                ((TensorGeometry((0,), 0, 128, 1, (1, 1, 1), 1),),),
                 {},
                 instance_id="source",
                 kv_compatibility_id="weights",
@@ -400,6 +403,7 @@ def tcp_members(unused_tcp_port_factory, clock):
                 session_kinds=("rdma",),
                 rdma=b"registered memory",
                 lease_s=lease_ms / 1000,
+                backing_bytes=128,
             )
             publish([(owner, member)])
             return owner, member

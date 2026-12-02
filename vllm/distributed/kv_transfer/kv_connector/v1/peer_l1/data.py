@@ -15,6 +15,16 @@ from .session import Grant
 
 
 @dataclass(frozen=True)
+class TensorGeometry:
+    layers: tuple[int, ...]
+    offset: int
+    layer_stride: int
+    block_stride: int
+    shape: tuple[int, int, int]  # H, N, C (bytes)
+    page_bytes: int
+
+
+@dataclass(frozen=True)
 class PeerMemory:
     rank: int
     endpoint: str
@@ -23,7 +33,7 @@ class PeerMemory:
     device: int
     compatibility: str
     num_blocks: int
-    segments: tuple[tuple[tuple[int, int, int], ...], ...]
+    geometry: tuple[tuple[TensorGeometry, ...], ...]
     # IPC handles are exported once per receiver, then removed before scheduling.
     handles: dict[int, tuple[Any, ...]] = field(repr=False)
     instance_id: str = ""
@@ -35,6 +45,8 @@ class PeerMemory:
     rdma_transport: str = ""
     lease_s: float = 1.0
     role: str = "full"
+    layout: str = "LBNHC"
+    backing_bytes: int = 0
 
 
 @dataclass

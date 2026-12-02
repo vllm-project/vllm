@@ -27,6 +27,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1 import (
     transport,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.data import CopyJob
+from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.ranges import (
+    ByteRanges,
+    RangePlan,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.registry import (
     Domain,
 )
@@ -89,7 +93,7 @@ class FakeTransport(PeerReadTransport):
         return self
 
     def prepare(self, ranges):
-        assert ranges == [(17, 1, 1)]
+        assert [column.tolist() for column in ranges] == [[1], [17], [1]]
         return self.batch
 
     def post(self, batch):
@@ -149,7 +153,7 @@ def test_mori_transport_registers_whole_storage_and_reuses_owned_reads(
     session = backend.open(backend.advertisement())
     backend.tensor.copy_(torch.arange(128, dtype=torch.uint8))
     expected = backend.tensor[8:24].clone()
-    batch = session.prepare([(4, 8, 16)])
+    batch = session.prepare(ByteRanges.from_rows([(8, 4, 16)]))
     assert batch.state() is ReadState.PENDING
     assert not backend.engine.posted.is_set()
     session.post(batch)
@@ -199,8 +203,7 @@ def test_generic_executor_keeps_failure_separate_from_quiescence(receive, mode):
     backend = FakeTransport(torch.UntypedStorage(128), "host", mode)
     session = rdma.RdmaReadSession(
         backend,
-        128,
-        member.segments,
+        RangePlan.pair(member, member),
         member,
         credential,
         max_ranges_per_post=1,
@@ -291,8 +294,7 @@ def test_close_retains_published_storage_and_unknown_batches(receive, monkeypatc
     mover = rdma.RdmaReadMover(
         replace(domain, rdma_transport="fake"),
         storage,
-        128,
-        member.segments,
+        member,
         PeerL1Stats(),
     )
     mover.submit(read, lambda: True)
@@ -309,8 +311,7 @@ def test_close_retains_published_storage_and_unknown_batches(receive, monkeypatc
     empty = rdma.RdmaReadMover(
         replace(domain, rdma_transport="fake"),
         storage,
-        128,
-        member.segments,
+        member,
         PeerL1Stats(),
     )
     empty.close()

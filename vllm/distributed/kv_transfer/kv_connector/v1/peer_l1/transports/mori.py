@@ -3,7 +3,6 @@
 """MoRI-IO implementation of registered peer reads."""
 
 import os
-from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 from uuid import uuid4
@@ -11,6 +10,7 @@ from uuid import uuid4
 import msgspec
 import torch
 
+from ..ranges import ByteRanges
 from ..transport import PeerReadTransport, ReadBatch, ReadState, RemoteSession
 
 
@@ -47,10 +47,14 @@ class MoRISession:
     def __init__(self, wrapper: Any, session: Any, memory: Any):
         self.wrapper, self.session, self.memory = wrapper, session, memory
 
-    def prepare(self, ranges: Sequence[tuple[int, int, int]]) -> MoRIBatch:
-        local, remote, sizes = map(list, zip(*ranges))
+    def prepare(self, ranges: ByteRanges) -> MoRIBatch:
         return MoRIBatch(
-            self.wrapper.prepare_owned_read(sizes, local, remote, self.memory)
+            self.wrapper.prepare_owned_read(
+                ranges.sizes.tolist(),
+                ranges.target.tolist(),
+                ranges.source.tolist(),
+                self.memory,
+            )
         )
 
     def post(self, batch: ReadBatch) -> None:
