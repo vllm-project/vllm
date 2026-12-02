@@ -354,31 +354,21 @@ const CARRIED_XARGS: [&str; 3] = ["kv_transfer_params", "ec_transfer_params", "s
 
 /// Reject, as unimplemented, the settings with no `GenerateRequest` field.
 /// They are known from the request alone, so a caller can check them before
-/// it renders the prompt or fetches media.
+/// it renders the prompt or fetches media. A value that lowering treats as
+/// unset, such as a disabled `repetition_detection`, is not a setting.
 pub(super) fn check_generation_settings(sampling_params: &SamplingParams) -> Result<(), Status> {
     let params = sampling_params;
-    let has_logprob_token_ids =
-        params.logprob_token_ids.as_ref().is_some_and(|ids| !ids.is_empty());
     let mut unsupported = [
         (
             "repetition_detection",
-            params.repetition_detection.is_some(),
+            params
+                .repetition_detection
+                .as_ref()
+                .is_some_and(|detection| !detection.is_disabled()),
         ),
         (
             "routed_experts_prompt_start",
-            params.routed_experts_prompt_start.is_some(),
-        ),
-        (
-            "prompt_logprob_token_ids",
-            params.prompt_logprob_token_ids.is_some(),
-        ),
-        (
-            "prompt_logprob_start",
-            params.prompt_logprob_start.is_some(),
-        ),
-        (
-            "logprobs with logprob_token_ids",
-            params.logprobs.is_some() && has_logprob_token_ids,
+            params.routed_experts_prompt_start.is_some_and(|start| start != 0),
         ),
     ]
     .into_iter()
@@ -408,9 +398,7 @@ pub(super) fn check_generation_settings(sampling_params: &SamplingParams) -> Res
 /// `GenerateRequest` with the returned fields lowers to the same sampling
 /// params and decode options. `bad_words_token_ids` holds the bad words
 /// already tokenized. A setting with no `GenerateRequest` field is rejected
-/// as by [`check_generation_settings`]. Lowering has removed
-/// `prompt_logprob_token_ids` by then, so the caller also checks the request
-/// before it prepares it.
+/// as by [`check_generation_settings`].
 pub(super) fn generation_to_proto(
     sampling_params: SamplingParams,
     decode_options: TextDecodeOptions,
@@ -430,6 +418,7 @@ pub(super) fn generation_to_proto(
         thinking_token_budget,
         logprobs,
         prompt_logprobs,
+        // The OpenAI routes never set the prompt logprob selection.
         prompt_logprob_token_ids: _,
         prompt_logprob_start: _,
         min_p,

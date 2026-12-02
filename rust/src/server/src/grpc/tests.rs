@@ -4359,6 +4359,25 @@ async fn render_raw_chat_rejects_settings_without_a_generate_request_field() {
     }
 }
 
+/// A client that serializes every field sends the no-op defaults, which the
+/// chat route accepts.
+#[tokio::test]
+async fn render_raw_chat_accepts_settings_spelled_out_as_their_no_op_default() {
+    let body = serde_json::json!({
+        "model": "render-model",
+        "messages": [{"role": "user", "content": "Weather in Paris?"}],
+        "routed_experts_prompt_start": 0,
+        "repetition_detection": {"max_pattern_size": 0, "min_count": 2}
+    });
+    let request = pb::RenderRequest {
+        api: pb::Api::Chat as i32,
+        body: serde_json::to_vec(&body).unwrap(),
+        ..Default::default()
+    };
+
+    render_raw(&render_service(), request).await.expect("render raw chat");
+}
+
 /// An unsupported setting is known from the body alone, so the request fails
 /// before its media is fetched and preprocessed.
 #[tokio::test]
