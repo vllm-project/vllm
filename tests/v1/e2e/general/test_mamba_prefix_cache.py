@@ -48,6 +48,7 @@ MODEL = "Qwen/Qwen3-Next-80B-A3B-Instruct-FP8"
 # where block boundaries fall. XPU rounds GDN block sizes up to a multiple of 64
 # (XPUPlatform.update_block_size_for_backend), so use one.
 BLOCK_SIZE = 576
+MAX_NUM_BATCHED_TOKENS = 3072
 # The step actions also encode the split at the prompt's last block boundary,
 # which a GDN prefill backend with internal checkpoints skips; see
 # get_internal_checkpoint_step_configs.
@@ -515,18 +516,24 @@ def get_internal_checkpoint_step_configs(
             num_generated_tokens=10,
             num_accepted_tokens=4,
             step_actions=[
-                StepAction(0, B * 5, [0, 0, 0, 0, 1, 1, 1, 1], (-1, -1), (-1, -1)),
                 StepAction(
-                    B * 5,
-                    B * 5,
-                    [0, 0, 0, 0, 1, 0, 0, 0, 1, 1, 1, 1, 1],
-                    (4, 9),
+                    0,
+                    MAX_NUM_BATCHED_TOKENS,
+                    [0, 0, 0, 0, 1, 1, 1, 1, 1],
+                    (-1, -1),
+                    (-1, -1),
+                ),
+                StepAction(
+                    MAX_NUM_BATCHED_TOKENS,
+                    B * 10 - MAX_NUM_BATCHED_TOKENS,
+                    [0, 0, 0, 0, int(async_scheduling), 1, 0, 0, 1, 1, 1, 1, 1],
+                    (5, 9),
                     (-1, -1),
                 ),
                 StepAction(
                     B * 10,
                     4,
-                    [0, 0, 0, 0, 1, 0, 0, 0, 1, 1, 1, 1, 1, 1]
+                    [0, 0, 0, 0, 0, 1, 0, 0, 1, 1, 1, 1, 1, 1]
                     if async_scheduling
                     else [0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1],
                     (9, 10),
@@ -539,12 +546,18 @@ def get_internal_checkpoint_step_configs(
             num_generated_tokens=10,
             num_accepted_tokens=4,
             step_actions=[
-                StepAction(0, B * 5, [0, 0, 0, 0, 1, 1, 1, 1], (-1, -1), (-1, -1)),
                 StepAction(
-                    B * 5,
-                    B * 5 + 10,
-                    [0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 1, 1, 1, 1],
-                    (4, 10),
+                    0,
+                    MAX_NUM_BATCHED_TOKENS,
+                    [0, 0, 0, 0, 1, 1, 1, 1, 1],
+                    (-1, -1),
+                    (-1, -1),
+                ),
+                StepAction(
+                    MAX_NUM_BATCHED_TOKENS,
+                    B * 10 + 10 - MAX_NUM_BATCHED_TOKENS,
+                    [0, 0, 0, 0, int(async_scheduling), 1, 0, 0, 0, 1, 1, 1, 1, 1],
+                    (5, 10),
                     (-1, -1),
                 ),
             ],
@@ -783,7 +796,7 @@ def _run_mamba_prefix_cache_mrv2(
             "method": "qwen3_next_mtp",
             "num_speculative_tokens": num_speculative_tokens,
         },
-        max_num_batched_tokens=3072,
+        max_num_batched_tokens=MAX_NUM_BATCHED_TOKENS,
         max_model_len=BLOCK_SIZE * 12,
         hf_overrides={"num_hidden_layers": NUM_HIDDEN_LAYERS},
         async_scheduling=async_scheduling,
@@ -844,33 +857,42 @@ def _run_mamba_prefix_cache_mrv2(
         assert engine.llm_engine.engine_core.engine_core.scheduler.reset_prefix_cache()
 
         if internal_checkpoints:
-            # The checkpoint a 2B + 10 prefill exports at 2B (column 1) is the
-            # final state of a prefill that stops at 2B (column 1). Distinct
-            # tokens make a shifted conv window visible.
-            tokens = [(i * 7919) % 30000 + 1 for i in range(BLOCK_SIZE * 2 + 10)]
+            # A final and a non-final chunk both export at 5B (column 4).
+            # Compare each with a cold prefill ending at 5B. Distinct tokens
+            # make a shifted conv window visible.
+            boundary = 5 * BLOCK_SIZE
+            tokens = [
+                (i * 7919) % 30000 + 1 for i in range(MAX_NUM_BATCHED_TOKENS + 128)
+            ]
             scheduler = engine.llm_engine.engine_core.engine_core.scheduler
-            states = []
-            for num_tokens, col in ((BLOCK_SIZE * 2, 1), (len(tokens), 1)):
-                captured["snapshot_col"] = col
+            snapshots = []
+            for num_tokens in (len(tokens), boundary + 10, boundary):
+                captured["snapshot_col"] = 4
                 _ = engine.generate(
                     [TokensPrompt(prompt_token_ids=tokens[:num_tokens])],
                     sampling_params=sampling_params,
                 )
-                states.append(captured.pop("snapshot"))
+                snapshots.append(captured.pop("snapshot"))
                 assert scheduler.reset_prefix_cache()
+            non_final, final, reference = snapshots
             hf_config = engine.llm_engine.model_config.hf_text_config
             state_len = hf_config.linear_conv_kernel_dim - 1
-            for (ref_conv, ref_ssm), (conv, ssm) in zip(*states):
-                if not is_conv_state_dim_first():
-                    ref_conv, conv = ref_conv.mT, conv.mT
-                # Under MTP the conv state has num_spec scratch columns after
-                # the window.
-                for new, ref in (
-                    (conv[..., :state_len], ref_conv[..., :state_len]),
-                    (ssm, ref_ssm),
+            for states in (non_final, final):
+                for (ref_conv, ref_ssm), (conv, ssm) in zip(
+                    reference, states, strict=True
                 ):
-                    rel_err = (new.float() - ref.float()).norm() / ref.float().norm()
-                    assert rel_err < 1e-2, rel_err
+                    if not is_conv_state_dim_first():
+                        ref_conv, conv = ref_conv.mT, conv.mT
+                    # Under MTP the conv state has num_spec scratch columns after
+                    # the window.
+                    for new, ref in (
+                        (conv[..., :state_len], ref_conv[..., :state_len]),
+                        (ssm, ref_ssm),
+                    ):
+                        rel_err = (
+                            new.float() - ref.float()
+                        ).norm() / ref.float().norm()
+                        assert rel_err < 1e-2, rel_err
     finally:
         del engine
         torch.accelerator.empty_cache()

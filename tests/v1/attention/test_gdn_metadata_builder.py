@@ -506,7 +506,10 @@ def _create_checkpoint_builder_and_batch(
     table = common.block_table_tensor + 1
     if num_spec:
         table = torch.cat([table, torch.zeros(3, num_spec, dtype=table.dtype)], dim=1)
-    common = common.replace(block_table_tensor=table)
+    common = common.replace(
+        block_table_tensor=table,
+        mamba_ckpt_positions=[0, 96 if prefix_match_unit else 64, 0],
+    )
     kwargs = {}
     if num_spec:
         kwargs = dict(
@@ -681,8 +684,8 @@ def test_update_block_table_regathers_checkpoint(num_spec):
 def test_build_packs_flashinfer_checkpoint_plan(num_spec, is_kda):
     """The builder uploads the plan's cu_starts, rows and slots intact.
 
-    Rows: a decode (spec when `num_spec`), two prefills checkpointing at
-    3x and 4x block_size (7 emitted states, 2 used), and a short prefill.
+    The first prefill resumes after two blocks and exports at the third
+    block boundary. The second exports at the fourth (7 states, 2 used).
     """
     block_size = 32 if is_kda else 64
     vllm_config = create_vllm_config(
@@ -712,22 +715,27 @@ def test_build_packs_flashinfer_checkpoint_plan(num_spec, is_kda):
         builder.plan_flashinfer_checkpoints = True  # FlashInfer may be unavailable
     vllm_config.cache_config.hash_block_size = block_size
     vllm_config.cache_config.cache_hit_alignment_tokens = block_size
-    seq_lens = [40, 100, 130, 25] if is_kda else [80, 200, 260, 50]
-    batch = BatchSpec(seq_lens=seq_lens, query_lens=[1 + num_spec, *seq_lens[1:]])
+    # The padded row has no scheduler position.
+    seq_lens = [40, 164, 130, 25, 0] if is_kda else [80, 328, 260, 50, 0]
+    query_lens = [1 + num_spec, seq_lens[1] - 2 * block_size, *seq_lens[2:]]
+    batch = BatchSpec(seq_lens=seq_lens, query_lens=query_lens)
     common = create_common_attn_metadata(
         batch, block_size, DEVICE, arange_block_indices=True
     )
     table = common.block_table_tensor + 1
     kwargs = {}
     if num_spec:
-        table = torch.cat([table, torch.zeros(4, num_spec, dtype=table.dtype)], dim=1)
+        table = torch.cat([table, torch.zeros(5, num_spec, dtype=table.dtype)], dim=1)
         kwargs = dict(
             num_decode_draft_tokens_cpu=torch.tensor(
-                [num_spec, -1, -1, -1], dtype=torch.int32
+                [num_spec, -1, -1, -1, -1], dtype=torch.int32
             ),
-            num_accepted_tokens=torch.ones(4, dtype=torch.int32),
+            num_accepted_tokens=torch.ones(5, dtype=torch.int32),
         )
-    common = common.replace(block_table_tensor=table)
+    common = common.replace(
+        block_table_tensor=table,
+        mamba_ckpt_positions=[0, 3 * block_size, 4 * block_size, 0],
+    )
 
     plan = builder.build(0, common, **kwargs).flashinfer_checkpoint_plan
 
@@ -735,14 +743,16 @@ def test_build_packs_flashinfer_checkpoint_plan(num_spec, is_kda):
     assert plan.every_n_tokens == block_size
     assert plan.num_checkpoints == 2
     assert plan.cu_starts.dtype == torch.int64
-    expected_cu_starts = [0, 0, 3, 7, 7] if is_kda and not num_spec else [0, 3, 7, 7]
+    expected_cu_starts = (
+        [0, 0, 3, 7, 7, 7] if is_kda and not num_spec else [0, 3, 7, 7, 7]
+    )
     assert plan.cu_starts.tolist() == expected_cu_starts
     # The spec decode row is not a checkpoint row; a plain decode row is.
     assert plan.rows.dtype == (torch.int32 if is_kda else torch.int64)
-    assert plan.rows.tolist() == ([0, 1, 0] if num_spec else [0, 0, 1, 0])
+    assert plan.rows.tolist() == ([0, 1, 0, 0] if num_spec else [0, 0, 1, 0, 0])
     assert plan.slots is not None
     assert plan.slots.dtype == (torch.int32 if is_kda else torch.int64)
-    assert plan.slots.tolist() == [-1, -1, 0, -1, -1, -1, 1]
+    assert plan.slots.tolist() == [0, -1, -1, -1, -1, -1, 1]
 
 
 def test_plan_flashinfer_checkpoints_writes_only_used_states():

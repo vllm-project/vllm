@@ -30,6 +30,8 @@ class MambaBase(AttentionLayerBase):
     use_flashinfer_replayssm: bool = False
     use_replayssm_trackers: bool = False
     state_alignment: int = 1
+    # Minimum number of inputs this layer needs before a checkpoint in the chunk.
+    min_prefill_checkpoint_offset: int = 1
     requires_grid_checkpoint_alignment: bool = False
     _replayssm_ring_start: torch.Tensor
     _replayssm_prev_num_accepted: torch.Tensor
@@ -101,6 +103,7 @@ class MambaBase(AttentionLayerBase):
             num_speculative_blocks=get_mamba_num_speculative_blocks(vllm_config),
             num_prefill_checkpoint_blocks=int(checkpoint_alignment is not None),
             prefill_checkpoint_alignment=checkpoint_alignment,
+            min_prefill_checkpoint_offset=self.min_prefill_checkpoint_offset,
         )
 
     def get_attn_backend(self) -> type[AttentionBackend]:
