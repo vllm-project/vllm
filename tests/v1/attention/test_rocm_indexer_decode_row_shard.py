@@ -52,13 +52,31 @@ def _metadata(num_rows: int, requires_padding: bool = False, rows_per_req: int =
         ({"num_rows": sparse_mod._DECODE_ROW_SHARD_MIN_ROWS - 1}, False),
         ({"requires_padding": True}, False),
         ({"rows_per_req": 2}, False),
+        ({"candidate_blocks": torch.zeros(1)}, False),
+        ({"use_pcp": True}, False),
+        ({"compress_ratio": 2}, False),
+        ({"tp": 1}, False),
+        ({"gfx950": False}, False),
     ],
-    ids=["applies", "few_rows", "padded", "native_mtp_rows"],
+    ids=[
+        "applies",
+        "few_rows",
+        "padded",
+        "native_mtp_rows",
+        "sparse_logits",
+        "pcp",
+        "not_c4a",
+        "tp1",
+        "not_gfx950",
+    ],
 )
 def test_decode_row_shard_applies(monkeypatch, case, expected):
     """Rows must be flat single-query rows: padded decode and native
-    multi-query rows would split a request's rows across ranks."""
+    multi-query rows would split a request's rows across ranks. Only the
+    DeepSeek-V4 C4A layout on gfx950 under TP, without V4.1 candidate blocks
+    or PCP, is sharded."""
     case = {"tp": 2, "num_rows": 128, "compress_ratio": RATIO, **case}
+    monkeypatch.setattr(sparse_mod, "_ON_GFX950", case.get("gfx950", True))
     monkeypatch.setattr(
         sparse_mod, "get_tp_group", lambda: SimpleNamespace(world_size=case["tp"])
     )
@@ -162,9 +180,9 @@ def _run_op(step, topk: int, max_model_len: int, out: torch.Tensor, shard: bool)
     )
 
 
-def _new_buffer(num_rows: int, topk: int) -> torch.Tensor:
+def _new_buffer(num_rows: int, width: int) -> torch.Tensor:
     return torch.full(
-        (num_rows + PAD_ROWS + SPARE_ROWS, topk),
+        (num_rows + PAD_ROWS + SPARE_ROWS, width),
         SENTINEL,
         dtype=torch.int32,
         device="cuda",
@@ -183,7 +201,8 @@ def _assert_same_topk(step, max_model_len, ref, got, num_rows, topk, label):
         max_model_len,
         compress_ratio=RATIO,
     ).cpu()
-    ref, got, ends = ref.cpu(), got.cpu(), lens.cpu().tolist()
+    got, ends = got.cpu(), lens.cpu().tolist()
+    ref = None if ref is None else ref.cpu()
     assert (got[:num_rows] != SENTINEL).all(), f"{label}: unwritten top-k entries"
     assert (got[num_rows : num_rows + PAD_ROWS] == -1).all(), (
         f"{label}: step rows past the decode rows not filled with -1"
@@ -192,7 +211,7 @@ def _assert_same_topk(step, max_model_len, ref, got, num_rows, topk, label):
         f"{label}: wrote rows past the step"
     )
     for r, end in enumerate(ends):
-        g, w = got[r], ref[r]
+        g, w = got[r], None if ref is None else ref[r]
         valid = g[g >= 0].long()
         assert ((g >= -1) & (g < end)).all(), f"{label} row {r}: bad entry"
         assert valid.numel() == min(end, topk), f"{label} row {r}: wrong count"
@@ -201,20 +220,27 @@ def _assert_same_topk(step, max_model_len, ref, got, num_rows, topk, label):
             # Every column is selected, then -1 padding.
             assert sorted(valid.tolist()) == list(range(end)), f"{label} row {r}"
             continue
-        expected = w[w >= 0].long()
+        if w is None:
+            # No replicated reference: the true top-k of the dense logits.
+            expected = torch.topk(dense[r, :end].float(), topk).indices
+        else:
+            expected = w[w >= 0].long()
         if set(valid.tolist()) != set(expected.tolist()):
             assert sorted(dense[r, valid].tolist()) == sorted(
                 dense[r, expected].tolist()
             ), f"{label} row {r}: different top-{topk} logits"
 
 
-def _check(num_rows, topk, max_model_len, use_aiter, graph, seed) -> None:
+def _check(num_rows, topk, max_model_len, use_aiter, graph, seed, width=None) -> None:
+    """`width` > `topk` is a top-k buffer wider than k, where the op fills the
+    whole step with -1 first (as on mixed prefill + decode steps)."""
+    width = width or topk
     from vllm._aiter_ops import rocm_aiter_ops
     from vllm.config import CUDAGraphMode
     from vllm.distributed.parallel_state import graph_capture
 
     rocm_aiter_ops._AITER_ENABLED = use_aiter
-    label = f"rows={num_rows} k={topk} aiter={use_aiter} graph={graph}"
+    label = f"rows={num_rows} k={topk} width={width} aiter={use_aiter} graph={graph}"
     mode = CUDAGraphMode.FULL if graph else CUDAGraphMode.NONE
     step = _make_step(num_rows, topk, max_model_len, seed)
     _use_step(step, mode)
@@ -228,7 +254,7 @@ def _check(num_rows, topk, max_model_len, use_aiter, graph, seed) -> None:
 
     sparse_mod._decode_row_shard_topk = record
     try:
-        got = _new_buffer(num_rows, topk)
+        got = _new_buffer(num_rows, width)
         _run_op(step, topk, max_model_len, got, shard=True)
         if graph:
             graph_obj = torch.cuda.CUDAGraph()
@@ -248,12 +274,23 @@ def _check(num_rows, topk, max_model_len, use_aiter, graph, seed) -> None:
         assert sharded, f"{label}: the step was not row-sharded"
 
         num_sharded = len(sharded)
-        ref = _new_buffer(num_rows, topk)
+        ref = _new_buffer(num_rows, width)
         _run_op(step, topk, max_model_len, ref, shard=False)
         assert len(sharded) == num_sharded, f"{label}: the reference was sharded"
     finally:
         sparse_mod._decode_row_shard_topk = real_topk
 
+    if width > topk:
+        assert (got[: num_rows + PAD_ROWS, topk:] == -1).all(), (
+            f"{label}: columns past k not filled with -1"
+        )
+        assert (got[num_rows + PAD_ROWS :] == SENTINEL).all(), (
+            f"{label}: wrote rows past the step"
+        )
+        # The replicated op writes a k-wide top-k into a strided view of a wider
+        # buffer incorrectly (unreachable today: every model allocates the
+        # buffer k wide), so check against the dense logits instead.
+        ref, got = None, got[:, :topk].contiguous()
     _assert_same_topk(step, max_model_len, ref, got, num_rows, topk, label)
 
 
@@ -293,6 +330,8 @@ def _run(rank: int, world: int, port: int) -> None:
         if use_aiter and not is_aiter_found_and_supported():
             continue
         _check(num_rows, topk, max_model_len, use_aiter, graph, seed=seed)
+    # A top-k buffer wider than k takes the full -1 fill before sharding.
+    _check(130, 512, 16384, False, False, seed=6, width=1024)
 
 
 def _worker(rank: int, world: int, port: int) -> None:
