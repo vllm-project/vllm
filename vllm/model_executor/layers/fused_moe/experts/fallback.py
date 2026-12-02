@@ -96,6 +96,13 @@ class FallbackExperts(mk.FusedMoEExpertsModular, ABC):
         ) and fallback_cls._supports_activation(activation)
 
     @classmethod
+    def _supports_activation_dtype(cls, dtype: torch.dtype) -> bool:
+        experts_cls, fallback_cls = cls.get_clses()
+        return experts_cls._supports_activation_dtype(
+            dtype
+        ) and fallback_cls._supports_activation_dtype(dtype)
+
+    @classmethod
     def _supports_parallel_config(
         cls, moe_parallel_config: FusedMoEParallelConfig
     ) -> bool:
