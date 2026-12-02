@@ -46,7 +46,10 @@ def _split_hi_lo(x, DOT_DTYPE: tl.constexpr):
     return hi, lo
 
 
-@triton.jit
+# Slot indices come from the CUDA-graph buffer, block-table views or gathered
+# rows, so their stride changes between batches; specializing on it would
+# compile new variants while serving.
+@triton.jit(do_not_specialize=["stride_slot_indices"])
 def _gdn_replayssm_verify_kernel(
     mixed_qkv,
     b,
@@ -284,6 +287,24 @@ def _gdn_replayssm_verify_kernel(
         tl.store(p_h0, b_hc.to(p_h0.dtype.element_ty))
 
 
+def gdn_replayssm_verify_block_v(
+    num_requests: int, num_v_heads: int, head_v_dim: int, state_fp32: bool
+) -> int:
+    """Value-tile width of the verify kernel for `num_requests` rows.
+
+    Measured on H200 with Qwen3.5/3.6 heads. Wider tiles win once the grid fills
+    the GPU; fp32 states keep lo tiles and fp32 rings in registers and stay at 64.
+    """
+    head_tiles = num_requests * num_v_heads
+    if head_tiles <= 64:
+        block_v = 32
+    elif head_tiles <= 128 or state_fp32:
+        block_v = 64
+    else:
+        block_v = head_v_dim
+    return min(block_v, head_v_dim)
+
+
 def gdn_replayssm_verify(
     mixed_qkv: torch.Tensor,
     a: torch.Tensor,
@@ -348,19 +369,10 @@ def gdn_replayssm_verify(
     assert d_cache.dtype == k_cache.dtype and g_cache.dtype == torch.float32
     assert ring_start.dim() == 1 and num_committed.dim() == 1
 
-    # Value-tile width measured on H200 with Qwen3.5/3.6 heads. Wider tiles win
-    # once the grid fills the GPU; fp32 states keep lo tiles and fp32 rings in
-    # registers and stay at 64.
     head_tiles = num_requests * HV
     state_fp32 = state.dtype == torch.float32
     ring_fp32 = d_cache.dtype == torch.float32
-    if head_tiles <= 64:
-        block_v = 32
-    elif head_tiles <= 128 or state_fp32:
-        block_v = 64
-    else:
-        block_v = V
-    block_v = min(block_v, V)
+    block_v = gdn_replayssm_verify_block_v(num_requests, HV, V, state_fp32)
 
     _gdn_replayssm_verify_kernel[(head_tiles * (V // block_v),)](
         mixed_qkv,
