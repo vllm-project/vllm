@@ -75,6 +75,7 @@ from .params import (
     merge_kwargs,
     recursively_merge_kwargs,
 )
+from .prefix_token_cache import PrefixTokenCache
 from .types import ChatTemplateConfig, MultiModalRequestPolicy
 
 if TYPE_CHECKING:
@@ -149,6 +150,8 @@ class BaseRenderer(ABC, Generic[_T]):
         self.chat_template_config = ChatTemplateConfig()
         self.mm_request_policy = MultiModalRequestPolicy()
         self.fingerprint_settings: RenderFingerprintSettings | None = None
+        # long multi-turn prompts reuse the previous turn's ids (HfRenderer sets it)
+        self._prefix_token_cache: PrefixTokenCache | None = None
 
         # Background multimodal warmup task (a future returned by
         # _mm_executor) so it overlaps engine-core initialization while
@@ -879,6 +882,23 @@ class BaseRenderer(ABC, Generic[_T]):
         want_offsets = self._wants_offsets(prompt, params)
         explicit = want_offsets and params.return_token_offsets
         kwargs = params.get_encode_kwargs()
+        cache = self._prefix_token_cache
+        if (
+            cache is not None
+            and not want_offsets
+            and kwargs.get("add_special_tokens") is False
+            and cache.applies(text)
+        ):
+            ids = cache.encode(text)
+            max_length = kwargs.get("max_length")
+            if (
+                kwargs.get("truncation")
+                and max_length is not None
+                and len(ids) > max_length
+            ):
+                right = getattr(tokenizer, "truncation_side", "right") == "right"
+                ids = ids[:max_length] if right else ids[-max_length:]
+            return self._build_tokens_prompt(ids, prompt, offset_mapping=None)
         if explicit:
             kwargs["return_offsets_mapping"] = True
         encoding = tokenizer(text, **kwargs)
