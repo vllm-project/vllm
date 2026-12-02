@@ -1445,14 +1445,6 @@ class MuseSparkModel(LlamaModel):
             if token_sharded_stream_supported(vllm_config)
             else 0
         )
-        # TP-sharded experts reduce-scatter the [T, top_k, H]. Padding to a
-        # multiple of TP would require copying, so shard only when they split
-        # evenly.
-        self.token_shard_divisor = (
-            1
-            if vllm_config.parallel_config.enable_expert_parallel
-            else get_tensor_model_parallel_world_size()
-        )
 
         self.fuse_across_layers = get_pp_group().world_size == 1
         self.make_empty_intermediate_tensors = self._make_empty_intermediate_tensors
@@ -1518,7 +1510,6 @@ class MuseSparkModel(LlamaModel):
             mono_out is None
             and self.token_shard_min_tokens
             and num_tokens >= self.token_shard_min_tokens
-            and num_tokens % self.token_shard_divisor == 0
             and not torch.cuda.is_current_stream_capturing()
         ):
             shard = (UlyssesShard if self.ulysses_prefill else TokenShard)(num_tokens)
