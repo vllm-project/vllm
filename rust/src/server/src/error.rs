@@ -208,11 +208,8 @@ pub fn text_request_error(context: &'static str, error: vllm_text::Error) -> Api
 }
 
 /// Like [`text_request_error`], for the chat pipeline, which wraps the text
-/// errors. A media URL that cannot be fetched maps to HTTP 422, as in Python.
+/// errors.
 pub fn chat_request_error(context: &'static str, error: vllm_chat::Error) -> ApiError {
-    if error.is_unfetchable_media() {
-        return ApiError::unprocessable_entity(error.to_report_string(), None);
-    }
     classified_error(context, error.kind(), &error)
 }
 
@@ -224,6 +221,9 @@ fn classified_error(
     match kind {
         vllm_text::ErrorKind::InvalidRequest { param } => {
             invalid_request!(param = param, "{}", error.as_report())
+        }
+        vllm_text::ErrorKind::Unprocessable => {
+            ApiError::unprocessable_entity(error.to_report_string(), None)
         }
         vllm_text::ErrorKind::Unavailable => ApiError::ServiceUnavailable {
             message: error.to_report_string(),
