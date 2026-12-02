@@ -10,6 +10,7 @@ import torch.nn.functional as F
 from vllm import PoolingParams, PoolingRequestOutput, TokensPrompt
 from vllm.exceptions import ChatTemplateResolutionError, VLLMValidationError
 from vllm.logger import init_logger
+from vllm.multimodal.media.connector import merge_media_io_kwargs
 from vllm.renderers import TokenizeParams, merge_kwargs
 from vllm.renderers.chat_utils import (
     ChatTemplateContentFormat,
@@ -121,6 +122,20 @@ class ScoringIOProcessor(PoolingIOProcessor):
     def create_pooling_params(self, request):
         return request.to_pooling_params(self.pooling_task)
 
+    def _validate_text_length(self, num_chars: int, role: str) -> None:
+        # Allow room for a query and document before token truncation.
+        max_chars = (
+            2 * self.model_config.max_model_len * self.tokenizer.max_chars_per_token
+        )
+        if num_chars > max_chars:
+            raise VLLMValidationError(
+                f"Scoring {role} contains {num_chars} characters, exceeding "
+                f"the limit of {max_chars}. "
+                "Please reduce the length of the input prompt.",
+                parameter="input_text",
+                value=num_chars,
+            )
+
     def _validate_token_limit(self, value: int, name: str) -> None:
         if value < 0:
             raise ValueError(f"{name} must be a non-negative integer")
@@ -190,6 +205,24 @@ class ScoringIOProcessor(PoolingIOProcessor):
             is_multimodal_model=self.is_multimodal_model,
             architecture=self.architecture,
         )
+        for inputs, role in (
+            (scoring_data.data_1, "query"),
+            (scoring_data.data_2, "document"),
+        ):
+            for data in inputs:
+                if isinstance(data, str):
+                    num_chars = len(data)
+                else:
+                    num_chars = 0
+                    for part in data:
+                        if isinstance(part, str):
+                            num_chars += len(part)
+                        elif part.get("type") == "text":
+                            text = part.get("text")
+                            if isinstance(text, str):
+                                num_chars += len(text)
+                self._validate_text_length(num_chars, role)
+
         return scoring_data
 
     def valid_inputs_online(self, request: AnyPoolingRequest):
@@ -248,9 +281,15 @@ class BiEncoderIOProcessor(ScoringIOProcessor):
                 scoring_data, max_tokens_per_query, max_tokens_per_doc
             )
 
-        data_1 = score_data_to_prompts(scoring_data.data_1, "query", self.model_config)
+        media_io_kwargs = merge_media_io_kwargs(
+            getattr(self.model_config.multimodal_config, "media_io_kwargs", None),
+            (ctx.prompt_extras or {}).get("media_io_kwargs"),
+        )
+        data_1 = score_data_to_prompts(
+            scoring_data.data_1, "query", self.model_config, media_io_kwargs
+        )
         data_2 = score_data_to_prompts(
-            scoring_data.data_2, "document", self.model_config
+            scoring_data.data_2, "document", self.model_config, media_io_kwargs
         )
         prompts = data_1 + data_2
         ctx.n_queries = len(data_1)
@@ -273,7 +312,6 @@ class BiEncoderIOProcessor(ScoringIOProcessor):
                 prompts=parsed_prompts[i],
                 tok_params=tok_params,
                 prompt_extras=ctx.prompt_extras,
-                skip_mm_cache=False,
                 params=params_seq[i],
                 lora_requests=seq_lora_requests[i],
                 priorities=seq_priority[i],
@@ -311,9 +349,16 @@ class BiEncoderIOProcessor(ScoringIOProcessor):
                 scoring_data, max_tokens_per_query, max_tokens_per_doc
             )
 
-        data_1 = score_data_to_prompts(scoring_data.data_1, "query", self.model_config)
+        prompt_extras = ctx.build_prompt_extras(ctx.pooling_params)
+        media_io_kwargs = merge_media_io_kwargs(
+            getattr(self.model_config.multimodal_config, "media_io_kwargs", None),
+            prompt_extras.get("media_io_kwargs"),
+        )
+        data_1 = score_data_to_prompts(
+            scoring_data.data_1, "query", self.model_config, media_io_kwargs
+        )
         data_2 = score_data_to_prompts(
-            scoring_data.data_2, "document", self.model_config
+            scoring_data.data_2, "document", self.model_config, media_io_kwargs
         )
         prompts = data_1 + data_2
 
@@ -325,6 +370,9 @@ class BiEncoderIOProcessor(ScoringIOProcessor):
                 pooling_params=ctx.pooling_params,
                 lora_request=ctx.lora_request,
                 priorities=ctx.priorities,
+                cache_salt=ctx.cache_salt,
+                media_io_kwargs=ctx.media_io_kwargs,
+                mm_processor_kwargs=ctx.mm_processor_kwargs,
             )
         )
 
@@ -568,6 +616,11 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
         seq_lora_requests = self._lora_request_to_seq(ctx.lora_request, num_requests)
         seq_priority = self._priority_to_seq(ctx.priorities, num_requests)
 
+        base_prompt_extras = dict(ctx.prompt_extras) if ctx.prompt_extras else {}
+        if request.chat_template_kwargs is not None:
+            base_prompt_extras["chat_template_kwargs"] = request.chat_template_kwargs
+        prompt_extras = base_prompt_extras or None
+
         requests = [
             ScoringRenderParams(
                 data_1=data_1[i],
@@ -579,8 +632,7 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
                 chat_template_content_format=self.chat_template_content_format,
                 max_tokens_per_query=max_tokens_per_query,
                 max_tokens_per_doc=max_tokens_per_doc,
-                prompt_extras=ctx.prompt_extras,
-                skip_mm_cache=False,
+                prompt_extras=prompt_extras,
                 params=ctx.pooling_params,
                 lora_requests=seq_lora_requests[i],
                 priorities=seq_priority[i],
@@ -612,7 +664,19 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
         cmpl_tok_params = ctx.build_tok_params(self.renderer.default_cmpl_tok_params)
         chat_tok_params = ctx.build_tok_params(self.renderer.default_chat_tok_params)
 
-        prompt_extras = ctx.pooling_params.extra_kwargs
+        # Priority for `chat_template_kwargs`:
+        # explicit `prompt_extras` > `pooling_params.extra_kwargs` fallback.
+        prompt_extras = dict(ctx.build_prompt_extras(ctx.pooling_params))
+        fallback_chat_template_kwargs = (
+            ctx.pooling_params.extra_kwargs.get("chat_template_kwargs")
+            if ctx.pooling_params.extra_kwargs
+            else None
+        )
+        if (
+            fallback_chat_template_kwargs is not None
+            and prompt_extras.get("chat_template_kwargs") is None
+        ):
+            prompt_extras["chat_template_kwargs"] = fallback_chat_template_kwargs
 
         seq_lora_requests = self._lora_request_to_seq(ctx.lora_request, num_requests)
         seq_priority = self._priority_to_seq(ctx.priorities, num_requests)
@@ -634,7 +698,6 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
                     if isinstance(data_1[i], list)
                     else cmpl_tok_params,
                     prompt_extras=prompt_extras,
-                    skip_mm_cache=False,
                     params=ctx.pooling_params,
                     lora_requests=seq_lora_requests[i],
                     priorities=seq_priority[i],
@@ -669,12 +732,22 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
 
         tok_params = render_params["tok_params"]
         params = render_params["params"]
-        prompt_extras = render_params["prompt_extras"]
+        prompt_extras = render_params["prompt_extras"] or {}
 
         # Leave room for the tokens that post_process_tokens appends after
         # truncation (e.g. the JinaVL score token), so the limits count them.
         if self.num_post_process_tokens:
             tok_params = reserve_tokens(tok_params, self.num_post_process_tokens)
+
+        # Scoring parses media before calling process_for_engine directly,
+        # bypassing the renderer's media-kwargs default merge.
+        default_media_io_kwargs = getattr(
+            self.model_config.multimodal_config, "media_io_kwargs", None
+        )
+        merged_media_io_kwargs = merge_media_io_kwargs(
+            default_media_io_kwargs,
+            prompt_extras.get("media_io_kwargs"),
+        )
 
         _, engine_prompt = self.get_score_prompt(
             data_1=render_params["data_1"],
@@ -684,9 +757,8 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
             chat_template_content_format=render_params["chat_template_content_format"],
             max_tokens_per_query=render_params["max_tokens_per_query"],
             max_tokens_per_doc=render_params["max_tokens_per_doc"],
-            chat_template_kwargs=prompt_extras.get("chat_template_kwargs")
-            if prompt_extras
-            else None,
+            chat_template_kwargs=prompt_extras.get("chat_template_kwargs"),
+            media_io_kwargs=merged_media_io_kwargs,
         )
 
         tok_params.apply_post_tokenization(self.tokenizer, engine_prompt)
@@ -706,15 +778,12 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
                 "compressed_token_type_ids": compressed,
             }
 
-        engine_prompt_extras = (
-            {
-                k: v
-                for k in ("mm_processor_kwargs", "cache_salt")
-                if (v := prompt_extras.get(k)) is not None
-            }
-            if prompt_extras
-            else None
-        )
+        engine_prompt_extras: dict[str, Any] = {}
+        for k in ("mm_processor_kwargs", "cache_salt"):
+            if (v := prompt_extras.get(k)) is not None:
+                engine_prompt_extras[k] = v
+        if merged_media_io_kwargs is not None:
+            engine_prompt_extras["media_io_kwargs"] = merged_media_io_kwargs
 
         if engine_prompt_extras:
             target_prompt = extract_target_prompt(self.model_config, engine_prompt)
@@ -739,10 +808,12 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
         max_tokens_per_doc: int = 0,
         chat_template_kwargs: dict[str, Any] | None = None,
         chat_template_content_format: ChatTemplateContentFormatOption | None = None,
+        media_io_kwargs: dict[str, dict[str, Any]] | None = None,
     ):
         model_config = self.model_config
         tokenizer = self.tokenizer
 
+        chat_template_kwargs = merge_kwargs(self.template_kwargs, chat_template_kwargs)
         if chat_template is None and self.saved_chat_template is not None:
             chat_template = self.saved_chat_template
             chat_template_kwargs = merge_kwargs(
@@ -765,7 +836,7 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
             )
 
         conversation, mm_data, mm_uuids = parse_score_messages(
-            data_1, data_2, model_config, content_format
+            data_1, data_2, model_config, content_format, media_io_kwargs
         )
 
         # Limit text before composing the pair, preserving image blocks.
@@ -790,8 +861,10 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
                 if full_prompt is None:
                     raise ValueError("Get empty score template from model")
 
+                self._validate_text_length(len(full_prompt), "prompt")
                 prompt_inputs = tokenizer(full_prompt, **local_kwargs)
             else:
+                self._validate_text_length(len(prompt_1) + len(prompt_2), "prompt")
                 if self.use_sep_token:
                     # cross_encoder models defaults to using separating token.
                     if max_tokens_per_doc > 0 and isinstance(prompt_2, str):
@@ -857,10 +930,11 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
                     tokenize=False,
                     **_safe_kwargs,
                 )
+                self._validate_text_length(len(full_prompt), "prompt")
                 prompt_inputs = tokenizer(full_prompt, **encode_kwargs)
             except ChatTemplateResolutionError:
                 conversation, mm_data, mm_uuids = parse_score_messages(
-                    data_1, data_2, model_config
+                    data_1, data_2, model_config, media_io_kwargs=media_io_kwargs
                 )
                 prompt_1, prompt_2 = (message["content"] for message in conversation)
                 assert isinstance(prompt_1, str) and isinstance(prompt_2, str)
@@ -989,7 +1063,6 @@ class JinaRankingIOProcessor(LateInteractionIOProcessor, JinaRankingIOProcessorM
         request = ctx.request
         ctx.n_queries = 1
 
-        prompt_extras = ctx.prompt_extras
         scoring_data = self.valid_inputs_online(request)
 
         max_tokens_per_query, max_tokens_per_doc = self._get_token_limits(
@@ -1004,9 +1077,7 @@ class JinaRankingIOProcessor(LateInteractionIOProcessor, JinaRankingIOProcessorM
         queries = self.ensure_str(scoring_data.data_1)
         docs = self.ensure_str(scoring_data.data_2)
 
-        chat_template_kwargs = (
-            prompt_extras.get("chat_template_kwargs") if prompt_extras else None
-        )
+        chat_template_kwargs = request.chat_template_kwargs
         instruction = (
             chat_template_kwargs.get("instruction") if chat_template_kwargs else None
         )
@@ -1048,16 +1119,15 @@ class JinaRankingIOProcessor(LateInteractionIOProcessor, JinaRankingIOProcessorM
             scoring_data = self._truncate_scoring_data(
                 scoring_data, max_tokens_per_query, max_tokens_per_doc
             )
-        prompt_extras = ctx.pooling_params.extra_kwargs
 
-        queries = self.ensure_str(scoring_data.data_1)
-        docs = self.ensure_str(scoring_data.data_2)
-        chat_template_kwargs = (
-            prompt_extras.get("chat_template_kwargs") if prompt_extras else None
-        )
+        extra_kwargs = ctx.pooling_params.extra_kwargs or {}
+        chat_template_kwargs = extra_kwargs.get("chat_template_kwargs")
         instruction = (
             chat_template_kwargs.get("instruction") if chat_template_kwargs else None
         )
+
+        queries = self.ensure_str(scoring_data.data_1)
+        docs = self.ensure_str(scoring_data.data_2)
 
         if len(queries) == 1:
             prompts = [
@@ -1082,6 +1152,9 @@ class JinaRankingIOProcessor(LateInteractionIOProcessor, JinaRankingIOProcessorM
                 pooling_params=ctx.pooling_params,
                 lora_request=ctx.lora_request,
                 priorities=ctx.priorities,
+                cache_salt=ctx.cache_salt,
+                media_io_kwargs=ctx.media_io_kwargs,
+                mm_processor_kwargs=ctx.mm_processor_kwargs,
             ),
         )
 
