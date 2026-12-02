@@ -108,6 +108,7 @@ def test_checkpoint_norm_names_match_sublayer_order(default_vllm_config, monkeyp
         model_config=SimpleNamespace(hf_config=config),
         cache_config=None,
         quant_config=None,
+        lora_config=None,
     )
     model = BeamModel.__new__(BeamModel)
     nn.Module.__init__(model)
