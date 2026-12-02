@@ -142,7 +142,8 @@ def _as_mock(value: object) -> MagicMock:
     return value
 
 
-def test_update_offload_keys_without_scanning_hash_prefix():
+@pytest.mark.parametrize("eager_positions", [False, True])
+def test_update_offload_keys_without_scanning_hash_prefix(eager_positions):
     """Incremental key updates must not iterate over the earlier request hashes."""
 
     class IndexOnlyHashes(list[BlockHash]):
@@ -152,12 +153,19 @@ def test_update_offload_keys_without_scanning_hash_prefix():
     config = MagicMock()
     config.kv_group_configs = [
         SimpleNamespace(
-            group_idx=group_idx, hashes_per_chunk=stride, tokens_per_chunk=16 * stride
+            group_idx=group_idx,
+            hashes_per_chunk=stride,
+            tokens_per_chunk=16 * stride,
+            manager_config=SlidingWindowManager.config(sliding_window=16),
         )
-        for group_idx, stride in enumerate((1, 2, 4))
+        for group_idx, stride in enumerate((1, 1, 2, 4))
     ]
-    request = MagicMock(kv_transfer_params=None, block_hashes=IndexOnlyHashes())
+    config.tokens_per_hash = 16
+    request = MagicMock(
+        kv_transfer_params=None, block_hashes=IndexOnlyHashes(), resumable=False
+    )
     context = ReqContext("test")
+    context.requires_eager_key_positions = eager_positions
     state = RequestOffloadState(config, request, context, RequestOffloadingContext())
 
     for num_hashes in (0, 1, 4, 7, 7, 8):
@@ -165,14 +173,19 @@ def test_update_offload_keys_without_scanning_hash_prefix():
             BlockHash(bytes([i])) for i in range(len(request.block_hashes), num_hashes)
         )
         state.update_offload_keys()
-        for group_idx, stride in enumerate((1, 2, 4)):
+        for group_idx, stride in enumerate((1, 1, 2, 4)):
             expected = [
                 make_offload_key(bytes([i]), group_idx)
                 for i in range(stride - 1, num_hashes, stride)
             ]
-            assert state.group_states[group_idx].offload_keys == expected
             for chunk_idx, key in enumerate(expected, 1):
                 assert context.get_offload_key_position(key) == chunk_idx * stride * 16
+                assert (key in context._offload_key_positions) == (
+                    eager_positions or stride > 1
+                )
+            keys = state.group_states[group_idx].offload_keys
+            assert list(keys) == expected
+            assert list(keys[::-2]) == expected[::-2]
 
 
 def test_streaming_resume_refreshes_recomputed_offload_keys(monkeypatch):
@@ -288,8 +301,7 @@ def test_swa_offload_window_covers_unaligned_hit(
     fa, swa, short = (g.offload_keys for g in state.group_states)
     end = (boundary + 255) // 256
     left_key = swa[end - 2]
-    ready = fa[:4] + swa[end - 1 : end]
-    ready += short[boundary // 32 - 4 : boundary // 32]
+    ready = [*fa[:4], *swa[end - 1 : end], *short[boundary // 32 - 4 : boundary // 32]]
     if left_state in ("present", "loading"):
         ready.append(left_key)
     store = manager.prepare_store(
@@ -4092,6 +4104,30 @@ def test_sliding_window_chunk_with_null_block_is_not_stored(
         decoded_tokens=[EOS_TOKEN_ID],
         expected_stored=((0, 0), (0, 1), (1, 0), (1, 1)),
     )
+
+
+def test_single_block_window_retries_last_store(request_runner):
+    block_size = 4
+    runner = request_runner(
+        block_size=block_size,
+        num_gpu_blocks=16,
+        async_scheduling=False,
+        kv_cache_groups=[
+            make_kv_cache_group(
+                ["conv"],
+                sliding_window_layer(
+                    block_size=block_size,
+                    sliding_window=block_size,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                ),
+            )
+        ],
+    )
+    runner.new_request(token_ids=[0] * (3 * block_size))
+    runner.manager.prepare_store.side_effect = _consume_at_most(chain([2], repeat(1)))
+    runner.run(decoded_tokens=[0, EOS_TOKEN_ID], expected_stored=(0, 1, 2))
 
 
 def test_swa_retry_keeps_internal_null_block_in_store_spec(request_runner):

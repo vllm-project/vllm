@@ -427,6 +427,7 @@ def test_kvcr_tier_refreshes_processed_prefix(
     for position, key in enumerate(keys):
         ctx.set_offload_key_position(key, (position + 1) * 16)
     tier.on_new_request(ctx)
+    assert ctx.requires_eager_key_positions
     tier.on_request_finished(ctx)
 
     assert kvcr.submit_hint_calls == []

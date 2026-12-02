@@ -119,6 +119,12 @@ class ReqContext:
         default_factory=dict, repr=False, init=False
     )
 
+    # Set at admission by tiers that enumerate all request keys in insertion order.
+    requires_eager_key_positions: bool = field(default=False, init=False)
+    _hash_positions_by_group: dict[int, dict[bytes, int]] = field(
+        default_factory=dict, repr=False, init=False
+    )
+
     @property
     def num_computed_tokens(self) -> int | None:
         """Scheduler's computed token count, including in-flight work."""
@@ -145,11 +151,22 @@ class ReqContext:
     def get_state(self, cls: type[_T]) -> _T | None:
         return self._state.get(cls)
 
+    def share_offload_key_positions(
+        self, group_idx: int, hash_positions: dict[bytes, int]
+    ) -> None:
+        """Share a reverse index across groups with one prefix hash per chunk."""
+        self._hash_positions_by_group[group_idx] = hash_positions
+
     def set_offload_key_position(self, key: OffloadKey, end_token: int) -> None:
         self._offload_key_positions[key] = end_token
 
     def get_offload_key_position(self, key: OffloadKey) -> int | None:
-        return self._offload_key_positions.get(key)
+        position = self._offload_key_positions.get(key)
+        if position is None and self._hash_positions_by_group:
+            positions = self._hash_positions_by_group.get(get_offload_group_idx(key))
+            if positions is not None:
+                return positions.get(get_offload_block_hash(key))
+        return position
 
 
 class LookupResult(Enum):

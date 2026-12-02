@@ -974,7 +974,7 @@ class OffloadingConnectorScheduler:
         if request.resumable and self.num_hash_lookahead_tokens:
             # Core may have recomputed block hashes after preemption.
             for group_state in req_status.group_states:
-                group_state.offload_keys.clear()
+                group_state.offload_keys = []
         req_status.update_offload_keys()
         req_status.num_locally_computed_tokens = num_computed_tokens
 
