@@ -335,6 +335,29 @@ def derive_aiter_quant_type(quant_config: FusedMoEQuantConfig) -> AiterQuantType
     return AiterQuantType.NO
 
 
+def aiter_mxfp4_activation_keys(
+    moe_config: FusedMoEConfig,
+) -> tuple[QuantKey | None, ...]:
+    """Activations AITER MXFP4 MoE runs for this layer's layout, where AITER
+    selects the dtype itself (`AITER_MXFP4_BF16`)."""
+    from vllm.platforms.rocm import on_gfx950
+
+    if moe_config.use_mxfp4_w4a4_dsv4:
+        # The separated DSv4 path explicitly overrides AITER's dtype to MXFP4.
+        return (kMxfp4Dynamic,) if on_gfx950() else ()
+    if moe_config.activation == MoEActivation.SITU:
+        # SiTUv2 selects its dtype before the interleaved activation switch:
+        # https://github.com/ROCm/aiter/blob/a0c4b69c146d94e393984bbe553b704e8c89a5e4/aiter/fused_moe.py#L1109-L1121
+        mode = rocm_aiter_ops.get_fused_moe_situv2_activation()
+        if mode == "a16w4":
+            return (None,)
+        key = {"a8w4": kMxfp8Dynamic, "a4w4": kMxfp4Dynamic}.get(mode)
+        return (key,) if key is not None and on_gfx950() else ()
+    # AITER's interleaved BF16/MXFP8 activation switch is gated to gfx950:
+    # https://github.com/ROCm/aiter/blob/a0c4b69c146d94e393984bbe553b704e8c89a5e4/aiter/fused_moe.py#L1128-L1132
+    return (None, kMxfp8Dynamic) if on_gfx950() else (None,)
+
+
 def aiter_mxfp4_q_dtype_a(moe_config: FusedMoEConfig) -> torch.dtype | None:
     """`quant_dtype_a` honouring the layer's activation request on interleaved
     AITER MXFP4 MoE, or None for AITER's choice from the token count.
@@ -357,6 +380,9 @@ def aiter_mxfp4_q_dtype_a(moe_config: FusedMoEConfig) -> torch.dtype | None:
     if requested or envs.VLLM_STRICT_QUANT_SCHEME:
         # The requested activation (BF16 or MXFP8 on interleaved AITER). Strict
         # mode without a request: the checkpoint's, BF16 as these are weight-only.
+        if key not in aiter_mxfp4_activation_keys(moe_config):
+            # The oracle fell back to BF16; strict mode rejects this at selection.
+            key = None
         return torch.bfloat16 if key is None else key.dtype
     # Without a request, keep main's activations: AITER's choice for gpt-oss
     # checkpoint weights, MXFP8 otherwise (e.g. online MXFP4 of BF16 gpt-oss).

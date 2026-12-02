@@ -519,39 +519,16 @@ def _runs_activation(
     config: FusedMoEConfig,
 ) -> bool:
     """Whether `backend` computes with `requested_activation_key` activations for
-    this layer: its fixed key, or AITER_MXFP4_BF16's layer-specific layout."""
+    this layer: its fixed key, or the one AITER_MXFP4_BF16's layout selects."""
     if backend != Mxfp4MoeBackend.AITER_MXFP4_BF16:
         return _backend_activation_key(backend) == requested_activation_key
     if not current_platform.is_rocm():
         return False
-    from vllm.platforms.rocm import on_gfx950
-
-    if config.use_mxfp4_w4a4_dsv4:
-        # The separated DSv4 path explicitly overrides AITER's dtype to MXFP4.
-        return on_gfx950() and requested_activation_key == kMxfp4Dynamic
-    if config.activation == MoEActivation.SITU:
-        from vllm._aiter_ops import rocm_aiter_ops
-
-        # SiTUv2 selects its dtype before the interleaved activation bound:
-        # https://github.com/ROCm/aiter/blob/a0c4b69c146d94e393984bbe553b704e8c89a5e4/aiter/fused_moe.py#L1109-L1121
-        mode = rocm_aiter_ops.get_fused_moe_situv2_activation()
-        activation_keys = {
-            "a16w4": None,
-            "a8w4": kMxfp8Dynamic,
-            "a4w4": kMxfp4Dynamic,
-        }
-        return (
-            mode in activation_keys
-            and requested_activation_key == activation_keys[mode]
-            and (requested_activation_key is None or on_gfx950())
-        )
-
-    # AITER's interleaved BF16/MXFP8 activation switch is gated to gfx950:
-    # https://github.com/ROCm/aiter/blob/a0c4b69c146d94e393984bbe553b704e8c89a5e4/aiter/fused_moe.py#L1128-L1132
-    # The experts pin it through `quant_dtype_a` (`aiter_mxfp4_q_dtype_a`).
-    return requested_activation_key is None or (
-        requested_activation_key == kMxfp8Dynamic and on_gfx950()
+    from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
+        aiter_mxfp4_activation_keys,
     )
+
+    return requested_activation_key in aiter_mxfp4_activation_keys(config)
 
 
 def _user_moe_activation_override() -> QuantKey | None:
