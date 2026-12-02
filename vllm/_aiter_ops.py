@@ -3396,9 +3396,9 @@ class rocm_aiter_ops:
 
         """
         if not stable and values is None and cls.is_gfx942_dsa_decode_top_k_enabled():
-            # AITER's own gfx942 routing sends most long-row decode to its
-            # one-block kernel, which is slower than in-tree there. Remove once
-            # the pinned AITER routes it to the multi-block kernel.
+            # On gfx942, AITER's top_k_per_row_decode below sends most long-row
+            # decode to its one-block kernel, which is slower than in-tree there.
+            # Remove once vLLM pins an AITER with ROCm/aiter#8700.
             from aiter.ops.flydsl.topk.topk_per_row import flydsl_top_k_per_row_decode
 
             flydsl_top_k_per_row_decode(
