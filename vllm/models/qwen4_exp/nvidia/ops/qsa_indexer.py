@@ -103,7 +103,8 @@ def _qsa_mqa_paged_decode_kernel(
             eviction_policy="evict_first",
         )
         scores = tl.dot(keys, query, out_dtype=tl.float32)
-        scores = tl.where(valid_query[None, :], tl.maximum(scores, 0.0), 0.0)
+        # Masked query rows and heads are zero, so their scores are too.
+        scores = tl.maximum(scores, 0.0)
         scores = tl.reshape(
             scores,
             (BLOCK_N, QUERY_LEN_PADDED, NUM_HEADS_PADDED),
