@@ -434,7 +434,7 @@ def new_input_batch(req_ids, scheduled, computed) -> InputBatch:
             [1],
             [9],
             CUDAGraphMode.FULL,
-            {0: []},
+            None,
             {0: []},
         ),
     ],
