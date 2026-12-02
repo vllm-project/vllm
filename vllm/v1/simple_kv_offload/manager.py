@@ -54,6 +54,7 @@ from vllm.v1.simple_kv_offload.metrics import (
     MetricName,
     SimpleCPUOffloadStats,
 )
+from vllm.v1.simple_kv_offload.sizing import num_offload_blocks
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
@@ -287,7 +288,7 @@ class SimpleCPUOffloadScheduler:
         An explicit `num_cpu_blocks` is checked against that capacity."""
         local_capacity = cpu_capacity_bytes // gpu_config.max_stage_bytes_per_block
         if num_cpu_blocks is None:
-            num_cpu_blocks = max(1, local_capacity)
+            num_cpu_blocks = num_offload_blocks(gpu_config, cpu_capacity_bytes)
         elif (
             type(num_cpu_blocks) is not int or not 0 < num_cpu_blocks <= local_capacity
         ):

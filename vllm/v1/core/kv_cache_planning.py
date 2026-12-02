@@ -1308,6 +1308,8 @@ def _combine_kv_cache_configs(
     """The scheduler's configuration of the whole model, combined from the
     workers' configurations. The workers of a pipeline stage hold the same
     layers, and the stages come in PP rank order, as the workers do."""
+    sizes = {(c.num_blocks, c.hisparse_host_num_blocks) for c in kv_cache_configs}
+    assert len(sizes) == 1, sizes
     stages: dict[frozenset[str], KVCacheConfig] = {}
     for config in kv_cache_configs:
         layers = (
