@@ -223,128 +223,32 @@ def test_batch_reads_reuse_registration_without_aliasing_outputs(backend, capaci
     assert not native.registered
 
 
-@pytest.mark.parametrize(
-    ("read_capacity", "disk_budget", "use_uring", "batch_lengths"),
-    [
-        (120, None, None, [3]),
-        (80, 36864, None, [2, 1]),
-        (120, 24576, None, [2, 1]),
-        (120, 24575, None, [1, 1, 1]),
-        (120, 12287, None, []),
-        (120, 24576, True, [2, 1]),
-        (120, 12287, True, []),
-        (120, 120, "default", [3]),
-        (120, 120, False, [3]),
-        (120, 119, False, [2, 1]),
-        (80, 120, False, [2, 1]),
-        (120, 39, False, []),
-    ],
-)
-def test_reads_obey_local_and_owner_staging_limits(
-    read_capacity, disk_budget, use_uring, batch_lengths, monkeypatch
-):
-    """Only DirectIO owners need padding; plain reads can fill the budget."""
-    monkeypatch.setenv(
-        "MOONCAKE_OFFLOAD_USE_URING",
-        "true" if use_uring in (False, "default") else "false",
-    )
+def test_reads_use_full_local_capacity_without_estimating_owner_space():
     native = MemoryStore()
-    mode_config = {} if use_uring == "default" else {"disk_use_uring": use_uring}
-    client = store_client.MooncakeEmbeddingStoreClient(
-        native,
-        read_buffer_bytes=read_capacity,
-        disk_staging_budget_bytes=disk_budget,
-        **mode_config,
-    )
-    tensors = {key: torch.full((2, 2), float(i)) for i, key in enumerate("abc")}
+    client = store_client.MooncakeEmbeddingStoreClient(native, read_buffer_bytes=16384)
+    tensors = {"aligned": torch.ones(1, 1018), "large": torch.ones(1, 1024)}
     try:
         for key, tensor in tensors.items():
             client.put_tensor(key, tensor)
-        calls_mock = MagicMock(wraps=native.batch_get_into)
-        monkeypatch.setattr(native, "batch_get_into", calls_mock)
-        loaded = client.load_tensors(dict.fromkeys(tensors, SPEC), "cpu")
-        assert list(loaded) == (list(tensors) if batch_lengths else [])
-        assert all(torch.equal(loaded[key], tensors[key]) for key in loaded)
-        calls = calls_mock.call_args_list
-        assert [len(call.args[0]) for call in calls] == batch_lengths
-        for call in calls:
-            sizes = call.args[2]
-            assert sum(sizes) <= read_capacity
-            if disk_budget is not None:
-                usage = sum(
-                    size
-                    if use_uring in (False, "default")
-                    else ((size + 4095) // 4096 + 2) * 4096
-                    for size in sizes
-                )
-                assert usage <= disk_budget
-        if not batch_lengths:
-            assert client._read_buffer is None
+        expected = {
+            key: TensorSpec(tuple(tensor.shape), str(tensor.dtype), tensor.nbytes)
+            for key, tensor in tensors.items()
+        }
+        restored = client.load_tensors(expected, "cpu")
+        assert set(restored) == set(tensors)
+        assert all(
+            torch.equal(restored[key], tensor) for key, tensor in tensors.items()
+        )
     finally:
         client.close()
     assert not native.registered
 
 
-def test_disk_budget_includes_header_and_preserves_other_hits():
-    """Skip an oversized object without losing neighboring reusable outputs."""
-    native = MemoryStore()
-    client = store_client.MooncakeEmbeddingStoreClient(
-        native,
-        read_buffer_bytes=16384,
-        disk_staging_budget_bytes=12288,
-        disk_use_uring=True,
-    )
-    # The first object, including its header, is exactly one DirectIO page.
-    tensors = {
-        "aligned": torch.ones(1, 1018),
-        "oversized": torch.ones(1, 1024),
-        "small": torch.ones(2, 2),
-    }
-    backend = store_backend.MooncakeEmbeddingStoreBackend(
-        client, KEY, max_pending_items=32, max_pending_bytes=2 * 1024**3
-    )
-    try:
-        for key, tensor in tensors.items():
-            client.put_tensor(make_embedding_key(KEY, key), tensor)
-        expected = {
-            key: TensorSpec(tuple(tensor.shape), str(tensor.dtype), tensor.nbytes)
-            for key, tensor in tensors.items()
-        }
-        encoder_cache: dict[str, torch.Tensor] = {}
-        loaded = backend.resolve_inputs(expected, encoder_cache, "cpu")
-        assert loaded == {"aligned", "small"}
-        assert set(encoder_cache) == loaded
-        assert all(torch.equal(encoder_cache[key], tensors[key]) for key in loaded)
-    finally:
-        backend.shutdown()
-    assert not native.registered
-
-
-@pytest.mark.parametrize("budget", [0, -1, True, 1.5, "12288"])
-def test_disk_staging_budget_requires_positive_integer(budget):
-    with pytest.raises(ValueError, match="disk_staging_budget_bytes"):
-        store_client.MooncakeEmbeddingStoreClient(
-            MemoryStore(), disk_staging_budget_bytes=budget
-        )
-
-
-@pytest.mark.parametrize(
-    ("offload", "mode", "budget"),
-    [
-        (False, "standalone-store", None),
-        (False, "standalone-store", 12288),
-        (True, "standalone-store", 12288),
-        (True, "standalone-store", None),
-        (True, "standalone-store", 256 * 1024**2),
-        (False, "embedded", None),
-        (True, "embedded", 12288),
-        (True, "embedded", None),
-    ],
-)
-@pytest.mark.parametrize("use_uring", [None, False, True])
+@pytest.mark.parametrize("offload", [False, True])
+@pytest.mark.parametrize("mode", ["embedded", "standalone-store"])
 @pytest.mark.parametrize("preferred_segment", [None, "owner:50053"])
 def test_store_factory_connects_configured_ssd_and_preserves_ram(
-    tmp_path, monkeypatch, offload, mode, budget, use_uring, preferred_segment
+    tmp_path, monkeypatch, offload, mode, preferred_segment
 ):
     """Production creation must reach the native Store for SSD configurations."""
     native = MemoryStore()
@@ -375,9 +279,7 @@ def test_store_factory_connects_configured_ssd_and_preserves_ram(
         monkeypatch.delenv("MOONCAKE_PREFERRED_SEGMENT", raising=False)
     else:
         monkeypatch.setenv("MOONCAKE_PREFERRED_SEGMENT", preferred_segment)
-    client = store_client.create_mooncake_embedding_store_client(
-        disk_staging_budget_bytes=budget, disk_use_uring=use_uring
-    )
+    client = store_client.create_mooncake_embedding_store_client()
     try:
         assert setup.call_args.args[2] == (0 if mode == "standalone-store" else 1048576)
         assert setup.call_args.kwargs == (
@@ -388,11 +290,6 @@ def test_store_factory_connects_configured_ssd_and_preserves_ram(
         restored = client.load_tensors({"key": SPEC}, "cpu")
         assert torch.equal(restored["key"], tensor)
         assert replication.preferred_segment == (preferred_segment or "")
-        expected_budget = (
-            (128 * 1024**2 if budget is None else budget) if offload else None
-        )
-        assert client._disk_staging_budget_bytes == expected_budget
-        assert client._disk_use_uring is (use_uring if offload else None)
     finally:
         client.close()
 
@@ -425,50 +322,11 @@ def test_embedded_setup_keeps_tenant_and_shared_transfer_engine(offload):
     assert native.setup.call_args.args[5] == ""
 
 
-@pytest.mark.parametrize("budget", [None, 67108864, 0, -1, True])
-def test_ec_config_parses_disk_staging_allowance(budget):
-    config = create_ec_vllm_config(ec_role="ec_producer")
-    config.ec_transfer_config.ec_connector_extra_config[
-        "store_disk_staging_budget_bytes"
-    ] = budget
-    if budget is not None and (isinstance(budget, bool) or budget <= 0):
-        with pytest.raises(ValueError, match="store_disk_staging_budget_bytes"):
-            MooncakeECConfig.from_vllm_config(config)
-    else:
-        parsed = MooncakeECConfig.from_vllm_config(config)
-        assert parsed.store_disk_staging_budget_bytes == budget
-
-
-@pytest.mark.parametrize(
-    "use_uring", ["default", None, False, True, "false", "true", 0, 1]
-)
-def test_disk_io_mode_requires_boolean_or_none(use_uring):
-    config = create_ec_vllm_config(ec_role="ec_producer")
-    if use_uring == "default":
-        assert MooncakeECConfig.from_vllm_config(config).store_disk_use_uring is False
-        return
-    config.ec_transfer_config.ec_connector_extra_config["store_disk_use_uring"] = (
-        use_uring
-    )
-    if use_uring is not None and not isinstance(use_uring, bool):
-        with pytest.raises(ValueError, match="store_disk_use_uring"):
-            MooncakeECConfig.from_vllm_config(config)
-        with pytest.raises(ValueError, match="disk_use_uring"):
-            store_client.MooncakeEmbeddingStoreClient(
-                MemoryStore(), disk_use_uring=use_uring
-            )
-    else:
-        parsed = MooncakeECConfig.from_vllm_config(config)
-        assert parsed.store_disk_use_uring is use_uring
-
-
 @pytest.mark.parametrize("error", [-900, -901, -1102])
 def test_ssd_get_uncertain_failure_retains_receive_buffer(error, monkeypatch):
     native = MemoryStore()
     monkeypatch.setattr(native, "batch_get_into", MagicMock(return_value=[error]))
-    client = store_client.MooncakeEmbeddingStoreClient(
-        native, disk_staging_budget_bytes=12288
-    )
+    client = store_client.MooncakeEmbeddingStoreClient(native)
     with pytest.raises(store_client.EmbeddingStoreError, match="unconfirmed"):
         client.load_tensors({"key": SPEC}, "cpu")
     assert client._poisoned
@@ -1443,14 +1301,12 @@ def test_reserved_encoder_output_is_hidden_until_completed(enable_events, outcom
 class _ReadAdmission:
     """Use real requests and the real cache manager in receive-range tests."""
 
-    def __init__(self, buffer_bytes=80, disk_budget=None, use_uring=False):
+    def __init__(self, buffer_bytes=80):
         from vllm.v1.core.encoder_cache_manager import EncoderCacheManager
 
         self.manager = EncoderCacheManager(32, enable_events=True)
         self.allocator = store_loading.EncoderCacheAllocator(self.manager, 32)
-        self.loader = store_loading.StoreLoadScheduler(
-            buffer_bytes, 32, disk_budget, use_uring
-        )
+        self.loader = store_loading.StoreLoadScheduler(buffer_bytes, 32)
         self.requests = {}
 
     def ensure(self, request_id, expected):
@@ -1473,8 +1329,8 @@ class _ReadAdmission:
         self.loader.reset()
 
 
-def _read_admission(buffer_bytes=80, disk_budget=None, use_uring=False):
-    return _ReadAdmission(buffer_bytes, disk_budget, use_uring)
+def _read_admission(buffer_bytes=80):
+    return _ReadAdmission(buffer_bytes)
 
 
 def test_background_read_ranges_stay_reserved_until_gpu_copy_finishes():
@@ -1523,34 +1379,10 @@ def test_background_read_is_shared_and_last_cancel_waits_for_gpu_copy():
     )
 
 
-@pytest.mark.parametrize("use_uring", [False, True, None])
-def test_background_disk_budget_stays_bounded_until_load_completion(use_uring):
-    size = store_client._estimate_disk_staging_bytes(40, use_uring=use_uring)
-    admission = _read_admission(disk_budget=size, use_uring=use_uring)
-    assert not admission.ensure("first", {"a": SPEC, "b": SPEC})
-    starts, _ = admission.loader.metadata()
-    assert [spec.identifier for spec in starts.values()] == ["a"]
-    admission.loader.complete(dict.fromkeys(starts, True), set())
-    assert not admission.loader.metadata()[0]
-    assert admission.manager.num_free_slots == 28
-    admission.loader.complete({}, set(starts))
-    following, _ = admission.loader.metadata()
-    assert [spec.identifier for spec in following.values()] == ["b"]
-    assert next(iter(following.values())).offset == 0
-    admission.loader.complete({}, set(following))
-    assert admission.manager.num_freeable_slots == 32
-
-
-@pytest.mark.parametrize("limit", ["cpu", "disk"])
 @pytest.mark.parametrize("cancel_head", [False, True])
-def test_store_dispatch_does_not_let_small_reads_bypass_blocked_head(
-    limit, cancel_head
-):
+def test_store_dispatch_does_not_let_small_reads_bypass_blocked_head(cancel_head):
     """Let active I/O drain so a queued large image can acquire enough space."""
-    admission = _read_admission(
-        buffer_bytes=80 if limit == "cpu" else 160,
-        disk_budget=80 if limit == "disk" else None,
-    )
+    admission = _read_admission(buffer_bytes=80)
     assert not admission.ensure("A", dict.fromkeys(("A1", "A2"), SPEC))
     active, _ = admission.loader.metadata()
     assert [spec.identifier for spec in active.values()] == ["A1", "A2"]
@@ -1747,15 +1579,60 @@ def test_background_get_miss_does_not_allow_copying_uninitialized_data():
     assert not native.registered
 
 
+def test_owner_buffer_exhaustion_rolls_back_and_allows_encoding():
+    """An owner rejection must free the reservation and leave the slab reusable."""
+
+    class ExhaustedStore(MemoryStore):
+        def batch_get_into(self, keys, pointers, sizes):
+            if make_embedding_key(KEY, "a") in keys:
+                return [-10] * len(keys)  # BUFFER_OVERFLOW, before transfer.
+            return super().batch_get_into(keys, pointers, sizes)
+
+    native = ExhaustedStore()
+    client = store_client.MooncakeEmbeddingStoreClient(native, read_buffer_bytes=40)
+    worker = store_loading.StoreLoadWorker(client, KEY)
+    admission = _read_admission(buffer_bytes=40)
+    cache: dict[str, torch.Tensor] = {}
+    try:
+        assert not admission.ensure("first", {"a": SPEC})
+        starts, _ = admission.loader.metadata()
+        token, spec = next(iter(starts.items()))
+        worker.submit(token, spec, "cpu", lookup_hint=True)
+        results, copied = _wait_store_reads(worker, {token})
+        assert results == {token: False} and not copied
+        assert not admission.loader.complete(results, copied)
+        assert not cache and not admission.manager.take_events()
+        assert admission.manager.num_free_slots == 32
+        request = admission.requests["first"]
+        assert admission.manager.get_cached_num_encoder_embeds(request, 0) is None
+        # This request proceeds through normal encoding instead of retrying GET.
+        assert admission.ensure("first", {"a": SPEC})
+        admission.manager.allocate(request, 0)
+        assert admission.manager.get_cached_num_encoder_embeds(request, 0) == 2
+        assert not admission.ensure("next", {"b": SPEC})
+        following, releases = admission.loader.metadata()
+        worker.release(releases)
+        next_token, next_spec = next(iter(following.items()))
+        assert next_spec.offset == spec.offset
+        client.put_tensor(make_embedding_key(KEY, "b"), torch.ones(2, 2))
+        # Exercise the next native GET against the same registered receive range.
+        worker.submit(next_token, next_spec, "cpu", lookup_hint=True)
+        assert _wait_store_reads(worker, {next_token}) == ({next_token: True}, set())
+        worker.progress(cache, "cpu", lambda tensor, identifier: None)
+        assert torch.equal(cache["b"], torch.ones(2, 2))
+    finally:
+        worker.shutdown()
+        client.close()
+    assert not native.registered
+
+
 def test_background_uncertain_ssd_read_retains_registration():
     class TimeoutStore(MemoryStore):
         def batch_get_into(self, keys, pointers, sizes):
             return [-901] * len(keys)
 
     native = TimeoutStore()
-    client = store_client.MooncakeEmbeddingStoreClient(
-        native, read_buffer_bytes=40, disk_staging_budget_bytes=128
-    )
+    client = store_client.MooncakeEmbeddingStoreClient(native, read_buffer_bytes=40)
     worker = store_loading.StoreLoadWorker(client, KEY)
     worker.submit(
         "timeout", store_loading.StoreLoadSpec("a", SPEC, 0), "cpu", lookup_hint=True

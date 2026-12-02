@@ -38,6 +38,7 @@ _UNSAFE_CLIENTS: list[Any] = []
 # Values from Mooncake v0.3.12 / v0.3.12.post1 types.h (ErrorCode).
 # Python exposes integer returns, not this enum.
 class _MooncakeErrorCode(IntEnum):
+    BUFFER_OVERFLOW = -10
     NO_AVAILABLE_HANDLE = -200
     INVALID_PARAMS = -600
     INVALID_REPLICA = -702
@@ -65,7 +66,16 @@ _SAFE_IO_REJECTIONS = frozenset(
 )
 # Batch GET validates capacity/replicas before I/O and checks leases afterwards.
 # PUT rejects tenant quotas before allocating replicas or submitting transfers.
-_SAFE_GET_REJECTIONS = _SAFE_IO_REJECTIONS | {
+# An SSD owner RPC can time out after native work was submitted. Treat RPC
+# failures conservatively for all reads, independently of local offload setup.
+_SAFE_GET_REJECTIONS = (
+    _SAFE_IO_REJECTIONS
+    - {
+        _MooncakeErrorCode.RPC_FAIL,
+        _MooncakeErrorCode.RPC_TIMEOUT,
+    }
+) | {
+    _MooncakeErrorCode.BUFFER_OVERFLOW,
     _MooncakeErrorCode.INVALID_PARAMS,
     _MooncakeErrorCode.INVALID_REPLICA,
     _MooncakeErrorCode.LEASE_EXPIRED,
@@ -76,21 +86,6 @@ _SAFE_PUT_REJECTIONS = _SAFE_IO_REJECTIONS | {_MooncakeErrorCode.TENANT_QUOTA_EX
 _MOONCAKE_TENSOR_OBJECT_MAGIC = 0x4D4F4F4E
 # Magic, dtype, token count, hidden dimension. Format versioning is in the key.
 _MOONCAKE_TENSOR_HEADER = struct.Struct("<IIQQ")
-# DirectIO reads require pointer alignment and read padding.
-_DIRECT_IO_ALIGNMENT = 4096
-
-
-def _estimate_disk_staging_bytes(
-    object_bytes: int, *, use_uring: bool | None = False
-) -> int:
-    if use_uring is False:
-        return max(object_bytes, 1)
-    aligned_bytes = (
-        (object_bytes + _DIRECT_IO_ALIGNMENT - 1)
-        // _DIRECT_IO_ALIGNMENT
-        * _DIRECT_IO_ALIGNMENT
-    )
-    return aligned_bytes + 2 * _DIRECT_IO_ALIGNMENT
 
 
 _MOONCAKE_DTYPE_TO_TORCH_DTYPE = {
@@ -106,8 +101,6 @@ _TORCH_DTYPE_TO_MOONCAKE_DTYPE = {
 def create_mooncake_embedding_store_client(
     read_buffer_bytes: int = 128 * 1024**2,
     *,
-    disk_staging_budget_bytes: int | None = None,
-    disk_use_uring: bool | None = False,
     preferred_segment: str | None = None,
 ) -> MooncakeEmbeddingStoreClient:
     try:
@@ -124,8 +117,6 @@ def create_mooncake_embedding_store_client(
     from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import rdma_utils
 
     config = MooncakeStoreConfig.load_from_config()
-    if config.enable_offload and disk_staging_budget_bytes is None:
-        disk_staging_budget_bytes = 128 * 1024**2
     segment = rdma_utils.get_configured_preferred_segment(
         {"preferred_segment": preferred_segment}
     )
@@ -137,10 +128,6 @@ def create_mooncake_embedding_store_client(
         store=MooncakeDistributedStore(),
         replicate_config=replicate_config,
         read_buffer_bytes=read_buffer_bytes,
-        disk_staging_budget_bytes=(
-            disk_staging_budget_bytes if config.enable_offload else None
-        ),
-        disk_use_uring=disk_use_uring if config.enable_offload else None,
     )
     store = client.store
     local_ip = get_ip()
@@ -149,13 +136,12 @@ def create_mooncake_embedding_store_client(
 
     logger.info(
         "Initialized embedding Mooncake store mode=%s global_segment_size=%d "
-        "local_buffer_size=%d enable_offload=%s disk_staging_budget_bytes=%s "
+        "local_buffer_size=%d enable_offload=%s "
         "preferred_segment=%s",
         config.mode,
         config.global_segment_size,
         config.local_buffer_size,
         config.enable_offload,
-        client._disk_staging_budget_bytes,
         segment,
     )
     return client
@@ -178,20 +164,13 @@ class EmbeddingStoreCopy:
     stream: torch.Stream | None = None
 
 
-def _batch_get_completed_safely(
-    results: Any, capacities: list[int], *, allow_rpc_rejections: bool = True
-) -> bool:
+def _batch_get_completed_safely(results: Any, capacities: list[int]) -> bool:
     return (
         isinstance(results, list)
         and len(results) == len(capacities)
         and all(
             type(result) is int
             and (0 <= result <= capacity or result in _SAFE_GET_REJECTIONS)
-            and (
-                allow_rpc_rejections
-                or result
-                not in (_MooncakeErrorCode.RPC_FAIL, _MooncakeErrorCode.RPC_TIMEOUT)
-            )
             for result, capacity in zip(results, capacities, strict=True)
         )
     )
@@ -206,27 +185,13 @@ class MooncakeEmbeddingStoreClient:
         replicate_config: Any | None = None,
         *,
         read_buffer_bytes: int = 128 * 1024**2,
-        disk_staging_budget_bytes: int | None = None,
-        disk_use_uring: bool | None = False,
     ):
-        if disk_use_uring is not None and not isinstance(disk_use_uring, bool):
-            raise ValueError("disk_use_uring must be a boolean or None")
-        if disk_staging_budget_bytes is not None and (
-            isinstance(disk_staging_budget_bytes, bool)
-            or not isinstance(disk_staging_budget_bytes, int)
-            or disk_staging_budget_bytes <= 0
-        ):
-            raise ValueError("disk_staging_budget_bytes must be a positive integer")
         self._lifetime_lock = threading.Lock()
         self._unsafe_owners: list[Any] = []
         self._poisoned = False
         self.store = store
         self.replicate_config = replicate_config
         self._read_buffer_bytes = read_buffer_bytes
-        # A per-call allowance, not a reservation of shared owner capacity.
-        self._disk_staging_budget_bytes = disk_staging_budget_bytes
-        # Keep this in sync with MOONCAKE_OFFLOAD_USE_URING on the SSD owners.
-        self._disk_use_uring = disk_use_uring
         self._read_buffer: torch.Tensor | None = None
         self._put_header: ctypes.Array[ctypes.c_char] | None = None
 
@@ -336,8 +301,6 @@ class MooncakeEmbeddingStoreClient:
         loaded: dict[str, torch.Tensor] = {}
         chunk: dict[str, TensorSpec] = {}
         chunk_bytes = 0
-        chunk_disk_bytes = 0
-        disk_budget = self._disk_staging_budget_bytes
         for key, spec in expected.items():
             size = _MOONCAKE_TENSOR_HEADER.size + spec.nbytes
             if size > self._read_buffer_bytes:
@@ -348,33 +311,12 @@ class MooncakeEmbeddingStoreClient:
                     self._read_buffer_bytes,
                 )
                 continue
-            disk_bytes = (
-                _estimate_disk_staging_bytes(size, use_uring=self._disk_use_uring)
-                if disk_budget is not None
-                else 0
-            )
-            if disk_budget is not None and disk_bytes > disk_budget:
-                logger.warning(
-                    "Skipping Store GET for %s: disk staging bytes=%d exceed budget=%d",
-                    key,
-                    disk_bytes,
-                    disk_budget,
-                )
-                continue
-            if chunk and (
-                chunk_bytes + size > self._read_buffer_bytes
-                or (
-                    disk_budget is not None
-                    and chunk_disk_bytes + disk_bytes > disk_budget
-                )
-            ):
+            if chunk and chunk_bytes + size > self._read_buffer_bytes:
                 loaded.update(self._load_chunk(chunk, device))
                 chunk = {}
                 chunk_bytes = 0
-                chunk_disk_bytes = 0
             chunk[key] = spec
             chunk_bytes += size
-            chunk_disk_bytes += disk_bytes
         if chunk:
             loaded.update(self._load_chunk(chunk, device))
         return loaded
@@ -493,12 +435,7 @@ class MooncakeEmbeddingStoreClient:
             results = self.store.batch_get_into(
                 list(expected), [base + offset for offset in offsets], sizes
             )
-            if not _batch_get_completed_safely(
-                results,
-                sizes,
-                # SSD reads can fail in an owner RPC after native submission.
-                allow_rpc_rejections=self._disk_staging_budget_bytes is None,
-            ):
+            if not _batch_get_completed_safely(results, sizes):
                 raise EmbeddingStoreError("Unsafe batch GET results")
         except BaseException as error:
             self._poison([buffer])

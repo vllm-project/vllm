@@ -95,19 +95,9 @@ class ECMooncakeScheduler:
             lambda request, index: None
         )
         if config.cross_encoder_cache and config.is_producer:
-            from vllm.distributed.mooncake_store import MooncakeStoreConfig
-
-            store_config = MooncakeStoreConfig.load_from_config()
-            disk_budget = (
-                (config.store_disk_staging_budget_bytes or 128 * 1024**2)
-                if store_config.enable_offload
-                else None
-            )
             self._store_loading = StoreLoadScheduler(
                 config.store_read_buffer_bytes,
                 config.store_max_pending_items,
-                disk_budget,
-                config.store_disk_use_uring,
             )
         self._lookup_prefetch = config.store_lookup_prefetch and config.is_producer
         self._lookup_sequence = 0

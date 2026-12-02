@@ -27,7 +27,6 @@ from .store_client import (
     EmbeddingStoreCopy,
     EmbeddingStoreOperationError,
     MooncakeEmbeddingStoreClient,
-    _estimate_disk_staging_bytes,
 )
 
 if TYPE_CHECKING:
@@ -201,7 +200,6 @@ class StoreLoadSpec:
 class _Read:
     token: str
     spec: StoreLoadSpec
-    disk_bytes: int
     waiters: set[str] = field(default_factory=set)
     release: Callable[[bool], None] | None = None
 
@@ -307,11 +305,8 @@ class StoreLoadScheduler:
         self,
         buffer_bytes: int,
         max_items: int,
-        disk_budget: int | None,
-        disk_use_uring: bool | None,
     ) -> None:
         self._buffer_bytes, self._max_items = buffer_bytes, max_items
-        self._disk_budget, self._disk_use_uring = disk_budget, disk_use_uring
         self._sequence = 0
         self._entries: dict[str, _Read] = {}
         self._tried: dict[str, set[str]] = {}
@@ -344,21 +339,12 @@ class StoreLoadScheduler:
                 continue
             tried.add(identifier)
             size = _MOONCAKE_TENSOR_HEADER.size + output.nbytes
-            disk_bytes = (
-                _estimate_disk_staging_bytes(size, use_uring=self._disk_use_uring)
-                if self._disk_budget is not None
-                else 0
-            )
-            if (
-                len(self._entries) >= self._max_items
-                or size > self._buffer_bytes
-                or (self._disk_budget is not None and disk_bytes > self._disk_budget)
-            ):
+            if len(self._entries) >= self._max_items or size > self._buffer_bytes:
                 continue
             token = str(self._sequence)
             self._sequence += 1
             spec = StoreLoadSpec(identifier, output, -1, request_id)
-            self._entries[identifier] = _Read(token, spec, disk_bytes, {request_id})
+            self._entries[identifier] = _Read(token, spec, {request_id})
             new[identifier] = self._entries[identifier]
         # Admit the GPU group atomically; CPU ranges are assigned per batch.
         if new:
@@ -407,15 +393,9 @@ class StoreLoadScheduler:
             (entry for entry in self._entries.values() if entry.spec.offset >= 0),
             key=lambda entry: entry.spec.offset,
         )
-        disk_bytes = sum(entry.disk_bytes for entry in active)
         for entry in self._entries.values():
             if entry.spec.offset >= 0:
                 continue
-            if (
-                self._disk_budget is not None
-                and disk_bytes + entry.disk_bytes > self._disk_budget
-            ):
-                break
             size = _MOONCAKE_TENSOR_HEADER.size + entry.spec.output.nbytes
             offset = 0
             for other in active:
@@ -432,7 +412,6 @@ class StoreLoadScheduler:
             self._starts[entry.token] = entry.spec
             active.append(entry)
             active.sort(key=lambda item: item.spec.offset)
-            disk_bytes += entry.disk_bytes
 
     def metadata(self) -> tuple[dict[str, StoreLoadSpec], set[str]]:
         self._dispatch()
