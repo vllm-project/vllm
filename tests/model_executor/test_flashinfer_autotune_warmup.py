@@ -850,9 +850,10 @@ def test_autotune_cache_key_separates_moe_routed_tuning_under_dp(monkeypatch):
 def test_autotune_cache_key_normalizes_non_shape_eplb_fields():
     """EPLB runtime/logging knobs (window_size, step_interval, log_balancedness,
     communicator, etc.) do not change FlashInfer kernel shapes and must not
-    invalidate the autotune cache. Only num_redundant_experts and
-    draft_num_redundant_experts (when > 0) may affect local physical expert
-    counts."""
+    invalidate the autotune cache. `enable_eplb` stays in the key because it can
+    affect MoE kernel selection (monolithic vs modular TRT-LLM experts), and
+    `num_redundant_experts` / `draft_num_redundant_experts` stay in the key
+    because they change local physical expert counts."""
     from vllm.config.parallel import EPLBConfig, ParallelConfig
     from vllm.model_executor.warmup.flashinfer_autotune_cache import (
         _normalize_parallel_config_for_hash,
@@ -866,7 +867,7 @@ def test_autotune_cache_key_normalizes_non_shape_eplb_fields():
         enable_expert_parallel=True,
         enable_eplb=False,
     )
-    eplb_zero = ParallelConfig(
+    eplb_zero_a = ParallelConfig(
         data_parallel_size=2,
         enable_expert_parallel=True,
         enable_eplb=True,
@@ -878,9 +879,23 @@ def test_autotune_cache_key_normalizes_non_shape_eplb_fields():
             log_balancedness_interval=1,
         ),
     )
-    # Negative control: the raw compile factors still distinguish them.
-    assert hash_config(eplb_zero) != hash_config(static)
-    assert key(eplb_zero) == key(static)
+    eplb_zero_b = ParallelConfig(
+        data_parallel_size=2,
+        enable_expert_parallel=True,
+        enable_eplb=True,
+        eplb_config=EPLBConfig(
+            num_redundant_experts=0,
+            window_size=500,
+            step_interval=1024,
+            log_balancedness=False,
+            communicator="torch_gloo",
+        ),
+    )
+    # Toggling enable_eplb keeps a separate key (can change MoE experts class),
+    # while non-shape EPLB knobs normalize to the same key.
+    assert key(eplb_zero_a) != key(static)
+    assert hash_config(eplb_zero_a) != hash_config(eplb_zero_b)
+    assert key(eplb_zero_a) == key(eplb_zero_b)
     assert _normalize_parallel_config_for_hash(static) is static
 
     eplb_a = ParallelConfig(
