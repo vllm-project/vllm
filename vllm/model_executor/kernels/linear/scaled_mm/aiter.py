@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
+import importlib.util
 from collections.abc import Sequence
 
 import torch
@@ -131,6 +132,22 @@ class AiterInt8ScaledMMLinearKernel(CutlassInt8ScaledMMLinearKernel):
         return rocm_aiter_ops.w8a8_gemm(x_q, w_q.t(), x_s, w_s, bias, out_dtype)
 
 
+def _gfx1201_gemm_available() -> bool:
+    try:
+        return importlib.util.find_spec("aiter.ops.gfx1201_gemm_a8w8") is not None
+    except ModuleNotFoundError:
+        return False
+
+
+def _on_gfx1201() -> bool:
+    # vllm.platforms.rocm resolves the GPU arch at import, so import it only on ROCm.
+    if not current_platform.is_rocm():
+        return False
+    from vllm.platforms.rocm import on_gfx1201
+
+    return on_gfx1201()
+
+
 class AiterPreshuffledPerTokenFp8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
     @classmethod
     def is_supported(
@@ -138,6 +155,11 @@ class AiterPreshuffledPerTokenFp8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
     ) -> tuple[bool, str | None]:
         if not current_platform.is_rocm():
             return False, "requires ROCm."
+        if _on_gfx1201() and rocm_aiter_ops.is_rdna_linear_enabled():
+            # aiter routes gemm_a8w8_bpreshuffle to its gfx1201 HIP kernel.
+            if not _gfx1201_gemm_available():
+                return False, "requires an aiter with the gfx1201 FP8 GEMM."
+            return True, None
         if not rocm_aiter_ops.is_linear_fp8_enabled():
             return (
                 False,
@@ -188,6 +210,18 @@ class AiterPreshuffledPerTokenFp8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
                 ),
             )
 
+        if _on_gfx1201():
+            # The gfx1201 kernel has no tuned-config lookup, only shape limits.
+            if N % 256 or K % 128:
+                return (
+                    False,
+                    (
+                        f"gfx1201 kernel requires N % 256 == 0 and K % 128 == 0, "
+                        f"received N={N} and K={K}."
+                    ),
+                )
+            return True, None
+
         # Aiter's shuffled per-token Gemm performs better than torch only when its
         # tuned.
         if not rocm_aiter_ops.is_shuffled_per_token_w8a8_gemm_tuned(N, K, fp8_dtype):
@@ -205,13 +239,17 @@ class AiterPreshuffledPerTokenFp8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
         w_name, w_s_name, *_ = self.layer_param_names
         w, w_s, *_ = self._get_layer_params(layer)
 
+        if _on_gfx1201():
+            from aiter.ops.gfx1201_gemm_a8w8 import shuffle_weight_gfx1201
+
+            shuffled = shuffle_weight_gfx1201(w.t().contiguous())
+        else:
+            shuffled = rocm_aiter_ops.shuffle_weight(w.t().contiguous())
+
         replace_parameter(
             layer,
             w_name,
-            torch.nn.Parameter(
-                rocm_aiter_ops.shuffle_weight(w.t().contiguous()).data,
-                requires_grad=False,
-            ),
+            torch.nn.Parameter(shuffled.data, requires_grad=False),
         )
         if w_s.ndim == 1:
             replace_parameter(
