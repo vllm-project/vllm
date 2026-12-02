@@ -4186,6 +4186,15 @@ def test_kv_connector_honors_skip_reading_prefix_cache(suffix_scoring):
     expected = BLOCK_SIZE * 3 if suffix_scoring else BLOCK_SIZE * 4
     assert output.num_scheduled_tokens[scoring.request_id] == expected
 
+    # The skipped connector lookup is not recorded as an external miss.
+    stats = scheduler.make_stats()
+    assert stats is not None
+    connector_stats = stats.connector_prefix_cache_stats
+    assert connector_stats is not None
+    assert connector_stats.requests == 1
+    assert connector_stats.queries == BLOCK_SIZE * 4
+    assert connector_stats.hits == BLOCK_SIZE * 2
+
 
 @pytest.mark.parametrize("is_async", [False, True])
 def test_kv_connector_records_external_cache_hit_sources(monkeypatch, is_async):
