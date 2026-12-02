@@ -229,7 +229,7 @@ impl ErgoUnifiedParser {
         });
     }
 
-    /// The tool-call grammar the Python `ergo` structural tag builds.
+    /// One `<ctrl3>{"name":…,"arguments":…}<ctrl4>` tag per declared tool.
     fn calls_format(
         &self,
         function_tools: &[FunctionToolParam],
@@ -331,9 +331,10 @@ impl UnifiedParser for ErgoUnifiedParser {
         ToolStrictLevel::Function
     }
 
-    /// The Python `ergo` structural tag: calls to the declared tools between
-    /// free text that may hold no other special token. It covers the output
-    /// after reasoning, which the engine's `ergo` reasoning parser finds.
+    /// Calls to the declared tools between free text that may hold no other
+    /// special token. It covers the output after reasoning, which the engine's
+    /// `ergo` reasoning parser finds. Unlike the Python `ergo` structural tag,
+    /// arguments follow the schema only for a strict tool.
     ///
     /// With `tool_choice=auto` and an answer constraint, the output is either
     /// tool calls or the answer. A required or named tool choice ignores the

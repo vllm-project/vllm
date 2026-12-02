@@ -12,10 +12,7 @@
 mod tests;
 
 use std::collections::HashMap;
-use std::io;
 
-use serde::Serialize as _;
-use serde_json::ser::Formatter;
 use serde_json::{Map, Value, json};
 use thiserror_ext::AsReport as _;
 use vllm_text::Prompt;
@@ -119,7 +116,7 @@ impl ErgoChatRenderer {
         let mut tool_block = if tool_definitions.is_empty() {
             None
         } else {
-            let payload = to_python_compact_json(&Value::Array(tool_definitions))
+            let payload = serde_json::to_string(&Value::Array(tool_definitions))
                 .map_err(|error| chat_template_render!("{}", error.as_report()))?;
             Some(format!(
                 "\nThe tool definition is:\n\n```json\n{payload}\n```"
@@ -319,82 +316,6 @@ fn tool_definition(tool: &ChatTool) -> Result<Value> {
     }))
 }
 
-/// Compact JSON formatter that formats finite `f64` values like Python's
-/// `json.dumps` (scientific notation below `1e-4` or at/above `1e16` with an
-/// explicit sign and at least two exponent digits, e.g. `1e-05`, `1e-07`,
-/// `1e+16`; fixed decimal otherwise).
-struct PythonCompactFormatter;
-
-impl Formatter for PythonCompactFormatter {
-    fn write_f64<W>(&mut self, writer: &mut W, value: f64) -> io::Result<()>
-    where
-        W: ?Sized + io::Write,
-    {
-        writer.write_all(format_python_f64(value).as_bytes())
-    }
-}
-
-fn format_python_f64(value: f64) -> String {
-    if value == 0.0 {
-        return if value.is_sign_negative() {
-            "-0.0".to_string()
-        } else {
-            "0.0".to_string()
-        };
-    }
-    let sign = if value.is_sign_negative() { "-" } else { "" };
-    // `serde_json` emits the shortest round-trip decimal representation.
-    let raw = serde_json::to_string(&value.abs()).expect("finite f64 serializes");
-    let (mantissa, raw_exp) = match raw.split_once(['e', 'E']) {
-        Some((m, exp)) => (m, exp.parse::<i32>().expect("valid exponent")),
-        None => (raw.as_str(), 0),
-    };
-    let (int_part, frac_part) = match mantissa.split_once('.') {
-        Some((i, f)) => (i, f),
-        None => (mantissa, ""),
-    };
-    let mut digits = String::with_capacity(int_part.len() + frac_part.len());
-    digits.push_str(int_part);
-    digits.push_str(frac_part);
-    let first_nz = digits
-        .bytes()
-        .position(|b| b != b'0')
-        .expect("non-zero finite float has a non-zero digit");
-    let exp = (int_part.len() as i32) - 1 - (first_nz as i32) + raw_exp;
-    let sig = digits[first_nz..].trim_end_matches('0');
-
-    if !(-4..16).contains(&exp) {
-        let exp_sign = if exp < 0 { '-' } else { '+' };
-        if sig.len() == 1 {
-            format!("{sign}{sig}e{exp_sign}{:02}", exp.unsigned_abs())
-        } else {
-            format!(
-                "{sign}{}.{}e{exp_sign}{:02}",
-                &sig[..1],
-                &sig[1..],
-                exp.unsigned_abs()
-            )
-        }
-    } else if exp < 0 {
-        let zeros = (-exp - 1) as usize;
-        format!("{sign}0.{}{sig}", "0".repeat(zeros))
-    } else {
-        let int_digits = (exp + 1) as usize;
-        if int_digits >= sig.len() {
-            format!("{sign}{sig}{}.0", "0".repeat(int_digits - sig.len()))
-        } else {
-            format!("{sign}{}.{}", &sig[..int_digits], &sig[int_digits..])
-        }
-    }
-}
-
-fn to_python_compact_json(value: &Value) -> serde_json::Result<String> {
-    let mut buf = Vec::new();
-    let mut serializer = serde_json::Serializer::with_formatter(&mut buf, PythonCompactFormatter);
-    value.serialize(&mut serializer)?;
-    Ok(String::from_utf8(buf).expect("serde_json emits valid UTF-8"))
-}
-
 /// The compact JSON payload of a tool call in the history.
 ///
 /// Unlike most renderers (see `tool_call_arguments_or_empty`), arguments that
@@ -411,6 +332,6 @@ fn tool_call_payload(call: &AssistantToolCall) -> Result<String> {
             }
         }
     };
-    to_python_compact_json(&json!({"name": call.name, "arguments": arguments}))
+    serde_json::to_string(&json!({"name": call.name, "arguments": arguments}))
         .map_err(|error| chat_template_render!("{}", error.as_report()))
 }

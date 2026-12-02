@@ -260,36 +260,6 @@ fn tool_definitions_add_missing_root_defaults() {
 }
 
 #[test]
-fn tool_definitions_format_floats_like_python_json_dumps() {
-    for (value, expected) in [
-        (0.0, "0.0"),
-        (-0.0, "-0.0"),
-        (12.34, "12.34"),
-        (1e-4, "0.0001"),
-        (1.5e-5, "1.5e-05"),
-        (-1e-7, "-1e-07"),
-        (1e15, "1000000000000000.0"),
-        (1e16, "1e+16"),
-        (1e100, "1e+100"),
-    ] {
-        assert_eq!(super::format_python_f64(value), expected, "{value:?}");
-    }
-}
-
-#[test]
-fn tool_call_history_formats_floats_like_python_json_dumps() {
-    let request = request(vec![ChatMessage::assistant_blocks(vec![tool_call(
-        "a",
-        "f",
-        r#"{"thresholds":[1e-7,1e-4,1e16],"offset":-0.0}"#,
-    )])]);
-    assert!(render_text(&request).contains(concat!(
-        r#"<ctrl3>{"name":"f","arguments":{"thresholds":[1e-07,0.0001,1e+16],"#,
-        r#""offset":-0.0}}<ctrl4>"#,
-    )));
-}
-
-#[test]
 fn continue_final_message_leaves_the_turn_open() {
     let mut request = request(vec![
         ChatMessage::user("hi"),
