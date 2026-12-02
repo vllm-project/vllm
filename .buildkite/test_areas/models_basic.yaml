@@ -455,7 +455,7 @@ steps:
   - tests/models/glm5next/
   - vllm/model_executor/layers/mamba/checkpoint.py
   commands:
-    - pytest -v -s models/glm5next
+    - pytest -v -s models/glm5next --ignore=models/glm5next/reduced
   mirror:
     amd:
       automatic_shard: true
@@ -468,6 +468,124 @@ steps:
       - image-build-amd
       source_file_dependencies:
       - vllm/platforms/rocm.py
+
+# Dummy-weight 4-layer GLM-5.3 / GLM-5.3-Flash engines on ROCm. Tests marked
+# optional run only in the nightly steps below.
+- label: ":amd: (MI300) GLM5 Reduced-Model"
+  key: amd-glm5-reduced-mi300
+  automatic_shard: true
+  dind: false
+  device: mi300_1
+  num_devices: 1
+  timeout_in_minutes: 30
+  working_dir: /vllm-workspace/tests
+  depends_on:
+  - image-build-amd
+  source_file_dependencies: &amd-glm5-reduced-deps
+  - vllm/models/glm5next/
+  - vllm/models/deepseek_v32/
+  - vllm/v1/attention/ops/rocm_aiter_mla_sparse.py
+  - vllm/v1/attention/backends/mla/indexer.py
+  - vllm/v1/core/single_type_kv_cache_manager.py
+  - vllm/model_executor/layers/mamba/
+  - vllm/model_executor/warmup/
+  - vllm/utils/jit_monitor.py
+  - vllm/_aiter_ops.py
+  - vllm/platforms/rocm.py
+  - tests/models/glm5next/reduced/
+  commands:
+  - export VLLM_ROCM_USE_AITER=1
+  - pytest -v -s models/glm5next/reduced
+
+- label: ":amd: (MI355) GLM5 Reduced-Model"
+  key: amd-glm5-reduced-mi355
+  automatic_shard: true
+  dind: false
+  device: mi355_1
+  num_devices: 1
+  timeout_in_minutes: 30
+  working_dir: /vllm-workspace/tests
+  depends_on:
+  - image-build-amd
+  source_file_dependencies: *amd-glm5-reduced-deps
+  commands:
+  - export VLLM_ROCM_USE_AITER=1
+  - pytest -v -s models/glm5next/reduced
+
+- label: ":amd: (MI300) [Nightly] GLM5 Reduced-Model"
+  key: amd-glm5-reduced-nightly-mi300
+  optional: true
+  automatic_shard: true
+  dind: false
+  device: mi300_1
+  num_devices: 1
+  timeout_in_minutes: 45
+  working_dir: /vllm-workspace/tests
+  depends_on:
+  - image-build-amd
+  source_file_dependencies: *amd-glm5-reduced-deps
+  commands:
+  - export VLLM_ROCM_USE_AITER=1
+  - pytest -v -s models/glm5next/reduced --optional -m optional
+
+- label: ":amd: (MI355) [Nightly] GLM5 Reduced-Model"
+  key: amd-glm5-reduced-nightly-mi355
+  optional: true
+  automatic_shard: true
+  dind: false
+  device: mi355_1
+  num_devices: 1
+  timeout_in_minutes: 45
+  working_dir: /vllm-workspace/tests
+  depends_on:
+  - image-build-amd
+  source_file_dependencies: *amd-glm5-reduced-deps
+  commands:
+  - export VLLM_ROCM_USE_AITER=1
+  - pytest -v -s models/glm5next/reduced --optional -m optional
+
+- label: ":amd: (MI300) [Nightly] GLM5 Reduced-Model TP2"
+  key: amd-glm5-reduced-tp2-nightly-mi300
+  optional: true
+  automatic_shard: true
+  dind: false
+  device: mi300_2
+  num_devices: 2
+  timeout_in_minutes: 30
+  working_dir: /vllm-workspace/tests
+  depends_on:
+  - image-build-amd
+  source_file_dependencies: &amd-glm5-reduced-tp2-deps
+  - vllm/models/glm5next/
+  - vllm/models/deepseek_v32/
+  - vllm/v1/attention/ops/rocm_aiter_mla_sparse.py
+  - vllm/v1/kv_offload/
+  - vllm/v1/simple_kv_offload/
+  - vllm/distributed/kv_transfer/kv_connector/v1/offloading/
+  - vllm/distributed/kv_transfer/kv_connector/v1/offloading_connector.py
+  - vllm/distributed/kv_transfer/kv_connector/v1/simple_cpu_offload_connector.py
+  - vllm/_aiter_ops.py
+  - vllm/platforms/rocm.py
+  - tests/models/glm5next/reduced/
+  commands:
+  - export VLLM_ROCM_USE_AITER=1 VLLM_WORKER_MULTIPROC_METHOD=spawn
+  - pytest -v -s models/glm5next/reduced --optional -m "optional and distributed"
+
+- label: ":amd: (MI355) [Nightly] GLM5 Reduced-Model TP2"
+  key: amd-glm5-reduced-tp2-nightly-mi355
+  optional: true
+  automatic_shard: true
+  dind: false
+  device: mi355_2
+  num_devices: 2
+  timeout_in_minutes: 30
+  working_dir: /vllm-workspace/tests
+  depends_on:
+  - image-build-amd
+  source_file_dependencies: *amd-glm5-reduced-tp2-deps
+  commands:
+  - export VLLM_ROCM_USE_AITER=1 VLLM_WORKER_MULTIPROC_METHOD=spawn
+  - pytest -v -s models/glm5next/reduced --optional -m "optional and distributed"
 
 - label: ":nvidia: (H200) Qwen4 Exp"
   key: qwen4-exp-unit-tests
