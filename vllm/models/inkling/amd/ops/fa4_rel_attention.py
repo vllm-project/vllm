@@ -195,7 +195,14 @@ def _inkling_rel_attention_kernel(
     acc = tl.zeros((BLOCK_QH, BLOCK_D), dtype=tl.float32)
     log2e: tl.constexpr = 1.4426950408889634
 
-    for k_start in range(0, kv_len, BLOCK_K):
+    # Only walk tiles some query of this block can see: from the window start
+    # of its first query (local layers) to the causal limit of its last one.
+    # Every skipped tile was fully masked.
+    k_lo = 0
+    if window_left >= 0:
+        k_lo = tl.maximum(prefix_len + q_block - window_left, 0) // BLOCK_K * BLOCK_K
+    k_hi = tl.minimum(kv_len, prefix_len + tl.minimum(q_block + BLOCK_Q, q_len))
+    for k_start in range(k_lo, k_hi, BLOCK_K):
         k_pos = k_start + tl.arange(0, BLOCK_K)
         k_valid = k_pos < kv_len
         # Masked lanes still need an in-range page-table load.
