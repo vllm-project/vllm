@@ -151,6 +151,12 @@ Files are named by block content hash, so blocks written by an earlier run or by
 | `async_init_pin_pace` | no | `2.0` | single-tier | Pause after each background pin call, as a multiple of its duration. |
 | `secondary_tiers` | no | `[]` | multi-tier | List of secondary tier configs (see below). |
 | `tier_poll_interval_s` | no | `0.001` | multi-tier | Pause between tier-poll rounds for tiers that must be serviced between engine steps (currently `p2p`). See [Threading model](#threading-model). Set to `0` to disable the thread and service those tiers once per engine step instead. |
+| `store_admission_policy` | no | — | multi-tier | Bounds how much of the primary tier a store may take: `bounded`, or a custom `StoreAdmissionPolicy` class name (see `vllm/v1/kv_offload/tiering/admission.py`). Chunks it holds back are retried on later steps, in whole aligned units, lowest positions first. Unset leaves stores to the allocator. |
+| `store_admission_policy_module_path` | no | — | multi-tier | Python import path for a custom `StoreAdmissionPolicy` not in the built-in registry. |
+| `store_batch_chunks` | with `bounded` | — | multi-tier | New chunks one store may take. A batch is never smaller than one aligned unit. |
+| `store_max_inflight_chunks` | no | `512` | multi-tier | Chunks that may be staging at once, held until the write, cascade readers and parked request-level cascades are done. Must be at least `store_batch_chunks`. |
+| `store_read_reserve_chunks` | no | `128` | multi-tier | Free or evictable primary-tier chunks a store leaves for promotions. Must leave room for one aligned unit. |
+| `store_max_request_chunks` | no | — | multi-tier | Chunks one request may have staging at once. |
 | `offload_prompt_only` | no | `true` | both | If `true`, only prompt (prefill) blocks are offloaded; decode blocks are skipped. |
 | `access_mode` | no | `readwrite` | all | Direction(s) in which this connector's managers may transfer data: `read` serves loads but never accepts stores, `write` accepts stores but never serves loads, `readwrite` does both. Applies to every built-in spec, including `FSOffloadingSpec`. Secondary tiers take their own `access_mode` field. |
 | `sync_load_budget_bytes` | no | `0` | both | Per-step budget of KV bytes (per GPU) loaded within the same step, so those requests run immediately instead of waiting a step for an async load. Hits that don't fit the remaining budget, or would leave nothing to compute, stay async. `0` disables. |

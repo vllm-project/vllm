@@ -186,10 +186,14 @@ class _StoreJobSink:
         self.jobs: dict[int, TransferJob] = {}
 
     def prepare_store(
-        self, keys: Collection[OffloadKey], req_context: ReqContext
+        self,
+        keys: Collection[OffloadKey],
+        req_context: ReqContext,
+        *,
+        final: bool = False,
     ) -> PrepareStoreOutput | None:
         output = self._scheduler.manager.prepare_store(
-            keys, req_context, trigger=self._trigger
+            keys, req_context, trigger=self._trigger, final=final
         )
         if output is None:
             self.record_allocation_failure()

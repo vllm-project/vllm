@@ -34,9 +34,17 @@ class StoreJobSink(Protocol):
     """
 
     def prepare_store(
-        self, keys: Collection[OffloadKey], req_context: ReqContext
+        self,
+        keys: Collection[OffloadKey],
+        req_context: ReqContext,
+        *,
+        final: bool = False,
     ) -> PrepareStoreOutput | None:
-        """Offer keys to the manager, with the trigger of this handler."""
+        """Offer keys to the manager, with the trigger of this handler.
+
+        `final` marks the request's last offer: its blocks are freed after this
+        step, so the keys left to retry are lost.
+        """
         ...
 
     def record_allocation_failure(self) -> None:
