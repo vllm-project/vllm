@@ -451,6 +451,10 @@ def _stub_xpu_ops(monkeypatch, native_fp8: bool) -> None:
     )
 
 
+@pytest.mark.skipif(
+    kFp8StaticTensorSym.dtype != torch.float8_e4m3fn,
+    reason="XPU FP8 linear kernels require float8_e4m3fn QuantKeys",
+)
 @pytest.mark.parametrize("backend", ["auto", "xpu", "xpu_woq"])
 @pytest.mark.parametrize("native_fp8", [False, True])
 @pytest.mark.parametrize("block", [False, True])
@@ -500,6 +504,10 @@ def test_xpu_fp8_kernel_preference(
     assert type(kernel) is expected
 
 
+@pytest.mark.skipif(
+    kFp8StaticTensorSym.dtype != torch.float8_e4m3fn,
+    reason="XPU FP8 linear kernels require float8_e4m3fn QuantKeys",
+)
 @pytest.mark.parametrize("block", [False, True])
 @patch("vllm.model_executor.kernels.linear.scaled_mm.xpu.current_platform")
 @patch("vllm.model_executor.kernels.linear.current_platform")
