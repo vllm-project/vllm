@@ -55,6 +55,9 @@ impl MultimodalModelInfo {
             .video
             .as_ref()
             .ok_or_else(|| self.unsupported_modality(MmModality::Video))?;
+        if let super::VisionProcessor::Prepared(processor) = &support.processor {
+            processor.validate_video_count(clips.len())?;
+        }
 
         let sources = super::keyed_sources(clips, uuids, |clip| &clip.hash);
         let compute = async |misses: Vec<(Arc<VideoClip>, String)>| {
@@ -83,7 +86,14 @@ impl MultimodalModelInfo {
         mm_hash: String,
         model_dtype: ModelDtype,
     ) -> Result<(PromptReplacement, PreparedItem)> {
-        let preprocessed = self.preprocess_video_clip(support, Arc::clone(&clip)).await?;
+        let processor = match &support.processor {
+            super::VisionProcessor::Standard(processor) => processor,
+            super::VisionProcessor::Prepared(processor) => {
+                return processor.prepare_video(clip, mm_hash, &self.context, model_dtype).await;
+            }
+        };
+        let preprocessed =
+            self.preprocess_video_clip(support, processor, Arc::clone(&clip)).await?;
         // Hand the replacement hook the clip's decoder-side sampling so
         // temporal groups are stamped with the actually-sampled frames'
         // times. A clip whose decoder reported no sampling (`None`)
@@ -113,9 +123,10 @@ impl MultimodalModelInfo {
     async fn preprocess_video_clip(
         &self,
         support: &VisionModalitySupport,
+        processor: &Arc<dyn llm_multimodal::VisionPreProcessor>,
         clip: Arc<VideoClip>,
     ) -> Result<PreprocessedEncoderInputs> {
-        let processor = Arc::clone(&support.processor);
+        let processor = Arc::clone(processor);
         let needs_frame_indices = support.spec.field_layout_for("frames_indices").is_some();
 
         tokio::task::spawn_blocking(move || {

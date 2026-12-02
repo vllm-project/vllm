@@ -20,6 +20,7 @@ minijinja.workspace = true
 minijinja-contrib.workspace = true
 ndarray.workspace = true
 openai-harmony.workspace = true
+rayon.workspace = true
 reqwest-0-13.workspace = true
 serde.workspace = true
 serde-json-fmt.workspace = true

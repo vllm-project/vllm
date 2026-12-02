@@ -11,15 +11,22 @@
 //! [`DEFAULT_ITEM_LIMITS`] holds vLLM's own per-model serving defaults, which
 //! stay here whichever crate provides the spec.
 
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
-use llm_multimodal::{EncoderInputFormat, ModelMetadata, ModelProcessorSpec, ModelRegistry};
+use futures::future::BoxFuture;
+use llm_multimodal::{
+    EncoderInputFormat, ImageFrame, ModelMetadata, ModelProcessorSpec, ModelRegistry,
+    PreProcessorConfig, PromptReplacement, VideoClip,
+};
+use vllm_engine_core_client::protocol::dtype::ModelDtype;
 
-use super::MmModality;
+use super::{MmModality, MultimodalConfigFiles, MultimodalModelContext, PreparedItem};
+use crate::error::Result;
 
 mod hy_v4_vl;
 mod inkling2;
 mod muse_spark;
+mod nemotron_shortcut;
 mod step3_vl;
 
 /// Specs for models that `llm-multimodal` does not have yet, one model per
@@ -30,6 +37,50 @@ static SPECS: &[&dyn ModelProcessorSpec] = &[
     &hy_v4_vl::Hy4VLSpec,         // HY4-VL (image + video)
     &inkling2::Inkling2Spec,      // Inkling2 (image)
 ];
+
+/// Model-owned preparation for layouts not expressible as a dense encoder batch.
+pub(super) trait PreparedVisionProcessor: Send + Sync {
+    fn prepare_images<'a>(
+        &'a self,
+        frames: Vec<Arc<ImageFrame>>,
+        hashes: Vec<String>,
+        context: &'a MultimodalModelContext,
+        dtype: ModelDtype,
+    ) -> BoxFuture<'a, Result<(Vec<PromptReplacement>, Vec<PreparedItem>)>>;
+
+    fn prepare_video<'a>(
+        &'a self,
+        clip: Arc<VideoClip>,
+        hash: String,
+        context: &'a MultimodalModelContext,
+        dtype: ModelDtype,
+    ) -> BoxFuture<'a, Result<(PromptReplacement, PreparedItem)>>;
+
+    /// Apply intrinsic model limits before either preprocessing or a cache hit.
+    fn validate_video_count(&self, count: usize) -> Result<()>;
+}
+
+pub(super) trait PreparedVisionSpec: ModelProcessorSpec {
+    fn resolve_config(
+        &self,
+        context: &mut MultimodalModelContext,
+        files: MultimodalConfigFiles<'_>,
+    ) -> Result<()>;
+
+    fn processor(
+        &self,
+        config: &serde_json::Value,
+        preprocessor: &PreProcessorConfig,
+    ) -> Result<Arc<dyn PreparedVisionProcessor>>;
+}
+
+static PREPARED_VISION_SPECS: &[&dyn PreparedVisionSpec] = &[&nemotron_shortcut::SPEC];
+
+pub(super) fn prepared_vision_spec(
+    metadata: &ModelMetadata<'_>,
+) -> Option<&'static dyn PreparedVisionSpec> {
+    PREPARED_VISION_SPECS.iter().copied().find(|spec| spec.matches(metadata))
+}
 
 /// `(model_type, target model_type)` pairs for checkpoints that reuse another
 /// family's `llm-multimodal` spec unchanged. The target spec still sees this
@@ -44,6 +95,7 @@ const MODEL_TYPE_ALIASES: &[(&str, &str)] = &[
 /// Keyed by the checkpoint's `model_type` rather than the resolved spec, which
 /// may also match a model by its path.
 const DEFAULT_ITEM_LIMITS: &[(&str, MmModality, usize)] = &[
+    ("nemotron4", MmModality::Video, 1),
     // Python's `Qwen3VLProcessingInfo` and the subclasses served by the
     // `qwen3_vl` spec.
     ("qwen3_vl", MmModality::Video, 32),
@@ -73,6 +125,9 @@ pub(super) fn lookup_spec(metadata: &ModelMetadata<'_>) -> Option<&'static dyn M
     static LLM_MULTIMODAL_REGISTRY: LazyLock<ModelRegistry> =
         LazyLock::new(|| ModelRegistry::for_format(EncoderInputFormat::Reference));
 
+    if let Some(spec) = prepared_vision_spec(metadata) {
+        return Some(spec);
+    }
     if let Some(spec) = SPECS.iter().copied().find(|spec| spec.matches(metadata)) {
         return Some(spec);
     }

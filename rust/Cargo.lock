@@ -5688,6 +5688,7 @@ dependencies = [
  "ndarray",
  "oss-harmony",
  "paste",
+ "rayon",
  "reqwest 0.13.4",
  "rmp-serde",
  "serde",

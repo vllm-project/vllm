@@ -157,9 +157,14 @@ impl MultimodalModelContext {
         model_spec: &'static dyn ModelProcessorSpec,
         preprocessor_config: &PreProcessorConfig,
         modality: Modality,
-    ) -> Result<Option<Arc<dyn VisionPreProcessor>>> {
+    ) -> Result<Option<VisionProcessor>> {
+        if let Some(spec) = models::prepared_vision_spec(&self.metadata()) {
+            return Ok(Some(VisionProcessor::Prepared(
+                spec.processor(&self.config, preprocessor_config)?,
+            )));
+        }
         match model_spec.vision_processor(&self.config, preprocessor_config, modality) {
-            Ok(processor) => Ok(Some(Arc::from(processor))),
+            Ok(processor) => Ok(Some(VisionProcessor::Standard(Arc::from(processor)))),
             Err(ModelRegistryError::UnsupportedModality { .. }) => Ok(None),
             Err(error) => Err(error.into()),
         }
@@ -323,10 +328,17 @@ struct VisionModalitySupport {
     placeholder: ResolvedPlaceholder,
     /// Built by the spec with this modality's preprocessor config resolved
     /// into it; reused across requests.
-    processor: Arc<dyn VisionPreProcessor>,
+    processor: VisionProcessor,
     /// The modality's preprocessor config, consulted per request by the
     /// video sampling policy and media-aware prompt replacements.
     config: PreProcessorConfig,
+}
+
+/// Dense preprocessing or a model-owned processor that builds ragged wire payloads.
+#[derive(Clone)]
+enum VisionProcessor {
+    Standard(Arc<dyn VisionPreProcessor>),
+    Prepared(Arc<dyn models::PreparedVisionProcessor>),
 }
 
 /// Model-owned audio preprocessor plus the resolved model contract for its output.
@@ -560,12 +572,15 @@ impl MultimodalModelInfo {
         let video_preprocessor_config = video_config.unwrap_or_else(|| preprocessor_config.clone());
         let audio_preprocessor_config = audio_config.unwrap_or_else(|| preprocessor_config.clone());
 
-        let context = MultimodalModelContext {
+        let mut context = MultimodalModelContext {
             model_id,
             model_type,
             config,
             tokenizer: TokenizerResolver(tokenizer),
         };
+        if let Some(spec) = models::prepared_vision_spec(&context.metadata()) {
+            spec.resolve_config(&mut context, files)?;
+        }
 
         let Some(model_spec) = context.resolve_model_spec() else {
             // Every limit at 0 is Python's `--language-model-only`.
@@ -1331,7 +1346,9 @@ impl MultimodalModelInfo {
         // (`rgba_background_color`), except for a processor that handles the
         // alpha channel itself (Kimi-K3, whose Python renderer keeps it).
         let transparency = match &self.image {
-            Some(image) if image.processor.keeps_alpha() => TransparencyPolicy::KeepAlpha,
+            Some(image) if matches!(&image.processor, VisionProcessor::Standard(p) if p.keeps_alpha()) => {
+                TransparencyPolicy::KeepAlpha
+            }
             _ => TransparencyPolicy::CompositeOverWhite,
         };
         let mut tracker = AsyncMultiModalTracker::new(Arc::clone(&self.media_connector))
@@ -2526,7 +2543,10 @@ mod tests {
         // structural tokens only appear inside the replacement sequence.
         assert_eq!(image.placeholder.marker_token_ids, vec![STEP3_IM_PATCH_ID]);
         assert_eq!(image.placeholder.embed_token_id, STEP3_IM_PATCH_ID);
-        assert_eq!(image.processor.model_name(), "step3_vl");
+        let VisionProcessor::Standard(processor) = &image.processor else {
+            panic!("expected the standard Step3 processor")
+        };
+        assert_eq!(processor.model_name(), "step3_vl");
     }
 
     #[test]
