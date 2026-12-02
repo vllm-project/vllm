@@ -1163,7 +1163,8 @@ Images with transparency, CMYK or 16-bit images, animated images and
 
 !!! note
     The `torchcodec` backend requires torchcodec >= 0.16 and falls back to
-    Pillow when it is unavailable.
+    Pillow when it is unavailable. Some processors only accept PIL images
+    (e.g. Kimi-K2.5 and Kimi-K3) and do not support this backend yet.
 
 ### Audio Inputs
 
