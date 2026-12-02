@@ -98,11 +98,16 @@ vllm serve <model> --ec-transfer-config '{
 - **Producer restart recovery**: the `XferAck` carries the producer's NIXL agent metadata, so a consumer can recover a READ against a restarted producer without a fresh handshake round-trip.
 - **Timeouts**: consumer XferAck wait 2s; NIXL read 20s (then quarantined — not evicted — for up to 60s to let an unabortable DMA settle); the producer releases an unclaimed pinned grant after a 30s pin lease.
 
-A dedicated encoder-only `ECCPUConnector` producer can also reuse a ready CPU entry
+A dedicated encoder-only `ECCPUConnector` P2P producer can reuse a ready CPU entry
 when the same encoding has been evicted from its GPU cache. It publishes the
 existing entry without running the encoder or copying the embedding back to the
-GPU. Resetting the encoder cache disables this producer optimization until the
-instance restarts.
+GPU. The producer pins the entry through descriptor construction. A remote READ
+is protected by its own grant.
+
+CPU entries survive an encoder-cache reset, so the producer disables this fast
+path after a reset until the instance restarts. Normal cache eviction continues.
+CPU-tier invalidation will let us remove this restriction
+([#70949](https://github.com/vllm-project/vllm/pull/70949)).
 
 ## Configuration
 

@@ -264,8 +264,8 @@ class ECCPUScheduler:
         return True
 
     def reset(self) -> None:
-        # CPU entries currently survive an encoder reset; their weights may
-        # have changed, so stop using them to bypass encoder computation.
+        # CPU entries survive encoder-cache reset. Remove this guard once
+        # vllm-project/vllm#70949 adds CPU-tier invalidation.
         self._publication_reuse_enabled = False
 
     def bind_encoder_cache_query(
