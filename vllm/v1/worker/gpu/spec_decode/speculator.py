@@ -259,8 +259,13 @@ class DraftModelSpeculator(BaseSpeculator):
         # Pre-temperature logits, cached from the previous decode step.
         # Allocated in load_model. See _init_draft_logits.
         self.draft_logits: DraftLogitsCache | None = None
+        self.use_coupled_gumbel_draft = (
+            self.speculative_config.rejection_sample_method == "gumbel"
+            and self.speculative_config.draft_sample_method == "probabilistic"
+        )
         self.use_draft_logits = (
             self.speculative_config.draft_sample_method == "probabilistic"
+            and not self.use_coupled_gumbel_draft
         )
 
         self.draft_watermarker: DraftWatermarker | None = None
@@ -650,6 +655,19 @@ class DraftModelSpeculator(BaseSpeculator):
                 logits_cache_col=draft_step,
                 use_fp64=self.use_fp64_gumbel,
                 logits_cache_row_mapping=draft_logits.row_mapping,
+            )
+        elif self.use_coupled_gumbel_draft:
+            # Share the target's unsalted, un-step-shifted Gumbel stream so
+            # drafts match coupled Gumbel-max verification with no logits cache.
+            sampled = gumbel_sample(
+                logits,
+                idx_mapping,
+                temperature,
+                seeds,
+                sample_src_positions,
+                apply_temperature=True,
+                is_drafting=False,
+                use_fp64=self.use_fp64_gumbel,
             )
         else:
             sampled = greedy_argmax(logits)

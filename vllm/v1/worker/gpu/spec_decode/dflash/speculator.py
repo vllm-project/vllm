@@ -56,6 +56,7 @@ class DFlashSpeculator(DraftModelSpeculator):
         self.context_kv_only = speculative_config.prefill_context_kv_only
         if self.context_kv_only:
             self.use_draft_logits = False
+            self.use_coupled_gumbel_draft = False
 
         self.hidden_states = torch.zeros(
             self.max_num_tokens, self.hidden_size, dtype=self.dtype, device=device

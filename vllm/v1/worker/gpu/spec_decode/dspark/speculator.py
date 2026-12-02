@@ -99,7 +99,7 @@ class DSparkSpeculator(DFlashSpeculator):
             self._try_enable_sharded_sequential_sampling()
 
         self._fuse_markov_bias = (
-            self.draft_logits is not None
+            (self.draft_logits is not None or self.use_coupled_gumbel_draft)
             and self._d2t_scatter_index is None
             and self.draft_watermarker is None
             and self.acceptance_estimator is None
@@ -152,7 +152,9 @@ class DSparkSpeculator(DFlashSpeculator):
         # Reduced draft vocab: probabilistic rejection sampling indexes draft
         # logits by target id, so precompute the draft->target column map and a
         # scratch buffer to scatter logits into target vocab before sampling.
-        if self.use_draft_logits and model.draft_id_to_target_id is not None:
+        if (
+            self.use_draft_logits or self.use_coupled_gumbel_draft
+        ) and model.draft_id_to_target_id is not None:
             d2t = model.draft_id_to_target_id
             self._d2t_scatter_index = (
                 torch.arange(d2t.shape[0], device=d2t.device) + d2t
@@ -190,7 +192,7 @@ class DSparkSpeculator(DFlashSpeculator):
         """Sample draft ids from the logits. If `bias` is provided, the Gumbel
         kernel adds it."""
         self._maybe_predict_acceptance(logits, idx_map, self._step_cols[step])
-        if self.draft_logits is None:
+        if self.draft_logits is None and not self.use_coupled_gumbel_draft:
             draft_ids = greedy_argmax(logits)
             return self.model.map_draft_to_target(draft_ids)
 
@@ -205,6 +207,7 @@ class DSparkSpeculator(DFlashSpeculator):
         # sample_pos is the predicted token's position P. Sampling keys a draw
         # by the position before the sampled token, P-1.
         if self.draft_watermarker is not None:
+            assert self.draft_logits is not None
             return self.draft_watermarker.sample(
                 logits,
                 idx_map,
@@ -224,11 +227,17 @@ class DSparkSpeculator(DFlashSpeculator):
             self.seeds,
             sample_pos - 1,
             apply_temperature=True,
-            is_drafting=True,
-            logits_cache=self.draft_logits.values,
-            logits_cache_col=self._step_cols[step],
+            is_drafting=not self.use_coupled_gumbel_draft,
+            logits_cache=(
+                self.draft_logits.values if self.draft_logits is not None else None
+            ),
+            logits_cache_col=(
+                self._step_cols[step] if self.draft_logits is not None else None
+            ),
             use_fp64=self.use_fp64_gumbel,
-            logits_cache_row_mapping=self.draft_logits.row_mapping,
+            logits_cache_row_mapping=(
+                self.draft_logits.row_mapping if self.draft_logits is not None else None
+            ),
             bias=bias,
         )
 
