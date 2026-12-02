@@ -15,6 +15,10 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 import vllm.envs as envs
+from vllm.distributed.aux_output_connector.object_store import (
+    aux_salt_dir,
+    client_cache_salt,
+)
 from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
     get_routed_experts_bytes_per_token,
 )
@@ -123,7 +127,7 @@ class AuxOutputConnectorMetadata:
     # Object delivery: requests whose worker keeps the rows they compute from
     # now on, in a new run; the objects to write from them; positions per
     # object.
-    namespace_runs: list[str] | None = None
+    object_runs: list[str] | None = None
     object_writes: dict[str, list[AuxObject]] | None = None
     object_block_size: int = 0
 
@@ -463,9 +467,10 @@ class InlineAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
 
 
 @dataclass(slots=True)
-class _NamespaceRequest:
+class _ObjectRequest:
     request: Request
-    namespace: str
+    # Key directory of its objects, from its client cache salt.
+    salt_dir: str
     prompt_start: int
     # Start of its current run, end of the spans its runs wrote, and
     # positions computed when it was last preempted.
@@ -478,8 +483,8 @@ class _NamespaceRequest:
 
 class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
     """Deliver every request's rows as shared objects, keyed
-    `<key_prefix>/<namespace>/<block hash>`, and list them in its final
-    output. A request's namespace is its `aux_namespace`."""
+    `<key_prefix>/<salt dir>/<block hash>` with the key directory of its client
+    cache salt (`aux_salt_dir`), and list them in its final output."""
 
     def __init__(self, kv_cache_manager: KVCacheManager, key_prefix: str) -> None:
         super().__init__(kv_cache_manager)
@@ -501,7 +506,7 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
             else self._block_size
         )
         self._key_prefix = key_prefix
-        self._namespaces: dict[str, _NamespaceRequest] = {}
+        self._requests: dict[str, _ObjectRequest] = {}
         self._runs: list[str] = []
         self._writes: dict[str, list[AuxObject]] = {}
         self._dropped: set[bytes] = set()
@@ -513,7 +518,7 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
     ) -> AuxOutputConnectorMetadata:
         """Build one step's incremental worker metadata."""
         for request_id in scheduler_output.num_scheduled_tokens:
-            self._run_namespace(requests[request_id])
+            self._start_run(requests[request_id])
         return self._take_object_metadata()
 
     def flush_metadata(self) -> AuxOutputConnectorMetadata | None:
@@ -521,7 +526,7 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
 
     def _take_object_metadata(self) -> AuxOutputConnectorMetadata:
         size = self._object_size
-        for state in self._namespaces.values():
+        for state in self._requests.values():
             # Only settled steps publish; most steps complete no span.
             if (
                 state.running
@@ -531,20 +536,14 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         metadata = self._take_metadata(
             {},
             {},
-            namespace_runs=self._runs or None,
+            object_runs=self._runs or None,
             object_writes=self._writes or None,
             object_block_size=size,
         )
         self._runs, self._writes = [], {}
         return metadata
 
-    @staticmethod
-    def _namespace(request: Request) -> str:
-        params = request.sampling_params
-        assert params is not None and params.aux_namespace is not None
-        return params.aux_namespace
-
-    def _run_namespace(self, request: Request) -> None:
+    def _start_run(self, request: Request) -> None:
         """Start a run of a scheduled request, in which the worker keeps the
         rows it computes. A preempted request runs again from its
         prefix-cache hit, a span boundary: the positions after it are
@@ -552,12 +551,11 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         rows. The blocks before it were written at the preemption. A hit of
         the whole prompt computes its last position again; the run starts at
         the end of the hit, so that row is neither written nor listed."""
-        state = self._namespaces.get(request.request_id)
+        state = self._requests.get(request.request_id)
         if state is None:
-            state = _NamespaceRequest(
-                request, self._namespace(request), self._emit_start(request)
-            )
-            self._namespaces[request.request_id] = state
+            salt_dir = aux_salt_dir(client_cache_salt(request.cache_salt))
+            state = _ObjectRequest(request, salt_dir, self._emit_start(request))
+            self._requests[request.request_id] = state
         if state.running:
             return
         state.running = state.in_worker = True
@@ -566,13 +564,13 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         )
         self._runs.append(request.request_id)
 
-    def _object_key(self, state: _NamespaceRequest, start: int) -> str:
+    def _object_key(self, state: _ObjectRequest, start: int) -> str:
         block_hash = state.request.block_hashes[
             (start + self._object_size) // self._hash_block_size - 1
         ]
-        return f"{self._key_prefix}/{state.namespace}/{block_hash.hex()}"
+        return f"{self._key_prefix}/{state.salt_dir}/{block_hash.hex()}"
 
-    def _write_blocks(self, state: _NamespaceRequest, limit: int) -> None:
+    def _write_blocks(self, state: _ObjectRequest, limit: int) -> None:
         """Write the full spans of the current run that end at `limit` or
         before and are hashed, whatever any KV cache group keeps: every span
         another request can hit was computed by a run that writes it."""
@@ -591,7 +589,7 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
                 )
 
     def _end_run(
-        self, state: _NamespaceRequest, end: int, limit: int, tail: bool = True
+        self, state: _ObjectRequest, end: int, limit: int, tail: bool = True
     ) -> list[AuxObject]:
         """End the run of a finished request: write its blocks up to `limit`,
         and list its positions from the block holding its prompt start up to
@@ -612,7 +610,7 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
             for start in range(first, boundary, size)
         ]
         if tail and end > max(boundary, state.prompt_start) and boundary >= state.start:
-            key = f"{self._key_prefix}/{state.namespace}/tail-{uuid.uuid4().hex}"
+            key = f"{self._key_prefix}/{state.salt_dir}/tail-{uuid.uuid4().hex}"
             listing.append((key, boundary, end))
             self._writes.setdefault(request.request_id, []).append((key, boundary, end))
         return listing
@@ -669,7 +667,7 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         """Requests about to end with an error because KV they hold failed to
         load: what their steps in flight compute is not written."""
         for request_id in request_ids:
-            if (state := self._namespaces.get(request_id)) is not None:
+            if (state := self._requests.get(request_id)) is not None:
                 state.running = False
 
     def request_finished(self, request: Request) -> None:
@@ -681,7 +679,7 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         may hit, unless KV it held failed to load (`loads_failed`).
         """
         request_id = request.request_id
-        state = self._namespaces.get(request_id)
+        state = self._requests.get(request_id)
         if state is None:
             return
         num_computed = request.num_computed_tokens
@@ -690,7 +688,7 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
             state.running = False
             state.computed = num_computed
             return
-        del self._namespaces[request_id]
+        del self._requests[request_id]
         if state.in_worker:
             self._finished_requests[request_id] = None
         if request.status == RequestStatus.FINISHED_ERROR:
@@ -722,7 +720,7 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         it runs again.
         """
         super().reset(clear_dropped=clear_dropped)
-        for state in self._namespaces.values():
+        for state in self._requests.values():
             state.in_worker = False
         if clear_dropped:
             self._dropped.clear()

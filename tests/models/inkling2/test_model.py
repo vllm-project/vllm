@@ -442,7 +442,7 @@ def test_tiny_loop_model_routed_experts_objects(
     in-process, so its next step hands the last request's writes to the
     worker."""
     from vllm.distributed.aux_output_connector.object_store import (
-        aux_namespace_prefix,
+        aux_salt_prefix,
         read_aux_rows,
     )
 
@@ -451,17 +451,16 @@ def test_tiny_loop_model_routed_experts_objects(
     assert num_visits == 8
     llm.apply_model(_record_moe_routing)
     prompt = list(range(2, 202))
-    params = SamplingParams(
-        max_tokens=1, ignore_eos=True, detokenize=False, aux_namespace="g/1"
-    )
-    output = llm.generate([{"prompt_token_ids": prompt}], params)[0].outputs[0]
+    params = SamplingParams(max_tokens=1, ignore_eos=True, detokenize=False)
+    output = llm.generate([{"prompt_token_ids": prompt, "cache_salt": "g/1"}], params)[
+        0
+    ].outputs[0]
     # One prefill forward: one MoE call per layer visit.
     calls = list(llm.apply_model(_routing_calls)[0])
     llm.generate([{"prompt_token_ids": [2, 3]}], params)
     listing = output.aux_objects
     assert output.routed_experts is None and listing
-    prefix = aux_namespace_prefix("job", "g/1")
-    assert all(key.startswith(prefix) for key, _, _ in listing)
+    assert all(key.startswith(aux_salt_prefix("job", "g/1")) for key, _, _ in listing)
     assert [start for _, start, _ in listing][0] == 0
     assert all(a[2] == b[1] for a, b in zip(listing, listing[1:]))
     rows = [

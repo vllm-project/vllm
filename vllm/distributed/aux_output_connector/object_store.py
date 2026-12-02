@@ -11,6 +11,7 @@ from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
+from urllib.parse import quote
 
 import numpy as np
 import regex as re
@@ -40,7 +41,7 @@ class AuxObjectStore(Protocol):
 
     def remove_prefix(self, prefix: str) -> None:
         """Remove the objects whose keys start with `prefix`, as built by
-        `aux_prefix` or `aux_namespace_prefix`."""
+        `aux_prefix` or `aux_salt_prefix`."""
 
     def close(self) -> None: ...
 
@@ -146,21 +147,47 @@ def aux_prefix(key_prefix: str) -> str:
     return f"{key_prefix}/"
 
 
-def aux_namespace_prefix(key_prefix: str, namespace: str) -> str:
-    """Key prefix of every object of a namespace and of the namespaces nested
-    in it."""
-    return f"{key_prefix}/{namespace}/"
+DEFAULT_AUX_SALT_DIR = "@none"
+"""The key directory of the objects of requests without a cache salt, shared
+by all of them; `aux_salt_dir` never returns it for a salt."""
 
 
-NAMESPACE_SALT_MARKER = "@"
+def aux_salt_dir(cache_salt: str | None) -> str:
+    """The key directory of the objects of requests with the client cache salt
+    `cache_salt`: the salt percent-encoded (`urllib.parse.quote` with no safe
+    characters), so that a directory holds no `/` and no directory's keys start
+    with another's; `DEFAULT_AUX_SALT_DIR` without a salt."""
+    return DEFAULT_AUX_SALT_DIR if cache_salt is None else quote(cache_salt, safe="")
 
 
-def aux_namespace_cache_salt(
-    key_prefix: str, namespace: str, cache_salt: str | None
-) -> str:
-    """The cache salt of a request with `aux_namespace`, shared only within its
-    namespace and key prefix; no client salt may contain its leading marker."""
-    return NAMESPACE_SALT_MARKER + json.dumps([key_prefix, namespace, cache_salt])
+def aux_salt_prefix(key_prefix: str, cache_salt: str | None) -> str:
+    """Key prefix of every object of the requests with the client cache salt
+    `cache_salt`."""
+    return f"{key_prefix}/{aux_salt_dir(cache_salt)}/"
+
+
+_SALT_MARKER = "@"
+
+
+def aux_object_cache_salt(key_prefix: str, cache_salt: str | None) -> str:
+    """The cache salt a request that writes objects under `key_prefix` runs
+    with: requests share KV only with the same client cache salt and key
+    prefix, never with requests that write no objects or write under another
+    prefix."""
+    return _SALT_MARKER + json.dumps([key_prefix, cache_salt])
+
+
+def client_cache_salt(cache_salt: str | None) -> str | None:
+    """The client cache salt `aux_object_cache_salt` folded into `cache_salt`.
+    A salt that is no such fold, of a request that did not pass the input
+    processor, is its own client salt."""
+    if cache_salt is None or not cache_salt.startswith(_SALT_MARKER):
+        return cache_salt
+    try:
+        _, salt = json.loads(cache_salt[len(_SALT_MARKER) :])
+    except (TypeError, ValueError):
+        return cache_salt
+    return salt if salt is None or isinstance(salt, str) else cache_salt
 
 
 def read_aux_rows(

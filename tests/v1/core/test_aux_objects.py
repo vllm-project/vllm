@@ -27,7 +27,10 @@ from vllm.distributed.aux_output_connector.connector import (
 )
 from vllm.distributed.aux_output_connector.object_store import (
     AuxObjectWriter,
-    aux_namespace_cache_salt,
+    aux_object_cache_salt,
+    aux_salt_dir,
+    aux_salt_prefix,
+    client_cache_salt,
     read_aux_rows,
 )
 from vllm.distributed.aux_output_connector.worker import (
@@ -56,7 +59,7 @@ pytestmark = pytest.mark.cpu_test
 
 _BLOCK = 16
 _PREFIX = "job"
-_NAMESPACE = "g/1"
+_SALT = "g/1"
 
 
 def _requests(
@@ -64,12 +67,11 @@ def _requests(
     num_tokens,
     max_tokens,
     *,
-    namespace=_NAMESPACE,
     prompt=None,
     prompt_start=0,
     lookahead=0,
     token=0,
-    cache_salt=None,
+    cache_salt=_SALT,
 ):
     init_none_hash(sha256)
     prompt = prompt or [token] * num_tokens
@@ -78,7 +80,6 @@ def _requests(
         params = SamplingParams(
             max_tokens=max_tokens,
             ignore_eos=True,
-            aux_namespace=namespace,
             aux_prompt_start=prompt_start,
         )
         params.update_from_generation_config({}, EOS_TOKEN_ID)
@@ -88,7 +89,7 @@ def _requests(
                 prompt_token_ids=prompt,
                 sampling_params=params,
                 pooling_params=None,
-                cache_salt=aux_namespace_cache_salt(_PREFIX, namespace, cache_salt),
+                cache_salt=aux_object_cache_salt(_PREFIX, cache_salt),
                 block_hasher=get_request_block_hasher(_BLOCK, sha256, lookahead),
             )
         )
@@ -191,7 +192,7 @@ class _Engine:
             req = self.scheduler.requests[req_id]
             self.requests[req_id] = req
             start = req.num_computed_tokens - count
-            if meta is not None and req_id in (meta.namespace_runs or {}):
+            if meta is not None and req_id in (meta.object_runs or {}):
                 self.hits[req_id] = start
                 self.num_hits += start > 0
             step_rows = np.zeros((count, 3, 2), dtype=np.uint8)
@@ -273,14 +274,14 @@ class _Engine:
 
 def _check(engine: _Engine):
     for req, objects, num_tokens, aborted in engine.finals:
-        ns = req.sampling_params.aux_namespace
+        salt_dir = aux_salt_dir(client_cache_salt(req.cache_salt))
         if aborted and objects is None:
             continue
         assert objects is not None
         start = req.sampling_params.aux_prompt_start
         first, end = start - start % _BLOCK, num_tokens - 1
         assert len({k for k, _, _ in objects}) == len(objects)
-        tail_re = re.compile(rf"{_PREFIX}/{re.escape(ns)}/tail-[0-9a-f]{{32}}")
+        tail_re = re.compile(rf"{_PREFIX}/{re.escape(salt_dir)}/tail-[0-9a-f]{{32}}")
         cursor = first
         for key, s, e in objects:
             assert s == cursor and s < e
@@ -289,7 +290,7 @@ def _check(engine: _Engine):
             if not tail_re.fullmatch(key):
                 size = engine.connector._object_size
                 bh = req.block_hashes[(s + size) // _BLOCK - 1]
-                assert key == f"{_PREFIX}/{ns}/{bh.hex()}" and s % size == 0
+                assert key == f"{_PREFIX}/{salt_dir}/{bh.hex()}" and s % size == 0
             cursor = e
         if aborted:
             assert cursor <= end
@@ -306,7 +307,7 @@ def _keys(engine, req_id):
 
 
 def _block_keys(req: Request, n: int | None = None) -> list[str]:
-    return [f"{_PREFIX}/{_NAMESPACE}/{h.hex()}" for h in req.block_hashes[:n]]
+    return [f"{aux_salt_prefix(_PREFIX, _SALT)}{h.hex()}" for h in req.block_hashes[:n]]
 
 
 def _versions(engine: _Engine, objects) -> list[int]:
@@ -415,18 +416,24 @@ def test_siblings_admitted_in_one_step_share_the_prompt():
 
 
 @pytest.mark.parametrize(
-    "namespace,cache_salt,expected",
-    [(_NAMESPACE, None, 8), ("g/2", None, 40), (_NAMESPACE, "b", 40)],
-    ids=["same-namespace", "other-namespace", "other-cache-salt"],
+    "first_salt,second_salt,expected",
+    [(_SALT, _SALT, 8), (_SALT, "g", 40), (_SALT, None, 40), (None, None, 8)],
+    ids=["same-salt", "salt-prefix", "no-salt", "both-without-salt"],
 )
-def test_only_requests_of_a_namespace_hit_its_blocks(namespace, cache_salt, expected):
+def test_only_requests_of_a_cache_salt_hit_its_blocks(
+    first_salt, second_salt, expected
+):
     engine = _Engine()
-    _turn(engine, "first", 40)
-    _add(engine, "second", 40, 1, namespace=namespace, cache_salt=cache_salt)
+    _turn(engine, "first", 40, cache_salt=first_salt)
+    _add(engine, "second", 40, 1, cache_salt=second_salt)
     out = engine.schedule()
     assert out.num_scheduled_tokens == {"second": expected}
     engine.step(out, {"second": [0]})
     engine.close()
+    first, second = _keys(engine, "first"), _keys(engine, "second")
+    dirs = {aux_salt_dir(first_salt), aux_salt_dir(second_salt)}
+    assert {k.split("/")[1] for k in first + second} == dirs
+    assert (first[:2] == second[:2]) == (first_salt == second_salt)
 
 
 @pytest.mark.parametrize(
@@ -598,7 +605,7 @@ def test_object_run_and_worker_step_batching(rows_first):
     worker._writer.put = lambda o: (puts.append([k for k, _ in o]), orig_put(o))[1]
     worker.begin_step(
         AuxOutputConnectorMetadata(
-            0, {}, {}, (), namespace_runs=["r", "s"], object_block_size=_BLOCK
+            0, {}, {}, (), object_runs=["r", "s"], object_block_size=_BLOCK
         )
     )
     worker._capturer.snapshot_routing_data.return_value = torch.zeros(
@@ -695,7 +702,7 @@ def test_scheduler_connector_config_validation(
 
 def test_inline_instance_runs_no_object_code():
     # Without a key prefix every request returns inline rows, even one that
-    # carries a namespace: no run, write or object size, nothing to flush.
+    # carries a cache salt: no run, write or object size, nothing to flush.
     scheduler = create_scheduler(enable_prefix_caching=True)
     conn = create_aux_output_scheduler_connector(
         scheduler.vllm_config, scheduler.kv_cache_manager
@@ -705,7 +712,7 @@ def test_inline_instance_runs_no_object_code():
     scheduler.add_request(_requests(["r"], 40, 2)[0])
     meta = scheduler.schedule().aux_output_connector_metadata
     assert meta is not None and meta.requests == {"r": 0}
-    assert (meta.namespace_runs, meta.object_writes, meta.object_block_size) == (
+    assert (meta.object_runs, meta.object_writes, meta.object_block_size) == (
         None,
         None,
         0,

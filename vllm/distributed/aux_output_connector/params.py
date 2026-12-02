@@ -6,9 +6,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from vllm.distributed.aux_output_connector.object_store import (
-    aux_namespace_cache_salt,
-)
+from vllm.distributed.aux_output_connector.object_store import aux_object_cache_salt
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
 
@@ -28,8 +26,8 @@ def prepare_aux_request(
 ) -> str | None:
     """Check a request's auxiliary-output parameters on its own copy of them
     and fold the deprecated prompt-start alias. Returns its cache salt: with
-    `object_key_prefix` set, every request delivers objects and its namespace
-    scopes its prefix-cache hits."""
+    `object_key_prefix` set, every request delivers objects and runs with
+    `aux_object_cache_salt`."""
     if not 0 <= params.aux_prompt_start <= prompt_len:
         raise VLLMValidationError(
             f"aux_prompt_start must be between 0 and "
@@ -39,44 +37,20 @@ def prepare_aux_request(
         )
     if config.enabled:
         _fold_prompt_start_alias(params)
-    verify_aux_namespace(params)
-    namespace = params.aux_namespace
     if (key_prefix := config.object_key_prefix) is None or not config.enabled:
-        if namespace is not None:
-            raise VLLMValidationError(
-                "aux_namespace requires AuxOutputConfig.object_key_prefix and "
-                "enable_return_routed_experts.",
-                parameter="aux_namespace",
-            )
         return cache_salt
-    if namespace is None:
-        raise VLLMValidationError(
-            "aux_namespace is required while AuxOutputConfig.object_key_prefix is set.",
-            parameter="aux_namespace",
-        )
-    if resumable:
-        raise VLLMValidationError(
-            "aux_namespace does not support streaming input.",
-            parameter="aux_namespace",
-        )
-    return aux_namespace_cache_salt(key_prefix, namespace, cache_salt)
-
-
-def verify_aux_namespace(params: SamplingParams) -> None:
-    """Check that `aux_namespace`, if set, is non-empty and that the request
-    has no stop strings and `n == 1`."""
-    if (namespace := params.aux_namespace) is None:
-        return
-    if not namespace:
-        reason = "must not be empty"
-    elif params.stop:
-        reason = "does not support stop strings; use stop_token_ids"
+    if params.stop:
+        reason, parameter = "stop strings; use stop_token_ids", "stop"
     elif params.n > 1:
-        reason = "does not support n > 1"
+        reason, parameter = "n > 1", "n"
+    elif resumable:
+        reason, parameter = "streaming input", None
     else:
-        return
+        return aux_object_cache_salt(key_prefix, cache_salt)
     raise VLLMValidationError(
-        f"aux_namespace {reason}.", parameter="aux_namespace", value=namespace
+        "An engine with AuxOutputConfig.object_key_prefix set does not support "
+        f"{reason}.",
+        parameter=parameter,
     )
 
 

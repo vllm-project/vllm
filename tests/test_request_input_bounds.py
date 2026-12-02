@@ -21,7 +21,10 @@ from pydantic import ValidationError
 import vllm.envs as envs
 from vllm import SamplingParams
 from vllm.config import AuxOutputConfig
-from vllm.distributed.aux_output_connector.object_store import aux_namespace_cache_salt
+from vllm.distributed.aux_output_connector.object_store import (
+    aux_object_cache_salt,
+    client_cache_salt,
+)
 from vllm.engine.arg_utils import EngineArgs
 from vllm.entrypoints.generate.beam_search.utils import get_beam_search_score
 from vllm.entrypoints.openai.chat_completion.protocol import (
@@ -241,58 +244,59 @@ def test_aux_prompt_start_validated_before_engine_submission(
 
 
 @pytest.mark.parametrize(
-    "key_prefix,enabled,resumable,stop,error",
+    "key_prefix,enabled,cache_salt,kwargs,resumable,error",
     [
-        ("job", True, False, None, None),
-        (None, True, False, None, "requires AuxOutputConfig.object_key_prefix"),
-        ("job", False, False, None, "enable_return_routed_experts"),
-        ("job", True, True, None, "streaming input"),
-        ("job", True, False, ["END"], "stop strings"),
+        ("job", True, "user", {}, False, None),
+        ("job", True, None, {}, False, None),
+        (None, True, "user", {}, False, None),
+        ("job", False, "user", {}, False, None),
+        ("job", True, "user", {}, True, "streaming input"),
+        ("job", True, "user", {"stop": ["END"]}, False, "stop strings"),
+        ("job", True, None, {"n": 2}, False, "n > 1"),
     ],
-    ids=["accepted", "no-prefix", "aux-disabled", "resumable", "stop-strings"],
+    ids=[
+        "objects",
+        "objects-without-cache-salt",
+        "inline",
+        "aux-disabled",
+        "resumable",
+        "stop-strings",
+        "parallel-sampling",
+    ],
 )
-def test_aux_namespace_validated_before_engine_submission(
-    key_prefix, enabled, resumable, stop, error
+def test_object_requests_validated_before_engine_submission(
+    key_prefix, enabled, cache_salt, kwargs, resumable, error
 ):
+    # With a key prefix every request delivers objects, with or without a
+    # cache salt: its salt is folded with the key prefix.
     processor = _mock_input_processor()
     processor.vllm_config.aux_output_config = AuxOutputConfig(
         enable_return_routed_experts=enabled, object_key_prefix=key_prefix
     )
-    prompt = {"type": "token", "prompt_token_ids": [1, 2, 3], "cache_salt": "user"}
-    params = SamplingParams(aux_namespace="g/0")
-    if stop is not None:
-        params.stop = stop
+    prompt = {"type": "token", "prompt_token_ids": [1, 2, 3], "cache_salt": cache_salt}
+    params = SamplingParams(n=kwargs.get("n", 1))
+    params.stop = kwargs.get("stop", [])
     args = ("request", prompt, params, ("generate",))
     if error is None:
         request = InputProcessor.process_inputs(processor, *args, resumable=resumable)
-        assert request.sampling_params.aux_namespace == "g/0"
-        assert request.cache_salt == aux_namespace_cache_salt(key_prefix, "g/0", "user")
+        folded = key_prefix is not None and enabled
+        assert request.cache_salt == (
+            aux_object_cache_salt(key_prefix, cache_salt) if folded else cache_salt
+        )
         return
     with pytest.raises(VLLMValidationError, match=error) as exc_info:
         InputProcessor.process_inputs(processor, *args, resumable=resumable)
-    assert exc_info.value.parameter == "aux_namespace"
+    assert "object_key_prefix" in str(exc_info.value)
 
 
-def test_aux_namespace_cache_salt_isolation_and_required_namespace():
-    salts = [None, "user", "a/g", '["a", "g", null]']
+def test_object_cache_salt_separates_scopes():
+    salts = [None, "", "user", "a/g", '["a", "g"]', '["a", null]']
     outputs = salts + [
-        aux_namespace_cache_salt(p, ns, s)
-        for p in ("a", "b")
-        for ns in ("g", "h", "g/h")
-        for s in salts
+        aux_object_cache_salt(prefix, salt) for prefix in ("a", "b") for salt in salts
     ]
     assert len(set(outputs)) == len(outputs)
-
-    # With a key prefix every request delivers objects and needs a namespace.
-    processor = _mock_input_processor()
-    processor.vllm_config.aux_output_config = AuxOutputConfig(
-        enable_return_routed_experts=True, object_key_prefix="job"
-    )
-    tokens = {"type": "token", "prompt_token_ids": [1, 2, 3]}
-    with pytest.raises(VLLMValidationError, match="aux_namespace is required"):
-        InputProcessor.process_inputs(
-            processor, "plain", tokens, SamplingParams(), ("generate",)
-        )
+    for salt in salts:
+        assert client_cache_salt(aux_object_cache_salt("a", salt)) == salt
 
 
 def _process_inputs_with_max_model_len(

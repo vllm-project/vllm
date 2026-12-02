@@ -453,10 +453,6 @@ class SamplingParams(
     aux_prompt_start: int = 0
     """Leading prompt positions whose auxiliary outputs are not returned, e.g.
     the prefix returned in earlier turns."""
-    aux_namespace: str | None = None
-    """The namespace of the request's auxiliary-output objects, required while
-    `AuxOutputConfig.object_key_prefix` is set: only requests of one namespace
-    share prefix-cache blocks and objects."""
 
     @staticmethod
     def from_optional(

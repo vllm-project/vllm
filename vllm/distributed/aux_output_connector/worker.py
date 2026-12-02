@@ -636,7 +636,7 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
         # Step outputs in flight keep the runs they cover.
         for request_id in metadata.finished_requests:
             del self._runs[request_id]
-        for request_id in metadata.namespace_runs or ():
+        for request_id in metadata.object_runs or ():
             self._runs[request_id] = _ObjectRun(metadata.object_block_size)
 
     def _close_output_storage(self) -> None:

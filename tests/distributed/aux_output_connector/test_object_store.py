@@ -22,10 +22,12 @@ from tests.distributed.aux_output_connector.utils import (
 )
 from vllm.distributed.aux_output_connector import object_store
 from vllm.distributed.aux_output_connector.object_store import (
+    DEFAULT_AUX_SALT_DIR,
     AuxObjectWriter,
     MooncakeAuxObjectStore,
-    aux_namespace_prefix,
     aux_prefix,
+    aux_salt_dir,
+    aux_salt_prefix,
     create_aux_object_store,
     read_aux_rows,
 )
@@ -159,7 +161,7 @@ def test_store_creation_config_and_errors(tmp_path, monkeypatch):
         MooncakeAuxObjectStore.create(paths["emb"])
     clients[0].remove_by_regex = lambda pattern, force: -900  # type: ignore[method-assign]
     with pytest.raises(RuntimeError, match="under 'job/g/': -900"):
-        s_def.remove_prefix(aux_namespace_prefix("job", "g"))
+        s_def.remove_prefix(aux_salt_prefix("job", "g"))
     assert isinstance(
         create_aux_object_store("mooncake", {"config_path": paths["obj"]}),
         MooncakeAuxObjectStore,
@@ -182,31 +184,45 @@ def test_store_creation_config_and_errors(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "prefix,ns",
+    "prefix,salt",
     [("job", "g"), ("a.b", "g.0/s-0"), ("p+q*r?(x)[y]{z}|^$\\k", "g")],
-    ids=["plain", "dots-nested", "regex-chars"],
+    ids=["plain", "dots-slash", "regex-chars"],
 )
 @pytest.mark.parametrize("kind", ["mooncake", "dict"])
-def test_release_prefixes_escape_and_match_nested(prefix, ns, kind):
+def test_release_prefixes_escape_and_match_exactly(prefix, salt, kind):
     store = client = DictObjectStore() if kind == "dict" else fake_store()[0]
     if kind == "mooncake":
         client, store = fake_store()
+    salt_dir = aux_salt_dir(salt)
     keys = [
-        f"{prefix}/{ns}/ab",
-        f"{prefix}/{ns}/sub/cd",
-        f"{prefix}/{ns}x/ab",
-        f"{prefix}x/{ns}/ab",
-        f"x{prefix}/{ns}/ab",
+        f"{prefix}/{salt_dir}/ab",
+        f"{prefix}/{salt_dir}/tail-cd",
+        f"{prefix}/{salt_dir}x/ab",
+        f"{prefix}x/{salt_dir}/ab",
+        f"x{prefix}/{salt_dir}/ab",
     ]
     for pfx, expected in (
         (aux_prefix(prefix), keys[:3]),
-        (aux_namespace_prefix(prefix, ns), keys[:2]),
+        (aux_salt_prefix(prefix, salt), keys[:2]),
     ):
         store.put_batch(keys, [b"r"] * len(keys))
         store.remove_prefix(pfx)
         for pat in getattr(client, "patterns", []):
             assert set(re.findall(r"\\(.)", pat)) <= set("^$\\.*+?()[]{}|")
         assert [k for k in keys if k not in client.objects] == expected
+
+
+def test_salt_prefix_removes_only_its_own_salt():
+    # Directories hold no `/`, none starts another's keys, and no salt maps
+    # to the directory of requests without one.
+    salts = [None, "", "a", "a/b", "a/", "a%2Fb", "@none", "..", "é"]
+    keys = [f"p/{aux_salt_dir(salt)}/ab" for salt in salts]
+    assert len(set(keys)) == len(keys) and keys[0] == f"p/{DEFAULT_AUX_SALT_DIR}/ab"
+    for salt, key in zip(salts, keys):
+        store = DictObjectStore()
+        store.put_batch(keys, [b"r"] * len(keys))
+        store.remove_prefix(aux_salt_prefix("p", salt))
+        assert [k for k in keys if k not in store.objects] == [key]
 
 
 def test_writer_retry_drop_marker_and_close(monkeypatch):
