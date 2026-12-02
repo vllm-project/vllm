@@ -2,13 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """FlashInfer autotune warmup cache."""
 
-import gc
 import json
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any
 
 import regex as re
-import torch
 
 from vllm.distributed.parallel_state import get_world_group
 from vllm.logger import init_logger
@@ -19,8 +17,8 @@ from vllm.model_executor.model_loader.weight_cache.artifact_store import (
     artifact_key,
 )
 from vllm.model_executor.model_loader.weight_cache.utils import (
-    build_warmup_runner,
     is_draft_model_cacheable,
+    warmup_runner,
 )
 from vllm.model_executor.model_loader.weight_cache.warmup_cache.base import WarmupCache
 from vllm.model_executor.warmup.flashinfer_autotune_cache import (
@@ -79,16 +77,7 @@ class FlashInferWarmupCache(WarmupCache):
             return
         from vllm.model_executor.warmup.kernel_warmup import flashinfer_autotune
 
-        try:
-            current_platform.update_block_size_for_backend(vllm_config)
-            runner = build_warmup_runner(
-                vllm_config,
-                daemon.device_index,
-                is_draft=daemon.is_draft,
-                model_config=daemon.model_config,
-            )
-            assert daemon.model is not None, "warmup ran before load_model"
-            runner.load_model(model=daemon.model)
+        with warmup_runner(daemon) as runner:
             # Shared stores come before D2D: they are built for read fan-out.
             if not self._adopt_from_stores(runner):
                 transport.adopt(self, runner)
@@ -101,10 +90,6 @@ class FlashInferWarmupCache(WarmupCache):
                 daemon.global_rank,
             )
             self._publish_autotune_table(runner)
-        finally:
-            # Free the runner and activations; the daemon's weights are untouched.
-            gc.collect()
-            torch.accelerator.empty_cache()
 
     def request_params(self, runner: "GPUModelRunner") -> dict[str, Any]:
         return {
