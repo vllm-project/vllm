@@ -141,9 +141,13 @@ def test_store_creation_config_and_errors(tmp_path, monkeypatch):
     monkeypatch.setenv("MOONCAKE_CONFIG_PATH", paths["kv"])
     clients, connected = [], []
     mod = types.ModuleType("mooncake.store")
-    mod.MooncakeDistributedStore = lambda: (  # type: ignore[attr-defined]
-        clients.append(FakeMooncake()) or clients[-1]
-    )
+
+    def _make_client():
+        client = FakeMooncake()
+        clients.append(client)
+        return client
+
+    mod.MooncakeDistributedStore = _make_client  # type: ignore[attr-defined]
     mod.ReplicateConfig = SimpleNamespace  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "mooncake", types.ModuleType("mooncake"))
     monkeypatch.setitem(sys.modules, "mooncake.store", mod)

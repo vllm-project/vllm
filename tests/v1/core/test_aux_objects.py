@@ -286,6 +286,7 @@ def _check(engine: _Engine):
         if aborted and objects is None:
             continue
         assert objects is not None
+        assert req.sampling_params is not None
         start = req.sampling_params.routed_experts_prompt_start
         first, end = start - start % _BLOCK, num_tokens - 1
         assert len({k for k, _, _ in objects}) == len(objects)
@@ -610,7 +611,12 @@ def test_object_run_and_worker_step_batching(rows_first):
     worker = _worker(store)
     puts: list[list[str]] = []
     orig_put = worker._writer.put
-    worker._writer.put = lambda o: (puts.append([k for k, _ in o]), orig_put(o))[1]
+
+    def _record_put(o):
+        puts.append([k for k, _ in o])
+        return orig_put(o)
+
+    worker._writer.put = _record_put
     worker.begin_step(
         AuxOutputConnectorMetadata(
             0, {}, {}, (), object_runs=["r", "s"], object_block_size=_BLOCK
@@ -698,11 +704,11 @@ def test_scheduler_connector_config_validation(
         ),
     )
     if key_prefix is None:
-        conn = InlineAuxOutputSchedulerConnector(kv, 4)
-        assert (conn._group_id, conn._block_size) == expected
+        inline_conn = InlineAuxOutputSchedulerConnector(kv, 4)
+        assert (inline_conn._group_id, inline_conn._block_size) == expected
     elif isinstance(expected, tuple):
-        conn = ObjectAuxOutputSchedulerConnector(kv, key_prefix)
-        assert (conn._group_id, conn._object_size) == expected
+        obj_conn = ObjectAuxOutputSchedulerConnector(kv, key_prefix)
+        assert (obj_conn._group_id, obj_conn._object_size) == expected
     else:
         with pytest.raises(ValueError, match=re.escape(expected)):
             ObjectAuxOutputSchedulerConnector(kv, key_prefix)

@@ -2073,9 +2073,10 @@ async def test_serve_tokens_returns_the_final_aux_objects(stream: bool):
     response = await serving.serve_tokens(request)
     expected = [list(entry) for entry in objects]
     if stream:
-        parsed = _parse_sse_chunks([chunk async for chunk in response])
+        parsed = await _collect_sse(response)
         choices = [c["choices"][0] for c in parsed if c != "[DONE]"]
         assert [c.get("aux_objects") for c in choices] == [None, expected]
     else:
+        assert isinstance(response, GenerateTokensResponse)
         choice = response.model_dump(mode="json")["choices"][0]
         assert choice["aux_objects"] == expected
