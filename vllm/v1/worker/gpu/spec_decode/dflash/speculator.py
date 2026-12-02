@@ -49,6 +49,8 @@ class DFlashSpeculator(DraftModelSpeculator):
     # load_draft_model.
     shared_head_dtype: torch.dtype | None = None
     _speculator_name = "DFlash"  # For logging, so we can share methods with subclasses
+    # Every draft step builds (or updates in its graph) its own attention metadata.
+    reads_target_draft_attn_metadata = False
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         parallel_config = vllm_config.parallel_config

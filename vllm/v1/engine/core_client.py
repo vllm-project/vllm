@@ -50,6 +50,7 @@ from vllm.v1.engine import (
     EngineCoreRequest,
     EngineCoreRequestType,
     EngineHealthState,
+    FinishReason,
     KVCacheGroupMetadata,
     PauseMode,
     ReconfigureDistributedRequest,
@@ -59,6 +60,7 @@ from vllm.v1.engine import (
 from vllm.v1.engine.coordinator import DPCoordinator
 from vllm.v1.engine.core import EngineCore, EngineCoreProc
 from vllm.v1.engine.exceptions import EngineDeadError
+from vllm.v1.engine.prompt_ship import ClientPromptShip
 from vllm.v1.engine.tensor_ipc import TensorIpcSender
 from vllm.v1.engine.utils import (
     CoreEngineActorManager,
@@ -1234,6 +1236,13 @@ class AsyncMPClient(MPClient):
         self.client_count = client_count
         self.client_index = client_index
         self.outputs_queue = asyncio.Queue[EngineCoreOutputs | Exception]()
+        # Suffix-only prompt shipment (vllm/v1/engine/prompt_ship.py); the
+        # event loop is the only user (send path + output task), no locking.
+        self.prompt_ship: ClientPromptShip | None = (
+            ClientPromptShip()
+            if vllm_config.scheduler_config.prompt_suffix_shipment
+            else None
+        )
 
         # locally-cached engine status
         self._engine_status: dict[int, dict] = {}
@@ -1268,6 +1277,7 @@ class AsyncMPClient(MPClient):
         _self_ref = weakref.ref(self)
         output_socket = resources.output_socket
         assert output_socket is not None
+        ship = self.prompt_ship
 
         notification_callback_handler: (
             Callable[[AsyncMPClient, Sequence[Any]], Any] | None
@@ -1310,6 +1320,15 @@ class AsyncMPClient(MPClient):
                             )
                         continue
 
+                    if ship is not None and ship.inflight:
+                        for o in outputs.outputs:
+                            if o.finish_reason is not None:
+                                ship.finished(
+                                    o.request_id,
+                                    o.finish_reason
+                                    in (FinishReason.ERROR, FinishReason.ABORT),
+                                )
+
                     if output_handler is not None:
                         assert _self_ref is not None
                         _self = _self_ref()
@@ -1349,6 +1368,10 @@ class AsyncMPClient(MPClient):
         if engine is None:
             engine = self.core_engine
 
+        if self.prompt_ship is not None and request_type == EngineCoreRequestType.ADD:
+            # Synchronous with the send below: the engine sees ADDs in the
+            # order the store was updated.
+            request = self.prompt_ship.prepare(request, engine)
         message = (request_type.value, *self.encoder.encode(request))
         return self._send_input_message(message, engine)
 

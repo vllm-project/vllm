@@ -29,6 +29,12 @@ class _InputOptions(TypedDict):
     cache_salt: NotRequired[str]
     """Optional cache salt to be used for prefix caching."""
 
+    server_tokenized: NotRequired[bool]
+    """Set by a renderer on prompts whose token ids it produced itself with the
+    server's tokenizer (e.g. from a chat template), so the input processor skips
+    the out-of-vocabulary scan of those ids. Never set for user-supplied ids:
+    `BaseRenderer` drops the key from user prompts and prompt extras."""
+
 
 class TokensInput(_InputOptions):
     """Represents token-based input to the engine."""

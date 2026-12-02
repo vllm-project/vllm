@@ -3076,3 +3076,76 @@ class TestPostprocessMambaFusedKernel:
             atol=0,
             msg="DS num_accepted_tokens result is wrong",
         )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_fast_launch_postprocess_folds_accepted_counts() -> None:
+    """`fast_launch` with `num_sampled` (accepted counts derived in the kernel,
+    batch-sized temporal tiles) leaves the same states and accepted counts as the
+    stock scatter + snapshot + 16-tile launch."""
+    device = torch.device("cuda:0")
+    cfg = _TestConfig()
+    torch.manual_seed(5)
+    layer_names = [f"layer_{i}" for i in range(cfg.num_layers)]
+    kv_cache_config = _make_kv_cache_config(cfg, layer_names)
+    _, _, conv_a, temporal_a, _, fwd_a = _make_dual_states(cfg, layer_names, device)
+    conv_b = [s.clone() for s in conv_a]
+    temporal_b = [s.clone() for s in temporal_a]
+    fwd_b = {
+        name: _make_mock_attention(c, t)
+        for name, c, t in zip(layer_names, conv_b, temporal_b)
+    }
+
+    # Batch rows -> request slots, and per row (block size 16):
+    #   running 63, sampled 3: new 65, copy to block 3 == src (reset to 1)
+    #   running 33, sampled 2: new 34, no copy
+    #   running 47, sampled 4: new 50, copy from block 1 to block 2
+    #   running 16, sampled 0: accepted 1, new 16, self-copy skipped (reset)
+    idx_mapping = [2, 0, 3, 1]
+    running = [63, 33, 47, 16]
+    num_sampled = [3, 2, 4, 0]
+    src_block = [3, 1, 1, 0]
+    num_reqs = len(idx_mapping)
+
+    def by_slot(values: list[int]) -> torch.Tensor:
+        out = torch.zeros(cfg.max_num_reqs, dtype=torch.int32)
+        for row, slot in enumerate(idx_mapping):
+            out[slot] = values[row]
+        return out.to(device)
+
+    new_computed = by_slot([r + max(n, 1) - 1 for r, n in zip(running, num_sampled)])
+    state_idx = by_slot(src_block)
+    idx_gpu = torch.tensor(idx_mapping, dtype=torch.int32, device=device)
+    sampled_gpu = torch.tensor(num_sampled, dtype=torch.int32, device=device)
+    block_table = torch.arange(
+        cfg.max_num_reqs * 8, dtype=torch.int32, device=device
+    ).view(cfg.max_num_reqs, 8) % cfg.num_blocks
+
+    def run(fwd, fast: bool) -> torch.Tensor:
+        ctx = _make_gpu_ctx(cfg, kv_cache_config, device, fwd)
+        ctx.initialize_from_forward_context(
+            kv_cache_config, fwd, _COPY_FUNCS, [block_table]
+        )
+        ctx.fast_launch = fast
+        accepted = torch.full((cfg.max_num_reqs,), 7, dtype=torch.int32, device=device)
+        if not fast:
+            # The stock scatter of max(num_sampled, 1) before the postprocess.
+            accepted[idx_gpu.long()] = torch.clamp(sampled_gpu, min=1)
+        ctx.run_fused_postprocess_align(
+            num_reqs,
+            accepted,
+            state_idx,
+            new_computed,
+            idx_gpu,
+            sampled_gpu if fast else None,
+        )
+        torch.accelerator.synchronize()
+        return accepted
+
+    accepted_a = run(fwd_a, fast=False)
+    accepted_b = run(fwd_b, fast=True)
+    assert torch.equal(accepted_a, accepted_b)
+    assert accepted_a[idx_mapping[0]] == 1 and accepted_a[idx_mapping[2]] == 4
+    for i in range(cfg.num_layers):
+        torch.testing.assert_close(conv_b[i], conv_a[i], rtol=0, atol=0)
+        torch.testing.assert_close(temporal_b[i], temporal_a[i], rtol=0, atol=0)

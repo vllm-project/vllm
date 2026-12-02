@@ -14,8 +14,11 @@ def prepare_dcp_local_seq_lens(
     cp_interleave: int,
     *,
     num_reqs_padded: int | None = None,
+    launch_pdl: bool = False,
 ) -> torch.Tensor | None:
-    """Populate caller-owned storage and return its padded view, or None without DCP."""
+    """Populate caller-owned storage and return its padded view, or None without DCP.
+    `launch_pdl`: launch with programmatic dependent launch (the caller checks
+    the device supports it)."""
     assert dcp_size > 1
 
     max_num_reqs = dcp_local_seq_lens.shape[0]
@@ -30,6 +33,7 @@ def prepare_dcp_local_seq_lens(
         num_reqs,
         max_num_reqs,
         BLOCK_SIZE,
+        launch_pdl=launch_pdl,
     )
     return dcp_local_seq_lens[:num_reqs_padded]
 
@@ -44,7 +48,10 @@ def _dcp_local_seq_lens_kernel(
     num_reqs,
     max_num_reqs,
     BLOCK_SIZE: tl.constexpr,
+    launch_pdl: tl.constexpr = False,
 ):
+    if launch_pdl:
+        tl.extra.cuda.gdc_wait()
     pid = tl.program_id(0)
     block = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
 

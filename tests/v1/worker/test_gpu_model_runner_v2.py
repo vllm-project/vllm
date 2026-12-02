@@ -556,6 +556,10 @@ def test_qsa_circular_group_uses_custom_slot_mapping(monkeypatch):
 
     assert captured["max_num_blocks_per_group"] == [1, 1]
     assert captured["slot_mapping_enabled"] == [False, True]
+    # Stock step prep unless the model state sets fast_step_prep.
+    assert captured["fast_step_prep"] is False
+    assert captured["launch_pdl"] is False
+    assert runner.step_attn_groups is runner.attn_groups
 
 
 @pytest.mark.parametrize(

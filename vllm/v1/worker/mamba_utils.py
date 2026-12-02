@@ -35,6 +35,56 @@ logger = init_logger(__name__)
 # 16 saturates HBM on H100/GB200 across the reqs=8..128 range in
 # microbenchmarks
 _TEMPORAL_TILES = 16
+# With `MambaSpecDecodeGPUContext.fast_launch`: the V2 align kernels run every
+# step, and on most steps no request crosses a block boundary, so every CTA
+# checks its request and exits and the launch costs about one wave per ~1024
+# CTAs (~1.5 us vs ~9.4 us for 17664 CTAs on Rubin). The tiles only split the
+# copy, so every tile count copies the same bytes.
+_MAX_ALIGN_CTAS = 1024
+
+
+def _align_temporal_tiles(num_reqs: int, num_states: int) -> int:
+    """Temporal tiles for the V2 align kernels: _TEMPORAL_TILES, halved until
+    the grid has at most _MAX_ALIGN_CTAS CTAs."""
+    tiles = _TEMPORAL_TILES
+    while tiles > 1 and num_reqs * num_states * tiles > _MAX_ALIGN_CTAS:
+        tiles //= 2
+    return tiles
+
+
+# (kernel, num_states, constexpr flags) whose TEMPORAL_TILES variants are compiled.
+_ALIGN_TILE_VARIANTS: set[tuple] = set()
+
+
+def _launch_align_kernel(
+    kernel, num_reqs: int, num_states: int, args: tuple, kwargs: dict
+) -> None:
+    """Launch a V2 align kernel on a (num_reqs, num_states, tiles) grid with the
+    tiles of `_align_temporal_tiles`.
+
+    TEMPORAL_TILES then depends on num_reqs, so warmup steps with large batches
+    would leave the few-request variants to the first serving step (a JIT
+    warmup gap). The first launch of each specialization therefore compiles
+    every variant a batch of 1..N requests can pick (Triton warmup, no launch).
+    """
+    flags = tuple(
+        sorted(
+            (k, v)
+            for k, v in kwargs.items()
+            if isinstance(v, (bool, int, str)) or v is None
+        )
+    )
+    key = (id(kernel), num_states, flags)
+    if key not in _ALIGN_TILE_VARIANTS:
+        _ALIGN_TILE_VARIANTS.add(key)
+        tiles = _align_temporal_tiles(1, num_states)
+        while tiles >= 1:
+            kernel.warmup(
+                *args, grid=(1, num_states, tiles), TEMPORAL_TILES=tiles, **kwargs
+            )
+            tiles //= 2
+    tiles = _align_temporal_tiles(num_reqs, num_states)
+    kernel[(num_reqs, num_states, tiles)](*args, TEMPORAL_TILES=tiles, **kwargs)
 
 
 @triton.jit(do_not_specialize=["num_requests"])
@@ -54,7 +104,10 @@ def get_aligned_state_indices_multi_group_kernel(
     NUM_STATE_SLOTS: tl.constexpr,
     BLOCK_STATE_SLOTS: tl.constexpr,
     BLOCK_ROWS: tl.constexpr,
+    launch_pdl: tl.constexpr = False,
 ):
+    if launch_pdl:
+        tl.extra.cuda.gdc_wait()
     rows = tl.program_id(0) * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS)
     valid_row = rows < num_requests
 
@@ -415,6 +468,12 @@ def postprocess_mamba_fused_kernel(
     # 3D grid (num_reqs, total_states, TEMPORAL_TILES). Default 1 preserves
     # the existing 2D-grid contract.
     TEMPORAL_TILES: tl.constexpr = 1,
+    # FROM_NUM_SAMPLED: the accepted count is max(num_sampled[batch_idx], 1), and
+    # this kernel writes it (or the reset 1) to num_accepted_tokens_out itself, so
+    # the caller neither scatters it nor snapshots the buffer (needs idx_mapping).
+    num_sampled_ptr=None,
+    FROM_NUM_SAMPLED: tl.constexpr = False,
+    launch_pdl: tl.constexpr = False,
 ):
     """Fused GPU kernel for postprocess_mamba that computes decisions AND performs
     mamba state copies without any CPU-GPU synchronization.
@@ -427,6 +486,8 @@ def postprocess_mamba_fused_kernel(
     The kernel indexes directly into pre-flattened metadata arrays using
     program_id(1). The grid dimensions encode the total state count.
     """
+    if launch_pdl:
+        tl.extra.cuda.gdc_wait()
     batch_idx = tl.program_id(0)
     state_idx = tl.program_id(1)
     tile_idx = tl.program_id(2)
@@ -443,7 +504,10 @@ def postprocess_mamba_fused_kernel(
         req_idx = batch_idx
 
     # Compute decision logic (mirrors postprocess_mamba Python reference)
-    num_accepted = tl.load(num_accepted_tokens_ptr + req_idx)
+    if FROM_NUM_SAMPLED:
+        num_accepted = tl.maximum(tl.load(num_sampled_ptr + batch_idx), 1)
+    else:
+        num_accepted = tl.load(num_accepted_tokens_ptr + req_idx)
     src_block_idx = tl.load(mamba_state_idx_ptr + req_idx)
 
     if PRECOMPUTED_NEW_COMPUTED:
@@ -462,13 +526,25 @@ def postprocess_mamba_fused_kernel(
         block_size,
     )
 
+    if FROM_NUM_SAMPLED and state_idx == 0 and tile_idx == 0:
+        # The scatter of the accepted count and its reset, in one store.
+        reset = needs_copy & (src_block_idx == dest_block_idx)
+        tl.store(
+            num_accepted_tokens_out_ptr + req_idx, tl.where(reset, 1, num_accepted)
+        )
+
     if not needs_copy:
         return
 
     # Update accepted-token count before early exits (per-request, so only
     # state_idx == 0 writes). Also guard on tile_idx == 0 so tiles > 0
     # (when TEMPORAL_TILES > 1) do not duplicate the store.
-    if src_block_idx == dest_block_idx and state_idx == 0 and tile_idx == 0:
+    if (
+        not FROM_NUM_SAMPLED
+        and src_block_idx == dest_block_idx
+        and state_idx == 0
+        and tile_idx == 0
+    ):
         tl.store(num_accepted_tokens_out_ptr + req_idx, 1)
 
     # Skip no-op self-copy.
@@ -520,6 +596,7 @@ def preprocess_mamba_align_fused_kernel(
     BLOCK_SIZE: tl.constexpr,
     MAMBA_BLOCK_SIZE: tl.constexpr,
     HAS_IDX_MAPPING: tl.constexpr = True,
+    launch_pdl: tl.constexpr = False,
 ):
     """Fused align preprocess: emit the pre-copy src column/offset AND advance
     state_idx in a single launch (V2 align).
@@ -535,6 +612,8 @@ def preprocess_mamba_align_fused_kernel(
          accepted-token bias. The pre-copy moves the ReplaySSM ring trackers
          with the rest of the page.
     """
+    if launch_pdl:
+        tl.extra.cuda.gdc_wait()
     offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offsets < num_reqs
     if HAS_IDX_MAPPING:
@@ -587,6 +666,7 @@ def precopy_mamba_align_fused_kernel(
     # TEMPORAL_TILES: see postprocess_mamba_fused_kernel. Default 1 preserves
     # the 2D-grid contract; > 1 requires a 3D grid.
     TEMPORAL_TILES: tl.constexpr = 1,
+    launch_pdl: tl.constexpr = False,
 ):
     """Pre-copy mamba state across block boundaries.
 
@@ -601,6 +681,8 @@ def precopy_mamba_align_fused_kernel(
     a batch-to-state idx_mapping; HAS_IDX_MAPPING=False is for arrays already
     staged in batch order.
     """
+    if launch_pdl:
+        tl.extra.cuda.gdc_wait()
     batch_idx = tl.program_id(0)
     state_idx = tl.program_id(1)
     tile_idx = tl.program_id(2)
@@ -797,6 +879,12 @@ class MambaSpecDecodeGPUContext:
 
     # Flag to track if metadata has been populated
     is_initialized: bool = False
+    # Set by the model state (`ModelState.fast_step_prep`): the align copy
+    # kernels size their temporal tiles to the batch (`_launch_align_kernel`),
+    # and `launch_pdl` launches the per-step kernels with programmatic dependent
+    # launch. Both keep every value; off is the stock launch.
+    fast_launch: bool = False
+    launch_pdl: bool = False
     # Persistent all-layer ReplaySSM descriptors, populated with the cache
     # addresses on first real forward. None without ReplaySSM trackers.
     replayssm: ReplaySSMModelContext | None = None
@@ -1145,6 +1233,7 @@ class MambaSpecDecodeGPUContext:
             NUM_STATE_SLOTS=num_state_slots,
             BLOCK_STATE_SLOTS=triton.next_power_of_2(num_state_slots),
             BLOCK_ROWS=block_rows,
+            launch_pdl=self.launch_pdl,
             num_warps=1,
         )
         return self.aligned_state_indices[:, :num_reqs]
@@ -1172,8 +1261,7 @@ class MambaSpecDecodeGPUContext:
         if num_reqs == 0 or not self.is_initialized:
             return
         total_states = self.num_states
-        grid = (num_reqs, total_states, _TEMPORAL_TILES)
-        precopy_mamba_align_fused_kernel[grid](
+        args = (
             state_idx_gpu,
             src_col_gpu,
             token_bias_gpu,
@@ -1189,11 +1277,22 @@ class MambaSpecDecodeGPUContext:
             self.state_dim_row_stride,
             idx_mapping,
             num_reqs,
+        )
+        kwargs = dict(
             COPY_BLOCK_SIZE=1024,
             CONV_STATE_DIM_FIRST=is_conv_state_dim_first(),
             HAS_IDX_MAPPING=idx_mapping is not None,
             ZERO_TEMPORAL_TOKEN_BIAS=self.replayssm is not None,
-            TEMPORAL_TILES=_TEMPORAL_TILES,
+        )
+        if self.fast_launch:
+            kwargs["launch_pdl"] = self.launch_pdl
+            _launch_align_kernel(
+                precopy_mamba_align_fused_kernel, num_reqs, total_states, args, kwargs
+            )
+            return
+        grid = (num_reqs, total_states, _TEMPORAL_TILES)
+        precopy_mamba_align_fused_kernel[grid](
+            *args, TEMPORAL_TILES=_TEMPORAL_TILES, **kwargs
         )
 
     def run_fused_postprocess_align(
@@ -1203,6 +1302,7 @@ class MambaSpecDecodeGPUContext:
         state_idx_gpu: torch.Tensor,
         new_num_computed_tokens_gpu: torch.Tensor,
         idx_mapping: torch.Tensor,
+        num_sampled: torch.Tensor | None = None,
     ) -> None:
         """V2 align postprocess: save the running state to the block-aligned
         position after spec-decode acceptance leaves the sequence non-aligned.
@@ -1213,18 +1313,23 @@ class MambaSpecDecodeGPUContext:
         `new_num_computed_tokens` already holds the post-step computed count
         (PRECOMPUTED_NEW_COMPUTED).
         `idx_mapping` maps batch row -> req-state slot (HAS_IDX_MAPPING).
+        `num_sampled` (per batch row; `fast_launch` only): the kernel derives each
+        accepted count from it and writes `num_accepted_tokens_gpu` itself (no
+        scatter before it, no snapshot; the snapshot is not refreshed).
         """
         if num_reqs == 0 or not self.is_initialized:
             return
+        assert num_sampled is None or self.fast_launch
 
-        # V2 reads non-contiguous idx_mapping positions, so snapshot the whole
-        # decision buffer rather than only [:num_reqs].
-        accepted_snapshot = self.num_accepted_tokens_snapshot
-        accepted_snapshot.copy_(num_accepted_tokens_gpu)
+        accepted_snapshot = num_accepted_tokens_gpu
+        if num_sampled is None:
+            # V2 reads non-contiguous idx_mapping positions, so snapshot the
+            # whole decision buffer rather than only [:num_reqs].
+            accepted_snapshot = self.num_accepted_tokens_snapshot
+            accepted_snapshot.copy_(num_accepted_tokens_gpu)
 
         total_states = self.num_states
-        grid = (num_reqs, total_states, _TEMPORAL_TILES)
-        postprocess_mamba_fused_kernel[grid](
+        args = (
             accepted_snapshot,
             state_idx_gpu,
             None,  # num_scheduled: unused under PRECOMPUTED_NEW_COMPUTED
@@ -1243,11 +1348,27 @@ class MambaSpecDecodeGPUContext:
             num_accepted_tokens_gpu,
             idx_mapping,
             num_reqs,
+        )
+        kwargs = dict(
             block_size=self.block_size,
             COPY_BLOCK_SIZE=1024,
             CONV_STATE_DIM_FIRST=is_conv_state_dim_first(),
             HAS_IDX_MAPPING=True,
             PRECOMPUTED_NEW_COMPUTED=True,
             SKIP_TEMPORAL_STATE_COPY=self.replayssm is not None,
-            TEMPORAL_TILES=_TEMPORAL_TILES,
         )
+        if self.fast_launch:
+            kwargs.update(
+                num_sampled_ptr=num_sampled,
+                FROM_NUM_SAMPLED=num_sampled is not None,
+                launch_pdl=self.launch_pdl,
+            )
+            _launch_align_kernel(
+                postprocess_mamba_fused_kernel, num_reqs, total_states, args, kwargs
+            )
+            return
+        grid = (num_reqs, total_states, _TEMPORAL_TILES)
+        postprocess_mamba_fused_kernel[grid](
+            *args, TEMPORAL_TILES=_TEMPORAL_TILES, **kwargs
+        )
+

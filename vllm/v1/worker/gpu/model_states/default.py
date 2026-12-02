@@ -32,6 +32,8 @@ from vllm.v1.worker.utils import AttentionGroup
 
 class DefaultModelState(ModelState):
     supports_prompt_embeds = True
+    # M-RoPE models are never trimmed (the scheduler checks uses_mrope).
+    supports_trimmed_new_requests = True
 
     def __init__(
         self,
@@ -100,6 +102,9 @@ class DefaultModelState(ModelState):
                 span_pad=getattr(self.model, "mm_prefix_span_leading_pad_modulus", 0),
             )[0]
         if self.rope_state is not None:
+            # M-RoPE positions are built from the whole prefill; the scheduler
+            # never trims the token ids of M-RoPE models.
+            assert new_req_data.prefill_token_start == 0
             # `prompt_embeds` is a passthrough modality with no grid info, but
             # M-RoPE assumes per-feature grids. Filter it out.
             mm_features = [

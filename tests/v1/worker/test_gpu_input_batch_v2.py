@@ -182,7 +182,9 @@ def test_prepare_dcp_local_seq_lens_uses_shared_buffer(monkeypatch):
         num_reqs,
         max_num_reqs,
         block_size,
+        launch_pdl=False,
     ):
+        assert not launch_pdl
         assert output is buffers.dcp_local_seq_lens
         assert seq_lens is batch.seq_lens
         assert (num_reqs, dcp_size, dcp_rank, cp_interleave) == (2, 4, 1, 16)

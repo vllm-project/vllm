@@ -174,6 +174,12 @@ class DraftModelSpeculator(BaseSpeculator):
     # forward's attention metadata. Otherwise the drafter rebuilds it.
     can_reuse_target_attn_metadata: bool = True
 
+    # Whether proposing reads the target step's attention metadata for the draft
+    # layers (e.g. a first draft step that reuses it). If not, a runner whose
+    # model state sets `fast_step_prep` builds no metadata for the draft-only
+    # attention groups in the target step.
+    reads_target_draft_attn_metadata: bool = True
+
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         assert vllm_config.speculative_config is not None
         parallel_config = vllm_config.parallel_config

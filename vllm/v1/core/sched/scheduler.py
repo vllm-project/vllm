@@ -6,6 +6,7 @@ import time
 from collections import defaultdict, deque
 from collections.abc import Iterable, Sequence
 from dataclasses import replace
+from importlib.metadata import entry_points
 from math import lcm
 from typing import Any
 
@@ -40,6 +41,7 @@ from vllm.multimodal.encoder_budget import MultiModalBudget
 from vllm.multimodal.inputs import MultiModalKwargsItem
 from vllm.multimodal.utils import get_mm_features_in_window
 from vllm.outputs import RequestError
+from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.block_pool import BlockFreeClock
 from vllm.v1.core.encoder_cache_manager import (
@@ -58,6 +60,7 @@ from vllm.v1.core.sched.output import (
     KVConnectorBlockState,
     NewRequestData,
     SchedulerOutput,
+    trim_new_request_data,
 )
 from vllm.v1.core.sched.pp_utils import PPMicrobatchCap
 from vllm.v1.core.sched.prefill_utils import WaitingPrefillEstimator
@@ -104,9 +107,52 @@ from vllm.v1.utils import record_function_or_nullcontext
 
 logger = init_logger(__name__)
 
+# Entry-point group of installed logits processor plugins (see
+# vllm.v1.worker.gpu.sample.logits_processor.loader.LOGITSPROCS_GROUP).
+_LOGITSPROCS_GROUP = "vllm.logits_processors"
+# Speculative methods whose drafter reads a request's earlier token ids.
+_TOKEN_HISTORY_SPEC_METHODS = ("ngram", "ngram_gpu", "suffix")
+
+
+def new_req_token_trim_supported(vllm_config: VllmConfig) -> bool:
+    """Whether new requests may ship only the token ids the workers read
+    (`SchedulerConfig.trim_new_request_token_ids`).
+
+    False when the option is off, or when an engine-wide worker-side reader of
+    a request's earlier token ids may be active: M-RoPE position setup,
+    token-history speculators (n-gram, suffix), watermarking and custom logits
+    processors (configured or installed as plugins). The CPU model runner keeps
+    whole token lists, so it is excluded too. The per-request readers are
+    checked by `trim_new_request_data`.
+    """
+    if not vllm_config.scheduler_config.trim_new_request_token_ids:
+        return False
+    if current_platform.is_cpu():
+        return False
+    model_config = vllm_config.model_config
+    speculative_config = vllm_config.speculative_config
+    if speculative_config is not None and (
+        speculative_config.method in _TOKEN_HISTORY_SPEC_METHODS
+        or speculative_config.speculator_config.prefer_dense_token_history
+    ):
+        return False
+    return not (
+        model_config.uses_mrope
+        or getattr(vllm_config, "watermark_config", None) is not None
+        or bool(model_config.logits_processors)
+        or len(entry_points(group=_LOGITSPROCS_GROUP)) > 0
+    )
+
+
+def _log_bucket(n: int) -> int:
+    return n.bit_length() if n < 1024 else 10 + n // 1024
+
 
 class Scheduler(SchedulerInterface):
     _encoder_cache_epoch: int = 0
+    # Set in __init__; the class default keeps stock behaviour for schedulers
+    # built without it (tests use object.__new__).
+    trim_new_req_token_ids: bool = False
 
     def __init__(
         self,
@@ -489,6 +535,11 @@ class Scheduler(SchedulerInterface):
         # In-flight empty step that no request needs; blocks should_schedule().
         self._idle_step: SchedulerOutput | None = None
         self._pending_encoder_input_ids: dict[str, set[int]] = {}
+        # A new request ships its token ids to the workers only from the first
+        # position they read (`trim_new_request_data`); off by default.
+        self.trim_new_req_token_ids = new_req_token_trim_supported(vllm_config)
+        self.num_new_reqs_trimmed = 0
+        self.num_new_reqs_untrimmed = 0
         # Scheduler iteration counter. Drives the PP+async decode-throttle
         # cadence (`next_decode_eligible_step`).
         self.current_step = 0
@@ -2206,6 +2257,10 @@ class Scheduler(SchedulerInterface):
         scheduler_output.kv_connector_block_state = None
         scheduler_output.kv_checksums_to_send = None
 
+        # After every engine-side consumer of the full new-request data.
+        if self.trim_new_req_token_ids and new_reqs_data:
+            self._trim_new_reqs_for_workers(new_reqs_data, scheduled_new_reqs)
+
         # Advance the fence only for non-empty steps (those that actually
         # write KV and have their output processed later in update_from_output).
         if self.defer_block_free and total_num_scheduled_tokens > 0:
@@ -2225,6 +2280,28 @@ class Scheduler(SchedulerInterface):
         ):
             self._idle_step = scheduler_output
         return scheduler_output
+
+    def _trim_new_reqs_for_workers(
+        self, new_reqs_data: list[NewRequestData], requests: list[Request]
+    ) -> None:
+        """Ship new requests' token ids to the workers from the first position
+        they read on: the engine serializes, and every worker deserializes and
+        stages, whatever the step's data holds, in the step's critical path."""
+        num_before = self.num_new_reqs_trimmed + self.num_new_reqs_untrimmed
+        for new_req, request in zip(new_reqs_data, requests, strict=True):
+            if trim_new_request_data(new_req, request):
+                self.num_new_reqs_trimmed += 1
+            else:
+                self.num_new_reqs_untrimmed += 1
+        num_after = self.num_new_reqs_trimmed + self.num_new_reqs_untrimmed
+        # Log at 1, 2, 4, ..., 1024 new requests, then every 1024.
+        if _log_bucket(num_before) != _log_bucket(num_after):
+            logger.info(
+                "New requests sent to the workers: %d with only their uncomputed "
+                "token ids, %d with all of them.",
+                self.num_new_reqs_trimmed,
+                self.num_new_reqs_untrimmed,
+            )
 
     def _build_kv_connector_meta(
         self, connector: KVConnectorBase_V1, scheduler_output: SchedulerOutput

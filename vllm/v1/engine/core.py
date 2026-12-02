@@ -103,6 +103,7 @@ from vllm.v1.engine import (
     UtilityResult,
     checkpoint_resources,
 )
+from vllm.v1.engine.prompt_ship import CorePromptShip
 from vllm.v1.engine.tensor_ipc import TensorIpcReceiver
 from vllm.v1.engine.utils import (
     EngineHandshakeMetadata,
@@ -1297,7 +1298,11 @@ class EngineCore:
         """Return the latest committed weight version."""
         return self._weight_version
 
-    def preprocess_add_request(self, request: EngineCoreRequest) -> tuple[Request, int]:
+    def preprocess_add_request(
+        self,
+        request: EngineCoreRequest,
+        seed_block_hashes: list | None = None,
+    ) -> tuple[Request, int]:
         """Preprocess the request.
 
         This function could be directly used in input processing thread to allow
@@ -1334,6 +1339,11 @@ class EngineCore:
         if self.vllm_config.aux_output_config.object_key_prefix is not None:
             prepare_object_request(self.vllm_config, request)
         frontend_hashes = frontend_block_hashes(request, self.prefix_hash_config)
+        if frontend_hashes is None and seed_block_hashes:
+            # Suffix-only prompt shipment: the hashes of the stored prompt this
+            # prompt extends (exact; see vllm/v1/engine/prompt_ship.py). A
+            # copy, since the Request extends the list it is given.
+            frontend_hashes = list(seed_block_hashes)
         req = Request.from_engine_core_request(
             request, self.request_block_hasher, frontend_hashes
         )
@@ -2346,6 +2356,8 @@ class EngineCoreProc(EngineCore):
             oob_tensor_provider=self.tensor_ipc_receiver,
         )
         generic_decoder = MsgpackDecoder(oob_tensor_provider=self.tensor_ipc_receiver)
+        # Suffix-only prompt shipment mirror (this thread only).
+        prompt_ship = CorePromptShip()
 
         with ExitStack() as stack, zmq.Context() as ctx:
             input_sockets = [
@@ -2405,7 +2417,18 @@ class EngineCoreProc(EngineCore):
                     if request_type == EngineCoreRequestType.ADD:
                         req: EngineCoreRequest = add_request_decoder.decode(data_frames)
                         try:
-                            request = self.preprocess_add_request(req)
+                            ship = (
+                                prompt_ship.restore(req)
+                                if req.prompt_ship is not None
+                                else None
+                            )
+                            request = self.preprocess_add_request(
+                                req, ship[1] if ship else None
+                            )
+                            if ship is not None:
+                                CorePromptShip.record_hashes(
+                                    ship[0], request[0].block_hashes
+                                )
                         except MultiModalCacheMissError as e:
                             # P0/P1 shadow drift -- return a retryable signal (P0
                             # drops the stale entry, client resends with data).

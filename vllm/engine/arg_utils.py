@@ -733,6 +733,8 @@ class EngineArgs:
     prefill_admission_invariant: bool = SchedulerConfig.prefill_admission_invariant
     kv_holding_liveness: bool = SchedulerConfig.kv_holding_liveness
     loaded_kv_admission_reserve: float = SchedulerConfig.loaded_kv_admission_reserve
+    trim_new_request_token_ids: bool = SchedulerConfig.trim_new_request_token_ids
+    prompt_suffix_shipment: bool = SchedulerConfig.prompt_suffix_shipment
 
     disable_hybrid_kv_cache_manager: bool | None = (
         SchedulerConfig.disable_hybrid_kv_cache_manager
@@ -1927,6 +1929,14 @@ class EngineArgs:
             **scheduler_kwargs["loaded_kv_admission_reserve"],
         )
         scheduler_group.add_argument(
+            "--trim-new-request-token-ids",
+            **scheduler_kwargs["trim_new_request_token_ids"],
+        )
+        scheduler_group.add_argument(
+            "--prompt-suffix-shipment",
+            **scheduler_kwargs["prompt_suffix_shipment"],
+        )
+        scheduler_group.add_argument(
             "--disable-hybrid-kv-cache-manager",
             **scheduler_kwargs["disable_hybrid_kv_cache_manager"],
         )
@@ -2837,6 +2847,8 @@ class EngineArgs:
             prefill_admission_invariant=self.prefill_admission_invariant,
             kv_holding_liveness=self.kv_holding_liveness,
             loaded_kv_admission_reserve=self.loaded_kv_admission_reserve,
+            trim_new_request_token_ids=self.trim_new_request_token_ids,
+            prompt_suffix_shipment=self.prompt_suffix_shipment,
             disable_hybrid_kv_cache_manager=self.disable_hybrid_kv_cache_manager,
             async_scheduling=self.async_scheduling,
             async_scheduling_depth=self.async_scheduling_depth,

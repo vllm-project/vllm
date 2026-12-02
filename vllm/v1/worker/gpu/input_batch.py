@@ -383,7 +383,10 @@ def _prepare_pos_seq_lens_kernel(
     num_computed_tokens_ptr,
     max_num_reqs,
     BLOCK_SIZE: tl.constexpr,
+    launch_pdl: tl.constexpr = False,
 ):
+    if launch_pdl:
+        tl.extra.cuda.gdc_wait()
     req_id = tl.program_id(0)
     num_reqs = tl.num_programs(0) - 1
     if req_id == num_reqs:
@@ -417,7 +420,11 @@ def prepare_pos_seq_lens(
     num_computed_tokens: torch.Tensor,
     pos: torch.Tensor,
     seq_lens: torch.Tensor,
+    launch_pdl: bool = False,
 ) -> None:
+    """`launch_pdl`: launch with programmatic dependent launch (the kernel waits
+    on its predecessor with griddepcontrol.wait; the caller checks the device
+    supports it)."""
     num_reqs = idx_mapping.shape[0]
     # NOTE(woosuk): We do +1 because the last thread block is used
     # to pad unused seq_lens as 0 for full CUDA graphs.
@@ -429,6 +436,7 @@ def prepare_pos_seq_lens(
         num_computed_tokens,
         seq_lens.shape[0],
         BLOCK_SIZE=1024,
+        launch_pdl=launch_pdl,
     )
 
 
@@ -446,7 +454,10 @@ def _combine_sampled_and_draft_tokens_kernel(
     logits_indices_ptr,
     BLOCK_SIZE: tl.constexpr,
     NUM_NEW_SAMPLED_TOKENS: tl.constexpr = 1,
+    launch_pdl: tl.constexpr = False,
 ):
+    if launch_pdl:
+        tl.extra.cuda.gdc_wait()
     batch_idx = tl.program_id(0)
     req_state_idx = tl.load(idx_mapping_ptr + batch_idx)
 
@@ -504,6 +515,7 @@ def combine_sampled_and_draft_tokens(
     cu_num_logits: torch.Tensor,
     num_logits: int,
     num_new_sampled_tokens: int = 1,  # excl accepted draft tokens, a.k.a bonus tokens
+    launch_pdl: bool = False,
 ) -> torch.Tensor:
     assert num_new_sampled_tokens in (0, 1), (
         f"num_new_sampled_tokens must be 0 or 1, got {num_new_sampled_tokens}"
@@ -530,6 +542,7 @@ def combine_sampled_and_draft_tokens(
         BLOCK_SIZE=triton.next_power_of_2(
             num_speculative_steps + num_new_sampled_tokens
         ),
+        launch_pdl=launch_pdl,
     )
     return logits_indices
 
@@ -605,7 +618,12 @@ def _post_update_kernel(
     draft_tokens_ptr,
     draft_tokens_out_ptr,
     num_draft_tokens,
+    BLOCK: tl.constexpr = 1,
+    VECTORIZED: tl.constexpr = False,
+    launch_pdl: tl.constexpr = False,
 ):
+    if launch_pdl:
+        tl.extra.cuda.gdc_wait()
     req_id = tl.program_id(0)
     req_state_idx = tl.load(idx_mapping_ptr + req_id)
     if req_state_idx < 0:
@@ -628,21 +646,47 @@ def _post_update_kernel(
         tl.store(last_sampled_tokens_ptr + req_state_idx, token_id)
         tl.store(total_len_ptr + req_state_idx, total_len + num_sampled)
 
-    for i in range(num_sampled):
-        token_id = tl.load(sampled_tokens_ptr + req_id * sampled_tokens_stride + i)
+    if VECTORIZED:
+        # All sampled tokens at once: independent stores, and the bin counts as
+        # atomic adds (a request may sample the same token twice). The same
+        # values as the loop below, without its serial load-store chain.
+        i = tl.arange(0, BLOCK)
+        is_sampled = i < num_sampled
+        token_ids = tl.load(
+            sampled_tokens_ptr + req_id * sampled_tokens_stride + i, mask=is_sampled
+        )
         tl.store(
             all_token_ids_ptr + req_state_idx * all_token_ids_stride + total_len + i,
-            token_id,
+            token_ids,
+            mask=is_sampled,
         )
-
         if output_bin_counts_ptr is not None:
-            token_ptr = (
+            tl.atomic_add(
                 output_bin_counts_ptr
                 + req_state_idx * output_bin_counts_stride
-                + token_id
+                + token_ids,
+                1,
+                mask=is_sampled,
             )
-            count = tl.load(token_ptr)
-            tl.store(token_ptr, count + 1)
+    else:
+        for i in range(num_sampled):
+            token_id = tl.load(sampled_tokens_ptr + req_id * sampled_tokens_stride + i)
+            tl.store(
+                all_token_ids_ptr
+                + req_state_idx * all_token_ids_stride
+                + total_len
+                + i,
+                token_id,
+            )
+
+            if output_bin_counts_ptr is not None:
+                token_ptr = (
+                    output_bin_counts_ptr
+                    + req_state_idx * output_bin_counts_stride
+                    + token_id
+                )
+                count = tl.load(token_ptr)
+                tl.store(token_ptr, count + 1)
 
     if query_start_loc_ptr is None:
         query_len = 0
@@ -683,6 +727,11 @@ def post_update(
     draft_tokens: torch.Tensor | None = None,
     # [max_num_reqs, num_speculative_steps], contiguous; required with draft_tokens
     draft_tokens_out: torch.Tensor | None = None,
+    # Store the sampled tokens (and count them) in one vectorized pass instead
+    # of a per-token loop: the same values.
+    vectorized: bool = False,
+    # Launch with programmatic dependent launch (the caller checks the device).
+    launch_pdl: bool = False,
 ) -> None:
     num_reqs = idx_mapping.shape[0]
     if draft_tokens is not None:
@@ -707,6 +756,9 @@ def post_update(
         draft_tokens,
         draft_tokens_out,
         draft_tokens.shape[1] if draft_tokens is not None else 0,
+        BLOCK=triton.next_power_of_2(sampled_tokens.shape[1]) if vectorized else 1,
+        VECTORIZED=vectorized,
+        launch_pdl=launch_pdl,
         num_warps=1,
     )
 
@@ -750,7 +802,10 @@ def _expand_idx_mapping_kernel(
     expanded_local_pos_ptr,
     cu_num_logits_ptr,
     BLOCK_SIZE: tl.constexpr,
+    launch_pdl: tl.constexpr = False,
 ):
+    if launch_pdl:
+        tl.extra.cuda.gdc_wait()
     req_idx = tl.program_id(0)
     start_idx = tl.load(cu_num_logits_ptr + req_idx)
     end_idx = tl.load(cu_num_logits_ptr + req_idx + 1)
@@ -768,6 +823,7 @@ def expand_idx_mapping(
     total_num_logits: int,
     cu_num_logits: torch.Tensor,
     max_expand_len: int,
+    launch_pdl: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     num_reqs = idx_mapping.shape[0]
     expanded_idx_mapping = idx_mapping.new_empty(total_num_logits)
@@ -780,5 +836,6 @@ def expand_idx_mapping(
         expanded_local_pos,
         cu_num_logits,
         BLOCK_SIZE=triton.next_power_of_2(max_expand_len),
+        launch_pdl=launch_pdl,
     )
     return expanded_idx_mapping, expanded_local_pos

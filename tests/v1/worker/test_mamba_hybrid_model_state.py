@@ -139,6 +139,7 @@ def test_prepare_attn_binds_mrv2_inputs_per_mamba2_group(
         device="cuda",
     )
     ctx.is_initialized = True
+    ctx.launch_pdl = False
 
     state = object.__new__(MambaHybridModelState)
     state.vllm_config = config

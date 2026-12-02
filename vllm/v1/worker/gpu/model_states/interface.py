@@ -43,6 +43,14 @@ class ModelState(ABC):
     supports_prompt_embeds: ClassVar[bool] = False
     """Whether this state implements user-provided prompt embeddings."""
 
+    supports_trimmed_new_requests: ClassVar[bool] = False
+    """Whether this state reads a new request's token ids only from its first
+    uncomputed position on, so the scheduler may ship just that tail
+    (`SchedulerConfig.trim_new_request_token_ids`). A state that reads the
+    prompt list or earlier positions (n-gram/lookback context, prefix-LM
+    ranges, diffusion prompt lengths) keeps this False, and the runner then
+    refuses the option at start-up."""
+
     positions_depend_on_encoder: bool = False
     """Whether the positions this state prepares depend on encoder outputs.
     Only the first PP stage runs the encoder, so later stages take the
@@ -198,24 +206,76 @@ class ModelState(ABC):
     # its specialized backend is selected.
     # ------------------------------------------------------------------
 
-    def defers_step_prep(self, batch_req_state: Any, batch_desc: Any) -> bool:
-        """Whether this state's `prepare_attn` prepares the step's inputs the
-        runner would otherwise launch kernels for (input ids, positions, sequence
-        lengths, logits indices, block tables, slot mappings), so the runner
-        launches none of them. False: the stock input preparation."""
+    def defers_step_prep(
+        self,
+        batch_req_state: Any,
+        batch_desc: Any,
+        input_buffers: Any = None,
+        req_states: Any = None,
+    ) -> bool:
+        """Asked before the runner prepares a step's inputs (only without PCP,
+        fast prefill or adaptive verification): whether this state's
+        `prepare_attn` fills everything the runner would launch kernels for
+        (`is_padding` under VLLM_MOE_SKIP_PADDING, input ids, positions,
+        sequence lengths, the expanded index mapping and local positions,
+        logits indices, the gathered block tables, the slot mappings and the
+        DCP local lengths), so the runner launches none of them. The runner
+        passes its `InputBuffers` and `RequestState`. False: the stock input
+        preparation."""
         return False
 
     def stage_step_inputs(self, h2d: Any) -> None:
-        """Called before the step's host-to-device copy is flushed when
-        `defers_step_prep` returned True: the state may stage host arrays its
-        deferred preparation reads. No-op by default."""
+        """Called in the runner's `prepare_inputs` when `defers_step_prep`
+        returned True, before the step's host-to-device copy is flushed: the
+        state may `h2d.stage(...)` host arrays its deferred preparation reads,
+        so its kernel reads device copies sent with the step's other inputs.
+        No-op by default."""
         return None
 
-    def prefetch_step_inputs(self, scheduler_output: Any) -> None:
-        """Called once per step with the scheduler output, before the runner
-        prepares inputs: the state may start host-to-device copies of what it
-        will read. No-op by default."""
-        return None
+    def prefetch_step_inputs(self) -> bool:
+        """Whether the runner copies a step's small host input arrays (index
+        mapping, logits offsets, query start locations and whatever
+        `stage_step_inputs` adds) in one batched copy on a side stream
+        (`buffer_utils.PrefetchedH2D`) instead of one copy each on the main
+        stream. Asked once, after the model state is built. False: the stock
+        copies."""
+        return False
+
+    fast_step_prep: bool = False
+    """Whether the runner's per-step input preparation uses its faster launches,
+    which keep every value: the step-prep, block-table, slot-mapping, DCP-length,
+    post-update, draft-scatter and Mamba align kernels launch with programmatic
+    dependent launch (where the device supports it); the slot mappings pad with
+    one program per 1024 slots; post-update stores the sampled tokens in one
+    vectorized pass; the align copies size their tiles to the batch and take
+    the accepted counts from the sampled counts; the requests' prefill lengths
+    and sampling parameters are device copies (refreshed only when a request
+    is added); the drafts are scattered by one kernel and gathered only when
+    read; and a step builds no attention metadata for the draft layers of a
+    speculator that never reads it (`reads_target_draft_attn_metadata`).
+    Read once, after the model state is built. False: the stock launches."""
+
+    @property
+    def step_prep_pdl(self) -> bool:
+        """`fast_step_prep` on a device with programmatic dependent launch
+        (checked once; read on every step)."""
+        if not self.fast_step_prep:
+            return False
+        cached = self.__dict__.get("_step_prep_pdl")
+        if cached is None:
+            from vllm.platforms import current_platform
+
+            cached = self.__dict__["_step_prep_pdl"] = (
+                current_platform.is_arch_support_pdl()
+            )
+        return cached
+
+    identity_logits_gather: bool = False
+    """Whether the runner may sample the hidden states as a view when every
+    query token is a logits row (decode with uniform drafts), instead of
+    gathering them with the identity `logits_indices`. The values are the
+    same; a state opts in only when nothing writes the sampled hidden states
+    in place (e.g. a logits processor that scales its input as logits)."""
 
     def graph_output_buffers(self) -> dict[str, torch.Tensor]:
         """Persistent output buffers the captured graphs of this state write in

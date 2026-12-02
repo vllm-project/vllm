@@ -146,8 +146,11 @@ def test_model_state_hooks_are_stock():
 
     state = SimpleNamespace()
     assert ModelState.defers_step_prep(state, None, None) is False
+    assert ModelState.defers_step_prep(state, None, None, None, None) is False
     assert ModelState.stage_step_inputs(state, object()) is None
-    assert ModelState.prefetch_step_inputs(state, object()) is None
+    assert ModelState.prefetch_step_inputs(state) is False
+    assert ModelState.identity_logits_gather is False
+    assert ModelState.supports_trimmed_new_requests is False
     assert ModelState.graph_output_buffers(state) == {}
     assert ModelState.set_graph_output_sinks(state, {}) is False
 

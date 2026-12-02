@@ -346,6 +346,30 @@ class SchedulerConfig:
     can take all of it step after step, so a loaded request may wait until
     its remote KV lease expires. 0.0 (default) reserves nothing."""
 
+    prompt_suffix_shipment: bool = False
+    """Ship only the new suffix of a long prompt that extends a prompt sent
+    earlier to the same engine (multi-turn conversations). The async engine
+    client and EngineCore keep mirrored stores of recent prompts (keyed by the
+    first 1024 ids and the cache salt); EngineCore rebuilds the prompt and
+    seeds its block hashes from the stored prompt, so only the suffix is
+    shipped and hashed. Exact: the client compares the whole prefix. Applies
+    to token prompts of at least 8192 tokens without embeddings, multimodal
+    inputs, LoRA or streaming input. False (default) ships every prompt
+    whole."""
+
+    trim_new_request_token_ids: bool = False
+    """Send a new request's token ids to the workers only from its first
+    uncomputed position (a request admitted after a prefix-cache hit or a KV
+    transfer ships only its tail, and not its prompt list). This removes the
+    serialization and staging of long prompts from the step's critical path.
+
+    Requests whose workers read earlier positions always ship everything:
+    penalties, prompt logprobs, a thinking-token budget, bad words, structured
+    output, pooling, multimodal, prompt-embeds and streaming-input requests.
+    It is ignored (nothing is trimmed) with M-RoPE models, token-history
+    speculators (n-gram, suffix), watermarking, custom logits processors and
+    on the CPU model runner. False (default) ships every token id."""
+
     async_scheduling: bool | None = None
     """If set to False, disable async scheduling. Async scheduling helps to
     avoid gaps in GPU utilization, leading to better latency and throughput.
@@ -447,6 +471,8 @@ class SchedulerConfig:
             "prefill_admission_invariant",
             "kv_holding_liveness",
             "loaded_kv_admission_reserve",
+            "trim_new_request_token_ids",
+            "prompt_suffix_shipment",
             "async_scheduling",
             "stream_interval",
         }

@@ -720,8 +720,9 @@ class InputProcessor:
                     "chunked prefill is disabled."
                 )
 
-        # Shared by generate, embedding and pooling requests.
-        if prompt_ids:
+        # Shared by generate, embedding and pooling requests. Ids the server's
+        # own tokenizer produced (marked by the renderer) are in vocabulary.
+        if prompt_ids and not prompt_input.get("server_tokenized"):
             self.renderer.validate_token_ids(prompt_ids)
 
     def _validate_model_inputs(

@@ -82,6 +82,11 @@ logger = init_logger(__name__)
 
 _T = TypeVar("_T", bound=TokenizerLike, default=TokenizerLike)
 
+# Prompt-dict key a renderer sets on prompts whose token ids it produced itself
+# with the server's tokenizer (`render_messages`); the input processor then skips
+# the out-of-vocabulary scan of those ids. Dropped from user-supplied prompts.
+SERVER_TOKENIZED_KEY = "server_tokenized"
+
 SERVER_OWNED_CHAT_TEMPLATE_KWARGS = frozenset(
     {"tokenize", "padding", "max_length", "tokenizer_kwargs"}
 )
@@ -719,7 +724,7 @@ class BaseRenderer(ABC, Generic[_T]):
             embeds = safe_load_prompt_embeds(self.model_config, prompt)
             return EmbedsPrompt(prompt_embeds=embeds)
 
-        return self._copy_prompt_dict(prompt)
+        return self._drop_server_tokenized(self._copy_prompt_dict(prompt))
 
     def render_prompts(
         self,
@@ -742,7 +747,7 @@ class BaseRenderer(ABC, Generic[_T]):
             )
             return EmbedsPrompt(prompt_embeds=embeds)
 
-        return self._copy_prompt_dict(prompt)
+        return self._drop_server_tokenized(self._copy_prompt_dict(prompt))
 
     async def render_prompts_async(
         self,
@@ -1072,6 +1077,10 @@ class BaseRenderer(ABC, Generic[_T]):
     ):
         if not prompt_extras:
             return
+        if SERVER_TOKENIZED_KEY in prompt_extras:
+            prompt_extras = {
+                k: v for k, v in prompt_extras.items() if k != SERVER_TOKENIZED_KEY
+            }
 
         for prompt in prompts:
             target_prompt = extract_target_prompt(self.model_config, prompt)
@@ -1221,6 +1230,8 @@ class BaseRenderer(ABC, Generic[_T]):
             engine_input["prompt"] = prompt_text
         if cache_salt := prompt.get("cache_salt"):
             engine_input["cache_salt"] = cache_salt
+        if cast(dict, prompt).get(SERVER_TOKENIZED_KEY):
+            engine_input["server_tokenized"] = True
         # Narrow the union — `prompt_token_offsets` is only on TokensInput.
         if engine_input["type"] == "token" and (
             (offsets := prompt.get("prompt_token_offsets")) is not None
@@ -1293,6 +1304,8 @@ class BaseRenderer(ABC, Generic[_T]):
             engine_input["prompt"] = prompt_text
         if cache_salt := prompt.get("cache_salt"):
             engine_input["cache_salt"] = cache_salt
+        if cast(dict, prompt).get(SERVER_TOKENIZED_KEY):
+            engine_input["server_tokenized"] = True
         # Narrow the union — `prompt_token_offsets` is only on TokensInput.
         if engine_input["type"] == "token" and (
             (offsets := prompt.get("prompt_token_offsets")) is not None
@@ -1439,6 +1452,18 @@ class BaseRenderer(ABC, Generic[_T]):
             decoder_start_token_id=self.get_dec_start_token_id(),
             skip_decoder_start_token=self._should_skip_decoder_start_token,
         )
+
+    @staticmethod
+    def _drop_server_tokenized(prompt: DictPrompt) -> DictPrompt:
+        """User-supplied prompts never carry the server-tokenized mark: only a
+        renderer that produced the token ids itself may set it."""
+        cast(dict, prompt).pop(SERVER_TOKENIZED_KEY, None)
+        if "encoder_prompt" in prompt:
+            enc_dec_prompt = cast(EncoderDecoderDictPrompt, prompt)
+            cast(dict, enc_dec_prompt["encoder_prompt"]).pop(SERVER_TOKENIZED_KEY, None)
+            if (decoder_prompt := enc_dec_prompt["decoder_prompt"]) is not None:
+                cast(dict, decoder_prompt).pop(SERVER_TOKENIZED_KEY, None)
+        return prompt
 
     @staticmethod
     def _copy_prompt_dict(prompt: DictPrompt) -> DictPrompt:

@@ -57,6 +57,27 @@ class SamplingStates:
         # -1 means no logprobs are requested.
         self.num_logprobs.fill(NO_LOGPROBS)
 
+        # Whether add_request() changed any value since apply_staged_writes().
+        self._dirty = False
+        # Device-resident (make_device_resident): apply_staged_writes() copies
+        # only after a change.
+        self._device_resident = False
+
+    def make_device_resident(self, device: torch.device) -> None:
+        """Keep the per-request parameters the sampling kernels read from every
+        CTA in device memory (`UvaBackedTensor.make_device_resident`), copied
+        to the device only when a request was added since the last copy. The
+        same values as the UVA views."""
+        for tensor in (
+            self.temperature,
+            self.top_k,
+            self.top_p,
+            self.min_p,
+            self.seeds,
+        ):
+            tensor.make_device_resident(device)
+        self._device_resident = True
+
     def add_request(self, req_idx: int, sampling_params: SamplingParams) -> bool:
         temperature = sampling_params.temperature
         top_k = sampling_params.top_k
@@ -88,6 +109,7 @@ class SamplingStates:
         elif num_logprobs == -1:
             num_logprobs = self.vocab_size
         self.num_logprobs[req_idx] = num_logprobs
+        self._dirty = True
 
         return temperature != 0.0 and (
             temperature != 1.0
@@ -97,6 +119,10 @@ class SamplingStates:
         )
 
     def apply_staged_writes(self) -> None:
+        if self._device_resident and not self._dirty:
+            # Nothing changed: the device copies are current.
+            return
+        self._dirty = False
         self.temperature.copy_to_uva()
         if self.draft_temperature is not self.temperature:
             self.draft_temperature.copy_to_uva()

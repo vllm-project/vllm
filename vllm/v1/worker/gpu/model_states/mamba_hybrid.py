@@ -175,6 +175,8 @@ class MambaHybridModelState(DefaultModelState):
             forward_context=self.vllm_config.compilation_config.static_forward_context,
             device=self.device,
         )
+        self._mamba_ctx.fast_launch = self.fast_step_prep
+        self._mamba_ctx.launch_pdl = self.step_prep_pdl
         mamba_group_ids = self._mamba_ctx.mamba_group_ids
         # Under PP a step's postprocess runs after later steps re-gathered the
         # batch-ordered input tables, so state copies read the per-request-slot
@@ -223,6 +225,7 @@ class MambaHybridModelState(DefaultModelState):
             num_reqs,
             BLOCK_SIZE=block,
             MAMBA_BLOCK_SIZE=ctx.block_size,
+            launch_pdl=self.step_prep_pdl,
         )
 
         # Only stage the copy: it reads the hit's state block, which a
@@ -236,10 +239,14 @@ class MambaHybridModelState(DefaultModelState):
         pending, self._pending_precopy = self._pending_precopy, None
         if pending is None:
             return
+        num_reqs, idx_mapping = pending
+        self._run_state_precopy(num_reqs, idx_mapping)
+
+    def _run_state_precopy(self, num_reqs: int, idx_mapping: torch.Tensor) -> None:
+        """Migrate each request's state into its new running block (after the
+        align preprocess wrote the source columns and offsets)."""
         ctx = self._mamba_ctx
         assert ctx is not None
-        replayssm = ctx.replayssm
-        num_reqs, idx_mapping = pending
         ctx.run_fused_precopy(
             num_reqs,
             self._mamba_state_idx_gpu,
@@ -247,6 +254,7 @@ class MambaHybridModelState(DefaultModelState):
             self._mamba_src_off_gpu,
             idx_mapping,
         )
+        replayssm = ctx.replayssm
         if replayssm is not None:
             # After the pre-copy, which also reads the null block for a missing
             # source: resetting fresh slots last wins.
@@ -303,15 +311,7 @@ class MambaHybridModelState(DefaultModelState):
         num_accepted_tokens = None
         num_decode_draft_tokens_cpu = None
         if not for_capture and self.num_speculative_tokens > 0:
-            accepted_batch = self._mamba_num_accepted_tokens_batch
-            if accepted_batch is None:
-                num_accepted_tokens = self.num_accepted_tokens_gpu.new_ones(num_reqs)
-            else:
-                num_accepted_tokens = accepted_batch[:num_reqs]
-                num_accepted_tokens[input_batch.num_reqs :].fill_(1)
-            num_accepted_tokens[: input_batch.num_reqs] = self.num_accepted_tokens_gpu[
-                input_batch.idx_mapping
-            ]
+            num_accepted_tokens = self.gather_num_accepted_tokens(input_batch, num_reqs)
 
             # GDN uses >= 0 to select spec-decode rows, so non-decode rows
             # need the -1 sentinel. Decode rows without drafts stay spec rows:
@@ -343,8 +343,8 @@ class MambaHybridModelState(DefaultModelState):
                     if hasattr(builder, "mamba_aligned_state_indices"):
                         aligned_index_builders.append((group_idx, builder))
             if aligned_index_builders:
-                all_group_indices = ctx.compute_aligned_state_indices(
-                    input_batch.seq_lens, num_reqs
+                all_group_indices = self.compute_aligned_state_indices(
+                    input_batch, num_reqs
                 )
                 assert ctx.aligned_state_indices is not None
                 for group_idx, builder in aligned_index_builders:
@@ -404,6 +404,34 @@ class MambaHybridModelState(DefaultModelState):
             )
         return attn_metadata
 
+    def gather_num_accepted_tokens(
+        self, input_batch: InputBatch, num_reqs: int
+    ) -> torch.Tensor:
+        """Each batch row's accepted-token count from the last step (1 on
+        CUDA-graph padding rows). A subclass may return values its own step
+        preparation already gathered."""
+        accepted_batch = self._mamba_num_accepted_tokens_batch
+        if accepted_batch is None:
+            num_accepted_tokens = self.num_accepted_tokens_gpu.new_ones(num_reqs)
+        else:
+            num_accepted_tokens = accepted_batch[:num_reqs]
+            num_accepted_tokens[input_batch.num_reqs :].fill_(1)
+        num_accepted_tokens[: input_batch.num_reqs] = self.num_accepted_tokens_gpu[
+            input_batch.idx_mapping
+        ]
+        return num_accepted_tokens
+
+    def compute_aligned_state_indices(
+        self, input_batch: InputBatch, num_reqs: int
+    ) -> torch.Tensor:
+        """Every Mamba group's aligned state indices [groups, num_reqs, slots]
+        (prefix caching). A subclass may return values its own step preparation
+        already computed into the context's `aligned_state_indices`."""
+        assert self._mamba_ctx is not None
+        return self._mamba_ctx.compute_aligned_state_indices(
+            input_batch.seq_lens, num_reqs
+        )
+
     def postprocess_state(
         self,
         idx_mapping: torch.Tensor,
@@ -413,7 +441,20 @@ class MambaHybridModelState(DefaultModelState):
         # Chunked prefill does not sample a token, so num_sampled can be 0.
         # Mamba treats num_accepted_tokens=1 as the neutral non-spec value.
         num_reqs = idx_mapping.shape[0]
-        if num_reqs:
+        # fast_step_prep: the align postprocess kernel derives and writes the
+        # accepted counts itself (the scatter below folded into it).
+        fold = (
+            self.fast_step_prep
+            and not isinstance(num_sampled, int)
+            and self.recoverssm is None
+            and not self._use_replayssm_trackers
+            and self.prefix_caching
+            and num_computed_tokens is not None
+            and self._mamba_ctx is not None
+            and self._mamba_ctx.is_initialized
+            and self._mamba_ctx.replayssm is None
+        )
+        if num_reqs and not fold:
             if not isinstance(num_sampled, int):
                 # idx_mapping may contain -1 sentinels (filtered rows) under PP; the
                 # kernel skips them rather than scattering with a host-side gather.
@@ -421,6 +462,7 @@ class MambaHybridModelState(DefaultModelState):
                     idx_mapping,
                     num_sampled,
                     self.num_accepted_tokens_gpu,
+                    launch_pdl=self.step_prep_pdl,
                 )
             else:
                 # Fill with single value.
@@ -457,6 +499,7 @@ class MambaHybridModelState(DefaultModelState):
                 self._mamba_state_idx_gpu,
                 num_computed_tokens,
                 idx_mapping,
+                num_sampled if fold else None,
             )
 
         self._publish_replayssm_trackers(
@@ -512,7 +555,10 @@ def _scatter_num_accepted_kernel(
     idx_mapping_ptr,  # [num_reqs] batch_idx -> req_state_idx (-1 to skip)
     num_sampled_ptr,  # [num_reqs]
     num_accepted_ptr,  # [max_num_reqs]
+    launch_pdl: tl.constexpr = False,
 ):
+    if launch_pdl:
+        tl.extra.cuda.gdc_wait()
     row = tl.program_id(0)
     req_state_idx = tl.load(idx_mapping_ptr + row)
     if req_state_idx < 0:
