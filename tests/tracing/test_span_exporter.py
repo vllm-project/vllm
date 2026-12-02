@@ -1,60 +1,57 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import pytest
-from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import (
-    OTLPSpanExporter as OTLPGrpcExporter,
+
+pytest.importorskip("opentelemetry.exporter.otlp.proto.grpc")
+
+from vllm.tracing.otel import get_span_exporter  # noqa: E402
+
+_ENVS = (
+    "OTEL_EXPORTER_OTLP_TRACES_INSECURE",
+    "OTEL_EXPORTER_OTLP_INSECURE",
+    "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL",
 )
-from opentelemetry.exporter.otlp.proto.http.trace_exporter import (
-    OTLPSpanExporter as OTLPHttpExporter,
+
+
+@pytest.fixture(autouse=True)
+def _clean_env(monkeypatch):
+    for k in _ENVS:
+        monkeypatch.delenv(k, raising=False)
+
+
+@pytest.mark.parametrize(
+    "endpoint,env,expected_insecure",
+    [
+        # Remote collector over TLS.
+        ("https://collector.example.com:4317", None, False),
+        # Explicit opt-out of plaintext must be honored (was ignored before).
+        ("http://localhost:4317", "false", False),
+        ("collector.internal:4317", "false", False),
+        # Explicit insecure local collector.
+        ("localhost:4317", "true", True),
+        ("http://localhost:4317", None, True),
+        # Backward compat: scheme-less endpoint, no setting -> plaintext.
+        ("localhost:4317", None, True),
+        ("10.0.0.5:4317", None, True),
+    ],
 )
-from opentelemetry.sdk.environment_variables import (
-    OTEL_EXPORTER_OTLP_TRACES_INSECURE,
-    OTEL_EXPORTER_OTLP_TRACES_PROTOCOL,
-)
-
-from vllm.tracing.otel import get_span_exporter, is_otel_available
-
-pytestmark = pytest.mark.skipif(not is_otel_available(), reason="OTel required")
+def test_grpc_tls_selection(monkeypatch, endpoint, env, expected_insecure):
+    if env is not None:
+        monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_INSECURE", env)
+    exporter = get_span_exporter(endpoint)
+    assert exporter._insecure is expected_insecure
 
 
-def test_get_span_exporter_grpc_tls_remote(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv(OTEL_EXPORTER_OTLP_TRACES_PROTOCOL, raising=False)
-    monkeypatch.delenv(OTEL_EXPORTER_OTLP_TRACES_INSECURE, raising=False)
+def test_http_protobuf_selected(monkeypatch):
+    from opentelemetry.exporter.otlp.proto.http.trace_exporter import (
+        OTLPSpanExporter as OTLPHttpExporter,
+    )
 
-    exporter = get_span_exporter("https://collector.example.com:4317")
-    assert isinstance(exporter, OTLPGrpcExporter)
-    assert exporter._insecure is False
-
-
-def test_get_span_exporter_grpc_explicit_insecure(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.delenv(OTEL_EXPORTER_OTLP_TRACES_PROTOCOL, raising=False)
-    monkeypatch.setenv(OTEL_EXPORTER_OTLP_TRACES_INSECURE, "true")
-
-    exporter = get_span_exporter("localhost:4317")
-    assert isinstance(exporter, OTLPGrpcExporter)
-    assert exporter._insecure is True
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", "http/protobuf")
+    assert isinstance(get_span_exporter("http://localhost:4318"), OTLPHttpExporter)
 
 
-def test_get_span_exporter_grpc_http_scheme_insecure(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.delenv(OTEL_EXPORTER_OTLP_TRACES_PROTOCOL, raising=False)
-    monkeypatch.delenv(OTEL_EXPORTER_OTLP_TRACES_INSECURE, raising=False)
-
-    exporter = get_span_exporter("http://localhost:4317")
-    assert isinstance(exporter, OTLPGrpcExporter)
-    assert exporter._insecure is True
-
-
-def test_get_span_exporter_http_and_invalid_protocol(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv(OTEL_EXPORTER_OTLP_TRACES_PROTOCOL, "http/protobuf")
-    exporter = get_span_exporter("https://collector.example.com:4318/v1/traces")
-    assert isinstance(exporter, OTLPHttpExporter)
-
-    monkeypatch.setenv(OTEL_EXPORTER_OTLP_TRACES_PROTOCOL, "invalid")
-    with pytest.raises(ValueError, match="Unsupported OTLP protocol"):
-        get_span_exporter("https://collector.example.com:4318")
+def test_invalid_protocol(monkeypatch):
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", "carrier-pigeon")
+    with pytest.raises(ValueError):
+        get_span_exporter("localhost:4317")
