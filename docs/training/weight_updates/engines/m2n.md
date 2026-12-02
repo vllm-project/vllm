@@ -34,6 +34,8 @@ All declared names keep their place in the collective sequence. A worker that ne
 
 The destination mesh remains common to every parameter. `M2NTrainerInitInfo.dst_mesh_dims` retains its existing behavior: omitted means `(num_workers, 1)`; an explicit value declares the session's mesh, with axis 0 replicating and axis 1 sharding. Parameters can use different placements on that mesh or replicated receives. Per-parameter destination meshes and automatic mesh-factorization selection are outside this integration.
 
+With the default `(num_workers, 1)` mesh every TP rank receives full tensors through staging; pass `dst_mesh_dims=(dp, tp)` for direct TP-sharded receives.
+
 ## Configuration
 
 ```python
@@ -96,7 +98,8 @@ See [`examples/rl/rlhf_m2n.py`](../../../../examples/rl/rlhf_m2n.py) for a runna
 - **No pipeline-parallel trainers.** Every parameter must be owned by all trainer ranks, in rank order (`owners` unset or `(0, ..., T-1)`), with a 1-D or 2-D mesh. Partitioned owners, such as one group per pipeline stage, are rejected at init.
 - `Partial` placements cannot be sent as shards. `ModuleSource` declares such a parameter replicated and gathers it in `iter_local()`.
 - Requires a model that reloads directly. Layerwise reload, online quantization, EPLB, draft updates and pipeline-parallel inference workers are refused.
-- Each update must resend all declared weights. Model-specific shared-plan refusals and limitations apply.
+- Each update must resend all declared weights.
+- A model that `plan_loads` or `check_plannable` refuses cannot use `nccl_m2n`; there is no whole-model `load_weights` fallback.
 - Trainer and server must use the same M2N protocol version; this integration uses version 3.
 - A reshard cannot be issued from inside a CUDA graph capture (weight updates run outside capture, so this only matters for custom callers).
 - vLLM checks every parameter's shard overlap against conservative 16-source

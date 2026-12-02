@@ -1743,7 +1743,8 @@ class Worker(WorkerBase):
         # Parse dict into backend-specific typed dataclass
         typed_init_info = self.weight_transfer_engine.parse_init_info(init_info)
         try:
-            self.weight_transfer_engine.init_transfer_engine(typed_init_info)
+            with set_current_vllm_config(self.vllm_config):
+                self.weight_transfer_engine.init_transfer_engine(typed_init_info)
         finally:
             if direct_reload_active(self.get_model()):
                 self._incomplete_weight_updates.add(False)

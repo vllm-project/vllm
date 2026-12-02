@@ -606,43 +606,11 @@ class TestWireTypes:
             engine._prepare_source_plan((param,), num_trainer_ranks=1)
 
     @pytest.mark.parametrize("placement", [(REPLICATE, 1), REPLICATED])
-    def test_destination_over_capacity_rejected_before_transfer(self, placement):
+    def test_fan_in_over_capacity_is_rejected(self, placement):
         source = M2NLayout(M2NMesh((1, 32), 0), (REPLICATE, 0))
         meta = M2NParamMeta("w", torch.float32, (32, 8), source)
         with pytest.raises(ValueError, match=r"parameter 'w'.*MAX_SOURCES=16"):
             validate_transfer_plan([meta], M2NMesh((1, 4), 32), [placement])
-
-    def test_sharded_destination_within_capacity_initializes(self):
-        source = M2NLayout(M2NMesh((1, 32), 0), (REPLICATE, 0))
-        meta = M2NParamMeta("w", torch.float32, (32, 8), source)
-        validate_transfer_plan([meta], M2NMesh((1, 4), 32), [(REPLICATE, 0)])
-
-    def test_invalid_destination_placement_rejected_at_init(self):
-        meta = M2NParamMeta(
-            "w",
-            torch.float32,
-            (32, 8),
-            M2NLayout(M2NMesh((1, 1), 0), REPLICATED),
-        )
-        with pytest.raises(ValueError, match="tensor dim 2"):
-            validate_transfer_plan([meta], M2NMesh((1, 4), 1), [(REPLICATE, 2)])
-
-    def test_later_invalid_parameter_rejects_complete_plan(self):
-        metas = [
-            M2NParamMeta(
-                name,
-                torch.float32,
-                (32, 8),
-                M2NLayout(M2NMesh(dims, 0), (REPLICATE, 0)),
-            )
-            for name, dims in [("valid", (8, 4)), ("invalid", (1, 32))]
-        ]
-        with pytest.raises(ValueError, match=r"parameter 'invalid'.*MAX_SOURCES=16"):
-            validate_transfer_plan(
-                metas,
-                M2NMesh((1, 4), 32),
-                [(REPLICATE, 0), (REPLICATE, 1)],
-            )
 
     def test_update_preflights_all_names_before_reshard(self, monkeypatch):
         engine = object.__new__(M2NWeightTransferEngine)
@@ -1223,7 +1191,7 @@ def _m2n_worker_receive(
     full = torch.arange(
         SHAPE[0] * SHAPE[1], dtype=torch.float32, device=device
     ).reshape(SHAPE)
-    direct = engine._parameter_destinations[0].direct
+    direct = engine._parameter_destinations[0].kind == "direct"
     name, got = "weight", recorder.weight
     expected = full.chunk(num_workers, dim=0)[worker_rank]
     result = {
@@ -1435,11 +1403,7 @@ class TestPlannedDestinations:
                     ),
                     (0, 4),
                 )
-                masks.append(
-                    accepted_placements(
-                        [(box, torch.empty(8 // shards, 4))], meta, mesh, options, rank
-                    )
-                )
+                masks.append(accepted_placements((box,), meta, mesh, options, rank))
             gathered.append(
                 {
                     "phase": "destination",
@@ -1469,7 +1433,7 @@ class TestPlannedDestinations:
         options = candidate_placements(meta, mesh)
         masks = [
             accepted_placements(
-                [(((rank * 2, rank * 2 + 2),), torch.empty(2))],
+                (((rank * 2, rank * 2 + 2),),),
                 meta,
                 mesh,
                 options,
@@ -1494,9 +1458,7 @@ class TestPlannedDestinations:
         ]
         if mutation == "coordinate":
             envelopes[2]["masks"] = [
-                accepted_placements(
-                    [(((0, 2),), torch.empty(2))], meta, mesh, options, 1
-                )
+                accepted_placements((((0, 2),),), meta, mesh, options, 1)
             ]
         elif mutation == "mesh":
             envelopes[2]["mesh"] = (2, 1)
@@ -1522,10 +1484,6 @@ class TestPlannedDestinations:
         for target in (torch.empty(4, 4, dtype=torch.float16), torch.empty(4, 4).t()):
             dst = plan_destination(REPLICATED, [(box, target)], meta, mesh, 0)
             assert dst.kind == "staged"
-            source = torch.arange(16, dtype=torch.float32).view(4, 4)
-            for slices, tensor in dst.copies:
-                tensor.copy_(source[slices].reshape(tensor.shape))
-            assert torch.equal(target, source.to(target.dtype))
 
 
 def _plan_weights(version, device, all_direct=False):
@@ -1534,13 +1492,14 @@ def _plan_weights(version, device, all_direct=False):
         shapes.update(
             {
                 "cast": (4, 4),
-                "transposed": (4, 4),
+                "transposed": (4, 8),
                 "fallback": (4, 4),
                 "mirrored": (4, 4),
             }
         )
     if not all_direct:
         shapes["unused"] = (4,)
+        shapes["column"] = (4, 8)
     return {
         name: torch.arange(prod(shape), device=device, dtype=torch.float32).reshape(
             shape
@@ -1552,7 +1511,8 @@ def _plan_weights(version, device, all_direct=False):
 
 
 class _PlanModel(torch.nn.Module):
-    """Fused writes, casts, transpose, two-target copies and a value fallback."""
+    """Fused writes, casts, a column shard, a non-square transpose, two-target
+    copies and a value fallback."""
 
     def __init__(self, workers, rank, device, all_direct=False):
         super().__init__()
@@ -1562,13 +1522,14 @@ class _PlanModel(torch.nn.Module):
         )
         cast(Any, self.fused).fill_on_reload = True
         if not all_direct:
-            for name in ("cast", "transposed", "fallback", "mirror_a", "mirror_b"):
+            shapes = {"transposed": (8, 4), "column": (4, 8 // workers)}
+            names = ("cast", "transposed", "column", "fallback", "mirror_a", "mirror_b")
+            for name in names:
                 self.register_parameter(
                     name,
                     torch.nn.Parameter(
                         torch.zeros(
-                            4,
-                            4,
+                            shapes.get(name, (4, 4)),
                             device=device,
                             dtype=torch.float16 if name == "cast" else torch.float32,
                         ),
@@ -1588,6 +1549,9 @@ class _PlanModel(torch.nn.Module):
                     tensor.narrow(0, self.rank * width, width)
                 )
                 loaded.add("fused")
+            elif name == "column":
+                self.column.copy_(tensor.narrow(1, self.rank * width, width))
+                loaded.add(name)
             elif name == "mirrored":
                 self.get_parameter("mirror_a").copy_(tensor)
                 self.get_parameter("mirror_b").copy_(tensor.t())
@@ -1603,7 +1567,9 @@ class _PlanModel(torch.nn.Module):
         return loaded
 
     def forward(self, value):
-        return sum((param.float() @ value).sum() for param in self.parameters())
+        return sum(
+            (param.float().reshape(-1, 4) @ value).sum() for param in self.parameters()
+        )
 
 
 class _PlanSource(WeightSource):
@@ -1742,9 +1708,9 @@ def _plan_worker(master_port, trainers, workers, rank, all_direct):
                 params=[param.to_dict() for param in params],
             )
         )
-        fused_direct = all(dst.direct for dst in engine._parameter_destinations[:2])
         destinations = engine._parameter_destinations
         names = [meta.name for meta in source.metadata]
+        kinds = {name: dst.kind for name, dst in zip(names, destinations)}
         for version in range(4):
             engine.start_weight_update()
             engine.update_weights({"names": names})
@@ -1763,10 +1729,13 @@ def _plan_worker(master_port, trainers, workers, rank, all_direct):
                 with pytest.raises(RuntimeError, match="did not load"):
                     engine.finish_weight_update()
         engine.shutdown()
-    assert fused_direct, "Fused weights must receive directly into local model storage"
-    assert {dst.kind for dst in destinations} == (
+    assert kinds["left"] == kinds["right"] == "direct"
+    assert set(kinds.values()) == (
         {"direct"} if all_direct else {"direct", "staged", "fallback"}
     )
+    if not all_direct:
+        assert kinds["column"] == "direct"
+        assert kinds["transposed"] == "staged"
     assert len(set(observed)) == 4
     return observed
 

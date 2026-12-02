@@ -9,9 +9,8 @@ occupy `[0, T)`, workers `[T, T + N)`. Each parameter is moved with a single
 shards without requiring a trainer-side gather; a WeightSource may still gather
 internally.
 
-The shared load plan supplies receiver boxes and live destinations. Each name
-receives directly, stages a box for local copies/casts, or receives a full
-tensor through `load_weights`. Layouts are agreed once during initialization.
+Destinations come from the shared load plan: each name receives directly into
+live memory, into a staging box, or as a full tensor for `load_weights`.
 
 Both meshes participate in every reshard, in the same order, so this backend has
 the same concurrency shape as the broadcast NCCL backend: the worker must be
@@ -420,7 +419,7 @@ class M2NWeightTransferEngine(
         assert self._dst_mesh is not None
         return [
             accepted_placements(
-                self._plan.get_dest(meta.name),
+                self._plan.get_boxes(meta.name),
                 meta,
                 self._dst_mesh,
                 candidate_placements(meta, self._dst_mesh),

@@ -31,10 +31,6 @@ class M2NDestination:
     tensor: torch.Tensor | None = None
     copies: tuple[tuple[tuple[slice, ...], torch.Tensor], ...] = ()
 
-    @property
-    def direct(self) -> bool:
-        return self.kind == "direct"
-
 
 def _destination_box(
     meta: M2NParamMeta, mesh: M2NMesh, placements: Placements | None, worker: int
@@ -50,24 +46,19 @@ def _destination_box(
 
 
 def accepted_placements(
-    dest: list[tuple[Box, torch.Tensor]] | None,
+    boxes: tuple[Box, ...] | None,
     meta: M2NParamMeta,
     mesh: M2NMesh,
     candidates: list[Placements | None],
     worker: int,
 ) -> int:
-    """Placements on the fixed mesh that cover this worker's planned writes."""
-    full = tuple((0, size) for size in meta.shape)
+    """Placements on the fixed mesh whose box covers every box this worker needs."""
     mask = 0
     for index, placement in enumerate(candidates):
         box = _destination_box(meta, mesh, placement, worker)
-        covers = (
-            box == full
-            if dest is None
-            else all(
-                all(a <= c and d <= b for (a, b), (c, d) in zip(box, part))
-                for part, _ in dest
-            )
+        covers = all(
+            all(a <= c and d <= b for (a, b), (c, d) in zip(box, part))
+            for part in boxes or ()
         )
         mask |= int(covers) << index
     return mask
