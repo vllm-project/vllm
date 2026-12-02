@@ -615,6 +615,13 @@ end at an attention-chunk boundary for every chunked-local cache group. Otherwis
 the connector keeps the GPU prefix and recomputes the remaining tokens. Requests
 with no GPU-local prefix, or with a chunk-aligned prefix, can still reuse CPU KV.
 
+## Fine-grained CPU hits with lazy `SimpleCPUOffloadConnector`
+
+With prefix caching and a `prefix_match_unit` finer than the Mamba block, lazy
+offload, like eager offload, can serve a CPU hit up to the prompt's last
+`prefix_match_unit` boundary, even when that boundary is not a multiple of the
+scheduler block size.
+
 ## Sliding-window drafters with `SimpleCPUOffloadConnector`
 
 With a DFlash or DSpark drafter whose layers all attend over one sliding
