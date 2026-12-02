@@ -162,6 +162,43 @@ class TestMCPToolServerUnit:
 
         assert result.tools == [included]
 
+    @pytest.mark.asyncio
+    async def test_add_tool_server_accepts_tools_without_description(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        # MCP tool descriptions are optional, harmony's are not.
+        mcp_types = pytest.importorskip("mcp.types")
+        tools = mcp_types.ListToolsResult(
+            tools=[
+                mcp_types.Tool(name="no_desc", input_schema={"type": "object"}),
+                mcp_types.Tool(
+                    name="with_desc",
+                    description="Has one.",
+                    input_schema={"type": "object"},
+                ),
+            ]
+        )
+        init = mcp_types.InitializeResult(
+            protocol_version="2025-06-18",
+            capabilities=mcp_types.ServerCapabilities(),
+            server_info=mcp_types.Implementation(name="srv", version="1"),
+        )
+        monkeypatch.setattr(
+            tool_server_module,
+            "list_server_and_tools",
+            AsyncMock(return_value=(init, tools)),
+        )
+
+        server = MCPToolServer()
+        await server.add_tool_server("localhost:8000")
+
+        cfg = server.get_tool_description("srv")
+        assert cfg is not None
+        assert {t.name: t.description for t in cfg.tools} == {
+            "no_desc": "",
+            "with_desc": "Has one.",
+        }
+
     def test_builtin_tools_consistency(self):
         """MCP_BUILTIN_TOOLS must match BUILTIN_TOOL_TO_MCP_SERVER_LABEL values."""
         from vllm.entrypoints.openai.parser.harmony_utils import (
