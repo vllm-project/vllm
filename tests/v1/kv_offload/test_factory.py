@@ -100,7 +100,7 @@ def test_create_cpu_offloading_spec():
         ),
     ],
 )
-def test_factory_rejects_canonical_layout_by_default(spec_name, extra_config):
+def test_spec_rejects_canonical_layout_by_default(spec_name, extra_config):
     """Specs that don't apply the canonical mapping, including custom ones,
     would store local pages under canonical names; fail at startup."""
     with pytest.raises(

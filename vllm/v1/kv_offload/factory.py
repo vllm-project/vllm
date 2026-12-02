@@ -54,14 +54,6 @@ class OffloadingSpecFactory:
     def create_spec(cls, config: OffloadingConfig) -> OffloadingSpec:
         spec_name = config.extra_config.get("spec_name", "CPUOffloadingSpec")
         spec_cls = cls.get_spec_cls(config.extra_config)
-        if config.canonical_layout and not getattr(
-            spec_cls, "supports_canonical_layout", False
-        ):
-            raise ValueError(
-                f"canonical_layout is not supported by {spec_cls.__name__}. "
-                "Set spec_name to TieringOffloadingSpec or remove "
-                "canonical_layout from kv_connector_extra_config."
-            )
         logger.info("Creating offloading spec with name: %s", spec_name)
         return spec_cls(config)
 
