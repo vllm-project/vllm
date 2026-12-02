@@ -223,8 +223,6 @@ class SchedulerOffloadConfig(NamedTuple):
                         f"tokens_per_chunk ({config.tokens_per_chunk})."
                     )
 
-        pipeline = kv_cache_config.pipeline
-        assert pipeline is not None
         return cls(
             num_workers=vllm_config.parallel_config.world_size,
             kv_group_configs=kv_group_configs,
@@ -245,7 +243,9 @@ class SchedulerOffloadConfig(NamedTuple):
                     groups[g.group_id].page_size_bytes // g.tokens_per_block
                     for g in spec.config.groups
                 )
-                for groups in map(pipeline.stage_groups, pipeline.stages)
+                for groups in map(
+                    kv_cache_config.stage_groups, kv_cache_config.pipeline_stages
+                )
             ),
             num_hash_lookahead_tokens=vllm_config.num_hash_lookahead_tokens,
             cache_hit_alignment_tokens=cache_hit_alignment,

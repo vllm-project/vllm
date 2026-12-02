@@ -13,5 +13,4 @@ if TYPE_CHECKING:
 def num_offload_blocks(kv_cache_config: KVCacheConfig, capacity_bytes: int) -> int:
     """How many blocks of the pipeline stage with the largest blocks fit in
     `capacity_bytes`."""
-    assert kv_cache_config.pipeline is not None
-    return max(1, capacity_bytes // kv_cache_config.pipeline.max_bytes_per_block)
+    return max(1, capacity_bytes // kv_cache_config.max_stage_bytes_per_block)

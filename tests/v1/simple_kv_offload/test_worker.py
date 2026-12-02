@@ -52,9 +52,7 @@ from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
     KVCacheLayout,
-    KVCachePipeline,
     KVCacheSpec,
-    KVCacheStage,
     KVCacheTensor,
     MLAAttentionSpec,
 )
@@ -100,8 +98,9 @@ def _make_worker(
     if isinstance(kv_cache_config, MagicMock):
         # A stand-in config of one device backing plans blocks of its bytes.
         tensor = kv_cache_config.kv_cache_tensors[0]
-        stage = KVCacheStage(tensor.size // kv_cache_config.num_blocks, frozenset(), ())
-        kv_cache_config.pipeline = KVCachePipeline((), (stage,))
+        kv_cache_config.max_stage_bytes_per_block = (
+            tensor.size // kv_cache_config.num_blocks
+        )
     return SimpleCPUOffloadWorker(None, kv_cache_config, cpu_capacity_bytes)
 
 
@@ -608,8 +607,7 @@ def test_cpu_blocks_follow_the_planned_pipeline_stages(
     vllm_config.cache_config.kv_cache_layout = layout.name
     vllm_config.parallel_config.pipeline_parallel_size = 2
     kv_cache_config = get_kv_cache_config(vllm_config, layer_configs, [2**22] * 2)
-    assert kv_cache_config.pipeline is not None
-    stages = kv_cache_config.pipeline.stages
+    stages = kv_cache_config.pipeline_stages
     page = full.spec.page_size_bytes
     assert [stage.bytes_per_block for stage in stages] == [page, 2 * page]
 

@@ -285,8 +285,7 @@ class SimpleCPUOffloadScheduler:
         pipeline stage with the largest blocks.
 
         An explicit `num_cpu_blocks` is checked against that capacity."""
-        assert gpu_config.pipeline is not None
-        local_capacity = cpu_capacity_bytes // gpu_config.pipeline.max_bytes_per_block
+        local_capacity = cpu_capacity_bytes // gpu_config.max_stage_bytes_per_block
         if num_cpu_blocks is None:
             num_cpu_blocks = max(1, local_capacity)
         elif (

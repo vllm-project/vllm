@@ -2063,10 +2063,9 @@ class MooncakeStoreWorker:
 
     def _compute_group_tp_replication_factors(self) -> tuple[int, ...]:
         # Every pipeline stage keys a group alike, whatever layers it holds.
-        pipeline = self._kv_cache_config.pipeline
-        assert pipeline is not None
+        groups = self._kv_cache_config.global_kv_cache_groups
         return tuple(
-            self._group_tp_replication_factor(pipeline.kv_cache_groups[group_id])
+            self._group_tp_replication_factor(groups[group_id])
             for group_id in self._kv_cache_config.prefix_cacheable_group_ids
         )
 

@@ -802,10 +802,9 @@ class NixlBaseConnectorWorker:
         )
 
         self.kv_cache_config = kv_cache_config
-        assert kv_cache_config.pipeline is not None
         # Every pipeline stage describes a group alike, whatever layers it holds.
         transfer_groups = [
-            kv_cache_config.pipeline.kv_cache_groups[group_id]
+            kv_cache_config.global_kv_cache_groups[group_id]
             for group_id in kv_cache_config.transfer_group_ids
         ]
         transfer_block_sizes = [

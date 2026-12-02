@@ -41,7 +41,6 @@ from vllm.v1.kv_cache_interface import (
     KVCacheGroup,
     KVCacheLayerConfig,
     KVCacheLayout,
-    KVCachePipeline,
     KVCacheSpec,
     KVCacheStage,
     KVCacheTensor,
@@ -1337,18 +1336,16 @@ def _combine_kv_cache_configs(
             parallel_config.tensor_parallel_size,
             parallel_config.decode_context_parallel_size,
         ),
-        pipeline=KVCachePipeline(
-            kv_cache_groups=tuple(groups),
-            stages=tuple(
-                KVCacheStage(
-                    bytes_per_block=_pool_bytes_per_block_from_builder(
-                        builder, vllm_config, config.kv_cache_groups
-                    ),
-                    layers=layers,
-                    kv_cache_tensors=tuple(config.kv_cache_tensors),
-                )
-                for layers, config in stages.items()
-            ),
+        global_kv_cache_groups=tuple(groups),
+        pipeline_stages=tuple(
+            KVCacheStage(
+                bytes_per_block=_pool_bytes_per_block_from_builder(
+                    builder, vllm_config, config.kv_cache_groups
+                ),
+                layers=layers,
+                kv_cache_tensors=tuple(config.kv_cache_tensors),
+            )
+            for layers, config in stages.items()
         ),
         # Every worker receives the scheduler's new_block_ids_to_zero.
         needs_kv_cache_zeroing=any(
@@ -1619,9 +1616,8 @@ def shrink_kv_cache_config(
     """
     builder = get_kv_cache_config_builder(vllm_config)
     assert num_blocks <= kv_cache_config.num_blocks
-    assert kv_cache_config.pipeline is not None
-    for stage in kv_cache_config.pipeline.stages:
-        groups = kv_cache_config.pipeline.stage_groups(stage)
+    for stage in kv_cache_config.pipeline_stages:
+        groups = kv_cache_config.stage_groups(stage)
         if groups:
             # The null block is held back by the BlockPool, as in the capacity
             # check of `get_kv_cache_config`.
@@ -1660,10 +1656,9 @@ def finalize_extensible_kv_cache(
         # The context length was fitted to the reserved capacity, before CUDA
         # graphs and warmup took their share; fit it again to the measured one.
         builder = get_kv_cache_config_builder(vllm_config)
-        assert kv_cache_config.pipeline is not None
         groups_per_stage = [
-            kv_cache_config.pipeline.stage_groups(stage)
-            for stage in kv_cache_config.pipeline.stages
+            kv_cache_config.stage_groups(stage)
+            for stage in kv_cache_config.pipeline_stages
         ]
         available_memory = [
             (num_blocks - 1)

@@ -67,7 +67,6 @@ from vllm.v1.kv_cache_interface import (
     KVCacheGroup,
     KVCacheLayerConfig,
     KVCacheLayout,
-    KVCachePipeline,
     KVCacheStage,
     KVCacheTensor,
     MambaSpec,
@@ -1065,8 +1064,13 @@ def _pp_stage_kv_cache_config(
         layers=layers,
         kv_cache_tensors=tuple(tensors),
     )
-    pipeline = KVCachePipeline(tuple(groups), (stage,))
-    return KVCacheConfig(num_blocks, [], groups, pipeline=pipeline).for_stage(stage)
+    return KVCacheConfig(
+        num_blocks,
+        [],
+        groups,
+        global_kv_cache_groups=tuple(groups),
+        pipeline_stages=(stage,),
+    ).for_stage(stage)
 
 
 # Kimi K3 with a FLASH_ATTN DSpark draft, scaled down: the MLA target takes

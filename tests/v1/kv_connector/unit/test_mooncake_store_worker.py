@@ -4626,7 +4626,7 @@ def _refresh_group_tp_replication_factors(
         replace(
             worker._kv_cache_config,
             kv_cache_groups=list(worker._kv_cache_groups),
-            pipeline=None,
+            pipeline_stages=(),
         )
     )
     worker._group_tp_replication_factors = (

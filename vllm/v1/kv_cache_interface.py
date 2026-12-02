@@ -836,26 +836,6 @@ class KVCacheStage:
     allocation planned for it."""
 
 
-@dataclass(frozen=True, slots=True)
-class KVCachePipeline:
-    """The KV cache of the whole model across its pipeline stages, shared by the
-    configurations of the scheduler and of every worker."""
-
-    kv_cache_groups: tuple[KVCacheGroup, ...]
-    """The KV cache groups, holding the layers of every stage."""
-    stages: tuple[KVCacheStage, ...]
-    """Every pipeline stage, by PP rank."""
-
-    def stage_groups(self, stage: KVCacheStage) -> list[KVCacheGroup]:
-        """The KV cache groups holding only the layers of `stage`."""
-        return [group.for_layers(stage.layers) for group in self.kv_cache_groups]
-
-    @property
-    def max_bytes_per_block(self) -> int:
-        """Bytes per block of the stage with the largest blocks."""
-        return max(stage.bytes_per_block for stage in self.stages)
-
-
 @dataclass
 class KVCacheConfig:
     """The KV cache configuration of one process: the scheduler's holds every
@@ -894,28 +874,42 @@ class KVCacheConfig:
     kv_tp_replicas: int = 1
     """Consecutive TP ranks holding identical KV for every layer (1: none)."""
 
-    pipeline: KVCachePipeline | None = field(default=None, compare=False, repr=False)
-    """The whole model's KV cache, set by the engine core's planning."""
+    global_kv_cache_groups: tuple[KVCacheGroup, ...] = field(
+        default=(), compare=False, repr=False
+    )
+    """The kv cache groups of the whole model, holding the layers of every
+    pipeline stage; set by planning."""
+
+    pipeline_stages: tuple[KVCacheStage, ...] = field(default=(), compare=False)
+    """The KV cache of every pipeline stage, by PP rank, resolved by the engine
+    core so that both halves of a KV connector see every stage."""
 
     needs_kv_cache_zeroing: bool = False
     """Whether newly allocated attention blocks must be zeroed before use,
     resolved by planning across every pipeline stage."""
 
+    def stage_groups(self, stage: KVCacheStage) -> list[KVCacheGroup]:
+        """The whole model's kv cache groups holding only the layers of `stage`."""
+        return [group.for_layers(stage.layers) for group in self.global_kv_cache_groups]
+
+    @property
+    def max_stage_bytes_per_block(self) -> int:
+        """Bytes per block of the pipeline stage with the largest blocks."""
+        return max(stage.bytes_per_block for stage in self.pipeline_stages)
+
     def for_stage(self, stage: KVCacheStage) -> KVCacheConfig:
         """The configuration of the workers of pipeline stage `stage`."""
-        assert self.pipeline is not None
         return replace(
             self,
             kv_cache_tensors=list(stage.kv_cache_tensors),
-            kv_cache_groups=self.pipeline.stage_groups(stage),
+            kv_cache_groups=self.stage_groups(stage),
         )
 
     def for_workers(
         self, worker_layers: Iterable[Iterable[str]]
     ) -> list[KVCacheConfig]:
         """The configuration of each worker, given the layers it holds."""
-        assert self.pipeline is not None
-        stages = {stage.layers: stage for stage in self.pipeline.stages}
+        stages = {stage.layers: stage for stage in self.pipeline_stages}
         return [self.for_stage(stages[frozenset(layers)]) for layers in worker_layers]
 
     @cached_property

@@ -166,8 +166,7 @@ def build_offloading_config(
         # Scratch filtering must preserve the scheduler/worker allocation stride.
         # The scheduler and every worker size CPU chunks by the pipeline stage
         # with the largest blocks, so their chunk counts and row layouts match.
-        assert kv_cache_config.pipeline is not None
-        worker_kv_bytes_per_block = kv_cache_config.pipeline.max_bytes_per_block
+        worker_kv_bytes_per_block = kv_cache_config.max_stage_bytes_per_block
     elif kv_cache_config.num_blocks > 0:
         worker_kv_bytes_per_block = sum(
             group.page_size_bytes for _, group in selected_groups

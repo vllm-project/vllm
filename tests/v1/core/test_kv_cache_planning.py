@@ -801,17 +801,16 @@ def test_pipeline_stages_describe_every_stage():
     vllm_config.cache_config.kv_cache_layout = "LBNHC"
     vllm_config.parallel_config.pipeline_parallel_size = 2
 
-    pipeline = get_kv_cache_config(vllm_config, layer_configs, [2**30] * 4).pipeline
-    assert pipeline is not None
+    stages = get_kv_cache_config(vllm_config, layer_configs, [2**30] * 4).pipeline_stages
 
     page = kv_cache_planning._get_layer_block_stride(layer.spec)
-    assert [stage.bytes_per_block for stage in pipeline.stages] == [2 * page, 3 * page]
+    assert [stage.bytes_per_block for stage in stages] == [2 * page, 3 * page]
 
 
-def test_workers_share_the_whole_model_pipeline():
+def test_workers_share_the_whole_model_stages():
     """The scheduler's config holds every layer and each worker's its PP
-    stage's, and all share the whole model's pipeline, so whole-model facts read
-    the same on every stage, even one holding no layer of some kind."""
+    stage's, and all share the whole model's groups and stages, so whole-model
+    facts read the same on every stage, even one holding no layer of some kind."""
     attn = new_kv_cache_spec()
     mamba = MambaSpec(
         block_size=attn.block_size,
@@ -832,7 +831,7 @@ def test_workers_share_the_whole_model_pipeline():
     assert kv_cache_config.kv_cache_tensors == []
     worker_configs = kv_cache_config.for_workers(layer_configs)
     for config, layers in zip(worker_configs, layer_configs):
-        assert config.pipeline is kv_cache_config.pipeline
+        assert config.pipeline_stages is kv_cache_config.pipeline_stages
         assert config.kv_cache_tensors
         assert {
             name for group in config.kv_cache_groups for name in group.layer_names
@@ -2445,11 +2444,11 @@ def test_shrink_kv_cache_config_keeps_tensors_and_checks_fit():
         )
     )
     assert config.num_blocks == 16
-    pipeline = config.pipeline
+    stages = config.pipeline_stages
 
     kv_cache_planning.shrink_kv_cache_config(vllm_config, config, 10)
     assert config.num_blocks == 10
-    assert config.pipeline == pipeline
+    assert config.pipeline_stages == stages
 
     # 4 blocks are needed for max_model_len plus the null block.
     with pytest.raises(ValueError, match="max seq len"):
