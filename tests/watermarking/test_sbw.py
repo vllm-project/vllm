@@ -41,7 +41,8 @@ def _make_watermarker(
 
 
 # SBWWatermarker.sample() accepts an optional random_sampler; without one it
-# falls back to argmax. In production the sampler delegates to FlashInfer or gumbel.
+# falls back to argmax. In production the samplers apply the bias via bias()
+# before sampling-param processing (see GPUWatermarkSampler.sample).
 
 
 # ---------------------------------------------------------------------------

@@ -8,7 +8,10 @@ from typing import Protocol, runtime_checkable
 import torch
 
 from vllm.config.watermarking import WatermarkContextScope
+from vllm.logger import init_logger
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
+
+logger = init_logger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -165,3 +168,25 @@ class SupportsSpeculativeDecoding(Protocol):
 
     draft_watermarker: Watermarker
     target_watermarker: Watermarker
+
+
+def warn_greedy_not_watermarked() -> None:
+    """Emit the once-per-process greedy-decoding warning for noise-based
+    watermarkers, shared by the CPU and GPU samplers."""
+    logger.warning_once(
+        "Watermarking is enabled, but greedy decoding "
+        "(temperature=0) is not supported by this watermarker. "
+        "This request will use ordinary greedy sampling."
+    )
+
+
+def resolve_watermark_context_starts(
+    context_starts: torch.Tensor, prompt_lens: torch.Tensor
+) -> torch.Tensor:
+    """Resolve per-request watermark context boundaries.
+
+    Beam-search requests carry the index where their generated tokens begin
+    inside the submitted prompt (>= 0); every other request uses the prompt
+    length. Shared by the CPU and GPU samplers, which must agree exactly.
+    """
+    return torch.where(context_starts >= 0, context_starts, prompt_lens)

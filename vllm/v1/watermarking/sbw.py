@@ -27,6 +27,8 @@ lefthash
         seed = key * sum(context)
 """
 
+import math
+
 import torch
 
 from vllm.config.watermarking import _SBW_DEFAULT_CONTEXT_WIDTH, SBWScheme
@@ -104,18 +106,71 @@ _sbw_philox_compiled = torch.compile(
 
 
 # ---------------------------------------------------------------------------
+# Shared kernel tail: Philox per (row, token) + green-list bias
+# ---------------------------------------------------------------------------
+
+
+def _sbw_bias_from_seeds(
+    seeds: torch.Tensor,  # (B, V) int64
+    logits: torch.Tensor,  # (B, V) float
+    gamma_int: torch.Tensor,  # () int64 scalar
+    delta: torch.Tensor,  # (B,) float, per-row bias (0.0 for non-watermarked)
+) -> torch.Tensor:
+    """Shared kernel tail: Philox per (row, token) + green-list bias.
+
+    Row r, token v is green when CBRNG(v, seeds[r, v]) < gamma, evaluated
+    with one Philox call per token position; green logits gain +delta.  The
+    input logits are left unchanged; the biased logits are returned.
+    """
+    B, V = logits.shape
+    device = logits.device
+    positions = torch.arange(V, device=device, dtype=torch.long)
+    call_idx = (positions // 4).to(torch.int32)
+    word_idx = (positions % 4).to(torch.int32)
+    k0 = (seeds & _MASK32).to(torch.int32)
+    k1 = ((seeds >> 32) & _MASK32).to(torch.int32)
+    zeros = torch.zeros(B, V, device=device, dtype=torch.int32)
+    r0, r1, r2, r3 = _sbw_philox_compiled(
+        call_idx.unsqueeze(0).expand(B, -1),
+        zeros,
+        zeros.clone(),
+        zeros.clone(),
+        k0,
+        k1,
+    )
+    sel = torch.where(
+        word_idx == 0,
+        r0,
+        torch.where(word_idx == 1, r1, torch.where(word_idx == 2, r2, r3)),
+    )
+    return logits + (
+        ((sel & _INT31_MAX) < gamma_int).to(logits.dtype) * delta.unsqueeze(-1)
+    )
+
+
+def _sbw_key_tensors(
+    key: int, gamma_int: int, device: torch.device
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Build the (hash_key, gamma_int) scalar tensors for one device."""
+    return (
+        torch.tensor(key, dtype=torch.int64, device=device),
+        torch.tensor(gamma_int, dtype=torch.int64, device=device),
+    )
+
+
+# ---------------------------------------------------------------------------
 # Fused kernel: selfhash
 # ---------------------------------------------------------------------------
 
 
 def _sbw_selfhash_inner(
     context: torch.Tensor,  # (B, context_width) int64
-    logits: torch.Tensor,  # (B, V) float, mutated in-place
+    logits: torch.Tensor,  # (B, V) float
     gamma_int: torch.Tensor,  # () int64 scalar
     delta: torch.Tensor,  # (B,) float, per-row bias (0.0 for non-watermarked)
     hash_key: torch.Tensor,  # () int64 scalar
 ) -> torch.Tensor:
-    """Selfhash: anchored minhash PRF + Philox + green-list bias (in-place).
+    """Selfhash: anchored minhash PRF + Philox + green-list bias.
 
     context[:, 1:] is the minhash prefix; the candidate token v provides the
     anchor via h(v)*h(v).  When context_width==1 the prefix is empty and the
@@ -138,28 +193,7 @@ def _sbw_selfhash_inner(
         seeds = torch.minimum(prefix_min, cand_val)  # (B, V)
     else:
         seeds = cand_val.unsqueeze(0).expand(B, -1)  # (B, V)
-    call_idx = (positions // 4).to(torch.int32)
-    word_idx = (positions % 4).to(torch.int32)
-    k0 = (seeds & _MASK32).to(torch.int32)
-    k1 = ((seeds >> 32) & _MASK32).to(torch.int32)
-    zeros = torch.zeros(B, V, device=device, dtype=torch.int32)
-    r0, r1, r2, r3 = _sbw_philox_compiled(
-        call_idx.unsqueeze(0).expand(B, -1),
-        zeros,
-        zeros.clone(),
-        zeros.clone(),
-        k0,
-        k1,
-    )
-    sel = torch.where(
-        word_idx == 0,
-        r0,
-        torch.where(word_idx == 1, r1, torch.where(word_idx == 2, r2, r3)),
-    )
-    logits = logits + (
-        ((sel & _INT31_MAX) < gamma_int).to(logits.dtype) * delta.unsqueeze(-1)
-    )
-    return logits
+    return _sbw_bias_from_seeds(seeds, logits, gamma_int, delta)
 
 
 _sbw_selfhash_compiled = torch.compile(
@@ -181,31 +215,10 @@ def _sbw_lefthash_inner(
 ) -> torch.Tensor:
     """Lefthash: additive PRF (one seed per row) + Philox + green-list bias."""
     B, V = logits.shape
-    device = logits.device
     seeds = hash_key * context.sum(dim=1)  # (B,)
-    positions = torch.arange(V, device=device, dtype=torch.long)
-    call_idx = (positions // 4).to(torch.int32)
-    word_idx = (positions % 4).to(torch.int32)
-    k0 = (seeds & _MASK32).to(torch.int32).unsqueeze(1).expand(-1, V)
-    k1 = ((seeds >> 32) & _MASK32).to(torch.int32).unsqueeze(1).expand(-1, V)
-    zeros = torch.zeros(B, V, device=device, dtype=torch.int32)
-    r0, r1, r2, r3 = _sbw_philox_compiled(
-        call_idx.unsqueeze(0).expand(B, -1),
-        zeros,
-        zeros.clone(),
-        zeros.clone(),
-        k0,
-        k1,
+    return _sbw_bias_from_seeds(
+        seeds.unsqueeze(1).expand(-1, V), logits, gamma_int, delta
     )
-    sel = torch.where(
-        word_idx == 0,
-        r0,
-        torch.where(word_idx == 1, r1, torch.where(word_idx == 2, r2, r3)),
-    )
-    logits = logits + (
-        ((sel & _INT31_MAX) < gamma_int).to(logits.dtype) * delta.unsqueeze(-1)
-    )
-    return logits
 
 
 _sbw_lefthash_compiled = torch.compile(
@@ -279,7 +292,10 @@ class SBWWatermarker(Watermarker):
 
     @property
     def supports_greedy(self) -> bool:
-        return True  # bias-based: +delta shifts the argmax toward green tokens
+        # Bias-based: +delta shifts the argmax toward green tokens. Mirrored by
+        # WatermarkConfig.supports_greedy, which the config layer checks before
+        # a watermarker exists.
+        return True
 
     def __repr__(self) -> str:
         return (
@@ -291,26 +307,24 @@ class SBWWatermarker(Watermarker):
     def _ensure_key_tensors(self, device: torch.device) -> None:
         """Lazily create cached scalar tensors on the target device."""
         if self._hash_key_t is None or self._hash_key_t.device != device:
-            self._hash_key_t = torch.tensor(self._key, dtype=torch.int64, device=device)
-            self._gamma_int_t = torch.tensor(
-                self._gamma_int, dtype=torch.int64, device=device
+            self._hash_key_t, self._gamma_int_t = _sbw_key_tensors(
+                self._key, self._gamma_int, device
             )
 
     def bias(
         self,
         logits: torch.Tensor,
         contexts: torch.Tensor,
-        delta_vec: torch.Tensor,
+        enabled_mask: torch.Tensor,
     ) -> torch.Tensor:
-        """Apply per-row SBW green-list bias to logits and return the result.
+        """Apply per-row SBW green-list bias to raw logits.
 
         Args:
             logits: (B, V) logit tensor. May be fp16/bf16; bias is applied
                 in the tensor's native dtype.
             contexts: (B, context_width) int64 context tensor.
-            delta_vec: (B,) float tensor of per-row bias values. Pass
-                self.delta for watermarked rows and 0.0 for non-watermarked
-                rows so that non-watermarked requests are unaffected.
+            enabled_mask: (B,) bool tensor, True for rows to watermark. Rows
+                with False get a zero bias so they are unaffected.
 
         Returns:
             Biased logits tensor (same shape and dtype as input).
@@ -319,7 +333,8 @@ class SBWWatermarker(Watermarker):
         self._ensure_key_tensors(logits.device)
         assert self._gamma_int_t is not None
         assert self._hash_key_t is not None
-        delta_vec = delta_vec.to(logits.dtype)
+        # Per-row bias: delta for watermarked rows, 0.0 for the others.
+        delta_vec = enabled_mask.to(logits.dtype) * self.delta
         if self.scheme == "selfhash":
             return _sbw_selfhash_compiled(
                 contexts, logits, self._gamma_int_t, delta_vec, self._hash_key_t
@@ -338,23 +353,20 @@ class SBWWatermarker(Watermarker):
     ) -> WatermarkSample:
         """Bias logits toward the green list then delegate to random_sampler.
 
-        In the GPU serving path, bias is applied upstream (before top-k/top-p)
+        In the serving path, bias is applied upstream (before top-k/top-p)
         via bias(). This method is retained for CPU-only unit tests where
         top-k/top-p is not applied.
         """
         B = logits.shape[0]
         device = logits.device
+        skip_mask_bool: torch.Tensor | None = None
         if skip_mask is not None:
-            # Per-row delta: 0.0 for rows that should not be watermarked.
-            delta_vec = torch.where(
-                skip_mask,
-                torch.zeros(1, dtype=logits.dtype, device=device),
-                torch.full((1,), self.delta, dtype=logits.dtype, device=device),
-            )
+            # bias() expects True for rows to watermark.
+            skip_mask_bool = ~skip_mask
         else:
-            delta_vec = torch.full((B,), self.delta, dtype=logits.dtype, device=device)
+            skip_mask_bool = torch.ones(B, dtype=torch.bool, device=device)
 
-        biased = self.bias(logits, contexts, delta_vec)
+        biased = self.bias(logits, contexts, skip_mask_bool)
 
         if random_sampler is not None:
             token_ids = random_sampler(biased)
@@ -430,9 +442,8 @@ class SBWWatermarkDetector(WatermarkDetector):
         self, device: torch.device
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if self._hash_key_t is None or self._hash_key_t.device != device:
-            self._hash_key_t = torch.tensor(self._key, dtype=torch.int64, device=device)
-            self._gamma_int_t = torch.tensor(
-                self._gamma_int, dtype=torch.int64, device=device
+            self._hash_key_t, self._gamma_int_t = _sbw_key_tensors(
+                self._key, self._gamma_int, device
             )
         assert self._gamma_int_t is not None
         return self._hash_key_t, self._gamma_int_t
@@ -496,8 +507,6 @@ class SBWWatermarkDetector(WatermarkDetector):
 
     def _get_p_value(self, score: float, num_scored_tokens: int) -> float:
         """One-sided z-test p-value: P(Z >= z) under N(0,1)."""
-        import math
-
         T = num_scored_tokens
         if T == 0:
             return 1.0
