@@ -176,6 +176,14 @@ class AttentionBackend(ABC):
         return min(s.base if isinstance(s, MultipleOf) else s for s in supported_sizes)
 
     @classmethod
+    def get_runtime_views(cls, kv_cache: torch.Tensor) -> torch.Tensor:
+        """Adapt the allocated layer page to the layout consumed by this backend."""
+        if cls.is_mla():
+            # MLA kernels consume [blocks, tokens, content] with the KV head elided.
+            return kv_cache.squeeze(1)
+        return kv_cache
+
+    @classmethod
     def is_mla(cls) -> bool:
         return False
 

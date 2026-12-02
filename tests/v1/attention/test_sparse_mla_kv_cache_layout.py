@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Sparse MLA allocation and warmup must agree on physical addressing."""
 
-from types import MethodType, SimpleNamespace
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -77,17 +77,16 @@ def test_allocation_and_warmup_follow_addressing_mode(
         kernel_config=SimpleNamespace(enable_jit_warmup=True),
     )
     config.cache_config.kv_cache_layout = layout.name
-    layer = SimpleNamespace(
-        _vllm_config=config,
-        attn_backend=backend,
-        impl=object.__new__(backend.get_impl_cls()),
-        kv_cache_dtype=cache_dtype,
-        head_size=576,
-        topk_buffer_width=None,
-        sliding_window=None,
-        indexer=None,
-    )
-    layer._uses_flat_kv_cache = MethodType(MLAAttention._uses_flat_kv_cache, layer)
+    layer = MLAAttention.__new__(MLAAttention)
+    torch.nn.Module.__init__(layer)
+    layer._vllm_config = config
+    layer.attn_backend = backend
+    layer.impl = object.__new__(backend.get_impl_cls())
+    layer.kv_cache_dtype = cache_dtype
+    layer.head_size = 576
+    layer.topk_buffer_width = None
+    layer.sliding_window = None
+    layer.indexer = None
     layer_config = customize_layer_config(
         backend, MLAAttention.get_kv_cache_config(layer, config), "layer.0"
     )
@@ -111,7 +110,9 @@ def test_allocation_and_warmup_follow_addressing_mode(
     monkeypatch.setattr(
         _CONVERT_REQ_INDEX_TO_GLOBAL_INDEX_KERNEL, "register_warmup", register
     )
-    MLAAttention.bind_kv_cache(layer, views["mla"])
+    layer.bind_kv_cache(views["mla"])
+    assert layer.kv_cache.shape == views["mla"].squeeze(1).shape
+    assert layer.kv_cache.data_ptr() == views["mla"].data_ptr()
     DeepseekV32IndexerCache.bind_kv_cache(indexer, views["indexer"])
     assert indexer.kv_cache.stride(0) == views["indexer"].stride(0)
     alignment = spec.get_block_stride_alignment()
