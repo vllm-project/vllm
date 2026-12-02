@@ -3,7 +3,7 @@
 """Scheduler-side manager for direct device <-> filesystem offloading."""
 
 from collections import OrderedDict
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 
 from typing_extensions import override
 
@@ -78,10 +78,15 @@ class FSOffloadingManager(OffloadingManager):
         return LookupResult.HIT
 
     @override
-    def get_load_source(
-        self, key: OffloadKey, req_context: ReqContext
-    ) -> CacheHitSource:
-        return CacheHitSource.DISK
+    def commit_hits(
+        self, keys: Collection[OffloadKey], req_context: ReqContext
+    ) -> Mapping[OffloadKey, CacheHitSource] | None:
+        # Nothing to pin, and the bounded index may already have dropped a key
+        # the lookup just found: trust the lookup, as a missing file fails the
+        # load like any other read error.
+        if not keys:
+            return None
+        return dict.fromkeys(keys, CacheHitSource.DISK)
 
     @override
     def prepare_load(
