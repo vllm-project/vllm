@@ -306,6 +306,13 @@ class MonoProbe:
         return {
             "layers": layers,
             "epoch": -1 if runner is None else int(runner.epoch[0]),
+            "requantized": any(
+                getattr(t.quant_method, "requantization_source", None) is not None
+                and t.weight.dtype == current_platform.fp8_dtype()
+                for m in self._decoder_layers().values()
+                for t in m.modules()
+                if hasattr(t, "quant_method")
+            ),
         }
 
     def compare_merged_replays(self) -> None:
@@ -552,7 +559,9 @@ def _merged_matches_two_launches(vllm_runner, monkeypatch) -> None:
 @pytest.mark.parametrize(
     ("tp", "rows"), [(2, 8), (4, 8), (4, 42), (8, 8), (8, 28), (8, 42)]
 )
-def test_mono_decode_matches_the_model(vllm_runner, monkeypatch, tmp_path, tp, rows):
+def test_mono_decode_matches_the_model(
+    vllm_runner, monkeypatch, tmp_path, tp, rows, requantized=False
+):
     arch = _arch()
     if not arch:
         pytest.skip("the mono kernels target CDNA4 and gfx942")
@@ -594,6 +603,7 @@ def test_mono_decode_matches_the_model(vllm_runner, monkeypatch, tmp_path, tp, r
         assert rank["epoch"] >= launches * STEPS * decodes, rank
         assert rank["epoch"] % launches == 0, rank
     assert all(set(r["layers"].values()) == {None} for r in probe_off)
+    assert all(r["requantized"] == requantized for r in probe_on + probe_off)
 
     def matching(mono_outs, ref_outs) -> set[tuple[int, int]]:
         """One mono decode against one vLLM decode: each decode token whose
@@ -688,4 +698,4 @@ def test_mono_decode_matches_the_model_fp8_per_channel(
         pytest.skip("online quantization is supported on CDNA3 only")
     quant = {"linear": "fp8_per_channel"}
     runner = functools.partial(vllm_runner, quantization_config=quant)
-    test_mono_decode_matches_the_model(runner, monkeypatch, tmp_path, 4, 8)
+    test_mono_decode_matches_the_model(runner, monkeypatch, tmp_path, 4, 8, True)
