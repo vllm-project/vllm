@@ -11,7 +11,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     convert_bf16_scales_to_fp8,
     convert_packed_uint4b8_to_signed_int4_inplace,
 )
-from vllm.model_executor.parameter import BasevLLMParameter, permute_param_layout_
+from vllm.model_executor.parameter import permute_param_layout_
 from vllm.model_executor.utils import replace_parameter
 from vllm.platforms import current_platform
 from vllm.scalar_type import scalar_types
@@ -75,7 +75,7 @@ class CutlassW4A8LinearKernel(MPLinearKernel):
     #  `weight_scale`  is: {input_dim = 0, output_dim = 1}
     def process_weights_after_loading(self, layer: torch.nn.Module):
         def transform_w_q(x):
-            assert isinstance(x, BasevLLMParameter)
+            assert isinstance(x, torch.nn.Parameter)
             convert_packed_uint4b8_to_signed_int4_inplace(x.data)
             torch.accelerator.synchronize()
             permute_param_layout_(x, input_dim=0, output_dim=1, packed_dim=0)
@@ -83,7 +83,7 @@ class CutlassW4A8LinearKernel(MPLinearKernel):
             return x
 
         def transform_w_s(x):
-            assert isinstance(x, BasevLLMParameter)
+            assert isinstance(x, torch.nn.Parameter)
             permute_param_layout_(x, input_dim=0, output_dim=1)
             x.data = x.data.contiguous().to(torch.float8_e4m3fn)
             x.data = ops.cutlass_pack_scale_fp8(x.data)
