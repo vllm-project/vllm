@@ -90,6 +90,8 @@ def test_dsa_indexer_uses_int8_gate(monkeypatch):
     assert indexer_mod.dsa_indexer_uses_int8(_cfg("int8", v32))
     assert indexer_mod.dsa_indexer_uses_int8(_cfg("int8", ["GlmMoeDsaForCausalLM"]))
     assert indexer_mod.dsa_indexer_uses_int8(_cfg("int8", ["DeepseekV32MTPModel"]))
+    # The shared indexer metadata builder asks the fp4 helper for every model.
+    assert not indexer_mod.dsa_indexer_uses_fp4(_cfg("int8", v32))
     with pytest.raises(ValueError, match="int8"):
         indexer_mod.dsa_indexer_uses_int8(_cfg("int8", ["DeepseekV4ForCausalLM"]))
     # DeepSeek-V4 reads the dtype through the fp4 helper: int8 must not pass.
