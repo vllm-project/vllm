@@ -96,6 +96,53 @@ def _assert_batch_invariant(llm: LLM, inputs: list[TextPrompt], sampling) -> Non
         )
 
 
+def test_vision_fa2_batch_invariance() -> None:
+    """Neighbor length and packed offset must not change the target's FA2 bits."""
+    from vllm.v1.attention.backends.fa_utils import is_fa_version_supported
+
+    if not current_platform.is_cuda() or not is_fa_version_supported(2):
+        pytest.skip("Requires NVIDIA CUDA FlashAttention 2")
+
+    target_len = 1024
+    neighbor_lengths = (256, 1537)
+    max_neighbor_len = max(neighbor_lengths)
+    rng = torch.Generator(device="cuda").manual_seed(1234)
+    qkv = torch.randn(
+        (1, target_len + max_neighbor_len, 3, 16, 64),
+        dtype=torch.bfloat16,
+        device="cuda",
+        generator=rng,
+    )
+    target, neighbors = qkv.split((target_len, max_neighbor_len), dim=1)
+
+    def run(qkv: torch.Tensor, offsets: list[int], max_len: int) -> torch.Tensor:
+        q, k, v = qkv.unbind(dim=2)
+        return vit_flash_attn_wrapper(
+            q,
+            k,
+            v,
+            batch_size=1,
+            is_rocm_aiter=False,
+            fa_version=2,
+            cu_seqlens=torch.tensor(offsets, dtype=torch.int32, device="cuda"),
+            max_seqlen=torch.tensor(max_len, dtype=torch.int32, device="cpu"),
+        )
+
+    solo = run(target, [0, target_len], target_len).view(torch.int16)
+    for neighbor_len in neighbor_lengths:
+        neighbor = neighbors[:, :neighbor_len]
+        for start in (0, neighbor_len):
+            first, second = (neighbor, target) if start else (target, neighbor)
+            packed = torch.cat((first, second), dim=1)
+            out = run(
+                packed,
+                [0, first.size(1), packed.size(1)],
+                max(target_len, neighbor_len),
+            )
+            actual = out[:, start : start + target_len].view(torch.int16)
+            assert torch.equal(actual, solo), f"{neighbor_len=}, {start=}"
+
+
 @skip_if_not_vision_fa3
 def test_vision_fa3_batch_invariance() -> None:
     """Packing a shorter sequence must preserve the target's attention bits."""
