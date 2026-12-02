@@ -14,7 +14,9 @@ import torch
 
 from vllm.model_executor.models.qwen3_dspark import Qwen3DSparkDecoderLayer
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
+from vllm.v1.attention.backends.rocm_aiter_fa import AiterFlashAttentionBackend
 from vllm.v1.attention.backends.rocm_aiter_fa_dspark import (
+    AiterFlashAttentionDSparkBackend,
     AiterFlashAttentionDSparkImpl,
 )
 from vllm.v1.attention.ops.dspark_draft_window import (
@@ -183,3 +185,10 @@ def test_windowed_draft_refuses_prefill_and_extend_rows(prefills, extends):
             attn_metadata=_metadata(2, prefills, extends),
             output=None,
         )
+
+
+def test_only_the_dspark_backend_declares_a_kv_sink_window():
+    # The model asks the backend for this capability. It does not compare
+    # the backend's name, so the declaration has to live on the backend.
+    assert AiterFlashAttentionDSparkBackend.supports_kv_sink_window() is True
+    assert AiterFlashAttentionBackend.supports_kv_sink_window() is False

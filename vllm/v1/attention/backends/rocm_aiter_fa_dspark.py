@@ -195,6 +195,10 @@ class AiterFlashAttentionDSparkBackend(AiterFlashAttentionBackend):
         return AiterFlashAttentionDSparkImpl
 
     @classmethod
+    def supports_kv_sink_window(cls) -> bool:
+        return True
+
+    @classmethod
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
         # LBNHC first so the draft allocates next to an UltraQuant target.
         return (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC, KVCacheLayout.LHBNC)

@@ -203,10 +203,11 @@ class DSparkConfidenceHead(nn.Module):
 
 def _uses_windowed_backend(vllm_config: VllmConfig) -> bool:
     # The draft is built with its own cache dtype, so this cannot key off the
-    # target's ultraquant_4bit. It keys off the windowed backend, which an
-    # UltraQuant target selects by default.
+    # target's ultraquant_4bit. It asks the selected backend whether it can
+    # gather a sink plus a recent window, which an UltraQuant target selects
+    # by default. No backend name is compared here.
     backend = vllm_config.attention_config.backend
-    return backend is not None and backend.name == "ROCM_AITER_FA_DSPARK"
+    return backend is not None and backend.get_class().supports_kv_sink_window()
 
 
 def _draft_window(vllm_config: VllmConfig) -> int:
