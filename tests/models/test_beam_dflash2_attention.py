@@ -10,6 +10,53 @@ from vllm.platforms import current_platform
 pytestmark = pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm only")
 
 
+@pytest.mark.parametrize(
+    ("max_num_reqs", "num_query_tokens", "max_num_batched_tokens", "expected"),
+    [
+        (128, 6, 4096, 16384),
+        (512, 40, 32768, 20480),
+        (512, 40, 18432, 18432),
+    ],
+)
+def test_workspace_rows_uses_dflash_query_width(
+    max_num_reqs, num_query_tokens, max_num_batched_tokens, expected
+):
+    from vllm.models.beam.amd.dflash2_attention import _get_workspace_rows
+
+    assert (
+        _get_workspace_rows(
+            max_num_reqs,
+            num_query_tokens,
+            max_num_batched_tokens,
+        )
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
+    ("backend", "backend_per_kind", "expected"),
+    [
+        (None, {}, False),
+        ("ROCM_ATTN", {}, True),
+        (None, {"sliding_window": "ROCM_ATTN"}, True),
+        (None, {"full_attention": "ROCM_ATTN"}, False),
+    ],
+)
+def test_explicit_dflash_backend_respects_per_kind_precedence(
+    backend, backend_per_kind, expected
+):
+    from vllm.config import AttentionConfig
+    from vllm.models.beam.amd.dflash2 import (
+        _has_explicit_dflash_attention_backend,
+    )
+
+    attention_config = AttentionConfig(
+        backend=backend,
+        backend_per_kind=backend_per_kind,
+    )
+    assert _has_explicit_dflash_attention_backend(attention_config) is expected
+
+
 def _reference(q, kv, query_start_loc, seq_lens, block_table, scale, window, causal):
     num_heads, head_size = q.shape[1], q.shape[2]
     page_size, num_kv_heads = kv.shape[2], kv.shape[1]
