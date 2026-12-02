@@ -513,9 +513,8 @@ class CacheConfig:
                 "--kv-cache-dtype-skip-layers sliding_window."
             )
         full_attention_dtype, sliding_window_dtype = recipe
-        # object.__setattr__ avoids re-triggering pydantic validation.
-        object.__setattr__(self, "cache_dtype", full_attention_dtype)
-        object.__setattr__(self, "sliding_window_cache_dtype", sliding_window_dtype)
+        self.cache_dtype = full_attention_dtype
+        self.sliding_window_cache_dtype = sliding_window_dtype
         logger.info(
             "Expanded kv-cache recipe to cache_dtype=%s, sliding_window_cache_dtype=%s",
             self.cache_dtype,
