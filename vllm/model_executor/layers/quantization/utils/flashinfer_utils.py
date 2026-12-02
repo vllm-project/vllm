@@ -114,35 +114,31 @@ def rotate_weights_for_fi_trtllm_fp8_per_tensor_moe(
 ):
     """Shuffle weights for FI TRT-LLM Format."""
     from flashinfer.fused_moe.core import (
-        get_reorder_rows_for_gated_act_gemm_row_indices,
+        _maybe_get_cached_w3_w1_permute_indices,
+        get_w2_permute_indices_with_cache,
     )
-    from flashinfer.utils import get_shuffle_matrix_a_row_indices
 
+    # The gated-act row reorder and the shuffle compose into one row permutation
+    # shared by every expert.
     epilogue_tile_m = 128
-
-    # The gated-activation row reorder and the transposed-mma shuffle are row
-    # permutations of the per-expert shape: compose them once and gather every
-    # expert at once.
-    w1 = gemm1_weights[0].view(torch.uint8)
-    perm1 = get_shuffle_matrix_a_row_indices(w1, epilogue_tile_m)
-    if is_gated_activation:
-        perm1 = get_reorder_rows_for_gated_act_gemm_row_indices(w1)[perm1]
-    perm2 = get_shuffle_matrix_a_row_indices(
-        gemm2_weights[0].view(torch.uint8), epilogue_tile_m
+    perm1 = _maybe_get_cached_w3_w1_permute_indices(
+        {},
+        gemm1_weights[0].view(torch.uint8),
+        epilogue_tile_m,
+        is_gated_act_gemm=is_gated_activation,
+    )
+    perm2 = get_w2_permute_indices_with_cache(
+        {}, gemm2_weights[0].view(torch.uint8), epilogue_tile_m
     )
 
     # In place: they may be the layer's parameters, whose addresses captured
     # CUDA graphs keep across reloads
-    gemm1_weights.copy_(
-        gather_rows(gemm1_weights, perm1.to(gemm1_weights.device)).view(
-            torch.float8_e4m3fn
-        )
-    )
-    gemm2_weights.copy_(
-        gather_rows(gemm2_weights, perm2.to(gemm2_weights.device)).view(
-            torch.float8_e4m3fn
-        )
-    )
+    gemm1_weights.copy_(gather_rows(gemm1_weights, perm1).view(torch.float8_e4m3fn))
+    gemm2_weights.copy_(gather_rows(gemm2_weights, perm2).view(torch.float8_e4m3fn))
+
+
+# Scratch bound for the in-place block layout conversion (at least one expert).
+_BLOCK_LAYOUT_CHUNK_BYTES = 256 << 20
 
 
 def convert_moe_weights_to_flashinfer_trtllm_block_layout(
@@ -172,7 +168,7 @@ def convert_moe_weights_to_flashinfer_trtllm_block_layout(
 
     # Reorder rows of W13 and W2 for fused gated activation and convert to the
     # block layout expected by the FlashInfer kernel. The permutation depends
-    # only on the per-expert shape; experts are gathered in chunks of ~1 GiB.
+    # only on the per-expert shape, so experts are gathered in chunks.
     num_experts = w13_weight.shape[0]
 
     def _convert_weight_in_place(
@@ -198,7 +194,7 @@ def convert_moe_weights_to_flashinfer_trtllm_block_layout(
             )
         permute_indices = permute_indices.to(weight.device)
 
-        chunk = max(1, (1 << 30) // (rows * cols))
+        chunk = max(1, _BLOCK_LAYOUT_CHUNK_BYTES // (rows * cols))
         for start in range(0, num_experts, chunk):
             part = weight[start : start + chunk]
             part.view(torch.uint8).view(-1).copy_(

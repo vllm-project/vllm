@@ -1071,10 +1071,10 @@ def convert_gpt_oss_weight_to_mxfp4_moe_kernel_format(
         w13_sf_perm = swap[
             perm(w13_weight_scale[0].view(torch.uint8), num_elts_per_sf=16)
         ]
-        w13_b_perm = swap[perm(w13_bias[0].reshape(-1, 1)).reshape(-1)]
+        w13_b_perm = swap[perm(w13_bias[0].reshape(-1, 1))]
         w2_perm = perm(w2_weight[0].view(torch.uint8))
         w2_sf_perm = perm(w2_weight_scale[0].view(torch.uint8), num_elts_per_sf=16)
-        w2_b_perm = perm(w2_bias[0].reshape(-1, 1)).reshape(-1)
+        w2_b_perm = perm(w2_bias[0].reshape(-1, 1))
 
         w13_weight = gather_rows(w13_weight, w13_perm)
         w2_weight = gather_rows(w2_weight, w2_perm)
@@ -1669,7 +1669,7 @@ def convert_weight_to_mxfp4_moe_kernel_format(
             epilogue_tile_m,
             num_elts_per_sf=16,
         ).to(w13_weight_scale.device)
-        w13_s = gather_rows(w13_weight_scale.view(torch.uint8), interleave[w13_sf_perm])
+        w13_s = gather_rows(w13_weight_scale, interleave[w13_sf_perm])
         E, N_s, K_s = w13_s.shape
         w13_weight_scale = (
             nvfp4_block_scale_interleave(w13_s.reshape(E * N_s, K_s))

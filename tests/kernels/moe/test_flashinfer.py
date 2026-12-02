@@ -467,18 +467,23 @@ def test_convert_moe_weights_to_flashinfer_trtllm_block_layout(
 
 @pytest.mark.parametrize("is_gated_act_gemm", [True, False])
 def test_convert_moe_weights_to_flashinfer_trtllm_block_layout_values(
-    is_gated_act_gemm,
+    monkeypatch, is_gated_act_gemm
 ):
     from flashinfer.fused_moe.core import (
         _maybe_get_cached_w3_w1_permute_indices,
         get_w2_permute_indices_with_cache,
     )
 
+    from vllm.model_executor.layers.quantization.utils import flashinfer_utils
     from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
         convert_moe_weights_to_flashinfer_trtllm_block_layout,
     )
 
-    num_experts, intermediate, hidden = 2, 256, 256
+    num_experts, intermediate, hidden = 3, 256, 256
+    # Two W2 experts per chunk: exercises later and ragged chunks.
+    monkeypatch.setattr(
+        flashinfer_utils, "_BLOCK_LAYOUT_CHUNK_BYTES", 2 * hidden * intermediate * 2
+    )
     w13_multiplier = 2 if is_gated_act_gemm else 1
     w13 = torch.randn(
         (num_experts, w13_multiplier * intermediate, hidden),
