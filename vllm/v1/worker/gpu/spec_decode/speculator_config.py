@@ -384,7 +384,11 @@ _CONFIG_BY_TARGET_MODEL_TYPE: dict[str, dict[str, str]] = {
 }
 
 # Custom speculative methods' configs (or their qualified names), by name.
-_CUSTOM_CONFIGS: dict[str, "type[SpeculatorConfig] | str"] = {}
+_CUSTOM_CONFIGS: dict[str, "type[SpeculatorConfig] | str"] = {
+    # DMTP runs on the DFlash path (base_method "dflash"), so it is registered
+    # as a custom method rather than a built-in one.
+    "dmtp": _builtin("dmtp.config", "DMTPSpeculatorConfig"),
+}
 
 
 def register_speculative_method(
