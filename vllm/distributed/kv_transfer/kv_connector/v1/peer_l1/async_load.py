@@ -29,6 +29,7 @@ class AsyncRead:
     job: CopyJob
     deadline: float
     timeout_s: float
+    lease_cutoff: float = field(init=False)
     submitted: bool = False
     terminal: bool = False
     failed: bool = False
@@ -41,6 +42,9 @@ class AsyncRead:
     resources: list[Any] = field(default_factory=list)
     drain_query: Callable[[], bool] | None = None
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+
+    def __post_init__(self) -> None:
+        self.lease_cutoff = self.deadline
 
     @property
     def identity(self) -> str:
@@ -67,6 +71,18 @@ class AsyncRead:
             self.num_bytes += num_bytes
             return True
 
+    def progress(self) -> bool:
+        """Refresh inactivity after a completed batch, within the original lease."""
+        with self._lock:
+            if self.terminal:
+                return False
+            now = monotonic()
+            if now >= self.deadline:
+                self._fail_deadline()
+                return False
+            self.deadline = min(self.lease_cutoff, now + self.timeout_s)
+            return True
+
     def complete(
         self,
         success: bool,
@@ -78,11 +94,11 @@ class AsyncRead:
         """Record I/O-thread completion under the lock, preserving prior failure."""
         with self._lock:
             if not self.failed:
-                if monotonic() >= self.deadline:
-                    self._fail_deadline()
-                elif not success:
+                if not success:
                     self.failed = True
                     self.failure_reason = reason
+                elif monotonic() >= self.deadline:
+                    self._fail_deadline()
             self.terminal = True
             self.drained |= drained or not self.submitted
             self.drain_query = drain_query
@@ -173,8 +189,13 @@ class AsyncReceives:
                 result.finished_recving.add(read.job.request_id)
                 if failed:
                     result.failed_recving.add(read.job.request_id)
-                    self.failed_peers.add(read.job.grant.endpoint)
                     reason = read.failure_reason or "exception"
+                    if reason not in (
+                        "queue_full",
+                        "cancelled",
+                        "deadline_before_post",
+                    ):
+                        self.failed_peers.add(read.job.grant.endpoint)
                     key = read.job.grant.endpoint, reason
                     now = monotonic()
                     if now - self._failure_logs.get(key, float("-inf")) >= 60:

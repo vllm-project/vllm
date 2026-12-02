@@ -6,9 +6,9 @@ import queue
 import threading
 from collections.abc import Callable
 from contextlib import suppress
-from time import monotonic
 
 import msgspec
+import numpy as np
 import torch
 
 from vllm.logger import init_logger
@@ -42,12 +42,28 @@ class RdmaReadSession:
         *,
         max_ranges_per_post: int,
         max_range_bytes: int,
+        max_bytes_per_post: int,
+        max_outstanding_posts: int,
+        max_outstanding_bytes: int,
     ):
         self.session = session
         self.plan = plan
         self.remote, self.credential = remote, credential
         self.max_ranges_per_post = max_ranges_per_post
         self.max_range_bytes = max_range_bytes
+        self.max_bytes_per_post = min(max_bytes_per_post, max_outstanding_bytes)
+        self.max_outstanding_posts = max_outstanding_posts
+        self.max_outstanding_bytes = max_outstanding_bytes
+        if (
+            min(
+                max_ranges_per_post,
+                max_range_bytes,
+                self.max_bytes_per_post,
+                max_outstanding_posts,
+            )
+            <= 0
+        ):
+            raise ValueError("Peer RDMA transport limits must be positive")
 
     def run(
         self, read: AsyncRead, ready: Callable[[], bool], stop: threading.Event
@@ -57,12 +73,16 @@ class RdmaReadSession:
         `ready` must query the last target-write fence without blocking. A
         partial post or timeout retains resources until DMA drain is proven.
         """
-        batches: list[ReadBatch] = []
+        outstanding: list[tuple[ReadBatch, int]] = []
         unknown = False
         success = False
         reason = "exception"
         try:
-            segments = self.plan.ranges(read.job.blocks, self.max_range_bytes)
+            if read.snapshot()[0]:
+                return
+            segments = self.plan.ranges(
+                read.job.blocks, min(self.max_range_bytes, self.max_bytes_per_post)
+            )
             if not segments.sizes.size:
                 raise ValueError("RDMA receive has no byte regions")
             # Queueing can span an owner restart. Revalidate its epoch before
@@ -78,35 +98,71 @@ class RdmaReadSession:
                 reason = "owner_changed"
                 raise ValueError("RDMA owner epoch or description changed")
             while not ready():
-                if stop.is_set() or monotonic() >= read.deadline:
-                    reason = "cancelled" if stop.is_set() else "deadline_before_post"
-                    return
-                stop.wait(0.001)
-            for begin in range(0, len(segments.sizes), self.max_ranges_per_post):
-                ranges = segments.slice(begin, begin + self.max_ranges_per_post)
-                batch = self.session.prepare(ranges)
-                # Keep-alives only: the provider can retain descriptor/status
-                # pointers after post() returns or raises.
-                read.resources.append((self, batch))
-                if stop.is_set():
+                if stop.is_set() or read.snapshot()[0]:
                     reason = "cancelled"
                     return
-                if not read.begin(int(ranges.sizes.sum())):
+                stop.wait(0.001)
+
+            # Prefix sums allow both provider caps to bound a batch without
+            # walking the ranges again when polling outstanding statuses.
+            ends = np.r_[0, segments.sizes.cumsum()]
+            start, in_flight = 0, 0
+            poll_delay = 0.00005
+            while start < len(segments.sizes) or outstanding:
+                if stop.is_set() or read.snapshot()[0]:
+                    reason = "cancelled"
                     return
-                batches.append(batch)
-                # An exception may follow partial posting without returning a status.
-                unknown = True
-                self.session.post(batch)
-                unknown = False
-                while batch.state() is not ReadState.SUCCEEDED:
-                    if batch.state() is ReadState.FAILED:
+                while (
+                    start < len(segments.sizes)
+                    and len(outstanding) < self.max_outstanding_posts
+                ):
+                    end = min(
+                        start + self.max_ranges_per_post,
+                        int(
+                            ends.searchsorted(
+                                ends[start] + self.max_bytes_per_post, side="right"
+                            )
+                        )
+                        - 1,
+                    )
+                    size = int(ends[end] - ends[start])
+                    if in_flight + size > self.max_outstanding_bytes:
+                        break
+                    batch = self.session.prepare(segments.slice(start, end))
+                    read.resources.append((self, batch))
+                    if stop.is_set():
+                        reason = "cancelled"
+                        return
+                    if not read.begin(size):
+                        return
+                    outstanding.append((batch, size))
+                    # An exception can follow partial posting without a status.
+                    unknown = True
+                    self.session.post(batch)
+                    unknown = False
+                    in_flight += size
+                    start = end
+
+                pending = []
+                for batch, size in outstanding:
+                    state = batch.state()
+                    if state is ReadState.FAILED:
                         reason = "status_failed"
                         return
-                    if stop.is_set() or monotonic() >= read.deadline:
-                        reason = "cancelled" if stop.is_set() else "deadline_after_post"
+                    if state is ReadState.SUCCEEDED:
+                        in_flight -= size
+                    else:
+                        pending.append((batch, size))
+                if len(pending) < len(outstanding):
+                    outstanding = pending
+                    read.resources[:] = [(self, batch) for batch, _ in pending]
+                    if not read.progress():
                         return
-                    stop.wait(0.001)
-            success = monotonic() < read.deadline
+                    poll_delay = 0.00005
+                else:
+                    stop.wait(poll_delay)
+                    poll_delay = min(0.001, poll_delay * 2)
+            success = True
         except Exception:
             logger.debug(
                 "Peer RDMA receive failed request=%s",
@@ -114,9 +170,14 @@ class RdmaReadSession:
                 exc_info=True,
             )
         finally:
-            query = (
-                None if unknown else lambda: all(batch.quiesced() for batch in batches)
-            )
+
+            def quiesced() -> bool:
+                try:
+                    return all(batch.quiesced() for batch, _ in outstanding)
+                except Exception:
+                    return False
+
+            query = None if unknown else quiesced
             drained = not read.submitted or (query is not None and query())
             read.complete(success, drained=drained, drain_query=query, reason=reason)
 
@@ -164,6 +225,9 @@ class RdmaReadMover:
                 self.domain.credential,
                 max_ranges_per_post=self.transport.max_ranges_per_post,
                 max_range_bytes=self.transport.max_range_bytes,
+                max_bytes_per_post=self.transport.max_bytes_per_post,
+                max_outstanding_posts=self.transport.max_outstanding_posts,
+                max_outstanding_bytes=self.transport.max_outstanding_bytes,
             )
         return self._sessions[key]
 

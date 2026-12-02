@@ -63,6 +63,9 @@ class PeerReadTransport(ABC):
     name: ClassVar[str]
     max_ranges_per_post: ClassVar[int]
     max_range_bytes: ClassVar[int]
+    max_bytes_per_post: ClassVar[int]
+    max_outstanding_posts: ClassVar[int]
+    max_outstanding_bytes: ClassVar[int]
 
     @classmethod
     @abstractmethod

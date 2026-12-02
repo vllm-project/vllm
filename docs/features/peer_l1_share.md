@@ -94,7 +94,7 @@ Options belong in `kv_connector_extra_config`:
 | `shared_secret_env` | Empty | Inherited environment variable containing the shared secret; required with `control_host`. A named variable must be nonempty. |
 | `rdma_transport` | Automatic | Registered name, currently `mori`; exactly one available implementation is required when omitted. |
 | `protected_cap_blocks` | Derived for decode | Limit on unique externally protected decode rows plus admission reserve. Defaults to twice the longest model-context prefix row bound, capped at 65536. Zero disables new decode grants; ignored in `full` role. |
-| `read_timeout_s` | `1.0` | Finite positive transfer budget from first possible post, within half the grant lease. |
+| `read_timeout_s` | `1.0` | Finite positive inactivity timeout from the first possible post, refreshed on batch completion. The half-lease cutoff also covers queueing, setup and the target-write fence. |
 | `rebuild_sliding_window` | `false` | JSON boolean requesting DeepSeek-V4 SWA replay on ROCm (below). Accepted in `full` and `decode` roles. |
 
 With replay, the sliding-window and compressor-state groups stay out of prefix

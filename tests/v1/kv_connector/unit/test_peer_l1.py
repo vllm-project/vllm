@@ -644,6 +644,9 @@ def test_peer_copy_ranges_with_unequal_pools(
         b"",
         max_ranges_per_post=64,
         max_range_bytes=101,
+        max_bytes_per_post=64 << 20,
+        max_outstanding_posts=4,
+        max_outstanding_bytes=128 << 20,
     )
     session.run(read, lambda: True, threading.Event())
     assert receives.poll().failed_recving == set()
@@ -1689,7 +1692,6 @@ def test_pro_async_read_starts_transfer_budget_after_the_step_fence(
     )
     now = [job.grant.acquired_before]
     monkeypatch.setattr(async_load, "monotonic", lambda: now[0])
-    monkeypatch.setattr(rdma, "monotonic", lambda: now[0])
     # save() hands this real admission and an incomplete main-stream fence to
     # the receive machinery. CPU time is controlled instead of running a GPU step.
     read = receives.add(replace(job, memory=memory), 1.0)
@@ -1714,6 +1716,9 @@ def test_pro_async_read_starts_transfer_budget_after_the_step_fence(
         credential,
         max_ranges_per_post=64,
         max_range_bytes=16 << 20,
+        max_bytes_per_post=64 << 20,
+        max_outstanding_posts=4,
+        max_outstanding_bytes=128 << 20,
     )
     thread = threading.Thread(target=session.run, args=(read, query, threading.Event()))
     thread.start()

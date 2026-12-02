@@ -68,6 +68,9 @@ class MoRITransport(PeerReadTransport):
     name = "mori"
     max_ranges_per_post = 64
     max_range_bytes = 16 << 20
+    max_bytes_per_post = 64 << 20
+    max_outstanding_posts = 4
+    max_outstanding_bytes = 128 << 20
 
     @classmethod
     def available(cls) -> bool:
