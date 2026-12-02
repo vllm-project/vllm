@@ -2,8 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """CUTLASS based Fused MoE kernels."""
 
-import os
-
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
@@ -58,9 +56,7 @@ from vllm.scalar_type import scalar_types
 
 # One Triton kernel for the gated activation and the per-token FP8 quantization
 # between the two grouped GEMMs, instead of two CUDA kernels. It rounds tanh-GELU
-# differently from `gelu_tanh_and_mul` (about 0.1% of FP8 codes move by one step);
-# VLLM_CUTLASS_MOE_FUSED_ACT_QUANT=0 restores the separate kernels.
-_FUSED_ACT_QUANT = os.environ.get("VLLM_CUTLASS_MOE_FUSED_ACT_QUANT", "1") == "1"
+# differently from `gelu_tanh_and_mul` (about 0.1% of FP8 codes move by one step).
 _FUSED_ACT_QUANT_ACTIVATIONS = (MoEActivation.SILU, MoEActivation.GELU_TANH)
 
 
@@ -266,8 +262,7 @@ def run_cutlass_moe_fp8(
 
     fused_out = None
     if (
-        _FUSED_ACT_QUANT
-        and per_act_token
+        per_act_token
         and a2_scale is None
         and activation in _FUSED_ACT_QUANT_ACTIVATIONS
         and (activation_config is None or activation_config.clamp_limit is None)
