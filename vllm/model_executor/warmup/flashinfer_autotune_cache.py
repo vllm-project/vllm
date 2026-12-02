@@ -52,9 +52,7 @@ def _normalize_parallel_config_for_hash(
     eplb_config = parallel_config.eplb_config
     # Elastic EP + use_async=True requires NIXL; use_async=False is always valid.
     norm_eplb_config = EPLBConfig(
-        num_redundant_experts=(
-            eplb_config.num_redundant_experts if parallel_config.enable_eplb else 0
-        ),
+        num_redundant_experts=eplb_config.num_redundant_experts,
         draft_num_redundant_experts=(
             eplb_config.draft_num_redundant_experts
             if parallel_config.enable_eplb
