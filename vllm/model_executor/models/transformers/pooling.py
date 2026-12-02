@@ -20,6 +20,7 @@ from collections import defaultdict
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
+import regex as re
 import torch
 import torch.nn as nn
 from transformers import AutoModelForSequenceClassification
@@ -37,9 +38,14 @@ from vllm.model_executor.models.interfaces import (
     SupportsLateInteraction,
 )
 from vllm.model_executor.models.interfaces_base import VllmModelForPooling
+from vllm.model_executor.models.transformers.utils import (
+    init_on_device_without_buffers,
+)
+from vllm.model_executor.models.utils import WeightsMapper
 from vllm.transformers_utils.dynamic_module import get_transformers_model_class
 
 from .base import Base
+from .causal import _OpaqueBaseModel, stub_base_model
 from .multimodal import MultiModalProcessingInfo, MultiModalProcessor
 
 if TYPE_CHECKING:
@@ -131,6 +137,17 @@ class SequenceClassificationMixin(SupportsCrossEncoding, VllmModelForPooling, Ba
         )
 
 
+def _wrapped_config(config: "PreTrainedConfig") -> "PreTrainedConfig":
+    """The config of the model that a `ForRetrieval` config wraps."""
+    if len(config.sub_configs) != 1:
+        raise ValueError(
+            f"Expected {type(config).__name__} to wrap the config of one model, "
+            f"but found {list(config.sub_configs)}."
+        )
+    (wrapped_config_name,) = config.sub_configs
+    return getattr(config, wrapped_config_name)
+
+
 class RetrievalProcessingInfo(MultiModalProcessingInfo):
     """`ForRetrieval` processors write the prompt themselves and take either text
     or images, never both, so the processor of the VLM they wrap is used instead."""
@@ -140,8 +157,7 @@ class RetrievalProcessingInfo(MultiModalProcessingInfo):
         # `RetrievalMixin` has already unwrapped it
         if self.ctx.model_config.is_submodel_config:
             return config
-        (vlm_config_name,) = config.sub_configs
-        return getattr(config, vlm_config_name)
+        return _wrapped_config(config)
 
     def get_hf_processor(self, **kwargs: object) -> "ProcessorMixin":
         processor_cls = PROCESSOR_MAPPING[type(self.get_hf_config())]
@@ -163,8 +179,9 @@ class RetrievalProcessor(MultiModalProcessor):
 
 
 class RetrievalMixin(SupportsLateInteraction, VllmModelForPooling, Base):
-    """Late interaction models that project every hidden state of the VLM they wrap,
-    such as ColQwen2. `self.model` is that VLM."""
+    """Late interaction models that wrap a VLM, such as ColQwen2. `self.model` is
+    that VLM and `self.head` is the `ForRetrieval` model with the VLM stubbed out,
+    which turns each hidden state into an embedding."""
 
     def __init__(self, *, vllm_config: "VllmConfig", prefix: str = ""):
         model_config = vllm_config.model_config
@@ -172,55 +189,56 @@ class RetrievalMixin(SupportsLateInteraction, VllmModelForPooling, Base):
         pooler_config = model_config.pooler_config
         assert pooler_config is not None
 
-        # The VLM, the prefix it is saved under and the projection of its hidden
-        # states can only be inferred from the `ForRetrieval` class, which
-        # `AutoModel` has no mapping for.
+        # `AutoModel` has no mapping for the `ForRetrieval` class
         architectures = config.architectures or []
         for architecture in architectures:
             if model_cls := get_transformers_model_class(architecture, model_config):
                 break
         else:
             raise ValueError(f"No Transformers class for {architectures}")
-        with torch.device("meta"):
-            retrieval_model = model_cls._from_config(config, dtype=model_config.dtype)
-        vlm_prefix = retrieval_model.base_model_prefix
-        heads = dict(retrieval_model.named_children())
-        vlm = heads.pop(vlm_prefix, None)
-        if vlm is None or len(heads) != 1:
-            raise ValueError(
-                f"Expected {type(retrieval_model).__name__} to hold a base model "
-                f"and one projection, but found {vlm_prefix=} and {list(heads)}."
-            )
-        ((projector_name, projector),) = heads.items()
 
         # Keep the architecture so that the processor can still be resolved
         vlm_vllm_config = vllm_config.with_hf_config(
-            vlm.config, architectures=config.architectures
+            _wrapped_config(config), architectures=config.architectures
         )
         # Skip VllmModelForPooling.__init__ and call the next class in MRO
         super(VllmModelForPooling, self).__init__(
             vllm_config=vlm_vllm_config, prefix=prefix
         )
 
-        # Under its own name, which is the one it is saved under
-        self.add_module(projector_name, projector)
-        self.init_parameters(projector, dtype=self.model_config.head_dtype)
+        with init_on_device_without_buffers("meta"), stub_base_model(self.model):
+            head = model_cls._from_config(config, dtype=model_config.dtype).eval()
+        if not any(isinstance(module, _OpaqueBaseModel) for module in head.modules()):
+            raise ValueError(
+                f"{model_cls.__name__} does not build {type(self.model).__name__}, "
+                "so its head cannot be run on the output of that model."
+            )
+        self.head = head
+        # Fails here for heads which need more of the VLM than its output
+        self._embed(torch.empty(1, self.text_config.hidden_size, device="meta"))
+        self.init_parameters(head, dtype=self.model_config.head_dtype)
 
         # The VLM's own renamings expect names without the prefix it is saved under
         renamings = get_checkpoint_conversion_mapping(config.model_type) or []
         if not all(isinstance(renaming, WeightRenaming) for renaming in renamings):
             raise ValueError(
                 f"Transformers modeling backend only supports renamings for "
-                f"{type(retrieval_model).__name__}, but found {renamings}."
+                f"{model_cls.__name__}, but found {renamings}."
             )
-        renamings.append(WeightRenaming(rf"^{vlm_prefix}\.", ""))
-        mapper = self.hf_to_vllm_mapper
+        renamings.append(WeightRenaming(rf"^{model_cls.base_model_prefix}\.", ""))
+        head_names = {name.partition(".")[0] for name, _ in head.named_parameters()}
+        head_pattern = re.compile(rf"^({'|'.join(map(re.escape, head_names))})(?=\.|$)")
+        mapper = WeightsMapper(orig_to_new_regex={head_pattern: r"head.\1"})
+        mapper |= self.hf_to_vllm_mapper
         renamings.extend(mapper.orig_to_new_renaming)
         self.hf_to_vllm_mapper = replace(mapper, orig_to_new_renaming=renamings)
 
         self.pooler = DispatchPooler(
-            {"token_embed": pooler_for_token_embed(pooler_config, projector=projector)}
+            {"token_embed": pooler_for_token_embed(pooler_config, self._embed)}
         )
+
+    def _embed(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return self.head(inputs_embeds=hidden_states[None]).embeddings[0]
 
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int) -> str | None:

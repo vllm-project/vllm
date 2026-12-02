@@ -52,8 +52,8 @@ def test_transformers_late_interaction(
     vllm_runner: type[VllmRunner],
     image_assets,
 ) -> None:
-    """A `ForRetrieval` model is served through the VLM it wraps, with its
-    projection as the token embedding head.
+    """A `ForRetrieval` model is served through the VLM it wraps, with the rest of
+    it as the token embedding head.
 
     ColQwen2 was trained with 3D M-RoPE positions, which vLLM uses.
     `ColQwen2ForRetrieval.forward` only sees `inputs_embeds`, so it falls back to
