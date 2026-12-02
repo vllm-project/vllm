@@ -59,7 +59,10 @@ class _ExternalFIFOPolicy(CachePolicy):
         return self.chunks.get(key)
 
     def insert(
-        self, key: OffloadKey, chunk: ChunkStatus, req_context: ReqContext
+        self,
+        key: OffloadKey,
+        chunk: ChunkStatus,
+        req_context: ReqContext | None,
     ) -> None:
         self.inserted_retained.append((key, chunk.retained))
         self.chunks[key] = chunk
