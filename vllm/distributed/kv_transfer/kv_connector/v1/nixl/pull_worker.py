@@ -316,9 +316,8 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 and all(group >= 0 for group in local_region_groups)
                 and all(group >= 0 for group in remote_region_groups)
             ):
-                transfer_groups = self.kv_cache_config.transfer_group_ids
                 num_computed_blocks = [
-                    meta.local_num_computed_blocks[transfer_groups[group]]
+                    meta.local_num_computed_blocks[group]
                     * self._physical_blocks_per_logical_kv_block
                     for group in local_region_groups
                 ]
@@ -367,6 +366,8 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     meta.remote.num_tokens,
                     block_size_ratio,
                     remote_info.remote_physical_blocks_per_logical,
+                    meta.load_start_token,
+                    meta.load_end_token,
                 )
             )
             read_specs = [
@@ -504,6 +505,8 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     remote_xfer_side_handle=stage.xfer_side_handles[spec.remote_rank],
                     expected_consumers=plan.local_consumers,
                     awaiting_kvs=meta.awaiting_kvs,
+                    load_start_token=meta.load_start_token if not different_block_sizes else 0,
+                    load_end_token=meta.load_end_token if not different_block_sizes else 0,
                     region_pairs=stage.pairs,
                     remote_region_num_blocks=stage.region_num_blocks,
                     remote_agent=self._remote_agents[engine_id][
@@ -551,6 +554,8 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         region_pairs: _RegionPairs,
         remote_region_num_blocks: list[int],
         remote_agent: str,
+        load_start_token: int = 0,
+        load_end_token: int = 0,
     ) -> bool:
         """Post a READ point-to-point xfer request from a single local worker to
         a single remote worker.
@@ -634,6 +639,9 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     prefill_physical_per_logical=(
                         remote_info.remote_physical_blocks_per_logical
                     ),
+                    load_start_token=load_start_token,
+                    load_end_token=load_end_token,
+                    block_size_ratio=block_size_ratio,
                 )
 
         # NOTE (nicolo) With homogeneous TP, each TP worker loads KV from
