@@ -9,6 +9,7 @@ import pytest
 import torch
 
 from tests.utils import large_gpu_mark
+from tests.v1.spec_decode.utils import fake_speculative_config
 from vllm.platforms import current_platform
 from vllm.v1.worker.gpu.eplb_utils import EPLBController
 
@@ -81,7 +82,7 @@ def dspark_vllm_config():
             enable_eplb=True,
             enable_elastic_ep=False,
         ),
-        speculative_config=SimpleNamespace(
+        speculative_config=fake_speculative_config(
             method="dspark",
             draft_model_config=draft_model_config,
         ),
@@ -95,7 +96,9 @@ def test_dspark_loads_all_local_eplb_redundant_experts(model_type):
     if model_type == "deepseek_v4":
         from vllm.models.deepseek_v4.nvidia import dspark as dspark_module
     else:
-        from vllm.models.deepseek_v41.nvidia import dspark as dspark_module
+        from vllm.models.deepseek_v41.nvidia import (  # type: ignore[no-redef]
+            dspark as dspark_module,
+        )
 
     param_name = "model.layers.0.ffn.experts.routed_experts.w13_weight"
     param = nn.Parameter(torch.full((5, 2), -1.0))
@@ -118,7 +121,9 @@ def test_dspark_loads_all_local_eplb_redundant_experts(model_type):
         return True
 
     param.weight_loader = load_local_expert
-    draft = object.__new__(dspark_module.DSparkDeepseekV4ForCausalLM)
+    draft = object.__new__(
+        dspark_module.DSparkDeepseekV4ForCausalLM  # type: ignore[type-abstract]
+    )
     nn.Module.__init__(draft)
     draft.model = SimpleNamespace(
         layers=[
@@ -197,6 +202,7 @@ def test_eplb_registers_dspark_draft_when_supported(
         if supports_draft_eplb
         else []
     )
+    assert isinstance(controller.state, FakeEplbState)
     assert controller.state.add_model_calls == expected_calls
     assert speculator.eplb_state is (controller.state if supports_draft_eplb else None)
 
@@ -231,7 +237,7 @@ def test_eplb_skips_dspark_registration_with_dummy_weights(
     )
 
     assert registered is False
-    assert controller.state is not None
+    assert isinstance(controller.state, FakeEplbState)
     assert controller.state.add_model_calls == []
 
 
@@ -246,7 +252,7 @@ def test_eplb_skips_dspark_registration_with_dummy_weights(
             (
                 "eagle",
                 "meta-llama/Llama-4-Scout-17B-16E-Instruct",
-                "vllm-project/EAGLE-Llama-4-Scout-17B-16E-Instruct",
+                "vllm/EAGLE-Llama-4-Scout-17B-16E-Instruct",
                 4,
                 0.92,
                 1,
@@ -315,7 +321,7 @@ def test_eplb_spec_decode(
 
 @large_gpu_mark(min_gb=80)
 def test_eplb_spec_decode_qwen3_next_mtp_async() -> None:
-    """Ensure async EPLB works with MTP speculative decoding for Qwen3-Next."""
+    """Default async policy subprocess works with Qwen3-Next MTP decoding."""
     TASK = "gsm8k"
     FILTER = "exact_match,strict-match"
     RTOL = 0.03
@@ -329,7 +335,6 @@ def test_eplb_spec_decode_qwen3_next_mtp_async() -> None:
         model_max_len=4096,
         use_async=True,
     )
-
     results = lm_eval.simple_evaluate(
         model="vllm",
         model_args=model_args,
