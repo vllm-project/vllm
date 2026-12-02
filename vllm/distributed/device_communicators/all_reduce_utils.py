@@ -82,6 +82,19 @@ SYMM_MEM_ALL_REDUCE_MAX_SIZES = {
     },
 }
 
+# Inclusive input limit for FlashInfer PCIe IPC all-reduce in auto mode, by
+# compute capability and world size; unlisted ones are not auto-enabled. Applied
+# to CUDA Graph capture sizes: the largest one whose input fits is the effective
+# limit. Measured on full-P2P PCIe RTX PRO 4500/6000 Blackwell hosts against
+# custom all-reduce (TP2) and NCCL (TP4/TP8).
+FLASHINFER_PCIE_IPC_ALL_REDUCE_MAX_SIZES: dict[str, dict[int, int]] = {
+    "12.0": {
+        2: 8 * MiB,  # 8 MB
+        4: 16 * KiB,  # 16 KB
+        8: 1 * MiB,  # 1 MB
+    },
+}
+
 # Inclusive per-rank input limit for standalone FlashInfer MNNVL all-reduce.
 # The key is (compute capability, world size, node count).
 FI_MNNVL_ALLREDUCE_MAX_SIZE_MB: dict[tuple[int, int, int], float] = {

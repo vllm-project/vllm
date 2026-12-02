@@ -381,6 +381,16 @@ def test_custom_allreduce_filters_dtype(
     assert custom_allreduce.should_custom_ar(torch.empty(16, dtype=dtype)) is expected
 
 
+def test_can_p2p_trusting_driver_checks_every_peer(monkeypatch):
+    monkeypatch.setenv("VLLM_SKIP_P2P_CHECK", "1")
+    monkeypatch.setattr(
+        car.current_platform, "logical_device_id_to_visible_device_id", lambda i: i
+    )
+    monkeypatch.setattr(torch.cuda, "can_device_access_peer", lambda src, tgt: tgt < 2)
+
+    assert car._can_p2p(0, 3) is False
+
+
 @pytest.mark.parametrize("capturing", [False, True])
 def test_cross_node_custom_allreduce_declines_without_launching_ipc(
     custom_allreduce, monkeypatch, capturing
