@@ -422,7 +422,7 @@ def _flashinfer_autotune_skip_ops(runner: "GPUModelRunner") -> set[str] | None:
     )
 
     skip_ops: set[str] = set()
-    if runner.cache_config.enable_extensible_kv_cache:
+    if runner.vllm_config.cache_config.enable_extensible_kv_cache:
         # The trtllm-gen MLA decode sweep reads arbitrary block ids, which
         # an extensible KV cache has not committed yet.
         skip_ops.add("trtllm_batch_decode_mla")

@@ -3,6 +3,7 @@
 
 import gc
 import json
+import os
 from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -403,14 +404,18 @@ def test_cudagraph_memory_profile_runs_only_when_applied(
 # saved by Worker.determine_available_memory / compile_or_warm_up_model.
 
 
-def _plan_worker(config_hash="abc123", free_memory=78 * GiB_bytes, kv_bytes=None):
+def _plan_worker(
+    config_hash="abc123", free_memory=78 * GiB_bytes, kv_bytes=None, extensible=False
+):
     """The minimal Worker surface the startup-plan entry points touch."""
     return SimpleNamespace(
         vllm_config=SimpleNamespace(compile_factors=lambda: {"id": config_hash}),
         rank=0,
         parallel_config=SimpleNamespace(world_size=1),
         init_snapshot=SimpleNamespace(free_memory=free_memory),
-        cache_config=SimpleNamespace(kv_cache_memory_bytes=kv_bytes),
+        cache_config=SimpleNamespace(
+            kv_cache_memory_bytes=kv_bytes, enable_extensible_kv_cache=extensible
+        ),
         _pp_transport=None,
     )
 
@@ -447,6 +452,65 @@ def test_startup_plan_fingerprint_sensitivity(plan_env):
         assert base != fp(_plan_worker().vllm_config, 0, 1)
 
 
+def test_startup_plan_fingerprint_covers_sizing_settings_and_the_environment(
+    plan_env, monkeypatch: pytest.MonkeyPatch
+):
+    """Settings the compile factors leave out because they do not change
+    compiled graphs, allocator and kernel-library variables read outside
+    envs.py, and unregistered vLLM variables still change the measured
+    memory, so they change the fingerprint; per-process, per-pod, per-job and
+    per-deployment variables, file locations, and other variables do not."""
+    fp = startup_plan.compute_plan_fingerprint
+
+    def config(utilization=0.85):
+        return SimpleNamespace(
+            compile_factors=lambda: {"id": "abc123"},
+            cache_config=SimpleNamespace(gpu_memory_utilization=utilization),
+            scheduler_config=SimpleNamespace(max_num_scheduled_tokens=None),
+        )
+
+    base = fp(config(), 0, 1)
+    assert base != fp(config(utilization=0.9), 0, 1)
+
+    for name, value in (
+        ("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True"),
+        ("NCCL_NVLS_ENABLE", "0"),
+        ("NCCL_TOPO_FILE", "/etc/nccl/topo-b.xml"),
+        ("FLASHINFER_STARTUP_PLAN_TEST_VARIANT", "b"),
+        ("VLLM_STARTUP_PLAN_TEST_UNREGISTERED_KNOB", "1"),
+    ):
+        monkeypatch.setenv(name, value)
+        assert fp(config(), 0, 1) != base, name
+        monkeypatch.delenv(name)
+        assert fp(config(), 0, 1) == base, name
+
+    for name, value in (
+        ("POD_NAME", "worker-x7k2p"),
+        ("HOSTNAME", "worker-x7k2p"),
+        ("VLLM_HOST_IP", "10.0.0.2"),
+        ("MASTER_PORT", "29511"),
+        ("CUDA_VISIBLE_DEVICES", "3"),
+        ("KUBERNETES_SERVICE_HOST", "10.43.0.1"),
+        ("FRONTEND_SERVICE_HOST", "10.43.7.7"),
+        ("HF_TOKEN", "hf_x"),
+        ("SLURM_JOB_ID", "34870"),
+        ("HOME", "/home/someone-else"),
+        ("TORCHINDUCTOR_CACHE_DIR", "/scratch/elsewhere/inductor"),
+        ("TRITON_CACHE_DIR", "/scratch/elsewhere/triton"),
+        ("TMPDIR", "/tmp/job-34870"),
+        ("GROVE_PCLQ_POD_INDEX", "12"),
+        ("OME_INSTANCE_INDEX", "1"),
+        ("DYN_NAMESPACE", "minimax-m31-b"),
+        ("STARTUP_CACHE_ROLE", "decode"),
+        ("FRONTEND_PORT", "tcp://10.43.7.7:8000"),
+        ("FLASHINFER_WORKSPACE_BASE", "/scratch/elsewhere"),
+        ("CUDA_COREDUMP_FILE", "/tmp/core.%p"),
+        ("STARTUP_PLAN_TEST_UNKNOWN", "b"),
+    ):
+        monkeypatch.setenv(name, value)
+    assert fp(config(), 0, 1) == base
+
+
 def test_startup_plan_apply_gate(plan_env):
     """Only a fingerprint-matching, memory-safe plan is ever applied."""
     maybe_save_startup_plan(_plan_worker(), 50 * GiB_bytes)
@@ -465,6 +529,21 @@ def test_startup_plan_apply_gate(plan_env):
     explicit = _plan_worker(kv_bytes=7 * GiB_bytes)
     maybe_apply_startup_plan(explicit)
     assert explicit.cache_config.kv_cache_memory_bytes == 7 * GiB_bytes
+
+
+def test_startup_plan_is_off_with_an_extensible_kv_cache(plan_env):
+    """An extensible KV cache is sized after CUDA graph capture and rejects
+    `kv_cache_memory_bytes`: the plan is neither saved nor applied."""
+    maybe_save_startup_plan(_plan_worker(extensible=True), 50 * GiB_bytes)
+    fingerprint = startup_plan.compute_plan_fingerprint(
+        _plan_worker().vllm_config, 0, 1
+    )
+    assert not os.path.exists(startup_plan._plan_path(fingerprint))
+
+    maybe_save_startup_plan(_plan_worker(), 50 * GiB_bytes)
+    worker = _plan_worker(extensible=True)
+    maybe_apply_startup_plan(worker)
+    assert worker.cache_config.kv_cache_memory_bytes is None
 
 
 def test_startup_plan_rejects_budget_recorded_before_aux_capture(plan_env):

@@ -21,6 +21,7 @@ trusted.
 import hashlib
 import json
 import os
+import re
 from typing import TYPE_CHECKING
 
 import torch
@@ -37,6 +38,87 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 PLAN_SCHEMA_VERSION = 2
+
+# Variables read outside `envs.py` that can change what a worker measures or
+# which kernel wins: allocator, CUDA, collective and kernel-library settings.
+# Only these are keyed, so the variables that identify a process, pod, job or
+# deployment (ranks, hostnames, orchestrator and service-link variables) never
+# make otherwise identical workers miss.
+_ENV_FACTOR_PREFIXES = (
+    "PYTORCH_",
+    "TORCH_",
+    "TORCHINDUCTOR_",
+    "CUDA_",
+    "CUBLAS",
+    "CUDNN_",
+    "NCCL_",
+    "NVSHMEM_",
+    "TRITON_",
+    "FLASHINFER_",
+    "DG_",
+    "CUTE_DSL_",
+)
+_ENV_FACTOR_NAMES = frozenset(
+    {
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "PYTHONPATH",
+        "NVIDIA_TF32_OVERRIDE",
+        "TRITON_PTXAS_PATH",
+    }
+)
+# Within the keyed families, variables that only select devices, say where
+# files live (caches, dumps), or set up core dumps. `*_FILE` variables stay
+# keyed: some name inputs, e.g. `NCCL_TOPO_FILE`.
+_ENV_NOT_FACTORS = re.compile(
+    r".*_VISIBLE_DEVICES|.*_(DIR|PATH|ROOT|HOME|BASE)|.*_CACHE(_.*)?"
+    r"|CUDA_COREDUMP_.*|CUDA_ENABLE_.*COREDUMP.*"
+)
+
+
+def _is_env_factor(name: str) -> bool:
+    if name in _ENV_FACTOR_NAMES:
+        return True
+    if name.startswith("VLLM_"):
+        # Registered vLLM variables are keyed through `envs.compile_factors()`;
+        # unregistered ones are read directly by out-of-tree code.
+        keyed = name not in envs.environment_variables
+    else:
+        keyed = name.startswith(_ENV_FACTOR_PREFIXES)
+    return keyed and not _ENV_NOT_FACTORS.fullmatch(name)
+
+
+def environment_factors() -> dict:
+    """The environment a measured or tuned result depends on.
+
+    vLLM's own variables count as in `envs.compile_factors()`. Of the rest,
+    only the families that allocators, CUDA, collectives and kernel libraries
+    read directly count (e.g. `PYTORCH_CUDA_ALLOC_CONF` sets the allocator's
+    behavior), minus device selection and file locations. Any other variable
+    is assumed not to change what is measured or which kernel wins.
+    """
+    return {
+        "vllm": sorted((k, repr(v)) for k, v in envs.compile_factors().items()),
+        "other": sorted((k, v) for k, v in os.environ.items() if _is_env_factor(k)),
+    }
+
+
+def memory_sizing_factors(vllm_config: VllmConfig) -> dict:
+    """Settings that size the measured memory but that the config's compile
+    factors leave out because they do not change compiled graphs."""
+    cache = getattr(vllm_config, "cache_config", None)
+    scheduler = getattr(vllm_config, "scheduler_config", None)
+    return {
+        "gpu_memory_utilization": getattr(cache, "gpu_memory_utilization", None),
+        "num_gpu_blocks_override": getattr(cache, "num_gpu_blocks_override", None),
+        "max_num_scheduled_tokens": getattr(
+            scheduler, "max_num_scheduled_tokens", None
+        ),
+        "max_num_encoder_input_tokens": getattr(
+            scheduler, "max_num_encoder_input_tokens", None
+        ),
+        "encoder_cache_size": getattr(scheduler, "encoder_cache_size", None),
+    }
 
 
 def _pp_transport_in_use(worker: "Worker") -> str:
@@ -77,6 +159,10 @@ def compute_plan_fingerprint(
         # The PP transport in use changes the memory reserved beside the KV
         # cache, and "auto" may pick either.
         "pp_transport": pp_transport,
+        # Sizing settings the compile factors leave out (they do not change
+        # compiled graphs), and the environment.
+        "sizing": memory_sizing_factors(vllm_config),
+        "env": environment_factors(),
     }
     digest = hashlib.sha256(json.dumps(factors, sort_keys=True).encode()).hexdigest()
     return digest[:16]
@@ -139,12 +225,23 @@ def _applicable_kv_cache_memory_bytes(
     return kv_bytes
 
 
+def _startup_plan_applies(worker: "Worker") -> bool:
+    """`VLLM_ENABLE_STARTUP_PLAN=1`, and the KV cache is sized by profiling: not
+    by `--kv-cache-memory`, and not by an extensible KV cache, which is sized
+    from the memory free after CUDA graph capture and rejects
+    `kv_cache_memory_bytes`."""
+    return bool(
+        envs.VLLM_ENABLE_STARTUP_PLAN
+        and not worker.cache_config.enable_extensible_kv_cache
+    )
+
+
 def maybe_apply_startup_plan(worker: "Worker") -> None:
-    """If enabled and `--kv-cache-memory` was not set explicitly, apply a
-    persisted plan by setting `worker.cache_config.kv_cache_memory_bytes`.
-    No-op unless `VLLM_ENABLE_STARTUP_PLAN=1`."""
+    """If the startup plan applies and `--kv-cache-memory` was not set
+    explicitly, apply a persisted plan by setting
+    `worker.cache_config.kv_cache_memory_bytes`."""
     if (
-        not envs.VLLM_ENABLE_STARTUP_PLAN
+        not _startup_plan_applies(worker)
         or worker.cache_config.kv_cache_memory_bytes is not None
     ):
         return
@@ -177,9 +274,9 @@ def maybe_apply_startup_plan(worker: "Worker") -> None:
 
 def maybe_save_startup_plan(worker: "Worker", kv_cache_memory_bytes: int) -> None:
     """Atomically persist this boot's profiling result for future boots.
-    No-op unless `VLLM_ENABLE_STARTUP_PLAN=1`; failures are logged,
-    never raised."""
-    if not envs.VLLM_ENABLE_STARTUP_PLAN:
+    No-op unless the startup plan applies; failures are logged, never
+    raised."""
+    if not _startup_plan_applies(worker):
         return
     fingerprint = compute_plan_fingerprint(
         worker.vllm_config,
