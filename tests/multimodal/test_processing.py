@@ -10,12 +10,16 @@ from typing import TypedDict
 
 import numpy as np
 import pytest
+import torch
+from transformers.feature_extraction_utils import BatchFeature
 
 from vllm.config import ModelConfig, SchedulerConfig
 from vllm.config.multimodal import MultiModalConfig
 from vllm.exceptions import VLLMValidationError
 from vllm.multimodal import MULTIMODAL_REGISTRY
+from vllm.multimodal.cache import MultiModalProcessorOnlyCache
 from vllm.multimodal.hasher import MultiModalHasher
+from vllm.multimodal.inputs import MultiModalFieldConfig, batched_tensors_equal
 from vllm.multimodal.parse import MultiModalDataParser
 from vllm.multimodal.processing.context import (
     BaseProcessingInfo,
@@ -675,6 +679,30 @@ def test_apply_token_matches_with_placeholders(
             } == expected_placeholders
 
 
+def test_apply_token_matches_with_placeholders_out_of_order_items():
+    """Placeholders are indexed by item even if items appear out of order."""
+    mm_prompt_updates = {
+        "image": [
+            [PromptReplacement("image", [10], [-1]).resolve(0)],
+            [PromptReplacement("image", [20], [-2, -2]).resolve(1)],
+        ]
+    }
+
+    new_prompt, result, placeholders = _apply_token_matches_with_placeholders(
+        [1, 20, 2, 10, 3],
+        mm_prompt_updates,
+    )
+
+    assert new_prompt == [1, -2, -2, 2, -1, 3]
+    assert result == {"image": [0, 0]}
+    assert placeholders == {
+        "image": [
+            _placeholder("image", 0, 4, [-1]),
+            _placeholder("image", 1, 1, [-2, -2]),
+        ]
+    }
+
+
 @pytest.mark.parametrize(
     "repl_by_key",
     [
@@ -1314,6 +1342,40 @@ def test_supported_mm_processor_kwargs_is_cached(
     assert calls == 1
 
 
+def test_video_frame_limits_read_the_hf_video_processor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    info = BaseProcessingInfo(SimpleNamespace())
+    info.__dict__["supported_mm_limits"] = {"video": None}
+    monkeypatch.setattr(
+        info,
+        "get_hf_processor",
+        lambda **_: SimpleNamespace(
+            video_processor=SimpleNamespace(max_frames=384, min_frames=4)
+        ),
+    )
+
+    assert info.get_video_frame_limits() == {"max_frames": 384, "min_frames": 4}
+
+
+def test_video_frame_limits_skip_the_hf_processor_without_video(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    info = BaseProcessingInfo(SimpleNamespace())
+    info.__dict__["supported_mm_limits"] = {"audio": None}
+    calls = 0
+
+    def get_hf_processor(**_):
+        nonlocal calls
+        calls += 1
+        return SimpleNamespace()
+
+    monkeypatch.setattr(info, "get_hf_processor", get_hf_processor)
+
+    assert info.get_video_frame_limits() == {}
+    assert calls == 0
+
+
 def test_resolve_mm_processor_kwargs_routes_supported_flat_kwargs():
     kwargs = {
         "size": {"shortest_edge": 64},
@@ -1514,6 +1576,163 @@ def test_get_merged_mm_kwargs_merges_before_routing():
             },
         },
     }
+
+
+class _VisionChunkProcessor(BaseMultiModalProcessor):
+    """A processor whose media parser has already converted videos to chunks."""
+
+    def _apply_hf_processor_main(self, mm_items, hf_kwargs):
+        self.received_kwargs = dict(hf_kwargs)
+        return BatchFeature({"chunk_values": torch.tensor([hf_kwargs["chunk_sizes"]])})
+
+    modality = "vision_chunk"
+
+    def _get_mm_fields_config(self, hf_inputs, hf_processor_mm_kwargs):
+        return {"chunk_values": MultiModalFieldConfig.batched(self.modality)}
+
+    def _get_prompt_updates(self, mm_items, hf_processor_mm_kwargs, out_mm_kwargs):
+        return [PromptReplacement(self.modality, [1], [1, 2])]
+
+
+def test_epd_partition_passthrough_preserves_vision_chunk_processing():
+    ctx = build_model_context(
+        "Qwen/Qwen2.5-VL-3B-Instruct",
+        mm_processor_cache_gb=1,
+    )
+    qwen_processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    processor = _VisionChunkProcessor(qwen_processor.info, qwen_processor.dummy_inputs)
+    items = MultiModalDataParser().parse_mm_data({"vision_chunk": [{"video": "chunk"}]})
+    kwargs = {
+        "chunk_sizes": [3, 5],
+        "images_kwargs": {"num_frames": [8, 16]},
+        "audio_kwargs": {"fps": [2.0, 4.0]},
+    }
+
+    def run(hf_kwargs):
+        return processor(
+            [1],
+            mm_items=items,
+            hf_processor_mm_kwargs=hf_kwargs,
+            cache=MultiModalProcessorOnlyCache(ctx.model_config),
+        )
+
+    direct = run(kwargs)
+    direct_kwargs = processor.received_kwargs
+    encoder = run({**kwargs, "_epd_video_partition": [1, 2]})
+    assert direct_kwargs == processor.received_kwargs == kwargs
+    for key in ("prompt_token_ids", "mm_hashes", "mm_placeholders"):
+        assert direct[key] == encoder[key]
+    assert batched_tensors_equal(
+        direct["mm_kwargs"].get_data(), encoder["mm_kwargs"].get_data()
+    )
+
+    with pytest.raises(VLLMValidationError, match="does not support.*fps"):
+        run({**kwargs, "fps": [2.0, 4.0], "_epd_video_partition": [1, 2]})
+    with pytest.raises(VLLMValidationError, match="Invalid EPD video position"):
+        run({**kwargs, "_epd_video_partition": [2, 2]})
+
+
+class _DeclaredVideoProcessor(_VisionChunkProcessor):
+    modality = "video"
+    per_video_kwargs = {"num_frames": "video_or_flat", "fps": "video_or_flat"}
+
+    def _apply_hf_processor_main(self, mm_items, hf_kwargs):
+        self.received_kwargs = dict(hf_kwargs)
+        return self.info.ctx.call_hf_processor(
+            self._sample, {"videos": mm_items.get("video", [])}, hf_kwargs
+        )
+
+    @staticmethod
+    def _sample(videos, **kwargs):
+        options = kwargs.get("videos_kwargs", kwargs)
+        frames = options["num_frames"]
+        fps = options.get("fps", [1] * len(frames))
+        values = [frames[i] * fps[i] for i in range(len(videos))]
+        return BatchFeature({"chunk_values": torch.tensor(values).reshape(-1, 1)})
+
+
+@pytest.mark.parametrize(
+    ("scoped", "configured_video_kwargs"),
+    [
+        (False, None),
+        (True, None),
+        (False, {"num_frames": [8, 16]}),
+        (False, {"num_frames": [8, 16], "fps": [1, 2]}),
+    ],
+)
+def test_epd_video_declaration_enables_partition_and_cache_keys(
+    scoped, configured_video_kwargs
+):
+    ctx = build_model_context(
+        "Qwen/Qwen2.5-VL-3B-Instruct",
+        mm_processor_cache_gb=1,
+        limit_mm_per_prompt={"video": 2},
+        mm_processor_kwargs=(
+            {"videos_kwargs": configured_video_kwargs}
+            if configured_video_kwargs
+            else None
+        ),
+    )
+    qwen = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    processor = _DeclaredVideoProcessor(qwen.info, qwen.dummy_inputs)
+    frames = np.zeros((2, 8, 8, 3), dtype=np.uint8)
+    metadata = {
+        "fps": 2.0,
+        "duration": 1.0,
+        "total_num_frames": 2,
+        "frames_indices": [0, 1],
+        "video_backend": "opencv",
+        "do_sample_frames": False,
+    }
+    video = (frames, metadata)
+    cache = MultiModalProcessorOnlyCache(ctx.model_config)
+
+    def options(values):
+        kwargs = {"num_frames": values}
+        return {"videos_kwargs": kwargs} if scoped else kwargs
+
+    def run(indices, values, *, position=None, cache=None):
+        kwargs = options(values)
+        if position is not None:
+            kwargs["_epd_video_partition"] = position
+        return processor(
+            [1] * len(indices),
+            processor.info.parse_mm_data({"video": [video] * len(indices)}),
+            mm_uuid_items={"video": [f"video-{i}" for i in indices]},
+            hf_processor_mm_kwargs=kwargs,
+            cache=cache,
+        )
+
+    # A request's flat num_frames wins over configured scoped num_frames.
+    values = [32, 64] if configured_video_kwargs else [8, 16]
+    inherited_fps = (configured_video_kwargs or {}).get("fps", [1, 1])
+    expected = [[value * fps] for value, fps in zip(values, inherited_fps, strict=True)]
+    direct = run([0, 1], values)
+    assert direct["mm_kwargs"].get_data()["chunk_values"].tolist() == expected
+
+    child = run([1], values, position=[1, 2], cache=cache)
+    assert child["mm_kwargs"].get_data()["chunk_values"].tolist() == expected[1:]
+    assert child["mm_hashes"]["video"] == direct["mm_hashes"]["video"][1:]
+    parent = run([0, 1], values, cache=cache)
+    assert parent["mm_hashes"] == direct["mm_hashes"]
+    assert parent["mm_kwargs"].get_data()["chunk_values"].tolist() == expected
+    applied = ctx.get_merged_mm_kwargs(processor.received_kwargs)
+    applied_video = applied.get("videos_kwargs", applied)
+    assert applied_video["num_frames"] == values[:1]
+    if "fps" in (configured_video_kwargs or {}):
+        assert applied_video["fps"] == inherited_fps[:1]
+        algorithm = ctx.get_mm_config().mm_hasher_algorithm
+        expected_child_key = MultiModalHasher.hash_kwargs(
+            algorithm,
+            mm_hash="uuid:video-1",
+            num_frames=values[1],
+            fps=inherited_fps[1],
+        )
+        assert child["mm_hashes"]["video"] == [expected_child_key]
+
+    changed = run([0, 1], [values[0] + 8, values[1]])
+    assert changed["mm_hashes"]["video"][0] != parent["mm_hashes"]["video"][0]
+    assert changed["mm_hashes"]["video"][1] == parent["mm_hashes"]["video"][1]
 
 
 def test_processor_inputs_hashes_partial_uuids():

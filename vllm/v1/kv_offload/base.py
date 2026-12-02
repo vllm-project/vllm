@@ -27,7 +27,7 @@ if TYPE_CHECKING:
     )
 
 from vllm.v1.kv_hints import KvHintsEnvelope
-from vllm.v1.kv_offload.config import OffloadingConfig
+from vllm.v1.kv_offload.config import OffloadAccessMode, OffloadingConfig
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 # `OffloadKey` identifies an offloaded block. It combines a block hash with
@@ -205,6 +205,11 @@ class PrepareStoreOutput:
     keys_to_store: list[OffloadKey]
     store_spec: LoadStoreSpec
     evicted_keys: list[OffloadKey]
+    # Offered keys to offer again because the manager had no room. Within a
+    # group (get_offload_group_idx), they are the offered keys from the first
+    # one that did not fit on, by token position, including keys that are
+    # already stored. Disjoint from keys_to_store.
+    keys_to_retry: list[OffloadKey] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -358,17 +363,33 @@ class OffloadingManager(ABC):
         """
         pass
 
-    def get_load_source(
-        self, key: OffloadKey, req_context: ReqContext
-    ) -> CacheHitSource:
-        """Return the cache tier that supplied a successful lookup.
+    @abstractmethod
+    def commit_hits(
+        self, keys: Collection[OffloadKey], req_context: ReqContext
+    ) -> Mapping[OffloadKey, CacheHitSource] | None:
+        """Commit to reading `keys` after a converged `lookup`.
 
-        This is queried only after `lookup` resolves to `HIT`. Composing
-        managers can override it to retain the origin across asynchronous
-        promotion into a primary tier. The default keeps out-of-tree managers
-        compatible while making unknown provenance explicit.
+        The caller looks keys up first, then commits to the set it will read.
+        The caller commits only keys `lookup` reported HIT.
+
+        Timing: this runs while the request is being considered for
+        scheduling, after `on_new_request` and before its device blocks are
+        allocated. It records provenance and checks presence but reserves
+        nothing, so a key can still be evicted before `prepare_load`. An
+        empty `keys` releases the plan, so it must be handled as a release,
+        not a no-op.
+
+        Args:
+            keys: Every key the load will read.
+            req_context: per-request context (e.g. kv_transfer_params).
+
+        Returns:
+            A mapping from each key to the tier it came from, or None if the
+            set cannot be committed. None means the caller prefills; a
+            committed set is never empty, so an empty `keys` returns None.
+
         """
-        return CacheHitSource.EXTERNAL_UNSPECIFIED
+        pass
 
     @abstractmethod
     def prepare_load(
@@ -422,7 +443,9 @@ class OffloadingManager(ABC):
         Returns:
             A PrepareStoreOutput indicating which blocks need storing,
             where to store them (LoadStoreSpec), and list of blocks that
-            were evicted as a result.
+            were evicted as a result. A manager short on room may store
+            only some of the keys and report the rest in keys_to_retry,
+            under the constraints documented on that field.
             None is returned if the blocks cannot be stored.
 
         """
@@ -819,6 +842,13 @@ class OffloadingSpec(ABC):
         # reasoning models that strip thinking).
         self.offload_prompt_only: bool = bool(
             self.extra_config.get("offload_prompt_only", True)
+        )
+
+        # Direction(s) in which this connector's managers may transfer data.
+        # A read-only manager never accepts stores; a write-only manager never
+        # serves loads.
+        self.access_mode: OffloadAccessMode = OffloadAccessMode.from_config(
+            self.extra_config.get("access_mode")
         )
 
         self.tokens_per_block = tuple(group.tokens_per_block for group in config.groups)
