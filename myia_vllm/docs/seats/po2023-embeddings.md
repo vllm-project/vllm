@@ -11,7 +11,9 @@
   `myia-ai-01` (prod Swift-1.5-27B), `myia-po-2025` (FrogNano + hub).
 - **Runtime de service** : depuis le cutover IIS du 2026-10-14 00:50Z, la chaîne
   entière tourne sur po-2023 — IIS ARR local → sidecar `:8004`
-  (`embedding-proxy-logger`) → vLLM `:8005` (`qwen3_4b_awq_embedding_server`).
+  (`embedding-proxy-logger`) → `qwen3_4b_awq_embedding_server:8000` sur le réseau
+  Docker `profiles_default` (cible vérifiée le 2026-12-01). Le port hôte `:8005`
+  reste publié pour les sondes directes ; il n'est plus la cible du relais.
 - **Machine bi-GPU** : GPU 0 = RTX 3080 Ti interne 16 Go (embedder, pinné via
   `device_ids: ['0']` + `CUDA_DEVICE_ORDER=PCI_BUS_ID`, PR #118) ; GPU 1 = RTX 3090
   externe 24 Go, **occupé par une autre lane — ne jamais y toucher**. Au déploiement :
@@ -53,6 +55,15 @@
 - Sidecar : script `D:\Production\Embeddings\scripts\embedding-proxy-logger.py`,
   logs `D:\Production\Embeddings\logs\capture-20261013\` (jsonl vidé à chaque restart
   du sidecar — copier avant restart si préservation nécessaire).
+- **Câblage du relais (depuis le 2026-12-01 23:57Z, roo-extensions#5050)** : le relais
+  est sur le réseau `profiles_default` du compose et cible le moteur par son nom,
+  `http://qwen3_4b_awq_embedding_server:8000` — plus par
+  `http://host.docker.internal:8005` sur `bridge`. La garde ne fait que
+  `docker restart` : elle conserve ce câblage. La commande de re-création à jour est
+  dans l'en-tête du profil (la forme `bridge` + `host.docker.internal` est périmée).
+  Au re-créer : renommer `embedding_requests.jsonl` juste après l'arrêt, avant
+  `docker rm` — le relais supprime ce fichier à chaque démarrage, y compris lors
+  d'un `docker restart` par la garde.
 - Gouverneur thermique : **ABSENT de ce siège** (ni schtask ni undervolt migrés ;
   runbook po-2026 = procédure prête). Vigie : alerte >85 °C (registre Q-P2023-1).
 - Qdrant prod : `https://qdrant.myia.io` + LAN `http://192.168.0.47:6333` (distant .47).
@@ -81,21 +92,52 @@ utilization` et le conteneur crash-loop. Soit **≤ ~4 Go tenus par des tiers**.
 - Mesuré le 25/11 (c177 14:56Z et c178 19:50Z) : **15 671 MiB occupés, 503 libres**,
   ~9 Go de tiers résidents ⇒ embedder non redémarrable tant que le niveau reste là
   (signalement global + CoursIA, question au registre du siège).
-- **Qui les tient** (c178 ; journaux des conteneurs lus, aucun geste) :
-  `comfyui-qwen` = **VERIFIÉ** sur GPU 0 (`Device: cuda:0 NVIDIA GeForce RTX 3080 Ti
-  Laptop GPU`, `Total VRAM 16384 MB`, démarré 23/11 01:30Z — cause probable de
-  l'incident du 04/11, « ~11 Go de contexts étrangers », traité alors en arrêtant ce
-  conteneur) ; `tts-api` = SUPPOSÉ même carte ; `comfyui-video` = **VERIFIÉ** sur le
-  3090 malgré `CUDA_VISIBLE_DEVICES=0,1`. Cause de configuration : `comfyui-qwen` et
-  `tts-api` portent `CUDA_VISIBLE_DEVICES=1` **sans** `CUDA_DEVICE_ORDER=PCI_BUS_ID`,
-  et l'ordre CUDA par défaut est FASTEST_FIRST (le 3090 prend l'index 0, l'index 1
-  désigne donc la 3080 Ti) ; sous WSL2 `device_ids`/`--gpus` ne restreint pas
-  l'énumération. Correctif chez leur lane : poser `CUDA_DEVICE_ORDER=PCI_BUS_ID` sur
-  les deux premiers, retirer GPU 0 de `comfyui-video`.
+- **Qui les tient** (relevé du 2026-12-01 15:09Z, `docker inspect`, valeurs
+  `CUDA_*` seules ; remplace le relevé c178 du 25/11) : `comfyui-qwen` et `tts-api`
+  portent `CUDA_VISIBLE_DEVICES=0` + `CUDA_DEVICE_ORDER=PCI_BUS_ID` — sur GPU 0
+  **délibérément** ; `comfyui-video` et `tts-kokoro` portent `1` + `PCI_BUS_ID`
+  (3090). Au c178, les deux premiers portaient `1` **sans** `CUDA_DEVICE_ORDER`, ce
+  qui les faisait tomber sur la 3080 Ti par l'ordre FASTEST_FIRST (le 3090 prend
+  l'index 0). La régie GPU a corrigé depuis (CoursIA#28438, mergée le 26/11) et un
+  témoin `torch` pris dans chaque conteneur le 30/11 confirme les cartes
+  (CoursIA#28423). En écart côté CoursIA : `whisper-webui` (`0` sans ordre, placé
+  sur la 3090 — suivi par leur lane). GPU 0 était à 11 586 MiB, moteur compris, à ce
+  relevé : au-dessus du critère pratique de ~10,3 Go, donc un redémarrage du moteur
+  n'était pas acquis à cet instant (déduit, non mesuré).
 - **Portée de la règle** : elle vaut pour un redémarrage de l'**embedder seul**, VM
   Docker debout. Un redémarrage de la VM (Docker Desktop, `wsl --shutdown`) vide la
   carte mais coupe tous les conteneurs ; l'embedder repart alors en concurrence avec
-  ses locataires — sans le correctif ci-dessus, c'est une course, pas une garantie.
+  ses locataires — c'est une course, pas une garantie.
+
+## Règle de siège — GPU 0 et conteneurs GPU (2026-12-01, roo-extensions#5050)
+
+**GPU 0 est la carte de l'embedder.** Ce qui protège le service est sa
+**redémarrabilité** (section précédente) : l'embedder doit pouvoir redémarrer.
+Trois points pour toute lane qui pose ou modifie un conteneur GPU sur ce siège.
+
+1. **Les deux variables, toujours** : `CUDA_DEVICE_ORDER=PCI_BUS_ID` et
+   `CUDA_VISIBLE_DEVICES=<index nvidia-smi>`. Sans l'ordre, l'indexation est
+   FASTEST_FIRST et, sur ce poste bi-GPU hétérogène, l'index 1 désigne la 3080 Ti.
+   Sous WSL2, `device_ids`/`--gpus` ne restreint pas l'énumération : ces variables
+   sont le seul pinning qui tienne. Relevé du 2026-12-01 15:09Z : tenue par
+   l'embedder, `comfyui-qwen`, `tts-api`, `comfyui-video`, `tts-kokoro` ; en écart,
+   `whisper-webui` (suivi côté CoursIA).
+2. **Rien d'autre sur GPU 0 sans laisser l'embedder redémarrer.** Deux locataires
+   y sont **délibérément** : `comfyui-qwen` et `tts-api`, par l'arbitrage écrit de
+   la régie GPU (CoursIA#28423, 24/11). Le coordinateur CoursIA a complété le 27/11 :
+   en panne constatée (moteur figé ou en échec d'init) et VRAM libre sous le seuil
+   mesuré, cette lane peut les arrêter par `docker stop` pour libérer la carte, puis
+   les relancer par `docker start`. Jamais de suppression ni de re-création ; un
+   signalement sur `workspace-CoursIA` dans le même cycle ; jamais pendant un cours
+   annoncé. Un nouveau locataire, ou un changement de ces deux-là, passe par la
+   régie GPU (`myia-ai-01:CoursIA-2`) avec la contrainte de redémarrabilité posée
+   dans la demande ; sa décision l'emporte pour le placement.
+3. **Pas d'installation de pilote NVIDIA pendant que l'embedder sert.** Un pilote
+   posé sous une VM WSL vivante tue tous les contextes CUDA du poste (26/11 : tous
+   les conteneurs GPU ensemble, `CUDA error: unknown error`). Guérison mesurée sur
+   ce siège : `wsl --shutdown` puis Docker Desktop, sans reboot. L'installateur de
+   NVIDIA App ne prévient pas, et son dialogue de redémarrage peut rester ouvert
+   des heures.
 
 ## Fix keep-alive sidecar (2026-10-20, PR #134)
 
