@@ -70,7 +70,7 @@ _BACKENDS = [
             "disable_compat_mode",
             (),
             "hipfile_max_io_threads",
-            "Run `ais-check` as root",
+            "Run `ais-check`",
         ),
         marks=pytest.mark.skipif(
             not current_platform.is_rocm(), reason="hipFile offloading requires ROCm"

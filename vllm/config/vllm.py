@@ -3699,9 +3699,10 @@ class VllmConfig:
             # and hsa_amd_portable_export_dmabuf accepts VMM ranges.
             platform_name = "ROCm" if current_platform.is_rocm() else "XPU"
             unsupported = (
-                f"on {platform_name}, UCX and RDMA cannot yet register "
+                f"on {platform_name}, UCX, RDMA and hipFile cannot yet register "
                 "driver-mapped memory, which connectors that register the KV "
-                "cache (e.g. NIXL, Mooncake, MoRIIO, UMBP) require"
+                "cache (e.g. NIXL, Mooncake, MoRIIO, UMBP, OffloadingConnector's "
+                "hipfile backend) require"
             )
         exports_fd = KVCacheAccess.EXPORTS_FD in kv_cache_access
         if exports_fd and (requested is False or unsupported is not None):
