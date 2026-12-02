@@ -20,8 +20,8 @@ computing the same values in the same order. Q loads and stores its
 stores it when not writing the cache) through one, and takes the interleaved
 RoPE partner from the loaded row instead of a second gather. Position,
 weight and cache accesses stay pointer accesses (gathered or scattered per
-token). The NoPE variant of Q takes the descriptor path only on request
-(`indexer_q_launch_path`). Q autotunes its warp count
+token). Q takes the descriptor path only on request
+(`VLLM_TRITON_USE_TD=1`). Q autotunes its warp count
 (`autotune.autotune_warps`), the source's first; K keeps the source's launch
 config, since the warp count changes the order of its LayerNorm reduction.
 """
@@ -244,24 +244,6 @@ _indexer_q_kernel_tuned = autotune_warps(
 )(_indexer_q_kernel)
 
 
-def indexer_q_launch_path(
-    use_td: bool | None, apply_rope: bool, *tensors: torch.Tensor
-) -> tuple[bool, bool]:
-    """`platform.launch_path` of `fused_indexer_q_ssmax_rope_quant`, except
-    that without RoPE (NoPE layers) the descriptor path is opt-in: unset
-    `use_td` takes it only with `VLLM_TRITON_USE_TD=1`."""
-    td, tuned = launch_path(use_td, *tensors)
-    if use_td is None and not apply_rope:
-        # FIXME(triton-xpu): the descriptor path of the NoPE variant measured
-        # 1.16-1.53x slower than the pointer path (autotuned on both sides) on
-        # an Arc Pro B70, although the same tile loads and stores alone take
-        # the same time either way. Default it back to `launch_path` once
-        # https://github.com/intel/intel-xpu-backend-for-triton/issues/9092
-        # is fixed.
-        td = td_opt_in(td, use_td)
-    return td, tuned
-
-
 def fused_indexer_q_ssmax_rope_quant(
     positions: torch.Tensor,
     q: torch.Tensor,
@@ -316,7 +298,13 @@ def fused_indexer_q_ssmax_rope_quant(
     else:
         exact = dim_block == head_dim
     assert exact or not use_td
-    td, tuned = indexer_q_launch_path(use_td, rope_dim > 0, q, q_fp8)
+    td, tuned = launch_path(use_td, q, q_fp8)
+    # FIXME(triton-xpu): the descriptor path measured 1.17-1.48x slower than
+    # the pointer path at 2k-12k tokens (both autotuned, RoPE and NoPE) on an
+    # Arc Pro B70; opt-in. Re-measure once
+    # https://github.com/intel/intel-xpu-backend-for-triton/issues/9092
+    # (the NoPE variant) is fixed.
+    td = td_opt_in(td, use_td)
     kernel = _indexer_q_kernel_tuned if tuned else _indexer_q_kernel
     launch = {} if tuned else {"num_warps": 4}
     kernel[(num_tokens,)](
