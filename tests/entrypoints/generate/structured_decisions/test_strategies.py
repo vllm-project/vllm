@@ -1024,60 +1024,56 @@ def gliner2(request):
 async def test_gliner2_reads_questions_in_one_classify_request(gliner2, ending):
     service, engine, tokenizer = gliner2
     state = "İstanbul cafe\u0301 a\u200db, alice@example.com" + ending
-    response = await service.create_decision(
-        StructuredDecisionRequest(state=state, questions=D3_REQUEST["questions"])
-    )
+    request = StructuredDecisionRequest(state=state, questions=D3_REQUEST["questions"])
+    request.questions["urgent"].instructions = "Is [L] urgent?"
+    response = await service.create_decision(request)
     assert isinstance(response, StructuredDecisionResponse)
     engine.check_admission.assert_called_once_with(1)
     engine.encode.assert_called_once()
     prompt, params = engine.encode.call_args.args[:2]
     assert params.task == "classify" and params.use_activation is False
-    team = (
-        "team: Which team? [DESCRIPTION] billing: payments "
-        "[DESCRIPTION] shipping: deliveries"
+    ids = tokenizer.encode(
+        "( [P] team: Which team? [DESCRIPTION] billing: payments "
+        "[DESCRIPTION] shipping: deliveries ( [L] billing [L] shipping [L] x ) ) "
+        "[SEP_STRUCT] ( [P] urgent: Is [L] urgent? ( [L] yes [L] no ) ) "
+        "[SEP_STRUCT] ( [P] tone ( [L] calm [L] annoyed [L] furious ) ) "
+        "[SEP_TEXT] i\u0307stanbul cafe\u0301 a\u200db , alice@example.com "
+        f"{ending or '.'}",
+        add_special_tokens=False,
     )
-    pieces = ["(", "[P]", team, "(", "[L]", "billing", "[L]", "shipping", "[L]", "x"]
-    pieces += [")", ")", "[SEP_STRUCT]", "(", "[P]", "urgent: Is it urgent?", "("]
-    pieces += ["[L]", "yes", "[L]", "no", ")", ")", "[SEP_STRUCT]"]
-    pieces += ["(", "[P]", "tone", "(", "[L]", "calm", "[L]", "annoyed"]
-    pieces += ["[L]", "furious", ")", ")", "[SEP_TEXT]"]
-    words = [
-        "i\u0307stanbul",
-        "cafe\u0301",
-        "a\u200db",
-        ",",
-        "alice@example.com",
-        ending or ".",
-    ]
-    ids = [
-        t
-        for piece in pieces + words
-        for t in tokenizer.encode(piece, add_special_tokens=False)
-    ]
     assert prompt["prompt_token_ids"] == ids
-    label_id = tokenizer.convert_tokens_to_ids("[L]")
-    assert params.extra_kwargs["label_positions"] == [
-        i for i, t in enumerate(ids) if t == label_id
-    ]
-    assert response.answers["team"]["probabilities"] == pytest.approx(
+    marker = tokenizer.convert_tokens_to_ids("[L]")
+    positions = [i for i, t in enumerate(ids) if t == marker]
+    del positions[3]  # The [L] in the question isn't a label.
+    assert params.extra_kwargs["label_positions"] == positions
+    team = response.answers["team"]
+    assert team["choice"] == "shipping"
+    assert team["probabilities"] == pytest.approx(
         {"billing": 0.2, "shipping": 0.5, "x": 0.3}
     )
     assert response.answers["urgent"]["noul"] == pytest.approx(0.75)
     assert response.answers["tone"]["score"] == pytest.approx(1.2)
-    assert response.usage.input_tokens == len(prompt["prompt_token_ids"])
+    assert response.usage.input_tokens == len(ids)
     assert response.usage.output_tokens == 0
 
 
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"chat_template_kwargs": {"enable_thinking": True}},
+        {"cache_salt": "example"},
+        {
+            "questions": {
+                "q": {"type": "choice", "criteria": {str(i): None for i in range(27)}}
+            }
+        },
+    ],
+)
 @pytest.mark.asyncio
-async def test_gliner2_rejects_chat_options(gliner2):
+async def test_gliner2_rejects_unsupported_options_before_encoding(gliner2, extra):
     service, engine, _ = gliner2
-    response = await service.create_decision(
-        StructuredDecisionRequest(
-            state="x",
-            questions=D3_REQUEST["questions"],
-            chat_template_kwargs={"enable_thinking": True},
-        )
-    )
+    request = {"state": "x", "questions": D3_REQUEST["questions"]} | extra
+    response = await service.create_decision(StructuredDecisionRequest(**request))
     assert isinstance(response, ErrorResponse)
     assert response.error.code == 400
     engine.encode.assert_not_called()

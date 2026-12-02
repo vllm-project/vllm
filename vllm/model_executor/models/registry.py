@@ -894,10 +894,6 @@ _TRANSFORMERS_BACKEND_MODELS = {
     ),
     # Embedding models
     "TransformersEmbeddingModel": ("transformers", "TransformersEmbeddingModel"),
-    "TransformersPaddedEmbeddingModel": (
-        "transformers",
-        "TransformersPaddedEmbeddingModel",
-    ),
     "TransformersMoEEmbeddingModel": ("transformers", "TransformersMoEEmbeddingModel"),
     "TransformersMultiModalEmbeddingModel": (
         "transformers",
@@ -1411,42 +1407,22 @@ class _ModelRegistry:
 
         return _try_inspect_model_cls(model_arch, self.models[model_arch])
 
-    def is_padded_transformers_encoder(
-        self, architecture: str, model_config: ModelConfig
-    ) -> bool:
-        config = model_config.hf_config
-        if (
-            architecture not in {"DebertaModel", "DebertaV2Model"}
-            or architecture in self.models
-            or config is not model_config.hf_text_config
-            or model_config.trust_remote_code
-            or getattr(config, "auto_map", None)
-            or getattr(config, "is_decoder", False)
-            or getattr(config, "is_encoder_decoder", False)
-        ):
-            return False
-        # Match the built-in model *and* its config, and prefer packed attention
-        # if a future Transformers implementation supports it.
-        cls: type[transformers.PreTrainedModel] = getattr(transformers, architecture)
-        return (
-            type(config) is cls.config_class
-            and not cls.is_backend_compatible()
-            and not cls._can_set_attn_implementation()
-        )
-
     def _try_resolve_transformers(
         self,
         architecture: str,
         model_config: ModelConfig,
-    ) -> str | None:
+    ) -> tuple[str, _BaseRegisteredModel] | None:
+        def registered(arch: str) -> tuple[str, _BaseRegisteredModel] | None:
+            if model := self.models.get(arch):
+                return arch, model
+            return None
+
         if architecture in _TRANSFORMERS_BACKEND_MODELS:
-            return architecture
+            return registered(architecture)
         if supported := _TRANSFORMERS_SUPPORTED_MODELS.get(architecture):
-            return supported[1]
+            return registered(supported[1])
 
-        if self.is_padded_transformers_encoder(architecture, model_config):
-            return "TransformersPaddedEmbeddingModel"
-
+        requested_arch = architecture
         if not model_config.trust_remote_code:
             # `architectures` may name a class that Transformers doesn't have, so use
             # the class `AutoModel` builds for the config instead.
@@ -1517,6 +1493,24 @@ class _ModelRegistry:
             transformers_model_cls.is_backend_compatible()
             or transformers_model_cls._can_set_attn_implementation()
         ):
+            config = model_config.hf_config
+            if (
+                architecture in {"DebertaModel", "DebertaV2Model"}
+                and requested_arch == architecture
+                and model_config.architectures[:1] == [architecture]
+                and architecture not in self.models
+                and type(config) is transformers_model_cls.config_class
+                and config is model_config.hf_text_config
+                and not (model_config.trust_remote_code or auto_map)
+                and not getattr(config, "is_decoder", False)
+                and not config.is_encoder_decoder
+            ):
+                # Fallback only: checkpoint names must not resolve this adapter.
+                adapter = _LazyRegisteredModel(
+                    _resolve_module_name("transformers"),
+                    "TransformersPaddedEmbeddingModel",
+                )
+                return adapter.class_name, adapter
             if model_config.model_impl != "transformers":
                 return None
 
@@ -1525,7 +1519,7 @@ class _ModelRegistry:
                 "is not compatible with vLLM."
             )
 
-        return model_config._get_transformers_backend_cls()
+        return registered(model_config._get_transformers_backend_cls())
 
     def _normalize_arch(
         self,
@@ -1565,9 +1559,10 @@ class _ModelRegistry:
 
         # Require transformers impl
         if model_config.model_impl == "transformers":
-            arch = self._try_resolve_transformers(architectures[0], model_config)
-            if arch is not None:
-                model_info = self._try_inspect_model_cls(arch)
+            candidate = self._try_resolve_transformers(architectures[0], model_config)
+            if candidate is not None:
+                arch, model = candidate
+                model_info = _try_inspect_model_cls(arch, model)
                 if model_info is not None:
                     return (model_info, arch)
         elif model_config.model_impl == "terratorch":
@@ -1581,9 +1576,10 @@ class _ModelRegistry:
             and model_config.model_impl == "auto"
             and getattr(model_config, "convert_type", "none") == "none"
         ):
-            arch = self._try_resolve_transformers(architectures[0], model_config)
-            if arch is not None:
-                model_info = self._try_inspect_model_cls(arch)
+            candidate = self._try_resolve_transformers(architectures[0], model_config)
+            if candidate is not None:
+                arch, model = candidate
+                model_info = _try_inspect_model_cls(arch, model)
                 if model_info is not None:
                     return (model_info, arch)
 
@@ -1598,9 +1594,10 @@ class _ModelRegistry:
             all(arch not in self.models for arch in architectures)
             and model_config.model_impl == "auto"
         ):
-            arch = self._try_resolve_transformers(architectures[0], model_config)
-            if arch is not None:
-                model_info = self._try_inspect_model_cls(arch)
+            candidate = self._try_resolve_transformers(architectures[0], model_config)
+            if candidate is not None:
+                arch, model = candidate
+                model_info = _try_inspect_model_cls(arch, model)
                 if model_info is not None:
                     return (model_info, arch)
 
@@ -1618,9 +1615,10 @@ class _ModelRegistry:
 
         # Require transformers impl
         if model_config.model_impl == "transformers":
-            arch = self._try_resolve_transformers(architectures[0], model_config)
-            if arch is not None:
-                model_cls = self._try_load_model_cls(arch)
+            candidate = self._try_resolve_transformers(architectures[0], model_config)
+            if candidate is not None:
+                arch, model = candidate
+                model_cls = _try_load_model_cls(arch, model)
                 if model_cls is not None:
                     return (model_cls, arch)
         elif model_config.model_impl == "terratorch":
@@ -1635,9 +1633,10 @@ class _ModelRegistry:
             and model_config.model_impl == "auto"
             and getattr(model_config, "convert_type", "none") == "none"
         ):
-            arch = self._try_resolve_transformers(architectures[0], model_config)
-            if arch is not None:
-                model_cls = self._try_load_model_cls(arch)
+            candidate = self._try_resolve_transformers(architectures[0], model_config)
+            if candidate is not None:
+                arch, model = candidate
+                model_cls = _try_load_model_cls(arch, model)
                 if model_cls is not None:
                     return (model_cls, arch)
 
@@ -1652,9 +1651,10 @@ class _ModelRegistry:
             all(arch not in self.models for arch in architectures)
             and model_config.model_impl == "auto"
         ):
-            arch = self._try_resolve_transformers(architectures[0], model_config)
-            if arch is not None:
-                model_cls = self._try_load_model_cls(arch)
+            candidate = self._try_resolve_transformers(architectures[0], model_config)
+            if candidate is not None:
+                arch, model = candidate
+                model_cls = _try_load_model_cls(arch, model)
                 if model_cls is not None:
                     return (model_cls, arch)
 

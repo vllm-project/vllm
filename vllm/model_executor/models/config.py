@@ -1106,7 +1106,7 @@ class HrmTextForCausalLMConfig(VerifyAndUpdateConfig):
 class PaddedEncoderConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_model_config(model_config: "ModelConfig") -> None:
-        # The padded encoder batch shape depends on the individual prompt lengths.
+        # DeBERTa attention groups complete prompts by their scheduled lengths.
         model_config.enforce_eager = True
 
     @staticmethod
@@ -2113,7 +2113,6 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "Gemma4ForConditionalGeneration": Gemma4Config,
     "Gemma4ForSlotDecision": Gemma4ForSlotDecisionConfig,
     "Gemma4UnifiedForConditionalGeneration": Gemma4Config,
-    "TransformersPaddedEmbeddingModel": PaddedEncoderConfig,
     "Gliner2ForSchemaExtraction": PaddedEncoderConfig,
     "Glm5NextForCausalLM": Glm5NextModelConfig,
     "Glm5NextForConditionalGeneration": Glm5NextModelConfig,
@@ -2173,6 +2172,7 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "Qwen4MoeForConditionalGeneration": Qwen4ExpForConditionalGenerationConfig,
     "Qwen4ExpMTP": Qwen4ExpForConditionalGenerationConfig,
     "ShieldGemma2ForImageClassification": (ShieldGemma2ForImageClassificationConfig),
+    "TransformersPaddedEmbeddingModel": PaddedEncoderConfig,
     "UnlimitedOCRForCausalLM": UnlimitedOCRForCausalLMConfig,
     "VoyageQwen3BidirectionalEmbedModel": VoyageQwen3BidirectionalEmbedModelConfig,
     "XLMRobertaModel": JinaRobertaModelConfig,

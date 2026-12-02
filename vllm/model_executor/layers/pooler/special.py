@@ -5,7 +5,6 @@ from collections.abc import Mapping, Set
 from itertools import groupby
 
 import torch
-import torch.nn as nn
 
 from vllm.config import PoolerConfig
 from vllm.model_executor.layers.pooler import PoolingParamsUpdate
@@ -172,7 +171,7 @@ class IdentityPooler(Pooler):
 class SelectedTokenScorePooler(Pooler):
     """One scalar logit per requested token position, grouped by request."""
 
-    def __init__(self, classifier: nn.Module, positions_key: str):
+    def __init__(self, classifier: ClassifierFn, positions_key: str):
         super().__init__()
         self.classifier = classifier
         self.positions_key = positions_key
@@ -191,20 +190,16 @@ class SelectedTokenScorePooler(Pooler):
         offset = 0
         lengths = cursor.num_scheduled_tokens_cpu.tolist()
         for length, params in zip(lengths, metadata.pooling_params, strict=True):
-            if params.extra_kwargs is None:  # Runner warmup.
-                counts.append(0)
-            else:
-                positions = params.extra_kwargs.get(self.positions_key)
-                if (
-                    not isinstance(positions, list)
-                    or not positions
-                    or any(type(i) is not int or not 0 <= i < length for i in positions)
-                ):
-                    raise ValueError(
-                        f"Expected valid {self.positions_key} within the prompt"
-                    )
-                indices.extend(offset + i for i in positions)
-                counts.append(len(positions))
+            # Runner warmup supplies no kwargs and needs no classifier rows.
+            positions = (params.extra_kwargs or {}).get(self.positions_key, [])
+            if params.extra_kwargs is not None and (
+                not isinstance(positions, list)
+                or not positions
+                or any(type(i) is not int or not 0 <= i < length for i in positions)
+            ):
+                raise ValueError(f"Expected {self.positions_key} within the prompt")
+            counts.append(len(positions))
+            indices.extend(offset + i for i in positions)
             offset += length
         if not indices:
             return list(hidden_states.new_zeros((len(counts), 1)).unbind())

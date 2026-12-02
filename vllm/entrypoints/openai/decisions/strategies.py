@@ -24,7 +24,6 @@ import numpy as np
 import regex as re
 import torch
 from PIL import Image
-from pydantic import JsonValue
 from transformers import TokenizersBackend
 from transformers.utils import cached_file
 
@@ -65,7 +64,7 @@ from vllm.sampling_params import MAX_LOGPROB_TOKEN_IDS, SamplingParams
 from vllm.tasks import SupportedTask
 from vllm.tokenizers import TokenizerLike
 from vllm.tokenizers.hf import HfTokenizer
-from vllm.utils.async_utils import make_async
+from vllm.utils.async_utils import collect_from_async_generator, make_async
 from vllm.utils.collection_utils import flatten_2d_lists
 from vllm.utils.math_utils import round_up
 from vllm.v1.core.sched.prefix_lm_scheduler import PREFIX_LM_LEN, prefix_lm_salt
@@ -2245,8 +2244,14 @@ class SlotLMStrategy(NextTokenStrategy):
 
 
 class GLiNER2DecideStrategy(ReadStrategy):
-    task: ClassVar[SupportedTask] = "classify"
+    task = "classify"
     serves_pooling_decisions = True
+    # Unlike Python's re, regex's Unicode word class includes marks and joiners.
+    WORDS = re.compile(
+        r"(?:https?://|www\.)\S+|[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}"
+        r"|@[a-z0-9_]+|\w+(?:-\w+)*|\S",
+        re.IGNORECASE,
+    )
 
     def __init__(self, context: ReadContext):
         super().__init__(context)
@@ -2254,18 +2259,9 @@ class GLiNER2DecideStrategy(ReadStrategy):
         if not isinstance(tokenizer, HfTokenizer):
             raise ValueError("GLiNER2.5 Decide requires a Hugging Face tokenizer")
         self.tokenizer = tokenizer
-        word = r"[\w\p{M}\u200c\u200d]"
-        self.words = re.compile(
-            rf"https?://[^\s]+|www\.[^\s]+|[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{{2,}}"
-            rf"|@[a-z0-9_]+|{word}+(?:[-_]{word}+)*|\S",
-            re.IGNORECASE,
-        )
 
     def _encode_questions(
-        self,
-        state: str,
-        questions: list[Question],
-        instructions: str | None,
+        self, state: str, questions: list[Question], instructions: str | None
     ) -> tuple[list[int], list[int]]:
         """Build the schema/text prompt and locate each label token in option order."""
         tokens: list[str] = []
@@ -2285,7 +2281,7 @@ class GLiNER2DecideStrategy(ReadStrategy):
             tokens.extend([")", ")"])
         tokens.append("[SEP_TEXT]")
         text = state if state.endswith((".", "!", "?")) else state + "."
-        tokens.extend(token.lower() for token in self.words.findall(text))
+        tokens.extend(map(str.lower, self.WORDS.findall(text)))
 
         encoded = self.tokenizer(
             tokens, add_special_tokens=False, return_attention_mask=False
@@ -2294,7 +2290,7 @@ class GLiNER2DecideStrategy(ReadStrategy):
         return flatten_2d_lists(encoded), [offsets[p] for p in label_positions]
 
     def limits(self) -> DecisionLimits:
-        return DecisionLimits(max_questions=64, max_options=26)
+        return DecisionLimits(max_questions=64, max_options=len(LABELS))
 
     def num_requests(self, questions: list[Question], joint: bool = False) -> int:
         return 1
@@ -2306,7 +2302,7 @@ class GLiNER2DecideStrategy(ReadStrategy):
         state: str,
         *,
         request_id: str,
-        chat_template_kwargs: Mapping[str, JsonValue] | None,
+        chat_template_kwargs: dict[str, Any] | None,
         lora_request: LoRARequest | None,
         priority: int,
         cache_salt: str | None = None,
@@ -2319,26 +2315,25 @@ class GLiNER2DecideStrategy(ReadStrategy):
                 "or cache salts"
             )
         ids, positions = self._encode_questions(state, questions, instructions)
-        if len(ids) > self.context.engine_client.model_config.max_model_len:
-            raise StructuredDecisionError(
-                "GLiNER2.5 Decide input exceeds max_model_len"
-            )
-        result = None
-        async for output in self.context.engine_client.encode(
+        engine = self.context.engine_client
+        if len(ids) > engine.model_config.max_model_len:
+            raise StructuredDecisionError("GLiNER2.5 input exceeds max_model_len")
+        params = PoolingParams(
+            task="classify",
+            use_activation=False,
+            extra_kwargs={"label_positions": positions},
+        )
+        outputs = engine.encode(
             tokens_input(ids),
-            PoolingParams(
-                task="classify",
-                use_activation=False,
-                extra_kwargs={"label_positions": positions},
-            ),
+            params,
             request_id,
             lora_request=lora_request,
             trace_headers=trace_headers,
             priority=priority,
-        ):
-            result = output
-        if result is None or result.error is not None or result.outputs.data is None:
-            raise RuntimeError("GLiNER2.5 Decide returned no classification logits")
+        )
+        (result,) = await collect_from_async_generator(outputs)
+        if result.error is not None:
+            raise result.error.to_exception()
         groups = result.outputs.data.split([len(q.options) for q in questions])
         return [
             QuestionRead(
