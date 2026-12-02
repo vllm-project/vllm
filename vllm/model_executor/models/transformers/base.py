@@ -64,6 +64,7 @@ from vllm.model_executor.layers.linear import (
     UnquantizedLinearMethod,
     adjust_block_scale_shard,
 )
+from vllm.model_executor.layers.quantization.auto_gptq import AutoGPTQConfig
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     UnquantizedEmbeddingMethod,
 )
@@ -483,6 +484,24 @@ class Base(
 
         # Apply mapping to quantization config if needed
         self._maybe_apply_model_mapping()
+        # GPTQ names its quantized modules as the checkpoint does (see
+        # `maybe_update_config`), so name the pieces a converter splits them into
+        if isinstance(quant_config := self.quant_config, AutoGPTQConfig):
+            converters = self.weight_converters
+            targets = {
+                p: c.target_patterns for c in converters for p in c.source_patterns
+            }
+            names = []
+            for name in quant_config.modules_in_block_to_quantize:
+                weight, pattern = rename_source_key(f"{name}.weight", [], converters)
+                if pattern is None:
+                    names.append(name)
+                    continue
+                pieces = [
+                    weight.replace(targets[pattern][0], t) for t in targets[pattern]
+                ]
+                names += [piece.removesuffix(".weight") for piece in pieces]
+            quant_config.modules_in_block_to_quantize = names
 
     def _weight_conversions(self) -> list[WeightTransform]:
         """The Transformers weight conversions that apply to `self.model`."""

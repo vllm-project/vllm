@@ -1288,7 +1288,8 @@ def test_joining_into_a_quantized_module_is_rejected():
 def test_converted_weight_with_no_module_is_left_to_the_loader():
     """A converted weight that no module on this rank loads (e.g. an MTP layer the
     loader ignores) is passed on unconverted for the loader to drop or report, and a
-    bias the module doesn't have (GPTQ's zero bias) is passed on for it to skip."""
+    bias the module doesn't have (GPTQ's zero bias) is passed on for it to skip. GPTQ's
+    list of quantized modules, inferred from the checkpoint, names the pieces."""
     model = nn.Module()
     model.layers = nn.ModuleList([nn.Module()])
     layer = model.layers[0]
@@ -1309,6 +1310,13 @@ def test_converted_weight_with_no_module_is_left_to_the_loader():
 
     up_gate = torch.cat([layer.up_proj.weight, layer.gate_proj.weight])
     torch.testing.assert_close(up_gate, ff_proj)
+
+    gptq = {"bits": 4, "group_size": 2, "desc_act": False, "sym": True}
+    gptq["modules_in_block_to_quantize"] = ["model.layers.0.ff_proj", "down_proj"]
+    stub.quant_config = config = AutoGPTQConfig.from_config(gptq)
+    Base._create_hf_to_vllm_mapper(stub)
+    pieces = ["model.layers.0.up_proj", "model.layers.0.gate_proj", "down_proj"]
+    assert config.modules_in_block_to_quantize == pieces
 
 
 def _quantized_split_stub() -> _LoadPathStub:
