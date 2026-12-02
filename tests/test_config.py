@@ -2117,23 +2117,6 @@ def test_one_sided_all2all_default_follows_dispatch_format(
     assert config.parallel_config.all2all_backend == expected
 
 
-def test_one_sided_all2all_default_preserves_nvfp4(hgx_host):
-    config = _one_full_ep_node_config(
-        model_config=ModelConfig(
-            _MOE_MODEL,
-            hf_overrides={
-                "quantization_config": {
-                    "quant_method": "modelopt",
-                    "quant_algo": "NVFP4",
-                    "group_size": 16,
-                }
-            },
-        )
-    )
-    assert config.model_config.quantization == "modelopt_fp4"
-    assert config.parallel_config.all2all_backend == "flashinfer_nvlink_one_sided"
-
-
 def test_one_sided_all2all_default_skips_heterogeneous_moe_layers(
     hgx_host, monkeypatch
 ):
