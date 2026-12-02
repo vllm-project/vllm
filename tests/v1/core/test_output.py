@@ -212,6 +212,7 @@ def test_from_request_stops_prompt_embeds_at_the_truncated_prompt() -> None:
         prompt_is_token_ids=is_token_ids,
     )
     # As the connectors' prefill truncation does for a mixed prompt.
+    assert request.prompt_token_ids is not None
     del request.prompt_token_ids[-2:]
     request.num_prompt_tokens -= 2
     request.num_computed_tokens = 1

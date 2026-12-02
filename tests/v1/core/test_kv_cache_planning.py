@@ -2622,7 +2622,7 @@ def test_finalize_extensible_kv_cache_refit_stays_within_measured_blocks(
     vllm_config.cache_config.kv_cache_layout = "LBNHC"
     groups = [new_kv_cache_group(["layer.0", "layer.1"], spec)]
     config = kv_cache_planning.get_kv_cache_config_from_groups(
-        vllm_config, groups, available_memory=2 * spec.page_size_bytes * 32
+        vllm_config, groups, num_blocks=32
     )
     scheduler_config = generate_scheduler_kv_cache_config([config])
     measured = [CompilationTimes(0.0, 0.0, num_kv_blocks=num_kv_blocks)]
