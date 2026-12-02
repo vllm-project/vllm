@@ -23,7 +23,8 @@ def init_model_state(
 def resolve_model_state_cls(
     vllm_config: VllmConfig, model: nn.Module
 ) -> type[ModelState]:
-    # Custom model states are GPU-owned until a CPU implementation is provided.
+    if hasattr(model, "get_cpu_model_state_cls"):
+        return model.get_cpu_model_state_cls()
     if hasattr(model, "get_model_state_cls"):
         # TODO: Add `current_platform.uses_standalone_cpu_model_runner()` guard
         # to other models' `get_model_state_cls()` in follow-up PRs.

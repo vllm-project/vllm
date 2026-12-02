@@ -1,52 +1,47 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""GLiNER2.5 Decide's classification head over the DeBERTa-v2 backbone."""
+"""GLiNER2.5 Decide's trained scalar head over selected DeBERTa-v2 tokens."""
 
+import regex as re
+import torch
 from torch import nn
-from transformers import DebertaV2Config
 
 from vllm.config import VllmConfig
-from vllm.model_executor.layers.pooler import SelectedTokenScorePooler
-from vllm.model_executor.models.interfaces_base import VllmModelForPooling
-from vllm.model_executor.models.transformers.pooling import DebertaEncoderMixin
+from vllm.model_executor.layers.pooler.tokwise import pooler_for_token_classify
+from vllm.model_executor.models.deberta import DebertaEncoderMixin
+from vllm.model_executor.models.interfaces_base import (
+    VllmModelForPooling,
+    default_pooling_type,
+)
 from vllm.model_executor.models.utils import WeightsMapper
 
 
+@default_pooling_type(seq_pooling_type="CLS", tok_pooling_type="STEP")
 class Gliner2ForSchemaExtraction(DebertaEncoderMixin, VllmModelForPooling):
-    """Serve the Decide classifier, not the checkpoint's extraction heads."""
-
-    default_seq_pooling_type = "CLS"
-
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__(vllm_config=vllm_config, prefix=prefix)
-        width = self.model.config.hidden_size
-        classifier = nn.Sequential(
-            nn.Linear(width, 2 * width), nn.ReLU(), nn.Linear(2 * width, 1)
+        width = self.text_config.hidden_size
+        with torch.device("meta"):
+            self.classifier = nn.Sequential(
+                nn.Linear(width, 2 * width), nn.ReLU(), nn.Linear(2 * width, 1)
+            )
+        self.init_parameters(self.classifier, dtype=self.model_config.head_dtype)
+        pooler_config = self.model_config.pooler_config
+        assert pooler_config is not None
+        self.pooler = pooler_for_token_classify(
+            pooler_config, classifier=self.classifier.__call__
         )
-        self.pooler = SelectedTokenScorePooler(classifier, "label_positions")
+        self.ignore_unexpected_prefixes.extend(
+            ("count_embed.", "count_pred.", "span_rep.")
+        )
 
     def _patch_config(self) -> None:
-        config = self.config
-        if config.architecture != "span" or config.counting_layer != "count_lstm":
-            raise ValueError("Only the GLiNER2.5 Decide span checkpoint is supported")
-        encoder = config.encoder_config
-        if encoder.get("model_type", "deberta-v2") != "deberta-v2":
-            raise ValueError("Only GLiNER2 checkpoints with DeBERTa-v2 are supported")
-        if getattr(config, "token_pooling", "first") != "first":
-            raise ValueError("GLiNER2 requires first-subtoken pooling")
-        self._from_config_kwargs.update(
-            config=DebertaV2Config(**encoder), trust_remote_code=False
-        )
+        # AutoModel builds the nested DeBERTa backbone, not the GLiNER2 head.
+        self.config = self.text_config
         super()._patch_config()
 
     def _create_hf_to_vllm_mapper(self) -> None:
-        self.hf_to_vllm_mapper = WeightsMapper(
-            orig_to_new_prefix={
-                "encoder.": "model.",
-                "classifier.": "pooler.classifier.",
-                "count_embed.": None,
-                "count_pred.": None,
-                "span_rep.": None,
-            }
-        )
-        self._maybe_apply_model_mapping()
+        super()._create_hf_to_vllm_mapper()
+        # Map the outer prefix before the backend maps DeBERTa's own encoder.*.
+        outer = WeightsMapper(orig_to_new_regex={re.compile(r"^encoder\."): "model."})
+        self.hf_to_vllm_mapper = outer | self.hf_to_vllm_mapper
