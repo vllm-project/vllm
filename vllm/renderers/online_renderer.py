@@ -38,7 +38,9 @@ from vllm.entrypoints.openai.responses.utils import (
     construct_input_messages,
     construct_tool_dicts,
     extract_tool_types,
+    has_tool_references,
     has_tool_search_output,
+    resolve_stored_tool_references,
 )
 from vllm.entrypoints.serve import create_error_response
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
@@ -394,22 +396,28 @@ class OnlineRenderer:
                 self.exclude_tools_when_tool_choice_none
             ),
         )
+        prev_msg = list(previous_messages) if previous_messages is not None else None
+        stored_references = prev_msg is not None and has_tool_references(prev_msg)
         # Reference only functions the template is given (none when tools are
         # excluded for tool_choice="none").
         tool_reference_names = None
         if (
             tool_dicts
-            and has_tool_search_output(request.input)
+            and (has_tool_search_output(request.input) or stored_references)
             and self._renders_tool_reference(tool_dicts)
         ):
             tool_reference_names = frozenset(
                 tool["function"]["name"] for tool in tool_dicts
             )
+        if prev_msg is not None and stored_references:
+            prev_msg = resolve_stored_tool_references(
+                prev_msg, request._loaded_tools, tool_reference_names
+            )
         messages = construct_input_messages(
             request_instructions=request.instructions,
             request_input=request.input,
             tool_reference_names=tool_reference_names,
-            prev_msg=list(previous_messages) if previous_messages is not None else None,
+            prev_msg=prev_msg,
             prev_response_output=(
                 list(previous_response_outputs)
                 if previous_response_outputs is not None

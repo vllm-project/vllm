@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import json
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -33,6 +34,7 @@ from vllm.entrypoints.openai.responses.utils import (
     construct_tool_dicts,
     decode_custom_tool_input,
     decode_custom_tool_input_prefix,
+    resolve_stored_tool_references,
     should_continue_final_message,
 )
 from vllm.exceptions import VLLMValidationError
@@ -1209,6 +1211,44 @@ class TestToolSearch:
             tool_reference_names=tool_reference_names,
         )
         return messages[-1]["content"]
+
+    def test_stored_tool_references_become_schema_lines(self):
+        """A stored result is rewritten only when the template is not given
+        every function it references (see the renderer test)."""
+        refs = [
+            {"type": "tool_reference", "name": "jira_search"},
+            {"type": "tool_reference", "name": "github__open_pr"},
+        ]
+        stored: list[Any] = [
+            {"role": "user", "content": "hi"},
+            {"role": "tool", "tool_call_id": "c1", "content": refs},
+            # Not a search result rendered as references; left alone.
+            {"role": "tool", "tool_call_id": "c2", "content": "42"},
+            {
+                "role": "tool",
+                "tool_call_id": "c3",
+                "content": [{"type": "tool_reference", "name": "unknown"}],
+            },
+        ]
+        loaded = [self.JIRA, self.GITHUB]
+
+        kept = resolve_stored_tool_references(
+            stored, loaded, frozenset({"jira_search", "github__open_pr"})
+        )
+        rewritten = resolve_stored_tool_references(
+            stored, loaded, frozenset({"jira_search"})
+        )
+
+        assert kept[:3] == stored[:3]
+        assert rewritten[0] == stored[0]
+        assert rewritten[1]["tool_call_id"] == "c1"
+        names = [
+            json.loads(line)["name"] for line in rewritten[1]["content"].splitlines()
+        ]
+        assert names == ["jira_search", "github__open_pr"]
+        # A reference to a tool that was never loaded is kept as it is.
+        assert rewritten[2:] == stored[2:]
+        assert stored[1]["content"] == refs
 
     def test_declared_tools_are_sent_as_tool_reference(self):
         # Template renders tool_reference and is given both functions.

@@ -115,13 +115,70 @@ def render_loaded_tools(tools: Iterable[Any]) -> str:
     Each loaded function is written the way the chat template is given
     functions, so the model can call it by that name.
     """
-    lines = []
-    for function_tool in _loaded_function_tools(tools):
-        schema = function_tool.model_dump(
-            exclude_none=True, exclude={"defer_loading", "strict"}
-        )
-        lines.append(json.dumps(schema, ensure_ascii=False))
-    return "\n".join(lines)
+    return "\n".join(map(_schema_line, _loaded_function_tools(tools)))
+
+
+def _schema_line(function_tool: ChatCompletionToolsParam | FunctionTool) -> str:
+    schema = function_tool.model_dump(
+        exclude_none=True, exclude={"defer_loading", "strict"}
+    )
+    return json.dumps(schema, ensure_ascii=False)
+
+
+def _tool_reference_names(message: Any) -> list[str] | None:
+    """The names a tool message references, if its content is only
+    `tool_reference` parts (a rendered tool search result)."""
+    if not isinstance(message, dict) or message.get("role") != "tool":
+        return None
+    content = message.get("content")
+    if not isinstance(content, list) or not content:
+        return None
+    names: list[str] = []
+    for part in content:
+        if not isinstance(part, dict) or part.get("type") != "tool_reference":
+            return None
+        name = part.get("name")
+        if not isinstance(name, str):
+            return None
+        names.append(name)
+    return names
+
+
+def has_tool_references(messages: Iterable[Any]) -> bool:
+    return any(_tool_reference_names(message) for message in messages)
+
+
+def resolve_stored_tool_references(
+    messages: list[Any],
+    loaded_tools: Iterable[Any],
+    tool_reference_names: frozenset[str] | None,
+) -> list[Any]:
+    """Stored tool search results, as the chat template can render them now.
+
+    With `previous_response_id`, earlier tool messages are replayed as they
+    were rendered. A result rendered as `tool_reference` parts needs every
+    referenced function in the template's tools; when one is missing (a later
+    request no longer declares it, tools are excluded, or the template does
+    not get the parts), the result becomes schema lines, as resending the
+    history gives, with the latest loaded definition of each function (the
+    stored parts hold only names). See `tool_search_output_content`.
+    """
+    functions = {
+        _function_tool_name(tool): tool for tool in _loaded_function_tools(loaded_tools)
+    }
+    resolved = []
+    for message in messages:
+        names = _tool_reference_names(message)
+        if (
+            names is None
+            or (tool_reference_names and all(n in tool_reference_names for n in names))
+            or not all(name in functions for name in names)
+        ):
+            resolved.append(message)
+            continue
+        lines = [_schema_line(functions[name]) for name in names]
+        resolved.append({**message, "content": "\n".join(lines)})
+    return resolved
 
 
 def tool_search_output_content(

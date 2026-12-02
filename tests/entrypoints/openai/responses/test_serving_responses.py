@@ -6,6 +6,7 @@ import json
 from collections import deque
 from contextlib import AsyncExitStack, asynccontextmanager
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -500,6 +501,88 @@ async def test_online_renderer_tool_search_output_follows_template(
         assert json.loads(content)["name"] == "jira_search"
     else:
         assert content == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("declared", "exclude_tools", "kept"),
+    [(True, False, True), (False, False, False), (True, True, False)],
+    ids=["still_declared", "no_longer_declared", "tools_excluded"],
+)
+async def test_online_renderer_stored_tool_references_follow_template(
+    monkeypatch: pytest.MonkeyPatch, declared, exclude_tools, kept
+):
+    """With previous_response_id, a search result stored as tool_reference
+    parts stays as is while the template is given the referenced function, and
+    becomes the schema lines that resending the history gives otherwise."""
+    import vllm.renderers.online_renderer as online_renderer_module
+    from vllm.renderers.hf import HfRenderer
+
+    renderer = _new_online_renderer()
+    renderer.use_harmony = False
+    renderer.chat_template = None
+    renderer.chat_template_content_format = "string"
+    renderer.default_chat_template_kwargs = {}
+    renderer.model_config = MockModelConfig()
+    renderer.renderer = MagicMock(spec=HfRenderer)
+    renderer.renderer.tokenizer = MagicMock()
+    renderer.exclude_tools_when_tool_choice_none = exclude_tools
+    monkeypatch.setattr(
+        online_renderer_module,
+        "resolve_chat_template",
+        MagicMock(return_value=_REFERENCE_TEMPLATE),
+    )
+    monkeypatch.setattr(
+        online_renderer_module,
+        "resolve_chat_template_content_format",
+        MagicMock(return_value="openai"),
+    )
+    monkeypatch.setattr(
+        renderer,
+        "preprocess_chat",
+        AsyncMock(return_value=([], [tokens_input([1, 2])])),
+    )
+    tool_search = {"type": "tool_search", "execution": "client"}
+    jira = {
+        "type": "function",
+        "name": "jira_search",
+        "defer_loading": True,
+        "parameters": {"type": "object", "properties": {}},
+    }
+    references = [{"type": "tool_reference", "name": "jira_search"}]
+    stored: list[Any] = [
+        {"role": "user", "content": "find jira"},
+        {
+            "role": "assistant",
+            "tool_calls": [
+                {
+                    "id": "c1",
+                    "type": "function",
+                    "function": {"name": "tool_search", "arguments": "{}"},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": references},
+    ]
+    request = ResponsesRequest(
+        input="now search",
+        tools=[tool_search, jira] if declared else [tool_search],
+        tool_choice="none" if exclude_tools else "auto",
+        previous_response_id="resp_1",
+    )
+    request.add_tool_search_tools([jira])
+
+    result = await renderer.render_responses(
+        request, previous_messages=stored, previous_response_outputs=[]
+    )
+
+    assert not isinstance(result, ErrorResponse)
+    content = result.messages[2]["content"]
+    if kept:
+        assert content == references
+    else:
+        assert json.loads(content)["name"] == "jira_search"
+    assert stored[2]["content"] == references
 
 
 @pytest.mark.asyncio
