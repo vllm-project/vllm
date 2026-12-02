@@ -103,10 +103,21 @@ class WatermarkConfig:
         values = {**values, "key": _read_key_file(values["key_file"])}
         return ArgsKwargs(data.args, values) if is_args_kwargs else values
 
+    @property
+    def supports_greedy(self) -> bool:
+        """Whether this algorithm can watermark greedy (temperature=0) decoding.
+
+        Logit-bias watermarkers can: the bias shifts the argmax toward
+        green tokens. Noise-based watermarkers cannot. Mirrors
+        Watermarker.supports_greedy on the created watermarker.
+        """
+        return False
+
     @model_validator(mode="after")
     def validate_watermark_settings(self) -> Self:
         if self.key > 2**64 - 1:
             raise ValueError("philox keys must fit in 64 bits")
+
         history_is_too_short = (
             self.deduplicate_contexts_max_history is not None
             and self.deduplicate_contexts_max_history < _MIN_RECOMMENDED_DEDUP_HISTORY
