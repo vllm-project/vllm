@@ -98,17 +98,6 @@ integration, use the configuration files in `tools/pre_commit/`:
 `--rcfile=tools/pre_commit/.shellcheckrc` for ShellCheck and
 `--config tools/pre_commit/.markdownlint.yaml` for markdownlint-cli2.
 
-The `check-dead-code` hook runs [`unref`](https://github.com/Apakottur/unref) over
-`vllm/` (excluding `vllm/models/**/specialized_decode/`,
-`vllm/models/**/amd/mono/`, and third-party code in the initial rollout).
-Suppress intentional definitions (such as external plugin APIs or GC reference
-pins) inline with `# unref: ignore[<code>]`, and run
-`uvx --from unref --with regex python tools/pre_commit/check_dead_code.py --prune-allowlist`
-after cleaning up entries in `tools/pre_commit/dead_code_allowlist.txt`. If
-concurrent PRs remove a helper's last remaining callers and cause `main` to flag
-it as unused, delete the newly orphaned definition (or add
-`# unref: ignore[<code>]` if intentionally kept).
-
 !!! tip "Tips"
     You can manually run the `pre-commit` hooks using:
 
