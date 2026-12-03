@@ -252,7 +252,7 @@ class OpenAIServingModels:
             logger.info("Removed LoRA adapter: name '%s'", lora_name)
             return f"Success: LoRA adapter '{lora_name}' removed successfully."
 
-    def prepare_lora_weight_update(
+    async def prepare_lora_weight_update(
         self, lora_name: str, peft_config: dict[str, Any], is_3d_lora_weight: bool
     ) -> dict[str, Any]:
         """Build the worker spec for a LoRA weight update session. Each session
@@ -263,25 +263,30 @@ class OpenAIServingModels:
             raise ValueError(
                 f"The lora adapter '{lora_name}' conflicts with a served base model."
             )
-        existing = self.lora_requests.get(lora_name)
+        async with self.lora_resolver_lock[lora_name]:
+            existing = self.lora_requests.get(lora_name)
+            lora_int_id = (
+                existing.lora_int_id
+                if existing is not None
+                else self.lora_id_counter.inc(1)
+            )
         return {
             "lora_name": lora_name,
-            "lora_int_id": existing.lora_int_id
-            if existing is not None
-            else self.lora_id_counter.inc(1),
+            "lora_int_id": lora_int_id,
             "lora_path": f"memory://{lora_name}@{random_uuid()}",
             "peft_config": peft_config,
             "is_3d_lora_weight": is_3d_lora_weight,
         }
 
-    def commit_lora_weight_update(self, spec: dict[str, Any]) -> None:
+    async def commit_lora_weight_update(self, spec: dict[str, Any]) -> None:
         """Serve the adapter that a finished LoRA weight update loaded."""
-        self.lora_requests[spec["lora_name"]] = LoRARequest(
-            lora_name=spec["lora_name"],
-            lora_int_id=spec["lora_int_id"],
-            lora_path=spec["lora_path"],
-            is_3d_lora_weight=spec["is_3d_lora_weight"],
-        )
+        async with self.lora_resolver_lock[spec["lora_name"]]:
+            self.lora_requests[spec["lora_name"]] = LoRARequest(
+                lora_name=spec["lora_name"],
+                lora_int_id=spec["lora_int_id"],
+                lora_path=spec["lora_path"],
+                is_3d_lora_weight=spec["is_3d_lora_weight"],
+            )
         logger.info(
             "Updated LoRA adapter weights: name '%s', path '%s'",
             spec["lora_name"],

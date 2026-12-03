@@ -149,8 +149,6 @@ pub(crate) struct LoraManager {
     adapters: RwLock<IndexMap<String, LoadedLora>>,
     /// Monotonic adapter id allocator. LoRA ids are one-indexed.
     id_counter: AtomicU64,
-    /// Adapter of the active LoRA weight update, served once it finishes.
-    pending_weight_update: Mutex<Option<LoadedLora>>,
     /// Serialize dynamic LoRA registry updates around engine utility calls.
     update_lock: Mutex<()>,
     /// Modalities whose `--default-mm-loras` adapter, registered under the
@@ -274,7 +272,6 @@ impl LoraManager {
         Self {
             adapters: RwLock::new(IndexMap::new()),
             id_counter: AtomicU64::new(0),
-            pending_weight_update: Mutex::new(None),
             update_lock: Mutex::new(()),
             default_mm_modalities: Vec::new(),
         }
@@ -460,6 +457,7 @@ impl LoraManager {
         if base_model_names.contains(&lora_name) {
             return Err(LoadLoraError::BaseModelName { lora_name });
         }
+        let _guard = self.update_lock.lock().await;
         let lora_int_id = match self.adapters.read().await.get(&lora_name) {
             Some(existing) => existing.lora_int_id,
             None => self.id_counter.fetch_add(1, Ordering::Relaxed) + 1,
@@ -474,24 +472,10 @@ impl LoraManager {
         })
     }
 
-    pub async fn set_pending_weight_update(&self, pending: Option<LoadedLora>) {
-        *self.pending_weight_update.lock().await = pending;
-    }
-
-    pub async fn take_pending_weight_update(&self) -> Option<LoadedLora> {
-        self.pending_weight_update.lock().await.take()
-    }
-
-    /// Serve the adapter a LoRA weight update loaded, or stop serving its name if
-    /// the update failed.
-    pub async fn finish_weight_update(&self, adapter: LoadedLora, loaded: bool) {
+    /// Serve the adapter that a finished LoRA weight update loaded.
+    pub async fn commit_weight_update(&self, adapter: LoadedLora) {
         let _guard = self.update_lock.lock().await;
-        let mut adapters = self.adapters.write().await;
-        if loaded {
-            adapters.insert(adapter.lora_name.clone(), adapter);
-        } else {
-            adapters.shift_remove(&adapter.lora_name);
-        }
+        self.adapters.write().await.insert(adapter.lora_name.clone(), adapter);
     }
 }
 

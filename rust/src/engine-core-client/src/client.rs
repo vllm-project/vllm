@@ -1016,16 +1016,15 @@ impl EngineCoreClient {
         Ok(())
     }
 
-    /// Finish the current weight update.
-    pub async fn finish_weight_update(&self) -> Result<()> {
+    /// Finish the current weight update; return each worker's result.
+    pub async fn finish_weight_update(&self) -> Result<Vec<rmpv::Value>> {
         self.collective_rpc(
             "finish_weight_update",
             None,
             Vec::<JsonValue>::new(),
             BTreeMap::<String, JsonValue>::new(),
         )
-        .await?;
-        Ok(())
+        .await
     }
 
     /// Set the committed weight version on every connected engine.

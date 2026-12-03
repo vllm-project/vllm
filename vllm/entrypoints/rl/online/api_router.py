@@ -39,6 +39,16 @@ def _lora_summary(spec: dict[str, Any]) -> dict[str, Any]:
     return {key: spec[key] for key in ("lora_name", "lora_int_id", "lora_path")}
 
 
+def _loaded_lora(results: list[Any]) -> dict[str, Any] | None:
+    """The LoRA adapter every worker loaded, or None for a base update."""
+    if any(result != results[0] for result in results):
+        raise HTTPException(
+            status_code=HTTPStatus.INTERNAL_SERVER_ERROR.value,
+            detail="Workers finished different LoRA updates; serving none of them.",
+        )
+    return results[0] if results else None
+
+
 router = APIRouter()
 
 
@@ -214,7 +224,7 @@ async def start_weight_update(
             )
         models = raw_request.app.state.openai_serving_models
         try:
-            spec = models.prepare_lora_weight_update(
+            spec = await models.prepare_lora_weight_update(
                 lora_adapter.lora_name,
                 lora_adapter.peft_config,
                 lora_adapter.is_3d_lora_weight,
@@ -225,8 +235,6 @@ async def start_weight_update(
             ) from err
     with weight_operation_metrics().record("start"):
         await client.start_weight_update(lora_adapter=spec)
-    # Served by finish_weight_update once the workers have loaded it.
-    raw_request.app.state.pending_lora_weight_update = spec
     content: dict[str, Any] = {"message": "Weight update started"}
     if spec is not None:
         content["lora_adapter"] = _lora_summary(spec)
@@ -237,7 +245,6 @@ async def start_weight_update(
 async def start_draft_weight_update(raw_request: Request):
     with weight_operation_metrics().record("start_draft"):
         await engine_client(raw_request).start_draft_weight_update()
-    raw_request.app.state.pending_lora_weight_update = None
     return JSONResponse(content={"message": "Draft weight update started"})
 
 
@@ -246,15 +253,10 @@ async def update_weights(
     raw_request: Request,
     update_info: Annotated[WeightTransferUpdatePayload, Body(embed=True)],
 ):
-    try:
-        with weight_operation_metrics().record("update"):
-            await engine_client(raw_request).update_weights(
-                request=WeightTransferUpdateRequest(update_info=update_info)
-            )
-    except Exception:
-        # Workers end the session on a failed chunk; the old adapter stays.
-        raw_request.app.state.pending_lora_weight_update = None
-        raise
+    with weight_operation_metrics().record("update"):
+        await engine_client(raw_request).update_weights(
+            request=WeightTransferUpdateRequest(update_info=update_info)
+        )
     return JSONResponse(content={"message": "Weights updated"})
 
 
@@ -266,21 +268,14 @@ async def finish_weight_update(
 ):
     """Finish the weight update; with a baseline, also compare the weights."""
     client = engine_client(raw_request)
-    state = raw_request.app.state
-    spec = getattr(state, "pending_lora_weight_update", None)
-    state.pending_lora_weight_update = None
-    try:
-        with weight_operation_metrics().record("finish"):
-            await client.finish_weight_update(weight_version)
-    except Exception:
-        if spec is not None:
-            # Loading may have failed on some workers: serve the adapter nowhere.
-            state.openai_serving_models.lora_requests.pop(spec["lora_name"], None)
-            await client.remove_lora(spec["lora_int_id"])
-        raise
+    with weight_operation_metrics().record("finish"):
+        results = await client.finish_weight_update(weight_version)
     content: dict[str, Any] = {"message": "Weight update finished"}
-    if spec is not None:
-        state.openai_serving_models.commit_lora_weight_update(spec)
+    # Served only once every worker loaded it; until then the old path stays.
+    if (spec := _loaded_lora(results)) is not None:
+        await raw_request.app.state.openai_serving_models.commit_lora_weight_update(
+            spec
+        )
         content["lora_adapter"] = _lora_summary(spec)
     if baseline is not None:
         content |= _compare(await _weight_checksums(client), baseline)
