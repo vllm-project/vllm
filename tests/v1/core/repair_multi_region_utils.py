@@ -207,16 +207,19 @@ def damaged_scenario(
     with_prefill: bool = True,
     c_len: int = 8000,
     decode_max_tokens: int = 8,
+    common_prefix_len: int = 0,
     reports: list[KVLoadFailureReport] | None = None,
     **fault_kwargs,
 ):
     """Step 1: the decodes A and B sample once, the damaged X takes a sync
     external hit and its failure reports arrive with the step's output
     (the published sync shape), the prefill C waits (absent when
-    `with_prefill` is False: C is None then)."""
+    `with_prefill` is False: C is None then). `common_prefix_len` gives X
+    a block-shareable prompt prefix (a later same-prefix request can match
+    its published blocks)."""
     a = create_request(num_tokens=10, max_tokens=decode_max_tokens)
     b = create_request(num_tokens=10, max_tokens=decode_max_tokens)
-    x = create_request(num_tokens=3328)
+    x = create_request(num_tokens=3328, common_prefix_len=common_prefix_len)
     for request in (a, b, x):
         scheduler.add_request(request)
     admit_sync_external_hit(scheduler, x, EXTENT)

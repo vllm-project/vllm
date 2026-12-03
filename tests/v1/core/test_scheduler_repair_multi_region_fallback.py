@@ -19,13 +19,19 @@ import pytest
 from tests.v1.core.repair_multi_region_utils import (
     BS,
     block_faults,
+    blocks_of,
     damaged_scenario,
     deliver_faults,
     make_multi_scheduler,
     region_verdict,
     scheduled_window,
 )
-from tests.v1.core.test_scheduler_repair_mixed import deliver_step_output
+from tests.v1.core.test_scheduler_repair_mixed import (
+    EXTENT,
+    block_hashes,
+    deliver_step_output,
+)
+from tests.v1.kv_connector.unit.utils import create_request
 from vllm.v1.request import RequestStatus
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.skip_global_cleanup]
@@ -118,3 +124,48 @@ def test_cancellation_of_an_open_plan_publishes_nothing():
     deliver_step_output(scheduler, out, [a, b, c], verdicts=[stale_verdict])
     assert scheduler.recovery_plans == {}
     assert scheduler._delayed_repair_txn_pubs == set()
+
+def test_failed_later_region_is_never_matchable_by_a_sharing_request():
+    """A failed later region must not expose unverified KV to an independent
+    request that shares X's prefix: while the plan is open nothing of X's
+    transaction is published (a same-prefix request matches no block of X),
+    and after the abort the failed region's block is evicted from the prefix
+    cache, so a same-prefix request still cannot match it. Only X's ordinary
+    recompute can republish content above the verified frontier."""
+    scheduler = make_multi_scheduler()
+    a, b, c, x = damaged_scenario(scheduler, common_prefix_len=EXTENT)
+    (x_blocks,) = scheduler.kv_cache_manager.get_block_ids(x.request_id)
+
+    # Region 0 is admitted; the transaction is still open.
+    out = scheduler.schedule()
+    assert x.request_id in out.num_scheduled_tokens
+
+    # An independent request with X's exact prompt prefix cannot match any
+    # block of the open transaction.
+    other = create_request(num_tokens=3328, common_prefix_len=EXTENT)
+    scheduler.add_request(other)
+    scheduler.schedule()
+    assert set(blocks_of(scheduler, other)) & set(x_blocks) == set()
+
+    # Region 0 commits, region 1 then fails.
+    deliver_step_output(
+        scheduler, out, [a, b, x, c], verdicts=[region_verdict(x, out)]
+    )
+    assert x.num_computed_tokens == 160 * BS
+    out = scheduler.schedule()
+    assert out.repair_works[x.request_id].region_index == 1
+    deliver_step_output(
+        scheduler,
+        out,
+        [a, b, x, c],
+        verdicts=[region_verdict(x, out, structural_check=False)],
+    )
+
+    # The failed region's block is no longer in the prefix cache and a
+    # same-prefix request still does not share it.
+    hashes = block_hashes(scheduler, x)
+    assert hashes[160] is None
+    other2 = create_request(num_tokens=3328, common_prefix_len=EXTENT)
+    scheduler.add_request(other2)
+    scheduler.schedule()
+    assert x_blocks[160] not in set(blocks_of(scheduler, other2))
