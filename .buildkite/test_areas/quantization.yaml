@@ -20,6 +20,7 @@ steps:
   - tests/quantization
   - tests/single_rank_group.py
   - requirements/test/quantization_deps_cuda.txt
+  working_dir: "/vllm-workspace/"
   commands:
   # torchao and conch are installed off the default path, so only this step sees
   # them (see requirements/test/quantization_deps.in). A separate export keeps the
@@ -27,7 +28,7 @@ steps:
   - export PYTHONPATH=/opt/quantization-deps$${PYTHONPATH:+:$$PYTHONPATH}
   # The SM90-only checkpoint currently contains a removed weight_chan_scale
   # parameter. It was not exercised by the previous L4 job.
-  - VLLM_TEST_FORCE_LOAD_FORMAT=auto pytest -v -s quantization/ --ignore quantization/test_blackwell_moe.py --ignore quantization/test_rocm_moe.py -k 'not test_compressed_tensors_w4a8_fp8'
+  - VLLM_TEST_FORCE_LOAD_FORMAT=auto pytest -v -s tests/quantization/ --ignore tests/quantization/test_blackwell_moe.py --ignore tests/quantization/test_rocm_moe.py -k 'not test_compressed_tensors_w4a8_fp8'
   mirror:
     amd:
       label: ":amd: (MI300 DPX) Quantization"
@@ -35,7 +36,7 @@ steps:
       dind: false
       device: mi300_dpx
       timeout_in_minutes: 115
-      working_dir: "/vllm-workspace/tests"
+      working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
       source_file_dependencies:
@@ -56,10 +57,10 @@ steps:
       commands:
       # torchao is installed off the default path (see docker/Dockerfile.rocm).
       - export PYTHONPATH=/opt/quantization-deps$${PYTHONPATH:+:$$PYTHONPATH}
-      - VLLM_TEST_FORCE_LOAD_FORMAT=auto pytest -v -s quantization/ --ignore quantization/test_blackwell_moe.py --ignore quantization/test_rocm_moe.py
-      - pytest -v -s rocm/test_moe_weight_replay.py
-      - VLLM_ROCM_USE_AITER=1 VLLM_ROCM_USE_AITER_MOE=1 pytest -v -s rocm/test_moe_padding.py
-      - pytest -v -s rocm/test_aiter_untuned_shapes.py
+      - VLLM_TEST_FORCE_LOAD_FORMAT=auto pytest -v -s tests/quantization/ --ignore tests/quantization/test_blackwell_moe.py --ignore tests/quantization/test_rocm_moe.py
+      - pytest -v -s tests/rocm/test_moe_weight_replay.py
+      - VLLM_ROCM_USE_AITER=1 VLLM_ROCM_USE_AITER_MOE=1 pytest -v -s tests/rocm/test_moe_padding.py
+      - pytest -v -s tests/rocm/test_aiter_untuned_shapes.py
 
 - label: ":nvidia: (H200 MIG 35GB) Quantized Fusions"
   device: h200_35gb
@@ -72,8 +73,9 @@ steps:
   - vllm/model_executor/kernels/linear
   - vllm/model_executor/layers/quantization/compressed_tensors
   - vllm/model_executor/layers/quantization/modelopt.py
+  working_dir: "/vllm-workspace/"
   commands:
-    - pytest -v -s fusion/
+    - pytest -v -s tests/fusion/
   mirror:
     amd:
       automatic_shard: true
@@ -81,7 +83,7 @@ steps:
       dind: false
       device: mi300_dpx
       timeout_in_minutes: 45
-      working_dir: "/vllm-workspace/tests"
+      working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
       source_file_dependencies:
@@ -173,11 +175,12 @@ steps:
   - tests/models/quantization
   - tests/quantization/test_fp8_dequant.py
   - tests/single_rank_group.py
+  working_dir: "/vllm-workspace/"
   commands:
     - >-
       pytest -v -s
-      models/quantization
-      quantization/test_fp8_dequant.py
+      tests/models/quantization
+      tests/quantization/test_fp8_dequant.py
   mirror:
     amd:
       label: ":amd: (MI355 DPX) Quantized Models"
@@ -185,7 +188,7 @@ steps:
       automatic_shard: true
       device: mi355_dpx
       timeout_in_minutes: 80
-      working_dir: "/vllm-workspace/tests"
+      working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
       source_file_dependencies:
@@ -195,4 +198,4 @@ steps:
       - vllm/platforms/rocm.py
       - vllm/model_executor/model_loader/
       commands:
-      - pytest -v -s models/quantization
+      - pytest -v -s tests/models/quantization

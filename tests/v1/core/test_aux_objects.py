@@ -130,6 +130,7 @@ def _async_output(
 ) -> ModelRunnerOutput:
     out = object.__new__(AsyncOutput)
     out.copy_event = Mock()
+    out.take_kv_transfer_results = None
     rows = model_runner_output.sampled_token_ids
     width = max((len(r) for r in rows), default=0)
     out.sampled_token_ids = np.array(
@@ -782,6 +783,7 @@ def test_engine_core_checks_and_salts_object_requests(
         aux_output_config=AuxOutputConfig(
             enable_return_routed_experts=enabled, object_key_prefix=key_prefix
         ),
+        lora_config=None,
         watermark_config=None,
     )
     core.mm_receiver_cache = None
