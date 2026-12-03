@@ -2851,6 +2851,7 @@ def _run_recorded_copies(nixl):
         ("Qwen3-Next-80B-A3B", None, None, (0, 4)),
         ("NVIDIA-Nemotron-Nano-9B-v2", None, None, (0, 15)),
     ],
+    ids=lambda value: f"pp{len(value)}" if isinstance(value, tuple) else None,
 )
 def test_real_model_layout_pull_copies_every_page(
     model, p_layout, d_layout, p_stage_starts
