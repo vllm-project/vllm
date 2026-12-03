@@ -3,6 +3,8 @@
 
 import os
 from collections.abc import Iterator
+from types import MethodType
+from weakref import WeakMethod
 
 import torch
 
@@ -635,6 +637,14 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
 
     @staticmethod
     def get_scale_weight_loader(weight_loader):
+        # Reload metadata stores this closure, so holding the bound loader
+        # strongly would keep its expert layer and GPU weights alive.
+        resolve_loader = (
+            WeakMethod(weight_loader)
+            if isinstance(weight_loader, MethodType)
+            else lambda: weight_loader
+        )
+
         def mxfp4_weight_loader(
             param: torch.nn.Parameter,
             loaded_weight: torch.Tensor,
@@ -643,8 +653,11 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             expert_id: int,
             return_success: bool = False,
         ) -> bool | None:
+            loader = resolve_loader()
+            if loader is None:
+                raise ReferenceError("The MXFP4 scale loader's layer has been freed.")
             loaded_weight = Mxfp4MoEMethod._encode_mxfp4_weight_scale(loaded_weight)
-            return weight_loader(
+            return loader(
                 param,
                 loaded_weight,
                 weight_name,

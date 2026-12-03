@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import gc
 import types
+import weakref
 from dataclasses import dataclass, replace
 from typing import NotRequired, TypedDict
 
@@ -3485,6 +3487,33 @@ def test_inc_mxfp4_moe_uses_checkpoint_activation(
     with skip_checkpoint_backend_selection():
         layer = _make_packed_mxfp4_layer(packed_mxfp4_quant_config, "auto")
     assert layer.quant_method.activation_key == expected
+
+
+@pytest.mark.parametrize("packed_mxfp4_quant_config", ["inc"], indirect=True)
+def test_inc_mxfp4_experts_are_collected_with_reload_metadata(
+    packed_mxfp4_quant_config, default_vllm_config
+):
+    """A recorded scale loader must allow its expert layer to be collected."""
+    from vllm.model_executor.layers.quantization.online.requantization import (
+        skip_checkpoint_backend_selection,
+    )
+    from vllm.model_executor.model_loader.reload import record_metadata_for_reloading
+
+    with skip_checkpoint_backend_selection():
+        layer = _make_packed_mxfp4_layer(packed_mxfp4_quant_config, "auto")
+    record_metadata_for_reloading(layer)
+
+    scale = layer.w2_weight_scale
+    loaded_scale = torch.full_like(scale[0], 2.0, dtype=torch.float32)
+    assert scale.weight_loader(
+        scale, loaded_scale, "w2_weight_scale", "w2", 0, return_success=True
+    )
+    assert torch.equal(scale[0], torch.full_like(scale[0], 128))
+
+    layer_ref = weakref.ref(layer)
+    del scale, layer
+    gc.collect()
+    assert layer_ref() is None
 
 
 @pytest.mark.parametrize(
