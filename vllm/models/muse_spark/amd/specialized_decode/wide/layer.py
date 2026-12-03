@@ -249,13 +249,14 @@ def build(
     route_scale: float = 1.0,
     w13_ld: int = POOLED,
     w2_ld: int = INTER,
+    raw: bool = False,
 ):
     """The launcher of width `rows`: `launch(wtab, stab, peers, attn,
     qkv_in, qkv_out, epoch, layer, rank, sync, sync_next, folds, health,
     stream)`. `phases`: a subset of the module doc's phases to build (the
     others are left out: a measurement aid, not a working layer). The
     checkpoint's `route_scale` and the expert matrices' row strides (bytes)
-    are compiled in."""
+    are compiled in. `raw`: the `@flyc.jit` function itself."""
     lds = LdsPlan(rows)
     sh = lds.moe
     plans = Plans(rows)
@@ -555,10 +556,23 @@ def build(
             health,
         ).launch(grid=(BLOCKS,), block=(THREADS,), stream=stream)
 
-    return launch, lds
+    if raw:
+        return launch, lds
+    compiled = None
+
+    def run(*args, stream=_STREAM):
+        # A @flyc.jit call retraces the whole kernel before its cache lookup
+        # (~0.4 s); the first call compiles and launches, later ones reuse it.
+        nonlocal compiled
+        if compiled is None:
+            compiled = flyc.compile(launch, *args, stream)
+        else:
+            compiled(*args, stream)
+
+    return run, lds
 
 
 def compile_only(rows: int, phases=ALL_PHASES) -> None:
     """Trace and compile width `rows` without a device (`COMPILE_ONLY=1`)."""
-    launch, _ = build(rows, phases=phases)
+    launch, _ = build(rows, phases=phases, raw=True)
     flyc.compile(launch, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, _STREAM)
