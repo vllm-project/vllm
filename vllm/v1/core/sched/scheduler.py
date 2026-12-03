@@ -415,9 +415,14 @@ class Scheduler(SchedulerInterface):
             self.connector.bind_kv_cache_manager(self.kv_cache_manager)
 
         self.use_pp = self.parallel_config.pipeline_parallel_size > 1
-        # PP, not with DP, whose busy loop runs a dummy batch on idle steps.
+        # PP+async (not DP, whose busy loop runs a dummy batch on idle steps).
+        # Sync PP leaves skip_idle_steps off: only AsyncScheduler stamps
+        # next_decode_eligible_step, so sync PP relies on batch_queue staying
+        # pp_size deep to match PPHandler's ring_depth == pp_size.
         self.skip_idle_steps = (
-            self.use_pp and self.parallel_config.data_parallel_size == 1
+            self.use_pp
+            and self.parallel_config.data_parallel_size == 1
+            and self.scheduler_config.async_scheduling
         )
         # In-flight empty step that no request needs; blocks should_schedule().
         self._idle_step: SchedulerOutput | None = None

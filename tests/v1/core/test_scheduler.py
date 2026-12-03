@@ -10005,3 +10005,24 @@ def test_ec_eviction_published_when_no_tokens_are_scheduled():
     assert [call.args[0].events for call in publisher.publish.call_args_list] == [
         [ECRemoved(mm_hashes=["cached"], medium="GPU")]
     ]
+
+
+@pytest.mark.parametrize("pp_size", [2, 3, 4])
+def test_sync_pp_does_not_latch_idle_step_while_request_in_flight(pp_size):
+    """Sync PP must keep filling the batch queue to pp_size so PPHandler's
+    ring_depth == pp_size stays aligned on PP >= 3."""
+    scheduler = create_scheduler(
+        pipeline_parallel_size=pp_size,
+        async_scheduling=False,
+    )
+    assert not scheduler.skip_idle_steps
+    (req,) = create_requests(num_requests=1, num_tokens=8, max_tokens=2)
+    scheduler.add_request(req)
+    out0 = scheduler.schedule()
+    assert out0.num_scheduled_tokens == {req.request_id: 8}
+    # Subsequent empty steps while req awaits its sampled token must not
+    # latch _idle_step and stop step_with_batch_queue from advancing the ring.
+    for _ in range(pp_size - 1):
+        idle = scheduler.schedule()
+        assert not idle.num_scheduled_tokens
+        assert scheduler.should_schedule()
