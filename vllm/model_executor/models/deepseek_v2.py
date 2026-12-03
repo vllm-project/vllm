@@ -33,7 +33,6 @@ from torch import nn
 from transformers import DeepseekV2Config, DeepseekV3Config
 
 import vllm._custom_ops as ops
-import vllm.envs as envs
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import (
@@ -1011,16 +1010,11 @@ class DeepseekV2MLAAttention(nn.Module):
                 prefix=f"{prefix}.kv_a_proj_with_mqa",
             )
 
-        # The env var predates the config field and still wins if set explicitly.
-        qrep_requested = (
-            envs.VLLM_DCP_Q_REPLICATE
-            if envs.is_set("VLLM_DCP_Q_REPLICATE")
-            else bool(vllm_config.parallel_config.dcp_q_replicate)
-        )
+        parallel_config = vllm_config.parallel_config
         qrep_enabled = (
-            qrep_requested
-            and vllm_config.parallel_config.decode_context_parallel_size > 1
-            and vllm_config.parallel_config.prefill_context_parallel_size <= 1
+            parallel_config.for_group(ParallelGroup.Q_PROJ).tensor_parallel_size
+            < parallel_config.tensor_parallel_size
+            and parallel_config.prefill_context_parallel_size <= 1
         )
         q_proj_cls = (
             DCPGroupColumnParallelLinear if qrep_enabled else ColumnParallelLinear

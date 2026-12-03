@@ -591,7 +591,6 @@ def _layer_worker(rank, world, init_file, cache_dtype, kernel, comm_backend):
     config.parallel_config.dcp_comm_backend = comm_backend
     config.cache_config.cache_dtype = cache_dtype
     config.attention_config.backend = AttentionBackendEnum.FLASHINFER_MLA_SPARSE
-    config.attention_config.sparse_mla_shard_q = True
     config.kernel_config.flashinfer_sparse_mla_kernel = kernel
     config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
     # The profile run sizes the workspace once, for every step below.
