@@ -499,29 +499,53 @@ impl TryFrom<WireEngineCoreOutputs> for EngineCoreOutputs {
 
 /// Move the outputs' sample logprobs into one batch, as the Python scheduler
 /// sends them: every output's rows in output order, with each output's first
-/// row in `cu_num_generated_tokens`. All rows must have the same width.
+/// row in `cu_num_generated_tokens`. All rows must have the same dtypes and
+/// width. An engine's wire arrays are concatenated as bytes, without decoding.
 fn pack_logprobs(outputs: &mut [EngineCoreOutput]) -> Result<Option<WireLogprobs>> {
     if outputs.iter().all(|output| output.new_logprobs.is_none()) {
         return Ok(None);
     }
+    let encode_error = |message: String| Error::Encode {
+        target_type: "EngineCoreOutputs",
+        message: format!("packed_logprobs: {message}"),
+    };
     let mut starts = Vec::with_capacity(outputs.len());
-    let mut positions = Vec::new();
+    let mut num_rows = 0;
+    let (mut token_ids, mut logprobs, mut token_ranks) = (Vec::new(), Vec::new(), Vec::new());
     for output in outputs {
-        starts.push(positions.len());
-        let logprobs = match output.new_logprobs.take() {
+        starts.push(num_rows);
+        let wire = match output.new_logprobs.take() {
             None => continue,
-            Some(MaybeWireLogprobs::Direct(logprobs)) => logprobs,
-            Some(MaybeWireLogprobs::Wire(wire)) => wire.resolve(&[], "new_logprobs")?,
+            Some(MaybeWireLogprobs::Wire(wire)) => *wire,
+            Some(MaybeWireLogprobs::Direct(direct)) => {
+                WireLogprobs::from_direct(&direct).map_err(encode_error)?
+            }
         };
-        positions.extend(logprobs.positions);
+        let rows = wire.token_ranks.shape.first().copied().unwrap_or(0);
+        if rows == 0 {
+            // No rows decodes as no logprobs; its arrays may lack the width.
+            continue;
+        }
+        num_rows += rows;
+        token_ids.push(wire.logprob_token_ids);
+        logprobs.push(wire.logprobs);
+        token_ranks.push(wire.token_ranks);
     }
-    let mut packed =
-        WireLogprobs::from_direct(&Logprobs { positions }).map_err(|message| Error::Encode {
-            target_type: "EngineCoreOutputs",
-            message: format!("packed_logprobs: {message}"),
-        })?;
-    packed.cu_num_generated_tokens = Some(starts);
-    Ok(Some(packed))
+    let concat = |arrays: Vec<WireNdArray>| {
+        WireNdArray::concat_rows(arrays).map_err(|error| encode_error(error.to_string()))
+    };
+    let (Some(logprob_token_ids), Some(logprobs), Some(token_ranks)) =
+        (concat(token_ids)?, concat(logprobs)?, concat(token_ranks)?)
+    else {
+        return Ok(None);
+    };
+    Ok(Some(WireLogprobs {
+        logprob_token_ids,
+        logprobs,
+        token_ranks,
+        cu_num_generated_tokens: Some(starts),
+        cu_num_generated_tokens_tensor: None,
+    }))
 }
 
 impl TryFrom<EngineCoreOutputs> for WireEngineCoreOutputs {
@@ -979,6 +1003,61 @@ mod tests {
         }
         // Every output's rows go in one batch, so they must have the same width.
         assert!(batch([3, 2]).into_frames(usize::MAX).is_err());
+
+        // An engine hands over row slices of its step's arrays, in their own
+        // dtypes (int32 here, as NumPy has them): they are packed as bytes, and
+        // decode to the same logprobs.
+        let step = logprobs(&[10, 20, 30], 3);
+        let entries = || step.positions.iter().flat_map(|position| &position.entries);
+        let step_token_ids = WireNdArray::from_i32(
+            vec![3, 3],
+            entries().map(|entry| entry.token_id as i32).collect(),
+        )
+        .unwrap();
+        let step_logprobs =
+            WireNdArray::from_f32(vec![3, 3], entries().map(|entry| entry.logprob).collect())
+                .unwrap();
+        let step_ranks = WireNdArray::from_i32(
+            vec![3],
+            step.positions.iter().map(|position| position.entries[0].rank as i32).collect(),
+        )
+        .unwrap();
+        let rows = |array: &WireNdArray, start: usize, end: usize| {
+            let data = array.data.as_raw_view().unwrap();
+            let row_bytes = data.len() / array.shape[0];
+            let mut shape = array.shape.clone();
+            shape[0] = end - start;
+            WireNdArray::from_raw_bytes(
+                array.dtype,
+                shape,
+                data.slice(start * row_bytes..end * row_bytes),
+            )
+        };
+        let engine_batch = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+            outputs: [("a", Some((0, 2))), ("b", None), ("c", Some((2, 3)))]
+                .map(|(request_id, step_rows)| EngineCoreOutput {
+                    request_id: request_id.into(),
+                    new_token_ids: vec![1],
+                    new_logprobs: step_rows.map(|(start, end)| {
+                        MaybeWireLogprobs::Wire(Box::new(WireLogprobs {
+                            logprob_token_ids: rows(&step_token_ids, start, end),
+                            logprobs: rows(&step_logprobs, start, end),
+                            token_ranks: rows(&step_ranks, start, end),
+                            cu_num_generated_tokens: None,
+                            cu_num_generated_tokens_tensor: None,
+                        }))
+                    }),
+                    ..Default::default()
+                })
+                .into(),
+            ..Default::default()
+        });
+        let frames = engine_batch.into_frames(usize::MAX).unwrap();
+        let wire: WireEngineCoreOutputs = decode_msgpack(&frames[0]).unwrap();
+        let packed = wire.packed_logprobs.unwrap();
+        assert_eq!(packed.logprob_token_ids.dtype, step_token_ids.dtype);
+        assert_eq!(packed.token_ranks.dtype, step_ranks.dtype);
+        assert_eq!(EngineCoreOutputs::from_frames(&frames).unwrap(), sent);
     }
 
     #[test]
