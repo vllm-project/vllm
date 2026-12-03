@@ -17,6 +17,7 @@ import pytest
 import torch
 from transformers import CLIPVisionConfig
 
+from vllm.model_executor.custom_op import op_registry
 from vllm.model_executor.model_loader.weight_utils import (
     default_weight_loader,
     finalize_model_weights,
@@ -335,30 +336,42 @@ class TestAbsPosEmbedCache:
         weight = torch.randn(1, 17, 16, dtype=torch.float32)
 
         with torch.inference_mode():
-            _ = cache.get_or_compute(weight, 3, interpolate_cls_abs_pos)
+            _ = cache(weight, 3)
         assert cache._offset > 0
         assert len(cache._entries) == 1
 
         # Casting weight dtype leaves the uint8 buffer untouched; refresh must
         # drop stale dtype entries and reclaim the buffer offset.
         weight_bf16 = weight.to(torch.bfloat16)
-        cache.refresh(weight_bf16, interpolate_cls_abs_pos)
+        cache.refresh(weight_bf16)
         assert len(cache._entries) == 0
         assert cache._offset == 0
 
         # Shape mismatch on the sole entry should also reclaim the offset before
         # allocating the replacement slot.
         with torch.inference_mode():
-            first = cache.get_or_compute(weight_bf16, 3, interpolate_cls_abs_pos)
+            first = cache(weight_bf16, 3)
         first_offset = cache._offset
         wider_weight = torch.randn(1, 17, 32, dtype=torch.bfloat16)
         with torch.inference_mode():
-            second = cache.get_or_compute(wider_weight, 3, interpolate_cls_abs_pos)
+            second = cache(wider_weight, 3)
         assert second.shape == (1, 10, 32)
         assert second.data_ptr() == first.data_ptr()
         assert cache._offset == second.nbytes
         assert cache._offset > first_offset
 
-    def test_cache_negative_max_bytes_raises(self):
-        with pytest.raises(ValueError, match="non-negative"):
-            InterpolatedPosEmbedCache(max_bytes=-1)
+    def test_custom_op_registration_and_dispatch(self):
+        assert op_registry["interpolated_pos_embed_cache"] is InterpolatedPosEmbedCache
+        cache = InterpolatedPosEmbedCache(max_bytes=4096, enforce_enable=True)
+        if current_platform.is_cuda():
+            assert cache._forward_method == cache.forward_cuda
+        elif current_platform.is_rocm():
+            assert cache._forward_method == cache.forward_hip
+        else:
+            assert cache._forward_method == cache.forward_native
+
+        weight = torch.randn(1, 17, 16, dtype=torch.float32)
+        with torch.inference_mode():
+            out_native = cache.forward_native(weight, 3)
+            out_cuda = cache.forward_cuda(weight, 3)
+        assert torch.equal(out_native, out_cuda)

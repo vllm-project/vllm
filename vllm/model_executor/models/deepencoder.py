@@ -427,7 +427,7 @@ class ImageEncoderViT(nn.Module):
                     1, img_size // patch_size, img_size // patch_size, embed_dim
                 )
             )
-            self._abs_pos_cache = InterpolatedPosEmbedCache()
+            self._abs_pos_cache = InterpolatedPosEmbedCache(enforce_enable=True)
 
         self.blocks = nn.ModuleList()
         for i in range(depth):
@@ -478,14 +478,12 @@ class ImageEncoderViT(nn.Module):
         if abs_pos.size(1) == tgt_size:
             return abs_pos
         if abs_pos is self.pos_embed and self._abs_pos_cache is not None:
-            return self._abs_pos_cache.get_or_compute(
-                abs_pos, tgt_size, self._interpolate_abs_pos
-            )
+            return self._abs_pos_cache(abs_pos, tgt_size)
         return self._interpolate_abs_pos(abs_pos, tgt_size)
 
     def process_weights_after_loading(self) -> None:
         if self.pos_embed is not None and self._abs_pos_cache is not None:
-            self._abs_pos_cache.refresh(self.pos_embed, self._interpolate_abs_pos)
+            self._abs_pos_cache.refresh(self.pos_embed)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x = self.patch_embed(x)
@@ -883,7 +881,7 @@ def _build_sam(
 class DeepCLIPVisionEmbeddings(CLIPVisionEmbeddings):
     def __init__(self, config: CLIPVisionConfig) -> None:
         super().__init__(config)
-        self._abs_pos_cache = InterpolatedPosEmbedCache()
+        self._abs_pos_cache = InterpolatedPosEmbedCache(enforce_enable=True)
 
     def get_abs_pos(self, abs_pos: torch.Tensor, tgt_size: int) -> torch.Tensor:
         # abs_pos: L, C
@@ -901,14 +899,10 @@ class DeepCLIPVisionEmbeddings(CLIPVisionEmbeddings):
         tgt_grid = int(math.sqrt(tgt_size))
         if src_size == tgt_grid:
             return self.position_embedding(self.position_ids)
-        return self._abs_pos_cache.get_or_compute(
-            weight, tgt_grid, interpolate_cls_abs_pos
-        )
+        return self._abs_pos_cache(weight, tgt_grid)
 
     def process_weights_after_loading(self) -> None:
-        self._abs_pos_cache.refresh(
-            self.position_embedding.weight, interpolate_cls_abs_pos
-        )
+        self._abs_pos_cache.refresh(self.position_embedding.weight)
 
     def forward(
         self, pixel_values: torch.Tensor, patch_embeds: torch.Tensor | None = None

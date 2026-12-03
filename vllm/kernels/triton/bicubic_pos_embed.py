@@ -53,17 +53,7 @@ def _bicubic_aa_1d(
     return acc * tl.where(w_sum != 0.0, 1.0 / w_sum, 0.0)
 
 
-@triton.jit(
-    do_not_specialize=[
-        "src_size",
-        "tgt_size",
-        "dim",
-        "in_stride_row",
-        "scale",
-        "invscale",
-        "support",
-    ]
-)
+@triton.jit
 def _bicubic_aa_horiz_kernel(
     in_ptr,
     tmp_ptr,
@@ -102,16 +92,7 @@ def _bicubic_aa_horiz_kernel(
     tl.store(tmp_ptr + pid_pix.to(tl.int64) * dim + c_offs, val, mask=c_mask)
 
 
-@triton.jit(
-    do_not_specialize=[
-        "src_size",
-        "tgt_size",
-        "dim",
-        "scale",
-        "invscale",
-        "support",
-    ]
-)
+@triton.jit
 def _bicubic_aa_vert_kernel(
     cls_ptr,
     tmp_ptr,
@@ -256,16 +237,6 @@ direct_register_custom_op(
     op_func=_bicubic_aa_2d_impl,
     fake_impl=_bicubic_aa_2d_fake,
 )
-_interpolate_bicubic_aa_2d_op = eager_bypass_custom_op(
+interpolate_bicubic_aa_2d = eager_bypass_custom_op(
     "interpolate_bicubic_aa_2d", _bicubic_aa_2d_impl
 )
-
-
-def interpolate_bicubic_aa_2d(
-    src_2d: torch.Tensor,
-    src_size: int,
-    tgt_grid: int,
-    has_cls: bool,
-) -> torch.Tensor:
-    """Fused 2-D bicubic-AA interpolation for square grids (with optional CLS)."""
-    return _interpolate_bicubic_aa_2d_op(src_2d, src_size, tgt_grid, has_cls)

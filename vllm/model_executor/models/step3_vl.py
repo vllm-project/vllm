@@ -247,7 +247,7 @@ class Step3VisionEmbeddings(nn.Module):
             torch.arange(self.num_patches + 1).expand((1, -1)),
             persistent=False,
         )
-        self._abs_pos_cache = InterpolatedPosEmbedCache()
+        self._abs_pos_cache = InterpolatedPosEmbedCache(enforce_enable=True)
 
     def _get_pos_embed(self, tgt_size: int) -> torch.Tensor:
         weight = self.position_embedding.weight
@@ -255,14 +255,10 @@ class Step3VisionEmbeddings(nn.Module):
         tgt_grid = int(math.sqrt(tgt_size))
         if src_size == tgt_grid:
             return self.position_embedding(self.position_ids)
-        return self._abs_pos_cache.get_or_compute(
-            weight, tgt_grid, interpolate_cls_abs_pos
-        )
+        return self._abs_pos_cache(weight, tgt_grid)
 
     def process_weights_after_loading(self) -> None:
-        self._abs_pos_cache.refresh(
-            self.position_embedding.weight, interpolate_cls_abs_pos
-        )
+        self._abs_pos_cache.refresh(self.position_embedding.weight)
 
     def forward(self, pixel_values: torch.Tensor) -> torch.Tensor:
         batch_size = pixel_values.shape[0]
