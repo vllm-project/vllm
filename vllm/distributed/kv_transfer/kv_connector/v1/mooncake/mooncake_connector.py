@@ -645,7 +645,7 @@ def _get_tensor_dense_flag(tensor: torch.Tensor) -> bool | None:
     return None
 
 
-class MambaStateLayout(msgspec.Struct, frozen=True):
+class MambaStateLayout(msgspec.Struct):
     shapes: tuple[tuple[int, ...], ...]
     dtypes: tuple[str, ...]
     alignment: int
