@@ -601,14 +601,7 @@ class SamplingParams(
             self.stop_token_ids = []
         else:
             self.stop_token_ids = list(dict.fromkeys(self.stop_token_ids))
-        max_stop_token_ids = envs.VLLM_MAX_STOP_TOKEN_IDS
-        if len(self.stop_token_ids) > max_stop_token_ids:
-            raise VLLMValidationError(
-                f"Too many stop_token_ids: {len(self.stop_token_ids)}. "
-                f"The max number is {max_stop_token_ids}.",
-                parameter="stop_token_ids",
-                value=self.stop_token_ids,
-            )
+        self._check_max_stop_token_ids(self.stop_token_ids)
 
         if self.bad_words is None:
             self.bad_words = []
@@ -807,6 +800,17 @@ class SamplingParams(
                 f"n must be 1 when using greedy sampling, got {self.n}."
             )
 
+    @staticmethod
+    def _check_max_stop_token_ids(stop_token_ids: list[int]) -> None:
+        max_stop_token_ids = envs.VLLM_MAX_STOP_TOKEN_IDS
+        if len(stop_token_ids) > max_stop_token_ids:
+            raise VLLMValidationError(
+                f"Too many stop_token_ids: {len(stop_token_ids)}. "
+                f"The max number is {max_stop_token_ids}.",
+                parameter="stop_token_ids",
+                value=stop_token_ids,
+            )
+
     def update_from_generation_config(
         self,
         generation_config: dict[str, Any],
@@ -836,6 +840,8 @@ class SamplingParams(
                     assert self.stop_token_ids is not None
                     eos_ids.update(self.stop_token_ids)
                     self.stop_token_ids = list(eos_ids)
+                    # The engine re-checks the limit when it decodes the request.
+                    self._check_max_stop_token_ids(self.stop_token_ids)
 
     def update_from_tokenizer(self, tokenizer: TokenizerLike) -> None:
         if not self.bad_words:

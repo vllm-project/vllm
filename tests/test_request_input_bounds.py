@@ -319,6 +319,15 @@ def test_duplicate_stop_token_ids_are_deduplicated_in_order():
     assert params.all_stop_token_ids == {7, 9, 42}
 
 
+def test_stop_token_id_limit_counts_generation_config_eos_ids():
+    """The engine re-checks the limit when decoding, so the frontend must
+    reject a list that only exceeds it after the EOS IDs are merged."""
+    params = SamplingParams(stop_token_ids=list(range(10, 138)))
+
+    with pytest.raises(VLLMValidationError, match="Too many stop_token_ids: 130"):
+        params.update_from_generation_config({"eos_token_id": [1, 2, 3]}, 1)
+
+
 # --- Bad words: dedup, and the tokenization pass is bounded ----------------
 
 

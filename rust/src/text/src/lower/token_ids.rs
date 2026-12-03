@@ -8,6 +8,8 @@ use vllm_engine_core_client::protocol::sampling::EngineCoreSamplingParams;
 
 use crate::SamplingLimits;
 
+const MAX_STOP_TOKEN_IDS_ENV: &str = "VLLM_MAX_STOP_TOKEN_IDS";
+const DEFAULT_MAX_STOP_TOKEN_IDS: usize = 128;
 const MAX_NUM_BAD_WORDS_ENV: &str = "VLLM_MAX_NUM_BAD_WORDS";
 const DEFAULT_MAX_NUM_BAD_WORDS: usize = 128;
 const MAX_BAD_WORDS_TOTAL_TOKENS_ENV: &str = "VLLM_MAX_BAD_WORDS_TOTAL_TOKENS";
@@ -23,6 +25,8 @@ pub enum TokenIdsError {
     EmptyBadWord,
     #[error("bad_words entries must tokenize to at least one token.")]
     EmptyBadWordTokenization,
+    #[error("Too many stop_token_ids: {count}. The max number is {max}.")]
+    TooManyStopTokenIds { count: usize, max: usize },
     #[error("Too many bad words: {count}. The max number is {max}.")]
     TooManyBadWords {
         parameter: Option<&'static str>,
@@ -53,6 +57,7 @@ impl TokenIdsError {
     pub fn param(&self) -> Option<&'static str> {
         match self {
             Self::EmptyAllowedTokenIds => Some("allowed_token_ids"),
+            Self::TooManyStopTokenIds { .. } => Some("stop_token_ids"),
             Self::EmptyBadWordSequence => Some("bad_words_token_ids"),
             Self::EmptyBadWord
             | Self::EmptyBadWordTokenization
@@ -157,6 +162,14 @@ pub(crate) fn validate_vocab_range(
     limits: &SamplingLimits,
     raw_bad_words_count: usize,
 ) -> Result<(), TokenIdsError> {
+    // The engine enforces this limit while decoding the request, which it does
+    // not survive, so check the list it receives, generation-config EOS IDs
+    // included.
+    let count = params.stop_token_ids.len();
+    let max = env_limit(MAX_STOP_TOKEN_IDS_ENV, DEFAULT_MAX_STOP_TOKEN_IDS);
+    if count > max {
+        return Err(TokenIdsError::TooManyStopTokenIds { count, max });
+    }
     validate_param(
         "stop_token_ids",
         params.stop_token_ids.iter().copied(),
