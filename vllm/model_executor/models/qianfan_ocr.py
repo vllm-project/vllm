@@ -91,8 +91,6 @@ class QianfanOCRForConditionalGeneration(InternVLChatModel):
     name that appears in the model's config.json.
     """
 
-    supports_mm_device_do_normalize = False
-
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         _add_intern_vit_fields(vllm_config.model_config.hf_config)
         super().__init__(vllm_config=vllm_config, prefix=prefix)

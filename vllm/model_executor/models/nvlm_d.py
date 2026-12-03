@@ -161,8 +161,6 @@ class NVLMMultiModalProcessor(BaseInternVLMultiModalProcessor[NVLMProcessingInfo
     dummy_inputs=NVLMDummyInputsBuilder,
 )
 class NVLM_D_Model(InternVLChatModel):
-    supports_mm_device_do_normalize = False
-
     def _init_mlp1(self, config: PreTrainedConfig) -> nn.Module:
         vit_hidden_size = config.vision_config.hidden_size
         llm_intermediate_size = config.text_config.intermediate_size
