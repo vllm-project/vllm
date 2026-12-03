@@ -75,11 +75,49 @@ degeneration loops. Real documents differ. Treat this as a caution and a test it
 not a verdict — po-2025's corpus (long-context items at 4K/12K/24K) is the right
 arbiter.
 
+## Quality bench: thinking is what makes it correct
+
+po-2025's portable corpus (`quality_bench_po2025.py`): 120 mechanical-oracle items,
+8 categories × 15. Same corpus (`ed3016c3775f…`) and same seed (`20261104`) for both
+arms, one pass each, `temperature=0`.
+
+| | Thinking **off** | Thinking **on** |
+|---|---|---|
+| Score | **82/120** | **120/120** |
+| arith | 0/15 | 15/15 |
+| count | 4/15 | 15/15 |
+| sort | 7/15 | 15/15 |
+| constraint | 12/15 | 15/15 |
+| transform | 14/15 | 15/15 |
+| extract, json, grounded | 15/15 each | 15/15 each |
+| `finish_reason` | 120 `stop` | 120 `stop` |
+| Median latency | **0.17 s** | 0.91 s (p95 6.80 s) |
+| Median completion tokens | 10 | 119 (max 3 907) |
+| Total wall time | 32.5 s | 228.7 s |
+
+**38 items won with thinking, 0 lost.** The off-arm failures are instruction
+failures, verified item by item: the prompt says « Réponds uniquement par le
+nombre » and the model writes `91 * 5 = 455 / 455 + 21 = 476`; `first_int()` reads
+**91**. It is not an oracle defect. With thinking the same item answers `476`; the
+sort that returned `60,63,66,36,26` returns `26,36,60,63,66`.
+
+**This is one pass per arm.** It is a profile, not a verdict: po-2025 measured a
+15/15 → 10/15 swing between two seeds on a tool suite, so re-run before relying on
+the perfect score. The size of the gap (+38, no losses) is what carries the
+conclusion, not the 120.
+
+For reference only: this seat's earlier Qwen2.5-7B baseline scored 81/120 on the same
+corpus. Mellum without thinking sits at that level; with thinking it is far above.
+
 ## Practical guidance for consumers
 
-- Use **thinking off** for long prompts and for anything latency-sensitive.
+- **Thinking on by default.** It is the difference between 82/120 and 120/120, and
+  it costs ~5× median latency (0.17 s → 0.91 s), which is small in absolute terms.
+- **Thinking off only where measured to be required**: prompts of ~100K tokens, where
+  thinking consumed all of `max_tokens=2048` and returned no content.
+- Budget at least 4 096 completion tokens with thinking: one item used 3 907.
 - Do not promise reliable needle retrieval beyond ~60K, whatever the engine accepts.
-- Trust tool calling: it was clean on both attempts, including the continuation.
+- Trust tool calling: clean on both attempts, including the continuation.
 
 ## Rollback to Inkling
 

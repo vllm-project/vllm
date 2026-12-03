@@ -32,13 +32,21 @@
     Measured KV at gpu-util 0.80: 276,171 tokens, i.e. 2.11 concurrent full-context
     requests at 131,072 (boot 4 min 37 s on 2026-12-03).
 
-    WHAT THE CONTEXT IS WORTH. The engine serves 131,072, but retrieval quality is
-    erratic: on a synthetic repetitive haystack, exact at 62K, a recitation loop at
-    15K and 30K, wrong line returned at 101K on two phrasings. Thinking must be off
-    for long prompts: at 101,711 tokens it spent all of max_tokens=2048 on reasoning
-    and returned no content. Consumers pass
-    chat_template_kwargs {"enable_thinking": false}. Full table and caveat:
-    myia_vllm/docs/seats/po2026-local-model.md.
+    THINKING IS NOT OPTIONAL FOR QUALITY. On po-2025's 120-item mechanical corpus,
+    same corpus and seed: thinking off scores 82/120, thinking on scores 120/120
+    (38 items won, 0 lost; the off-arm failures are instruction failures such as
+    writing the working instead of "only the number"). Cost: median latency
+    0.17 s -> 0.91 s. Keep thinking on by default and budget >= 4096 completion
+    tokens (one item used 3,907). The exception is long prompts: at 101,711 tokens
+    thinking consumed all of max_tokens=2048 and returned no content, so consumers
+    pass chat_template_kwargs {"enable_thinking": false} there. Full tables and the
+    one-pass caveat: myia_vllm/docs/seats/po2026-local-model.md.
+
+    HEALTHCHECK: probes /health every 30 s. It has NOT been verified whether v0.23's
+    /health performs a generation, so treat it as API-server liveness only; the
+    seat's vigilance cycle runs a real generation and remains authoritative. No
+    healthcheck can be attached to a running container with `docker update` (the
+    flag does not exist on Docker 29.9.3): it takes effect at the next recreate.
 
     SECURITY: bound to 127.0.0.1 only and unauthenticated. Nothing outside this
     host can reach it, and that is deliberate. Publishing the port (for the
@@ -126,6 +134,8 @@ $vllmArgs = @(
 
 $runOut = docker run -d --name $ContainerName `
     --restart unless-stopped `
+    --health-cmd 'curl -f -s http://127.0.0.1:8000/health || exit 1' `
+    --health-interval 30s --health-timeout 10s --health-retries 3 --health-start-period 420s `
     --gpus all `
     -p "127.0.0.1:${Port}:8000" `
     -v "${ModelDir}:/model:ro" `
