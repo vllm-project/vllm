@@ -4,10 +4,14 @@
 
 import pytest
 
+from vllm.platforms import current_platform
+
+if not current_platform.is_cuda():
+    pytest.skip("FlashInfer backend requires a CUDA platform.", allow_module_level=True)
+
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.config.attention import AttentionConfig
 from vllm.engine.arg_utils import EngineArgs
-from vllm.platforms import current_platform
 from vllm.v1.attention.backends.flashinfer import FlashInferImpl
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
