@@ -34,9 +34,10 @@ steps:
     - vllm/utils/
     - vllm/v1/
     - tests/compile
+  working_dir: "/vllm-workspace/"
   commands:
   # Unit tests directly under compile/; subdirectories run in their own steps.
-  - pytest -s -v compile/ --ignore-glob='compile/*/*'
+  - pytest -s -v tests/compile/ --ignore-glob='tests/compile/*/*'
   mirror:
     amd:
       automatic_shard: true
@@ -56,8 +57,9 @@ steps:
   automatic_shard: true
   timeout_in_minutes: 30
   source_file_dependencies: *pytorch-compilation-deps
+  working_dir: "/vllm-workspace/"
   commands:
-  - pytest -s -v compile/dynamic_shapes/
+  - pytest -s -v tests/compile/dynamic_shapes/
   mirror:
     amd:
       automatic_shard: true
@@ -103,8 +105,9 @@ steps:
     - vllm/utils/
     - vllm/v1/
     - tests/compile/h100/
+  working_dir: "/vllm-workspace/"
   commands:
-  - "find compile/h100/ -name 'test_*.py' -print0 | xargs -0 -n1 -I{} pytest -s -v '{}'"
+  - "find tests/compile/h100/ -name 'test_*.py' -print0 | xargs -0 -n1 -I{} pytest -s -v '{}'"
   mirror:
     amd:
       automatic_shard: true
@@ -112,14 +115,14 @@ steps:
       dind: false
       device: mi355_dpx
       timeout_in_minutes: 45
-      working_dir: "/vllm-workspace/tests"
+      working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
       source_file_dependencies:
       - tests/utils.py
       - csrc/
       commands:
-      - pytest -v -s compile/h100/test_startup.py
+      - pytest -v -s tests/compile/h100/test_startup.py
 
 - label: ":nvidia: (L4) PyTorch Compilation Passes"
   key: pytorch-compilation-passes-unit-tests
@@ -154,11 +157,12 @@ steps:
     - vllm/utils/
     - vllm/v1/
     - tests/compile/passes
+  working_dir: "/vllm-workspace/"
   commands:
   - >-
     pytest -s -v
-    compile/passes
-    --ignore compile/passes/distributed
+    tests/compile/passes
+    --ignore tests/compile/passes/distributed
   mirror:
     amd:
       label: ':amd: (MI300) PyTorch Compilation Passes'
@@ -166,7 +170,7 @@ steps:
       automatic_shard: true
       device: mi300_1
       timeout_in_minutes: 80
-      working_dir: /vllm-workspace/tests
+      working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
       source_file_dependencies:
@@ -176,8 +180,8 @@ steps:
       commands:
       - >-
         pytest -s -v
-        compile/passes
-        --ignore compile/passes/distributed
+        tests/compile/passes
+        --ignore tests/compile/passes/distributed
 
 - label: ":nvidia: (H200 MIG 35GB) PyTorch Fullgraph"
   device: h200_35gb
@@ -212,9 +216,10 @@ steps:
   - vllm/v1/
   - tests/compile
   - csrc/
+  working_dir: "/vllm-workspace/"
   commands:
   # The heavy cudagraph test is covered in other steps.
-  - pytest -v -s compile/fullgraph --ignore=compile/fullgraph/test_full_cudagraph.py
+  - pytest -v -s tests/compile/fullgraph --ignore=tests/compile/fullgraph/test_full_cudagraph.py
   mirror:
     amd:
       automatic_shard: true
@@ -265,8 +270,9 @@ steps:
   - vllm/utils/
   - vllm/v1/
   - tests/compile
+  working_dir: "/vllm-workspace/"
   commands:
-  - pytest -s -v compile/fullgraph/test_full_cudagraph.py
+  - pytest -s -v tests/compile/fullgraph/test_full_cudagraph.py
   mirror:
     amd:
       automatic_shard: true
@@ -274,7 +280,7 @@ steps:
       dind: false
       device: mi250_1
       timeout_in_minutes: 65
-      working_dir: /vllm-workspace/tests
+      working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
       source_file_dependencies:
@@ -286,7 +292,7 @@ steps:
       - tests/compile
       - vllm/platforms/rocm.py
       commands:
-      - pytest -s -v compile/fullgraph/test_full_cudagraph.py
+      - pytest -s -v tests/compile/fullgraph/test_full_cudagraph.py
 
 - label: ":nvidia: (H200 MIG 18GB) PyTorch Nightly Dependency Override Check"
   key: pytorch-nightly-dependency-override-check
@@ -298,8 +304,9 @@ steps:
   soft_fail: true
   source_file_dependencies:
   - requirements/test/nightly-torch.txt
+  working_dir: "/vllm-workspace/"
   commands:
-  - bash standalone_tests/pytorch_nightly_dependency.sh
+  - bash tests/standalone_tests/pytorch_nightly_dependency.sh
   mirror:
     amd:
       automatic_shard: true

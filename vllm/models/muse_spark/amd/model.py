@@ -82,7 +82,8 @@ from .decode_moe import MuseSparkDecodeMoE
 from .mono import MuseSparkMono, maybe_attach_mono
 from .muse_moe_runner import (
     MuseMoERunner,
-    MuseSparkQuarkOCPMXFusedMoE,
+    MuseSparkAiterMxfp4Experts,
+    MuseSparkAiterRouteExperts,
     MuseSparkRoutedExperts,
     token_sharded_moe_output,
 )
@@ -266,8 +267,20 @@ class MuseSparkMoE(nn.Module):
         self.ep_size = get_ep_group().device_group.size()
         self.n_routed_experts = config.num_local_experts
         self.n_logical_experts = config.num_local_experts
-        self.n_redundant_experts = 0
-        self.n_physical_experts = self.n_logical_experts
+        parallel_config = vllm_config.parallel_config
+        eplb_config = parallel_config.eplb_config
+        self.enable_eplb = parallel_config.enable_eplb
+        if self.enable_eplb and (
+            eplb_config.use_async or eplb_config.communicator == "nixl"
+        ):
+            logger.warning_once(
+                "Async EPLB or the NIXL communicator leaves Muse Spark rearrangements "
+                "overlapping on MI300X, and serving is much slower than with EPLB "
+                "off. On ROCm set --eplb-config to "
+                '{"communicator":"pynccl","use_async":false}.'
+            )
+        self.n_redundant_experts = eplb_config.num_redundant_experts
+        self.n_physical_experts = self.n_logical_experts + self.n_redundant_experts
         self.n_local_physical_experts = self.n_physical_experts // self.ep_size
         self.n_shared_experts = config.num_shared_experts
 
@@ -346,6 +359,8 @@ class MuseSparkMoE(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.experts",
             is_sequence_parallel=self.is_sequence_parallel,
+            enable_eplb=self.enable_eplb,
+            num_redundant_experts=self.n_redundant_experts,
             router_logits_dtype=self.router_dtype,
             scoring_func="sigmoid",
             e_score_correction_bias=self.expert_bias,
@@ -402,14 +417,16 @@ class MuseSparkMoE(nn.Module):
 
     @functools.cached_property
     def _experts_take_expanded_input(self) -> bool:
-        """Whether the experts consume one input row per route (AITER MXFP4)."""
+        """Whether the experts consume one input row per route (AITER)."""
         norm = self.pre_expert_norm
+        experts_cls = getattr(
+            self.experts.routed_experts.quant_method, "experts_cls", None
+        )
         return (
             norm is not None
             and norm.variance_size_override is None
-            and isinstance(
-                self.experts.routed_experts.quant_method, MuseSparkQuarkOCPMXFusedMoE
-            )
+            and isinstance(experts_cls, type)
+            and issubclass(experts_cls, MuseSparkAiterRouteExperts)
         )
 
     def _pool(
@@ -417,7 +434,14 @@ class MuseSparkMoE(nn.Module):
     ) -> torch.Tensor:
         if self.pooler is not None:
             hidden_states, _ = self.pooler(hidden_states)
-        if isinstance(shard, UlyssesShard) and self._experts_take_expanded_input:
+        if (
+            isinstance(shard, UlyssesShard)
+            and self._experts_take_expanded_input
+            and issubclass(
+                self.experts.routed_experts.quant_method.experts_cls,
+                MuseSparkAiterMxfp4Experts,
+            )
+        ):
             return self._gather_mxfp4(hidden_states, shard)
         if shard is not None:
             hidden_states = shard.gather(hidden_states)
