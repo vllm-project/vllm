@@ -43,6 +43,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.worker.gpu import attn_utils
 from vllm.v1.worker.gpu.attn_utils import (
     FastPrefillHelper,
+    LastLayerSkipHelper,
     get_attn_cg_support,
     get_query_lens_mismatch_unsupported_backend,
 )
@@ -458,6 +459,115 @@ def test_fast_prefill_skips_lora_batches():
                 torch.tensor([3, 7, 7, 7], dtype=torch.int32),
             )
             assert metadata.max_logits_per_req == 1
+
+
+def _last_layer_skip_helper(dispatched: BatchExecutionDescriptor):
+    manager = MagicMock(device="cpu")
+    manager.dispatch.return_value = dispatched
+    return LastLayerSkipHelper(manager, max_num_tokens=16), manager
+
+
+def _prepare_last_layer_skip(helper, batch_desc, rows_read=True, has_prefill=True):
+    cu_num_logits_np = np.array([0, 1, 3], dtype=np.int32)
+    return helper.prepare(
+        torch.tensor([5, 10, 11], dtype=torch.int32),
+        num_reqs=2,
+        cu_num_logits=torch.from_numpy(cu_num_logits_np),
+        cu_num_logits_np=cu_num_logits_np,
+        has_prefill=has_prefill,
+        batch_desc=batch_desc,
+        rows_read=rows_read,
+    )
+
+
+def test_last_layer_skip_pads_read_rows_to_a_piecewise_size():
+    helper, _ = _last_layer_skip_helper(
+        BatchExecutionDescriptor(
+            cg_mode=CUDAGraphMode.PIECEWISE, num_tokens=4, num_reqs=None
+        )
+    )
+    step = BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.PIECEWISE, num_tokens=16, num_reqs=None
+    )
+    metadata = _prepare_last_layer_skip(helper, step)
+    assert metadata is not None
+    assert metadata.logits_indices_padded.tolist() == [5, 10, 11, 11]
+    assert metadata.num_logits_indices == 3
+    assert metadata.max_logits_per_req == 2
+    assert metadata.logits_query_start_loc_cpu.tolist() == [0, 1, 3]
+
+    # No row read: an empty selection, without a dispatch.
+    metadata = _prepare_last_layer_skip(helper, step, rows_read=False)
+    assert metadata is not None
+    assert metadata.num_logits_indices == 0
+    assert metadata.logits_indices_padded.numel() == 0
+
+
+@pytest.mark.parametrize(
+    ("step", "dispatched", "has_prefill", "enabled"),
+    [
+        # FULL graphs replay the whole layer.
+        (CUDAGraphMode.FULL, CUDAGraphMode.PIECEWISE, True, True),
+        # No graph of the tail for the read rows.
+        (CUDAGraphMode.PIECEWISE, CUDAGraphMode.NONE, True, True),
+        # Decode-only steps read every row.
+        (CUDAGraphMode.PIECEWISE, CUDAGraphMode.PIECEWISE, False, True),
+        # Switched off at runtime.
+        (CUDAGraphMode.PIECEWISE, CUDAGraphMode.PIECEWISE, True, False),
+    ],
+)
+def test_last_layer_skip_runs_every_row(step, dispatched, has_prefill, enabled):
+    helper, _ = _last_layer_skip_helper(
+        BatchExecutionDescriptor(cg_mode=dispatched, num_tokens=4, num_reqs=None)
+    )
+    helper.enabled = enabled
+    batch_desc = BatchExecutionDescriptor(cg_mode=step, num_tokens=16, num_reqs=2)
+    assert _prepare_last_layer_skip(helper, batch_desc, has_prefill=has_prefill) is None
+
+
+def test_last_layer_skip_needs_fewer_rows_than_the_step():
+    helper, _ = _last_layer_skip_helper(
+        BatchExecutionDescriptor(
+            cg_mode=CUDAGraphMode.PIECEWISE, num_tokens=4, num_reqs=None
+        )
+    )
+    step = BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.PIECEWISE, num_tokens=4, num_reqs=None
+    )
+    assert _prepare_last_layer_skip(helper, step) is None
+
+
+def test_last_layer_skip_eager_step_keeps_the_dispatched_count():
+    # In eager (CUDAGraphMode.NONE), prepare uses the exact row count without
+    # dispatching into the CUDA-graph manager.
+    helper, manager = _last_layer_skip_helper(
+        BatchExecutionDescriptor(
+            cg_mode=CUDAGraphMode.PIECEWISE, num_tokens=8, num_reqs=2
+        )
+    )
+    step = BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.NONE, num_tokens=9, num_reqs=2
+    )
+    metadata = _prepare_last_layer_skip(helper, step)
+    assert metadata is not None
+    assert metadata.logits_indices_padded.tolist() == [5, 10, 11]
+    manager.dispatch.assert_not_called()
+
+
+def test_last_layer_skip_blocks_ubatches_and_lora():
+    helper, _ = _last_layer_skip_helper(
+        BatchExecutionDescriptor(
+            cg_mode=CUDAGraphMode.PIECEWISE, num_tokens=4, num_reqs=None
+        )
+    )
+    ubatch = BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.PIECEWISE, num_tokens=16, num_reqs=2, num_ubatches=2
+    )
+    lora = BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.PIECEWISE, num_tokens=16, num_reqs=2, num_active_loras=1
+    )
+    assert _prepare_last_layer_skip(helper, ubatch) is None
+    assert _prepare_last_layer_skip(helper, lora) is None
 
 
 class _FakeSharedHostRegion:

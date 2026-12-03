@@ -1839,6 +1839,37 @@ class Worker(WorkerBase):
             rejection_sampler.top_k_first_enabled = enabled
         return self.get_top_k_first()
 
+    def get_last_layer_skip(self) -> dict[str, Any]:
+        """Whether the last layer runs only on the rows a step reads
+        (`VLLM_GEMMA4_LAST_LAYER_SKIP`), in dev mode only.
+
+        `applies_from_recorder_step` is the flight recorder's `step` from which
+        a switch made now applies.
+        """
+        if not envs.VLLM_SERVER_DEV_MODE:
+            raise RuntimeError("get_last_layer_skip requires VLLM_SERVER_DEV_MODE=1")
+        helper = getattr(self.model_runner, "last_layer_skip", None)
+        recorder = flight_recorder.get()
+        return {
+            "enabled": bool(getattr(helper, "enabled", False)),
+            "supported": helper is not None,
+            "applies_from_recorder_step": (
+                recorder.next_step if recorder is not None else None
+            ),
+        }
+
+    def set_last_layer_skip(self, enabled: bool) -> dict[str, Any]:
+        """Switch running the last layer on the rows a step reads only
+        (`VLLM_GEMMA4_LAST_LAYER_SKIP`), in dev mode only."""
+        if not envs.VLLM_SERVER_DEV_MODE:
+            raise RuntimeError("set_last_layer_skip requires VLLM_SERVER_DEV_MODE=1")
+        if not isinstance(enabled, bool):
+            raise ValueError(f"enabled must be a bool, got {type(enabled).__name__}")
+        helper = getattr(self.model_runner, "last_layer_skip", None)
+        if helper is not None:
+            helper.enabled = enabled
+        return self.get_last_layer_skip()
+
     def flight_profile_python(
         self, seconds: float, rate: int = 50
     ) -> dict[str, Any] | None:

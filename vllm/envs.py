@@ -177,6 +177,7 @@ if TYPE_CHECKING:
     VLLM_SERVER_DEV_MODE: bool = False
     VLLM_FLIGHT_RECORDER: bool = False
     VLLM_FLIGHT_RECORDER_DIR: str = "/tmp/vllm-flight"
+    VLLM_GEMMA4_LAST_LAYER_SKIP: bool = False
     VLLM_V1_OUTPUT_PROC_CHUNK_SIZE: int = 128
     VLLM_MLA_DISABLE: bool = False
     VLLM_RAY_PER_WORKER_GPUS: float = 1.0
@@ -1560,6 +1561,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Where the flight recorder's sidecar and py-spy profiles write.
     "VLLM_FLIGHT_RECORDER_DIR": lambda: os.getenv(
         "VLLM_FLIGHT_RECORDER_DIR", "/tmp/vllm-flight"
+    ),
+    # If set, a dense Gemma 4 text model on one GPU (V2 model runner) runs its
+    # last decoder layer after the KV write only on the rows a step reads:
+    # the logits rows, or none when every request in the step is a zero-output
+    # prefill. Steps with prompt logprobs and FULL CUDA graph steps run the
+    # whole layer. Changes the compiled graph; the dev-mode worker method
+    # `set_last_layer_skip` switches the skip at runtime.
+    "VLLM_GEMMA4_LAST_LAYER_SKIP": lambda: bool(
+        int(os.getenv("VLLM_GEMMA4_LAST_LAYER_SKIP", "0"))
     ),
     # Controls the maximum number of requests to handle in a
     # single asyncio task when processing per-token outputs in the

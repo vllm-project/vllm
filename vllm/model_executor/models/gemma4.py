@@ -26,6 +26,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+import vllm.envs as envs
 from vllm._custom_ops import scaled_fp4_quant
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, VllmConfig
@@ -39,7 +40,10 @@ from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import get_act_and_mul_fn
 from vllm.model_executor.layers.attention import Attention
-from vllm.model_executor.layers.attention.attention import _encode_layer_name
+from vllm.model_executor.layers.attention.attention import (
+    _encode_layer_name,
+    unified_kv_cache_update,
+)
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEFactory,
     GateLinear,
@@ -675,66 +679,115 @@ class Gemma4Attention(nn.Module):
             q, _ = self.rotary_emb(positions, q, None)
             attn_output = self.attn(q, None, None)
         else:
-            qkv, _ = self.qkv_proj(hidden_states)
-            if (
-                self._use_fused_qkv
-                and qkv.dtype == torch.bfloat16
-                and qkv.is_contiguous()
-            ):
-                q_dtype = current_platform.fp8_dtype() if self._q_out_fp8 else qkv.dtype
-                q_out = torch.empty(
-                    (qkv.shape[0], self.num_heads, self.head_dim),
-                    dtype=q_dtype,
-                    device=qkv.device,
-                )
-                kv_dep = torch.ops.vllm.gemma4_qkv_norm_rope_kv_scatter(
-                    q_out,
-                    qkv,
-                    positions,
-                    self.rotary_emb.cos_sin_cache,
-                    self.q_norm.weight,
-                    self.k_norm.weight,
-                    self._encoded_attn_layer_name,
-                    self.num_heads,
-                    self.num_kv_heads,
-                    self.head_dim,
-                    self._rope_angles,
-                    self.is_k_eq_v,
-                    self._q_out_fp8,
-                    self.q_norm.variance_epsilon,
-                )
+            q, k, v, kv_dep = self._project_qkv(positions, hidden_states)
+            if kv_dep is not None:
                 attn_output = self.attn(
-                    q_out,
+                    q,
                     None,
                     None,
                     output_dtype=hidden_states.dtype,
                     kv_cache_dummy_dep=kv_dep,
                 )
             else:
-                if self.is_k_eq_v:
-                    q, k = qkv.split([self.q_size, self.kv_size], dim=-1)
-                    v = k
-                else:
-                    q, k, v = qkv.split(
-                        [self.q_size, self.kv_size, self.kv_size], dim=-1
-                    )
-
-                q = q.unflatten(-1, (self.num_heads, self.head_dim))
-                q = self.q_norm(q)
-                q = q.flatten(-2, -1)
-
-                k = k.unflatten(-1, (self.num_kv_heads, self.head_dim))
-                k = self.k_norm(k)
-                k = k.flatten(-2, -1)
-                q, k = self.rotary_emb(positions, q, k)
-
-                v = v.unflatten(-1, (self.num_kv_heads, self.head_dim))
-                v = self.v_norm(v)
-                v = v.flatten(-2, -1)
                 attn_output = self.attn(q, k, v)
 
         output, _ = self.o_proj(attn_output)
 
+        return output
+
+    def _project_qkv(
+        self, positions: torch.Tensor, hidden_states: torch.Tensor
+    ) -> tuple[
+        torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None
+    ]:
+        """Normalized, rotated Q, K and V for every row.
+
+        The fused kernel writes K and V to the KV cache itself and returns
+        (q, None, None, its KV-write dependency); otherwise K and V come back
+        unwritten with no dependency.
+        """
+        qkv, _ = self.qkv_proj(hidden_states)
+        if self._use_fused_qkv and qkv.dtype == torch.bfloat16 and qkv.is_contiguous():
+            q_dtype = current_platform.fp8_dtype() if self._q_out_fp8 else qkv.dtype
+            q_out = torch.empty(
+                (qkv.shape[0], self.num_heads, self.head_dim),
+                dtype=q_dtype,
+                device=qkv.device,
+            )
+            kv_dep = torch.ops.vllm.gemma4_qkv_norm_rope_kv_scatter(
+                q_out,
+                qkv,
+                positions,
+                self.rotary_emb.cos_sin_cache,
+                self.q_norm.weight,
+                self.k_norm.weight,
+                self._encoded_attn_layer_name,
+                self.num_heads,
+                self.num_kv_heads,
+                self.head_dim,
+                self._rope_angles,
+                self.is_k_eq_v,
+                self._q_out_fp8,
+                self.q_norm.variance_epsilon,
+            )
+            return q_out, None, None, kv_dep
+
+        if self.is_k_eq_v:
+            q, k = qkv.split([self.q_size, self.kv_size], dim=-1)
+            v = k
+        else:
+            q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+
+        q = q.unflatten(-1, (self.num_heads, self.head_dim))
+        q = self.q_norm(q)
+        q = q.flatten(-2, -1)
+
+        k = k.unflatten(-1, (self.num_kv_heads, self.head_dim))
+        k = self.k_norm(k)
+        k = k.flatten(-2, -1)
+        q, k = self.rotary_emb(positions, q, k)
+
+        v = v.unflatten(-1, (self.num_kv_heads, self.head_dim))
+        v = self.v_norm(v)
+        v = v.flatten(-2, -1)
+        return q, k, v, None
+
+    def head_query_dtype(self, model_dtype: torch.dtype) -> torch.dtype:
+        """The query dtype `forward_head` returns: FP8 when the fused
+        kernel quantizes it, else the model dtype."""
+        if self._use_fused_qkv and self._q_out_fp8 and model_dtype == torch.bfloat16:
+            return current_platform.fp8_dtype()
+        return model_dtype
+
+    def forward_head(
+        self, positions: torch.Tensor, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Q/K projection and KV write for every row, as `forward` does them.
+
+        Returns the attention query, [num_tokens, q_size], and the KV write's
+        dependency, which the caller keeps as an output of its compiled graph
+        so the write is not dropped as dead code.
+        """
+        q, k, v, kv_dep = self._project_qkv(positions, hidden_states)
+        if kv_dep is None:
+            assert k is not None and v is not None
+            attn = self.attn
+            assert not attn.attn_backend.forward_includes_kv_cache_update
+            key = k.view(-1, attn.num_kv_heads, attn.head_size)
+            value = v.view(-1, attn.num_kv_heads, attn.head_size_v)
+            if attn.use_direct_call:
+                kv_dep = unified_kv_cache_update(key, value, attn.layer_name)
+            else:
+                kv_dep = torch.ops.vllm.unified_kv_cache_update(
+                    key, value, self._encoded_attn_layer_name
+                )
+        return q.view(q.shape[0], -1), kv_dep
+
+    def forward_tail(self, query: torch.Tensor, output_dtype: torch.dtype):
+        """Attention on the KV `forward_head` wrote, for the query rows given,
+        then the output projection."""
+        attn_output = self.attn(query, None, None, output_dtype=output_dtype)
+        output, _ = self.o_proj(attn_output)
         return output
 
 
@@ -909,7 +962,31 @@ class Gemma4DecoderLayer(nn.Module):
             hidden_states=hidden_states,
             **kwargs,
         )
+        return self._forward_after_attention(
+            hidden_states, residual, per_layer_input
+        ), None
 
+    def forward_head(
+        self, positions: torch.Tensor, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Input norm, Q/K projection and KV write for every row; returns the
+        attention query and the KV write's dependency."""
+        return self.self_attn.forward_head(
+            positions, self.input_layernorm(hidden_states)
+        )
+
+    def forward_tail(self, query: torch.Tensor, residual: torch.Tensor):
+        """The rest of the layer for the rows of `query`, whose layer inputs
+        are `residual`."""
+        hidden_states = self.self_attn.forward_tail(query, residual.dtype)
+        return self._forward_after_attention(hidden_states, residual, None)
+
+    def _forward_after_attention(
+        self,
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor,
+        per_layer_input: torch.Tensor | None,
+    ) -> torch.Tensor:
         hidden_states = self.post_attention_layernorm(hidden_states)
 
         # MLP runs unconditionally (same inputs for MoE and non-MoE).
@@ -954,7 +1031,7 @@ class Gemma4DecoderLayer(nn.Module):
         # Apply per-layer scalar (all text layers)
         hidden_states = hidden_states * self.layer_scalar
 
-        return hidden_states, None
+        return hidden_states
 
 
 def _run_decoder_layers(
@@ -1164,8 +1241,133 @@ class Gemma4CrossDecoderLayers(nn.Module):
         )
 
 
+def uses_last_layer_skip(vllm_config: VllmConfig) -> bool:
+    """Whether Gemma4Model compiles its last layer apart so the layer can run
+    on fewer rows than the step (VLLM_GEMMA4_LAST_LAYER_SKIP).
+
+    Covered: the dense text model on one GPU without KV-sharing layers,
+    per-layer inputs, or runner/connector features that need every row or
+    layerwise KV hooks on the last layer.
+    """
+    if not envs.VLLM_GEMMA4_LAST_LAYER_SKIP:
+        return False
+    from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
+
+    config = _get_text_config(vllm_config.model_config.hf_config)
+    parallel = vllm_config.parallel_config
+    kv_transfer = vllm_config.kv_transfer_config
+    spec_config = vllm_config.speculative_config
+    supported = (
+        not vllm_config.cache_config.kv_sharing_fast_prefill
+        and not vllm_config.model_config.is_diffusion
+        and vllm_config.model_config.runner_type != "pooling"
+        and vllm_config.lora_config is None
+        and not vllm_config.aux_output_config.enabled
+        and not (spec_config is not None and spec_config.uses_aux_hidden_states)
+        and not is_breakable_cudagraph_enabled(vllm_config.compilation_config)
+        # SimpleCPUOffloadConnector transfers at step boundaries
+        # (start_load_kv / wait_for_save); layerwise connectors hook
+        # unified_attention_with_output, which R=0 steps skip on layer 59.
+        and (
+            kv_transfer is None
+            or kv_transfer.kv_connector == "SimpleCPUOffloadConnector"
+        )
+        and getattr(config, "num_kv_shared_layers", 0) == 0
+        and not getattr(config, "hidden_size_per_layer_input", 0)
+        and getattr(config, "num_experts", None) is None
+        and all(
+            getattr(parallel, name) == 1
+            for name in (
+                "tensor_parallel_size",
+                "pipeline_parallel_size",
+                "data_parallel_size",
+                "prefill_context_parallel_size",
+                "decode_context_parallel_size",
+            )
+        )
+    )
+    if not supported:
+        logger.warning_once(
+            "VLLM_GEMMA4_LAST_LAYER_SKIP covers dense Gemma 4 text models on one "
+            "GPU without KV-sharing layers, per-layer inputs, LoRA, pooling, aux "
+            "hidden states/outputs, breakable CUDA graphs, or layerwise KV "
+            "connectors; running the whole last layer."
+        )
+    return supported
+
+
+@support_torch_compile(enable_if=uses_last_layer_skip)
+class Gemma4LastLayerSkipTrunk(nn.Module):
+    """Embedding, every decoder layer but the last, and the last layer's head:
+    its input norm, Q/K projection and KV write, for every row."""
+
+    def __init__(
+        self,
+        *,
+        vllm_config: VllmConfig,
+        prefix: str = "",
+        decoder_layers: nn.ModuleList,
+        embed_tokens: VocabParallelEmbedding,
+        normalizer: torch.Tensor,
+    ):
+        super().__init__()
+        self.decoder_layers = decoder_layers
+        self.embed_tokens = embed_tokens
+        self.register_buffer("normalizer", normalizer, persistent=False)
+
+    def forward(
+        self,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        inputs_embeds: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Returns the last layer's input, its attention query and its KV
+        write's dependency."""
+        if inputs_embeds is not None:
+            hidden_states = inputs_embeds
+        else:
+            hidden_states = self.embed_tokens(input_ids) * self.normalizer
+        residual = None
+        for layer in self.decoder_layers[:-1]:
+            hidden_states, residual = layer(positions, hidden_states, residual)
+        query, kv_dep = self.decoder_layers[-1].forward_head(positions, hidden_states)
+        return hidden_states, query, kv_dep
+
+
+@support_torch_compile(enable_if=uses_last_layer_skip)
+class Gemma4LastLayerSkipTail(nn.Module):
+    """The last decoder layer after its KV write, then the final norm."""
+
+    def __init__(
+        self,
+        *,
+        vllm_config: VllmConfig,
+        prefix: str = "",
+        layer: Gemma4DecoderLayer,
+        norm: RMSNorm,
+    ):
+        super().__init__()
+        self.layer = layer
+        self.norm = norm
+
+    def forward(self, query: torch.Tensor, residual: torch.Tensor) -> torch.Tensor:
+        return self.norm(self.layer.forward_tail(query, residual))
+
+
+def _gather_rows(src: torch.Tensor, indices: torch.Tensor, out: torch.Tensor) -> None:
+    if src.dtype.itemsize == 1:
+        # Gather FP8 rows as bytes.
+        src, out = src.view(torch.uint8), out.view(torch.uint8)
+    torch.index_select(src, 0, indices, out=out)
+
+
 @support_torch_compile(
-    enable_if=lambda vllm_config: not vllm_config.cache_config.kv_sharing_fast_prefill
+    enable_if=lambda vllm_config: (
+        not (
+            vllm_config.cache_config.kv_sharing_fast_prefill
+            or uses_last_layer_skip(vllm_config)
+        )
+    )
 )
 class Gemma4Model(nn.Module, EagleModelMixin, SupportsQuant):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
@@ -1317,6 +1519,43 @@ class Gemma4Model(nn.Module, EagleModelMixin, SupportsQuant):
             )
 
         self.fast_prefill_enabled = cache_config.kv_sharing_fast_prefill
+
+        # Last-layer skip: the last layer's head (Q/K projection and KV write)
+        # runs with the other layers on every row; its tail runs only on the
+        # rows the step reads, gathered into static buffers so its piecewise
+        # CUDA graphs replay at the padded row count.
+        self.last_layer_skip = uses_last_layer_skip(vllm_config)
+        self.last_layer_skip_attn_name: str | None = None
+        if self.last_layer_skip:
+            last_layer = self.layers[-1]
+            with set_model_tag("last_layer_skip_trunk"):
+                self.last_layer_skip_trunk = Gemma4LastLayerSkipTrunk(
+                    vllm_config=vllm_config,
+                    prefix=f"{prefix}.last_layer_skip_trunk",
+                    decoder_layers=self.layers,
+                    embed_tokens=self.embed_tokens,
+                    normalizer=self.normalizer,
+                )
+            with set_model_tag("last_layer_skip_tail"):
+                self.last_layer_skip_tail = Gemma4LastLayerSkipTail(
+                    vllm_config=vllm_config,
+                    prefix=f"{prefix}.last_layer_skip_tail",
+                    layer=last_layer,
+                    norm=self.norm,
+                )
+            self_attn = last_layer.self_attn
+            self.last_layer_skip_attn_name = self_attn.attn.layer_name
+            model_dtype = vllm_config.model_config.dtype
+            max_num_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+            device = next(self.parameters()).device
+            self.last_layer_skip_query = torch.zeros(
+                (max_num_tokens, self_attn.q_size),
+                dtype=self_attn.head_query_dtype(model_dtype),
+                device=device,
+            )
+            self.last_layer_skip_residual = torch.zeros(
+                (max_num_tokens, config.hidden_size), dtype=model_dtype, device=device
+            )
 
         if self.fast_prefill_enabled:
             # Allocate static buffers for CUDAGraph
@@ -1492,6 +1731,64 @@ class Gemma4Model(nn.Module, EagleModelMixin, SupportsQuant):
 
         return hidden_states
 
+    def last_layer_skip_forward(
+        self,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        inputs_embeds: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """Final hidden states of the rows the step reads.
+
+        The runner arms the skip through the last layer's attention metadata:
+        `logits_indices_padded` holds the rows read, padded to a captured
+        size, and `num_logits_indices` their count, 0 when no row is read.
+        Unarmed, the tail runs on every row. Rows not read keep the last
+        layer's input.
+        """
+        hidden_states, query, _ = self.last_layer_skip_trunk(
+            input_ids, positions, inputs_embeds
+        )
+        assert query.dtype == self.last_layer_skip_query.dtype
+        rows, num_rows_read = None, 0
+        forward_context = get_forward_context()
+        attn_metadata = forward_context.attn_metadata
+        if isinstance(attn_metadata, dict):
+            layer_metadata = attn_metadata.get(self.last_layer_skip_attn_name)
+            if isinstance(layer_metadata, KVSharingFastPrefillMetadata):
+                rows = layer_metadata.logits_indices_padded
+                num_rows_read = layer_metadata.num_logits_indices or 0
+
+        # The tail's piecewise graphs read their inputs from these buffers.
+        if rows is None:
+            num_tokens = hidden_states.shape[0]
+            query_buf = self.last_layer_skip_query[:num_tokens]
+            residual_buf = self.last_layer_skip_residual[:num_tokens]
+            query_buf.copy_(query)
+            residual_buf.copy_(hidden_states)
+            return self.last_layer_skip_tail(query_buf, residual_buf)
+        if num_rows_read == 0:
+            return hidden_states
+
+        num_padded = rows.shape[0]
+        query_buf = self.last_layer_skip_query[:num_padded]
+        residual_buf = self.last_layer_skip_residual[:num_padded]
+        _gather_rows(query, rows, query_buf)
+        _gather_rows(hidden_states, rows, residual_buf)
+        # The trunk's outputs live in the CUDA graph pool the tail's graphs
+        # share; keep the unread rows in memory of our own.
+        output = hidden_states.clone()
+        batch_descriptor = forward_context.batch_descriptor
+        if batch_descriptor is not None:
+            forward_context.batch_descriptor = replace(
+                batch_descriptor, num_tokens=num_padded
+            )
+        try:
+            tail = self.last_layer_skip_tail(query_buf, residual_buf)
+        finally:
+            forward_context.batch_descriptor = batch_descriptor
+        output.index_copy_(0, rows[:num_rows_read], tail[:num_rows_read])
+        return output
+
     def forward(
         self,
         input_ids: torch.Tensor | None,
@@ -1511,6 +1808,9 @@ class Gemma4Model(nn.Module, EagleModelMixin, SupportsQuant):
             )
             hidden_states = self.norm(hidden_states)
             return hidden_states
+
+        if self.last_layer_skip:
+            return self.last_layer_skip_forward(input_ids, positions, inputs_embeds)
 
         # Normal (non-fast-prefill) path with PP support
         if get_pp_group().is_first_rank:
@@ -1696,9 +1996,7 @@ class Gemma4ForCausalLM(
         row_ids: torch.Tensor,
         row_mask: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        logits = F.linear(
-            hidden_states, self.lm_head.weight.index_select(0, row_ids)
-        )
+        logits = F.linear(hidden_states, self.lm_head.weight.index_select(0, row_ids))
         soft_cap = self.logits_processor.soft_cap
         if soft_cap is not None:
             logits = logits / soft_cap

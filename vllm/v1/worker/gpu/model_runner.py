@@ -108,6 +108,7 @@ from vllm.v1.worker.gpu.async_utils import (
 )
 from vllm.v1.worker.gpu.attn_utils import (
     FastPrefillHelper,
+    LastLayerSkipHelper,
     build_slot_mappings_by_layer,
     get_kv_cache_spec,
     init_attn_backend,
@@ -357,6 +358,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             device=self.device,
         )
         self.fast_prefill: FastPrefillHelper | None = None
+        self.last_layer_skip: LastLayerSkipHelper | None = None
         if self.use_pp:
             self.pp_handler = PPHandler(
                 max_num_reqs=self.max_num_reqs,
@@ -750,6 +752,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         draft_attn_layer_names = None
         if isinstance(self.speculator, DraftModelSpeculator):
             draft_attn_layer_names = self.speculator.draft_attn_layer_names
+        last_layer_skip_layer = self._get_last_layer_skip_layer()
         # Metadata builders select attention kernels that need JIT warmup.
         with self.jit_warmup_registry.activate():
             (
@@ -761,6 +764,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.vllm_config,
                 self.device,
                 draft_layer_names=draft_attn_layer_names,
+                last_layer_skip_layer=last_layer_skip_layer,
             )
         additional_attn_cg_support = self.model_state.get_additional_cg_support()
         attn_cg_support = attn_cg_support.narrow(*additional_attn_cg_support)
@@ -844,6 +848,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.fast_prefill = FastPrefillHelper(
                 self.cudagraph_manager, self.max_num_tokens
             )
+        if last_layer_skip_layer is not None:
+            self.last_layer_skip = LastLayerSkipHelper(
+                self.cudagraph_manager, self.max_num_tokens
+            )
         check_attention_cp_compatibility(self.vllm_config, target_attn_layer_names)
         if isinstance(self.speculator, DraftModelSpeculator):
             # HACK(woosuk)
@@ -903,6 +911,40 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         self.model, self.vllm_config
                     )
                 self.aux_output_connector.initialize_output_storage(kv_cache_config)
+
+    def _get_last_layer_skip_layer(self) -> str | None:
+        """The attention layer whose model runs it on the rows a step reads
+        (VLLM_GEMMA4_LAST_LAYER_SKIP), when this runner can arm that."""
+        names = [
+            name
+            for module in self.model.modules()
+            if (name := getattr(module, "last_layer_skip_attn_name", None))
+        ]
+        if not names:
+            return None
+        assert len(names) == 1, names
+        # Other readers of hidden states: drafters that are not Q-only read
+        # every row; aux hidden states and aux outputs read other tensors.
+        unsupported = {
+            "a drafter reading all rows": self.speculator is not None
+            and not getattr(self.speculator, "q_only_draft", False),
+            "aux hidden states": self.use_aux_hidden_state_outputs,
+            "aux outputs": self.vllm_config.aux_output_config.enabled,
+            "pooling": self.is_pooling_model,
+            "LoRA": self.lora_config is not None,
+            "context parallelism": self.pcp_manager is not None,
+            "breakable CUDA graphs": is_breakable_cudagraph_enabled(
+                self.compilation_config
+            ),
+        }
+        if blockers := [name for name, blocked in unsupported.items() if blocked]:
+            # The model still runs the last layer on every row.
+            logger.warning(
+                "Last-layer skip off: not supported with %s.", ", ".join(blockers)
+            )
+            return None
+        logger.info("Last-layer skip on for %s.", names[0])
+        return names[0]
 
     def _init_kv_zero_meta(self) -> None:
         """Build KV-block zeroing metadata; invoked from gpu_worker."""
@@ -1637,6 +1679,23 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 batch_desc,
                 num_active_loras=num_active_loras,
             )
+        elif self.last_layer_skip is not None:
+            assert self.prompt_logprobs_worker is not None
+            # Prompt logprobs read rows that sample nothing.
+            if not self.prompt_logprobs_worker.reads_prompt_rows(
+                req_ids, idx_mapping_np
+            ):
+                fast_prefill = self.last_layer_skip.prepare(
+                    logits_indices,
+                    num_reqs,
+                    cu_num_logits,
+                    cu_num_logits_np,
+                    batch_req_state.has_prefill,
+                    batch_desc,
+                    # A step of zero-output prefills samples nothing, and the
+                    # drafter drafts nothing for it.
+                    rows_read=not self.req_states.prefill_only[idx_mapping_np].all(),
+                )
 
         # CPU upper bound on seq_lens; padded entries left at zero.
         num_computed_tokens_np = self.req_states.num_computed_tokens_np[idx_mapping_np]
@@ -2345,7 +2404,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     model_output = self.model(**model_inputs)
 
         if self.flight is not None:
-            self.flight.gpu_forward_end()
+            self.flight.gpu_forward_end(
+                last_layer_rows=(
+                    input_batch.fast_prefill.num_logits_indices
+                    if self.last_layer_skip is not None
+                    and input_batch.fast_prefill is not None
+                    else None
+                )
+            )
         self.kv_connector.finish_forward()
 
         if self.is_last_pp_rank:
@@ -2686,6 +2752,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         set_offloader(None)
         self.cudagraph_manager = None
         self.fast_prefill = None
+        self.last_layer_skip = None
         self.pooling_runner = None
         if hasattr(self, "kv_caches"):
             self.kv_caches.clear()

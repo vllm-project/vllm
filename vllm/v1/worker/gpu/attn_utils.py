@@ -81,6 +81,9 @@ class FastPrefillBatchMetadata:
     logits_indices_padded: torch.Tensor
     num_logits_indices: int
     max_logits_per_req: int
+    # Per-request starts of the logits rows, when known on the host.
+    logits_query_start_loc: torch.Tensor | None = None
+    logits_query_start_loc_cpu: torch.Tensor | None = None
 
 
 class FastPrefillHelper:
@@ -134,6 +137,87 @@ class FastPrefillHelper:
             num_logits_indices=num_logits,
             # Largest per-request logits count, known on the host.
             max_logits_per_req=int(np.diff(cu_num_logits_np).max()),
+        )
+
+
+class LastLayerSkipHelper:
+    """Decides per step which rows the last decoder layer runs on after its KV
+    write, for a model that compiles that layer apart (Gemma 4 with
+    VLLM_GEMMA4_LAST_LAYER_SKIP), and stages them.
+
+    The rows are the step's logits rows: the sampler reads them, and a Q-only
+    drafter reads one of each request's. The runner leaves the skip unarmed
+    when anything reads other rows.
+    """
+
+    def __init__(self, cudagraph_manager: "CudaGraphManager", max_num_tokens: int):
+        self.cudagraph_manager = cudagraph_manager
+        self.max_num_tokens = max_num_tokens
+        self.rows_buf = torch.zeros(
+            max_num_tokens, dtype=torch.int64, device=cudagraph_manager.device
+        )
+        # Switched at runtime by the dev-mode worker method set_last_layer_skip.
+        self.enabled = True
+
+    def prepare(
+        self,
+        logits_indices: torch.Tensor,
+        num_reqs: int,
+        cu_num_logits: torch.Tensor,
+        cu_num_logits_np: np.ndarray,
+        has_prefill: bool,
+        batch_desc: "BatchExecutionDescriptor",
+        rows_read: bool = True,
+    ) -> FastPrefillBatchMetadata | None:
+        """The rows to run the last layer on, or None for every row.
+
+        `rows_read=False` means nothing reads the step's hidden states; the
+        model then skips the layer's tail.
+        """
+        if (
+            not self.enabled
+            or not has_prefill
+            or batch_desc.cg_mode == CUDAGraphMode.FULL
+            or batch_desc.num_ubatches > 1
+            # LoRA metadata describes the full batch.
+            or batch_desc.num_active_loras > 0
+        ):
+            return None
+        if not rows_read:
+            return FastPrefillBatchMetadata(
+                logits_indices_padded=self.rows_buf[:0],
+                num_logits_indices=0,
+                max_logits_per_req=0,
+            )
+        num_rows = logits_indices.shape[0]
+        if batch_desc.cg_mode == CUDAGraphMode.NONE:
+            num_padded = num_rows
+        else:
+            desc = self.cudagraph_manager.dispatch(
+                num_reqs=num_reqs,
+                num_tokens=num_rows,
+                uniform_token_count=None,
+                num_active_loras=0,
+            )
+            if (
+                batch_desc.cg_mode == CUDAGraphMode.PIECEWISE
+                and desc.cg_mode != CUDAGraphMode.PIECEWISE
+            ):
+                # The tail has no piecewise graph for these rows.
+                return None
+            num_padded = min(desc.num_tokens, self.max_num_tokens)
+        if num_padded >= batch_desc.num_tokens:
+            return None
+        rows = self.rows_buf[:num_padded]
+        rows[:num_rows].copy_(logits_indices)
+        # Padding rows repeat the last row read.
+        rows[num_rows:] = logits_indices[-1]
+        return FastPrefillBatchMetadata(
+            logits_indices_padded=rows,
+            num_logits_indices=num_rows,
+            max_logits_per_req=int(np.diff(cu_num_logits_np).max()),
+            logits_query_start_loc=cu_num_logits,
+            logits_query_start_loc_cpu=torch.from_numpy(cu_num_logits_np),
         )
 
 
@@ -203,6 +287,7 @@ def init_attn_backend(
     device: torch.device,
     active_layer_names: set[str] | None = None,
     draft_layer_names: set[str] | None = None,
+    last_layer_skip_layer: str | None = None,
 ) -> tuple[list[list[AttentionGroup]], AttentionCGSupportInfo, list[int]]:
     # Phase 1: discover attention groups for each kv cache group.
     attn_groups: list[list[AttentionGroup]] = []
@@ -247,6 +332,11 @@ def init_attn_backend(
             if layer_name in fast_prefill_eligible_layers:
                 attn_backend = create_fast_prefill_custom_backend(
                     "FastPrefill", attn_backend
+                )
+            elif layer_name == last_layer_skip_layer:
+                # Builds this layer's metadata for the rows the step reads.
+                attn_backend = create_fast_prefill_custom_backend(
+                    "LastLayerSkip", attn_backend
                 )
 
             layer_kv_cache_spec: KVCacheSpec = kv_cache_group_spec.kv_cache_spec
@@ -543,6 +633,8 @@ def build_attn_metadata(
                 logits_indices_padded=fast_prefill.logits_indices_padded,
                 num_logits_indices=fast_prefill.num_logits_indices,
                 max_logits_per_req=fast_prefill.max_logits_per_req,
+                logits_query_start_loc=fast_prefill.logits_query_start_loc,
+                logits_query_start_loc_cpu=fast_prefill.logits_query_start_loc_cpu,
             )
         common_attn_metadata = CommonAttentionMetadata(
             query_start_loc=query_start_loc_gpu,

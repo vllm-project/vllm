@@ -117,6 +117,9 @@ STEP_COLUMNS = (
     # How the model runner sampled: "allowed_rows", "top_k_first", "sampler",
     # "rejection", or "" when it sampled nothing.
     "sample_path",
+    # Rows the last layer's tail ran on when last-layer skip is active (0 on a
+    # zero-output step, R on a skipped step), or None when the whole layer ran.
+    "last_layer_rows",
     # GPU time per phase from CUDA events (µs). The gap runs from the end of
     # the previous timed step to the start of this one.
     "gpu_prep_us",
@@ -287,7 +290,7 @@ class FlightRecorder:
         template[_S["cg_mode"]] = ""
         template[_S["sample_path"]] = ""
         template[_S["gpu"]] = GPU_NONE
-        for name in (*_GPU_TIME_COLUMNS, "kv_usage"):
+        for name in (*_GPU_TIME_COLUMNS, "kv_usage", "last_layer_rows"):
             template[_S[name]] = None
         self._row_template = template
 
@@ -896,10 +899,11 @@ class FlightRecorder:
         row[_S["padded_tokens"]] = num_tokens_padded
         self._gpu_spent(start)
 
-    def gpu_forward_end(self) -> None:
+    def gpu_forward_end(self, last_layer_rows: int | None = None) -> None:
         if self._cur is not None:
             start = perf_counter_ns()
             self._cuda.record(self._cur[1][2], self._stream)
+            self._cur[0][_S["last_layer_rows"]] = last_layer_rows
             self._gpu_spent(start)
 
     def gpu_sample_end(self, sample_path: str = "") -> None:

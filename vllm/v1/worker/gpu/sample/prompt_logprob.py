@@ -68,6 +68,14 @@ class PromptLogprobsWorker:
         self.in_progress_prompt_logprobs.pop(req_id, None)
         self.token_id_scores.pop(req_id, None)
 
+    def reads_prompt_rows(self, req_ids: list[str], idx_mapping_np: np.ndarray) -> bool:
+        """Whether a request in the batch scores its prompt, which reads the
+        hidden states of rows that sample nothing."""
+        return bool(self.uses_prompt_logprobs[idx_mapping_np].any()) or (
+            bool(self.token_id_scores)
+            and any(req_id in self.token_id_scores for req_id in req_ids)
+        )
+
     def compute_prompt_token_id_logprobs(
         self,
         logits_fn: Callable[[torch.Tensor], torch.Tensor],

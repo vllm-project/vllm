@@ -112,3 +112,25 @@ def test_fast_prefill_query_start_loc_cpu_under_cuda_default_device():
         out = make_kv_sharing_fast_prefill_common_attn_metadata(metadata)
     assert out.query_start_loc_cpu.device.type == "cpu"
     assert out.query_start_loc_cpu.tolist() == expected
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_fast_prefill_takes_host_logits_offsets(device: str):
+    """Offsets the runner already knows replace the derived ones as given."""
+    metadata, expected = _make_metadata([40, 3, 17, 9], [4, 3, 1, 2], device)
+    offsets = torch.tensor(expected, dtype=torch.int32)
+    metadata.logits_query_start_loc = offsets.to(device)
+    metadata.logits_query_start_loc_cpu = offsets
+    out = make_kv_sharing_fast_prefill_common_attn_metadata(metadata)
+    assert out.query_start_loc is metadata.logits_query_start_loc
+    assert out.query_start_loc_cpu is offsets
+    assert out.num_actual_tokens == 10
+    assert out.max_query_len == 4
+    assert out.seq_lens is metadata.seq_lens
+
+
+def test_fast_prefill_with_no_row_read_keeps_the_full_batch():
+    metadata, _ = _make_metadata([15, 5, 8], [1, 1, 1], "cpu")
+    metadata.logits_indices_padded = metadata.logits_indices_padded[:0]
+    metadata.num_logits_indices = 0
+    assert make_kv_sharing_fast_prefill_common_attn_metadata(metadata) is metadata

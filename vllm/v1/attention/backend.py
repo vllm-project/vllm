@@ -423,6 +423,10 @@ class CommonAttentionMetadata:
     logits_indices_padded: torch.Tensor | None = None
     num_logits_indices: int | None = None
     max_logits_per_req: int | None = None
+    logits_query_start_loc: torch.Tensor | None = None
+    """(batch_size + 1,), where each request's rows start in the logits rows;
+    when set, FastPrefillAttentionBuilder takes it instead of deriving it."""
+    logits_query_start_loc_cpu: torch.Tensor | None = None
 
     # Needed by CrossAttentionBuilder
     encoder_seq_lens: torch.Tensor | None = None
@@ -515,6 +519,9 @@ class CommonAttentionMetadata:
         self, num_actual_tokens: int, num_actual_reqs: int
     ) -> "CommonAttentionMetadata":
         maybe_slice_reqs = lambda x: x[:num_actual_reqs] if x is not None else None
+        maybe_slice_query_start = lambda x: (
+            x[: num_actual_reqs + 1] if x is not None else None
+        )
         return CommonAttentionMetadata(
             query_start_loc=self.query_start_loc[: num_actual_reqs + 1],
             query_start_loc_cpu=self.query_start_loc_cpu[: num_actual_reqs + 1],
@@ -531,6 +538,10 @@ class CommonAttentionMetadata:
             logits_indices_padded=self.logits_indices_padded,
             num_logits_indices=self.num_logits_indices,
             max_logits_per_req=self.max_logits_per_req,
+            logits_query_start_loc=maybe_slice_query_start(self.logits_query_start_loc),
+            logits_query_start_loc_cpu=maybe_slice_query_start(
+                self.logits_query_start_loc_cpu
+            ),
             encoder_seq_lens=maybe_slice_reqs(self.encoder_seq_lens),
             encoder_seq_lens_cpu=maybe_slice_reqs(self.encoder_seq_lens_cpu),
             dcp_local_seq_lens=maybe_slice_reqs(self.dcp_local_seq_lens),

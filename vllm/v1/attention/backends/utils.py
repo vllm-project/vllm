@@ -770,16 +770,36 @@ def make_kv_sharing_fast_prefill_common_attn_metadata(
     if (
         common_attn_metadata.logits_indices_padded is None
         or common_attn_metadata.num_logits_indices is None
+        # No row read: the model skips the layer, which never reads this.
+        or common_attn_metadata.num_logits_indices == 0
     ):
         # Fast prefill not armed for this step (e.g. cudagraph capture, or a
         # pure-decode step): run the KV-sharing layers on the full batch.
         return common_attn_metadata
 
-    logits_indices_padded = common_attn_metadata.logits_indices_padded
+    num_reqs = common_attn_metadata.num_reqs
     num_logits_indices = common_attn_metadata.num_logits_indices
+    decode_max_query_len = common_attn_metadata.max_logits_per_req
+    assert decode_max_query_len is not None
+    if common_attn_metadata.logits_query_start_loc is not None:
+        assert common_attn_metadata.logits_query_start_loc_cpu is not None
+        return CommonAttentionMetadata(
+            query_start_loc=common_attn_metadata.logits_query_start_loc,
+            query_start_loc_cpu=common_attn_metadata.logits_query_start_loc_cpu,
+            seq_lens=common_attn_metadata.seq_lens,
+            num_reqs=num_reqs,
+            num_actual_tokens=num_logits_indices,
+            max_query_len=decode_max_query_len,
+            max_seq_len=common_attn_metadata.max_seq_len,
+            block_table_tensor=common_attn_metadata.block_table_tensor,
+            slot_mapping=common_attn_metadata.slot_mapping,
+            causal=True,
+            seq_lens_cpu_upper_bound=common_attn_metadata.seq_lens_cpu_upper_bound,
+        )
+
+    logits_indices_padded = common_attn_metadata.logits_indices_padded
     # Get rid of CUDAGraph padding, if any
     logits_indices = logits_indices_padded[:num_logits_indices]
-    num_reqs = common_attn_metadata.num_reqs
     query_start_loc = common_attn_metadata.query_start_loc
     # Example inputs
     # num_reqs: 3
@@ -816,10 +836,6 @@ def make_kv_sharing_fast_prefill_common_attn_metadata(
     # `num_decode_tokens` is a histogram over `logits_indices`, so its total is
     # just how many there were -- already known as a Python int.
     total_num_decode_tokens = num_logits_indices
-
-    # Largest per-request logits count.
-    decode_max_query_len = common_attn_metadata.max_logits_per_req
-    assert decode_max_query_len is not None
 
     if decode_max_query_len == 1 and total_num_decode_tokens == num_reqs:
         # One logit per request: the offsets are [0, 1, ..., num_reqs].
@@ -1077,6 +1093,8 @@ def create_fast_prefill_custom_backend(
 ) -> type[AttentionBackend]:
     underlying_builder = underlying_attn_backend.get_builder_cls()
 
+    wrapper_cls_cache: dict[type, type] = {}
+
     class FastPrefillAttentionBuilder(underlying_builder):  # type: ignore
         def build(
             self,
@@ -1091,24 +1109,34 @@ def create_fast_prefill_custom_backend(
                 common_prefix_len, new_common_attn_metadata, fast_build
             )
 
-            class KVSharingFastPrefillAttentionMetadata(
-                metadata.__class__,  #  type: ignore
-                KVSharingFastPrefillMetadata,
-            ):
-                def __init__(self, metadata, common_attn_metadata):
-                    # Shallow copy all fields in metadata cls
-                    for _field in fields(metadata.__class__):
-                        setattr(self, _field.name, getattr(metadata, _field.name))
+            base_cls = metadata.__class__
+            wrapper_cls = wrapper_cls_cache.get(base_cls)
+            if wrapper_cls is None:
+                field_names = tuple(f.name for f in fields(base_cls))
 
-                    self.logits_indices_padded = (
-                        common_attn_metadata.logits_indices_padded
-                    )
-                    self.num_logits_indices = common_attn_metadata.num_logits_indices
-                    self._attention_backend_variant = getattr(
-                        metadata, "_attention_backend_variant", 0
-                    )
+                class KVSharingFastPrefillAttentionMetadata(
+                    base_cls,  # type: ignore
+                    KVSharingFastPrefillMetadata,
+                ):
+                    def __init__(self, metadata, common_attn_metadata):
+                        # Shallow copy all fields in metadata cls
+                        for name in field_names:
+                            setattr(self, name, getattr(metadata, name))
 
-            return KVSharingFastPrefillAttentionMetadata(metadata, common_attn_metadata)
+                        self.logits_indices_padded = (
+                            common_attn_metadata.logits_indices_padded
+                        )
+                        self.num_logits_indices = (
+                            common_attn_metadata.num_logits_indices
+                        )
+                        self._attention_backend_variant = getattr(
+                            metadata, "_attention_backend_variant", 0
+                        )
+
+                wrapper_cls = KVSharingFastPrefillAttentionMetadata
+                wrapper_cls_cache[base_cls] = wrapper_cls
+
+            return wrapper_cls(metadata, common_attn_metadata)
 
     attn_backend = subclass_attention_backend(
         name_prefix=prefix,
