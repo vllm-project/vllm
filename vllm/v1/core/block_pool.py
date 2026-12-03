@@ -1017,17 +1017,12 @@ class BlockPool:
             yield from self.blocks[start : start + blocks_per_slab]
 
     def get_num_free_blocks(self) -> int:
-        """Get the number of free blocks in the pool.
-
-        Returns:
-            The number of free blocks.
-
-        """
+        """Number of free slabs, each holding `blocks_per_slab` free blocks."""
         return self.slab_pool.free_slab_queue.num_free_blocks
 
     def get_num_uncached_free_blocks(self, limit: int) -> int:
-        """Count, up to `limit`, the leading uncached free blocks that
-        `get_new_blocks` hands out before any cached prefix block."""
+        """Count, up to `limit`, the leading free slabs without a cached block,
+        which `get_new_blocks` hands out before any cached prefix block."""
         count = 0
         for slab in self.slab_pool.free_slab_queue.iter_blocks_after(None):
             if count >= limit or self.slab_pool.cached_counts[slab.block_id]:

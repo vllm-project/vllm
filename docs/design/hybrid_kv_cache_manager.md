@@ -44,7 +44,7 @@ To serve these models efficiently, our [KVCacheManager][vllm.v1.core.kv_cache_ma
 
 ### High level idea
 
-We use a single memory pool for all layer types. The memory pool is split into **slabs** of the same size. A slab belongs to one KV cache group at a time, and that group cuts it into blocks of its own page size. [KVCacheManager][vllm.v1.core.kv_cache_manager.KVCacheManager] allocates different numbers of blocks to different layers according to its attention type.
+We use a single memory pool for all layer types. The memory pool is split into **slabs** of the same size. A slab belongs to one KV cache group at a time, and that group cuts it into blocks of its own size. [KVCacheManager][vllm.v1.core.kv_cache_manager.KVCacheManager] allocates different numbers of blocks to different layers according to its attention type.
 
 For full-attention-only models a slab is one block, and the page size is straightforward, defined as:
 
@@ -52,7 +52,7 @@ $$
 \text{page_size} = \text{block_size} \times \text{num_hidden_layers} \times \text{kv_hidden_size}
 $$
 
-In hybrid models, `num_hidden_layers` and `kv_hidden_size` vary by layer type, so the page sizes of the groups differ. The cases below show how the groups are formed and how a slab holds the blocks of each.
+In hybrid models, `num_hidden_layers` and `kv_hidden_size` vary by layer type, so the blocks of the groups differ in bytes. The cases below show how the groups are formed and how a slab holds the blocks of each.
 
 ### Case 1: toy model
 
@@ -121,10 +121,10 @@ This case happens in Gemma-3 series models, and models in case 2 but with eagle 
 
 ### Case 4: different `kv_hidden_size` (mainly hybrid mamba models)
 
-Some architectures (e.g., Bamba, Minimax) interleave standard attention layers with Mamba layers, where each Mamba layer's state can be much larger than an attention layer's page. Groups keep their own page sizes, and a slab holds a different number of blocks for each group:
+Some architectures (e.g., Bamba, Minimax) interleave standard attention layers with Mamba layers, where each Mamba layer's state can be much larger than an attention layer's block. A slab holds a different number of blocks for each group:
 
-- A slab is at least as large as the largest page of any group, which is usually one Mamba state.
-- A group with smaller pages puts several blocks side by side in each slab. A request of that group takes whole slabs and holds every block in them.
+- A slab is at least as large as the largest block of any group, which is usually one Mamba state.
+- A group with smaller blocks puts several side by side in each slab. A request of that group takes whole slabs and holds every block in them.
 - The slab size is chosen, between one and four of the largest blocks, so that the blocks of a `max_model_len` request take the fewest bytes.
 
 For example, if one Mamba state takes as many bytes as 12 attention blocks, a slab holds either one Mamba state or 12 attention blocks. The attention layers keep the `block_size` their backend prefers.

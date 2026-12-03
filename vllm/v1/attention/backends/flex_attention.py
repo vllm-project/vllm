@@ -1041,14 +1041,9 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
 
         block_size = self.kv_cache_spec.block_size
         max_possible_seq_len = self.model_config.max_model_len
-        if self.uses_paged_kv:
-            # The layer's (num_blocks, num_kv_heads, block_size, 2 * head_size).
-            kv_cache = self.kv_cache_layer.kv_cache
-            total_cache_tokens = kv_cache.shape[0] * kv_cache.shape[2]
-        else:
-            # No KV cache: the block table holds only the null block.
-            total_cache_tokens = block_size
-        num_blocks = total_cache_tokens // block_size
+        # Without a KV cache the block table holds only the null block.
+        num_blocks = self.kv_cache_layer.kv_cache.shape[0] if self.uses_paged_kv else 1
+        total_cache_tokens = num_blocks * block_size
 
         inverse_block_table = physical_to_logical_mapping(
             block_table_tensor, seq_lens, block_size, num_blocks

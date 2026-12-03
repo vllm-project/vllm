@@ -128,8 +128,8 @@ class KVBlockZeroer:
         Per-layer views are standardized `[B, H, N, C]` with blocks at dim 0; dims
         physically outside B (separate head groups under LHBNC) each get their own
         segment. A segment's page spans everything inside its block, so under BHLNC it
-        also covers the block's other layers -- safe, since block IDs are global pool
-        indices and a newly allocated block owns its whole tile.
+        also covers the block's other layers -- safe, since a newly allocated block
+        owns its whole tile.
 
         Only AttentionSpec layers are processed; Mamba layers are skipped.
         """
@@ -470,7 +470,7 @@ def allocate_kv_cache(
 
     kv_caches: dict[str, torch.Tensor] = {}
     for tensor in kv_cache_config.kv_cache_tensors:
-        _, spec = layer_spec_for_tensor(kv_cache_config, tensor)
+        spec = layer_spec_for_tensor(kv_cache_config, tensor)
         if not spec.has_layer_views:
             kv_caches.update((name, buf) for name in tensor.layers)
             continue
@@ -484,15 +484,14 @@ def allocate_kv_cache(
 
 def layer_spec_for_tensor(
     kv_cache_config: KVCacheConfig, tensor: KVCacheTensor
-) -> tuple[int, KVCacheSpec]:
-    """Cache group index and per-layer spec of the layers tensor places."""
+) -> KVCacheSpec:
+    """Per-layer spec of the layers tensor places."""
     layer_name = tensor.layers[0]
-    group_id, group = next(
-        (group_id, group)
-        for group_id, group in enumerate(kv_cache_config.kv_cache_groups)
+    return next(
+        group.kv_cache_specs[layer_name]
+        for group in kv_cache_config.kv_cache_groups
         if layer_name in group.layer_names
     )
-    return group_id, group.kv_cache_specs[layer_name]
 
 
 def _allocate_kv_cache_buffer(raw_size: int, device: torch.device) -> torch.Tensor:

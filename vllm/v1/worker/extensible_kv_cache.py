@@ -250,7 +250,7 @@ class ExtensibleKVCache:
         for tensor in kv_cache_config.kv_cache_tensors:
             if tensor.host_resident:
                 continue
-            _, spec = layer_spec_for_tensor(kv_cache_config, tensor)
+            spec = layer_spec_for_tensor(kv_cache_config, tensor)
             if not spec.has_layer_views:
                 # Laid out by the layer itself over the raw buffer, as at
                 # allocation, now over just the committed blocks.
@@ -353,7 +353,7 @@ class ExtensibleKVCache:
             if tensor.host_resident:
                 committed.append(tensor)
                 continue
-            _, spec = layer_spec_for_tensor(kv_cache_config, tensor)
+            spec = layer_spec_for_tensor(kv_cache_config, tensor)
             for layer_idx, layer_name in enumerate(tensor.layers):
                 start = tensor.offset + layer_idx * tensor.layer_stride
                 segment, offset = self._locate(start)

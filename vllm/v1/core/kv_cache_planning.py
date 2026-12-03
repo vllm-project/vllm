@@ -193,7 +193,7 @@ def _pool_bytes_per_block_from_builder(
 
 
 def _get_layer_block_stride(spec: KVCacheSpec) -> int:
-    """A layer-outer block stride: the page padded to its alignment."""
+    """A layer-outer block stride: the block's bytes padded to its alignment."""
     return round_up(spec.page_size_bytes, spec.get_block_stride_alignment())
 
 
@@ -203,7 +203,7 @@ def _get_region_widths(
     """Bytes of each region of a slab.
 
     A block-outermost slab is one region holding whole blocks. A layer-outermost
-    slab has a region per layer, holding that layer's pages. Every group fills
+    slab has a region per layer, holding that layer's blocks. Every group fills
     the regions from the first one, `blocks_per_slab` blocks side by side in
     each. So a region is as wide as the widest blocks a group puts in it, and
     the regions that the layers of one spec take have one width.
@@ -430,7 +430,7 @@ def get_kv_cache_config_from_groups(
                 if not layout.is_block_compact:
                     # Head groups sit between a layer and its blocks.
                     assert block_stride == spec.page_size_bytes, (
-                        f"{layout.name} cannot pad pages"
+                        f"{layout.name} cannot pad blocks"
                     )
                     block_stride = None
             layer_stride, block_stride, _, _, _ = compute_layout_strides(
