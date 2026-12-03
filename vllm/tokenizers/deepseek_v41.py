@@ -110,6 +110,14 @@ def _normalize_messages(
             parts = []
             tool_references = []
             for block in content:
+                if isinstance(block, str):
+                    parts.append(text_escape(block))
+                    continue
+                if not isinstance(block, dict):
+                    raise ValueError(
+                        "DeepSeek V4.1 supports text and image content only; "
+                        f"got {block!r}"
+                    )
                 part_type = block.get("type")
                 if part_type in ("text", "input_text", "output_text"):
                     parts.append(text_escape(block.get("text", "")))
