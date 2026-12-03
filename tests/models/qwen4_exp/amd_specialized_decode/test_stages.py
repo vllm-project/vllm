@@ -68,14 +68,28 @@ SMALL = [w for w in WIDTHS if w <= 16]
 CODECS = ["bf16", "int4"]
 
 
+def _tp2_skip():
+    """TP2 needs the full 256-CU grid (`runtime.platform_reasons`)."""
+    if not _on_gfx950():
+        return []
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import BLOCKS
+
+    return [pytest.mark.skipif(BLOCKS < 256, reason=f"TP2 on {BLOCKS} CUs")]
+
+
 def tp_cases(tp2, tp1):
     """`pytest.param`s `(tp, *case)`: TP2's cases keep the ids they have
     without `tp`, TP1's are `tp1-<case>`."""
     params = []
     for tp, cases, prefix in ((2, tp2, ""), (1, tp1, "tp1-")):
+        marks = _tp2_skip() if tp == 2 else []
         for case in cases:
             case = case if isinstance(case, tuple) else (case,)
-            params.append(pytest.param(tp, *case, id=prefix + "-".join(map(str, case))))
+            params.append(
+                pytest.param(
+                    tp, *case, id=prefix + "-".join(map(str, case)), marks=marks
+                )
+            )
     return params
 
 
@@ -999,7 +1013,7 @@ def _gdn_kernel(sh, rows, out=True):
     return launch
 
 
-@pytest.mark.parametrize("tp, rows", tp_cases(WIDTHS, (32, 64)))
+@pytest.mark.parametrize("tp, rows", tp_cases(WIDTHS, (32, 64, 96, 128)))
 def test_gated_delta_net(harness, tp, rows):
     """Conv outputs and states, z, the recurrent states, the gated-norm core
     and out_proj through the exchange; padding rows (slot 0: rows 3 and the
@@ -1370,7 +1384,16 @@ def _skewed_picks(rows, gen):
         + [(w, "random", c) for w in (129, 136, 160, 192) for c in CODECS]
         + [(w, "random", c) for w in SMALL for c in CODECS]
         + [(w, "hot", "bf16") for w in (1, 4, 12)],
-        [(32, "hot", "bf16"), (64, "skewed", "bf16")],
+        [
+            (12, "random", "bf16"),
+            (16, "random", "int4"),
+            (32, "hot", "bf16"),
+            (64, "random", "bf16"),
+            (64, "skewed", "bf16"),
+            (96, "random", "bf16"),
+            (128, "random", "bf16"),
+            (128, "skewed", "bf16"),
+        ],
     ),
 )
 def test_moe(harness, tp, rows, routing, codec):
@@ -1381,6 +1404,7 @@ def test_moe(harness, tp, rows, routing, codec):
     split units as intermediate halves; 192 hot rows fill over half a grid, so
     do not."""
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import (
+        BLOCKS,
         E_ALL,
         EXPERTS,
         HIDDEN,
@@ -1468,9 +1492,11 @@ def test_moe(harness, tp, rows, routing, codec):
         assert marked == 0
         return
     assert marked == _split_assignments(ids)
-    if routing == "random" and rows >= 32:
+    if routing == "random" and rows >= 32 and BLOCKS == 256:
         assert marked == 0
-    if routing == "skewed" and rows >= 128:  # below, its units are whole
+    if (
+        routing == "skewed" and rows >= 128 and BLOCKS == 256
+    ):  # below, its units are whole
         assert marked > 0
     if routing == "hot":
         assert marked == (0 if rows == 192 else rows * SLOTS)
@@ -1563,7 +1589,14 @@ def small_moe_weights():
             (12, "picked", "bf16"),
             (12, "inactive", "bf16"),
         ],
-        [(1, "picked", "bf16"), (12, "picked", "bf16")],
+        [
+            (1, "picked", "bf16"),
+            (8, "random", "bf16"),
+            (8, "hot", "bf16"),
+            (8, "picked", "int4"),
+            (12, "picked", "bf16"),
+            (12, "inactive", "bf16"),
+        ],
     ),
 )
 def test_moe_small(harness, small_moe_weights, tp, rows, routing, codec):
@@ -1691,20 +1724,22 @@ def test_moe_small(harness, small_moe_weights, tp, rows, routing, codec):
 
 
 def test_decode_widths_take_every_capture_size():
-    """Every CUDA graph capture size in 1-192 at TP2, 1-64 at TP1, gets a
+    """Every CUDA graph capture size in 1-192 at TP2, 1-64 at TP1 (128 CUs:
+    1-128), gets a
     build (vLLM pads a step to the smallest captured width that holds it),
     and a build of any width in that range is valid; a TP the kernels are not
     built for has none."""
     from vllm.config import CompilationConfig, VllmConfig
     from vllm.models.qwen4_exp.amd.specialized_decode.runtime import decode_widths
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.layer import LayerBuild
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import BLOCKS
 
     widths = (1, 2, 3, 4, 8, 12, 16, 24, 32, 64, 128, 129, 136, 160, 184, 192)
     config = VllmConfig()
     config.compilation_config = CompilationConfig(
         cudagraph_capture_sizes=[*widths, 193, 200, 256]
     )
-    for tp, cap in ((2, 192), (1, 64)):
+    for tp, cap in ((2, 192), (1, 128 if BLOCKS == 128 else 64)):
         config.parallel_config.tensor_parallel_size = tp
         assert decode_widths(config) == tuple(w for w in widths if w <= cap)
         for rows in range(1, cap + 1):
@@ -2217,7 +2252,7 @@ def _qsa_proj_kernel(sh, rows):
 
 
 @pytest.mark.parametrize(
-    "tp, rows", tp_cases([1, 4, 8, 16, 128, 136, 192], (1, 16, 64))
+    "tp, rows", tp_cases([1, 4, 8, 16, 128, 136, 192], (1, 16, 64, 128))
 )
 def test_qsa_proj(harness, tp, rows):
     """qsa_front's projection phase: `x @ W_qkv.T` and `x @ W_ix.T` (bf16
@@ -2858,7 +2893,9 @@ def _two_sided_qsa_attn() -> dict:
     }
 
 
-@pytest.mark.parametrize("tp", [2, 1], ids=["tp2", "tp1"])
+@pytest.mark.parametrize(
+    "tp", [pytest.param(2, id="tp2", marks=_tp2_skip()), pytest.param(1, id="tp1")]
+)
 def test_two_sided_numerics_report(harness, monkeypatch, tp):
     """Two-sided `mono` vs `stock vLLM/AITER` vs `exact float64` comparison
     across dense MXFP4 GEMM, GDN, MoE (small and wide), and QSA sparse

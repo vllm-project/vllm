@@ -62,8 +62,26 @@ SLOTS = TOPK + 1  # a row's routed experts, then the shared one (expert 512)
 E_ALL = EXPERTS + 1  # routed experts + the fused shared expert
 assert SHARED_INTER == MOE_INTER  # the shared expert runs as routed expert 512
 
-# the execution model: one CTA per CU of an MI355X, all co-resident
-BLOCKS = 256
+# the execution model: one CTA per CU, all co-resident; the grids the kernels
+# are planned for: 256 CUs (MI355X, TP1 or TP2), 128 (MI350P, TP1)
+GRIDS = (128, 256)
+
+
+def device_cus() -> int | None:
+    """The current GPU's CU count; None without a visible GPU."""
+    import torch
+
+    if not torch.cuda.is_available():
+        return None
+    from vllm.platforms import current_platform
+
+    return current_platform.num_compute_units(torch.accelerator.current_device_index())
+
+
+# the grid of this process's GPU (256 without one, or for a CU count outside
+# GRIDS, which the runtime refuses); part of every build's JIT cache key
+BLOCKS = device_cus() or 256
+BLOCKS = BLOCKS if BLOCKS in GRIDS else 256
 THREADS = 256
 WAVES = THREADS // 64
 LDS_BYTES = 160 * 1024
@@ -71,9 +89,10 @@ LDS_BYTES = 160 * 1024
 # rows a step: the CUDA graph capture sizes in `MIN_TOKENS .. Shard.MAX_TOKENS`
 # get a build
 MIN_TOKENS = 1
-# TP1 stops at 64: the gain over vLLM's TP1 decode falls with the width, and an
-# earlier TP1 build of these kernels was slower than it above 64 rows
-_MAX_TOKENS = {1: 64, 2: 192}
+# TP1 stops at 64 on 256 CUs: the gain over vLLM's TP1 decode falls with the
+# width, and an earlier TP1 build was slower than it above 64 rows; on 128 CUs
+# it stays ahead or level up to 128 rows
+_MAX_TOKENS = {1: 128 if BLOCKS == 128 else 64, 2: 192}
 
 
 class Shard(NamedTuple):

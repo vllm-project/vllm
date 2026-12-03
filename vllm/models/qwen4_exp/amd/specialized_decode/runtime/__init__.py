@@ -172,14 +172,14 @@ def unsupported(vllm_config) -> list[str]:
     layers = getattr(text, "num_hidden_layers", 0)
     if layers > L.MAX_LAYERS:
         reasons.append(f"{layers} decoder layers (at most {L.MAX_LAYERS})")
-    return reasons + platform_reasons()
+    return reasons + platform_reasons(pc.tensor_parallel_size)
 
 
 def text_shapes(text) -> tuple:
     return tuple(getattr(text, name, None) for name in L.SHAPE_NAMES)
 
 
-def platform_reasons() -> list[str]:
+def platform_reasons(tp: int) -> list[str]:
     from vllm.platforms import current_platform
 
     if not current_platform.is_rocm():
@@ -187,13 +187,15 @@ def platform_reasons() -> list[str]:
     from vllm.platforms.rocm import on_gfx950
 
     if not on_gfx950():
-        return ["this GPU (gfx950 / MI355X only)"]
-    import torch
-
-    cus = current_platform.num_compute_units(torch.accelerator.current_device_index())
-    if cus != L.BLOCKS:
-        # every CTA of a launch must be resident: a partitioned GPU deadlocks
-        return [f"{cus} CUs (a partitioned GPU; the kernels need {L.BLOCKS})"]
+        return ["this GPU (gfx950 / MI355X or MI350P only)"]
+    # every CTA of a launch must be resident, one a CU: a partitioned GPU
+    # deadlocks
+    cus = L.device_cus()
+    if cus not in L.GRIDS:
+        grids = " or ".join(str(n) for n in L.GRIDS)
+        return [f"{cus} CUs (a partitioned GPU; the kernels need {grids})"]
+    if cus < 256 and tp != 1:
+        return [f"TP{tp} on {cus} CUs (TP1 only below 256 CUs)"]
     return []
 
 

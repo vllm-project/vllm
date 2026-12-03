@@ -883,6 +883,7 @@ def _tp2_worker(rank: int, port: int) -> None:
 
 
 @multi_gpu_test(num_gpus=2)
+@pytest.mark.skipif(L.BLOCKS < 256, reason=f"TP2 on {L.BLOCKS} CUs")
 def test_tp2_specialized_decode_layers():
     """Run the 3-layer TP2 specialized-decode verification across 2 GPUs."""
     from vllm.utils.network_utils import get_open_port

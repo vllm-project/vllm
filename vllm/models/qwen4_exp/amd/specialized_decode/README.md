@@ -1,7 +1,8 @@
 # Qwen3.8-Flash-Next specialized decode (wide)
 
-`--monokernel` on MI355X/gfx950 runs each pure decode step of 1 to 192 rows at
-TP2 or 1 to 64 rows at TP1 of Qwen3.8-Flash-Next
+`--monokernel` on gfx950 runs each pure decode step of 1 to 192 rows at TP2 or
+1 to 64 rows at TP1 on MI355X, and of 1 to 128 rows at TP1 on MI350P, of
+Qwen3.8-Flash-Next
 (`amd/Qwen3.8-Flash-Next-Quark-MXFP4`) as one persistent FlyDSL launch per
 decoder layer (`runtime/decode.py`, `wide/layer.py`):
 
@@ -13,14 +14,14 @@ decoder layer (`runtime/decode.py`, `wide/layer.py`):
 The embedding, the PLE layer, the final mixer, the head and sampling stay
 vLLM's. Steps of a width without a build, prefill and mixed steps run vLLM's
 forward. The kernels are built for each of the deployment's CUDA graph capture
-sizes in 1-192 (TP2) or 1-64 (TP1); a decode step runs the smallest captured
+sizes in 1-192 (TP2) or 1-64 (TP1; MI350P: 1-128); a decode step runs the smallest captured
 width that holds it (vLLM's graph padding), so capture sizes 1, 2, 4, 8, 16
 serve 3 rows at width 4 and 12 at 16.
 
 To serve decode steps above 128 rows on these kernels at TP2, include capture
 sizes up to 192 (for example 136, 144, 152, 160, 168, 176, 184, 192). Every
 added size builds four layer kernels, increasing cold-start compilation time.
-Steps above 192 rows (TP1: 64) run vLLM's forward; include graph capture sizes
+Steps above 192 rows (TP1: 64; MI350P: 128) run vLLM's forward; include graph capture sizes
 up to `--max-num-seqs` to avoid uncaptured decode steps on that path.
 
 At TP1 a QSA layer's indexer and attention run vLLM's own, between `qsa_front`
@@ -61,9 +62,10 @@ schedule (`wide/stages/moe.py`, `experts`) adapts to the step's distribution:
 
 ## Supported
 
-- TP1 or TP2 on dedicated, unpartitioned GPUs (256 CUs, one CTA per CU), Model
+- TP1 or TP2 on dedicated, unpartitioned MI355X GPUs (256 CUs), or TP1 on
+  MI350P (128 CUs), one CTA per CU, Model
   Runner V2, FULL CUDA graphs for decode (PIECEWISE steps run vLLM's forward);
-- pure decode of 1-192 rows at TP2, 1-64 at TP1 (graph padding rows are inert:
+- pure decode of 1-192 rows at TP2, 1-64 at TP1 (MI350P: 1-128) (graph padding rows are inert:
   their GDN state slot is the null block);
 - HC sequence parallelism (`--enable-hc-sp`): stock steps keep their sharded
   layout; specialized steps run every row, including the PLE, on every rank;
@@ -85,7 +87,8 @@ connectors, routed-expert capture, speculative decoding, sleep mode, CPU
 weight offload, weight updates, GDN prefix caching, other GDN cache dtypes,
 an unfused shared expert, `STOCK_TORCH_COMPILE`, batch-invariant mode
 (`VLLM_BATCH_INVARIANT=1`), other model shapes, no capture size in 1-192
-(TP1: 1-64), a platform other than unpartitioned gfx950); the loaded model (every layer's modules, quantization methods,
+(TP1: 1-64; MI350P: 1-128), TP2 on MI350P, a platform other than unpartitioned
+MI355X or MI350P); the loaded model (every layer's modules, quantization methods,
 weight layouts and shapes); the GDN caches at every bind (dtypes, shapes,
 dense slots). The TP ranks agree on every stage.
 
@@ -124,7 +127,7 @@ with the following intentional differences vs stock `main`:
   the rank's own mailbox.
 - **Width regimes:** `1-12` (small-batch MoE + resident-K GEMMs + tagged
   handoffs), `13-16` (resident-K GEMMs + tagged handoffs, regular MoE),
-  `17-192` (batch-tiled GEMMs + regular MoE), and `>192` (TP1: `>64`; falls
+  `17-192` (batch-tiled GEMMs + regular MoE), and `>192` (TP1: `>64`, MI350P `>128`; falls
   back to stock vLLM forward).
 
 ## Failure

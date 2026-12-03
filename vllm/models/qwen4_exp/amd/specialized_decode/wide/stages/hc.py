@@ -65,12 +65,15 @@ from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import tagged, til
 
 DOWN_SPLITS = 40  # K slices of the down GEMM: 6 row groups x 40 = 240 units
 DOWN_KW_SPLITS = 5  # resident widths: 21 K-wave row tiles x 5 = 105 units
-DOWN_KW_COLD = 10  # and when none of their weights were issued ahead: 210
+# and when none of their weights were issued ahead: 210, on 256 CTAs; on fewer
+# the 105 of the warm split, so a down unit still has a CTA of its own
+DOWN_KW_COLD = 10 if BLOCKS >= 256 else DOWN_KW_SPLITS
 UP_COLS = 16  # columns of every stream a mix_up unit covers
 MIXED = LOWRANK + HC  # the down GEMM's rows that are used
 UP_CHUNKS = -(-LOWRANK // tiled.CHUNK)  # the up GEMM's K chunks
 UP_UNITS = HIDDEN // UP_COLS
-assert UP_UNITS < BLOCKS  # ``inject`` runs on a CTA without a mix_up unit
+# past the grid (128 CTAs) a CTA runs a second mix_up unit after its first
+UP_REPEAT = UP_UNITS > BLOCKS
 
 
 def down_plan(rows: int = MAX_TOKENS, cold: bool = False):
@@ -183,10 +186,12 @@ def mix_words(rows: int) -> tuple[int, int]:
 
 def _mix_ctas(rows: int):
     """The first CTA of the resident mix's down units and of its mix_up units.
-    CTAs `0 .. rows` take none: they finish a block's combine (a wave a
-    (row, stream)), the last to reach the barrier before a mix, where a CTA's
-    issued weights would hold it."""
-    return rows, BLOCKS - UP_UNITS
+    CTAs `0 .. rows` take no down unit: they finish a block's combine (a wave
+    a (row, stream)), the last to reach the barrier before a mix, where a CTA's
+    issued weights would hold it. A down unit has a CTA of its own (an owner
+    polls the other splits, which must not wait behind it on its CTA)."""
+    assert rows + down_plan(rows).units <= BLOCKS, (rows, BLOCKS)
+    return rows, max(BLOCKS - UP_UNITS, 0)
 
 
 def mix_issue(g, w_di, w_up, rows: int):
@@ -250,21 +255,23 @@ def mix_resident(
         )
     if const_expr(pending is None):
         up_w = _up_issue(g, w_up, rows)
+    up = (
+        g,
+        up_gemm,
+        red,
+        tagged.Pairs(g, low, LOWRANK, tag),
+        tiled.Bf16Weights(w_up, HC_HIDDEN, LOWRANK),
+        state,
+        rrms,
+        norm_w,
+        x_out,
+        rows,
+    )
     if g.bid >= u0:
-        _up_unit(
-            g,
-            up_gemm,
-            red,
-            tagged.Pairs(g, low, LOWRANK, tag),
-            tiled.Bf16Weights(w_up, HC_HIDDEN, LOWRANK),
-            state,
-            rrms,
-            norm_w,
-            x_out,
-            rows,
-            g.bid - u0,
-            up_w,
-        )
+        _up_unit(*up, g.bid - u0, up_w)
+    if const_expr(UP_REPEAT):
+        for unit in range(g.bid + BLOCKS, UP_UNITS, BLOCKS):
+            _up_unit(*up, unit, None)
 
 
 @traced
@@ -365,6 +372,8 @@ class UpLoads(TraceInvariant):
     widths, whose mix is one phase (`mix_resident`)."""
 
     def __init__(self, g, gemm, w_up, state, rrms, norm_w, rows: int):
+        if UP_REPEAT:  # a CTA's later units issue their own loads
+            self.src = (fx.Int64(state), fx.Int64(rrms), fx.Int64(norm_w))
         live = g.bid < i32(UP_UNITS)
         col = g.bid * UP_COLS + g.lane // 16 * 4
         self.weights = gemm.preload(
@@ -412,6 +421,16 @@ def mix_up(g, gemm, red, down, w_up, x_out, rows: int, pre):
     order. `pre`: the CTA's `UpLoads`."""
     weights = tiled.Bf16Weights(w_up, HC_HIDDEN, LOWRANK)
     src = tiled.Source(down, LOWRANK)
+    if const_expr(UP_REPEAT):
+        _up_unit(
+            g, gemm, red, src, weights, None, None, None, x_out, rows, g.bid, None, pre
+        )
+        state, rrms, norm_w = pre.src
+        for unit in range(g.bid + BLOCKS, UP_UNITS, BLOCKS):
+            _up_unit(
+                g, gemm, red, src, weights, state, rrms, norm_w, x_out, rows, unit, None
+            )
+        return
     for unit in range(g.bid, UP_UNITS, BLOCKS):
         _up_unit(
             g, gemm, red, src, weights, None, None, None, x_out, rows, unit, None, pre
