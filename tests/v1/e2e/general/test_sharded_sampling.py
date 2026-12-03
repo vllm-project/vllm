@@ -345,7 +345,6 @@ def test_inkling2_sharded_sampling_outputs_match(
     from tests.models.inkling2.test_model import TINY_CONFIG, _write_model
 
     _configure_test_environment(monkeypatch)
-    # On ROCm this also writes the MXFP8 quant config its experts require.
     model_path = _write_model(tmp_path, TINY_CONFIG)
     prompts = [
         {"prompt_token_ids": list(range(2 + 100 * i, 10 + 100 * i + i))}

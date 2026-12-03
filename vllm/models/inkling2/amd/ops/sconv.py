@@ -3,7 +3,7 @@
 """Inkling2 short convolution over a paged sliding-window conv-state cache.
 
 The cache (`[num_blocks, H, N, D]`, see `InklingConvState` in
-`vllm/models/inkling2/sconv.py`) stores each stream's conv input at every
+`vllm/models/inkling2/amd/sconv.py`) stores each stream's conv input at every
 absolute position. Per token, one launch writes the current input to its slot
 and convolves the `W` taps ending at its position: taps inside this forward
 are read from `x`, earlier taps from the paged cache, and taps before
@@ -487,7 +487,7 @@ def shift_rel_proj(rel_proj: torch.Tensor, is_local: bool) -> torch.Tensor:
     return torch.cat([proj.masked_fill(outside[:, None], 0), pad], 1).contiguous()
 
 
-@triton.jit
+@triton.jit(do_not_specialize_on_alignment=["T"])
 def _attn_prologue_kernel(
     k_ptr,  # [T, H * D] K projection
     v_ptr,  # [T, H * D] V projection

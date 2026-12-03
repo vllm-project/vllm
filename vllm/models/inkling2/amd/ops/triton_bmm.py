@@ -14,6 +14,7 @@ from dataclasses import dataclass
 
 import torch
 
+from vllm.platforms.rocm import on_gfx950
 from vllm.triton_utils import tl, triton
 
 from .mxfp8 import _scale_offsets
@@ -112,13 +113,6 @@ def _mxfp8_bmm_kernel(
     tl.store(out_ptrs, acc.to(tl.bfloat16), row_mask)
 
 
-@functools.cache
-def _gfx950_lds() -> bool:
-    from vllm.platforms.rocm import get_cdna_version
-
-    return get_cdna_version() == 4
-
-
 def bmm(
     act: torch.Tensor,
     act_scale: torch.Tensor,
@@ -164,6 +158,6 @@ def bmm(
         # Two stages of the 128 x 128 x 256 block need 66,560 B of LDS: gfx950
         # has 160 KB, gfx942 64 KB. gfx942's smaller blocks fit two stages,
         # but they slowed decode by 4-13% from 16 requests up on MI300X.
-        num_stages=2 if _gfx950_lds() else 1,
+        num_stages=2 if on_gfx950() else 1,
     )
     return out

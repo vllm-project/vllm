@@ -396,7 +396,7 @@ class Inkling2DSparkDecoder(nn.Module):
         return all_reduce_add_rmsnorm(x, residual, self.norm)
 
 
-class Inkling2DSparkModel(nn.Module):
+class Inkling2DSparkModel(nn.Module):  # unref: ignore[unused-class]
     """DSpark draft for Inkling2; plugged in by `Inkling2DSparkSpeculator`."""
 
     # The speculator this is a draft model of (see SpeculativeDraftModel).
