@@ -550,6 +550,7 @@ class CoreEngineActorManager:
         env_vars_list = get_env_vars_to_copy(
             destination=actor_class.__name__,
             exclude_vars=WORKER_SPECIFIC_ENV_VARS,
+            additional_vars=set(current_platform.additional_env_vars),
         )
         self.env_vars_dict = {
             name: os.environ[name] for name in env_vars_list if name in os.environ
