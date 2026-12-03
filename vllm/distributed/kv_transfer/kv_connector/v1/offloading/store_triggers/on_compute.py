@@ -35,7 +35,7 @@ logger = init_logger(__name__)
 
 
 class OnComputeStoreHandler(StoreTriggerHandler):
-    """Stores computed chunks and retained recurrent states at request finish."""
+    """Offers each chunk when its KV data is computed (StoreTrigger.ON_COMPUTE)."""
 
     trigger = StoreTrigger.ON_COMPUTE
 

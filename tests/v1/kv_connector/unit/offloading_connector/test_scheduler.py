@@ -72,9 +72,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers impo
     OnComputeStoreHandler,
     OnHandoffStoreHandler,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.boundary import (  # noqa: E501
-    build_aligned_boundary_store_jobs,
-)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
     OffloadingConnector,
 )
@@ -627,28 +624,14 @@ def _on_handoff(scheduler: OffloadingConnectorScheduler) -> OnHandoffStoreHandle
 
 
 def _partial_tail_store_jobs(
-    scheduler: OffloadingConnectorScheduler, scheduler_output: SchedulerOutput
+    scheduler: OffloadingConnectorScheduler, scheduler_output: Any
 ) -> dict[int, TransferJob]:
+    if not hasattr(scheduler_output, "finished_req_ids"):
+        scheduler_output.finished_req_ids = set()
     handler = _on_handoff(scheduler)
     sink = scheduler_module._StoreJobSink(scheduler, StoreTrigger.ON_HANDOFF)
     handler.build_store_jobs(scheduler_output, scheduler._req_status, sink)
     return sink.jobs
-
-
-def _output_with_boundary_state_offloads(
-    boundary_state_offloads: dict[str, list[tuple[int, int, int]]],
-    *,
-    num_scheduled_tokens: dict[str, int] | None = None,
-) -> SchedulerOutput:
-    output = SchedulerOutput.make_empty()
-    output.kv_connector_block_state = KVConnectorBlockState(
-        req_ids=set(),
-        resolve_block_ids={}.__getitem__,
-        boundary_state_offloads=boundary_state_offloads,
-    )
-    if num_scheduled_tokens is not None:
-        output.num_scheduled_tokens = num_scheduled_tokens
-    return output
 
 
 def _store_jobs(
@@ -683,7 +666,13 @@ def test_partial_tail_store_uses_attention_and_recurrent_cow_sources():
         lambda keys, req_context, trigger: generate_store_output(keys)
     )
 
-    output = _output_with_boundary_state_offloads({"req": [(1, 99, 28)]})
+    output = SimpleNamespace(
+        kv_connector_block_state=KVConnectorBlockState(
+            req_ids=set(),
+            resolve_block_ids={}.__getitem__,
+            boundary_state_offloads={"req": [(1, 99, 28)]},
+        )
+    )
     jobs = _partial_tail_store_jobs(scheduler, output)
 
     assert len(jobs) == 1
@@ -745,7 +734,13 @@ def test_aligned_boundary_store_uses_exact_source_with_partial_tail():
         lambda keys, req_context, trigger: generate_store_output(keys)
     )
 
-    output = _output_with_boundary_state_offloads({"req": [(1, 98, 16), (1, 99, 28)]})
+    output = SimpleNamespace(
+        kv_connector_block_state=KVConnectorBlockState(
+            req_ids=set(),
+            resolve_block_ids={}.__getitem__,
+            boundary_state_offloads={"req": [(1, 98, 16), (1, 99, 28)]},
+        )
+    )
     jobs = _partial_tail_store_jobs(scheduler, output)
 
     assert len(jobs) == 2
@@ -772,13 +767,10 @@ def test_aligned_boundary_store_maps_sparse_group_id_to_dense_transfer_slot():
         lambda keys, req_context, trigger: generate_store_output(keys)
     )
 
+    handler = _on_handoff(scheduler)
     sink = scheduler_module._StoreJobSink(scheduler, StoreTrigger.ON_HANDOFF)
-    build_aligned_boundary_store_jobs(
-        scheduler.config,
-        scheduler._events_tracker,
-        {"req": [(1, 98, 16)]},
-        scheduler._req_status,
-        sink,
+    handler._build_aligned_boundary_store_jobs(
+        {"req": [(1, 98, 16)]}, scheduler._req_status, sink
     )
     [job_id] = sink.jobs
     job = sink.jobs[job_id]
@@ -812,7 +804,12 @@ def test_aligned_boundary_store_flushes_before_block_reuse(cow_reuse):
         lambda keys, req_context, trigger: generate_store_output(keys)
     )
 
-    output = _output_with_boundary_state_offloads({"req": [(1, 99, 16)]})
+    output = SchedulerOutput.make_empty()
+    output.kv_connector_block_state = KVConnectorBlockState(
+        req_ids=set(),
+        resolve_block_ids={}.__getitem__,
+        boundary_state_offloads={"req": [(1, 99, 16)]},
+    )
     meta = scheduler.build_connector_meta(output)
     assert isinstance(meta, OffloadingConnectorMetadata)
     [job_id] = meta.store_jobs
@@ -1027,7 +1024,13 @@ def test_partial_tail_store_addresses_each_group_block_size_under_dcp():
 
     # boundary 44 = last hash boundary of a 46-token prompt: inside the second
     # full-attention block (idx 1) and the third recurrent block (idx 2)
-    output = _output_with_boundary_state_offloads({"req": [(1, 99, 44)]})
+    output = SimpleNamespace(
+        kv_connector_block_state=KVConnectorBlockState(
+            req_ids=set(),
+            resolve_block_ids={}.__getitem__,
+            boundary_state_offloads={"req": [(1, 99, 44)]},
+        )
+    )
     jobs = _partial_tail_store_jobs(scheduler, output)
 
     assert len(jobs) == 1
@@ -1065,7 +1068,13 @@ def test_partial_tail_store_skips_aligned_boundary_under_dcp():
         lambda keys, req_context, trigger: generate_store_output(keys)
     )
     # 64 is a full-attention chunk boundary: handled by the aligned path only
-    output = _output_with_boundary_state_offloads({"req": [(1, 99, 64)]})
+    output = SimpleNamespace(
+        kv_connector_block_state=KVConnectorBlockState(
+            req_ids=set(),
+            resolve_block_ids={}.__getitem__,
+            boundary_state_offloads={"req": [(1, 99, 64)]},
+        )
+    )
     jobs = _partial_tail_store_jobs(scheduler, output)
     assert len(jobs) == 1
     [job] = jobs.values()
@@ -1089,8 +1098,16 @@ def _dcp_partial_tail_store(
     _as_mock(scheduler.manager.prepare_store).side_effect = (
         lambda keys, req_context, trigger: generate_store_output(keys)
     )
-    output = _output_with_boundary_state_offloads({"req": handoff})
-    return _partial_tail_store_jobs(scheduler, output)
+    return _partial_tail_store_jobs(
+        scheduler,
+        SimpleNamespace(
+            kv_connector_block_state=KVConnectorBlockState(
+                req_ids=set(),
+                resolve_block_ids={}.__getitem__,
+                boundary_state_offloads={"req": handoff},
+            )
+        ),
+    )
 
 
 @pytest.mark.cpu_test
@@ -1469,12 +1486,8 @@ def test_sparse_group_miss_registers_shared_prefix_junction():
         lambda keys, req_context, trigger: generate_store_output(keys)
     )
     sink = scheduler_module._StoreJobSink(scheduler, StoreTrigger.ON_HANDOFF)
-    build_aligned_boundary_store_jobs(
-        scheduler.config,
-        scheduler._events_tracker,
-        {"req": [(1, 77, 16)]},
-        scheduler._req_status,
-        sink,
+    _on_handoff(scheduler)._build_aligned_boundary_store_jobs(
+        {"req": [(1, 77, 16)]}, scheduler._req_status, sink
     )
     [job_id] = sink.jobs
     stored.update(scheduler._job_statuses[job_id].keys)
@@ -2739,7 +2752,13 @@ def test_partially_stored_handoff_is_reported():
     req_status.group_states[1].block_ids[:] = [0, 21]
     _as_mock(scheduler.manager.prepare_store).side_effect = _consume_at_most([1])
 
-    output = _output_with_boundary_state_offloads({"req": [(1, 99, 28)]})
+    output = SimpleNamespace(
+        kv_connector_block_state=KVConnectorBlockState(
+            req_ids=set(),
+            resolve_block_ids={}.__getitem__,
+            boundary_state_offloads={"req": [(1, 99, 28)]},
+        )
+    )
     jobs = _partial_tail_store_jobs(scheduler, output)
 
     [job] = jobs.values()
@@ -7622,9 +7641,14 @@ class TestMambaHybridOffloadServing:
         req_status.group_states[0].block_ids[:] = list(range(1, n_full + 1))
         req_status.group_states[1].block_ids[:] = list(range(101, 101 + n_mamba + 1))
 
-        out = _output_with_boundary_state_offloads(
-            {"A": [(1, 101, self.MAMBA_BLOCK)]},
+        out = SimpleNamespace(
             num_scheduled_tokens={"A": self.PROMPT_TOKENS},
+            finished_req_ids=set(),
+            kv_connector_block_state=KVConnectorBlockState(
+                req_ids=set(),
+                resolve_block_ids={}.__getitem__,
+                boundary_state_offloads={"A": [(1, 101, self.MAMBA_BLOCK)]},
+            ),
         )
         _partial_tail_store_jobs(scheduler, out)
         _store_jobs(scheduler, out)
@@ -7916,8 +7940,8 @@ def test_sparse_mamba_decode_checkpoint_reset_flushes_store():
 
 
 @pytest.mark.cpu_test
-def test_sparse_mamba_decode_checkpoint_skips_in_flight_stop():
-    """An EOS with a later decode still in flight leaves only the prompt state."""
+def test_sparse_mamba_decode_checkpoint_keeps_boundary_with_in_flight_stop():
+    """An in-flight token past the boundary does not drop the block Core retained."""
     engine = _make_sparse_mamba_offload_engine(async_scheduling=True)
     try:
         producer = create_request(num_tokens=52, block_size=16, max_tokens=64)
@@ -7966,7 +7990,7 @@ def test_sparse_mamba_decode_checkpoint_skips_in_flight_stop():
         prompt_key = make_offload_key(producer.block_hashes[2], 1)
         decode_key = make_offload_key(producer.block_hashes[5], 1)
         assert manager.lookup(prompt_key, context) is LookupResult.HIT
-        assert manager.lookup(decode_key, context) is LookupResult.MISS
+        assert manager.lookup(decode_key, context) is LookupResult.HIT
     finally:
         engine.shutdown()
 
