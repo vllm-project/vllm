@@ -15,8 +15,8 @@ AITER `paged_attention_v1` / `unified_attention`. It runs a FlyDSL split-KV kern
   the longest request while there are well under two requests per CU (each request
   takes at least one workgroup);
 * sliding-window layers: vLLM's window (keys with `q_pos - k_pos < sliding_window`
-  are visible, the same mask as `unified_attention`'s `1 + window_size[0]`), with
-  equal splits per request.
+  are visible, the same mask as `unified_attention`'s `1 + window_size[0]`), split
+  per request by `pick_window_splits`.
 
 An optional output gate applies RMSNorm (no weight) x sigmoid(gate) per head in the
 merge kernels' epilogue.
