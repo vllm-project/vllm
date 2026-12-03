@@ -141,6 +141,7 @@ class ObjectStoreSecondaryTierManager(SecondaryTierManager):
         primary_kv_view: memoryview,
         tier_type: str,
         store_config: dict,
+        nixl_backend: str = "OBJ",
         prefix: str = "",
         io_threads: int = 4,
         enable_kv_events: bool = False,
@@ -152,7 +153,11 @@ class ObjectStoreSecondaryTierManager(SecondaryTierManager):
         offloading_spec: Offloading configuration.
         primary_kv_view: Memoryview of the primary tier's CPU KV cache.
         tier_type: Tier type identifier, set by SecondaryTierFactory.
-        store_config: Object store connection parameters (see ObjStoreConfig).
+        store_config: Object store connection parameters. Validated
+            against `ObjStoreConfig` or `InfiniaStoreConfig`, depending on
+            `nixl_backend`.
+        nixl_backend: Which NIXL object-store plugin to use: `OBJ` (default,
+            generic S3-compatible) or `INFINIA` (DDN Infinia).
         prefix: Key prefix prepended to all object keys.
         io_threads: Number of NIXL I/O threads. Only used by the OBJ
             backend; the INFINIA backend does not accept this parameter.
@@ -196,33 +201,31 @@ class ObjectStoreSecondaryTierManager(SecondaryTierManager):
         agent_config = nixl_agent_config(backends=[], capture_telemetry=True)
         self._agent = nixl_agent("ObjAgent", agent_config)
 
-        # Choose the NIXL backend and parameter mapping based on tier_type.
+        # Choose the NIXL backend and parameter mapping based on nixl_backend.
         #
-        # - "obj"     -> generic S3-compatible object store via the "OBJ" plugin
-        # - "infinia" -> Infinia object-store backend via the "INFINIA" plugin
-        if tier_type == "obj":
-            backend_name = "OBJ"
+        # - "OBJ"     -> generic S3-compatible object store
+        # - "INFINIA" -> DDN Infinia object-store backend
+        if nixl_backend == "OBJ":
             cfg = ObjStoreConfig(**store_config)
             params = cfg.to_nixl_params()
             # The OBJ plugin sizes its internal I/O thread pool from this.
             params["num_threads"] = str(io_threads)
-        elif tier_type == "infinia":
-            backend_name = "INFINIA"
+        elif nixl_backend == "INFINIA":
             cfg = InfiniaStoreConfig(**store_config)
             params = cfg.to_nixl_params()
             # The INFINIA plugin does not accept a num_threads parameter;
-            # its concurrency is tuned via sthreads/num_buffers/etc. instead.
+            # its concurrency is tuned via the other parameters.
         else:
             raise ValueError(
-                f"Unsupported tier_type {tier_type!r} for "
+                f"Unsupported nixl_backend {nixl_backend!r} for "
                 "ObjectStoreSecondaryTierManager"
             )
 
         # Remember which backend plugin this tier instance is bound to and
-        # the NIXL memory type used for object storage.  For all object-store
+        # the NIXL memory type used for object storage. For all object-store
         # plugins (including INFINIA), the mem_type is always "OBJ"; the
         # backend_name distinguishes which plugin implementation is active.
-        self._backend_name: str = backend_name
+        self._backend_name: str = nixl_backend
         self._mem_type: str = "OBJ"
 
         self._agent.create_backend(self._backend_name, params)

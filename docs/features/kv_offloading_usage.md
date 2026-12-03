@@ -345,19 +345,20 @@ PYTHONHASHSEED=<shared-value> vllm serve ...
 
 ### Object Store (OBJ)
 
-The object-store tier (`type: "obj"`) offloads blocks to an S3-compatible object store through the NIXL OBJ backend.
+The object-store tier (`type: "obj"`) offloads blocks to an object store through a NIXL object-store backend, selected via `nixl_backend`.
 
 | Key | Required | Default | Notes |
 | --- | --- | --- | --- |
 | `type` | yes | — | Must be `obj`. |
-| `store_config` | yes | — | Object store connection parameters (see below). |
+| `nixl_backend` | no | `OBJ` | Which NIXL object-store plugin to use: `OBJ` (generic S3-compatible) or `INFINIA` ([DDN Infinia](https://github.com/ai-dynamo/nixl/blob/main/src/plugins/infinia/README.md)). |
+| `store_config` | yes | — | Object store connection parameters, validated against `ObjStoreConfig` (for `OBJ`) or `InfiniaStoreConfig` (for `INFINIA`) — see below. |
 | `prefix` | no | `""` | Key prefix prepended to all object keys. |
-| `io_threads` | no | `4` | Number of NIXL OBJ backend I/O threads. |
+| `io_threads` | no | `4` | Number of NIXL OBJ backend I/O threads. `OBJ`-only; `INFINIA` does not accept this parameter. |
 | `enable_kv_events` | no | `false` | Publish `BlockStored` KV events (medium `STORAGE`) for successfully stored blocks. Requires KV cache events to be enabled globally. |
 | `locality` | no | unspecified | `LOCAL` or `REMOTE` relative to the publishing vLLM instance. Included in the tier's KV events only when explicitly configured. |
 | `access_mode` | no | `readwrite` | `read`, `write`, or `readwrite` (see [Secondary Tiers](#secondary-tiers)). |
 
-`store_config` fields:
+#### `store_config` for `nixl_backend: "OBJ"` (default)
 
 | Key | Required | Default | Notes |
 | --- | --- | --- | --- |
@@ -381,13 +382,7 @@ For example, to enable the accelerated (S3-over-RDMA) object-store engine of a s
 
 `type` selects the vendor-specific accelerated engine registered in the NIXL OBJ plugin; which values are available depends on the installed NIXL release (`dell` is the engine shipped in NIXL 1.5.2). `accelerated` without a `type` initializes an accelerated client that still transfers over plain S3 on that release.
 
-Object keys follow the same run-configuration digest scheme as the filesystem tier (see [On-Disk Layout](#on-disk-layout)) and are stored under the optional `prefix`. The [Cross-Process Sharing](#cross-process-sharing) behavior applies to shared buckets as well, so instances sharing a bucket produce identical keys for identical content; set a shared `PYTHONHASHSEED` if you want a custom seed. At startup the tier probes object store connectivity and fails fast with a configuration error if the bucket is unreachable.
-
-### Infinia
-
-The Infinia tier (`type: "infinia"`) offloads blocks to an Infinia object store through the NIXL INFINIA backend. It reuses the same `ObjectStoreSecondaryTierManager` as the `obj` tier, which shares the `prefix`, `io_threads`, `enable_kv_events`, `locality`, and `access_mode` fields, but identifies storage by cluster / tenant / subtenant / dataset instead of bucket / endpoint, and `store_config` takes `InfiniaStoreConfig` fields instead of `ObjStoreConfig` fields.
-
-`store_config` fields:
+#### `store_config` for `nixl_backend: "INFINIA"`
 
 | Key | Required | Example | Notes |
 | --- | --- | --- | --- |
@@ -397,6 +392,8 @@ The Infinia tier (`type: "infinia"`) offloads blocks to an Infinia object store 
 | `dataset` | no | `"red"` | Infinia dataset identifier. |
 
 The NIXL INFINIA plugin also accepts additional tuning parameters (thread counts, buffer/ring sizing, core masks, DMA-BUF, retries, batching, etc.) via `store_config`, a TOML config file, or environment variables. See the [NIXL INFINIA plugin README](https://github.com/ai-dynamo/nixl/blob/main/src/plugins/infinia/README.md) for the full, up-to-date parameter list and precedence rules across the three configuration methods.
+
+Object keys follow the same run-configuration digest scheme as the filesystem tier (see [On-Disk Layout](#on-disk-layout)) and are stored under the optional `prefix`. The [Cross-Process Sharing](#cross-process-sharing) behavior applies to shared buckets as well, so instances sharing a bucket produce identical keys for identical content; set a shared `PYTHONHASHSEED` if you want a custom seed. At startup the tier probes object store connectivity and fails fast with a configuration error if the bucket is unreachable.
 
 ### P2P (Including P/D)
 

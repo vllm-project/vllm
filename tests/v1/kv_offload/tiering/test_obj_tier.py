@@ -252,7 +252,7 @@ def _make_tier(
     offloading_spec: SimpleNamespace = _OFFLOADING_SPEC,
     primary_kv_view: memoryview | None = None,
     store_config: dict | None = None,
-    tier_type: str = "obj",
+    nixl_backend: str = "OBJ",
     **tier_kwargs,
 ) -> tuple[ObjectStoreSecondaryTierManager, MockNixlAgent]:
     """Create a tier backed by a fresh MockNixlAgent."""
@@ -261,7 +261,7 @@ def _make_tier(
         primary_kv_view = memoryview(tensor.numpy())
     if store_config is None:
         store_config = (
-            _INFINIA_STORE_CONFIG if tier_type == "infinia" else _STORE_CONFIG
+            _INFINIA_STORE_CONFIG if nixl_backend == "INFINIA" else _STORE_CONFIG
         )
     with (
         patch(
@@ -278,8 +278,9 @@ def _make_tier(
         tier = ObjectStoreSecondaryTierManager(
             offloading_spec=offloading_spec,
             primary_kv_view=primary_kv_view,
-            tier_type=tier_type,
+            tier_type="obj",
             store_config=store_config,
+            nixl_backend=nixl_backend,
             prefix=_RUN_PREFIX,
             **tier_kwargs,
         )
@@ -975,10 +976,10 @@ class TestInfiniaStoreConfig:
         assert params["batch_size"] == "32"
 
 
-def test_infinia_tier_creates_infinia_nixl_backend():
+def test_infinia_backend_creates_infinia_nixl_backend():
     # io_threads is OBJ-only; the INFINIA plugin does not accept
     # num_threads, so a non-default io_threads must not leak into its params.
-    tier, agent = _make_tier(tier_type="infinia", io_threads=3)
+    tier, agent = _make_tier(nixl_backend="INFINIA", io_threads=3)
 
     assert tier._backend_name == "INFINIA"
     assert tier._mem_type == "OBJ"
@@ -996,10 +997,10 @@ def test_infinia_tier_creates_infinia_nixl_backend():
     tier.shutdown()
 
 
-def test_infinia_tier_store_and_lookup_roundtrip():
-    """The infinia tier_type exercises the same submit/lookup state machine
-    as the obj tier_type, routed through the INFINIA NIXL backend."""
-    tier, _ = _make_tier(tier_type="infinia")
+def test_infinia_backend_store_and_lookup_roundtrip():
+    """nixl_backend="INFINIA" exercises the same submit/lookup state machine
+    as the default OBJ backend, routed through the INFINIA NIXL backend."""
+    tier, _ = _make_tier(nixl_backend="INFINIA")
     try:
         assert lookup_and_wait(tier, [key(1)]) == [LookupResult.MISS]
         tier.submit_store(make_job(1, [key(1)], [0]))
@@ -1011,9 +1012,9 @@ def test_infinia_tier_store_and_lookup_roundtrip():
         tier.shutdown()
 
 
-def test_unsupported_tier_type_raises_at_construction():
-    with pytest.raises(ValueError, match="Unsupported tier_type"):
-        _make_tier(tier_type="bogus", store_config={})
+def test_unsupported_nixl_backend_raises_at_construction():
+    with pytest.raises(ValueError, match="Unsupported nixl_backend"):
+        _make_tier(nixl_backend="bogus", store_config={})
 
 
 def test_obj_tier_passes_accelerated_params_to_nixl_backend():
