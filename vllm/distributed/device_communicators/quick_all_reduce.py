@@ -46,8 +46,7 @@ MB = 1024 * KB
 class QuickAllReduce:
     _SUPPORTED_WORLD_SIZES = [2, 4, 8]
     _SUPPORTED_DTYPES = [torch.float16, torch.bfloat16]
-    # FlyDSL QuickReduce on PCIe: below 4 MB the ring beats RCCL by too little
-    # (7% at 4 MB on MI350P x4) to be worth the quantization error.
+    # Keep small PCIe collectives exact; quantization only pays at large sizes.
     _FLYDSL_PCIE_MIN_SIZE = 4 * MB
     # Set on PCIe-only groups that run AITER's FlyDSL QuickReduce alone.
     flydsl_only = False
@@ -95,6 +94,7 @@ class QuickAllReduce:
 
         """
         self.disabled = True
+        self.flydsl_only = False
         self._flydsl_int4: Any = None
         if not self._rocm_arch_available():
             logger.debug(
@@ -165,8 +165,8 @@ class QuickAllReduce:
         assert current_platform.is_cuda_alike()
         self.fully_connected = current_platform.is_fully_connected(physical_device_ids)
         if self.world_size > 2 and not self.fully_connected:
-            if envs.VLLM_ROCM_QUICK_REDUCE_FLYDSL_CODECS:
-                self._init_flydsl_pcie()
+            if codecs := envs.VLLM_ROCM_QUICK_REDUCE_FLYDSL_CODECS:
+                self._init_flydsl_pcie(codecs)
                 return
             logger.debug(
                 "Custom quick allreduce is disabled because it's not supported "
@@ -306,17 +306,8 @@ class QuickAllReduce:
             )
         return flydsl_int4
 
-    def _init_flydsl_pcie(self) -> None:
-        """Run large eager BF16 all-reduces through FlyDSL QuickReduce on PCIe.
-
-        The HIP QuickReduce kernels need a fully connected fabric. Over PCIe,
-        RCCL already runs close to the link rate, so only fewer bytes on the
-        wire make an all-reduce faster: AITER's FlyDSL QuickReduce sends each
-        lap of its ring (or mesh) schedule in the codecs of
-        VLLM_ROCM_QUICK_REDUCE_FLYDSL_CODECS. It takes eager BF16 payloads of
-        VLLM_ROCM_QUICK_REDUCE_MIN_SIZE_BYTES_MB (default 4 MB) and more;
-        everything else, CUDA graph capture included, keeps the other backends.
-        """
+    def _init_flydsl_pcie(self, codecs: str) -> None:
+        """Initialize the opt-in FlyDSL ring route for a PCIe-only group."""
         if not rocm_aiter_ops.is_flydsl_quick_reduce_available():
             logger.warning(
                 "VLLM_ROCM_QUICK_REDUCE_FLYDSL_CODECS is set, but AITER's FlyDSL "
@@ -324,9 +315,7 @@ class QuickAllReduce:
                 "gfx942 or gfx950): quick allreduce stays disabled."
             )
             return
-        rs_codec, _, ag_codec = envs.VLLM_ROCM_QUICK_REDUCE_FLYDSL_CODECS.partition(
-            "/"
-        )
+        rs_codec, _, ag_codec = codecs.partition("/")
         min_size = self._get_qr_min_size(None)
         if min_size is None:
             min_size = self._FLYDSL_PCIE_MIN_SIZE
@@ -335,18 +324,16 @@ class QuickAllReduce:
             device=self.device,
             rank=self.rank,
             world_size=self.world_size,
-            algorithm=envs.VLLM_ROCM_QUICK_REDUCE_FLYDSL_ALGORITHM,
+            algorithm="ring",
             rs_codec=rs_codec,
             ag_codec=ag_codec or rs_codec,
             min_bytes=min_size,
         )
-        # JIT compiles and module loads at init, never inside a step.
         flydsl.preload()
         logger.info(
-            "Using AITER FlyDSL QuickReduce on PCIe for eager BF16 payloads of "
-            "%d MB and more: algorithm=%s rs_codec=%s ag_codec=%s.",
+            "Using AITER FlyDSL ring QuickReduce on PCIe for eager BF16 payloads "
+            "of %d MB and more: rs_codec=%s ag_codec=%s.",
             min_size // MB,
-            flydsl.algorithm,
             flydsl.rs_codec,
             flydsl.ag_codec,
         )
@@ -411,7 +398,15 @@ class QuickAllReduce:
         if self.disabled:
             return False
         if self.flydsl_only:
-            return self._use_flydsl_pcie(inp)
+            nbytes = inp.numel() * inp.element_size()
+            return (
+                inp.dtype == torch.bfloat16
+                and inp.is_contiguous()
+                and inp.data_ptr() % 16 == 0
+                and nbytes % 16 == 0
+                and self._flydsl_int4.is_beneficial(nbytes)
+                and not torch.cuda.is_current_stream_capturing()
+            )
         if inp.dtype not in self._SUPPORTED_DTYPES:
             return False
         inp_size = inp.numel() * inp.element_size()
@@ -452,17 +447,6 @@ class QuickAllReduce:
             and inp.is_contiguous()
             and inp.data_ptr() % 16 == 0
             and self._get_qr_quant_level(inp) == QuickReduceRegime.INT4.value
-        )
-
-    def _use_flydsl_pcie(self, inp: torch.Tensor) -> bool:
-        nbytes = inp.numel() * inp.element_size()
-        return (
-            inp.dtype == torch.bfloat16
-            and inp.is_contiguous()
-            and inp.data_ptr() % 16 == 0
-            and nbytes % 16 == 0
-            and self._flydsl_int4.is_beneficial(nbytes)
-            and not torch.cuda.is_current_stream_capturing()
         )
 
     def uses_flydsl_int4(self, inp: torch.Tensor) -> bool:

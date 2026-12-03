@@ -2749,8 +2749,7 @@ class rocm_aiter_ops:
     def create_flydsl_quick_all_reduce_int4(
         *, group: Any, device: Any, rank: int, world_size: int, **options: Any
     ) -> Any:
-        """AITER's FlyDSL QuickAllReduceInt4; `options` (algorithm, rs_codec,
-        ag_codec, min_bytes) override AITER's defaults when not None."""
+        """Create AITER's FlyDSL communicator, omitting unset options."""
         from aiter.ops.flydsl import QuickAllReduceInt4
 
         return QuickAllReduceInt4(
