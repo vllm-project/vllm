@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import copy
 import os
 import socket
 from collections.abc import Callable
@@ -10,7 +11,7 @@ from typing import TYPE_CHECKING, Any, Literal, Self, overload
 
 import regex as re
 import torch
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, PositiveInt, field_validator, model_validator
 from torch.distributed import ProcessGroup, ReduceOp, Store
 
 import vllm.envs as envs
@@ -46,6 +47,9 @@ DistributedExecutorBackend = Literal["ray", "mp", "uni", "external_launcher"]
 DataParallelBackend = Literal["ray", "mp"]
 EPLBPolicyOption = Literal["default"]
 DCPCommBackend = Literal["ag_rs", "a2a"]
+ParallelGroup = Literal["attention", "indexer"]
+"""Layers whose parallelism can differ from the rest of the model's."""
+ParallelGroupSizes = dict[ParallelGroup, PositiveInt]
 DBOSchedule = Literal["dispatch-combine-overlap", "all-reduce-overlap"]
 EPLBCommunicatorBackend = Literal[
     "torch_nccl", "torch_gloo", "torch_xccl", "nixl", "pynccl", "symm_mem"
@@ -252,7 +256,12 @@ class ParallelConfig:
     pipeline_parallel_size: int = Field(default=1, ge=1)
     """Number of pipeline parallel groups."""
     tensor_parallel_size: int = Field(default=1, ge=1)
-    """Number of tensor parallel groups."""
+    """Number of tensor parallel groups. `-tp.<group> <size>` sets it for the
+    layers of a parallelism group."""
+    tensor_parallel_group_sizes: ParallelGroupSizes = Field(default_factory=dict)
+    """Tensor parallel size of a parallelism group's layers, set with
+    `-tp.<group> <size>`. Other layers use `tensor_parallel_size`. The ranks
+    sharing a shard of a smaller group form its DCP groups."""
     prefill_context_parallel_size: int = Field(default=1, ge=1)
     """Number of ranks that split prefill sequence computation. PCP expands
     the process world size but does not increase the KV-cache shard count."""
@@ -557,7 +566,14 @@ class ParallelConfig:
     decode_context_parallel_size: int = Field(default=1, ge=1)
     """Number of ranks that shard the decode KV cache. DCP does not expand
     the process world size. Without PCP, DCP reuses TP ranks. With PCP, DCP
-    either spans the PCP axis or the full TP x PCP block."""
+    either spans the PCP axis or the full TP x PCP block. `-dcp.<group> <size>`
+    sets it for the layers of a parallelism group."""
+    decode_context_parallel_group_sizes: ParallelGroupSizes = Field(
+        default_factory=dict
+    )
+    """Decode context parallel size of a parallelism group's layers, set with
+    `-dcp.<group> <size>`. Other layers use `decode_context_parallel_size`,
+    whose constraints apply to each size. Every size above 1 must be the same."""
 
     dcp_kv_cache_interleave_size: int = 1
     """
@@ -763,20 +779,57 @@ class ParallelConfig:
 
         tp = self.tensor_parallel_size
         pcp = self.prefill_context_parallel_size
-        dcp = self.decode_context_parallel_size
-        if pcp == 1:
-            # DCP reuses the TP ranks when PCP is disabled.
-            if tp % dcp != 0:
-                raise ValueError(f"tp_size={tp} must be divisible by dcp_size={dcp}.")
-        elif dcp not in (1, pcp, tp * pcp):
+        for group, size in self.tensor_parallel_group_sizes.items():
+            if size not in (tp, tp / self.decode_context_parallel_size):
+                raise ValueError(
+                    f"tp.{group}={size} must be tp_size={tp} or tp_size / dcp_size."
+                )
+        dcp_sizes = {
+            self.decode_context_parallel_size,
+            *self.decode_context_parallel_group_sizes.values(),
+        }
+        if len(dcp_sizes - {1}) > 1:
             raise ValueError(
-                "When PCP is enabled, DCP must be disabled, span the PCP "
-                "axis, or span the full TP x PCP axis. "
-                f"Got TP={tp}, PCP={pcp}, DCP={dcp}; valid DCP sizes are "
-                f"{sorted({1, pcp, tp * pcp})}."
+                f"DCP sizes above 1 must be the same, got {sorted(dcp_sizes)}."
             )
+        for dcp in dcp_sizes:
+            if pcp == 1:
+                # DCP reuses the TP ranks when PCP is disabled.
+                if tp % dcp != 0:
+                    raise ValueError(
+                        f"tp_size={tp} must be divisible by dcp_size={dcp}."
+                    )
+            elif dcp not in (1, pcp, tp * pcp):
+                raise ValueError(
+                    "When PCP is enabled, DCP must be disabled, span the PCP "
+                    "axis, or span the full TP x PCP axis. "
+                    f"Got TP={tp}, PCP={pcp}, DCP={dcp}; valid DCP sizes are "
+                    f"{sorted({1, pcp, tp * pcp})}."
+                )
 
         return self
+
+    def for_group(self, group: ParallelGroup | None) -> Self:
+        """This config with the TP and DCP sizes of the layers in parallelism
+        group `group`."""
+        if group is None:
+            return self
+        config = copy.copy(self)
+        config.tensor_parallel_size = self.tensor_parallel_group_sizes.get(
+            group, self.tensor_parallel_size
+        )
+        config.decode_context_parallel_size = (
+            self.decode_context_parallel_group_sizes.get(
+                group, self.decode_context_parallel_size
+            )
+        )
+        return config
+
+    @property
+    def max_dcp_size(self) -> int:
+        """Ranks that shard the KV caches of the layers that use DCP."""
+        group_sizes = self.decode_context_parallel_group_sizes.values()
+        return max(self.decode_context_parallel_size, max(group_sizes, default=1))
 
     def compute_eplb_num_redundant_experts(self, num_logical_experts: int) -> None:
         """Compute and set num_redundant_experts if not explicitly specified.

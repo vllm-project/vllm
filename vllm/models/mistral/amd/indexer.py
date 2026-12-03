@@ -49,6 +49,8 @@ from vllm.v1.kv_cache_interface import (
 class MistralIndexerCache(nn.Module, AttentionLayerBase):
     """FP8 key cache of the DSA indexer (fp8 values + fp32 per-block scales)."""
 
+    parallel_group = "indexer"
+
     def __init__(
         self, head_dim: int, dtype: torch.dtype, prefix: str, cache_config: CacheConfig
     ) -> None:

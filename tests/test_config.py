@@ -1874,6 +1874,45 @@ def _parallel_config(**kwargs) -> ParallelConfig:
     return ParallelConfig(**kwargs)
 
 
+def test_parallel_group_sizes_override_model_wide_sizes():
+    config = _parallel_config(
+        tensor_parallel_size=4,
+        tensor_parallel_group_sizes={"attention": 2},
+        decode_context_parallel_size=2,
+    )
+    attention = config.for_group("attention")
+    assert attention.tensor_parallel_size == 2
+    assert attention.decode_context_parallel_size == 2
+    assert config.for_group("indexer").tensor_parallel_size == 4
+    assert config.tensor_parallel_size == 4
+
+    config = _parallel_config(
+        tensor_parallel_size=4, decode_context_parallel_group_sizes={"indexer": 4}
+    )
+    assert config.for_group("indexer").decode_context_parallel_size == 4
+    assert config.for_group(None).decode_context_parallel_size == 1
+    assert config.max_dcp_size == 4
+
+
+@pytest.mark.parametrize(
+    ("sizes", "error"),
+    [
+        ({"tensor_parallel_group_sizes": {"attention": 2}}, "tp.attention=2"),
+        (
+            {
+                "decode_context_parallel_size": 2,
+                "decode_context_parallel_group_sizes": {"indexer": 4},
+            },
+            "must be the same",
+        ),
+        ({"decode_context_parallel_group_sizes": {"indexer": 3}}, "divisible"),
+    ],
+)
+def test_parallel_group_sizes_validation(sizes, error):
+    with pytest.raises(ValueError, match=error):
+        _parallel_config(tensor_parallel_size=4, **sizes)
+
+
 @pytest.fixture
 def one_sided_capable_host(monkeypatch):
     """A GB200 host with FlashInfer present, i.e. everything but the EP group."""

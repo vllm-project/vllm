@@ -366,6 +366,13 @@ class Attention(nn.Module, AttentionLayerBase):
         self.layer_name = prefix
 
         self.num_heads = num_heads
+        # The DCP combine leaves each rank its share of a wider TP group's heads.
+        parallel_config = vllm_config.parallel_config
+        self.num_output_heads = (
+            num_heads
+            * parallel_config.for_group("attention").tensor_parallel_size
+            // parallel_config.tensor_parallel_size
+        )
         self.head_size = head_size
         self.head_size_v = self.head_size if head_size_v is None else head_size_v
         self.num_kv_heads = num_kv_heads
@@ -394,6 +401,10 @@ class Attention(nn.Module, AttentionLayerBase):
             )
         else:
             self.attn_backend = attn_backend
+        assert (
+            self.num_output_heads == num_heads
+            or self.attn_backend.get_name() == "FLASH_ATTN"
+        ), f"-tp.attention is not supported by {self.attn_backend.get_name()}."
         backend_supports_alibi_sqrt = self.attn_backend.supports_alibi_sqrt()
         use_alibi_sqrt = use_alibi_sqrt if use_alibi_sqrt else False
         if use_alibi_sqrt and not backend_supports_alibi_sqrt:
@@ -576,14 +587,16 @@ class Attention(nn.Module, AttentionLayerBase):
             # Handle both 2D [num_tokens, hidden] and
             # 3D [num_tokens, heads, head_dim] query
             num_tokens = query.shape[0]
-            output_shape = torch.Size((num_tokens, self.num_heads * self.head_size_v))
+            output_shape = torch.Size(
+                (num_tokens, self.num_output_heads * self.head_size_v)
+            )
         output = torch.empty(output_shape, dtype=output_dtype, device=query.device)
         hidden_size = output_shape[-1]
         # Reshape the query, key, and value tensors.
         # NOTE(woosuk): We do this outside the custom op to minimize the
         # CPU overheads from the non-CUDA-graph regions.
         query = query.view(-1, self.num_heads, self.head_size)
-        output = output.view(-1, self.num_heads, self.head_size_v)
+        output = output.view(-1, self.num_output_heads, self.head_size_v)
         if key is not None:
             key = key.view(-1, self.num_kv_heads, self.head_size)
         if value is not None:

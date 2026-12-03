@@ -1011,6 +1011,7 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
             vllm_config.compilation_config.cudagraph_mode or CUDAGraphMode.NONE
         )
         dcp_size = parallel_config.decode_context_parallel_size
+        indexer_parallel_config = parallel_config.for_group("indexer")
         kv_transfer_config = vllm_config.kv_transfer_config
         # A disaggregated decode instance receives its prefills' KV, so it
         # would hold the gathered-context workspace for nothing.
@@ -1024,6 +1025,8 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
             and vllm_config.attention_config.sparse_mla_shard_q
             and vllm_config.attention_config.hisparse_config is None
             and parallel_config.tensor_parallel_size > 1
+            # The indexer follows this layer's split of the tokens.
+            and indexer_parallel_config.decode_context_parallel_size == dcp_size
             and (
                 dcp_size == 1
                 or (

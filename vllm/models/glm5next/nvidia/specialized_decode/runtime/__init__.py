@@ -118,7 +118,7 @@ def _unsupported_deployment(vllm_config) -> list[str]:
         (parallel.enable_expert_parallel, "expert parallelism"),
         (parallel.use_sequence_parallel_moe, "sequence-parallel MoE"),
         (parallel.use_ubatching, "DBO"),
-        (parallel.decode_context_parallel_size != 1, "decode context parallel"),
+        (parallel.max_dcp_size != 1, "decode context parallel"),
         (parallel.prefill_context_parallel_size != 1, "prefill context parallel"),
         (vllm_config.model_config.enable_sleep_mode, "sleep mode"),
         (vllm_config.lora_config is not None, "LoRA"),

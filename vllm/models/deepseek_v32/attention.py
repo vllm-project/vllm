@@ -575,14 +575,8 @@ class DeepseekV32Attention(MLAAttention):
                 use_pcp=self.use_pcp,
                 pcp_shard_decode_requests=self.pcp_shard_decode_requests,
                 dense_mha_metadata_layer_name=self._dense_mha_metadata_layer_name,
-                dcp_rank=(
-                    self.dcp_manager.group.rank_in_group
-                    if self.dcp_manager is not None
-                    else 0
-                ),
-                dcp_world_size=(
-                    self._vllm_config.parallel_config.decode_context_parallel_size
-                ),
+                dcp_rank=self.indexer.indexer_op.dcp_rank,
+                dcp_world_size=self.indexer.indexer_op.dcp_world_size,
                 cp_kv_cache_interleave_size=(
                     self._vllm_config.parallel_config.cp_kv_cache_interleave_size
                 ),

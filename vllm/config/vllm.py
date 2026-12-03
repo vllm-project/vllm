@@ -3798,7 +3798,7 @@ class VllmConfig:
 
         # Runs after adjust_dcp_kv_cache_interleave_size, so an auto-resolved NIXL
         # interleave is already the local block size here.
-        if self.parallel_config.decode_context_parallel_size > 1:
+        if self.parallel_config.max_dcp_size > 1:
             assert (
                 self.parallel_config.cp_kv_cache_interleave_size <= block_size
                 and block_size % self.parallel_config.cp_kv_cache_interleave_size == 0

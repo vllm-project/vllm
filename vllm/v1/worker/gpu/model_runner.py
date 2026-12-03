@@ -47,7 +47,7 @@ from vllm.distributed.aux_output_connector.worker import (
     get_aux_output_connector,
 )
 from vllm.distributed.parallel_state import (
-    get_dcp_group,
+    get_max_dcp_group,
     get_pp_group,
     single_pp_stage,
 )
@@ -278,9 +278,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.check_ep_fault = get_ep_all2all_manager().support_fault_tolerance
 
         # Decode context parallelism.
-        self.dcp_size = self.parallel_config.decode_context_parallel_size
+        self.dcp_size = self.parallel_config.max_dcp_size
         self.use_dcp = self.dcp_size > 1
-        self.dcp_rank = get_dcp_group().rank_in_group if self.use_dcp else 0
+        self.dcp_rank = get_max_dcp_group().rank_in_group if self.use_dcp else 0
         self.cp_interleave = self.parallel_config.cp_kv_cache_interleave_size
 
         # Multimodal

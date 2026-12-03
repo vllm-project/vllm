@@ -1470,7 +1470,7 @@ def get_kv_cache_configs(
         kv_cache_config.kv_tp_replicas = kv_cache_groups_tp_replicas(
             kv_cache_config.kv_cache_groups,
             vllm_config.parallel_config.tensor_parallel_size,
-            vllm_config.parallel_config.decode_context_parallel_size,
+            vllm_config.parallel_config.max_dcp_size,
         )
 
     # Every worker receives the scheduler's new_block_ids_to_zero.
