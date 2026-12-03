@@ -279,18 +279,10 @@ class AiterHipbMMPerTokenFp8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
                 "requires per token activation scales and per channel weight scales.",
             )
 
-        from vllm.platforms.rocm import get_cdna_version
-
-        # shuffle_weight needs K % 32 == 0; CDNA3 hipb_mm is wrong at
-        # K % 64 == 32 (ROCm/aiter#8523).
-        k_align = 64 if get_cdna_version() == 3 else 32
-        if not (N % 16 == 0 and K % k_align == 0):
+        if not (N % 16 == 0 and K % 16 == 0):
             return (
                 False,
-                (
-                    f"requires N divisible by 16 and K divisible by {k_align}, "
-                    f"received N={N} and K={K}."
-                ),
+                f"requires both N and K divisible by 16, received N={N} and K={K}.",
             )
 
         return True, None
@@ -304,7 +296,16 @@ class AiterHipbMMPerTokenFp8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
         # The `.t()` on the shuffled weight is kept as a non-contiguous view —
         # materializing it with `.contiguous()` would re-arrange the bytes and
         # break the `bpreshuffle` layout.
-        shuffled_w = rocm_aiter_ops.shuffle_weight(w.t().contiguous())
+        # hipb_mm's bpreshuffle order (COL16_4R16) uses 64-wide K tiles for
+        # FP8, so zero-pad K to 64. The whole padded weight is stored, since
+        # the shuffle spreads real values into the padded columns.
+        w = w.t().contiguous()
+        N, K = w.shape
+        if K % 64:
+            padded_w = w.new_zeros(N, K + (-K % 64))
+            padded_w[:, :K] = w
+            w = padded_w
+        shuffled_w = rocm_aiter_ops.shuffle_weight(w)
         replace_parameter(
             layer,
             w_name,
@@ -330,9 +331,10 @@ class AiterHipbMMPerTokenFp8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
         output_shape: list,
     ) -> torch.Tensor:
         output_shape[-1] = B.shape[1]
-        return rocm_aiter_ops.hipb_mm_fp8(A, B, As, Bs, bias, out_dtype).view(
-            *output_shape
-        )
+        # B may be padded past A's K (see process_weights_after_loading).
+        return rocm_aiter_ops.hipb_mm_fp8(
+            A, B[: A.shape[-1]], As, Bs, bias, out_dtype
+        ).view(*output_shape)
 
 
 class AiterPerTokenFp8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):

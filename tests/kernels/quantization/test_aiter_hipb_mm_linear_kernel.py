@@ -185,6 +185,10 @@ def test_hipb_mm_kernel_can_implement_success(enable_hipb_mm_kernel):
             _make_config(out_dtype=torch.float16),
             "requires bfloat16 output dtype.",
         ),
+        (
+            _make_config(weight_shape=(8, 4090)),
+            "requires both N and K divisible by 16, received N=8 and K=4090.",
+        ),
     ],
 )
 def test_hipb_mm_kernel_can_implement_rejects_unsupported_configs(
@@ -198,34 +202,6 @@ def test_hipb_mm_kernel_can_implement_rejects_unsupported_configs(
 
     assert not can_implement
     assert reason == expected_reason
-
-
-@pytest.mark.parametrize(("cdna_version", "k_align"), [(3, 64), (4, 32)])
-@pytest.mark.parametrize(
-    "weight_shape", [(512, 4096), (8, 4096), (512, 4112), (512, 4128)]
-)
-def test_hipb_mm_kernel_can_implement_k_alignment(
-    enable_hipb_mm_kernel,
-    monkeypatch: pytest.MonkeyPatch,
-    cdna_version: int,
-    k_align: int,
-    weight_shape: tuple[int, int],
-):
-    import vllm.platforms.rocm as rocm_mod
-
-    monkeypatch.setattr(rocm_mod, "get_cdna_version", lambda: cdna_version)
-    N, K = weight_shape
-    can_implement, reason = AiterHipbMMPerTokenFp8ScaledMMLinearKernel.can_implement(
-        _make_config(weight_shape=weight_shape)
-    )
-
-    expected = N % 16 == 0 and K % k_align == 0
-    assert can_implement == expected
-    if not expected:
-        assert reason == (
-            f"requires N divisible by 16 and K divisible by {k_align}, "
-            f"received N={N} and K={K}."
-        )
 
 
 def test_hipb_mm_kernel_process_weights_after_loading_shuffles_weights(
@@ -325,12 +301,15 @@ def test_hipb_mm_kernel_forward_matches_raw_aiter_hipb_mm(enable_hipb_mm_kernel)
     torch.testing.assert_close(out, expected)
 
 
-def test_hipb_mm_kernel_forward_accuracy(enable_hipb_mm_kernel):
+# K % 64 == 32 (4128) and K % 32 == 16 (4112) rely on
+# process_weights_after_loading padding K to 64.
+@pytest.mark.parametrize("k", [4096, 4128, 4112])
+def test_hipb_mm_kernel_forward_accuracy(enable_hipb_mm_kernel, k: int):
     """Kernel output should match a dequantized fp32 reference within
     fp8 per-token / per-channel quantization noise."""
-    weight_shape = (512, 4096)  # (N, K)
+    weight_shape = (512, k)  # (N, K)
     num_tokens = 32
-    _check_bpreshuffle_runtime_support(weight_shape, num_tokens=num_tokens)
+    _check_bpreshuffle_runtime_support((512, 4096), num_tokens=num_tokens)
 
     fp8_dtype = current_platform.fp8_dtype()
     fp8_max = get_fp8_min_max()[1]
