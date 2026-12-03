@@ -54,6 +54,7 @@ from vllm.v1.attention.ops.flashmla import (
     flash_mla_with_kvcache,
     get_mla_metadata,
 )
+from vllm.v1.attention.ops.shardq import shardq_rank_tokens
 from vllm.v1.kv_cache_interface import AttentionSpec, KVQuantMode, is_quantized_kv_cache
 from vllm.v1.worker.workspace import current_workspace_manager
 
@@ -875,7 +876,8 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
             # kv_lora_rank-wide workspace, too narrow for the 576 rows.
             self.supports_dense_mha_prefill = False
 
-        # ShardQ runs on the mixed-batch fp8 kernel.
+        # ShardQ runs on the mixed-batch fp8 kernel, or under HiSparse on the
+        # separate BF16 prefill path.
         self.use_shardq = (
             self.use_shardq
             and kv_cache_dtype in QUANTIZED_DS_MLA_CACHE_FORMATS
@@ -937,18 +939,26 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
             prefill_query_heads = num_heads
             if self.pcp_dcp_kv_gather and self.dcp_world_size > self.pcp_world_size:
                 prefill_query_heads *= parallel_config.tensor_parallel_size
-            padded_query_heads = prefill_query_heads
-            if self.use_shardq and vllm_config.attention_config.hisparse_config:
-                # HiSparse ShardQ prefills every rank's heads on this path.
-                padded_query_heads = num_heads * parallel_config.tensor_parallel_size
-            padded_prefill_query_heads = round_up(
-                padded_query_heads, self.prefill_padding
+            # The padded q and output workspaces are flat; each call views them
+            # at its own head width.
+            padded_head_rows = max_tokens * round_up(
+                prefill_query_heads, self.prefill_padding
             )
+            if self.use_shardq and vllm_config.attention_config.hisparse_config:
+                # HiSparse ShardQ prefills this rank's tokens with every head.
+                padded_head_rows = max(
+                    padded_head_rows,
+                    shardq_rank_tokens(vllm_config, max_tokens)
+                    * round_up(
+                        num_heads * parallel_config.tensor_parallel_size,
+                        self.prefill_padding,
+                    ),
+                )
             self.workspace_specs.extend(
                 (shape, torch.bfloat16)
                 for shape in (
-                    (max_tokens, padded_prefill_query_heads, self.q_head_size),
-                    (max_tokens, padded_prefill_query_heads, self.kv_lora_rank),
+                    (padded_head_rows * self.q_head_size,),
+                    (padded_head_rows * self.kv_lora_rank,),
                     (max_tokens, prefill_query_heads, self.kv_lora_rank),
                 )
             )
@@ -966,14 +976,13 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
             )
             if self.use_shardq:
                 # A ShardQ call attends this rank's token slice with all heads.
-                # It owns at most two chunks of ceil(n / (2 * tp)) per request
-                # (allocate_shardq_buffers).
                 tp_size = vllm_config.parallel_config.tensor_parallel_size
-                max_reqs = vllm_config.scheduler_config.max_num_seqs
-                rank_tokens = min(max_tokens, -(-max_tokens // tp_size) + 2 * max_reqs)
                 self.mixed_batch_profile_bytes = max(
                     self.mixed_batch_profile_bytes,
-                    self._mixed_batch_peak_bytes(rank_tokens, num_heads * tp_size),
+                    self._mixed_batch_peak_bytes(
+                        shardq_rank_tokens(vllm_config, max_tokens),
+                        num_heads * tp_size,
+                    ),
                 )
 
     def _mixed_batch_peak_bytes(self, num_tokens: int, num_heads: int) -> int:
@@ -1303,6 +1312,10 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
             _, prefill_bf16_workspace, *_, padded_out, compact_out = (
                 current_workspace_manager().get_simultaneous(*self.workspace_specs)
             )
+            padded_heads = round_up(q.shape[1], self.prefill_padding)
+            padded_out = padded_out[
+                : num_mqa_tokens * padded_heads * self.kv_lora_rank
+            ].view(num_mqa_tokens, padded_heads, self.kv_lora_rank)
             if fp8_metadata.is_shardq_local:
                 attn_out = padded_out[:num_mqa_tokens, : q.shape[1]]
             else:
@@ -1645,16 +1658,12 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
                 *_, q_padded, _, _ = current_workspace_manager().get_simultaneous(
                     *self.workspace_specs
                 )
-                q_padded = q_padded[:num_tokens, :padded_num_heads]
+                q_padded = q_padded[: num_tokens * padded_num_heads * q.shape[2]].view(
+                    num_tokens, padded_num_heads, q.shape[2]
+                )
             q_padded[:, actual_num_heads:].zero_()
             q_padded[:, :actual_num_heads, :] = q
             q = q_padded
-        if out is not None and out.shape[1] > q.shape[1]:
-            # The padded kernel needs a contiguous out; a wider workspace is
-            # only scratch here, so use its leading elements.
-            out = out.view(-1)[: q.shape[0] * q.shape[1] * out.shape[-1]].view(
-                q.shape[0], q.shape[1], -1
-            )
 
         topk_indices = topk_indices.view(num_tokens, 1, -1)
         output, _, lse = flash_mla_sparse_fwd(

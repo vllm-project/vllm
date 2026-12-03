@@ -155,7 +155,7 @@ def build_shardq_split(
     sequence_parallel: bool = False,
 ) -> ShardQSplit | None:
     """This step's `zigzag_split` over the TP group of the tokens after the
-    decodes (requests the sparse-MLA builder classifies as decodes). None when
+    decodes (requests of at most `max_decode_query_len` tokens). None when
     too few tokens follow the decodes, none of their requests is longer than
     the top-k, a rank would own no tokens, or the decode boundary does not
     match the sparse-MLA metadata's.
@@ -168,7 +168,8 @@ def build_shardq_split(
     )
     if vllm_config.attention_config.hisparse_config is not None:
         # FlashMLA's HiSparse prefill needs this split to match its builder,
-        # which requires uniform decode lengths.
+        # which requires uniform decode lengths. Other backends don't, but
+        # the check applies to all of them under HiSparse for simplicity.
         hs_num_decodes, _, hs_num_decode_tokens, _ = split_decodes_and_prefills(
             common_attn_metadata,
             decode_threshold=decode_threshold,
@@ -296,6 +297,14 @@ class ShardQWorkspace(DirectCPWorkspace):
 _workspace: ShardQWorkspace | None = None
 
 
+def shardq_rank_tokens(vllm_config: "VllmConfig", num_tokens: int) -> int:
+    """Most of `num_tokens` a TP rank owns under ShardQ: at most two chunks of
+    ceil(n / (2 * tp)) per request."""
+    tp_size = vllm_config.parallel_config.tensor_parallel_size
+    max_reqs = vllm_config.scheduler_config.max_num_seqs
+    return min(num_tokens, -(-num_tokens // tp_size) + 2 * max_reqs)
+
+
 def allocate_shardq_buffers(
     vllm_config: "VllmConfig",
     num_heads: int,
@@ -316,11 +325,7 @@ def allocate_shardq_buffers(
     if _workspace is not None or not direct_cp_enabled(group, torch.bfloat16, None):
         return
     max_num_tokens = vllm_config.scheduler_config.max_num_batched_tokens
-    # A rank owns at most two chunks of ceil(n / (2 * world)) per request.
-    max_local_tokens = (
-        -(-max_num_tokens // group.world_size)
-        + 2 * vllm_config.scheduler_config.max_num_seqs
-    )
+    max_local_tokens = shardq_rank_tokens(vllm_config, max_num_tokens)
     num_ubatches = max(vllm_config.parallel_config.num_ubatches, 1)
     device = torch.device(
         current_platform.device_type, torch.accelerator.current_device_index()

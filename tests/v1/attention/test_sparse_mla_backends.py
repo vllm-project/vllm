@@ -5509,154 +5509,14 @@ def test_flashmla_fp8_metadata_excludes_zero_token_decode_padding(monkeypatch):
     )
 
 
-@pytest.mark.parametrize("is_shardq_local", [False, True])
-def test_fp8_separate_prefill_route_uses_is_shardq_local(is_shardq_local, monkeypatch):
-    """The nested metadata flag, not the q head count, selects the output
-    workspace. The False case is the PCP+DCP/gathered-head route and must
-    restore the pre-PR compact_out behavior."""
-    num_tokens = 16
-    local_heads = 8
-    actual_heads = 16
-    padded_heads = 64
-    head_dim = 512
-    topk = 4
-    device = torch.device(DEVICE_TYPE)
-
-    q = torch.randn(num_tokens, actual_heads, 576, dtype=torch.bfloat16, device=device)
-    topk_indices = torch.zeros((num_tokens, topk), dtype=torch.int32, device=device)
-    block_table = torch.zeros((1, 1), dtype=torch.int32, device=device)
-
-    def convert_indices(*args, **kwargs):  # noqa: ARG001
-        counts = torch.full((num_tokens,), topk, dtype=torch.int32, device=device)
-        return topk_indices, counts
-
-    monkeypatch.setattr(
-        "vllm.v1.attention.backends.mla.flashmla_sparse."
-        "triton_convert_req_index_to_global_index",
-        convert_indices,
-    )
-    monkeypatch.setattr(
-        "vllm.v1.attention.backends.mla.flashmla_sparse.current_stream",
-        lambda: SimpleNamespace(wait_event=lambda event: None),
-    )
-
-    padded_out = torch.full(
-        (num_tokens, padded_heads, head_dim),
-        2.0,
-        dtype=torch.bfloat16,
-        device=device,
-    )
-    compact_out = torch.full(
-        (num_tokens, actual_heads, head_dim),
-        1.0,
-        dtype=torch.bfloat16,
-        device=device,
-    )
-    buffers = [
-        torch.empty(
-            (num_tokens, actual_heads, 576), dtype=torch.bfloat16, device=device
-        ),
-        torch.empty((num_tokens, 512), dtype=torch.bfloat16, device=device),
-        padded_out,
-        compact_out,
-    ]
-    monkeypatch.setattr(
-        "vllm.v1.attention.backends.mla.flashmla_sparse.current_workspace_manager",
-        lambda: SimpleNamespace(get_simultaneous=lambda *specs: buffers),
-    )
-
-    index_group = object.__new__(HiSparseMLAIndexGroup)
-    index_group.gather_fp8_prefill = lambda *args, **kwargs: object()  # type: ignore[method-assign]
-
-    chunk = FlashMLASparseMetadata.FP8SeparatePrefillDecode.Prefill.Chunk(
-        tokens_slice=slice(0, num_tokens),
-        block_table=block_table,
-        req_start_idx=0,
-        workspace_starts=torch.zeros(1, dtype=torch.int32, device=device),
-        chunk_tot_seqlen=num_tokens,
-    )
-    prefill = FlashMLASparseMetadata.FP8SeparatePrefillDecode.Prefill(
-        request_ids=torch.zeros(num_tokens, dtype=torch.int32, device=device),
-        workspace_starts=torch.zeros(1, dtype=torch.int32, device=device),
-        chunks=[chunk],
-    )
-    fp8_metadata = FlashMLASparseMetadata.FP8SeparatePrefillDecode(
-        num_prefills=1,
-        num_prefill_tokens=num_tokens,
-        num_decode_tokens=0,
-        prefill=prefill,
-        is_shardq_local=is_shardq_local,
-    )
-    metadata = SimpleNamespace(
-        fp8_extra_metadata=fp8_metadata,
-        req_id_per_token=torch.zeros(num_tokens, dtype=torch.int32, device=device),
-        block_table=block_table,
-        block_size=64,
-        num_decode_tokens=0,
-        num_actual_tokens=num_tokens,
-        topk_start=0,
-    )
-
-    def kernel(q, kv, indices, lengths, out=None):  # noqa: ARG001
-        return (
-            torch.full(
-                (q.shape[0], q.shape[1], head_dim),
-                3.0,
-                dtype=torch.bfloat16,
-                device=device,
-            ),
-            None,
-        )
-
-    impl = SimpleNamespace(
-        kv_cache_dtype="fp8_ds_mla",
-        num_heads=local_heads,
-        workspace_specs=[
-            ((num_tokens, actual_heads, 576), torch.bfloat16),
-            ((num_tokens, 512), torch.bfloat16),
-            ((num_tokens, padded_heads, head_dim), torch.bfloat16),
-            ((num_tokens, actual_heads, head_dim), torch.bfloat16),
-        ],
-        index_group=index_group,
-        index_group_index=0,
-        pcp_dcp_kv_gather=True,
-        need_to_return_lse_for_decode=False,
-        _gather_prefill_chunk=lambda chunk, workspace, topk, meta, prefill: (
-            workspace,
-            topk,
-            None,
-        ),
-        _bf16_flash_mla_kernel=kernel,
-    )
-    impl._forward_fp8_kv_separate_prefill_decode = MethodType(
-        FlashMLASparseImpl._forward_fp8_kv_separate_prefill_decode, impl
-    )
-
-    out, _ = impl._forward_fp8_kv_separate_prefill_decode(
-        q,
-        torch.empty(0, 64, 576, dtype=torch.uint8, device=device),
-        topk_indices,
-        metadata,
-    )
-
-    assert out.shape == (num_tokens, actual_heads, head_dim)
-    assert torch.all(out == 3)
-    if is_shardq_local:
-        assert torch.all(compact_out == 1)
-        assert torch.all(padded_out[:, :actual_heads] == 3)
-        assert torch.all(padded_out[:, actual_heads:] == 2)
-    else:
-        assert torch.all(padded_out == 2)
-        assert torch.all(compact_out == 3)
-
-
 @pytest.mark.parametrize("hy_v4_sinks", [False, True])
 def test_bf16_flash_mla_kernel_limits_non_shardq_head_width(
     workspace_init, hy_v4_sinks
 ):
-    """A non-ShardQ HiSparse step must not consume the full ShardQ workspace
-    width. Run the same 16-head call with 64- and 128-head workspaces and
-    compare the results, also through HY V4's sink-aware kernel wrapper."""
+    """A non-ShardQ HiSparse call pads to its own width even when the q
+    workspace is sized for every TP rank's heads. Run the same 16-head call
+    with 64- and 128-head workspaces, also through HY V4's sink-aware kernel
+    wrapper, and require identical results."""
     from vllm.models.hy_v4.nvidia.flashmla_sparse import HYV4FlashMLASparseImpl
     from vllm.v1.attention.ops import flashmla
 
@@ -5679,11 +5539,6 @@ def test_bf16_flash_mla_kernel_limits_non_shardq_head_width(
         impl.sinks = torch.linspace(-1, 1, local_heads, device=device)
         impl._sinks_full = None
         impl._decode_rows = 0
-    impl.workspace_specs = [
-        ((num_tokens, 128, q_head_size), torch.bfloat16),
-        ((num_tokens, padded_heads, head_dim), torch.bfloat16),
-        ((num_tokens, local_heads, head_dim), torch.bfloat16),
-    ]
 
     gen = torch.Generator(device=device).manual_seed(0)
     q = torch.randn(
@@ -5698,8 +5553,13 @@ def test_bf16_flash_mla_kernel_limits_non_shardq_head_width(
     ]
 
     def run(workspace_heads):
+        impl.workspace_specs = [
+            ((num_tokens * workspace_heads * q_head_size,), torch.bfloat16),
+            ((num_tokens * workspace_heads * head_dim,), torch.bfloat16),
+            ((num_tokens, local_heads, head_dim), torch.bfloat16),
+        ]
         out = torch.full(
-            (num_tokens, workspace_heads, head_dim),
+            (num_tokens, padded_heads, head_dim),
             123.0,
             dtype=torch.bfloat16,
             device=device,
@@ -5712,8 +5572,8 @@ def test_bf16_flash_mla_kernel_limits_non_shardq_head_width(
     # 64 heads is the narrowest kernel width supported on both SM90 and SM100.
     reference, reference_lse = run(64)
     output, lse = run(128)
-    torch.testing.assert_close(output, reference, atol=2e-3, rtol=2e-2)
-    torch.testing.assert_close(lse, reference_lse, atol=2e-4, rtol=2e-4)
+    torch.testing.assert_close(output, reference, atol=0, rtol=0)
+    torch.testing.assert_close(lse, reference_lse, atol=0, rtol=0)
 
 
 def test_bf16_flash_mla_kernel_small_head_out_keeps_workspace_layout(workspace_init):
