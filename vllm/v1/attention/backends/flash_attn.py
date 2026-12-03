@@ -1881,7 +1881,7 @@ def _make_mm_prefix_mask_mod(
 
     @cute.jit
     def _is_bidirectional_row(aux_tensors, batch_idx):
-        """True for requests whose ``dynamic_causal`` entry is 0."""
+        """True for requests whose `dynamic_causal` entry is 0."""
         is_causal = scalar_to_ssa(aux_tensors[2][batch_idx[0]], Int32)
         return is_causal == scalar_to_ssa(Int32(0), Int32)
 

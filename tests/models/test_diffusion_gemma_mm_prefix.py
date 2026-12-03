@@ -17,27 +17,24 @@ from vllm.model_executor.models.diffusion_gemma import (
     DiffusionGemmaModelState,
 )
 from vllm.multimodal.inputs import PlaceholderRange
+from vllm.v1.attention.backend import AttentionMetadataBuilder, CommonAttentionMetadata
 from vllm.v1.attention.backends import flash_attn as flash_attn_mod
 from vllm.v1.attention.backends.flash_attn import (
+    FlashAttentionBackend,
     FlashAttentionImpl,
     FlashAttentionMetadata,
 )
+from vllm.v1.kv_cache_interface import AttentionSpec
+from vllm.v1.worker.utils import AttentionGroup
 
 LAYER = "model.layers.{}.self_attn.attn"
 
 
-class _RecordingGroup:
-    layer_names = [LAYER.format(0)]
-    kv_cache_spec = object()
-
+class _CommonMetadataBuilder(AttentionMetadataBuilder[CommonAttentionMetadata]):
     def __init__(self):
-        self.seen = []
+        pass
 
-    def get_metadata_builder(self, ubatch_idx=0):
-        return SimpleNamespace(supports_update_block_table=False)
-
-    def build_metadata(self, common_attn_metadata, ubatch_idx=0, **kwargs):
-        self.seen.append(common_attn_metadata)
+    def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
         return common_attn_metadata
 
 
@@ -47,7 +44,7 @@ def test_prepare_attn_passes_image_ranges():
     # num_reqs, as in the runner.
     state = object.__new__(DiffusionGemmaModelState)
     state.supports_mm_inputs = True
-    state.model = object.__new__(DiffusionGemmaForConditionalGeneration)
+    state.model = DiffusionGemmaForConditionalGeneration
     state.model_config = SimpleNamespace(
         max_model_len=4096,
         is_mm_prefix_lm=True,
@@ -76,9 +73,17 @@ def test_prepare_attn_passes_image_ranges():
         seq_lens_cpu_upper_bound=torch.tensor([1130, 288, 0, 0], dtype=torch.int32),
         is_prefilling_np=np.array([True, False]),
     )
-    group = _RecordingGroup()
+    group = AttentionGroup(
+        backend=FlashAttentionBackend,
+        layer_names=[LAYER.format(0)],
+        kv_cache_spec=AttentionSpec(
+            block_size=16, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
+        ),
+        kv_cache_group_id=0,
+        metadata_builders=[_CommonMetadataBuilder()],
+    )
 
-    state.prepare_attn(
+    metadata = state.prepare_attn(
         input_batch=input_batch,
         cudagraph_mode=CUDAGraphMode.NONE,
         block_tables=[torch.zeros((2, 4), dtype=torch.int32)],
@@ -87,7 +92,7 @@ def test_prepare_attn_passes_image_ranges():
         kv_cache_config=SimpleNamespace(kv_cache_groups=[object()]),
     )
 
-    (common,) = group.seen
+    common = metadata[LAYER.format(0)]
     assert common.mm_req_doc_ranges == {0: [(4, 1123)], 1: []}
     assert common.seq_lens_cpu_upper_bound.tolist() == [1130, 288]
     assert common.query_start_loc_cpu.tolist() == [0, 1130, 1162]
@@ -97,7 +102,7 @@ def test_prepare_attn_passes_image_ranges():
 
 
 def test_forward_clears_image_ranges_on_full_attention_layers(monkeypatch):
-    model = object.__new__(DiffusionGemmaForConditionalGeneration)
+    model = nn.Module.__new__(DiffusionGemmaForConditionalGeneration)
     nn.Module.__init__(model)
     model._full_attn_layer_idxs = frozenset({1, 3})
 
@@ -154,7 +159,6 @@ def test_fa4_keeps_image_mask_with_per_request_causal(monkeypatch, has_image):
     impl.logits_soft_cap = 0
     impl.kv_cache_dtype = "auto"
     impl.supports_quant_query_input = False
-    impl.fa4_hd256 = False
     impl.sinks = None
     impl.dcp_world_size = 1
 
