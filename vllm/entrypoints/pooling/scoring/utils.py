@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-import re
 import string
 import unicodedata
 from collections.abc import Iterable
 from itertools import groupby
 from typing import Any, cast
 
+import regex as re
 import torch
 
 from vllm import PromptType, TextPrompt
@@ -281,31 +281,44 @@ def _truncate_text_to_tokens(
 ) -> tuple[str, int]:
     """Return truncated text and its validated content-token count.
 
-    Uses `offset_mapping` for fast HF tokenizers to slice the original text at
-    the exact character boundary, avoiding lossy encode→decode round-trips that
-    can shift the token count due to BPE merge boundary changes. Tokenizers
-    without `offset_mapping` (`MistralTokenizer` and slow tokenizers where
-    `not tokenizer.is_fast`) use a decoded-prefix probe with binary search; the
-    token count of the sliced text is validated either way.
+    Uses `offset_mapping` to slice the original text at the exact character
+    boundary, avoiding lossy encode→decode round-trips that can shift
+    the token count due to BPE merge boundary changes. `MistralTokenizer` has
+    no `offset_mapping`, so its boundary comes from the decoded token prefix;
+    slow HF tokenizers (`not tokenizer.is_fast`) use
+    `_truncate_text_without_offsets`. The token count of the sliced text is
+    re-checked either way.
     """
     if max_tokens <= 0:
         return "", 0
 
-    if is_mistral_tokenizer(tokenizer) or not getattr(tokenizer, "is_fast", False):
+    if not is_mistral_tokenizer(tokenizer) and not getattr(tokenizer, "is_fast", False):
         return _truncate_text_without_offsets(text, tokenizer, max_tokens)
 
     while text:
-        encoding = tokenizer(
-            text,
-            add_special_tokens=False,
-            return_offsets_mapping=True,
-        )
-        offsets = encoding["offset_mapping"]
-        num_tokens = len(encoding["input_ids"])
-        if num_tokens <= max_tokens:
-            return text, num_tokens
+        if is_mistral_tokenizer(tokenizer):
+            token_ids = tokenizer.encode(text, add_special_tokens=False)
+            num_tokens = len(token_ids)
+            if num_tokens <= max_tokens:
+                return text, num_tokens
 
-        char_end = min(offsets[max_tokens - 1][1], offsets[max_tokens][0])
+            # Unless special tokens are skipped, SentencePiece pieces such as
+            # "▁" and "<0x0A>" are decoded verbatim.
+            prefix = tokenizer.decode(token_ids[:max_tokens], skip_special_tokens=True)
+            char_end = len(prefix)
+        else:
+            encoding = tokenizer(
+                text,
+                add_special_tokens=False,
+                return_offsets_mapping=True,
+            )
+            offsets = encoding["offset_mapping"]
+            num_tokens = len(encoding["input_ids"])
+            if num_tokens <= max_tokens:
+                return text, num_tokens
+
+            char_end = min(offsets[max_tokens - 1][1], offsets[max_tokens][0])
+
         if char_end >= len(text):
             char_end = len(text) - 1
         text = text[:char_end]

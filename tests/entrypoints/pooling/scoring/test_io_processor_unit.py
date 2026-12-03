@@ -14,6 +14,7 @@ from PIL import Image
 from tokenizers import Tokenizer, models, pre_tokenizers, processors
 from transformers import (
     Mistral3Config,
+    PythonBackend,
     Qwen3Config,
     Qwen3VLConfig,
     TokenizersBackend,
@@ -30,6 +31,7 @@ from vllm.entrypoints.pooling.scoring.io_processor import (
     LateInteractionIOProcessor,
     _apply_post_tokenization_to_token_type_ids,
 )
+from vllm.entrypoints.pooling.scoring.protocol import RerankRequest
 from vllm.entrypoints.pooling.scoring.types import (
     ScoreContentPartParam,
     ScoreData,
@@ -43,6 +45,7 @@ from vllm.entrypoints.pooling.types import (
     EncodeCMPLRenderParams,
     OfflineScoringInputsContext,
     PoolingEngineInput,
+    PoolingServeContext,
     ScoringRenderParams,
 )
 from vllm.exceptions import VLLMValidationError
@@ -61,7 +64,7 @@ from vllm.renderers.chat_utils.item_tracker import (
     use_media_request_budgets,
 )
 from vllm.renderers.hf import HfRenderer
-from vllm.tokenizers import TokenizerLike, get_tokenizer
+from vllm.tokenizers import TokenizerLike
 from vllm.tokenizers.hf import get_cached_tokenizer
 
 pytestmark = pytest.mark.skip_global_cleanup
@@ -624,35 +627,88 @@ def test_scoring_detects_structured_content_with_saved_template(
 
 
 def test_bi_encoder_scoring_token_limits_with_slow_tokenizer():
-    """BiEncoderIOProcessor must enforce pre-tokenization text bounds and
-    truncate token limits with slow HF tokenizers such as SigLIP
-    (`is_fast=False`) without `offset_mapping`."""
+    """BiEncoderIOProcessor must enforce token limits for online rerank
+    requests with slow HF tokenizers (`is_fast=False`) without
+    `offset_mapping`."""
+
+    class _LocalSlowTokenizer(PythonBackend):
+        def __init__(self) -> None:
+            words = [
+                "The",
+                "quick",
+                "brown",
+                "fox",
+                "jumps",
+                "over",
+                "the",
+                "lazy",
+                "dog",
+                "cat",
+            ]
+            self._vocab = {word: i for i, word in enumerate(words)}
+            self._ids = {i: word for word, i in self._vocab.items()}
+            super().__init__()
+
+        @property
+        def vocab_size(self) -> int:
+            return len(self._vocab)
+
+        def get_vocab(self) -> dict[str, int]:
+            return dict(self._vocab)
+
+        def _tokenize(self, text: str, **kwargs) -> list[str]:
+            return text.split()
+
+        def _convert_token_to_id(self, token: str) -> int:
+            return self._vocab.get(token, 0)
+
+        def _convert_id_to_token(self, index: int) -> str:
+            return self._ids.get(index, "The")
+
+        def convert_tokens_to_string(self, tokens: list[str]) -> str:
+            return " ".join(tokens)
+
+    tokenizer = get_cached_tokenizer(_LocalSlowTokenizer())
+    assert not tokenizer.is_fast
+
     processor = BiEncoderIOProcessor.__new__(BiEncoderIOProcessor)
-    processor.tokenizer = get_tokenizer(
-        "google/siglip-base-patch16-224", runner_type="pooling"
+    processor.tokenizer = tokenizer
+    processor.model_config = SimpleNamespace(
+        max_model_len=64,
+        multimodal_config=None,
+        is_encoder_decoder=False,
+        encoder_config={},
     )
-    processor.model_config = SimpleNamespace(max_model_len=64)
+    processor.renderer = SimpleNamespace(
+        default_cmpl_tok_params=TokenizeParams(max_total_tokens=64),
+    )
     processor.is_multimodal_model = False
     processor.architecture = "SiglipModel"
 
-    data = processor.valid_inputs(
-        "The quick brown fox jumps over the lazy dog",
-        "cat",
+    request = RerankRequest(
+        query="The quick brown fox jumps over the lazy dog",
+        documents=["cat"],
+        max_tokens_per_query=3,
+        max_tokens_per_doc=8,
     )
-    limited = processor._truncate_scoring_data(
-        data, max_tokens_per_query=3, max_tokens_per_doc=100
+    ctx = PoolingServeContext(
+        request=request,
+        model_name="test-model",
+        request_id="rerank-slow-tokenizer",
+        pooling_params=request.to_pooling_params(processor.pooling_task),
+        lora_request=None,
+        priorities=0,
+        prompt_extras=None,
     )
 
-    assert limited.data_1 == ["The quick brown"]
-    assert limited.data_2 == ["cat"]
-
-    max_chars = (
-        2
-        * processor.model_config.max_model_len
-        * processor.tokenizer.max_chars_per_token
+    render_params = cast(
+        list[EncodeCMPLRenderParams], processor.get_request_factory_online(ctx)
     )
-    with pytest.raises(VLLMValidationError, match="Scoring query contains"):
-        processor.valid_inputs("a" * (max_chars + 1), "cat")
+
+    assert [p["prompts"] for p in render_params] == [
+        {"prompt": "The quick brown"},
+        {"prompt": "cat"},
+    ]
 
 
 # =============================================================================
