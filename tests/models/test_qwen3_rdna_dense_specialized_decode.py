@@ -33,14 +33,23 @@ def _make_vllm_config(
     dtype: torch.dtype = torch.bfloat16,
     quant_config=None,
     cache_dtype: str = "auto",
+    enable_prefix_caching: bool = False,
+    enable_extensible_kv_cache: bool = False,
+    kv_offloading_size: int = 0,
+    use_replayssm: bool = False,
+    kv_sharing_fast_prefill: bool = False,
     speculative_config=None,
     lora_config=None,
+    kv_transfer_config=None,
+    weight_transfer_config=None,
     is_sleep: bool = False,
     qk_norm: bool = True,
     hidden_act: str = "silu",
     tp: int = 1,
     enforce_eager: bool = True,
     async_scheduling: bool = False,
+    cpu_offload_gb: float = 0.0,
+    offload_group_size: int = 0,
 ):
     text_config = SimpleNamespace(
         qk_norm=qk_norm,
@@ -72,18 +81,32 @@ def _make_vllm_config(
         enable_expert_parallel=False,
         enable_eplb=False,
     )
-    cache_config = SimpleNamespace(cache_dtype=cache_dtype)
+    cache_config = SimpleNamespace(
+        cache_dtype=cache_dtype,
+        enable_prefix_caching=enable_prefix_caching,
+        enable_extensible_kv_cache=enable_extensible_kv_cache,
+        kv_offloading_size=kv_offloading_size,
+        use_replayssm=use_replayssm,
+        kv_sharing_fast_prefill=kv_sharing_fast_prefill,
+    )
     kernel_config = SimpleNamespace(monokernel=monokernel)
     scheduler_config = SimpleNamespace(async_scheduling=async_scheduling)
+    offload_config = SimpleNamespace(
+        uva=SimpleNamespace(cpu_offload_gb=cpu_offload_gb),
+        prefetch=SimpleNamespace(offload_group_size=offload_group_size),
+    )
     return SimpleNamespace(
         kernel_config=kernel_config,
         model_config=model_config,
         parallel_config=parallel,
         cache_config=cache_config,
         scheduler_config=scheduler_config,
+        offload_config=offload_config,
         quant_config=quant_config,
         speculative_config=speculative_config,
         lora_config=lora_config,
+        kv_transfer_config=kv_transfer_config,
+        weight_transfer_config=weight_transfer_config,
     )
 
 
@@ -128,6 +151,30 @@ def test_specialized_decode_config_rejects_async_scheduling(monkeypatch):
     monkeypatch.setattr("vllm.platforms.rocm.on_gfx1151", lambda: True)
     cfg = _make_vllm_config(async_scheduling=True)
     with pytest.raises(ValueError, match="does not support async scheduling"):
+        specialized_decode_config(cfg)
+
+
+def test_specialized_decode_config_rejects_prefix_caching(monkeypatch):
+    monkeypatch.setattr("vllm.platforms.current_platform.is_rocm", lambda: True)
+    monkeypatch.setattr("vllm.platforms.rocm.on_gfx1151", lambda: True)
+    cfg = _make_vllm_config(enable_prefix_caching=True)
+    with pytest.raises(ValueError, match="does not support prefix caching"):
+        specialized_decode_config(cfg)
+
+
+def test_specialized_decode_config_rejects_kv_transfer(monkeypatch):
+    monkeypatch.setattr("vllm.platforms.current_platform.is_rocm", lambda: True)
+    monkeypatch.setattr("vllm.platforms.rocm.on_gfx1151", lambda: True)
+    cfg = _make_vllm_config(kv_transfer_config=object())
+    with pytest.raises(ValueError, match="does not support KV transfer or rebinding"):
+        specialized_decode_config(cfg)
+
+
+def test_specialized_decode_config_rejects_weight_offload(monkeypatch):
+    monkeypatch.setattr("vllm.platforms.current_platform.is_rocm", lambda: True)
+    monkeypatch.setattr("vllm.platforms.rocm.on_gfx1151", lambda: True)
+    cfg = _make_vllm_config(cpu_offload_gb=1.0)
+    with pytest.raises(ValueError, match="does not support weight offloading"):
         specialized_decode_config(cfg)
 
 

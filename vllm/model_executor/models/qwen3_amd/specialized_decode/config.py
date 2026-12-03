@@ -35,6 +35,7 @@ def specialized_decode_config(vllm_config: VllmConfig) -> DecodeConfig | None:
     parallel = vllm_config.parallel_config
     cache = vllm_config.cache_config
     scheduler = vllm_config.scheduler_config
+    offload = getattr(vllm_config, "offload_config", None)
     config = model.hf_config.get_text_config()
     decode_config = DecodeConfig()
     reasons: list[str] = []
@@ -86,6 +87,25 @@ def specialized_decode_config(vllm_config: VllmConfig) -> DecodeConfig | None:
         reasons.append("does not support quantized weights")
     if cache.cache_dtype not in ("auto", "bfloat16"):
         reasons.append("requires BF16 KV cache")
+    if getattr(cache, "enable_prefix_caching", False):
+        reasons.append("does not support prefix caching")
+    if bool(getattr(cache, "enable_extensible_kv_cache", False)):
+        reasons.append("does not support extensible KV cache")
+    if bool(getattr(cache, "kv_offloading_size", 0)):
+        reasons.append("does not support KV offloading")
+    if getattr(cache, "use_replayssm", False) or getattr(
+        cache, "kv_sharing_fast_prefill", False
+    ):
+        reasons.append("does not support alternate KV execution paths")
+    if getattr(vllm_config, "kv_transfer_config", None) is not None:
+        reasons.append("does not support KV transfer or rebinding")
+    if getattr(vllm_config, "weight_transfer_config", None) is not None:
+        reasons.append("does not support external weight transfer")
+    if offload is not None:
+        if getattr(getattr(offload, "uva", None), "cpu_offload_gb", 0) > 0:
+            reasons.append("does not support weight offloading")
+        if getattr(getattr(offload, "prefetch", None), "offload_group_size", 0) > 0:
+            reasons.append("does not support weight offloading")
     if vllm_config.speculative_config is not None:
         reasons.append("does not support speculative decoding")
     if vllm_config.lora_config is not None:

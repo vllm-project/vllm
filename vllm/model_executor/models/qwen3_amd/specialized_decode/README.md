@@ -61,6 +61,9 @@ bind.
 
 - eager-only
 - no async scheduling
+- no prefix caching
+- no KV transfer/rebinding
+- no KV or weight offloading
 - no quantization
 - no LoRA
 - no speculative decoding
