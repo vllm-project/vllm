@@ -1423,13 +1423,15 @@ impl MultimodalModelInfo {
                 .with_video_frame_sampling(sampling)
                 .with_default_video_sample_fps(options.fps.map(|fps| fps.get()).or(default_fps));
         }
-        let gpu_videos = self.fetch_gpu_videos(&mut media_parts, options).await?;
-        for mut part in media_parts {
+        for part in &mut media_parts {
             if let (Some((sampling, _)), Some(model_policy)) =
                 (video_sampling_policy, model_video_policy)
             {
-                options.prepare_part(&mut part, sampling, model_policy)?;
+                options.prepare_part(part, sampling, model_policy)?;
             }
+        }
+        let gpu_videos = self.fetch_gpu_videos(&mut media_parts, options).await?;
+        for part in media_parts {
             tracker.push_part(part)?;
         }
 

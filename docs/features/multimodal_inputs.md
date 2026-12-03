@@ -936,9 +936,12 @@ One resident decoder process inherits `CUDA_VISIBLE_DEVICES` and uses local
 GPU 0. Decode admission is serialized, including when a caller cancels while
 decoding. Up to four downloads/decodes may be admitted; additional GPU video
 work receives 503 while capacity is full. Downloads finish before taking the
-decoder lock, so a slow download does not hold the decode slot. Encoded clips are limited to 256 MiB, and decoded RGB videos together
-are limited to 715,827,880 bytes per request. Invalid video data returns an
-error; decoder transport failures restart the process on the next request.
+decoder lock, so a slow download does not hold the decode slot. Encoded clips
+use the connector's `SMG_VIDEO_MAX_INPUT_BYTES` limit (256 MiB by default).
+Decoded RGB videos together are limited to 715,827,880 bytes per request;
+a positive `VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES` applies a tighter limit.
+Invalid video data returns an error; decoder transport failures restart
+the process on the next request.
 
 The Python decoder returns host RGB frames for Rust preprocessing. Despite
 the historical `mm-ipc` flag name, this path does not transfer CUDA tensor

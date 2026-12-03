@@ -218,6 +218,15 @@ mod tests {
             let request = options(value);
             assert_eq!(server.merge(request), request);
         }
+        let gpu = options(r#"{"video":{"backend":"pynvvideocodec","fps":2}}"#);
+        assert_eq!(
+            gpu.merge(options(r#"{"video":{"num_frames":8}}"#)).backend,
+            gpu.backend
+        );
+        assert_eq!(
+            gpu.merge(options(r#"{"video":{"backend":"opencv"}}"#)).backend,
+            Some(VideoBackend::Opencv)
+        );
         let policy = FrameSampling::UpTo { max_frames: 32 };
         assert_eq!(VideoIoKwargs::default().sampling(policy).unwrap(), policy);
         assert_eq!(

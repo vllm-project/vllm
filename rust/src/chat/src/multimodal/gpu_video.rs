@@ -23,10 +23,24 @@ use super::{GpuMemoryGb, MultimodalModelInfo, VideoBackend, VideoIoKwargs};
 use crate::error::{Error, Result, bail_multimodal, multimodal};
 
 const HEADER_LIMIT: u64 = 16384;
-const MAX_ENCODED_BYTES: usize = 256 * 1024 * 1024;
 const MAX_DECODED_BYTES: usize = 715_827_880;
 const IO_TIMEOUT: Duration = Duration::from_secs(180);
 const WORKER: &str = include_str!("gpu_video_worker.py");
+
+fn decoded_byte_limit(value: Option<&std::ffi::OsStr>) -> Result<usize> {
+    let Some(value) = value else {
+        return Ok(MAX_DECODED_BYTES);
+    };
+    let limit = value
+        .to_str()
+        .and_then(|v| v.parse::<i64>().ok())
+        .ok_or_else(|| multimodal!("VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES must be an integer"))?;
+    Ok(if limit > 0 {
+        limit.min(MAX_DECODED_BYTES as i64) as usize
+    } else {
+        MAX_DECODED_BYTES
+    })
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct GpuVideoDecoderConfig {
@@ -47,6 +61,7 @@ pub(super) struct GpuVideoDecoder {
     config: GpuVideoDecoderConfig,
     worker: Arc<Mutex<Option<Worker>>>,
     admission: Arc<Semaphore>,
+    max_decoded_bytes: usize,
 }
 
 struct Worker {
@@ -208,6 +223,9 @@ impl MultimodalModelInfo {
             config: config.clone(),
             worker: Arc::new(Mutex::new(None)),
             admission: Arc::new(Semaphore::new(4)),
+            max_decoded_bytes: decoded_byte_limit(
+                std::env::var_os("VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES").as_deref(),
+            )?,
         }));
         Ok(())
     }
@@ -248,11 +266,8 @@ impl MultimodalModelInfo {
         if !enabled {
             return Ok(fetched);
         }
-        let model_policy = self.video_sampling_policy().expect("configured video model");
-        let sampling = options.sampling(model_policy.0)?;
-        let mut remaining = MAX_DECODED_BYTES;
-        for mut part in std::mem::take(parts) {
-            options.prepare_part(&mut part, sampling, model_policy)?;
+        let mut remaining = self.gpu_video_decoder.as_ref().unwrap().max_decoded_bytes;
+        for part in std::mem::take(parts) {
             let (source, uuid) = match part {
                 MediaContentPart::VideoUrl {
                     url,
@@ -302,21 +317,17 @@ impl MultimodalModelInfo {
         // Bound fetches and queued encoded buffers independently of the decoder lock.
         let permit =
             decoder.admission.clone().try_acquire_owned().map_err(|_| Error::GpuVideoBusy)?;
-        let raw = self.media_connector.fetch_video_bytes(source).await?;
-        if raw.bytes.is_empty() || raw.bytes.len() > MAX_ENCODED_BYTES {
-            return Err(Error::InvalidVideo {
-                message: "encoded video exceeds the NVDEC bridge limit".into(),
-            });
-        }
         let (sampling, _) = self.video_sampling_policy().expect("configured video model");
-        let FrameSampling::UpTo { max_frames } = options.sampling(sampling)? else {
+        let sampling = options.sampling(sampling)?;
+        let FrameSampling::UpTo { max_frames } = sampling else {
             bail_multimodal!("NVDEC bridge requires a uniform video sampler");
         };
+        let raw = self.media_connector.fetch_video_bytes(source).await?;
         let decode_options = DecodeOptions {
             encoded_bytes: raw.bytes.len(),
             num_frames: max_frames,
             fps: options.fps.map_or(-1.0, |fps| fps.get()),
-            max_decoded_bytes: remaining.min(MAX_DECODED_BYTES),
+            max_decoded_bytes: remaining.min(decoder.max_decoded_bytes),
         };
         let mut guard = decoder.worker.clone().lock_owned().await;
         tokio::task::spawn_blocking(move || {
@@ -329,7 +340,7 @@ impl MultimodalModelInfo {
                 hash_video_with_config(
                     &raw.bytes,
                     &VideoFetchConfig {
-                        sampling: options.sampling(sampling)?,
+                        sampling,
                         loader_fps: options.fps.map(|fps| fps.get()),
                         ..VideoFetchConfig::default()
                     }
@@ -386,86 +397,94 @@ mod tests {
         (dir, config)
     }
 
-    #[test]
-    fn worker_keeps_framing_after_invalid_input_and_rejects_oversized_reply() {
-        let (_dir, config) = fake_python(
+    /// Use the production wire loop with a scripted stand-in for GPU decoding.
+    fn fake_decoder(script: &str) -> (tempfile::TempDir, GpuVideoDecoderConfig) {
+        fake_python(&format!(
             r#"
-import json, sys
-r, w = sys.stdin.buffer, sys.stdout.buffer
-def reply(x):
-    w.write(json.dumps(x).encode()+b'\n'); w.flush()
-reply({'ready':True, 'budget_bytes':1073741824})
-for line in r:
-    request=json.loads(line)
-    data=r.read(request['encoded_bytes'])
-    if data == b'bad':
-        reply({'error':'invalid video'})
-        continue
-    shape = [1,2,2,3] if data == b'good' else [256,4294967295,4294967295,3]
-    reply({'shape':shape, 'frame_indices':[0], 'source_fps':1.0, 'duration':1.0, 'total_frames':1})
-    if data == b'good':
-        w.write(bytes(range(12))); w.flush()
-"#,
-        );
-        let mut worker = Worker::start(&config).unwrap();
-        let options = DecodeOptions {
-            encoded_bytes: 3,
-            num_frames: 8,
-            fps: 2.0,
-            max_decoded_bytes: 12,
-        };
-        assert!(matches!(
-            worker.decode(b"bad", options),
-            Err(Error::InvalidVideo { .. })
-        ));
-        let (bytes, decoded) = worker
-            .decode(
-                b"good",
-                DecodeOptions {
-                    encoded_bytes: 4,
-                    ..options
-                },
-            )
-            .unwrap();
-        assert_eq!(bytes.as_ref(), &(0..12).collect::<Vec<u8>>());
-        assert_eq!(decoded.frame_indices, [0]);
-        let error = worker
-            .decode(
-                b"huge",
-                DecodeOptions {
-                    encoded_bytes: 4,
-                    ..options
-                },
-            )
-            .err()
-            .unwrap();
-        assert!(error.as_report().to_string().contains("oversized NVDEC"));
+import sys
+worker = {{"__name__": "test_worker"}}
+exec(sys.argv[3], worker)
+{script}
+def decode(data, request):
+    shape, pixels = decode_frames(data, request)
+    metadata = {{'fps':1.0, 'duration':1.0, 'frames_indices':[0], 'total_num_frames':1}}
+    return worker['frame_header'](shape, metadata), pixels
+worker['reply'](sys.stdout.buffer, {{'ready':True, 'budget_bytes':1073741824}})
+worker['serve'](sys.stdin.buffer, sys.stdout.buffer, decode)
+"#
+        ))
     }
 
-    #[tokio::test]
-    async fn mixed_media_keeps_video_order_and_recovers_after_decoder_crash() {
-        use super::super::tests::nemotron_omni_info;
-        let (_dir, config) = fake_python(
-            r#"
-import json, sys
-r,w=sys.stdin.buffer,sys.stdout.buffer
-def reply(x):
-    w.write(json.dumps(x).encode()+b'\n'); w.flush()
-reply({'ready':True,'budget_bytes':1073741824})
-for line in r:
-    q=json.loads(line); data=r.read(q['encoded_bytes'])
-    if data == b'crash': sys.exit(1)
-    reply({'shape':[1,2,2,3], 'frame_indices':[0], 'source_fps':1.0, 'duration':1.0, 'total_frames':1})
-    w.write(data[:1]*12); w.flush()
-"#,
-        );
+    fn gpu_info(config: &GpuVideoDecoderConfig) -> (MultimodalModelInfo, VideoIoKwargs) {
         let options = serde_json::from_str::<super::super::MediaIoKwargs>(
             r#"{"video":{"backend":"pynvvideocodec","fps":1}}"#,
         )
         .unwrap()
         .video;
-        let mut info = nemotron_omni_info();
-        info.configure_gpu_video(options, &config).unwrap();
+        let mut info = super::super::tests::nemotron_omni_info();
+        info.configure_gpu_video(options, config).unwrap();
+        (info, options)
+    }
+
+    #[test]
+    fn operator_video_budget_is_an_additional_request_limit() {
+        for (value, expected) in [
+            (None, MAX_DECODED_BYTES),
+            (Some("12"), 12),
+            (Some("0"), MAX_DECODED_BYTES),
+            (Some("-1"), MAX_DECODED_BYTES),
+            (Some("999999999"), MAX_DECODED_BYTES),
+        ] {
+            assert_eq!(
+                decoded_byte_limit(value.map(std::ffi::OsStr::new)).unwrap(),
+                expected
+            );
+        }
+        assert!(decoded_byte_limit(Some(std::ffi::OsStr::new("invalid"))).is_err());
+    }
+
+    #[test]
+    fn worker_keeps_framing_after_invalid_input_and_rejects_oversized_reply() {
+        let (_dir, config) = fake_decoder(
+            r#"
+def decode_frames(data, request):
+    if data == b'bad!': raise ValueError('invalid video')
+    if data == b'huge': return [1,2,3,3], bytes(range(18))
+    return [1,2,2,3], bytes(range(12))
+"#,
+        );
+        let mut worker = Worker::start(&config).unwrap();
+        let options = DecodeOptions {
+            encoded_bytes: 4,
+            num_frames: 8,
+            fps: 2.0,
+            max_decoded_bytes: 12,
+        };
+        assert!(matches!(
+            worker.decode(b"bad!", options),
+            Err(Error::InvalidVideo { .. })
+        ));
+        let (bytes, _) = worker.decode(b"good", options).unwrap();
+        assert_eq!(bytes.as_ref(), &(0..12).collect::<Vec<u8>>());
+        let error = worker.decode(b"huge", options).err().unwrap();
+        assert!(error.as_report().to_string().contains("oversized NVDEC"));
+    }
+
+    #[tokio::test]
+    async fn mixed_media_keeps_video_order_and_recovers_after_decoder_crash() {
+        let (_dir, config) = fake_decoder(
+            r#"
+seen_invalid = False
+def decode_frames(data, request):
+    global seen_invalid
+    if data == b'bad':
+        seen_invalid = True
+        raise ValueError('invalid video')
+    if data == b'crash': raise SystemExit(1)
+    return [1,2,2,3], bytes([seen_invalid])*12 if data == b'probe' else data[:1]*12
+"#,
+        );
+        let (mut info, options) = gpu_info(&config);
         let video = |data: &[u8], uuid: &str| MediaContentPart::VideoData {
             data: data.to_vec(),
             mime_type: None,
@@ -516,64 +535,44 @@ for line in r:
             case.videos[0].rgb_video().unwrap().data.as_ref(),
             b"cccccccccccc"
         );
-        let pid = info
-            .gpu_video_decoder
-            .as_ref()
-            .unwrap()
-            .worker
-            .lock()
-            .await
-            .as_ref()
-            .unwrap()
-            .child
-            .id();
         assert!(info.fetch_media(vec![video(b"crash", "crash")], options).await.is_err());
         let recovered = info.fetch_media(vec![video(b"c", "three")], options).await.unwrap();
         assert_eq!(
             recovered.videos[0].rgb_video().unwrap().data.as_ref(),
             b"cccccccccccc"
         );
-        assert_ne!(
-            pid,
-            info.gpu_video_decoder
-                .as_ref()
-                .unwrap()
-                .worker
-                .lock()
-                .await
-                .as_ref()
-                .unwrap()
-                .child
-                .id()
-        );
+        assert!(matches!(
+            info.fetch_media(vec![video(b"bad", "bad")], options).await,
+            Err(Error::InvalidVideo { .. })
+        ));
+        let probe = info.fetch_media(vec![video(b"probe", "probe")], options).await.unwrap();
+        assert_eq!(probe.videos[0].rgb_video().unwrap().data.as_ref(), &[1; 12]);
+        Arc::get_mut(info.gpu_video_decoder.as_mut().unwrap())
+            .unwrap()
+            .max_decoded_bytes = 20;
+        let error = info
+            .fetch_media(vec![video(b"a", "a"), video(b"b", "b")], options)
+            .await
+            .err()
+            .unwrap();
+        assert!(error.as_report().to_string().contains("oversized NVDEC"));
     }
 
     #[tokio::test]
     async fn cancelled_caller_retains_admission_until_the_decoder_finishes() {
-        use super::super::tests::nemotron_omni_info;
         let control = tempfile::tempdir().unwrap();
         let path = control.path().join("control.sock");
         let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
         let script = format!("CONTROL={}\n", serde_json::to_string(&path).unwrap())
             + r#"
-import json, socket, sys
-r,w=sys.stdin.buffer,sys.stdout.buffer
-def reply(x):
-    w.write(json.dumps(x).encode()+b'\n'); w.flush()
-reply({'ready':True,'budget_bytes':1073741824})
-q=json.loads(r.readline()); r.read(q['encoded_bytes'])
-c=socket.socket(socket.AF_UNIX); c.connect(CONTROL); c.sendall(b'S'); c.recv(1)
-reply({'shape':[1,2,2,3], 'frame_indices':[0], 'source_fps':1.0, 'duration':1.0, 'total_frames':1})
-w.write(b'x'*12); w.flush()
+import socket
+def decode_frames(data, request):
+    with socket.socket(socket.AF_UNIX) as c:
+        c.connect(CONTROL); c.sendall(b'S'); c.recv(1)
+    return [1,2,2,3], b'x'*12
 "#;
-        let (_dir, config) = fake_python(&script);
-        let options = serde_json::from_str::<super::super::MediaIoKwargs>(
-            r#"{"video":{"backend":"pynvvideocodec"}}"#,
-        )
-        .unwrap()
-        .video;
-        let mut info = nemotron_omni_info();
-        info.configure_gpu_video(options, &config).unwrap();
+        let (_dir, config) = fake_decoder(&script);
+        let (info, options) = gpu_info(&config);
         let info = Arc::new(info);
         let admission = info.gpu_video_decoder.as_ref().unwrap().admission.clone();
         let task = tokio::spawn(async move {
@@ -607,21 +606,10 @@ w.write(b'x'*12); w.flush()
 
     #[tokio::test]
     async fn saturated_decoder_rejects_before_fetching_or_starting_python() {
-        use super::super::tests::nemotron_omni_info;
-        let mut info = nemotron_omni_info();
-        let options = serde_json::from_str::<super::super::MediaIoKwargs>(
-            r#"{"video":{"backend":"pynvvideocodec"}}"#,
-        )
-        .unwrap()
-        .video;
-        info.configure_gpu_video(
-            options,
-            &GpuVideoDecoderConfig {
-                python: "/does/not/exist".into(),
-                memory_gb: serde_json::from_str("1").unwrap(),
-            },
-        )
-        .unwrap();
+        let (info, options) = gpu_info(&GpuVideoDecoderConfig {
+            python: "/does/not/exist".into(),
+            memory_gb: serde_json::from_str("1").unwrap(),
+        });
         let decoder = info.gpu_video_decoder.as_ref().unwrap();
         let _permit = decoder.admission.acquire_many(4).await.unwrap();
         let error = info
@@ -658,8 +646,10 @@ w.write(b'x'*12); w.flush()
                 .configure_gpu_video(gpu, &GpuVideoDecoderConfig::default())
                 .is_err()
         );
-        let (_dir, config) =
-            fake_python("print('{\"ready\":true,\"budget_bytes\":1073741824}', flush=True)");
+        let config = GpuVideoDecoderConfig {
+            memory_gb: serde_json::from_str("1").unwrap(),
+            ..Default::default()
+        };
         assert!(qwen3_vl_info().configure_gpu_video(gpu, &config).is_err());
         assert!(
             nemotron_omni_info()
