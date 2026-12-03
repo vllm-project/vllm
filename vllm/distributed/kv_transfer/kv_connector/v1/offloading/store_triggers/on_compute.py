@@ -128,9 +128,12 @@ class OnComputeStoreHandler(StoreTriggerHandler):
         sink: StoreJobSink,
     ) -> None:
         blocks_per_chunk = self._config.blocks_per_chunk
-        for req_id in chain(
-            scheduler_output.num_scheduled_tokens,
-            scheduler_output.finished_req_ids or (),
+        finished = scheduler_output.finished_req_ids or set()
+        # A finished request gets one offer before its blocks are freed, so it
+        # claims capacity ahead of the running ones.
+        for req_id in sorted(
+            dict.fromkeys(chain(scheduler_output.num_scheduled_tokens, finished)),
+            key=lambda r: r not in finished,
         ):
             req_status = req_states.get(req_id)
             if req_status is None:
@@ -151,7 +154,9 @@ class OnComputeStoreHandler(StoreTriggerHandler):
                 continue
 
             next_idxs = self._next_idxs(req_status)
-            store_output = sink.prepare_store(new_offload_keys, req_status.req_context)
+            store_output = sink.prepare_store(
+                new_offload_keys, req_status.req_context, final=req.is_finished()
+            )
             if store_output is None:
                 logger.warning("Request %s: cannot store chunks", req_id)
                 continue

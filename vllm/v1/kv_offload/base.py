@@ -430,6 +430,7 @@ class OffloadingManager(ABC):
         req_context: ReqContext,
         *,
         trigger: StoreTrigger,
+        final: bool = False,
     ) -> PrepareStoreOutput | None:
         """Prepare the given blocks to be offloaded.
         The given blocks will be protected from eviction until
@@ -439,6 +440,8 @@ class OffloadingManager(ABC):
             keys: the keys identifying the blocks.
             req_context: per-request context (e.g. kv_transfer_params).
             trigger: why the connector asks for the store.
+            final: the request ends after this step, so keys that are not
+                stored (keys_to_retry) are lost. Passed only when True.
 
         Returns:
             A PrepareStoreOutput indicating which blocks need storing,

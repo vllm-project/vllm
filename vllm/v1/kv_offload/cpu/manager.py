@@ -306,6 +306,7 @@ class CPUOffloadingManager(OffloadingManager):
         req_context: ReqContext,
         *,
         trigger: StoreTrigger,
+        final: bool = False,
     ) -> PrepareStoreOutput | None:
         return self._prepare_store(keys, req_context, allow_partial=True)
 

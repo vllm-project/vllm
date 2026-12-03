@@ -15,6 +15,16 @@ Configuration via kv_connector_extra_config:
   - cache_policy_module_path: (optional) Python import path to load
     eviction_policy from when it names an out-of-tree CachePolicy not
     registered via CachePolicyFactory
+  - store_admission_policy: (optional) Bounds how much of the primary tier a
+    store may take: "bounded", or the class name of an out-of-tree
+    StoreAdmissionPolicy paired with store_admission_policy_module_path.
+    Stores that it holds back are retried on later steps. A request's final
+    offer ignores the limits and takes what the primary tier can allocate, in
+    whole aligned units. "bounded" takes
+    store_batch_chunks (required), store_max_inflight_chunks (512),
+    store_read_reserve_chunks (128) and store_max_request_chunks (none).
+  - store_admission_policy_module_path: (optional) Python import path of that
+    class
   - secondary_tiers: (optional) List of secondary tier configurations
     Each secondary tier config is a dict with:
       - type: (required) Type of secondary tier (e.g., "example", "fs",
@@ -52,6 +62,7 @@ Example out-of-tree tier configuration:
 }
 """
 
+import math
 from typing import Any
 
 from typing_extensions import override
@@ -72,6 +83,7 @@ from vllm.v1.kv_offload.cpu.shared_offload_region import (
     SharedOffloadRegion,
 )
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
+from vllm.v1.kv_offload.tiering.admission import create_store_admission_policy
 from vllm.v1.kv_offload.tiering.base import (
     TIER_LABEL,
     SecondaryTierManager,
@@ -394,6 +406,25 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
         # region.
         self._engine_id = config.engine_id
 
+    def _store_unit(self) -> tuple[int, int]:
+        """The token span of one aligned store unit, and its fewest chunks.
+
+        Load hits are aligned to the full-attention chunk size (the largest
+        chunk size if no group is full-attention), so a store admits whole
+        units across every group's chunks.
+        """
+        groups = self.config.groups
+        tokens_per_chunk = [g.tokens_per_block * self.blocks_per_chunk for g in groups]
+        full = [
+            tpc
+            for g, tpc in zip(groups, tokens_per_chunk)
+            if g.sliding_window_size_in_chunks is None
+        ]
+        alignment = full[0] if len(set(full)) == 1 else max(tokens_per_chunk, default=1)
+        unit_tokens = math.lcm(alignment, *tokens_per_chunk)
+        # Sparse groups may add chunks, so this is a lower bound.
+        return unit_tokens, max(1, sum(unit_tokens // tpc for tpc in full))
+
     @override
     def get_manager(self) -> OffloadingManager:
         """Get the TieringOffloadingManager.
@@ -455,10 +486,16 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                 # Create TieringOffloadingManager. GPU↔CPU transfers use the inherited
                 # get_worker(). Secondary tier transfers are handled by the
                 # secondary tier managers and need no additional workers here.
+                unit_tokens, unit_chunks = self._store_unit()
                 tiering_manager = TieringOffloadingManager(
                     primary_tier=primary_tier,
                     secondary_tiers=secondary_tiers,
                     tier_poll_interval_s=self.tier_poll_interval_s,
+                    store_admission=create_store_admission_policy(
+                        self.extra_config, self.num_chunks, unit_chunks
+                    ),
+                    store_unit_tokens=unit_tokens,
+                    store_unit_chunks=unit_chunks,
                 )
                 self._manager = tiering_manager
             except Exception:

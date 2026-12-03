@@ -105,7 +105,11 @@ def select_store_candidates(
             store_horizon_chunks = None
         elif req.is_finished():
             store_horizon_chunks = num_chunks
-        elif num_chunks <= prompt_horizon_chunks:
+        elif num_chunks <= prompt_horizon_chunks or (
+            start_chunk_idx < prompt_horizon_chunks
+        ):
+            # A retried tail of the prompt stays reachable as the prompt's end
+            # after the request moved on to decode.
             store_horizon_chunks = prompt_horizon_chunks
         else:
             # An active decode frontier is not a final request
