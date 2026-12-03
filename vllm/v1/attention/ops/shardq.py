@@ -167,9 +167,6 @@ def build_shardq_split(
         )
     )
     if vllm_config.attention_config.hisparse_config is not None:
-        # FlashMLA's HiSparse prefill needs this split to match its builder,
-        # which requires uniform decode lengths. Other backends don't, but
-        # the check applies to all of them under HiSparse for simplicity.
         hs_num_decodes, _, hs_num_decode_tokens, _ = split_decodes_and_prefills(
             common_attn_metadata,
             decode_threshold=decode_threshold,
