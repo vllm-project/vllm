@@ -1180,6 +1180,186 @@ def test_async_scheduling_pp_allows_rescheduling_with_output_placeholders():
     assert req.request_id in output.num_scheduled_tokens
 
 
+@pytest.fixture(params=[False, True], ids=["sync", "async"])
+def lora_cache_key_scheduler(tmp_path, request):
+    OPTConfig().save_pretrained(tmp_path)
+    init_none_hash(sha256)
+    return create_scheduler(
+        model=str(tmp_path),
+        skip_tokenizer_init=True,
+        enable_prefix_caching=True,
+        max_num_seqs=2,
+        lora_config=LoRAConfig(max_loras=2),
+        async_scheduling=request.param,
+    )
+
+
+def _lora_cache_key_request(request_id, adapter_id=1, cache_key="step-1"):
+    return Request(
+        request_id=request_id,
+        prompt_token_ids=list(range(33)),
+        sampling_params=SamplingParams(max_tokens=16),
+        pooling_params=None,
+        lora_request=LoRARequest(
+            f"adapter-{adapter_id}",
+            adapter_id,
+            "worker-local",
+            lora_cache_key=cache_key,
+        ),
+        block_hasher=get_request_block_hasher(16, sha256),
+    )
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize("incoming_key", [None, "step-1", "step-2"])
+def test_lora_cache_key_applies_current_revision_on_admission(
+    lora_cache_key_scheduler, incoming_key
+):
+    """Missing and stale caller keys must not select the previous revision's KV."""
+    scheduler = lora_cache_key_scheduler
+    scheduler.update_lora_cache_key(1, "step-2")
+    request = _lora_cache_key_request("new", cache_key=incoming_key)
+    original_lora = request.lora_request
+    expected = _lora_cache_key_request("reference", cache_key="step-2")
+
+    scheduler.add_request(request)
+
+    assert request.lora_request.lora_cache_key == "step-2"
+    assert request.block_hashes == expected.block_hashes
+    assert original_lora.lora_cache_key == incoming_key
+
+
+@pytest.mark.skip_global_cleanup
+def test_lora_cache_key_rekeys_waiting_requests_without_reordering(
+    lora_cache_key_scheduler,
+):
+    """An update rehashes queued requests without changing their admission order."""
+    scheduler = lora_cache_key_scheduler
+    first = _lora_cache_key_request("first")
+    other = _lora_cache_key_request("other", adapter_id=2)
+    second = _lora_cache_key_request("second")
+    for request in (first, other, second):
+        scheduler.add_request(request)
+    other_hashes = list(other.block_hashes)
+    expected = _lora_cache_key_request("reference", cache_key="step-2")
+
+    scheduler.update_lora_cache_key(1, "step-2")
+
+    assert list(scheduler.waiting) == [first, other, second]
+    for request in (first, second):
+        assert request.lora_request.lora_cache_key == "step-2"
+        assert request.block_hashes == expected.block_hashes
+        assert request.status == RequestStatus.WAITING
+        assert request.num_preemptions == 0
+    assert other.block_hashes == other_hashes
+    assert other.lora_request.lora_cache_key == "step-1"
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize("pending_decode", [False, True])
+def test_lora_cache_key_preempts_only_changed_adapter(
+    lora_cache_key_scheduler, pending_decode
+):
+    """Recompute A after an update, drop its stale output, and keep B's live KV."""
+    scheduler = lora_cache_key_scheduler
+    first = _lora_cache_key_request("first")
+    other = _lora_cache_key_request("other", adapter_id=2)
+    for request in (first, other):
+        scheduler.add_request(request)
+    prefill = scheduler.schedule()
+    scheduler.update_from_output(
+        prefill,
+        ModelRunnerOutput(req_ids=["first", "other"], sampled_token_ids=[[100], [200]]),
+    )
+    queued = _lora_cache_key_request("queued")
+    scheduler.add_request(queued)
+    decode = scheduler.schedule() if pending_decode else None
+    other_blocks = scheduler.kv_cache_manager.get_blocks(
+        other.request_id
+    ).get_block_ids()
+    other_hashes = list(other.block_hashes)
+    other_computed = other.num_computed_tokens
+
+    scheduler.update_lora_cache_key(1, "step-2")
+
+    assert first.status == RequestStatus.PREEMPTED
+    assert first.num_preemptions == 1
+    assert first.num_computed_tokens == 0
+    assert list(first.output_token_ids) == [100]
+    assert queued.status == RequestStatus.WAITING
+    assert queued.num_preemptions == 0
+    assert queued.lora_request.lora_cache_key == "step-2"
+    assert other.status == RequestStatus.RUNNING
+    assert other.num_preemptions == 0
+    assert other.num_computed_tokens == other_computed
+    assert other.block_hashes == other_hashes
+    assert (
+        scheduler.kv_cache_manager.get_blocks(other.request_id).get_block_ids()
+        == other_blocks
+    )
+
+    if decode is not None:
+        scheduler.update_from_output(
+            decode,
+            ModelRunnerOutput(
+                req_ids=["first", "other"], sampled_token_ids=[[101], [201]]
+            ),
+        )
+        assert list(first.output_token_ids) == [100]
+        assert list(other.output_token_ids) == [200, 201]
+        assert first.num_stale_output_tokens == 0
+
+    _, cached_tokens, _ = scheduler.kv_cache_manager.get_computed_blocks(first)
+    assert cached_tokens == 0
+    resumed = scheduler.schedule()
+    assert first.status == RequestStatus.RUNNING
+    assert resumed.num_scheduled_tokens[first.request_id] == first.num_tokens
+
+
+@pytest.mark.skip_global_cleanup
+def test_lora_cache_key_repeated_revision_does_not_preempt(lora_cache_key_scheduler):
+    """Reapplying the same identity preserves a running request's cached state."""
+    scheduler = lora_cache_key_scheduler
+    scheduler.update_lora_cache_key(1, "step-1")
+    request = _lora_cache_key_request("running")
+    scheduler.add_request(request)
+    prefill = scheduler.schedule()
+    scheduler.update_from_output(
+        prefill, ModelRunnerOutput(req_ids=["running"], sampled_token_ids=[[100]])
+    )
+    hashes = list(request.block_hashes)
+    computed = request.num_computed_tokens
+    blocks = scheduler.kv_cache_manager.get_blocks(request.request_id).get_block_ids()
+
+    scheduler.update_lora_cache_key(1, "step-1")
+
+    assert request.status == RequestStatus.RUNNING
+    assert request.num_preemptions == 0
+    assert request.block_hashes == hashes
+    assert request.num_computed_tokens == computed
+    assert (
+        scheduler.kv_cache_manager.get_blocks(request.request_id).get_block_ids()
+        == blocks
+    )
+
+
+@pytest.mark.skip_global_cleanup
+def test_lora_cache_key_clear_override_allows_adapter_id_reuse(
+    lora_cache_key_scheduler,
+):
+    """Removing an adapter's override must not stamp its old key on a new load."""
+    scheduler = lora_cache_key_scheduler
+    scheduler.update_lora_cache_key(1, "step-2")
+    scheduler.update_lora_cache_key(1, None)
+    request = _lora_cache_key_request("reloaded", cache_key=None)
+    hashes = list(request.block_hashes)
+
+    scheduler.add_request(request)
+
+    assert request.lora_request.lora_cache_key is None
+    assert request.block_hashes == hashes
+
+
 def test_max_loras_counts_running_request_awaiting_output():
     """PP: a running request with its prompt fully scheduled is skipped until
     its output returns, but still holds its LoRA slot, so a request with
