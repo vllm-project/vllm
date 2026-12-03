@@ -582,9 +582,7 @@ def test_block_outermost_views_have_mapped_memory_past_their_start(vmm, num_laye
     )
     kv_cache = ExtensibleKVCache(config, DEVICE, layout)
     try:
-        views = allocate_kv_cache(
-            config, DEVICE, layout, allocate=kv_cache.allocate
-        )
+        views = allocate_kv_cache(config, DEVICE, layout, allocate=kv_cache.allocate)
         last_view_start = views[layers[-1]].data_ptr() - kv_cache.buffer.base_ptr
         granule = kv_cache.buffer.granularity
         assert kv_cache.physical_bytes - last_view_start >= granule // 2
