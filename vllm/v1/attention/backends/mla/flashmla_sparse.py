@@ -9,9 +9,9 @@ import torch.distributed as dist
 import torch.nn.functional as F
 
 from vllm import _custom_ops as ops
-from vllm.config import VllmConfig, get_current_vllm_config
+from vllm.config import ParallelGroup, VllmConfig, get_current_vllm_config
 from vllm.config.cache import CacheDType
-from vllm.distributed.parallel_state import get_dcp_group
+from vllm.distributed.parallel_state import get_dcp_group, get_pcp_group
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention.sparse_mla_attention import (
     SparseMLACommonImpl,
@@ -969,7 +969,7 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
             )
             if self.use_shardq:
                 # A ShardQ call attends this rank's token slice with all heads.
-                tp_size = vllm_config.parallel_config.tensor_parallel_size
+                tp_size = get_pcp_group(ParallelGroup.ATTENTION).world_size
                 self.mixed_batch_profile_bytes = max(
                     self.mixed_batch_profile_bytes,
                     self._mixed_batch_peak_bytes(

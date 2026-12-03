@@ -196,7 +196,9 @@ def test_shardq_split_matches_replicated(monkeypatch, world):
             return ref[len(gathered) - 1][torch.from_numpy(token_ids).cuda()]
 
         group = SimpleNamespace(rank_in_group=rank, all_gatherv=all_gatherv)
-        monkeypatch.setattr(rocm_aiter_mla_sparse, "get_tp_group", lambda g=group: g)
+        monkeypatch.setattr(
+            rocm_aiter_mla_sparse, "get_pcp_group", lambda _, g=group: g
+        )
         # Rows of other ranks hold junk, never the replicated selection.
         cand = torch.randint(0, 400, ref_cand.shape, dtype=torch.int32, device="cuda")
         outs = (

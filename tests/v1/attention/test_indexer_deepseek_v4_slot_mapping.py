@@ -8,7 +8,7 @@ import torch
 
 from tests.v1.attention.utils import create_vllm_config
 from tests.v1.core.utils import new_kv_cache_group
-from vllm.config import SpeculativeConfig
+from vllm.config import ParallelGroup, SpeculativeConfig
 from vllm.model_executor.layers.attention.sparse_mla_attention import (
     SparseMLACommonMetadataBuilder,
 )
@@ -51,9 +51,15 @@ requires_accelerator = pytest.mark.skipif(
 )
 
 
-def _parallel_config(**fields) -> SimpleNamespace:
+def _parallel_config(attention_pcp: int | None = None, **fields) -> SimpleNamespace:
+    """`attention_pcp` is the attention group's PCP size (`-pcp.attention`)."""
     config = SimpleNamespace(**fields)
-    config.for_group = lambda _: config
+    attention = SimpleNamespace(**fields)
+    if attention_pcp is not None:
+        attention.prefill_context_parallel_size = attention_pcp
+    config.for_group = lambda group: (
+        attention if group is ParallelGroup.ATTENTION else config
+    )
     return config
 
 
@@ -404,7 +410,6 @@ def test_indexer_preserves_deepseek_v41_mla_block_size():
 
 def test_indexer_warmup_normalizes_zero_compress_ratios():
     config = SimpleNamespace(
-        attention_config=SimpleNamespace(sparse_mla_shard_q=False),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=8),
         model_config=SimpleNamespace(
             hf_text_config=SimpleNamespace(
@@ -430,22 +435,22 @@ def test_indexer_warmup_normalizes_zero_compress_ratios():
 
 # PCP+DCP and DCP ShardQ steps launch the normalized rank 0 / world 1 key.
 @pytest.mark.parametrize(
-    "pcp,shard_q,normalized", [(4, False, True), (1, True, True), (1, False, False)]
+    "pcp,attention_pcp,normalized", [(4, None, True), (1, 4, True), (1, 1, False)]
 )
 def test_indexer_warmup_includes_pcp_normalized_dcp_key(
-    monkeypatch, pcp, shard_q, normalized
+    monkeypatch, pcp, attention_pcp, normalized
 ):
     monkeypatch.setattr(
         "vllm.v1.attention.backends.mla.indexer.get_dcp_group",
         lambda _: SimpleNamespace(rank_in_group=2),
     )
     config = SimpleNamespace(
-        attention_config=SimpleNamespace(sparse_mla_shard_q=shard_q),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=8),
         model_config=SimpleNamespace(
             hf_text_config=SimpleNamespace(compress_ratios=[32], index_kpool=32)
         ),
         parallel_config=_parallel_config(
+            attention_pcp,
             decode_context_parallel_size=4,
             prefill_context_parallel_size=pcp,
             cp_kv_cache_interleave_size=1,
