@@ -176,22 +176,35 @@ class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
                 )
 
         if spec.draft_lm_head_quantization is not None:
-            # Other drafters may read lm_head.weight directly. The ROCm Muse
-            # Spark drafter builds its own vocabulary heads quantized instead.
-            supported = {"DSparkDraftModel", "DSparkV41DraftModel"}
-            if current_platform.is_rocm() and spec.draft_lm_head_quantization == "fp8":
-                supported.add("MuseSparkDSparkModel")
-            if not supported & set(draft.architectures):
-                raise ValueError(
-                    "draft_lm_head_quantization is only supported by the "
-                    "DeepSeek-V4/V4.1 DSpark drafters, and as 'fp8' by the Muse "
-                    "Spark DSpark drafter on ROCm"
-                )
+            cls.verify_draft_lm_head_quantization(
+                spec, source="draft_lm_head_quantization"
+            )
             check_draft_lm_head_quantization(spec)
 
         assert spec.target_model_config is not None
         _validate_qwen3_omni_dspark(
             spec.target_model_config, draft, spec.num_speculative_tokens
+        )
+
+    @classmethod
+    def verify_draft_lm_head_quantization(
+        cls, spec: "SpeculativeConfig", *, source: str
+    ) -> None:
+        # Other drafters may read lm_head.weight directly. Muse Spark on ROCm
+        # builds its own quantized heads with the legacy FP8 option instead.
+        architectures = spec.draft_model_config.architectures
+        if {"DSparkDraftModel", "DSparkV41DraftModel"}.intersection(architectures):
+            return
+        if (
+            "MuseSparkDSparkModel" in architectures
+            and current_platform.is_rocm()
+            and spec.draft_lm_head_quantization == "fp8"
+        ):
+            return
+        raise ValueError(
+            f"{source} is only supported by the DeepSeek-V4/V4.1 DSpark drafters. "
+            "The Muse Spark DSpark drafter on ROCm only supports "
+            "draft_lm_head_quantization='fp8'."
         )
 
     @property

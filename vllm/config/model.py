@@ -1469,6 +1469,7 @@ class ModelConfig:
         from vllm.config.quantization import (
             _DEFERRED_ONLINE_SHORTHANDS,
             _ONLINE_SHORTHANDS,
+            DRAFT_LM_HEAD_PREFIX,
             merge_quantization_config,
             resolve_quantization_config,
         )
@@ -1587,7 +1588,8 @@ class ModelConfig:
         online_args = resolve_quantization_config(
             self.quantization, self.quantization_config
         )
-        # Activation-only overrides do not replace checkpoint weights.
+        # Activation-only overrides and draft-only recipes do not replace
+        # verifier checkpoint weights.
         has_online_weights = online_args is not None and (
             any(
                 spec is not None and spec.weight is not None
@@ -1595,12 +1597,12 @@ class ModelConfig:
                     online_args.linear,
                     online_args.moe,
                     online_args.lm_head,
-                    online_args.draft_lm_head,
                 )
             )
             or any(
                 isinstance(target, str) or target.weight is not None
-                for target in (online_args.targets or {}).values()
+                for name, target in (online_args.targets or {}).items()
+                if name != DRAFT_LM_HEAD_PREFIX
             )
         )
         if self.quantization is None:

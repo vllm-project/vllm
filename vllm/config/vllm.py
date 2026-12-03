@@ -1351,11 +1351,13 @@ class VllmConfig:
             raise ValueError(
                 f"draft_lm_head_quantization and {source} are mutually exclusive."
             )
-        if "draft_lm_head_quantization" not in spec.speculator_config.supported_options:
+        speculator_config = spec.speculator_config
+        if "draft_lm_head_quantization" not in speculator_config.supported_options:
             raise ValueError(
                 f"Draft lm_head quantization is not supported with speculative "
                 f"method {spec.custom_method or spec.method!r}."
             )
+        speculator_config.verify_draft_lm_head_quantization(spec, source=source)
 
     def _verify_direct_reload_compat(self) -> None:
         """Reject configurations that direct weight reload cannot support."""

@@ -52,7 +52,7 @@ from vllm.config.kernel import IrOpPriorityConfig
 from vllm.config.load import LoadConfig
 from vllm.config.mamba import MambaBackendEnum
 from vllm.config.profiler import ProfilerConfig
-from vllm.config.quantization import QuantizationConfigArgs
+from vllm.config.quantization import DRAFT_LM_HEAD_PREFIX, QuantizationConfigArgs
 from vllm.config.speculative import _validate_qwen3_omni_dspark
 from vllm.config.utils import get_field, hash_config
 from vllm.config.vllm import OPTIMIZATION_LEVEL_TO_CONFIG, OptimizationLevel
@@ -145,12 +145,17 @@ def test_dspark_adaptive_verification_separates_graph_cache():
     [
         ("MuseSparkDSparkModel", "draft_lm_head_quantization", "nvfp4"),
         ("Qwen3DSparkModel", "draft_lm_head_quantization", "fp8"),
+        ("Inkling2DSparkModel", "draft_lm_head_quantization", "fp8"),
+        ("Inkling2DSparkModel", "draft_lm_head", "fp8_per_channel"),
+        ("Inkling2DSparkModel", "targets", {DRAFT_LM_HEAD_PREFIX: "fp8_per_channel"}),
         # Per-tensor FP8 is refused for the Muse Spark draft.
         ("MuseSparkDSparkModel", "quantization", "fp8"),
         ("MuseSparkDSparkModel", "quantization", "fp8_per_tensor"),
     ],
 )
-def test_dspark_refuses_unsupported_draft_quantization(architecture, field, value):
+def test_dspark_refuses_unsupported_draft_quantization(
+    architecture, field, value, default_vllm_config
+):
     """Draft quantizations no platform supports for the drafter fail at config
     time instead of at load."""
     hf_config = SimpleNamespace(model_type="dspark")
@@ -167,9 +172,17 @@ def test_dspark_refuses_unsupported_draft_quantization(architecture, field, valu
         draft_lm_head_quantization=None,
         num_speculative_tokens=7,
     )
-    setattr(spec, field, value)
     with pytest.raises(ValueError, match=field):
-        DSparkSpeculatorConfig.apply_options(spec)
+        if field in ("draft_lm_head", "targets"):
+            spec.speculator_config = DSparkSpeculatorConfig(spec)
+            default_vllm_config.speculative_config = spec
+            default_vllm_config.model_config = SimpleNamespace(
+                quantization_config=QuantizationConfigArgs(**{field: value})
+            )
+            default_vllm_config.verify_draft_lm_head_config()
+        else:
+            setattr(spec, field, value)
+            DSparkSpeculatorConfig.apply_options(spec)
 
 
 @pytest.mark.parametrize(

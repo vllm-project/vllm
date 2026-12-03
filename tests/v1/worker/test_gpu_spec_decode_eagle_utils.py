@@ -2,11 +2,15 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
 
+from vllm.model_executor.layers.quantization.online.lm_head import (
+    _DRAFT_SOURCES,
+    check_lm_head_weight_reload,
+)
 from vllm.v1.worker.gpu.spec_decode.eagle import utils as eagle_utils
 from vllm.v1.worker.gpu.spec_decode.eagle.utils import (
     _should_share,
@@ -93,25 +97,31 @@ def _drafter():
     return drafter
 
 
-def test_share_target_lm_head_installs_the_copy_the_caller_resolved(monkeypatch):
-    """EAGLE/MTP and DSpark both hand the resolved copy spec to this function;
-    the drafter ends up with the copy, and the target keeps its own head."""
-    target_head, spec, copy = _UnquantizedHead(torch.ones(4, 8)), object(), object()
-    seen = []
+@pytest.mark.parametrize("mode", ["copy", "shared", "bf16-source"])
+def test_share_target_lm_head_installs_expected_head(monkeypatch, mode):
+    weight = torch.ones(4, 8, dtype=torch.bfloat16)
+    target, drafter = torch.nn.Module(), _drafter()
+    target.lm_head = expected = _UnquantizedHead(weight)
+    spec = None
+    if mode == "copy":
+        spec, expected = object(), object()
+    elif mode == "bf16-source":
+        target.lm_head = _QuantizedHead(weight)
+        monkeypatch.setitem(_DRAFT_SOURCES, target.lm_head, expected)
+    build_copy = Mock(return_value=expected)
+    monkeypatch.setattr(eagle_utils, "quantized_lm_head_copy", build_copy)
 
-    def fake_copy(head, got, **_):
-        seen.append((head, got))
-        return copy
-
-    monkeypatch.setattr(eagle_utils, "quantized_lm_head_copy", fake_copy)
-    drafter = _drafter()
-    assert share_target_lm_head(drafter, target_head, spec) is copy
-    assert seen == [(target_head, spec)]
-    assert drafter.lm_head is copy
-
-    shared = _drafter()
-    assert share_target_lm_head(shared, target_head, None) is target_head
-    assert shared.lm_head is target_head
+    assert share_target_lm_head(drafter, target.lm_head, spec) is expected
+    assert drafter.lm_head is expected
+    if mode == "copy":
+        build_copy.assert_called_once_with(target.lm_head, spec, retain_source=True)
+    else:
+        build_copy.assert_not_called()
+    if mode == "bf16-source":
+        assert target.lm_head not in _DRAFT_SOURCES
+        for model in (target, drafter):
+            with pytest.raises(NotImplementedError, match="separate draft source"):
+                check_lm_head_weight_reload(model)
 
 
 def test_share_target_lm_head_rejects_a_copy_without_sharing():

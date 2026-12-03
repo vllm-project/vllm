@@ -264,8 +264,8 @@ vllm serve amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4 \
 
 The language-model head (`ParallelLMHead`) projects hidden states onto the vocabulary. Both the base language modeling head and draft-only head online quantization are supported:
 
-- `--quantization-config.lm_head` quantizes **only the base model language modeling head**, not any tied weight (draft lm head, input embedding).
-- `--quantization-config.draft_lm_head` quantizes **only the draft language modeling head**. It gives a supported Model Runner V2 drafter (EAGLE, MTP, or DSpark) that shares the base head a private copy. The base head and any tied input embeddings stay unchanged. Muse Spark DSpark builds its own head and only accepts the legacy option.
+- `--quantization-config.lm_head` quantizes **only the base model language modeling head**, not any tied weight (draft lm head, input embedding). A supported sharing drafter keeps the original FP16/BF16 head unless given its own recipe.
+- `--quantization-config.draft_lm_head` quantizes **only the draft language modeling head**. It gives a supported Model Runner V2 drafter (EAGLE, MTP, or DeepSeek-V4/V4.1 DSpark) that shares the base head a private copy. The base head, its quantization loader, and any tied input embeddings stay unchanged when only the draft head is configured. Muse Spark DSpark on ROCm builds its own head and only accepts the legacy `"fp8"` option.
 
 Quantize the target head of a checkpoint that leaves it in BF16:
 
@@ -314,6 +314,7 @@ Supported draft lm-head recipes:
     (`"fp8"`, `"nvfp4"`) still works as an alternative to
     `--quantization-config.draft_lm_head`. Use one or the other, not both.
     - A private draft copy requires the original FP16/BF16 checkpoint weights. When both role fields are set, each head is quantized independently from those weights. Requantizing a head that is already quantized in the checkpoint is not supported.
+    - Do not quantize the verifier head on models that read `lm_head.weight` directly, such as DiffusionGemma and K2Horizon. This applies to both `lm_head` and `targets`.
     - Weight reload and RL weight updates are unsupported for a tied online-quantized verifier head or when the drafter uses a separate source from an online-quantized verifier. Private draft copies do not support direct reload.
 
 !!! warning
@@ -421,12 +422,15 @@ vllm serve Qwen/Qwen3.5-35B-A3B \
     - A layer that matches no `targets` pattern is left unchanged from its checkpoint dtype.
     - A layer name may not match both `targets` and `ignore`, raising an error.
     - A layer may not match more than one `targets` pattern, raising an error.
-    - For the target head, use its actual name, such as `lm_head` or
-      `language_model.lm_head`. For a private draft copy, use the exact key
-      `draft_model.lm_head` (not a pattern), without the legacy
-      `draft_lm_head_quantization` option. Patterns such as `"re:.*lm_head$"`
-      only quantize the target head, which a sharing drafter then uses. See
-      [Quantizing the modeling head and draft head](#quantizing-the-modeling-head-and-draft-head) for details.
+    - To quantize the verifier head with `targets`, match its actual layer name,
+      such as `lm_head` or `language_model.lm_head`. Whether matched by an exact
+      name or a pattern, a sharing drafter uses that same quantized head. Use the
+      `lm_head` role instead to keep the original FP16/BF16 head for the drafter.
+    - To give a sharing drafter a private copy of an unquantized verifier head
+      with `targets`, use the exact key `draft_model.lm_head` (not a pattern),
+      without the legacy `draft_lm_head_quantization` option. To quantize both
+      heads independently, use the two [role fields](#quantizing-the-modeling-head-and-draft-head)
+      rather than targeting both heads.
     - `"activation": None` on `fp8_per_channel_static` is valid for any linear
       layer; MoE experts reject it.
     - fnmatch-style patterns are supported only by online quantization; they are

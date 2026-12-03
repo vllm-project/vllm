@@ -2970,12 +2970,13 @@ def draft_lm_head_config(default_vllm_config, tmp_path):
     model_path.mkdir()
     _write_minimal_llama_config(model_path)
     config = default_vllm_config
-    config.model_config = ModelConfig(model=str(model_path), dtype="bfloat16")
 
-    def configure(args=None, *, alias=None, load_online_config=True):
-        config.model_config.quantization_config = args
-        config.quant_config = (
-            OnlineQuantizationConfig(args) if args and load_online_config else None
+    def configure(args=None, *, alias=None):
+        config.model_config = ModelConfig(
+            model=str(model_path), dtype="bfloat16", quantization_config=args
+        )
+        config.quant_config = VllmConfig._get_quantization_config(
+            config.model_config, LoadConfig()
         )
         config.speculative_config = SpeculativeConfig(
             method="eagle",
@@ -3020,9 +3021,9 @@ def test_draft_lm_head_recipe_selection(
         config = draft_lm_head_config(QuantizationConfigArgs(draft_lm_head=recipe))
     else:
         config = draft_lm_head_config(
-            QuantizationConfigArgs(targets={DRAFT_LM_HEAD_PREFIX: recipe}),
-            load_online_config=alias != "nvfp4",
+            QuantizationConfigArgs(targets={DRAFT_LM_HEAD_PREFIX: recipe})
         )
+    assert config.model_config.quantization is None
     head = ParallelLMHead(
         32, 32, quant_config=config.quant_config, disable_tp=True, prefix="lm_head"
     )

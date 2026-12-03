@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Online lm_head quantization: weight-only methods for the model's own
-lm_head, selected by a `quantization_config.targets` pattern naming it, and
-private quantized copies of an already-loaded lm_head for speculative-decoding
-drafters (`draft_lm_head_quantization`)."""
+"""Online lm_head quantization for verifiers and speculative drafters.
+
+The verifier-only `lm_head` role saves the original checkpoint shard for a
+sharing drafter before the verifier packs it. The drafter takes that source
+at load time and either uses it as-is or quantizes a private copy. A verifier
+head selected by `targets` does not save a separate source.
+"""
 
 from abc import abstractmethod
 from contextlib import nullcontext
