@@ -114,10 +114,27 @@ See the header of `tests/run_tests.sh` for the exact `docker run` line.
 
 | suite | what it pins | expected verdict |
 |---|---|---|
-| `admission` | the fs write-admission filter (`tests/test_fs_admission.py`) | PASS on the overlay; the filter-on tests FAIL on the stock nightly (upstream write-through cascades the first store) |
-| `contract` | upstream's own step guarantee (`tests/test_step_commit_protection.py`) | PASS on **both** the stock nightly and the overlay |
-| `tier` | our fs tier module (`myia_vllm/kv_tier/test_lru_fs_tier.py`) | PASS on both |
-| `upstream <label>` | upstream's `tests/v1/kv_offload` + `tests/v1/kv_connector/unit/offloading_connector` | **same failure set** on the stock nightly and on the overlay (the overlay must not move upstream's suite) |
+| `admission` | the fs write-admission filter (`tests/test_fs_admission.py`) | PASS (10) on the overlay; the filter-on tests FAIL on the stock nightly (upstream write-through cascades the first store) |
+| `contract` | upstream's own step guarantee (`tests/test_step_commit_protection.py`) | PASS (3) on **both** the stock nightly and the overlay |
+| `deploy` | the tier configuration of the **production profile** (`tests/test_profile_tier_config.py`) | PASS (2) on the overlay, the stock nightly **and** the v0.34.0 image prod runs: the profile's `--kv-transfer-config` blob still resolves to our out-of-tree tier and its keys still name parameters upstream has |
+| `tier` | our fs tier module (`myia_vllm/kv_tier/test_lru_fs_tier.py`) | PASS (9) on all three images |
+| `upstream <label>` | upstream's `tests/v1/kv_offload` + `tests/v1/kv_connector/unit/offloading_connector` | the overlay's failure set is the stock nightly's **plus exactly two** tests that assert the write-through the overlay removes (see below) |
+
+The `upstream` suite needs a GPU for most of its cases: in the CPU-only
+container it reports **168 failed / 45 errors on BOTH** images, which is not a
+verdict on either. The overlay adds exactly two failures over the stock
+nightly:
+
+* `tests/v1/kv_offload/tiering/test_fs_tier.py::test_cascade_store_emits_fs_event_through_tiering_manager`
+* `tests/v1/kv_offload/tiering/test_tiering_offloading.py::test_cascade_store_feeds_backpressure_only_written_bytes`
+
+Both assert that the **first** store cascades to the fs tier — the
+write-through the filter removes by design. Replayed on the overlay image
+with `MYIA_FS_ADMIT_MIN_HITS=0` they **pass** (2 passed), which is the proof
+that the delta is the filter and not a broken cascade path. The one failure
+present on the stock nightly but not on the overlay
+(`test_mp_hisparse_host_pool_is_shared_per_node[4]`) is a flake: the file
+passes 85/85 when replayed alone on the stock image.
 
 The upstream suite is extracted from the very commit the port reads:
 
@@ -153,7 +170,12 @@ the whole model-test stack.
 |---|---|
 | upstream sync of the fork | **done** — PR #676 merged, `main` = `4123ab51bc` |
 | port against the nightly blob | **done** — `port.py --check` clean, +251/-2 |
-| fs tier module fix (`_store_jobs` bookkeeping) | **done** — 7 tests pass on the v0.34.0 image; the same fix is valid on the nightly (the attribute was removed upstream in v0.34.0 by #63695) |
-| nightly image pull | in progress at the time of writing |
-| `admission` / `contract` / `upstream` suites on the nightly | **not run yet** (need the image) |
-| production window | **not run** — requires a user GO and an announced window |
+| fs tier module fix (`_store_jobs` bookkeeping) | **done** — 9 tests pass on the v0.34.0 image, the overlay image and the stock nightly |
+| nightly image pull | **done** — digest `sha256:4d062f862c8e…` (36.5 GB) |
+| overlay image build | **done** — `vllm-openai-nightly-3d7020db-fsadmit:v1` (`sha256:d97b0b882b33…`) |
+| tar backup of the base | **done** — `F:\Backups-Cloud\vllm_image_backups\vllm-openai_nightly-3d7020db.tar` (10 005 732 864 B, sha256 `7f9d41f2a712…`, recorded in `SHA256SUMS.txt`) |
+| `admission` / `contract` / `deploy` / `tier` suites | **done** — 10 / 3 / 2 / 9, all PASS on the overlay; `deploy` and `tier` also PASS on the stock nightly and on the v0.34.0 image |
+| `upstream` suite comparison | **done** — overlay = stock + the 2 by-design filter tests (both pass with the filter off) |
+| the 38 engine flags of the prod profile | **done** — all present on the nightly, checked against the **parser's own option table** (hidden options included) built inside the image; `--no-enable-flashinfer-autotune` is accepted but no longer listed in `--help` (the new `EnableDisableAction` hides the `--no-…` forms) |
+| stack delta vs v0.34.0 | Python 3.12.3 → 3.14.10, transformers 5.22.2 → 5.24.1, **compressed-tensors 0.17.0 → 0.20.1**, flashinfer-python 0.7.3 → 0.7.6; torch 2.14.0+cu130 and CUDA 13.0 unchanged |
+| production window | **not run** — the boot of our checkpoint on this base, the KV capacity and the `commit_hits` refusal cost are only measurable in a window |
