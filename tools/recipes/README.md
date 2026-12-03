@@ -23,8 +23,7 @@ refine the initial configuration. Sweep tuning is optional.
 
 The converter and sweep orchestration are shared across hardware platforms.
 Hardware detection and tuning policies are selected from the recipe hardware
-ID through `hardware/registry.py`. CPU and Intel XPU backends are implemented;
-CUDA and ROCm backends can be added without changing the public entry points.
+ID through `hardware/registry.py`. The registry supports Xeon 6, Intel Arc Pro B70, and NVIDIA B200 serving.
 See [RUNTIME_TUNING.md](docs/RUNTIME_TUNING.md#implementation) for the layout.
 
 ## Getting Started
@@ -56,9 +55,9 @@ hardware, and strategy discovery:
 python3 tools/recipes/recipe_json_to_vllm_config.py
 ```
 
-For `xeon6` and `arc_pro_b70`, the script enables hardware detection automatically. Generated
-`config.yml` and `env.sh` files remain in the directory where the script was
-invoked.
+For `xeon6`, `arc_pro_b70`, and `b200`, passing `--hardware` enables
+hardware detection automatically. Generated `config.yml` and `env.sh` files
+remain in the directory where the script was invoked.
 
 ## Detailed Deployment Workflow
 

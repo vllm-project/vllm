@@ -53,6 +53,7 @@ class HardwareBackend:
 # registering the recipe hardware IDs here. No host-wide auto-probe is used.
 _BACKENDS = {
     "xeon6": HardwareBackend("hardware.cpu", "Xeon 6"),
+    "b200": HardwareBackend("hardware.cuda", "NVIDIA CUDA"),
     "arc_pro_b70": HardwareBackend(
         "hardware.xpu",
         "B70",
