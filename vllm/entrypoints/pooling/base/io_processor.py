@@ -70,44 +70,11 @@ class PoolingIOProcessor:
             self._render_with_media_budgets, executor=self._executor
         )
 
-    def _render_with_media_budgets(
-        self, render_params: AnyRenderParam, budgets: MediaRequestBudgets
-    ) -> PoolingEngineInput:
-        # Executor threads need the request scope installed explicitly.
-        with use_media_request_budgets(budgets):
-            return self.render(render_params)
-
     #######################################
     # online APIs
 
     def create_pooling_params(self, request):
         return request.to_pooling_params()
-
-    @property
-    def chat_template_config(self) -> ChatTemplateConfig:
-        return (
-            self._chat_template_config_override
-            or self.renderer.chat_template_config
-            or ChatTemplateConfig()
-        )
-
-    def _resolve_chat_params(self, chat_params: ChatParams) -> ChatParams:
-        renderer = self.renderer
-        config = self.chat_template_config
-        renderer.validate_chat_template(
-            chat_params.chat_template,
-            chat_params.chat_template_kwargs,
-            template_config=config,
-        )
-        renderer.validate_request_chat_template_kwargs(chat_params.chat_template_kwargs)
-        return renderer.resolve_chat_params(
-            chat_params,
-            template_config=config,
-            template_kwargs={
-                "tools": config.tool_dicts,
-                "tokenize": renderer.is_mistral_tokenizer,
-            },
-        )
 
     def get_request_factory_online(
         self, ctx: PoolingServeContext
@@ -306,19 +273,20 @@ class PoolingIOProcessor:
             priorities=render_params["priorities"],
         )
 
-    @staticmethod
-    def _copy_prompt_for_render(prompt: DictPrompt) -> DictPrompt:
-        # Copy top-level and nested dicts to avoid mutating caller arguments.
-        if "encoder_prompt" in prompt:
-            enc_dec_prompt = cast(EncoderDecoderDictPrompt, prompt)
-            copied = dict(enc_dec_prompt)
-            copied["encoder_prompt"] = dict(enc_dec_prompt["encoder_prompt"])
-            decoder_prompt = enc_dec_prompt["decoder_prompt"]
-            if decoder_prompt is not None:
-                copied["decoder_prompt"] = dict(decoder_prompt)
-            return copied  # type: ignore[return-value]
+    def _render_with_media_budgets(
+        self, render_params: AnyRenderParam, budgets: MediaRequestBudgets
+    ) -> PoolingEngineInput:
+        # Executor threads need the request scope installed explicitly.
+        with use_media_request_budgets(budgets):
+            return self.render(render_params)
 
-        return dict(prompt)  # type: ignore[return-value]
+    @property
+    def chat_template_config(self) -> ChatTemplateConfig:
+        return (
+            self._chat_template_config_override
+            or self.renderer.chat_template_config
+            or ChatTemplateConfig()
+        )
 
     @property
     def has_chat_template(self) -> bool:
@@ -332,6 +300,38 @@ class PoolingIOProcessor:
             )
             is not None
         )
+
+    def _resolve_chat_params(self, chat_params: ChatParams) -> ChatParams:
+        renderer = self.renderer
+        config = self.chat_template_config
+        renderer.validate_chat_template(
+            chat_params.chat_template,
+            chat_params.chat_template_kwargs,
+            template_config=config,
+        )
+        renderer.validate_request_chat_template_kwargs(chat_params.chat_template_kwargs)
+        return renderer.resolve_chat_params(
+            chat_params,
+            template_config=config,
+            template_kwargs={
+                "tools": config.tool_dicts,
+                "tokenize": renderer.is_mistral_tokenizer,
+            },
+        )
+
+    @staticmethod
+    def _copy_prompt_for_render(prompt: DictPrompt) -> DictPrompt:
+        # Copy top-level and nested dicts to avoid mutating caller arguments.
+        if "encoder_prompt" in prompt:
+            enc_dec_prompt = cast(EncoderDecoderDictPrompt, prompt)
+            copied = dict(enc_dec_prompt)
+            copied["encoder_prompt"] = dict(enc_dec_prompt["encoder_prompt"])
+            decoder_prompt = enc_dec_prompt["decoder_prompt"]
+            if decoder_prompt is not None:
+                copied["decoder_prompt"] = dict(decoder_prompt)
+            return copied  # type: ignore[return-value]
+
+        return dict(prompt)  # type: ignore[return-value]
 
     def _params_to_seq(
         self,
