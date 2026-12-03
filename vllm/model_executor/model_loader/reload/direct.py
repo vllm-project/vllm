@@ -88,6 +88,27 @@ def direct_reload_refusal(config: VllmConfig) -> str | None:
         # after `begin` the draft's quantized lm_head is a view of the target
         # lm_head's storage: post-load processing would write it there
         return "draft_lm_head_quantization"
+    from vllm.config.quantization import QuantizationConfigArgs
+
+    args = getattr(model_config, "quantization_config", None)
+    if isinstance(args, QuantizationConfigArgs):
+        if (request := args.draft_lm_head_recipe()) is not None:
+            return request[0]
+        if (
+            args.lm_head is not None
+            and spec is not None
+            and (
+                getattr(spec, "method", None) == "dflash"
+                or "draft_lm_head_quantization"
+                in getattr(
+                    getattr(spec, "speculator_config", None),
+                    "supported_options",
+                    (),
+                )
+            )
+        ):
+            # the drafter needs the verifier head's unquantized checkpoint weight
+            return "separate verifier and draft lm_heads"
     return None
 
 

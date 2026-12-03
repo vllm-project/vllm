@@ -454,8 +454,16 @@ def merge_quantization_config(
             | {name: getattr(override_spec, name) for name in override_spec.fields_set}
         )
 
+    def merge_role(name: str) -> QuantSpec | None:
+        if name in override.fields_set:
+            override_spec = getattr(override, name)
+            if override_spec is None:
+                return None
+            return merge_spec(getattr(base, name), override_spec)
+        return getattr(base, name)
+
     roles: dict[str, Any] = {
-        name: merge_spec(getattr(base, name), getattr(override, name))
+        name: merge_role(name)
         for name in _ROLE_FIELDS
         if name in base.fields_set or name in override.fields_set
     }

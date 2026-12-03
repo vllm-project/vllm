@@ -25,6 +25,7 @@ import pytest
 import torch
 
 from vllm.config import VllmConfig
+from vllm.config.quantization import DRAFT_LM_HEAD_PREFIX, QuantizationConfigArgs
 from vllm.model_executor.layers.linear import MergedColumnParallelLinear
 from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
 from vllm.model_executor.layers.quantization.online.fp8 import (
@@ -731,6 +732,61 @@ def _config(**overrides) -> SimpleNamespace:
         ),
         (
             "direct",
+            {
+                "model_config": SimpleNamespace(
+                    quantization="online",
+                    quantization_config=QuantizationConfigArgs(
+                        draft_lm_head="fp8_per_channel"
+                    ),
+                )
+            },
+            "quantization_config.draft_lm_head",
+        ),
+        (
+            "direct",
+            {
+                "model_config": SimpleNamespace(
+                    quantization="online",
+                    quantization_config=QuantizationConfigArgs(
+                        targets={DRAFT_LM_HEAD_PREFIX: "fp8_per_channel"}
+                    ),
+                )
+            },
+            DRAFT_LM_HEAD_PREFIX,
+        ),
+        (
+            "direct",
+            {
+                "model_config": SimpleNamespace(
+                    quantization="online",
+                    quantization_config=QuantizationConfigArgs(
+                        lm_head="fp8_per_channel"
+                    ),
+                ),
+                "speculative_config": SimpleNamespace(
+                    method="eagle",
+                    draft_lm_head_quantization=None,
+                    speculator_config=SimpleNamespace(
+                        supported_options={"draft_lm_head_quantization"}
+                    ),
+                ),
+            },
+            "separate verifier and draft lm_heads",
+        ),
+        (
+            "direct",
+            {
+                "model_config": SimpleNamespace(
+                    quantization="online",
+                    quantization_config=QuantizationConfigArgs(
+                        lm_head="fp8_per_channel"
+                    ),
+                ),
+            },
+            None,
+        ),
+        (
+            "direct",
             {"weight_transfer_config": SimpleNamespace(backend="sharded_rdt")},
             None,
         ),
@@ -756,6 +812,10 @@ def _config(**overrides) -> SimpleNamespace:
         "offload-uva",
         "torchao",
         "draft-lm-head-quant",
+        "draft-lm-head-role",
+        "draft-lm-head-target",
+        "lm-head-with-drafter",
+        "lm-head-without-drafter",
         "sharded-rdt",
         "layerwise-sharded-rdt",
         "auto-lora-sharded-rdt",
@@ -780,8 +840,36 @@ _IPC = SimpleNamespace(backend="ipc")
         ({"weight_transfer_config": _IPC}, True),
         ({}, False),
         ({"weight_transfer_config": _IPC, "lora_config": object()}, False),
+        (
+            {
+                "weight_transfer_config": _IPC,
+                "model_config": SimpleNamespace(
+                    quantization="online",
+                    quantization_config=QuantizationConfigArgs(
+                        draft_lm_head="fp8_per_channel"
+                    ),
+                ),
+            },
+            False,
+        ),
+        (
+            {
+                "weight_transfer_config": _IPC,
+                "model_config": SimpleNamespace(
+                    quantization="online",
+                    quantization_config=QuantizationConfigArgs(
+                        lm_head="fp8_per_channel"
+                    ),
+                ),
+                "speculative_config": SimpleNamespace(
+                    method="dflash",
+                    draft_lm_head_quantization=None,
+                ),
+            },
+            False,
+        ),
     ],
-    ids=["updates", "no-updates", "lora"],
+    ids=["updates", "no-updates", "lora", "draft-lm-head", "lm-head-dflash"],
 )
 def test_direct_reload_enabled(monkeypatch, overrides, expected):
     monkeypatch.setenv("VLLM_RELOAD_MODE", "auto")
