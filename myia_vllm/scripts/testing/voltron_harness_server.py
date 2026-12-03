@@ -1133,14 +1133,17 @@ _usage_lock = threading.Lock()
 
 def _usage():
     """Compteurs persistés — l'instrument de mesure d'ADOPTION (usage réel,
-    survit aux restarts serveur ET engine). Lecture tolérante (affichage)."""
-    u, _ = _load_usage()
+    survit aux restarts serveur ET engine). Lecture tolérante (affichage),
+    mais JAMAIS un zéro plausible sur un fichier endommagé : `readable: false`
+    le dit (un lecteur de vigie qui ne l'aurait pas lu rapporterait « historique
+    perdu » alors que le fichier est intact sur disque, écriture refusée)."""
+    u, writable = _load_usage()
     if u is None:
         return {"tasks_total": 0, "ok": 0, "by_type": {}, "by_stage": {},
                 "by_caller": {}, "jobs_total": 0,
                 "job_tasks": 0, "first": datetime.now(timezone.utc).isoformat(),
-                "last": None}
-    return u
+                "last": None, "readable": writable}
+    return dict(u, readable=True)
 
 
 def _load_usage():

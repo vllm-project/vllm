@@ -18,7 +18,13 @@ Couvre (CHANGES_REQUESTED ai-01 §2) :
   6. un os.replace REFUSÉ (WinError 5) ne tue ni le job, ni le boot, ni un
      résultat, ni la réponse à POST /v1/jobs — reproduit 24/11 (~1 passage
      sur 12) : la dernière écriture du job n'était pas protégée, le thread
-     mourait à la finalisation et `done` ne touchait jamais le disque.
+     mourait à la finalisation et `done` ne touchait jamais le disque ;
+  7. le compteur d'usage SURVIT à un restart (rechargement du module sur le
+     même répertoire : totaux, `by_type` dont `?`, `by_stage`, `by_caller`,
+     `first`/`last` identiques et servis par GET /v1/usage), et un compteur
+     PRÉSENT mais illisible n'est jamais servi comme un zéro plausible
+     (`readable: false`) — sans ce drapeau, un lecteur de vigie lit
+     « historique perdu » sur un fichier que le service refuse d'écraser.
 
 Exécution : python -m pytest myia_vllm/scripts/testing/test_voltron_recovery.py -v
             (ou directement : python test_voltron_recovery.py)
@@ -397,6 +403,66 @@ def test_ecriture_refusee_ne_tue_rien():
         assert not leftovers, f"essais ratés non nettoyés: {leftovers}"
         assert not [f for f in os.listdir(scratch) if f.endswith(".tmp")], \
             "un compteur qui ne peut pas écrire ne laisse pas de fichier à côté de lui"
+    finally:
+        if srv is not None:
+            srv.shutdown()
+            srv.server_close()
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+def test_usage_survit_au_restart_et_signale_un_compteur_abime():
+    """7. Le compteur survit à un restart (module rechargé sur le MÊME
+    répertoire de données : c'est ce que fait un redémarrage du service), et
+    un compteur présent mais illisible n'est pas servi comme un zéro plausible.
+
+    Rouge sur une tête qui sert `_usage()` sans le drapeau `readable` : la vue
+    d'un fichier tronqué y serait `tasks_total: 0`, indistinguable d'un
+    historique vierge — mesuré sur le siège : c'est exactement la lecture qu'un
+    cycle de vigie aurait rapportée comme « adoption perdue »."""
+    scratch = tempfile.mkdtemp(prefix="vhs_restart_")
+    srv = None
+    try:
+        mod = load_module(scratch)
+        os.makedirs(mod.JOBS_DIR)
+        mod._bump_usage("extract", True, stage="a", caller="po-2028_3a_vllm")
+        mod._bump_usage("?", False, caller="anonymous")
+        mod._bump_usage("nightly", True, job=True, caller="po-2028_3a_vllm")
+        before = mod._usage()
+        assert before["readable"] is True, before
+
+        # restart : nouveau chargement du module, mêmes fichiers de données
+        mod2 = load_module(scratch)
+        after = mod2._usage()
+        for key in ("tasks_total", "ok", "by_type", "by_stage", "by_caller",
+                    "jobs_total", "job_tasks", "first", "last"):
+            assert after[key] == before[key], (key, before.get(key), after.get(key))
+        assert after["by_type"]["?"] == {"n": 1, "ok": 0}, after["by_type"]
+        assert after["by_caller"]["po-2028_3a_vllm"] == {"n": 1, "ok": 1, "jobs": 1}, \
+            after["by_caller"]
+
+        srv, port = serve(mod2)
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/usage", timeout=10) as r:
+            served = json.load(r)
+        assert served["tasks_total"] == 2 and served["jobs_total"] == 1, served
+        assert served["last"] == before["last"], served
+        assert served["readable"] is True, served
+        srv.shutdown()
+        srv.server_close()
+        srv = None
+
+        # compteur présent mais illisible (tronqué) : le service refuse d'écrire
+        # (test 4) — il ne doit pas non plus LE LIRE comme zéro
+        with open(mod2.USAGE_PATH, "w", encoding="utf-8") as f:
+            f.write('{"tasks_total": 7, "ok": 6')
+        mod3 = load_module(scratch)
+        broken = mod3._usage()
+        assert broken["readable"] is False, broken
+        srv, port = serve(mod3)
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/usage", timeout=10) as r:
+            served = json.load(r)
+        assert served["readable"] is False, served
+        with open(mod3.USAGE_PATH, encoding="utf-8") as f:
+            assert f.read() == '{"tasks_total": 7, "ok": 6', "le fichier a été touché"
     finally:
         if srv is not None:
             srv.shutdown()
