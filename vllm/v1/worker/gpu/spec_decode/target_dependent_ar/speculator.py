@@ -378,7 +378,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         idx_mapping = self.idx_mapping[:num_reqs]
         delta = rope_state.prefill_delta.gpu[idx_mapping.clamp(min=0)].to(torch.int64)
         base = self.input_buffers.positions[:num_reqs].to(torch.int64)
-        positions = (base + delta).unsqueeze(0).expand(
+        positions = (base + delta).clamp(min=0).unsqueeze(0).expand(
             rope_state.num_dims, num_reqs
         )
         if num_tokens_padded > num_reqs:

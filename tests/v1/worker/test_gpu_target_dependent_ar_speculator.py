@@ -919,6 +919,26 @@ def test_positions_tolerate_model_state_without_rope_state(monkeypatch):
     assert speculator._decode_positions(2, 2) is None
 
 
+def test_decode_positions_clamp_negative_padding(monkeypatch):
+    speculator = _make_speculator(monkeypatch, torch.zeros(4, 3))
+    speculator.draft_model_config.uses_mrope = True
+    # Slots 1 and 3 are padded graph slots (idx_mapping == -1) whose stale 1-D
+    # position is 0 while the mapped request has a large negative M-RoPE delta.
+    speculator.idx_mapping = torch.tensor([0, -1, 1, -1])
+    speculator.input_buffers.positions = torch.tensor([100, 0, 200, 0])
+    speculator.model_state = SimpleNamespace(
+        rope_state=_mrope_rope_state(3, [-5, -2709, 7, 0])
+    )
+
+    positions = speculator._decode_positions(4, 4)
+
+    assert positions is not None
+    assert torch.all(positions >= 0)
+    # Real requests still get position + delta.
+    assert positions[:, 0].tolist() == [95, 95, 95]
+    assert positions[:, 2].tolist() == [207, 207, 207]
+
+
 def test_positions_tolerate_missing_model_state(monkeypatch):
     speculator = _make_speculator(monkeypatch, torch.zeros(4, 3))
     speculator.draft_model_config.uses_mrope = True
