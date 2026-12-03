@@ -28,6 +28,10 @@ from vllm.distributed.aux_output_connector.connector import (
     AuxRequestOutput,
     retained_objects,
 )
+from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
+    ECCPUConnectorMetadata,
+    ECCPUWorkerMetadata,
+)
 from vllm.distributed.ec_transfer.ec_connector.example_connector import (
     ECExampleConnectorMetadata,
 )
@@ -6830,6 +6834,59 @@ def test_priority_scheduling_ec_connector_preemption_and_resumption(
         )
     else:
         _assert_right_encoder_inputs(output, expected_total_reqs=0)
+
+
+@pytest.mark.parametrize("image_offset", [0, 4], ids=["waiting", "running"])
+def test_ec_cpu_load_survives_local_save(image_offset):
+    # The LLaVA CPU cache holds exactly one FP16 image embedding.
+    ec_config = ECTransferConfig(
+        ec_connector="ECCPUConnector",
+        ec_role="ec_both",
+        ec_connector_extra_config={"ec_cpu_bytes": 4096 * 2},
+    )
+    ec_config.mm_encoder_output_widths = {"image": 4096}
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_seqs=1,
+        max_model_len=64,
+        max_num_batched_tokens=4,
+        use_ec_connector=ec_config,
+    )
+    scheduler.max_num_encoder_input_tokens = 1
+    (request,) = create_requests(
+        num_requests=1,
+        num_tokens=8,
+        mm_hashes_list=[["cold", "hit"]],
+        mm_positions=[
+            [
+                PlaceholderRange(offset=image_offset, length=1),
+                PlaceholderRange(offset=image_offset + 1, length=1),
+            ]
+        ],
+    )
+    try:
+        connector = scheduler.get_ec_connector()
+        assert connector is not None
+        connector.update_state_after_alloc(request, 1)
+        prime = scheduler.schedule().ec_connector_metadata
+        assert isinstance(prime, ECCPUConnectorMetadata)
+        connector.update_connector_output(
+            ECConnectorOutput(
+                ec_connector_worker_meta=ECCPUWorkerMetadata(completed_saves=["hit"])
+            )
+        )
+        scheduler.add_request(request)
+        if image_offset:
+            assert scheduler.schedule().num_scheduled_tokens[request.request_id] == 4
+
+        output = scheduler.schedule()
+        assert output.scheduled_encoder_inputs == {request.request_id: [0]}
+        meta = output.ec_connector_metadata
+        assert isinstance(meta, ECCPUConnectorMetadata)
+        assert meta.loads["hit"][1] == prime.saves["hit"]
+        assert not meta.saves
+    finally:
+        scheduler.shutdown()
 
 
 @pytest.mark.parametrize("use_kv_connector", [False, True])

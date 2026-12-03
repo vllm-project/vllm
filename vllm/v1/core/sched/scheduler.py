@@ -1024,7 +1024,8 @@ class Scheduler(SchedulerInterface):
             if encoder_inputs_to_schedule or external_load_encoder_input:
                 self._allocate_encoder_inputs(
                     request,
-                    (encoder_inputs_to_schedule or []) + external_load_encoder_input,
+                    encoder_inputs_to_schedule or [],
+                    external_load_encoder_input,
                     duplicate_encoder_inputs,
                 )
 
@@ -1650,8 +1651,8 @@ class Scheduler(SchedulerInterface):
                 if encoder_inputs_to_schedule or external_load_encoder_input:
                     self._allocate_encoder_inputs(
                         request,
-                        (encoder_inputs_to_schedule or [])
-                        + external_load_encoder_input,
+                        encoder_inputs_to_schedule or [],
+                        external_load_encoder_input,
                         duplicate_encoder_inputs,
                     )
 
@@ -2104,10 +2105,12 @@ class Scheduler(SchedulerInterface):
     def _allocate_encoder_inputs(
         self,
         request: Request,
-        input_ids: list[int],
+        local_input_ids: list[int],
+        external_load_ids: list[int],
         duplicate_input_ids: list[int],
     ) -> None:
-        for input_id in input_ids:
+        # Pin selected loads before a local save can evict their cache entries.
+        for input_id in external_load_ids + local_input_ids:
             self.encoder_cache_manager.allocate(request, input_id)
             if self.ec_connector is not None:
                 self.ec_connector.update_state_after_alloc(request, input_id)
