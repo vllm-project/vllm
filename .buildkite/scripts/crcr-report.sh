@@ -219,8 +219,7 @@ done
 # One callback per job, matching HUD's per-job crcr_workflow_job schema.
 # delivery_id is synthetic: the nightly path has no upstream dispatch to borrow
 # one from, so build+job is used as the idempotency key.
-# Resolved from this script's location: the pipeline runs it from
-# /vllm-workspace/tests, so a repo-relative path would not resolve.
+# Resolved from this script's location so it works from any working directory.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # Minted here, not before the poll loop: a Buildkite OIDC token defaults to a
