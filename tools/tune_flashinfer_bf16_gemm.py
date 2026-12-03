@@ -30,14 +30,27 @@ If the output file already exists, the (N, K, M) points it holds are kept and on
 the missing ones are measured, so the script can be restarted after an
 interruption or run again with more --mtp values. Results are saved after every
 shape (with --gpus, into `<out>.parts/` until the final merge).
+
+Profiling: FlashInfer's v1 autotuner enumerates the runners and tactics, prepares
+the inputs, picks the winners and writes the file; only its per-tactic timing is
+replaced (`throttle_aware_profiling`). On a power-limited GPU the SM clock drops
+under load and recovers after a short idle, so back-to-back cold-L2 timing ranks
+tactics partly by when they were measured. Every sample here is one isolated
+CUDA graph replay on a cold L2, taken after NVML has confirmed that the SM clock
+recovered, and a tactic's time is the median of all its samples. The clock wait,
+the L2 flush and the launch are outside the timed interval. A sample whose clock
+cannot be confirmed stops the shape: the comparison is not finished, so no winner
+of it is saved, and the shape is tried again.
 """
 
 import argparse
+import contextlib
 import gc
 import hashlib
 import json
 import os
 import shutil
+import statistics
 import subprocess
 import sys
 import time
@@ -45,6 +58,15 @@ from datetime import timedelta
 
 import regex as re
 import torch
+
+# NVML clocks event reasons that hold the SM clock below its maximum under load:
+# SW power cap, HW slowdown, SW thermal, HW thermal, HW power brake.
+NVML_CLOCK_LIMIT_REASONS = 0x4 | 0x8 | 0x20 | 0x40 | 0x80
+NVML_GPU_IDLE_REASON = 0x1
+# Longest wait for the SM clock before one sample.
+CLOCK_TIMEOUT_S = 2.0
+# Attempts per shape when the clock cannot be confirmed.
+CLOCK_ATTEMPTS = 3
 
 EXTRA_SHAPES = {
     "Qwen/Qwen3.5-397B-A17B": [
@@ -346,32 +368,234 @@ def measured_points(path: str) -> set[tuple[int, int, int]]:
     return points
 
 
+class ClockNotRecovered(BaseException):
+    """The SM clock could not be confirmed as recovered before a sample.
+
+    A BaseException: FlashInfer skips a tactic whose profiling raises an
+    Exception and caches the best of the others, which would save a winner of
+    an incomplete comparison.
+    """
+
+
+class SmClock:
+    """NVML view of one GPU's SM clock."""
+
+    def __init__(self, device_index: int) -> None:
+        import pynvml
+
+        self._nvml = pynvml
+        pynvml.nvmlInit()
+        uuid = str(torch.cuda.get_device_properties(device_index).uuid)
+        if not uuid.startswith("GPU-"):
+            uuid = "GPU-" + uuid
+        self._handle = pynvml.nvmlDeviceGetHandleByUUID(uuid)
+        self._reasons = getattr(
+            pynvml,
+            "nvmlDeviceGetCurrentClocksEventReasons",
+            getattr(pynvml, "nvmlDeviceGetCurrentClocksThrottleReasons", None),
+        )
+        self.max_mhz = pynvml.nvmlDeviceGetMaxClockInfo(
+            self._handle, pynvml.NVML_CLOCK_SM
+        )
+        # Samples taken, total and longest wait (s), lowest clock confirmed (MHz).
+        self.samples = 0
+        self.wait_s = 0.0
+        self.max_wait_s = 0.0
+        self.min_confirmed_mhz = self.max_mhz
+
+    def state(self) -> tuple[int, int]:
+        """(SM clock in MHz, active clocks event reasons)."""
+        nvml = self._nvml
+        return (
+            nvml.nvmlDeviceGetClockInfo(self._handle, nvml.NVML_CLOCK_SM),
+            int(self._reasons(self._handle)),
+        )
+
+    def wait(self, timeout_s: float = CLOCK_TIMEOUT_S, tolerance_mhz: int = 15) -> bool:
+        """Idle until the SM clock has recovered from power or thermal limiting:
+        no limiting reason and the clock at its maximum (within one clock step)
+        or the GPU idle, for three polls in a row. False after `timeout_s`."""
+        start = time.perf_counter()
+        stable = 0
+        lowest = self.max_mhz
+        while True:
+            sm_mhz, reasons = self.state()
+            recovered = not (reasons & NVML_CLOCK_LIMIT_REASONS) and (
+                sm_mhz >= self.max_mhz - tolerance_mhz
+                or bool(reasons & NVML_GPU_IDLE_REASON)
+            )
+            if recovered:
+                stable += 1
+                lowest = min(lowest, sm_mhz)
+            else:
+                stable = 0
+                lowest = self.max_mhz
+            waited = time.perf_counter() - start
+            if stable >= 3:
+                self.wait_s += waited
+                self.max_wait_s = max(self.max_wait_s, waited)
+                self.min_confirmed_mhz = min(self.min_confirmed_mhz, lowest)
+                return True
+            if waited >= timeout_s:
+                return False
+            time.sleep(0.002)
+
+
+@contextlib.contextmanager
+def throttle_aware_profiling(clock: SmClock):
+    """Replace the timing of FlashInfer's v1 autotuner for cold-L2 CUDA graph
+    profiling (what `mm_bf16` tunes with) for the duration of the block.
+
+    Everything else stays FlashInfer's: tactic enumeration, input preparation
+    and rotating batches, warmup under the profiling scope, winner selection
+    (including near-tie re-measurement, which also comes here), cache keys and
+    the JSON file. Instead of a cold chain capped by a time budget, every one of
+    the requested `profiling_repeat x cuda_graph_profile_replays` samples is a
+    single graph replay on a cold L2, after the SM clock is confirmed recovered.
+    The returned time is the median sample (milliseconds), as FlashInfer
+    returns for its cold-L2 samples.
+    """
+    import flashinfer.autotuner.autotuner as fi_autotuner
+
+    tuner_cls = fi_autotuner.AutoTuner
+    original = tuner_cls._profile_single_kernel
+
+    def profile(
+        self,
+        runner,
+        inputs,
+        tactic,
+        tuning_config,
+        input_tensor_batches=None,
+        **kwargs,
+    ):
+        if not (tuning_config.use_cold_l2_cache and tuning_config.use_cuda_graph):
+            return original(
+                self,
+                runner,
+                inputs,
+                tactic,
+                tuning_config,
+                input_tensor_batches=input_tensor_batches,
+                **kwargs,
+            )
+        if fi_autotuner._tune_process_group is not None:
+            raise RuntimeError("tuned GEMMs must not use an autotune process group")
+        replays = tuning_config.cuda_graph_profile_replays
+        if replays < 1:
+            raise ValueError("cuda_graph_profile_replays must be at least one")
+        num_samples = self._get_profiling_repeat(tuning_config) * replays
+        if input_tensor_batches is None:
+            input_tensor_batches = (
+                self._prepare_input_tensors_with_batches(inputs, tuning_config)
+                if tuning_config.profile_arena_input_indices
+                or tuning_config.value_aware_input_indices
+                else [inputs]
+            )
+        profile_inputs = input_tensor_batches[-1]
+        device = next(
+            t.device for t in inputs if isinstance(t, torch.Tensor) and t.is_cuda
+        )
+        # As in FlashInfer: load the delay kernel before the warmup.
+        fi_autotuner.get_trtllm_utils_module()
+        l2_flush = fi_autotuner.make_l2_flush(
+            2 * self._get_l2_cache_size_in_bytes(device.index), device
+        )
+        stream = torch.cuda.current_stream()
+        graph = torch.cuda.CUDAGraph()
+        samples = []
+        with fi_autotuner._profile_measurement_scope(), torch.cuda.stream(stream):
+            for _ in range(self.warmup):
+                runner(profile_inputs, tactic=tactic, **kwargs)
+            with torch.cuda.graph(graph, pool=fi_autotuner.profile_graph_pool()):
+                runner(profile_inputs, tactic=tactic, **kwargs)
+            graph.replay()
+            stream.synchronize()
+            for _ in range(num_samples):
+                if not clock.wait():
+                    sm_mhz, reasons = clock.state()
+                    raise ClockNotRecovered(
+                        f"SM clock not recovered within {CLOCK_TIMEOUT_S} s "
+                        f"({sm_mhz} of {clock.max_mhz} MHz, clocks event reasons "
+                        f"{reasons:#x})"
+                    )
+                start = torch.cuda.Event(enable_timing=True)
+                end = torch.cuda.Event(enable_timing=True)
+                # The delay kernel hides the launch; the flush is not timed.
+                fi_autotuner.delay_kernel(self._CUDA_GRAPH_DELAY_MICRO_SECS)
+                l2_flush()
+                start.record(stream)
+                graph.replay()
+                end.record(stream)
+                stream.synchronize()
+                samples.append(start.elapsed_time(end))
+                clock.samples += 1
+        return statistics.median(samples)
+
+    tuner_cls._profile_single_kernel = profile
+    try:
+        yield
+    finally:
+        tuner_cls._profile_single_kernel = original
+
+
 def tune(args: argparse.Namespace, shapes: list[tuple[int, int]]) -> None:
     from flashinfer import autotune, mm_bf16
     from flashinfer.autotuner import AutoTuner
 
     buckets = buckets_for(args.mtp)
     torch.accelerator.set_device_index(0)
+    clock = SmClock(torch.accelerator.current_device_index())
     start = time.perf_counter()
+    failed = []
     with (
         torch.inference_mode(),
+        throttle_aware_profiling(clock),
         autotune(tune_mode=True, cache=args.out, tuning_buckets=buckets, round_up=True),
     ):
         for i, (n, k) in enumerate(shapes):
             t = time.perf_counter()
+            samples, waited = clock.samples, clock.wait_s
             a = torch.randn(buckets[-1], k, device="cuda", dtype=torch.bfloat16) * 0.1
             w = torch.randn(n, k, device="cuda", dtype=torch.bfloat16) * 0.1
-            mm_bf16(a, w.T, None, pdl=True, out_dtype=torch.bfloat16, backend="auto")
-            torch.accelerator.synchronize()
+            for attempt in range(1, CLOCK_ATTEMPTS + 1):
+                try:
+                    mm_bf16(
+                        a, w.T, None, pdl=True, out_dtype=torch.bfloat16, backend="auto"
+                    )
+                    torch.accelerator.synchronize()
+                    break
+                except ClockNotRecovered as e:
+                    # The M buckets compared before stay cached; the interrupted
+                    # one is measured again from scratch.
+                    torch.accelerator.synchronize()
+                    print(f"n={n} k={k} attempt {attempt}: {e}", flush=True)
+            else:
+                failed.append((n, k))
             AutoTuner.get().save_configs(args.out)  # checkpoint, kept if we are killed
             seconds = round(time.perf_counter() - t, 1)
-            print(f"[{i + 1}/{len(shapes)}] n={n} k={k} {seconds} s", flush=True)
+            print(
+                f"[{i + 1}/{len(shapes)}] n={n} k={k} {seconds} s, "
+                f"{clock.samples - samples} samples after "
+                f"{clock.wait_s - waited:.1f} s of clock waits",
+                flush=True,
+            )
             del a, w
             torch.accelerator.empty_cache()
     total = time.perf_counter() - start
     elapsed = timedelta(seconds=round(total))
-    print(f"tuned {len(shapes)} shapes in {elapsed} ({total:.0f} s) -> {args.out}")
+    print(
+        f"tuned {len(shapes) - len(failed)} shapes in {elapsed} ({total:.0f} s) -> "
+        f"{args.out}; {clock.samples} samples, every one after a confirmed SM clock "
+        f"(lowest {clock.min_confirmed_mhz} of {clock.max_mhz} MHz, longest wait "
+        f"{clock.max_wait_s:.2f} s)"
+    )
     release_cudnn_graphs()
+    if failed:
+        sys.exit(
+            f"SM clock not recovered for {failed}; their unfinished M buckets have "
+            f"no winner. Rerun to continue."
+        )
 
 
 def split_shapes(
