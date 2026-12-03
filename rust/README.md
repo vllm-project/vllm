@@ -43,6 +43,11 @@ For example:
 VLLM_USE_RUST_FRONTEND=1 vllm serve Qwen/Qwen3-0.6B
 ```
 
+Standalone `vllm-rs serve` binds its HTTP TCP or Unix socket before starting
+the managed engine or waiting for external engines. A bind failure exits without
+starting a local engine. Listening begins only after startup completes.
+`--headless` does not bind an HTTP socket.
+
 To also expose the Rust frontend's gRPC inference, control, and render services,
 add `--grpc-port`. The HTTP listener remains on `--port`:
 

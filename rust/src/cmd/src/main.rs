@@ -176,6 +176,8 @@ async fn async_main(cli: Cli) -> Result<()> {
                 // launch and no engine-core handshake, so serve over a `GrpcLlm`.
                 let llm = GrpcLlm::from_url(url.clone(), args.remote_max_model_len()?)?;
                 return Server::new(server_config, LlmSource::Provided(Box::new(llm)))
+                    .bind_http_socket()
+                    .await?
                     .serve(shutdown_signal())
                     .await;
             }
@@ -196,6 +198,8 @@ async fn async_main(cli: Cli) -> Result<()> {
                 );
                 let engine_core_config = args.to_engine_core_config(handshake_address, &topology);
                 return Server::new(server_config, LlmSource::EngineCore(engine_core_config))
+                    .bind_http_socket()
+                    .await?
                     .serve(shutdown_signal())
                     .await;
             }
@@ -223,32 +227,39 @@ async fn async_main(cli: Cli) -> Result<()> {
             let handshake_address =
                 client_handshake_address.unwrap_or_else(|| engine_config.handshake_address());
 
+            let server = if args.headless {
+                None
+            } else {
+                let engine_core_config = args.to_engine_core_config(handshake_address, &topology);
+                Some(
+                    Server::new(server_config, LlmSource::EngineCore(engine_core_config))
+                        .with_mm_processor_cache(mm_cache)
+                        .bind_http_socket()
+                        .await?,
+                )
+            };
+
             let engine = ManagedEngineHandle::spawn(engine_config)
                 .await
                 .context("failed to start managed Python headless engine")?;
 
             let shutdown = shutdown_signal();
 
-            let mut serve_task = if args.headless {
+            let mut serve_task = if let Some(server) = server {
+                let shutdown = shutdown.clone();
+                tokio::spawn(async move {
+                    let result = server.serve(shutdown).await;
+                    if result.is_ok() {
+                        info!("OpenAI server shut down gracefully");
+                    }
+                    result
+                })
+            } else {
                 info!("running managed Python headless engine without Rust frontend");
                 let shutdown = shutdown.clone();
                 tokio::spawn(async move {
                     shutdown.cancelled().await;
                     Ok(())
-                })
-            } else {
-                let engine_core_config = args.to_engine_core_config(handshake_address, &topology);
-                let shutdown = shutdown.clone();
-                tokio::spawn(async move {
-                    let result =
-                        Server::new(server_config, LlmSource::EngineCore(engine_core_config))
-                            .with_mm_processor_cache(mm_cache)
-                            .serve(shutdown)
-                            .await;
-                    if result.is_ok() {
-                        info!("OpenAI server shut down gracefully");
-                    }
-                    result
                 })
             };
 

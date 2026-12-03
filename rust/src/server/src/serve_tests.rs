@@ -178,6 +178,19 @@ async fn status_over_unix(socket: &Path, method: &str, uri: &str, body: &str) ->
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prebound_http_socket_does_not_accept_connections_before_serving() {
+    let dir = tempfile::tempdir().expect("create temp dir");
+    let socket = dir.path().join("server.sock");
+    let (llm, _) = TestLlm::tracked();
+    let _server = Server::new(server_config(dir.path(), &socket), LlmSource::Provided(llm))
+        .bind_http_socket()
+        .await
+        .expect("bind HTTP");
+    let error = std::os::unix::net::UnixStream::connect(&socket).expect_err("not listening");
+    assert_eq!(error.kind(), std::io::ErrorKind::ConnectionRefused);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn provided_llm_is_served_and_shut_down() {
     let model_dir = tempfile::tempdir().expect("create temp dir");
     std::fs::write(

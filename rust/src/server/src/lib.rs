@@ -47,6 +47,7 @@ use hyper_util::server::graceful::GracefulShutdown;
 use hyper_util::service::TowerToHyperService;
 pub use render::{RenderConfig, serve_render};
 pub use routes::openai::utils::types::ReasoningEffort;
+use socket2::Socket;
 use thiserror_ext::AsReport as _;
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep_until};
@@ -328,6 +329,7 @@ pub struct Server {
     llm: LlmSource,
     extend_router: RouterExtension,
     mm_processor_cache: Option<Arc<MmProcessorCache>>,
+    http_socket: Option<Socket>,
 }
 
 impl Server {
@@ -338,7 +340,18 @@ impl Server {
             llm,
             extend_router: Box::new(|router| router),
             mm_processor_cache: None,
+            http_socket: None,
         }
+    }
+
+    /// Reserve HTTP before starting an engine, listening only after startup.
+    pub async fn bind_http_socket(mut self) -> Result<Self> {
+        self.http_socket = Some(
+            Listener::bind_socket(&self.config.listener_mode)
+                .await
+                .context("failed to bind listener for OpenAI server")?,
+        );
+        Ok(self)
     }
 
     /// Add an opt-in router extension.
@@ -370,6 +383,7 @@ impl Server {
             self.config,
             self.llm,
             self.mm_processor_cache,
+            self.http_socket,
             shutdown,
             self.extend_router,
         )
@@ -381,6 +395,7 @@ async fn serve(
     config: ServerConfig,
     llm: LlmSource,
     mm_processor_cache: Option<Arc<MmProcessorCache>>,
+    http_socket: Option<Socket>,
     shutdown: CancellationToken,
     extend_router: RouterExtension,
 ) -> Result<()> {
@@ -414,9 +429,13 @@ async fn serve(
 
     info!(model, "starting vLLM server");
 
-    let listener = Listener::bind(&config.listener_mode)
-        .await
-        .context("failed to bind listener for OpenAI server")?;
+    let listener = match http_socket {
+        Some(socket) => Listener::from_bound_socket(socket)
+            .context("failed to listen on bound socket for OpenAI server")?,
+        None => Listener::bind(&config.listener_mode)
+            .await
+            .context("failed to bind listener for OpenAI server")?,
+    };
     let bind_address = listener.local_addr_display()?;
 
     // Optionally bind the gRPC Inference server on a separate port. Bind

@@ -7,7 +7,7 @@
 //! the rest of the server can bind or inherit one socket and pass it to
 //! `axum::serve(...)` through a single type.
 
-use std::io::Result;
+use std::io::{self, Result};
 use std::net::{SocketAddr, TcpListener as StdTcpListener};
 use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::net::UnixListener as StdUnixListener;
@@ -16,9 +16,9 @@ use std::task::{Context, Poll, ready};
 
 use auto_enums::enum_derive;
 use openssl::ssl::SslContext;
-use socket2::Socket;
+use socket2::{SockAddr, Socket, Type};
 use tls_listener::{AsyncAccept, AsyncListener};
-use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
+use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream, lookup_host};
 use tonic::transport::server::{Connected, TcpConnectInfo};
 use tracing::trace;
 
@@ -59,8 +59,42 @@ impl Listener {
                 Ok(Self::Tcp(TcpListener::bind((host.as_str(), *port)).await?))
             }
             HttpListenerMode::BindUnix { path } => Ok(Self::Unix(UnixListener::bind(path)?)),
-            HttpListenerMode::InheritedFd { fd } => Self::from_inherited_fd(*fd),
+            HttpListenerMode::InheritedFd { fd } => {
+                let socket = inherited_socket(*fd);
+                // The Python supervisor pre-binds the socket to reserve the endpoint early, but
+                // Rust is responsible for transitioning inherited stream sockets into
+                // the listening state before accepting connections.
+                socket.listen(libc::SOMAXCONN)?;
+                Self::from_listening_socket(socket)
+            }
         }
+    }
+
+    /// Reserve the endpoint without accepting connections during engine startup.
+    pub(crate) async fn bind_socket(mode: &HttpListenerMode) -> Result<Socket> {
+        match mode {
+            HttpListenerMode::BindTcp { host, port } => {
+                let mut last_error = io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "could not resolve to any addresses",
+                );
+                for address in lookup_host((host.as_str(), *port)).await? {
+                    match bind_socket_address(SockAddr::from(address)) {
+                        Ok(socket) => return Ok(socket),
+                        Err(error) => last_error = error,
+                    }
+                }
+                Err(last_error)
+            }
+            HttpListenerMode::BindUnix { path } => bind_socket_address(SockAddr::unix(path)?),
+            HttpListenerMode::InheritedFd { fd } => Ok(inherited_socket(*fd)),
+        }
+    }
+
+    /// Start listening with the same backlog as the standard library listeners.
+    pub(crate) fn from_bound_socket(socket: Socket) -> Result<Self> {
+        socket.listen(128)?;
+        Self::from_listening_socket(socket)
     }
 
     /// Return a log-friendly local address string for either TCP or Unix
@@ -75,16 +109,7 @@ impl Listener {
         }
     }
 
-    fn from_inherited_fd(fd: i32) -> Result<Self> {
-        // SAFETY: We trust the caller to only pass valid listener fds, and we only use
-        // this fd once to create a single listener.
-        let owned_fd = unsafe { OwnedFd::from_raw_fd(fd) };
-        let socket = Socket::from(owned_fd);
-
-        // The Python supervisor pre-binds the socket to reserve the endpoint early, but
-        // Rust is responsible for transitioning inherited stream sockets into
-        // the listening state before accepting connections.
-        socket.listen(libc::SOMAXCONN)?;
+    fn from_listening_socket(socket: Socket) -> Result<Self> {
         socket.set_nonblocking(true)?;
 
         if socket.local_addr()?.is_unix() {
@@ -102,6 +127,22 @@ impl Listener {
             Self::Unix(listener) => listener.local_addr().map(ListenerAddr::Unix),
         }
     }
+}
+
+fn bind_socket_address(address: SockAddr) -> Result<Socket> {
+    let socket = Socket::new(address.domain(), Type::STREAM, None)?;
+    if !address.is_unix() {
+        socket.set_reuse_address(true)?;
+    }
+    socket.bind(&address)?;
+    Ok(socket)
+}
+
+fn inherited_socket(fd: i32) -> Socket {
+    // SAFETY: We trust the caller to only pass valid listener fds, and we only use
+    // this fd once to create a single listener.
+    let owned_fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    Socket::from(owned_fd)
 }
 
 /// Allow the unified listener to plug directly into tonic's gRPC server.
@@ -279,10 +320,26 @@ mod tests {
     use std::os::fd::IntoRawFd;
 
     use socket2::{Domain, SockAddr, Socket, Type};
+    use tokio::net::TcpStream;
     use uuid::Uuid;
 
     use super::Listener;
     use crate::HttpListenerMode;
+
+    #[tokio::test]
+    async fn reserved_tcp_socket_listens_only_when_requested() {
+        let socket = Listener::bind_socket(&HttpListenerMode::BindTcp {
+            host: "localhost".to_string(),
+            port: 0,
+        })
+        .await
+        .expect("reserve TCP socket");
+        let address = socket.local_addr().unwrap().as_socket().unwrap();
+        let error = TcpStream::connect(address).await.expect_err("not listening");
+        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionRefused);
+        let _listener = Listener::from_bound_socket(socket).expect("listen on reserved socket");
+        TcpStream::connect(address).await.expect("listener accepts connections");
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn inherited_fd_detects_tcp_listener_without_uds_hint() {
