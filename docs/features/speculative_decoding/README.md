@@ -73,14 +73,14 @@ the next block also attends to the target's features at the previous block's
 rejected positions.
 
 DNeo checkpoints are in the speculators format (`speculators_model_type:
-dneo`), e.g. the release `J-sandler/Qwen3-4B-DNeo` converted with speculators'
-DNeo converter:
+dneo`), e.g. `olka-fi/Qwen3-4B-DNeo`. The reference release
+`J-sandler/Qwen3-4B-DNeo` converts with speculators' DNeo converter.
 
 ```bash
 vllm serve Qwen/Qwen3-4B \
   --speculative-config '{
     "method": "dneo",
-    "model": "/path/to/Qwen3-4B-DNeo-speculators",
+    "model": "olka-fi/Qwen3-4B-DNeo",
     "num_speculative_tokens": 15
   }'
 ```
@@ -89,6 +89,10 @@ vllm serve Qwen/Qwen3-4B \
 size minus one. The checkpoint's `prefix_only_attention` and `rejection_memory`
 fields select those behaviors; serve a drafter with `rejection_memory` only if it
 was trained with it.
+
+On ROCm, a drafter with prefix-only attention runs on `TRITON_ATTN`:
+`ROCM_ATTN` reads the last keys from the in-flight queries instead of the KV
+cache. A different draft `attention_backend` is replaced, with a warning.
 
 ## DFlash query layouts
 

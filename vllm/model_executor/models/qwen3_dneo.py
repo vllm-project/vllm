@@ -45,13 +45,18 @@ class DNeoFeatureEncoder(nn.Module):
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         x = hidden_states.view(-1, self.num_layers, self.hidden_size)
-        xf = x.float()
-        # each layer's own RMSNorm, rounded to the model dtype as the target does
-        normed = (xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + self.eps)).to(
-            self.params_dtype
-        ) * self.input_norm_weight
         weights = self.layer_logits.float().softmax(-1).to(self.params_dtype)
-        return torch.einsum("l,nlh->nh", weights, normed)
+        # One layer at a time: this runs eagerly over whole prefill chunks, so
+        # the fp32 temporaries stay [N, H] instead of [N, num_layers, H].
+        out = x.new_zeros((x.shape[0], self.hidden_size), dtype=torch.float32)
+        for i in range(self.num_layers):
+            xf = x[:, i].float()
+            # the layer's own RMSNorm, rounded to the model dtype as the target does
+            normed = (xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + self.eps)).to(
+                self.params_dtype
+            ) * self.input_norm_weight[i]
+            out.addcmul_(weights[i], normed)
+        return out.to(self.params_dtype)
 
 
 class DNeoCausalHead(nn.Module):

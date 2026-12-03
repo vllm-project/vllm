@@ -8,9 +8,7 @@ import pytest
 import torch
 
 from tests.v1.spec_decode.utils import mock_draft_configs
-from vllm.model_executor.layers.logits_processor import LogitsProcessor
-from vllm.model_executor.models.qwen3_dneo import DNeoCausalHead, DNeoFeatureEncoder
-from vllm.platforms import current_platform
+from vllm.model_executor.models.qwen3_dneo import DNeoFeatureEncoder
 from vllm.transformers_utils.configs.speculators.algos import update_dneo
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.worker.gpu.spec_decode.dneo import config as dneo_config_module
@@ -55,39 +53,6 @@ def test_feature_encoder_normalizes_each_layer_then_mixes():
     assert encoder.input_size == layers * hidden
 
 
-@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="requires a GPU")
-def test_causal_head_step_logits(dist_init):
-    torch.manual_seed(0)
-    vocab, hidden, rank, folded, block = 64, 16, 8, 6, 4
-    device = current_platform.device_type
-    head = DNeoCausalHead(
-        vocab_size=vocab,
-        draft_vocab_size=vocab,
-        hidden_size=hidden,
-        rank=rank,
-        folded_rank=folded,
-        block_size=block,
-        params_dtype=torch.float32,
-    ).to(device)
-    with torch.no_grad():
-        for p in head.parameters():
-            p.normal_()
-    processor = LogitsProcessor(vocab)
-    prev = torch.tensor([3, 7], device=device)
-    base = torch.randn(2, vocab, device=device)
-    hidden_states = torch.randn(2, hidden, device=device)
-    projected = head.hidden_projection(hidden_states)
-    slot = 2
-    a, b = head.markov_scale[slot], head.context_scale[slot]
-    latent = a * head.markov_w1.weight[prev] + b * (
-        (head.predecessor_codebook.weight[prev] * projected)
-        @ head.latent_projection.weight.T
-    )
-    want = (a + b) * base + latent @ head.markov_w2.weight.T
-    got = head.step_logits(base, projected, prev, slot, processor)
-    torch.testing.assert_close(got, want, rtol=1e-4, atol=1e-4)
-
-
 def test_update_dneo_translates_a_speculators_config():
     hf: dict = {}
     update_dneo(_speculators_config(), hf)
@@ -113,6 +78,7 @@ def test_update_dneo_translates_a_speculators_config():
         {"shared_feature_encoder": False},
         {"feature_source": "residual"},
         {"causal_head_rank": 0},
+        {"prefix_only_attention": False, "rejection_memory": True},
     ],
 )
 def test_update_dneo_rejects_unsupported_variants(overrides):

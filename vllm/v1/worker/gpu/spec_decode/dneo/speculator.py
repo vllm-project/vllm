@@ -14,13 +14,11 @@ class DNeoSpeculator(DSparkSpeculator):
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         super().__init__(vllm_config, device)
-        dneo_config = getattr(self.draft_model_config.hf_config, "dneo_config", {})
-        if dneo_config.get("prefix_only_attention", True):
+        dneo_config = self.draft_model_config.hf_config.dneo_config
+        if dneo_config["prefix_only_attention"]:
             # draft queries see the context and the anchor's key only
             self.num_query_kv_per_req = 1
-            self.rejection_memory = bool(dneo_config.get("rejection_memory", False))
-        elif dneo_config.get("rejection_memory", False):
-            raise ValueError("DNeo's rejection memory needs prefix-only attention")
+            self.rejection_memory = dneo_config["rejection_memory"]
 
     @property
     def _first_slot(self) -> int:
