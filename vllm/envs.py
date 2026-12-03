@@ -299,6 +299,10 @@ if TYPE_CHECKING:
     VLLM_ALLREDUCE_USE_SYMM_MEM: bool = True
     VLLM_ALLREDUCE_USE_FLASHINFER: bool = True
     VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC: bool = False
+    VLLM_ALLREDUCE_USE_HOST_STAGED: bool = False
+    VLLM_HOST_STAGED_ALLREDUCE_MIN_BYTES: int = 2 * 1024 * 1024
+    VLLM_HOST_STAGED_ALLREDUCE_MAX_BYTES: int = 64 * 1024 * 1024
+    VLLM_HOST_STAGED_ALLREDUCE_MIN_WORLD: int = 8
     VLLM_TUNED_CONFIG_FOLDER: str | None = None
     VLLM_ENABLE_STARTUP_PLAN: bool = False
     VLLM_GPT_OSS_SYSTEM_TOOL_MCP_LABELS: set[str] = set()
@@ -2128,6 +2132,29 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # integration is being qualified.
     "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": lambda: bool(
         int(os.getenv("VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC", "0"))
+    ),
+    # Whether to use the host-staged all-reduce for tensor-parallel groups on
+    # one node whose GPUs have no peer access (e.g. PCIe-only servers such as
+    # 8x L4), where NCCL stages large all-reduces through host memory slowly.
+    # Prefill-sized all-reduces (see the two size limits below) go through
+    # pinned shared host memory instead; decode and CUDA graphs stay on NCCL.
+    # Off by default. Needs (world size + 1) x VLLM_HOST_STAGED_ALLREDUCE_MAX_BYTES
+    # of /dev/shm, pinned, per TP group.
+    "VLLM_ALLREDUCE_USE_HOST_STAGED": lambda: bool(
+        int(os.getenv("VLLM_ALLREDUCE_USE_HOST_STAGED", "0"))
+    ),
+    # Smallest all-reduce in bytes that uses the host-staged all-reduce.
+    "VLLM_HOST_STAGED_ALLREDUCE_MIN_BYTES": lambda: int(
+        os.getenv("VLLM_HOST_STAGED_ALLREDUCE_MIN_BYTES", str(2 * 1024 * 1024))
+    ),
+    # Largest all-reduce in bytes that uses the host-staged all-reduce, and the
+    # size of each rank's host slot.
+    "VLLM_HOST_STAGED_ALLREDUCE_MAX_BYTES": lambda: int(
+        os.getenv("VLLM_HOST_STAGED_ALLREDUCE_MAX_BYTES", str(64 * 1024 * 1024))
+    ),
+    # Smallest tensor-parallel size that uses the host-staged all-reduce.
+    "VLLM_HOST_STAGED_ALLREDUCE_MIN_WORLD": lambda: int(
+        os.getenv("VLLM_HOST_STAGED_ALLREDUCE_MIN_WORLD", "8")
     ),
     # Experimental: use this to enable MCP tool calling for non harmony models
     "VLLM_USE_EXPERIMENTAL_PARSER_CONTEXT": lambda: bool(

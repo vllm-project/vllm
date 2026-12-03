@@ -139,6 +139,10 @@ llm = LLM(model="meta-llama/Llama-3.3-70B-Instruct", tensor_parallel_size=4)
 
 For models that are too large to fit on a single GPU (like 70B parameter models), tensor parallelism is essential.
 
+#### GPUs without peer access
+
+On PCIe-only servers where no GPU pair has peer access (`nvidia-smi topo -p2p r` shows `NS` for every pair, for example 8x NVIDIA L4), vLLM's custom all-reduce is disabled and NCCL stages every all-reduce through host memory, which makes the large all-reduces of prefill slow. Set `VLLM_ALLREDUCE_USE_HOST_STAGED=1` to run all-reduces of 2 MiB to 64 MiB through pinned shared host memory instead (`VLLM_HOST_STAGED_ALLREDUCE_MIN_BYTES`, `VLLM_HOST_STAGED_ALLREDUCE_MAX_BYTES`). Smaller all-reduces and those inside CUDA graphs, which covers decode, stay on NCCL. It is off by default, applies only when all ranks of the tensor-parallel group are on one node, and only from `VLLM_HOST_STAGED_ALLREDUCE_MIN_WORLD` ranks (default 8) up. It uses (tensor-parallel size + 1) x 64 MiB of `/dev/shm` per group, so containers need a large enough `--shm-size`.
+
 ### Pipeline Parallelism (PP)
 
 Pipeline parallelism distributes model layers across multiple GPUs. Each GPU processes different parts of the model in sequence.
