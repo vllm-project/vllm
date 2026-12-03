@@ -98,7 +98,7 @@ struct cutlass_3x_gemm_sm100_fp8 {
 
 template <typename InType, typename OutType, bool EnableBias>
 struct sm100_fp8_config_default {
-  // M in (256, inf)
+  // M in (384, inf)
   static_assert(std::is_same<InType, cutlass::float_e4m3_t>());
   using KernelSchedule = cutlass::gemm::collective::KernelScheduleAuto;
   using EpilogueSchedule = cutlass::epilogue::collective::EpilogueScheduleAuto;
@@ -116,7 +116,7 @@ struct sm100_fp8_config_default {
 
 template <typename InType, typename OutType, bool EnableBias>
 struct sm100_fp8_config_M256 {
-  // M in (64, 256]
+  // M in (64, 384]
   static_assert(std::is_same<InType, cutlass::float_e4m3_t>());
   using KernelSchedule = cutlass::gemm::collective::KernelScheduleAuto;
   using EpilogueSchedule = cutlass::epilogue::collective::EpilogueScheduleAuto;
@@ -283,12 +283,14 @@ inline void cutlass_gemm_sm100_fp8_dispatch(
     return cutlass_gemm_caller_sm100_fp8<Cutlass3xGemmM64SwapAB>(
         out, a, b, b_scales, a_scales, std::forward<EpilogueArgs>(args)...);
 
-  } else if (m <= 256) {
-    // m in (64, 256]
+  } else if (m <= 384) {
+    // m in (64, 384], up to three 128-row tiles. Over (256, 384] it ran 4-30%
+    // faster than the default config on B200 for Gemma 4 31B's attention
+    // projections, with the same output bits.
     return cutlass_gemm_caller_sm100_fp8<Cutlass3xGemmM256>(
         out, a, b, a_scales, b_scales, std::forward<EpilogueArgs>(args)...);
   } else {
-    // m in (256, inf)
+    // m in (384, inf)
     return cutlass_gemm_caller_sm100_fp8<Cutlass3xGemmDefault>(
         out, a, b, a_scales, b_scales, std::forward<EpilogueArgs>(args)...);
   }

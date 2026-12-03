@@ -855,6 +855,60 @@ def use_trtllm_attention(
     return True
 
 
+# FlashInfer cute-dsl `mm_fp4` tactics measured on B200 with
+# flashinfer-python _PINNED_MM_FP4_FLASHINFER, per NVFP4 GEMM shape (N, K):
+# `(largest rows, tactic)` in increasing rows. `None`, and rows past the last
+# entry, keep FlashInfer's own choice. Each tactic gives the same output bits
+# as FlashInfer's choice; the pinned shapes skip FlashInfer's autotuner.
+# Tactic: (mma_tiler_mn, cluster_shape_mn, swap_ab, use_prefetch, kernel_type,
+# use_tma_store).
+_PINNED_MM_FP4_FLASHINFER = "0.7.3"
+_MmFp4Tactic = tuple[tuple[int, int], tuple[int, int], bool, bool, str, None]
+_SM100_PINNED_MM_FP4_TACTICS: dict[
+    tuple[int, int], tuple[tuple[int, _MmFp4Tactic | None], ...]
+] = {
+    # Gemma 4 31B gate_up_proj: 3-5% faster at 9-48 rows.
+    (43008, 5376): (
+        (8, None),
+        (32, ((128, 32), (4, 1), True, False, "sm100", None)),
+        (48, ((128, 64), (4, 1), True, False, "sm100", None)),
+    ),
+    # Gemma 4 31B down_proj: 8-12% faster at 33-128 rows; up to 32 rows
+    # FlashInfer's split-K is faster.
+    (5376, 21504): (
+        (32, None),
+        (128, ((256, 64), (2, 2), True, True, "sm100", None)),
+    ),
+}
+
+
+def pinned_mm_fp4_tactic(m: int, n: int, k: int) -> _MmFp4Tactic | None:
+    """The pinned cute-dsl `mm_fp4` tactic for `m` rows of an (N, K) NVFP4
+    GEMM, or None to keep FlashInfer's choice."""
+    if m <= 0:
+        return None
+    ranges = _SM100_PINNED_MM_FP4_TACTICS.get((n, k))
+    if ranges is None:
+        return None
+    return next((t for max_rows, t in ranges if m <= max_rows), None)
+
+
+@functools.cache
+def _pinned_mm_fp4_supported() -> bool:
+    if not current_platform.is_device_capability(100):
+        return False
+    version = _installed_version("flashinfer-python")
+    if version != _PINNED_MM_FP4_FLASHINFER:
+        logger.info_once(
+            "Not pinning cute-dsl mm_fp4 tactics: they were measured with "
+            "flashinfer-python %s, found %s.",
+            _PINNED_MM_FP4_FLASHINFER,
+            version,
+        )
+        return False
+    return True
+
+
 if has_flashinfer():
     from vllm.utils.torch_utils import (
         direct_register_custom_op,
@@ -900,6 +954,28 @@ if has_flashinfer():
         mutates_args=["k"],  # k tensor is modified in-place
     )
 
+    def _pinned_mm_fp4(
+        A: torch.Tensor,
+        B: torch.Tensor,
+        A_scale: torch.Tensor,
+        B_scale: torch.Tensor,
+        g_scale: torch.Tensor,
+        dtype: torch.dtype,
+        tactic: _MmFp4Tactic,
+    ) -> torch.Tensor:
+        """`mm_fp4(..., backend="cute-dsl")` with a fixed tactic: the runner and
+        operands `mm_fp4` builds on SM100, without its tactic lookup."""
+        from flashinfer.gemm import gemm_base
+
+        out = torch.empty(A.shape[0], B.shape[1], dtype=dtype, device=A.device)
+        workspace = gemm_base._get_cache_buf(
+            "mm_fp4_workspace", gemm_base.DEFAULT_WORKSPACE_SIZE, A.device
+        )
+        runner = gemm_base._cute_dsl_gemm_fp4_runner(10, 0, True, dtype, True)
+        inputs = [A, B, A_scale, B_scale, g_scale, dtype, out, 16, True, workspace]
+        runner(inputs=inputs, tactic=tactic)
+        return out
+
     def _flashinfer_mm_fp4(
         A: torch.Tensor,
         B: torch.Tensor,
@@ -912,6 +988,18 @@ if has_flashinfer():
         block_size: int = 16,
         use_nvfp4: bool = True,
     ) -> torch.Tensor:
+        if (
+            backend == "cute-dsl"
+            and use_nvfp4
+            and not use_8x4_sf_layout
+            and block_size == 16
+        ):
+            # The row count is concrete here, so each CUDA graph captures the
+            # tactic of its own size.
+            tactic = pinned_mm_fp4_tactic(A.shape[0], B.shape[1], A.shape[1] * 2)
+            if tactic is not None and _pinned_mm_fp4_supported():
+                return _pinned_mm_fp4(A, B, A_scale, B_scale, g_scale, dtype, tactic)
+
         from flashinfer import mm_fp4 as flashinfer_mm_fp4_
 
         return flashinfer_mm_fp4_(
