@@ -894,7 +894,7 @@ def set_dcp_capture_context(
         block_tables.cp_size * block_tables.cp_interleave,
         # Replays read the real block tables, so the context can sit in the
         # null block: the one an extensible KV cache keeps mapped for capture.
-        1,
+        [1] * len(input_block_tables),
         model_state.max_model_len,
         input_block_tables=input_block_tables,
     )
