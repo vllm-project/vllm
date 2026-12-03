@@ -213,7 +213,7 @@ def test_tiny_looped_model_batch_invariant(
     from vllm.models.inkling2.nvidia.sconv import supports_batch_invariance
 
     if not supports_batch_invariance():
-        pytest.skip("Inkling2 batch invariance is validated on A100, H100, B200")
+        pytest.skip("Inkling2 batch invariance is validated on A100, SM86, H100, B200")
     if torch.accelerator.device_count() < tensor_parallel_size:
         pytest.skip(f"needs {tensor_parallel_size} GPUs")
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
@@ -305,6 +305,32 @@ def test_batch_invariant_rejects_shared_loop_cache(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="not support Inkling2 loop_share_cache"):
         _tiny_looped_llm(tmp_path, {"loop_share_cache": True})
     cleanup_dist_env_and_memory()
+
+
+@pytest.mark.parametrize(
+    ("capability", "supported"),
+    [
+        ((8, 0), True),
+        ((8, 6), True),
+        ((8, 9), False),
+        ((9, 0), True),
+        ((10, 0), True),
+        ((10, 3), False),
+        ((12, 0), False),
+    ],
+)
+def test_batch_invariance_capabilities(monkeypatch, capability, supported):
+    """The batch-invariant GPUs: SM80 and SM86 (the SM80 kernels and K tiles),
+    SM90 and SM100; SM89, B300 (SM103) and SM120 are not validated."""
+    from vllm.models.inkling2.nvidia.sconv import supports_batch_invariance
+    from vllm.platforms.interface import DeviceCapability
+
+    monkeypatch.setattr(
+        type(current_platform),
+        "get_device_capability",
+        classmethod(lambda cls, device_id=0: DeviceCapability(*capability)),
+    )
+    assert supports_batch_invariance() is supported
 
 
 def test_loop_serving_options_validation(tmp_path):

@@ -35,9 +35,9 @@ K_STREAM, V_STREAM, ATTN_STREAM, MLP_STREAM = range(4)
 
 
 def supports_batch_invariance() -> bool:
-    """Inkling2 is batch invariant where validated: A100 (SM80), H100 (SM90)
-    and B200 (SM100). Other GPUs run other attention, MoE and GEMM kernels."""
-    return any(current_platform.is_device_capability(c) for c in (80, 90, 100))
+    """Inkling2 is batch invariant where validated: A100 (SM80), RTX A5000
+    (SM86, the SM80 kernels and K tiles), H100 (SM90) and B200 (SM100)."""
+    return any(current_platform.is_device_capability(c) for c in (80, 86, 90, 100))
 
 
 class Inkling2SconvBackend(InklingSconvBackend):
