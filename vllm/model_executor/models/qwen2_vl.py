@@ -88,6 +88,7 @@ from vllm.multimodal.processing import (
     PromptReplacement,
     PromptUpdate,
 )
+from vllm.multimodal.video_prune.evs import compute_retained_tokens_count
 from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import cdiv
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
@@ -1228,6 +1229,7 @@ class Qwen2VLProcessingInfo(BaseProcessingInfo):
         mm_counts: Mapping[str, int],
         *,
         use_hints: bool = True,
+        use_pruning: bool = True,
     ) -> tuple[ImageSize, int]:
         vision_config = self.get_hf_config().vision_config
         unit = vision_config.patch_size * vision_config.spatial_merge_size
@@ -1282,15 +1284,28 @@ class Qwen2VLProcessingInfo(BaseProcessingInfo):
         max_size = self._get_video_size_with_most_features()
         _, max_size_frames = frames_on_canvas(max_size)
         video_tokens = seq_len // max(mm_counts.get("video", 0), 1)
-        if (
-            mm_config.is_multimodal_pruning_enabled()
-            and not split_defaults
-            and (
-                max_size == self.get_image_size_with_most_features()
-                or num_tokens(max_size, max_size_frames) <= video_tokens
-            )
-        ):
+        if self._keeps_full_size_pruned_video():
             return max_size, max_size_frames
+
+        pruning_rate = self.get_video_pruning_rate() if use_pruning else None
+
+        def admitted_tokens(size: ImageSize, num_frames: int) -> int:
+            if pruning_rate is None:
+                return num_tokens(size, num_frames)
+            return self._get_num_retained_video_tokens(size, num_frames)
+
+        def max_step_tokens_for(num_steps: int) -> int:
+            if pruning_rate is None:
+                return video_tokens // num_steps
+            step_tokens = min(
+                video_tokens, int(video_tokens / (num_steps * (1 - pruning_rate))) + 1
+            )
+            while (
+                compute_retained_tokens_count(step_tokens, num_steps, pruning_rate)
+                > video_tokens
+            ):
+                step_tokens -= 1
+            return step_tokens
 
         max_frames = _MAX_FRAMES_PER_VIDEO
         max_step_tokens = num_tokens(max_size, temporal_patch_size)
@@ -1319,13 +1334,13 @@ class Qwen2VLProcessingInfo(BaseProcessingInfo):
                 max_frames = min(max_frames, video_options.num_frames)
 
         best = (max_size, max_size_frames)
-        if num_tokens(*best) > video_tokens:
+        if admitted_tokens(*best) > video_tokens:
             best = frames_on_smaller_canvas()
         best_tokens = num_tokens(*best)
-        if best_tokens > video_tokens:
+        if admitted_tokens(*best) > video_tokens:
             best_tokens = 0
         for num_steps in range(1, cdiv(max_frames, temporal_patch_size) + 1):
-            step_tokens = min(video_tokens // num_steps, max_step_tokens)
+            step_tokens = min(max_step_tokens_for(num_steps), max_step_tokens)
             if step_tokens < min_step_tokens:
                 break
             size = self.get_image_size_with_most_features(
@@ -1333,9 +1348,42 @@ class Qwen2VLProcessingInfo(BaseProcessingInfo):
             )
             num_frames = num_steps * temporal_patch_size
             tokens = num_tokens(size, num_frames)
-            if best_tokens < tokens <= video_tokens:
+            if best_tokens < tokens and admitted_tokens(size, num_frames) <= (
+                video_tokens
+            ):
                 best, best_tokens = (size, num_frames), tokens
         return best
+
+    def _keeps_full_size_pruned_video(self) -> bool:
+        return (
+            self.ctx.get_mm_config().is_multimodal_pruning_enabled()
+            and dict(self._get_video_default_size())
+            == dict(self.get_image_processor().size)
+            and self._get_video_size_with_most_features()
+            == self.get_image_size_with_most_features()
+        )
+
+    def get_video_pruning_rate(self) -> float | None:
+        return None
+
+    def _get_num_retained_video_tokens(self, size: ImageSize, num_frames: int) -> int:
+        _, tokens = self._get_vision_info(
+            image_width=size.width,
+            image_height=size.height,
+            num_frames=num_frames,
+            image_processor=self.get_image_processor(),
+            mm_kwargs={},
+            modality="video",
+        )
+        num_groups = max(
+            cdiv(num_frames, self.get_hf_config().vision_config.temporal_patch_size), 1
+        )
+        pruning_rate = self.get_video_pruning_rate()
+        if pruning_rate is None:
+            return tokens
+        return compute_retained_tokens_count(
+            tokens // num_groups, num_groups, pruning_rate
+        )
 
     def get_max_video_tokens(
         self,
@@ -1353,11 +1401,21 @@ class Qwen2VLProcessingInfo(BaseProcessingInfo):
                 mm_kwargs={},
             )
 
-        max_tokens = num_tokens(
-            *self.get_video_size_and_frames_with_most_features(
-                seq_len, mm_counts, use_hints=False
-            )
+        max_size, max_frames = self.get_video_size_and_frames_with_most_features(
+            seq_len, mm_counts, use_hints=False
         )
+        max_tokens = num_tokens(max_size, max_frames)
+        if self.get_video_pruning_rate() is not None and not (
+            self._keeps_full_size_pruned_video()
+        ):
+            max_tokens = max(
+                num_tokens(
+                    *self.get_video_size_and_frames_with_most_features(
+                        seq_len, mm_counts, use_hints=False, use_pruning=False
+                    )
+                ),
+                self._get_num_retained_video_tokens(max_size, max_frames),
+            )
         video_options = self.ctx.get_mm_config().limit_per_prompt.get("video")
         if video_options and (video_options.width or video_options.height):
             size, num_frames = self.get_video_size_and_frames_with_most_features(

@@ -1166,6 +1166,12 @@ class Qwen2_5_VLProcessingInfo(Qwen2VLProcessingInfo):
             allow_missing_mm_embeddings=self.allow_missing_mm_embeddings,
         )
 
+    def get_video_pruning_rate(self) -> float | None:
+        mm_config = self.ctx.get_mm_config()
+        if not mm_config.is_multimodal_pruning_enabled():
+            return None
+        return mm_config.video_pruning_rate
+
 
 class Qwen2_5_VLMultiModalProcessor(Qwen2VLMultiModalProcessor):
     def _get_mm_fields_config(
