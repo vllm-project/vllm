@@ -595,14 +595,15 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
                 lens = query_start_loc[1 : batch + 1].long() - starts
                 # Without output_size, repeat_interleave reads lens.sum() back
                 # from the GPU, which syncs and fails under graph capture.
+                num_spec_tokens = attn_metadata.num_spec_decode_tokens
                 rows = torch.repeat_interleave(
                     torch.arange(batch, device=lens.device),
                     lens,
-                    output_size=num_tokens,
+                    output_size=num_spec_tokens,
                 )
                 offsets = torch.arange(
                     num_tokens, device=lens.device
-                ) - torch.repeat_interleave(starts, lens, output_size=num_tokens)
+                ) - torch.repeat_interleave(starts, lens, output_size=num_spec_tokens)
                 dst = rows * width + offsets
 
             # Resume from the snapshot taken after the last accepted token; that
