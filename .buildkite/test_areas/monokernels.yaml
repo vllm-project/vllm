@@ -197,3 +197,48 @@ steps:
     tests/models/kimi_k3/amd_specialized_decode/test_numerics.py
     tests/models/kimi_k3/amd_specialized_decode/test_runtime.py
     tests/models/kimi_k3/amd_specialized_decode/test_engine_fault.py
+
+- label: ':amd: (MI355) Qwen3.8-Flash-Next Specialized Decode'
+  key: qwen38-flash-next-specialized-decode-amd
+  dind: false
+  device: mi355_1
+  num_devices: 1
+  timeout_in_minutes: 30
+  working_dir: /vllm-workspace/
+  depends_on:
+  - image-build-amd
+  source_file_dependencies:
+  - vllm/models/qwen4_exp/amd/
+  - vllm/models/qwen4_exp/common/
+  - tests/models/common/specialized_decode/reference.py
+  - tests/models/common/specialized_decode/harness.py
+  - tests/models/common/specialized_decode/inputs.py
+  - tests/models/common/specialized_decode/bounds.py
+  - tests/models/qwen4_exp/amd_specialized_decode/reference.py
+  - tests/models/qwen4_exp/amd_specialized_decode/test_primitives.py
+  - tests/models/qwen4_exp/amd_specialized_decode/test_stages.py
+  commands:
+  - >-
+    VLLM_ROCM_USE_AITER=1 pytest -v -s
+    tests/models/qwen4_exp/amd_specialized_decode/test_primitives.py
+    tests/models/qwen4_exp/amd_specialized_decode/test_stages.py
+
+- label: ':amd: (MI355) Qwen3.8-Flash-Next Specialized Decode TP2'
+  key: qwen38-flash-next-specialized-decode-tp2-amd
+  dind: false
+  device: mi355_2
+  num_devices: 2
+  timeout_in_minutes: 30
+  working_dir: /vllm-workspace/
+  depends_on:
+  - image-build-amd
+  source_file_dependencies:
+  - vllm/models/qwen4_exp/amd/
+  - vllm/models/qwen4_exp/common/
+  - tests/models/qwen4_exp/amd_specialized_decode/reference.py
+  - tests/models/qwen4_exp/amd_specialized_decode/test_layers.py
+  commands:
+  - >-
+    VLLM_ROCM_USE_AITER=1 VLLM_ROCM_USE_AITER_MOE=1
+    VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS=1 pytest -v -s
+    tests/models/qwen4_exp/amd_specialized_decode/test_layers.py
