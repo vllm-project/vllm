@@ -17,6 +17,7 @@ import vllm.envs as envs
 from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
     moe_align_block_size,
 )
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
 from .activation import _situ
@@ -28,6 +29,69 @@ if TYPE_CHECKING:
 
 # Row block size when no Humming tuning range covers the row count.
 _DEFAULT_BLOCK_M = 64
+
+# SM86 expert GEMMs at few rows. Humming's heuristic tiles N by 256 with one
+# CTA per SM: at one token (4 local experts of one row each) that is 4 x 9
+# tiles for 68 SMs, so half the SMs stream no weights. Up to
+# `_SM86_NARROW_MAX_ROWS` expected rows, N tiles of 64 with 4 CTAs per SM
+# spread the same weights over all SMs. At one token a TP2 rank holds k of
+# the token's 8 experts, the other rank 8 - k, and the all-reduce after the
+# experts waits for the larger side (5-8 experts in 71% of one-user MoE
+# layers on Inkling 2 Mini): 272 CTAs hold the 36 tiles per expert of up to
+# 7 experts in one wave. Keyed by the heuristic's `(block_k, warp_k)`, which
+# these keep (and so the k reduction order and the outputs):
+# `(block_k, warp_k, stages, CTAs per SM)`. The heuristic's 2-4 token config
+# (block_k = warp_k = 32, 2 CTAs per SM) has no entry: 64-wide tiles at 3
+# tokens end in a partial wave and were slower. It keeps its 256-wide tiles
+# but runs 4 CTAs per SM (`_SM86_MORE_CTAS`, same tile shapes and so the same
+# outputs): with 2 a rank holding 13-17 of 2-4 tokens' experts needs more
+# than one wave.
+_SM86_NARROW_MAX_ROWS = 64
+_SM86_NARROW_TILES = {
+    (64, 32): (64, 32, 3, 4),
+    (128, 64): (128, 64, 3, 4),
+}
+_SM86_MORE_CTAS = {(32, 32): 4}
+
+
+def _sm86_narrow_tiles(tuning: list) -> list:
+    """`tuning` with 64-wide N tiles for the ranges up to
+    `_SM86_NARROW_MAX_ROWS` rows whose `(block_k, warp_k)` is in
+    `_SM86_NARROW_TILES`, and more CTAs per SM for those in
+    `_SM86_MORE_CTAS` (a range across the limit is split)."""
+    out = []
+    for lower, upper, config in tuning:
+        _, block_n, block_k = config["block_shape"]
+        _, warp_n, warp_k = config["warp_shape"]
+        narrow = _SM86_NARROW_TILES.get((block_k, warp_k))
+        more_ctas = _SM86_MORE_CTAS.get((block_k, warp_k))
+        if (
+            lower >= _SM86_NARROW_MAX_ROWS
+            or (narrow is None and more_ctas is None)
+            or block_n != 256
+        ):
+            out.append([lower, upper, config])
+            continue
+        if upper > _SM86_NARROW_MAX_ROWS:
+            out_upper = [_SM86_NARROW_MAX_ROWS, upper, config]
+            upper = _SM86_NARROW_MAX_ROWS
+        else:
+            out_upper = None
+        if narrow is None:
+            config = dict(config, num_ctas_per_sm=more_ctas)
+        else:
+            new_block_k, new_warp_k, stages, ctas = narrow
+            config = dict(
+                config,
+                block_shape=[config["block_shape"][0], 64, new_block_k],
+                warp_shape=[config["warp_shape"][0], 32, new_warp_k],
+                num_stages=stages,
+                num_ctas_per_sm=ctas,
+            )
+        out.append([lower, upper, config])
+        if out_upper is not None:
+            out.append(out_upper)
+    return out
 
 
 @triton.jit
@@ -229,6 +293,11 @@ class HummingExperts:
             # whose order (and so the result) changes from run to run.
             for _, _, kernel_config in tuning:
                 kernel_config["use_stream_k"] = False
+            if (
+                current_platform.is_device_capability(86)
+                and not envs.VLLM_BATCH_INVARIANT
+            ):
+                tuning = _sm86_narrow_tiles(tuning)
             self.configs[name] = config
             self.tensors[name] = tensors
             self.tunings[name] = tuning
