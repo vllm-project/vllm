@@ -959,18 +959,30 @@ class TestPushWriterNotifs:
         w._step_housekeeping()
         return w.get_transfer_results()
 
-    def test_get_new_notifs_processes_forwarded_completion_notif(self):
-        """Non-PUSH_REG notifs forwarded by the writer thread are drained
-        on the engine main thread inside `_get_new_notifs`."""
+    def test_writer_preserves_completion_after_malformed_prefix_notifications(self):
+        from vllm.distributed.kv_transfer.kv_connector.v1.nixl.push_worker import (
+            _PREFIX_FINAL,
+            _PREFIX_FREEZE,
+        )
+
         w = _StubWriterWorker.fresh()
-        # Pretend the writer thread already forwarded a completion notif
-        # for a request whose KV is being received.
         request_id = "req-recv-1"
         w._recving_metadata[request_id] = MagicMock(pp_size=1)
-        # Compose the standard completion notif: req_id:tp_size.
-        notif_msg = f"{request_id}:1".encode()
-        w._pending_completion_notifs.put(notif_msg)
 
+        def get_batch():
+            w._push_writer_stop.set()
+            w._push_writer_wake.set()
+            return {
+                "peer": [
+                    _PREFIX_FREEZE + msgspec.msgpack.encode(()),
+                    _PREFIX_FINAL + msgspec.msgpack.encode(("offer", "unknown")),
+                    f"{request_id}:1".encode(),
+                ]
+            }
+
+        w.nixl_wrapper = MagicMock()
+        w.nixl_wrapper.get_new_notifs.side_effect = get_batch
+        w._push_writer_loop()
         w._get_new_notifs()
 
         assert request_id in w._recving_transfers
@@ -2369,6 +2381,8 @@ def test_prefix_freeze_replays_one_decision_and_preserves_ssm(outcome, omitted):
             == event.return_value.record.call_count
             == (1 if outcome in ("hit", "partial-copy") else 0)
         )
+    # An out-of-range reply must leave the valid, retried decision usable.
+    producer._finish_prefix_push(token, len(blocks[index]))
     producer._finish_prefix_push(*decision)
     producer._finish_prefix_push(*decision)
     [(rid, source, final)] = producer.start_push_calls

@@ -147,11 +147,8 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         self._next_held_lease_check = 0.0
 
         self._init_prefix_restore()
-        assert vllm_config.kv_transfer_config is not None
         self._prefix_lifetime = float(
-            vllm_config.kv_transfer_config.get_from_extra_config(
-                "kv_lease_duration", 30
-            )
+            self.kv_transfer_config.get_from_extra_config("kv_lease_duration", 30)
         )
 
         # Cross-thread channels.
@@ -384,18 +381,8 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                     for notif in notifs:
                         if notif.startswith(PUSH_REG_NOTIF_PREFIX):
                             self._handle_push_reg_notif(notif)
-                        elif notif.startswith(_PREFIX_FREEZE):
-                            self._prefix_freezes.put(
-                                msgspec.msgpack.decode(
-                                    notif[len(_PREFIX_FREEZE) :], type=tuple[str, str]
-                                )
-                            )
-                        elif notif.startswith(_PREFIX_FINAL):
-                            self._finish_prefix_push(
-                                *msgspec.msgpack.decode(
-                                    notif[len(_PREFIX_FINAL) :], type=tuple[str, int]
-                                )
-                            )
+                        elif notif.startswith((_PREFIX_FREEZE, _PREFIX_FINAL)):
+                            self._handle_prefix_notif(notif)
                         else:
                             self._pending_completion_notifs.put(notif)
             except Exception:
@@ -428,11 +415,28 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         else:
             self._pending_d_registrations[rid] = reg_data
 
+    def _handle_prefix_notif(self, notif: bytes) -> None:
+        try:
+            if notif.startswith(_PREFIX_FREEZE):
+                freeze = msgspec.msgpack.decode(
+                    notif[len(_PREFIX_FREEZE) :], type=tuple[str, str]
+                )
+                self._prefix_freezes.put(freeze)
+                return
+            token, count = msgspec.msgpack.decode(
+                notif[len(_PREFIX_FINAL) :], type=tuple[str, int]
+            )
+        except msgspec.DecodeError as e:
+            logger.warning("Ignoring malformed NIXL prefix notification: %s", e)
+            return
+        self._finish_prefix_push(token, count)
+
     def _offer_prefix(
         self, rid: ReqId, reg: dict[str, Any], tokens: list[int], local_tokens: int
     ) -> None:
         if (
             self.prefix_reader is None
+            or local_tokens < 0
             or self._staging_request is not None
             or self._staging_read is not None
             or self.device_type != "cuda"
