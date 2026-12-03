@@ -241,13 +241,13 @@ impl ResolvedModelFiles {
         let config_files = self.config_files.as_ref().unwrap_or(&self.model_files);
 
         let mut files = BTreeMap::new();
-        add_fingerprint_files(&mut files, &tokenizer_files, TOKENIZER_FILES).await?;
-        add_fingerprint_files(&mut files, &config_files, CONFIG_FILES).await?;
+        add_fingerprint_files(&mut files, tokenizer_files, TOKENIZER_FILES).await?;
+        add_fingerprint_files(&mut files, config_files, CONFIG_FILES).await?;
         add_fingerprint_files(&mut files, &self.model_files, PROCESSOR_FILES).await?;
         let extra_files = tokenizer_files.fingerprint_extra_files()?;
         add_fingerprint_files(
             &mut files,
-            &tokenizer_files,
+            tokenizer_files,
             &extra_files.iter().map(String::as_str).collect::<Vec<_>>(),
         )
         .await?;
@@ -352,11 +352,18 @@ impl SourceFiles {
 
         let api = build_api(&cache, hf_token)
             .map_err(|error| Error::Tokenizer(error.to_report_string()))?;
+        let cache_repo = cache.repo(repo.clone());
         let remote_repo = api.repo(repo);
         let info = remote_repo.info().await.map_err(|error| {
             Error::Tokenizer(format!(
                 "failed to fetch model '{model_id}': {}",
                 error.as_report()
+            ))
+        })?;
+        cache_repo.create_ref(&info.sha).map_err(|error| {
+            Error::Tokenizer(format!(
+                "failed to cache model '{model_id}' at revision '{}': {error}",
+                source.revision.as_deref().unwrap_or("main")
             ))
         })?;
         let siblings = info.siblings.into_iter().map(|sibling| sibling.rfilename).collect();
@@ -1146,77 +1153,126 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn remote_sources_pin_files_to_the_hub_info_commit() {
+    async fn downloaded_remote_sources_restart_offline_at_the_requested_revision() {
         const CHILD: &str = "VLLM_TEST_HF_PINNED_COMMIT_CHILD";
         const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
-        if std::env::var_os(CHILD).is_some() {
-            let files = ResolvedModelFiles::new("test/model", Some("main")).await.unwrap();
-            let cache = PathBuf::from(std::env::var_os("HF_HUB_CACHE").unwrap());
-            assert_eq!(
-                files.tokenizer.unwrap().path(),
-                cache.join(format!(
-                    "models--test--model/snapshots/{COMMIT}/tokenizer.json"
-                ))
-            );
-            return;
+        match std::env::var(CHILD).as_deref() {
+            Ok("online") | Ok("offline") => {
+                let files = ResolvedModelFiles::new("test/model", Some("main")).await.unwrap();
+                let cache = PathBuf::from(std::env::var_os("HF_HUB_CACHE").unwrap());
+                assert_eq!(
+                    files.tokenizer.unwrap().path(),
+                    cache.join(format!(
+                        "models--test--model/snapshots/{COMMIT}/tokenizer.json"
+                    ))
+                );
+                return;
+            }
+            Ok(value) => panic!("unexpected {CHILD} value: {value}"),
+            Err(_) => {}
         }
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let hub = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut request = String::new();
-            std::io::BufRead::read_line(&mut std::io::BufReader::new(&mut stream), &mut request)
-                .unwrap();
-            assert_eq!(
-                request,
-                "GET /api/models/test/model/revision/main HTTP/1.1\r\n"
-            );
+            for expected_range in [None, Some("bytes=0-0"), Some("bytes=0-2")] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = std::io::BufReader::new(&mut stream);
+                let mut request = String::new();
+                std::io::BufRead::read_line(&mut reader, &mut request).unwrap();
+                let mut range = None;
+                loop {
+                    let mut header = String::new();
+                    std::io::BufRead::read_line(&mut reader, &mut header).unwrap();
+                    if header == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = header.split_once(':')
+                        && name.eq_ignore_ascii_case("range")
+                    {
+                        range = Some(value.trim().to_string());
+                    }
+                }
+                drop(reader);
 
-            let body =
-                format!(r#"{{"siblings":[{{"rfilename":"tokenizer.json"}}],"sha":"{COMMIT}"}}"#);
-            std::io::Write::write_all(
-                &mut stream,
-                format!(
-                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                    body.len()
-                )
-                .as_bytes(),
-            )
-            .unwrap();
+                let response = match expected_range {
+                    None => {
+                        assert_eq!(
+                            request,
+                            "GET /api/models/test/model/revision/main HTTP/1.1\r\n"
+                        );
+                        let body = format!(
+                            r#"{{"siblings":[{{"rfilename":"tokenizer.json"}}],"sha":"{COMMIT}"}}"#
+                        );
+                        format!(
+                            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    }
+                    Some(expected_range) => {
+                        assert_eq!(
+                            request,
+                            format!("GET /test/model/resolve/{COMMIT}/tokenizer.json HTTP/1.1\r\n")
+                        );
+                        assert_eq!(range.as_deref(), Some(expected_range));
+                        match expected_range {
+                            "bytes=0-0" => format!(
+                                "HTTP/1.1 206 Partial Content\r\ncontent-length: 1\r\ncontent-range: bytes 0-0/2\r\netag: tokenizer-etag\r\nx-repo-commit: {COMMIT}\r\nconnection: close\r\n\r\n{{"
+                            ),
+                            "bytes=0-2" => {
+                                "HTTP/1.1 206 Partial Content\r\ncontent-length: 3\r\nconnection: close\r\n\r\n{} ".to_string()
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                };
+                std::io::Write::write_all(&mut stream, response.as_bytes()).unwrap();
+            }
         });
 
         let dir = tempdir().unwrap();
         let cache = dir.path().join("hub-cache");
-        let repo = cache.join("models--test--model");
-        fs::create_dir_all(repo.join("refs")).unwrap();
-        fs::create_dir_all(repo.join(format!("snapshots/{COMMIT}"))).unwrap();
-        fs::write(repo.join(format!("refs/{COMMIT}")), COMMIT).unwrap();
-        fs::write(
-            repo.join(format!("snapshots/{COMMIT}/tokenizer.json")),
-            "{}",
-        )
-        .unwrap();
-
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
+        let online = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "backend::hf::model_files::tests::remote_sources_pin_files_to_the_hub_info_commit",
+                "backend::hf::model_files::tests::downloaded_remote_sources_restart_offline_at_the_requested_revision",
                 "--nocapture",
             ])
-            .env(CHILD, "1")
+            .env(CHILD, "online")
             .env("HF_HOME", dir.path().join("hf-home"))
             .env("HF_HUB_CACHE", &cache)
-            .env("HF_ENDPOINT", endpoint)
+            .env("HF_ENDPOINT", &endpoint)
             .output()
             .unwrap();
         assert!(
-            output.status.success(),
+            online.status.success(),
             "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
+            String::from_utf8_lossy(&online.stdout),
+            String::from_utf8_lossy(&online.stderr)
         );
         hub.join().unwrap();
+
+        let repo = cache.join("models--test--model");
+        assert_eq!(fs::read_to_string(repo.join("refs/main")).unwrap(), COMMIT);
+        let offline = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "backend::hf::model_files::tests::downloaded_remote_sources_restart_offline_at_the_requested_revision",
+                "--nocapture",
+            ])
+            .env(CHILD, "offline")
+            .env("HF_HOME", dir.path().join("hf-home"))
+            .env("HF_HUB_CACHE", &cache)
+            .env("HF_ENDPOINT", "http://127.0.0.1:1")
+            .env("HF_HUB_OFFLINE", "1")
+            .output()
+            .unwrap();
+        assert!(
+            offline.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&offline.stdout),
+            String::from_utf8_lossy(&offline.stderr)
+        );
     }
 
     #[tokio::test]

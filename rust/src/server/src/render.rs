@@ -109,7 +109,7 @@ fn auto_model_dtype(config_dtype: Option<ModelDtype>) -> ModelDtype {
 pub(crate) struct RenderState {
     pub(crate) model: String,
     pub(crate) served_model_names: ServedModelNames,
-    pub(crate) render_fingerprint: String,
+    pub(crate) render_fingerprint: Option<String>,
     /// Unlike `text.max_model_len()` this stays `None` when unset,
     /// so model cards advertise `null` instead of the `u32::MAX`.
     pub(crate) max_model_len: Option<u32>,
@@ -166,7 +166,7 @@ impl RenderContext for RenderState {
     }
 
     fn render_fingerprint(&self) -> Option<&str> {
-        Some(&self.render_fingerprint)
+        self.render_fingerprint.as_deref()
     }
 
     /// Accept LoRA adapter names as the model, like Python. Rendering does not
@@ -262,8 +262,7 @@ async fn build_state(config: &RenderConfig) -> Result<Arc<RenderState>> {
             &loaded.resolved_model_files,
         )
         .await,
-    )
-    .unwrap_or_default();
+    );
     Ok(Arc::new(RenderState {
         model: config.model.clone(),
         served_model_names,

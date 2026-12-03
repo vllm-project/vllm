@@ -315,7 +315,7 @@ fn optional_reasoning_effort_map(
     values: &HashMap<crate::ReasoningEffort, String>,
 ) -> Option<BTreeMap<String, String>> {
     let values = values
-        .into_iter()
+        .iter()
         .map(|(effort, value)| (effort.as_str().to_string(), value.clone()))
         .collect::<BTreeMap<_, _>>();
     (!values.is_empty()).then_some(values)
