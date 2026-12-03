@@ -272,6 +272,7 @@ def test_lora_update_loads_adapter_and_leaves_base_incomplete():
         Worker.update_weights(worker, {"names": ["w"]})
 
     worker.lora_config = LoRAConfig()
+    engine.supports_draft_weight_update = True
     spec = {"lora_name": "a", "lora_int_id": 3, "lora_path": "memory://a@x"}
     Worker.start_weight_update(worker, {**spec, "peft_config": {"r": 8}})
     assert engine.target is not None

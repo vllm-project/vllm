@@ -346,6 +346,10 @@ class LRUCacheWorkerLoRAManager(WorkerLoRAManager):
                     self._adapter_manager.remove_oldest_adapter()
                 # Then add the new adapter to the cache
                 loaded = self._adapter_manager.add_adapter(lora)
+                if isinstance(lora_request, _TensorLoRARequest):
+                    # Tensor adapters have no path to reload from if evicted.
+                    assert isinstance(self._adapter_manager, LRUCacheLoRAModelManager)
+                    self._adapter_manager._pin_lora_in_cpu_cache(lora.id)
             else:
                 # If the lora is already loaded, just touch it to
                 # update its position in the caches

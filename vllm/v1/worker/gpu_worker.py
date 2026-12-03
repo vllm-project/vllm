@@ -278,6 +278,8 @@ class Worker(WorkerBase):
         self._incomplete_weight_updates: set[bool] = set()
         self._weight_update_is_draft = False
         self._weight_update_lora_sink: LoRAWeightSink | None = None
+        # One sink per adapter: engines cache transfer metadata per target.
+        self._lora_weight_sinks: dict[str, LoRAWeightSink] = {}
         # Set by the engine while a pause has emptied the KV cache.
         self._kv_cache_reclaimable = False
         # Keeps the KV cache lent to the active weight update until it ends.
@@ -1770,7 +1772,7 @@ class Worker(WorkerBase):
 
         Delegates engine-specific preparation (e.g. layerwise reload setup) to
         the configured weight transfer engine. With `lora_adapter`, the session
-        collects that adapter's tensors instead and leaves the base model as is.
+        updates that adapter instead of the base model.
         """
         with set_current_vllm_config(self.vllm_config):
             if lora_adapter is None:
@@ -1843,22 +1845,27 @@ class Worker(WorkerBase):
 
     def _start_lora_weight_update(self, lora_adapter: dict[str, Any]) -> None:
         self._check_weight_transfer_engine()
-        assert self.weight_transfer_engine is not None
+        engine = self.weight_transfer_engine
+        assert engine is not None
         if self.lora_config is None:
             raise RuntimeError("LoRA weight updates require --enable-lora.")
+        # Engines that can retarget to a draft model can retarget to a sink.
+        if not engine.supports_draft_weight_update:
+            raise RuntimeError(f"{type(engine).__name__} cannot update LoRA weights.")
         if self._weight_update_active:
             raise RuntimeError(
                 "start_weight_update called while a weight update is already "
                 "active. Call finish_weight_update first."
             )
-        sink = LoRAWeightSink(lora_adapter)
+        sink = self._lora_weight_sinks.setdefault(
+            lora_adapter["lora_name"], LoRAWeightSink()
+        )
+        sink.start(lora_adapter)
         try:
-            self.weight_transfer_engine.set_weight_update_target(
-                sink, self.model_config
-            )
-            self.weight_transfer_engine.start_weight_update()
+            engine.set_weight_update_target(sink, self.model_config)
+            engine.start_weight_update()
         except BaseException:
-            self.weight_transfer_engine.reset_weight_update_target()
+            engine.reset_weight_update_target()
             raise
         self._weight_update_active = True
         self._weight_update_is_draft = False

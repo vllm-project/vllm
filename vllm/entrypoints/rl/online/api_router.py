@@ -9,6 +9,7 @@ from fastapi import APIRouter, Body, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
+import vllm.envs as envs
 from vllm.distributed.weight_transfer.base import (
     WeightTransferInitRequest,
     WeightTransferUpdatePayload,
@@ -202,10 +203,14 @@ async def start_weight_update(
     client = engine_client(raw_request)
     spec = None
     if lora_adapter is not None:
-        if client.vllm_config.lora_config is None:
+        if (
+            client.vllm_config.lora_config is None
+            or not envs.VLLM_ALLOW_RUNTIME_LORA_UPDATING
+        ):
             raise HTTPException(
                 status_code=HTTPStatus.BAD_REQUEST.value,
-                detail="LoRA weight updates need a server started with --enable-lora.",
+                detail="LoRA weight updates need --enable-lora and "
+                "VLLM_ALLOW_RUNTIME_LORA_UPDATING=1.",
             )
         models = raw_request.app.state.openai_serving_models
         try:
@@ -232,6 +237,7 @@ async def start_weight_update(
 async def start_draft_weight_update(raw_request: Request):
     with weight_operation_metrics().record("start_draft"):
         await engine_client(raw_request).start_draft_weight_update()
+    raw_request.app.state.pending_lora_weight_update = None
     return JSONResponse(content={"message": "Draft weight update started"})
 
 

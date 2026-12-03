@@ -11,16 +11,24 @@ import torch
 from safetensors.torch import save_file
 from transformers import AutoConfig
 
-from tests.entrypoints.rl.conftest import MODEL_NAME, cached_tokens, server
+from tests.entrypoints.rl.conftest import (
+    MODEL_NAME,
+    cached_tokens,
+    get_world_size,
+    server,
+)
 from vllm.distributed.weight_transfer import (
     HTTPVLLMWeightSyncClient,
     WeightTransferTrainerFactory,
 )
 from vllm.distributed.weight_transfer.base import ParamMeta, WeightSource
 from vllm.distributed.weight_transfer.ipc_engine import IPCTrainerInitInfo
+from vllm.distributed.weight_transfer.nccl_engine import NCCLTrainerInitInfo
 from vllm.platforms import current_platform
+from vllm.utils.network_utils import get_ip, get_open_port
 
 PEFT_CONFIG = {"r": 8, "lora_alpha": 16, "target_modules": ["q_proj", "v_proj"]}
+LORA_ADAPTER = {"lora_name": "policy", "peft_config": PEFT_CONFIG}
 PROMPT = "Write a short story about a lighthouse keeper who finds a message " * 3
 
 
@@ -81,19 +89,66 @@ def _load_from_disk(url: str, name: str, tensors, path) -> str:
     return _complete(url, name)["choices"][0]["text"]
 
 
-@pytest.mark.skipif(
-    not current_platform.is_cuda(), reason="IPC weight transfer uses CUDA IPC."
+def _trainer_sender(init_info_fn):
+    """Sender over a trainer engine, pushing the adapter as a `WeightSource`."""
+
+    def make(url: str):
+        client = HTTPVLLMWeightSyncClient(url)
+        client.start_weight_update = partial(  # type: ignore[method-assign]
+            client.start_weight_update, lora_adapter=LORA_ADAPTER
+        )
+        source = _TensorSource({k: v.cuda() for k, v in _random_adapter(0).items()})
+        trainer = WeightTransferTrainerFactory.trainer_init(
+            init_info_fn(url), client=client, source=source
+        )
+
+        def send(tensors: dict[str, torch.Tensor]) -> None:
+            for name, tensor in tensors.items():
+                source.tensors[name].copy_(tensor)
+            trainer.send_weights()
+
+        return send
+
+    return make
+
+
+def _nccl_init_info(url: str) -> NCCLTrainerInitInfo:
+    # NCCL needs the trainer on its own GPU; the server is on GPU 0.
+    torch.accelerator.set_device_index(1)
+    return NCCLTrainerInitInfo(
+        master_address=get_ip(),
+        master_port=get_open_port(),
+        world_size=get_world_size(url).json()["world_size"] + 1,
+        rank=0,
+    )
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Uses CUDA IPC/NCCL.")
+@pytest.mark.parametrize(
+    "make_sender, backend",
+    [
+        pytest.param(_trainer_sender(lambda _: IPCTrainerInitInfo(rank=0)), "ipc"),
+        pytest.param(
+            _trainer_sender(_nccl_init_info),
+            "nccl",
+            marks=pytest.mark.skipif(
+                torch.accelerator.device_count() < 2, reason="Needs 2 GPUs."
+            ),
+        ),
+    ],
 )
-def test_ipc_lora_update_matches_disk_adapter(tmp_path):
+def test_lora_update_matches_disk_adapter(tmp_path, make_sender, backend):
     args = [
         "--enable-lora",
         "--max-lora-rank",
         "8",
         "--max-loras",
         "2",
+        "--max-cpu-loras",
+        "2",
         "--enable-prompt-tokens-details",
         "--weight-transfer-config",
-        '{"backend": "ipc"}',
+        json.dumps({"backend": backend}),
     ]
     env = {
         "VLLM_ALLOW_INSECURE_SERIALIZATION": "1",
@@ -101,26 +156,20 @@ def test_ipc_lora_update_matches_disk_adapter(tmp_path):
     }
     with patch.dict(os.environ, env), server(extra_args=args, port=8773) as url:
         base = _complete(url, "m")["choices"][0]["text"]
-        source = _TensorSource({k: v.cuda() for k, v in _random_adapter(0).items()})
-        client = HTTPVLLMWeightSyncClient(url)
-        client.start_weight_update = partial(  # type: ignore[method-assign]
-            client.start_weight_update,
-            lora_adapter={"lora_name": "policy", "peft_config": PEFT_CONFIG},
-        )
-        trainer = WeightTransferTrainerFactory.trainer_init(
-            IPCTrainerInitInfo(rank=0), client=client, source=source
-        )
+        send = make_sender(url)
 
-        trainer.send_weights()
+        send(_random_adapter(0))
         first = _complete(url, "policy")["choices"][0]["text"]
         reference = _load_from_disk(url, "ref0", _random_adapter(0), tmp_path / "a")
         assert first == reference != base
 
         # The same prompt again under a new revision must not hit the old KV.
-        for name, tensor in _random_adapter(1).items():
-            source.tensors[name].copy_(tensor)
-        trainer.send_weights()
+        send(_random_adapter(1))
         response = _complete(url, "policy")
         assert cached_tokens(response) == 0
         reference = _load_from_disk(url, "ref1", _random_adapter(1), tmp_path / "b")
         assert response["choices"][0]["text"] == reference != first
+
+        # Reloading ref0 must evict ref1, not "policy", which has no files.
+        _complete(url, "ref0")
+        assert _complete(url, "policy")["choices"][0]["text"] == reference

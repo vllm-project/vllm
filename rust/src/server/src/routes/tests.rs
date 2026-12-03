@@ -1938,7 +1938,12 @@ where
     test_admin_state_with_backend_and_engine_script(
         ready,
         Arc::new(FakeChatBackend::new()),
-        |state| state,
+        |state| {
+            state.with_api_server_options(ApiServerOptions {
+                allow_runtime_lora_updating: true,
+                ..Default::default()
+            })
+        },
         script,
     )
     .await
@@ -13934,8 +13939,8 @@ async fn weight_transfer_routes_support_lora_and_multi_lora_revisions() {
     let (mut app, engine_task) = test_admin_app_with_engine_script(|dealer, push| {
         boxed_test_future(async move {
             let mut methods = Vec::new();
-            // 1-3: start/update/finish adapter_a (id=1, @1)
-            // 4-5: start/finish adapter_b (id=2, @2)
+            // 1-3: start/update/finish adapter_a (id=1)
+            // 4-5: start/finish adapter_b (id=2)
             // 6-7: start/finish adapter_a again (id=1, new path)
             for _ in 0..7 {
                 let utility = recv_engine_message(dealer).await;

@@ -167,6 +167,12 @@ pub async fn start_weight_update(
         }));
     };
 
+    if !state.api_server_options.allow_runtime_lora_updating {
+        return Err(ApiError::invalid_request(
+            "LoRA weight updates need VLLM_ALLOW_RUNTIME_LORA_UPDATING=1",
+            None,
+        ));
+    }
     let lora = state
         .prepare_lora_weight_update(adapter.lora_name, adapter.is_3d_lora_weight)
         .await
@@ -205,6 +211,7 @@ pub async fn start_draft_weight_update(
         .start_draft_weight_update()
         .await
         .map_err(|error| utility_call_error("start_draft_weight_update", error))?;
+    state.set_pending_lora_weight_update(None).await;
 
     Ok(Json(MessageResponse {
         message: "Draft weight update started",
