@@ -9,9 +9,9 @@ use serde_json::{Value, json};
 use vllm_text::Prompt;
 use vllm_tokenizer::{DynTokenizer, HuggingFaceTokenizer};
 
-use super::writer::{ControlTokenizer, Glm5PromptWriter};
 use super::{Glm5NextChatRenderer, encoding};
 use crate::renderer::hf::{ChatTemplateContentFormatOption, HfChatRenderer, MultimodalRenderInfo};
+use crate::renderer::prompt_writer::{PromptWriter, SpecialTokenizer};
 use crate::request::{
     ChatContentPart, ChatMessage, ChatRequest, ChatTool, GenerationPromptMode, ResolvedToolContext,
 };
@@ -647,7 +647,8 @@ fn fixture_token_ids_decode_to_rendered_prompts() {
     let fixtures: TestCases =
         serde_json::from_str(include_str!("fixtures/test_cases.json")).unwrap();
     for tokenizer in tokenizers(dir.path()) {
-        let control = ControlTokenizer::new(tokenizer.clone()).unwrap();
+        let control =
+            SpecialTokenizer::new(tokenizer.clone(), &encoding::CONTROL_TOKENS, &[]).unwrap();
         for case in fixtures.cases.iter().filter(|case| case.expected.is_some()) {
             let mode = if case.continue_final_message {
                 GenerationPromptMode::ContinueFinalAssistant
@@ -656,7 +657,7 @@ fn fixture_token_ids_decode_to_rendered_prompts() {
             } else {
                 GenerationPromptMode::NoGenerationPrompt
             };
-            let mut out = Glm5PromptWriter::new(Some(&control));
+            let mut out = PromptWriter::new(Some(&control));
             encoding::render_into(
                 &mut out,
                 &case.messages,
