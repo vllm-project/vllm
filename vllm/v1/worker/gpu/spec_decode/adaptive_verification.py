@@ -73,8 +73,9 @@ def _assign_draft_token_budget_kernel(
     BLOCK_REQS: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
-    # Survival probabilities are non-negative, so their float bits order like
-    # the values; ineligible slots store -1 to rank below every real draft.
+    # Confidences count as clamped to [0, 1], NaN as 0, so survival never rises
+    # along a request and its float bits order like the values; ineligible slots
+    # store -1 to rank below every real draft. Any input admits exactly the budget.
     for start in range(0, num_reqs, BLOCK_REQS):
         reqs = start + tl.arange(0, BLOCK_REQS)
         mask = reqs < num_reqs
@@ -87,7 +88,7 @@ def _assign_draft_token_budget_kernel(
                 mask=mask,
                 other=0.0,
             )
-            survival *= prob
+            survival *= tl.where(prob > 0.0, tl.minimum(prob, 1.0), 0.0)
             bits = tl.where(step < capacity, survival.to(tl.int32, bitcast=True), -1)
             tl.store(survival_ptr + reqs * NUM_STEPS + step, bits, mask=mask)
     tl.debug_barrier()
@@ -432,6 +433,10 @@ class AdaptiveVerificationManager:
             count=num_reqs,
         )
         stale_confidences = self._stale_confidences[self._stale_idx].np[slots]
+        # The ranking kernel's rule, so one NaN request cannot decide the budget.
+        stale_confidences = np.where(
+            stale_confidences > 0, np.minimum(stale_confidences, 1), 0
+        )
         survival_probability = np.cumprod(stale_confidences.astype(np.float64), axis=1)
         steps = np.arange(self.num_speculative_steps)
         valid = steps[None, :] < scheduled_drafts[:, None]

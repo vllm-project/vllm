@@ -343,6 +343,21 @@ def test_budget_stops_where_marginal_drafts_stop_paying_for_themselves():
     assert num_non_draft_tokens == {"low": 1, "high": 1}
 
 
+@pytest.mark.parametrize("invalid", [np.nan, -np.inf, -1.0])
+def test_budget_counts_invalid_confidences_as_zero(invalid):
+    """A broken draft head must not decide the whole batch's draft budget."""
+    budgets = []
+    for confidence in (invalid, 0.0):
+        manager = make_manager(
+            np.array([[0.9, 0.9], [confidence, confidence]], dtype=np.float32),
+            np.ones(7),
+        )
+        manager.get_num_tokens({"low": 3, "high": 3}, {"low": [1, 2], "high": [3, 4]})
+        assert manager._batch_budget is not None
+        budgets.append(manager._batch_budget[2])
+    assert budgets == [2, 2]
+
+
 def test_profiled_batches_seed_cost_curves_via_consumer(monkeypatch):
     manager = AdaptiveVerificationManager.__new__(AdaptiveVerificationManager)
     manager.req_states = SimpleNamespace(max_num_batched_tokens=4096, max_num_reqs=64)
@@ -521,3 +536,21 @@ def test_draft_budget_kernel_admits_exact_budget_on_ties():
     survival = torch.empty(num_reqs * num_steps, dtype=torch.int32, device="cuda")
     assign_draft_token_budget(confidence_probs, idx_mapping, capacities, 800, survival)
     assert capacities.tolist() == [3] * 266 + [2] + [0] * 33
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("invalid", [float("nan"), -float("nan"), -float("inf"), -1.0])
+def test_draft_budget_kernel_admits_exact_budget_on_invalid_confidences(invalid):
+    """The step is sized for exactly draft_budget drafts: a NaN or negative
+    confidence must neither take slots past the budget nor leave it short."""
+    confidence_probs = torch.tensor(
+        [[0.9] * 5, [invalid] * 5], dtype=torch.float32, device="cuda"
+    )
+    idx_mapping = torch.arange(2, device="cuda")
+    survival = torch.empty(10, dtype=torch.int32, device="cuda")
+    for draft_budget in range(1, 10):
+        capacities = torch.full((2,), 5, dtype=torch.int32, device="cuda")
+        assign_draft_token_budget(
+            confidence_probs, idx_mapping, capacities, draft_budget, survival
+        )
+        assert capacities.tolist() == [min(draft_budget, 5), max(draft_budget - 5, 0)]
