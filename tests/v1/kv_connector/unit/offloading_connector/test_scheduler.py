@@ -7725,10 +7725,11 @@ def _finish_sparse_mamba_producer(engine, max_offload_tokens=None, max_tokens=56
 @pytest.mark.parametrize(
     "prompt_only,write_limit,attention_tokens,external_tokens,max_tokens",
     [
+        # 56 output tokens stop past the 96 boundary; 45 stop on it.
         (False, None, 96, 96, 56),
         (True, None, 48, 48, 56),
         (False, 80, 80, 48, 56),
-        (False, None, 96, 48, 45),
+        (False, None, 96, 96, 45),
     ],
 )
 def test_sparse_mamba_decode_checkpoint_roundtrip(
@@ -7740,6 +7741,7 @@ def test_sparse_mamba_decode_checkpoint_roundtrip(
         connector = engine.connector
         assert isinstance(connector, OffloadingConnector)
         producer = _finish_sparse_mamba_producer(engine, write_limit, max_tokens)
+        assert producer.num_computed_tokens == (96 if max_tokens == 45 else 107)
         for _ in range(4):
             if not engine.has_requests():
                 break

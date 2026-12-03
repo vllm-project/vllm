@@ -46,8 +46,9 @@ def collect_finished_decode_states(
     for group in config.kv_group_configs:
         if not group.requires_cow_source or group.group_idx >= len(block_ids):
             continue
-        num_full_blocks, tail_tokens = divmod(confirmed_tokens, group.tokens_per_block)
-        if not tail_tokens or num_full_blocks % config.blocks_per_chunk:
+        # The last full block is the checkpoint, including a stop on that block.
+        num_full_blocks = confirmed_tokens // group.tokens_per_block
+        if num_full_blocks % config.blocks_per_chunk:
             continue
         boundary = num_full_blocks * group.tokens_per_block
         if not request.num_prompt_tokens < boundary <= max_boundary:
