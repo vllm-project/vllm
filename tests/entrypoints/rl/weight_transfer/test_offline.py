@@ -27,7 +27,7 @@ from vllm.distributed.weight_transfer.base import (
 from vllm.platforms import current_platform
 
 # Use a tiny model for fast testing
-MODEL_NAME = "vllm-project/tiny-random-LlamaForCausalLM"
+MODEL_NAME = "vllm/tiny-random-LlamaForCausalLM"
 
 
 # --- Mock Weight Transfer Engine ---
