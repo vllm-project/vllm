@@ -867,8 +867,8 @@ class KVCacheConfig:
     pipeline stage; set by planning."""
 
     pipeline_stages: tuple[KVCacheStage, ...] = ()
-    """The KV cache of every pipeline stage, by PP rank, resolved by the engine
-    core so that both halves of a KV connector see every stage."""
+    """The KV cache of every pipeline stage, by PP rank, set by planning so that
+    both halves of a KV connector see every stage."""
 
     needs_kv_cache_zeroing: bool = False
     """Whether newly allocated attention blocks must be zeroed before use,
