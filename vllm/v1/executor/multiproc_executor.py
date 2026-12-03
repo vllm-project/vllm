@@ -529,7 +529,7 @@ class MultiprocExecutor(Executor):
         def get_response():
             responses = []
             has_failure = False
-            # Read every rank's reply before raising, else later RPCs get stale ones.
+            # Read every rank's reply before raising, so later RPCs get no stale ones.
             first_error: RuntimeError | None = None
 
             for mq in response_mqs:
@@ -539,6 +539,8 @@ class MultiprocExecutor(Executor):
                 try:
                     status, result = mq.dequeue(timeout=dequeue_timeout)
                 except TimeoutError as e:
+                    if first_error is not None:
+                        raise first_error from e
                     raise TimeoutError(f"RPC call to {method} timed out.") from e
 
                 if status == WorkerProc.ResponseStatus.FAILURE_WITH_KV_OUTPUT:
