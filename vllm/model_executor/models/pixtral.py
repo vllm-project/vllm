@@ -598,18 +598,25 @@ def _undo_hf_vision_rope(
     weight: torch.Tensor,
     num_heads: int,
 ) -> torch.Tensor:
-    # HF q_proj/k_proj rows are permute_for_rope (rotate-half). The vision
-    # tower applies interleaved RoPE, matching Mistral wq/wk.
+    """Invert HF rotate-half rows on a vision ``q_proj``/``k_proj`` weight.
+
+    ``num_heads`` is the full head count. The QKV loader shards the result.
+    Non-weight tensors (bias, scales, packed weights) are returned unchanged.
+    A 2D ``.weight`` that cannot be split into that many even-sized heads
+    is rejected instead of loaded in the HF layout.
+    """
     if weight_name not in (".q_proj", ".k_proj"):
         return weight
     if not name.endswith(f"{weight_name}.weight") or weight.ndim != 2:
         return weight
     rows, cols = weight.shape
-    if num_heads <= 0 or rows % num_heads != 0:
-        return weight
-    head_dim = rows // num_heads
-    if head_dim < 2 or head_dim % 2 != 0:
-        return weight
+    head_dim = rows // num_heads if num_heads > 0 else 0
+    if num_heads <= 0 or rows % num_heads != 0 or head_dim < 2 or head_dim % 2 != 0:
+        raise ValueError(
+            f"Cannot invert HF RoPE layout for {name!r}: shape "
+            f"{tuple(weight.shape)} does not split into {num_heads} heads "
+            "with an even head dim."
+        )
     return (
         weight.view(num_heads, 2, head_dim // 2, cols)
         .transpose(1, 2)
@@ -843,6 +850,16 @@ class PixtralForConditionalGeneration(
     def load_weights(
         self, weights: Iterable[tuple[str, torch.Tensor]]
     ) -> set[str] | None:
+        # HF projector names become the native module names so the branches
+        # below, including their pipeline-parallel skips, load them.
+        weights = WeightsMapper(
+            orig_to_new_prefix={
+                "multi_modal_projector.linear_1.": "vision_language_adapter.w_in.",
+                "multi_modal_projector.linear_2.": "vision_language_adapter.w_out.",
+                "multi_modal_projector.norm.": "pre_mm_projector_norm.",
+                "multi_modal_projector.patch_merger.": "patch_merger.",
+            }
+        ).apply(weights)
         _vision_encoder_stacked_params = [
             # (param_name, shard_name, shard_id)
             # HF format
@@ -908,7 +925,6 @@ class PixtralForConditionalGeneration(
             module_prefix: str,
             checkpoint_name: str,
             shard_id: str | int | None = None,
-            norm: bool = False,
         ) -> None:
             param_name = f"{module_prefix}.{trimmed_name}"
             param = params.get(trimmed_name)
@@ -917,61 +933,12 @@ class PixtralForConditionalGeneration(
                     "Unrecognized Pixtral checkpoint weight "
                     f"{checkpoint_name!r} (mapped to {param_name!r})."
                 )
-            if norm:
-                with torch.no_grad():
-                    default_weight_loader(param, weight)
-            elif shard_id is None:
+            if shard_id is None:
                 weight_loader = getattr(param, "weight_loader", default_weight_loader)
                 weight_loader(param, weight)
             else:
                 param.weight_loader(param, weight, shard_id)
             loaded_params.add(param_name)
-
-        def load_hf_projector(name: str, weight: torch.Tensor) -> None:
-            rest = name.removeprefix("multi_modal_projector.")
-            if rest.startswith("norm."):
-                if _is_layer_none_or_staged(self.pre_mm_projector_norm):
-                    return
-                load_mapped(
-                    pre_mm_projector_norm_dict,
-                    rest.removeprefix("norm."),
-                    weight,
-                    module_prefix="pre_mm_projector_norm",
-                    checkpoint_name=name,
-                    norm=True,
-                )
-            elif rest.startswith("patch_merger."):
-                if _is_layer_none_or_staged(self.patch_merger):
-                    return
-                load_mapped(
-                    patch_merger_dict,
-                    rest.removeprefix("patch_merger."),
-                    weight,
-                    module_prefix="patch_merger",
-                    checkpoint_name=name,
-                )
-            elif rest.startswith("linear_1."):
-                if _is_layer_none_or_staged(self.vision_language_adapter):
-                    return
-                load_mapped(
-                    vision_lang_adapter_dict,
-                    "w_in." + rest.removeprefix("linear_1."),
-                    weight,
-                    module_prefix="vision_language_adapter",
-                    checkpoint_name=name,
-                )
-            elif rest.startswith("linear_2."):
-                if _is_layer_none_or_staged(self.vision_language_adapter):
-                    return
-                load_mapped(
-                    vision_lang_adapter_dict,
-                    "w_out." + rest.removeprefix("linear_2."),
-                    weight,
-                    module_prefix="vision_language_adapter",
-                    checkpoint_name=name,
-                )
-            else:
-                raise ValueError(f"Unrecognized Pixtral checkpoint weight {name!r}.")
 
         def llm_weights_generator():
             for name, w in weights:
@@ -1014,7 +981,11 @@ class PixtralForConditionalGeneration(
                             checkpoint_name=name,
                         )
                 elif name.startswith("multi_modal_projector."):
-                    load_hf_projector(name, w)
+                    # A prefix the mapper did not rename. Yielding it would
+                    # send the tensor to the language model.
+                    raise ValueError(
+                        f"Unrecognized Pixtral checkpoint weight {name!r}."
+                    )
                 elif is_patch_merger((name, w)):
                     if _is_layer_none_or_staged(self.patch_merger):
                         continue
@@ -1034,7 +1005,6 @@ class PixtralForConditionalGeneration(
                         w,
                         module_prefix="pre_mm_projector_norm",
                         checkpoint_name=name,
-                        norm=True,
                     )
                 elif is_vision_lang_adapter_weights((name, w)):
                     if _is_layer_none_or_staged(self.vision_language_adapter):
