@@ -5,10 +5,10 @@
 import pytest
 import torch
 
+from vllm.kernels.triton.bicubic_pos_embed import triton_interpolate_abs_pos
+from vllm.model_executor.models.deepencoder import ImageEncoderViT
 from vllm.model_executor.models.vision import (
-    _interpolate_2d_abs_pos_native,
-    _interpolate_cls_abs_pos_native,
-    interpolate_2d_abs_pos,
+    InterpolatedPosEmbedCache,
     interpolate_cls_abs_pos,
 )
 from vllm.triton_utils import HAS_TRITON
@@ -50,9 +50,10 @@ def test_interpolate_cls_abs_pos_matches_native(
     abs_pos = torch.randn(shape, device="cuda", dtype=dtype)
 
     with torch.inference_mode():
-        actual = interpolate_cls_abs_pos(abs_pos, tgt_grid)
-        expected = _interpolate_cls_abs_pos_native(abs_pos, tgt_grid)
+        actual = triton_interpolate_abs_pos(abs_pos, tgt_grid)
+        expected = interpolate_cls_abs_pos(abs_pos, tgt_grid)
 
+    assert actual is not None
     assert actual.shape == expected.shape
     assert actual.dtype == expected.dtype
     assert torch.equal(actual[:, :1], expected[:, :1])
@@ -86,9 +87,10 @@ def test_interpolate_2d_abs_pos_matches_native(
     abs_pos = torch.randn(1, src_grid, src_grid, dim, device="cuda", dtype=dtype)
 
     with torch.inference_mode():
-        actual = interpolate_2d_abs_pos(abs_pos, tgt_grid)
-        expected = _interpolate_2d_abs_pos_native(abs_pos, tgt_grid)
+        actual = triton_interpolate_abs_pos(abs_pos, tgt_grid)
+        expected = ImageEncoderViT._interpolate_abs_pos(abs_pos, tgt_grid)
 
+    assert actual is not None
     assert actual.shape == expected.shape
     assert actual.dtype == expected.dtype
     atol = {torch.float32: 5e-5, torch.bfloat16: 1e-2}[dtype]
@@ -108,8 +110,9 @@ def test_offset_view_and_non_contiguous_inputs() -> None:
     assert not offset_view.is_contiguous()
 
     with torch.inference_mode():
-        actual = interpolate_cls_abs_pos(offset_view, 10)
-        expected = _interpolate_cls_abs_pos_native(offset_view, 10)
+        actual = triton_interpolate_abs_pos(offset_view, 10)
+        expected = interpolate_cls_abs_pos(offset_view, 10)
+    assert actual is not None
     assert torch.equal(actual[:, :1], expected[:, :1])
     torch.testing.assert_close(actual, expected, atol=1e-2, rtol=1e-2)
 
@@ -117,24 +120,31 @@ def test_offset_view_and_non_contiguous_inputs() -> None:
     transposed = torch.randn(512, 257, device="cuda", dtype=torch.bfloat16).t()
     assert transposed.stride(-1) != 1
     with torch.inference_mode():
-        actual_t = interpolate_cls_abs_pos(transposed, 10)
-        expected_t = _interpolate_cls_abs_pos_native(transposed, 10)
+        actual_t = triton_interpolate_abs_pos(transposed, 10)
+        expected_t = interpolate_cls_abs_pos(transposed, 10)
+    assert actual_t is not None
     assert torch.equal(actual_t[:, :1], expected_t[:, :1])
     torch.testing.assert_close(actual_t, expected_t, atol=1e-2, rtol=1e-2)
 
 
+@pytest.mark.usefixtures("default_vllm_config")
 def test_cpu_and_autograd_fallback() -> None:
     torch.manual_seed(0)
     cpu_pos = torch.randn(1, 16 * 16 + 1, 64, dtype=torch.float32)
-    out_cpu = interpolate_cls_abs_pos(cpu_pos, 10)
-    ref_cpu = _interpolate_cls_abs_pos_native(cpu_pos, 10)
+    assert triton_interpolate_abs_pos(cpu_pos, 10) is None
+
+    cache = InterpolatedPosEmbedCache(enforce_enable=True)
+    out_cpu = cache(cpu_pos, 10, interpolate_cls_abs_pos)
+    ref_cpu = interpolate_cls_abs_pos(cpu_pos, 10)
     assert torch.equal(out_cpu, ref_cpu)
 
     if torch.cuda.is_available():
         gpu_pos = cpu_pos.cuda().requires_grad_(True)
         gpu_ref = cpu_pos.cuda().requires_grad_(True)
-        out_grad = interpolate_cls_abs_pos(gpu_pos, 10)
-        ref_grad = _interpolate_cls_abs_pos_native(gpu_ref, 10)
+        assert triton_interpolate_abs_pos(gpu_pos, 10) is None
+        cache_gpu = InterpolatedPosEmbedCache(enforce_enable=True).cuda()
+        out_grad = cache_gpu(gpu_pos, 10, interpolate_cls_abs_pos)
+        ref_grad = interpolate_cls_abs_pos(gpu_ref, 10)
         out_grad.sum().backward()
         ref_grad.sum().backward()
         assert gpu_pos.grad is not None and gpu_ref.grad is not None
@@ -145,9 +155,11 @@ def test_cpu_and_autograd_fallback() -> None:
     not (HAS_TRITON and torch.cuda.is_available()),
     reason="CUDA + Triton required",
 )
-def test_torch_compile_fullgraph_and_opcheck() -> None:
+def test_torch_compile_fullgraph() -> None:
     torch.manual_seed(0)
-    compiled_cls = torch.compile(interpolate_cls_abs_pos, fullgraph=True, dynamic=True)
+    compiled_cls = torch.compile(
+        triton_interpolate_abs_pos, fullgraph=True, dynamic=True
+    )
     for src_grid, tgt_grid, dim in [
         (16, 10, 1024),
         (52, 36, 1792),
@@ -158,23 +170,20 @@ def test_torch_compile_fullgraph_and_opcheck() -> None:
         )
         with torch.inference_mode():
             out_cls = compiled_cls(cls_pos, tgt_grid)
-            ref_cls = _interpolate_cls_abs_pos_native(cls_pos, tgt_grid)
+            ref_cls = interpolate_cls_abs_pos(cls_pos, tgt_grid)
+        assert out_cls is not None
         assert torch.equal(out_cls[:, :1], ref_cls[:, :1])
         torch.testing.assert_close(out_cls, ref_cls, atol=1e-2, rtol=1e-2)
 
-    compiled_2d = torch.compile(interpolate_2d_abs_pos, fullgraph=True, dynamic=True)
+    compiled_2d = torch.compile(
+        triton_interpolate_abs_pos, fullgraph=True, dynamic=True
+    )
     for src_grid, tgt_grid, dim in [(32, 20, 768), (64, 40, 768)]:
         sam_pos = torch.randn(
             1, src_grid, src_grid, dim, device="cuda", dtype=torch.bfloat16
         )
         with torch.inference_mode():
             out_2d = compiled_2d(sam_pos, tgt_grid)
-            ref_2d = _interpolate_2d_abs_pos_native(sam_pos, tgt_grid)
+            ref_2d = ImageEncoderViT._interpolate_abs_pos(sam_pos, tgt_grid)
+        assert out_2d is not None
         torch.testing.assert_close(out_2d, ref_2d, atol=1e-2, rtol=1e-2)
-
-    sample = torch.randn(16 * 16 + 1, 256, device="cuda", dtype=torch.bfloat16)
-    torch.library.opcheck(
-        torch.ops.vllm.interpolate_bicubic_aa_2d,
-        (sample, 16, 10, True),
-        test_utils=("test_schema", "test_faketensor"),
-    )

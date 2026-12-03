@@ -17,10 +17,7 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_gather,
 )
-from vllm.kernels.triton.bicubic_pos_embed import (
-    can_use_triton_bicubic_aa,
-    interpolate_bicubic_aa_2d,
-)
+from vllm.kernels.triton.bicubic_pos_embed import triton_interpolate_abs_pos
 from vllm.logger import init_logger
 from vllm.model_executor.custom_op import CustomOp
 from vllm.platforms import current_platform
@@ -610,9 +607,8 @@ _MAX_POS_EMBED_CACHE_BYTES = 16 * 1024 * 1024  # 16 MiB per module instance
 _POS_EMBED_CACHE_ALIGN_BYTES = 256
 
 
-def _interpolate_cls_abs_pos_native(
-    abs_pos: torch.Tensor, tgt_grid: int
-) -> torch.Tensor:
+def interpolate_cls_abs_pos(abs_pos: torch.Tensor, tgt_grid: int) -> torch.Tensor:
+    """Bicubic-interpolate 2-D patch embeddings while keeping a leading CLS token."""
     dim = abs_pos.size(-1)
     abs_pos_new = abs_pos.squeeze(0)
     cls_token, old_pos_embed = abs_pos_new[:1], abs_pos_new[1:]
@@ -637,60 +633,6 @@ def _interpolate_cls_abs_pos_native(
     )
     vision_pos_embed = torch.cat([cls_token, new_pos_embed], dim=0)
     return vision_pos_embed.view(1, tgt_grid * tgt_grid + 1, dim)
-
-
-def interpolate_cls_abs_pos(abs_pos: torch.Tensor, tgt_grid: int) -> torch.Tensor:
-    """Bicubic-interpolate 2-D patch embeddings while keeping a leading CLS token."""
-    abs_pos_2d = abs_pos.squeeze(0)
-    if abs_pos_2d.ndim == 2 and abs_pos_2d.shape[0] > 1:
-        num_patches = abs_pos_2d.shape[0] - 1
-        src_size = int(math.sqrt(num_patches))
-        if src_size * src_size == num_patches and can_use_triton_bicubic_aa(
-            abs_pos_2d, src_size, tgt_grid
-        ):
-            return interpolate_bicubic_aa_2d(abs_pos_2d, src_size, tgt_grid, True)
-    return _interpolate_cls_abs_pos_native(abs_pos, tgt_grid)
-
-
-def _interpolate_2d_abs_pos_native(
-    abs_pos: torch.Tensor, tgt_grid: int
-) -> torch.Tensor:
-    dtype = abs_pos.dtype
-    old_pos_embed = abs_pos.permute(0, 3, 1, 2).to(torch.float32)
-    new_pos_embed = F.interpolate(
-        old_pos_embed,
-        size=(tgt_grid, tgt_grid),
-        mode="bicubic",
-        antialias=True,
-        align_corners=False,
-    ).to(dtype)
-    return new_pos_embed.permute(0, 2, 3, 1)
-
-
-def interpolate_2d_abs_pos(abs_pos: torch.Tensor, tgt_grid: int) -> torch.Tensor:
-    """Bicubic-interpolate NHWC `(1, H, W, C)` 2-D positional embeddings."""
-    if (
-        abs_pos.ndim == 4
-        and abs_pos.shape[0] == 1
-        and abs_pos.shape[1] == abs_pos.shape[2]
-        and can_use_triton_bicubic_aa(abs_pos, abs_pos.shape[1], tgt_grid)
-    ):
-        src_size = abs_pos.shape[1]
-        src_2d = abs_pos.reshape(src_size * src_size, abs_pos.shape[3])
-        return interpolate_bicubic_aa_2d(src_2d, src_size, tgt_grid, False)
-    return _interpolate_2d_abs_pos_native(abs_pos, tgt_grid)
-
-
-def _interpolate_abs_pos_native(abs_pos: torch.Tensor, tgt_grid: int) -> torch.Tensor:
-    if abs_pos.ndim == 4:
-        return _interpolate_2d_abs_pos_native(abs_pos, tgt_grid)
-    return _interpolate_cls_abs_pos_native(abs_pos, tgt_grid)
-
-
-def _interpolate_abs_pos_cuda(abs_pos: torch.Tensor, tgt_grid: int) -> torch.Tensor:
-    if abs_pos.ndim == 4:
-        return interpolate_2d_abs_pos(abs_pos, tgt_grid)
-    return interpolate_cls_abs_pos(abs_pos, tgt_grid)
 
 
 @CustomOp.register("interpolated_pos_embed_cache")
@@ -751,20 +693,36 @@ class InterpolatedPosEmbedCache(CustomOp):
         self._offset = aligned_offset + nbytes
         return slot
 
+    @staticmethod
+    def _compute(
+        weight: torch.Tensor,
+        tgt_size: int,
+        compute_fn: Callable[[torch.Tensor, int], torch.Tensor],
+        *,
+        use_triton: bool,
+    ) -> torch.Tensor:
+        if use_triton:
+            out = triton_interpolate_abs_pos(weight, tgt_size)
+            if out is not None:
+                return out
+        return compute_fn(weight, tgt_size)
+
     def _get_or_compute(
         self,
         weight: torch.Tensor,
         tgt_size: int,
         compute_fn: Callable[[torch.Tensor, int], torch.Tensor],
+        *,
+        use_triton: bool,
     ) -> torch.Tensor:
         if torch.compiler.is_compiling() or (
             torch.is_grad_enabled() and weight.requires_grad
         ):
-            return compute_fn(weight, tgt_size)
+            return self._compute(weight, tgt_size, compute_fn, use_triton=use_triton)
 
         buf = self._sync_buffer()
         if buf.device != weight.device:
-            return compute_fn(weight, tgt_size)
+            return self._compute(weight, tgt_size, compute_fn, use_triton=use_triton)
 
         key = (tgt_size, weight.dtype)
         ptr = weight.data_ptr()
@@ -776,12 +734,14 @@ class InterpolatedPosEmbedCache(CustomOp):
                 return cached
 
         if current_platform.is_current_stream_capturing():
-            return compute_fn(weight, tgt_size)
+            return self._compute(weight, tgt_size, compute_fn, use_triton=use_triton)
 
         # Materialize slot views outside `inference_mode` so `refresh` can
         # update them in place after weight reloads, keeping graph addresses valid.
         with torch.inference_mode(False), torch.no_grad():
-            new_pos_embed = compute_fn(weight, tgt_size).contiguous()
+            new_pos_embed = self._compute(
+                weight, tgt_size, compute_fn, use_triton=use_triton
+            ).contiguous()
             if entry is not None:
                 cached = entry[0]
                 if (
@@ -814,26 +774,22 @@ class InterpolatedPosEmbedCache(CustomOp):
         self,
         weight: torch.Tensor,
         tgt_size: int,
-        compute_fn: Callable[[torch.Tensor, int], torch.Tensor] | None = None,
+        compute_fn: Callable[[torch.Tensor, int], torch.Tensor],
     ) -> torch.Tensor:
-        return self._get_or_compute(
-            weight, tgt_size, compute_fn or _interpolate_abs_pos_native
-        )
+        return self._get_or_compute(weight, tgt_size, compute_fn, use_triton=False)
 
     def forward_cuda(
         self,
         weight: torch.Tensor,
         tgt_size: int,
-        compute_fn: Callable[[torch.Tensor, int], torch.Tensor] | None = None,
+        compute_fn: Callable[[torch.Tensor, int], torch.Tensor],
     ) -> torch.Tensor:
-        return self._get_or_compute(
-            weight, tgt_size, compute_fn or _interpolate_abs_pos_cuda
-        )
+        return self._get_or_compute(weight, tgt_size, compute_fn, use_triton=True)
 
     def refresh(
         self,
         weight: torch.Tensor,
-        compute_fn: Callable[[torch.Tensor, int], torch.Tensor] | None = None,
+        compute_fn: Callable[[torch.Tensor, int], torch.Tensor],
     ) -> None:
         """Refresh cached entries in place after weights are loaded or updated."""
         if not self._entries or weight.device.type == "meta":
@@ -843,12 +799,7 @@ class InterpolatedPosEmbedCache(CustomOp):
             self._entries.clear()
             self._offset = 0
             return
-        if compute_fn is None:
-            compute_fn = (
-                _interpolate_abs_pos_cuda
-                if self._forward_method in (self.forward_cuda, self.forward_hip)
-                else _interpolate_abs_pos_native
-            )
+        use_triton = self._forward_method in (self.forward_cuda, self.forward_hip)
         ptr = weight.data_ptr()
         version = weight._version
         with torch.inference_mode(False), torch.no_grad():
@@ -857,7 +808,9 @@ class InterpolatedPosEmbedCache(CustomOp):
                 if dtype != weight.dtype:
                     del self._entries[key]
                     continue
-                new_pos_embed = compute_fn(weight, tgt_size).contiguous()
+                new_pos_embed = self._compute(
+                    weight, tgt_size, compute_fn, use_triton=use_triton
+                ).contiguous()
                 if (
                     cached.shape == new_pos_embed.shape
                     and cached.dtype == new_pos_embed.dtype

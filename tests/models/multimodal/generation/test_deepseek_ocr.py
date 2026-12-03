@@ -336,25 +336,25 @@ class TestAbsPosEmbedCache:
         weight = torch.randn(1, 17, 16, dtype=torch.float32)
 
         with torch.inference_mode():
-            _ = cache(weight, 3)
+            _ = cache(weight, 3, interpolate_cls_abs_pos)
         assert cache._offset > 0
         assert len(cache._entries) == 1
 
         # Casting weight dtype leaves the uint8 buffer untouched; refresh must
         # drop stale dtype entries and reclaim the buffer offset.
         weight_bf16 = weight.to(torch.bfloat16)
-        cache.refresh(weight_bf16)
+        cache.refresh(weight_bf16, interpolate_cls_abs_pos)
         assert len(cache._entries) == 0
         assert cache._offset == 0
 
         # Shape mismatch on the sole entry should also reclaim the offset before
         # allocating the replacement slot.
         with torch.inference_mode():
-            first = cache(weight_bf16, 3)
+            first = cache(weight_bf16, 3, interpolate_cls_abs_pos)
         first_offset = cache._offset
         wider_weight = torch.randn(1, 17, 32, dtype=torch.bfloat16)
         with torch.inference_mode():
-            second = cache(wider_weight, 3)
+            second = cache(wider_weight, 3, interpolate_cls_abs_pos)
         assert second.shape == (1, 10, 32)
         assert second.data_ptr() == first.data_ptr()
         assert cache._offset == second.nbytes
@@ -372,6 +372,6 @@ class TestAbsPosEmbedCache:
 
         weight = torch.randn(1, 17, 16, dtype=torch.float32)
         with torch.inference_mode():
-            out_native = cache.forward_native(weight, 3)
-            out_cuda = cache.forward_cuda(weight, 3)
+            out_native = cache.forward_native(weight, 3, interpolate_cls_abs_pos)
+            out_cuda = cache.forward_cuda(weight, 3, interpolate_cls_abs_pos)
         assert torch.equal(out_native, out_cuda)
