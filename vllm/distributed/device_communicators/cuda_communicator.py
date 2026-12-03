@@ -62,6 +62,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             use_torch_symm_mem = False
             use_flashinfer_allreduce = False
             use_flashinfer_pcie_ipc_allreduce = False
+            use_host_staged_allreduce = False
             use_aiter_allreduce = False
         else:
             from vllm.distributed.parallel_state import _ENABLE_CUSTOM_ALL_REDUCE
@@ -76,6 +77,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 envs.VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC
                 and not envs.VLLM_BATCH_INVARIANT
             )
+            use_host_staged_allreduce = envs.VLLM_ALLREDUCE_USE_HOST_STAGED
             # Neither AITER nor QuickReduce all-reduce has a fixed reduction order.
             use_aiter_allreduce = (
                 use_custom_allreduce
@@ -98,6 +100,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
         )
         from vllm.distributed.device_communicators.flashinfer_pcie_ipc_all_reduce import (  # noqa: E501
             FlashInferPcieIpcAllReduce,
+        )
+        from vllm.distributed.device_communicators.host_staged_all_reduce import (
+            HostStagedAllReduce,
         )
         from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
         from vllm.distributed.device_communicators.quick_all_reduce import (
@@ -124,6 +129,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
         self.ca_comm: CustomAllreduce | None = None
         self.qr_comm: QuickAllReduce | None = None
         self.symm_mem_comm: SymmMemCommunicator | None = None
+        self.hs_comm: HostStagedAllReduce | None = None
         self.fi_ar_comm: FlashInferAllReduce | None = None
         self.fi_pcie_ipc_ar_comm: FlashInferPcieIpcAllReduce | None = None
         self.aiter_ar_comm: AiterCustomAllreduce | None = None
@@ -224,6 +230,23 @@ class CudaCommunicator(DeviceCommunicatorBase):
             # On ROCm, 'use_custom_allreduce==True' means it must currently be
             # an MI300 series.
             self.qr_comm = QuickAllReduce(group=self.cpu_group, device=self.device)
+
+        if (
+            use_host_staged_allreduce
+            and self.world_size > 1
+            and current_platform.is_cuda()
+            and tcp_store_group is None
+            and (self.ca_comm is None or self.ca_comm.disabled)
+        ):
+            self.hs_comm = HostStagedAllReduce(
+                group=self.cpu_group,
+                device=self.device,
+                min_world_size=envs.VLLM_HOST_STAGED_ALLREDUCE_MIN_WORLD,
+                min_bytes=envs.VLLM_HOST_STAGED_ALLREDUCE_MIN_BYTES,
+                max_bytes=envs.VLLM_HOST_STAGED_ALLREDUCE_MAX_BYTES,
+            )
+            if self.hs_comm.disabled:
+                self.hs_comm = None
 
         if self.world_size > 1:
             self._log_all_reduce_backend_selection()
@@ -351,6 +374,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             "QUICK_REDUCE",
             "AITER_CUSTOM",
             "CUSTOM",
+            "HOST_STAGED",
             "SYMM_MEM",
             "PYNCCL",
         ]
@@ -396,6 +420,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
             enabled_ar_backends.append("AITER_CUSTOM")
         if self.ca_comm is not None and not self.ca_comm.disabled:
             enabled_ar_backends.append("CUSTOM")
+        if self.hs_comm is not None:
+            enabled_ar_backends.append("HOST_STAGED")
         if self.symm_mem_comm is not None and not self.symm_mem_comm.disabled:
             enabled_ar_backends.append("SYMM_MEM")
         if self.pynccl_comm is not None and not self.pynccl_comm.disabled:
@@ -483,6 +509,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 self.device_group,
                 pynccl_comm=self.pynccl_comm if current_platform.is_cuda() else None,
             )
+        hs_comm = self.hs_comm
+        if hs_comm is not None and hs_comm.should_use(input_):
+            return hs_comm.all_reduce(input_)
         symm_mem_comm = self.symm_mem_comm
         if symm_mem_comm is not None and symm_mem_comm.should_use_symm_mem(input_):
             out = symm_mem_comm.all_reduce(input_)
@@ -950,6 +979,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
         if self.fi_pcie_ipc_ar_comm is not None:
             self.fi_pcie_ipc_ar_comm.destroy()
             self.fi_pcie_ipc_ar_comm = None
+        if self.hs_comm is not None:
+            self.hs_comm.close()
+            self.hs_comm = None
         if self.all2all_manager is not None:
             self.all2all_manager.destroy()
             self.all2all_manager = None  # type: ignore[assignment]
