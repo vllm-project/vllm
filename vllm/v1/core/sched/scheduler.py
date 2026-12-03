@@ -73,7 +73,7 @@ from vllm.v1.engine import (
     FinishReason,
 )
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
+    AttentionSpec,
     KVCacheConfig,
     get_reusable_prefix_length,
     is_mamba_prefill_checkpoint_valid,
@@ -264,7 +264,7 @@ class Scheduler(SchedulerInterface):
             return False
         groups = self.kv_cache_config.kv_cache_groups
         return len(groups) == 1 and isinstance(
-            groups[0].kv_cache_spec, FullAttentionSpec
+            groups[0].kv_cache_spec, AttentionSpec
         )
 
     def __init__(
