@@ -2,10 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import os
+import sys
 from contextlib import nullcontext
 from multiprocessing import connection, get_context
 from multiprocessing.process import BaseProcess
 from threading import Event
+from time import monotonic
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -15,7 +17,7 @@ import torch
 import zmq
 
 import vllm.platforms as platforms
-from vllm.config import ParallelConfig, WatchdogConfig
+from vllm.config import CacheConfig, ParallelConfig, WatchdogConfig
 from vllm.config.utils import hash_config
 from vllm.utils import torch_utils
 from vllm.v1.engine import coordinator as coordinator_module
@@ -75,21 +77,34 @@ def _run_coordinator_after_release(release_bind, target, kwargs):
         target(**kwargs)
 
 
-def test_dp_coordinator_ipc_connect_before_bind(monkeypatch: pytest.MonkeyPatch):
-    """IPC peers can subscribe before the coordinator binds and receive READY."""
-    context = get_context("spawn")
-    release_bind = context.Event()
-    spawn_process = context.Process
+class _BindGateContext:
+    def __init__(self):
+        # Avoid re-importing torch in the child on Linux.
+        self._context = (
+            get_context("fork") if sys.platform == "linux" else get_context("spawn")
+        )
+        self.release_bind = self._context.Event()
 
-    def create_process(*, target, kwargs, **options):
-        return spawn_process(
+    def Pipe(self, duplex: bool):
+        return self._context.Pipe(duplex=duplex)
+
+    def Process(self, *, target, kwargs, **options):
+        return self._context.Process(
             target=_run_coordinator_after_release,
-            args=(release_bind, target, kwargs),
+            args=(self.release_bind, target, kwargs),
             **options,
         )
 
-    monkeypatch.setattr(context, "Process", create_process)
+
+@pytest.fixture
+def coordinator_bind_gate(monkeypatch: pytest.MonkeyPatch):
+    context = _BindGateContext()
     monkeypatch.setattr(coordinator_module, "get_mp_context", lambda: context)
+    return context.release_bind
+
+
+def test_dp_coordinator_ipc_connect_before_bind(coordinator_bind_gate):
+    """IPC peers can subscribe before the coordinator binds and receive READY."""
     coordinator = coordinator_module.DPCoordinator(
         ParallelConfig(
             data_parallel_size=2,
@@ -117,9 +132,50 @@ def test_dp_coordinator_ipc_connect_before_bind(monkeypatch: pytest.MonkeyPatch)
                 rank.rcvtimeo = 30_000
                 rank.connect(engine_input)
                 rank.send(b"\x01")
-            release_bind.set()
+            coordinator_bind_gate.set()
             assert rank0.recv() == b"READY"
             assert rank1.recv() == b"READY"
+        coordinator.check_bound(block=True)
+    finally:
+        coordinator.shutdown()
+
+
+@pytest.mark.usefixtures("coordinator_bind_gate")
+def test_dp_coordinator_ipc_bind_timeout_fails_startup(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A live IPC coordinator that never binds is stopped during startup."""
+    monkeypatch.setattr(engine_utils, "STARTUP_POLL_PERIOD_MS", 20)
+    parallel_config = ParallelConfig(
+        data_parallel_size=2,
+        data_parallel_size_local=2,
+        data_parallel_coordinator_startup_timeout_seconds=1,
+    )
+    start = monotonic()
+    coordinator = coordinator_module.DPCoordinator(parallel_config)
+    try:
+        assert coordinator.proc.is_alive()
+        launch = CoreEngineLaunch(
+            engine_manager=None,
+            coordinator=coordinator,
+            addresses=EngineZmqAddresses(inputs=[], outputs=[]),
+            tensor_queue=None,
+        )
+        with (
+            zmq.Context() as context,
+            context.socket(zmq.ROUTER) as handshake_socket,
+            pytest.raises(RuntimeError, match="within timeout=1 seconds"),
+        ):
+            wait_for_engine_startup(
+                handshake_socket,
+                [CoreEngine(index=0), CoreEngine(index=1)],
+                parallel_config,
+                coordinated_dp=False,
+                cache_config=CacheConfig(),
+                launch=launch,
+            )
+        assert monotonic() - start >= 1
+        assert not coordinator.proc.is_alive()
     finally:
         coordinator.shutdown()
 

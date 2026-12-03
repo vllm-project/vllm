@@ -276,8 +276,8 @@ class ParallelConfig:
         default=120, gt=0, le=2_147_483
     )
     """Seconds the frontend waits for the DP coordinator to report its ZMQ
-    socket addresses at startup when it binds a TCP socket to port 0.
-    The wait must fit in a signed 32-bit millisecond count."""
+    socket addresses at startup. The wait must fit in a signed 32-bit
+    millisecond count."""
     dp_sync_interval: int = Field(default=16, ge=1)
     """Steps between DP finish-sync all-reduces; must match across DP ranks."""
     data_parallel_master_port: int = 29500

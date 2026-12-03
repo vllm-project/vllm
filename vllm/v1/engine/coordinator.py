@@ -56,7 +56,7 @@ class DPCoordinator:
     def _wait_for_zmq_addrs(
         self,
         zmq_addr_pipe: multiprocessing.connection.Connection,
-        timeout: int,
+        timeout: float,
     ) -> tuple[str, str, str]:
         try:
             ready = multiprocessing.connection.wait(
@@ -65,7 +65,7 @@ class DPCoordinator:
             if not ready:
                 raise RuntimeError(
                     "DP Coordinator process failed to report ZMQ addresses "
-                    f"within timeout={timeout} seconds during startup. "
+                    f"within timeout={self._startup_timeout} seconds during startup. "
                     "Set --data-parallel-coordinator-startup-timeout-seconds "
                     "to adjust this wait."
                 )
@@ -76,8 +76,7 @@ class DPCoordinator:
                     "DP Coordinator process failed during startup."
                 ) from None
         except BaseException:
-            # The finalizer is not registered yet, so stop the child here.
-            shutdown([self.proc])
+            self._finalizer()
             raise
         finally:
             zmq_addr_pipe.close()
@@ -106,8 +105,7 @@ class DPCoordinator:
         back_output_address = get_engine_client_zmq_addr(local_only_eng, host=host)
 
         context = get_mp_context()
-        # The parent already knows the IPC paths. TCP port 0 is assigned at bind.
-        pipes = None if local_only and local_only_eng else context.Pipe(duplex=False)
+        parent_zmq_addr_pipe, child_zmq_addr_pipe = context.Pipe(duplex=False)
         self.proc: multiprocessing.Process = context.Process(
             target=DPCoordinatorProc.run_coordinator,
             name="VLLM_DP_Coordinator",
@@ -116,26 +114,53 @@ class DPCoordinator:
                 "front_publish_address": front_publish_address,
                 "back_output_address": back_output_address,
                 "back_publish_address": back_publish_address,
-                "zmq_addr_pipe": pipes[1] if pipes else None,
+                "zmq_addr_pipe": child_zmq_addr_pipe,
                 "enable_wave_coordination": enable_wave_coordination,
                 "logging_config": logging_config,
             },
             daemon=True,
         )
-        self.proc.start()
-        if pipes is not None:
-            parent_pipe, child_pipe = pipes
-            child_pipe.close()
-            timeout = parallel_config.data_parallel_coordinator_startup_timeout_seconds
+        try:
+            self.proc.start()
+        except BaseException:
+            parent_zmq_addr_pipe.close()
+            raise
+        finally:
+            child_zmq_addr_pipe.close()
+
+        self._finalizer = weakref.finalize(self, shutdown, [self.proc])
+        self._startup_timeout = (
+            parallel_config.data_parallel_coordinator_startup_timeout_seconds
+        )
+        self._startup_deadline = time.monotonic() + self._startup_timeout
+        self._zmq_addr_pipe: multiprocessing.connection.Connection | None = None
+        addresses = (front_publish_address, back_output_address, back_publish_address)
+        if all(address.startswith("ipc://") for address in addresses):
+            # The IPC paths are fixed, so only the bind confirmation is deferred.
+            self._zmq_addr_pipe = parent_zmq_addr_pipe
+        else:
+            # TCP port 0 is assigned at bind.
             front_publish_address, back_output_address, back_publish_address = (
-                self._wait_for_zmq_addrs(parent_pipe, timeout=timeout)
+                self._wait_for_zmq_addrs(
+                    parent_zmq_addr_pipe, timeout=self._startup_timeout
+                )
             )
 
         self.stats_publish_address = front_publish_address
         self.coord_in_address = back_publish_address
         self.coord_out_address = back_output_address
         self._coord_store: object | None = None
-        self._finalizer = weakref.finalize(self, shutdown, [self.proc])
+
+    def check_bound(self, *, block: bool = False) -> None:
+        """Collect the IPC bind confirmation or fail when its deadline expires."""
+        pipe = self._zmq_addr_pipe
+        if pipe is None:
+            return
+        remaining = self._startup_deadline - time.monotonic()
+        if not block and remaining > 0 and not pipe.poll():
+            return
+        self._zmq_addr_pipe = None
+        self._wait_for_zmq_addrs(pipe, timeout=max(0.0, remaining))
 
     def get_stats_publish_address(self) -> str:
         return self.stats_publish_address
@@ -147,6 +172,9 @@ class DPCoordinator:
     def shutdown(self, timeout: float | None = None) -> None:
         """Shutdown coordinator process with configurable timeout."""
         if self._finalizer.detach() is not None:
+            if self._zmq_addr_pipe is not None:
+                self._zmq_addr_pipe.close()
+                self._zmq_addr_pipe = None
             shutdown([self.proc], timeout=timeout)
 
 

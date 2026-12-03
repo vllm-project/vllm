@@ -1317,6 +1317,9 @@ def launch_core_engines(
 
     if parallel_config.data_parallel_backend == "ray":
         logger.info("Starting ray-based data parallel backend")
+        # Ray starts the actors without the multiprocessing startup poll.
+        if coordinator is not None:
+            coordinator.check_bound(block=True)
 
         engine_actor_manager = CoreEngineActorManager(
             vllm_config=vllm_config,
@@ -1447,7 +1450,8 @@ def wait_for_engine_startup(
         for sentinel in launch.engine_manager.sentinels():
             poller.register(sentinel, zmq.POLLIN)
     # 2. DP Coordinator process, if present
-    coord_process = launch.coordinator.proc if launch.coordinator else None
+    coordinator = launch.coordinator
+    coord_process = coordinator.proc if coordinator is not None else None
     if coord_process is not None:
         poller.register(coord_process.sentinel, zmq.POLLIN)
     # 3. Watched frontend processes, if any
@@ -1458,6 +1462,8 @@ def wait_for_engine_startup(
         poller.register(fd, zmq.POLLIN)
 
     while any(conn_pending) or any(start_pending):
+        if coordinator is not None:
+            coordinator.check_bound()
         events = poller.poll(STARTUP_POLL_PERIOD_MS)
         if not events:
             if any(conn_pending):
@@ -1619,3 +1625,6 @@ def wait_for_engine_startup(
             "local" if local else "remote",
             eng_index,
         )
+
+    if coordinator is not None:
+        coordinator.check_bound(block=True)
