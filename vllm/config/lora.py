@@ -113,12 +113,7 @@ class LoRAConfig:
     def validate_prompt_logprobs(self, params: "SamplingParams") -> None:
         if params.prompt_logprobs is None and params.prompt_logprob_token_ids is None:
             return
-        lm_head_enabled = (
-            any("lm_head" in name for name in self.target_modules)
-            if self.target_modules is not None
-            else self.enable_embedding_modules
-        )
-        if lm_head_enabled:
+        if self.targets_lm_head:
             raise VLLMValidationError(
                 "prompt_logprobs and prompt_logprob_token_ids are unsupported "
                 "when lm_head LoRA is enabled for the deployment."
@@ -183,6 +178,13 @@ class LoRAConfig:
             )
         return self
 
+    @property
+    def targets_lm_head(self) -> bool:
+        """Whether the LoRA config may apply a delta to the lm_head."""
+        if self.target_modules is None:
+            return self.enable_embedding_modules
+        return any("lm_head" in name for name in self.target_modules)
+
     def verify_with_parallel_config(self, parallel_config: ParallelConfig) -> None:
         if parallel_config.enable_eplb:
             raise ValueError(
@@ -193,12 +195,7 @@ class LoRAConfig:
 
         if not parallel_config.enable_batch_sharded_sampling:
             return
-        lm_head_enabled = (
-            any("lm_head" in name for name in self.target_modules)
-            if self.target_modules is not None
-            else self.enable_embedding_modules
-        )
-        if lm_head_enabled:
+        if self.targets_lm_head:
             raise ValueError(
                 "`--enable-batch-sharded-sampling` is incompatible with lm_head LoRA "
                 "because it skips the TP logits gather required by the LoRA delta."
@@ -240,6 +237,11 @@ class LoRAConfig:
             # while the trimmed batch's true boundaries are decided on the GPU.
             raise ValueError(
                 "Adaptive verification is not currently compatible with LoRA"
+            )
+        if speculative_config.vocab_sharded_verification and self.targets_lm_head:
+            raise ValueError(
+                "`vocab_sharded_verification` is incompatible with lm_head LoRA "
+                "because it skips the TP logits gather required by the LoRA delta."
             )
 
     def verify_with_model_config(self, model_config: ModelConfig):
