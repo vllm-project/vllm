@@ -23,7 +23,7 @@ from vllm.model_executor.layers.mamba.checkpoint import (
 from vllm.model_executor.layers.mamba.ops.ssu_dispatch import (
     initialize_mamba_ssu_backend,
 )
-from vllm.model_executor.model_loader import get_model_loader
+from vllm.model_executor.model_loader import BaseModelLoader, get_model_loader
 from vllm.model_executor.model_loader.reload.inplace import reload_weights
 from vllm.model_executor.model_loader.utils import log_layer_backends
 from vllm.model_executor.models.interfaces import requires_raw_input_tokens
@@ -131,6 +131,7 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
 
         self.device = device
         self.model: torch.nn.Module
+        self.model_loader: BaseModelLoader | None = None
         self.dtype = self.model_config.dtype
         self.kv_cache_dtype = self.dtype
         if self.cache_config.cache_dtype != "auto":
