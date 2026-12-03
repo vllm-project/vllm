@@ -178,6 +178,7 @@ if TYPE_CHECKING:
     VLLM_FLIGHT_RECORDER: bool = False
     VLLM_FLIGHT_RECORDER_DIR: str = "/tmp/vllm-flight"
     VLLM_GEMMA4_LAST_LAYER_SKIP: bool = False
+    VLLM_GEMMA4_DRAFT_ROW_SKIP: bool = False
     VLLM_V1_OUTPUT_PROC_CHUNK_SIZE: int = 128
     VLLM_MLA_DISABLE: bool = False
     VLLM_RAY_PER_WORKER_GPUS: float = 1.0
@@ -1570,6 +1571,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # `set_last_layer_skip` switches the skip at runtime.
     "VLLM_GEMMA4_LAST_LAYER_SKIP": lambda: bool(
         int(os.getenv("VLLM_GEMMA4_LAST_LAYER_SKIP", "0"))
+    ),
+    # If set, the Q-only Gemma 4 MTP drafter with prompt lookup gives the rows
+    # of a step whose drafts are never read (zero-output prefills, one-token
+    # requests, non-final prefill chunks) a one-token attention context and no
+    # prompt lookup, in the same kernels and CUDA graphs as the other rows. The
+    # dev-mode worker method `set_draft_row_skip` switches it at runtime.
+    "VLLM_GEMMA4_DRAFT_ROW_SKIP": lambda: bool(
+        int(os.getenv("VLLM_GEMMA4_DRAFT_ROW_SKIP", "0"))
     ),
     # Controls the maximum number of requests to handle in a
     # single asyncio task when processing per-token outputs in the

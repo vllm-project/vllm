@@ -285,7 +285,7 @@ def test_gpu_timing_is_read_at_drains_without_blocking(setup):
         recorder.gpu_forward_start(SimpleNamespace(name="FULL"), 32)
         recorder.gpu_forward_end(last_layer_rows=4)
         recorder.gpu_sample_end("top_k_first")
-        recorder.gpu_end()
+        recorder.gpu_end(draft_skipped_rows=2)
 
     outputs = [scheduler_output({"reply": 16}) for _ in range(3)]
     scheduler.outputs = list(outputs)
@@ -310,6 +310,7 @@ def test_gpu_timing_is_read_at_drains_without_blocking(setup):
     assert col(rows[1], "padded_tokens") == 32
     assert col(rows[1], "sample_path") == "top_k_first"
     assert col(rows[1], "last_layer_rows") == 4
+    assert col(rows[1], "draft_skipped_rows") == 2
     assert recorder.next_step == 3
     # Three sets in the pool: the last stays held as the next gap's start.
     assert len(recorder._free_events) == 2

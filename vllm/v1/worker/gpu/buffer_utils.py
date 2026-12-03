@@ -128,6 +128,14 @@ class UvaBufferPool:
         dst[:n] = x
         return buf.uva(n)
 
+    def copy_to_whole_uva(self, x: np.ndarray) -> torch.Tensor:
+        """Like `copy_to_uva`, but return the slot's whole device view, which
+        is created once per slot rather than per call."""
+        n = len(x)
+        buf = self._next_buf(n)
+        buf.np[:n] = x
+        return buf.uva()
+
     def copy_chunks_to_uva(self, chunks: Sequence[_Chunk], n: int) -> torch.Tensor:
         buf = self._next_buf(n)
         np.concatenate(chunks, out=buf.np[:n], casting="unsafe")

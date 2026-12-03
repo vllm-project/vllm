@@ -23,13 +23,21 @@ Zero-token prefill and one-token requests bypass proposals on a single rank.
 Mixed text batches draft only their remaining requests using
 independent Q-only queries against the target's frozen KV cache. Unsupported
 input modes and dummy/profile runs retain their original proposal path.
+
+With `VLLM_GEMMA4_DRAFT_ROW_SKIP`, a Q-only drafter keeps every row of a mixed
+batch in its kernels and CUDA graphs but marks the rows whose drafts nobody
+reads (zero-token prefills, one-token requests, non-final prefill chunks) with
+a negative request-state row, written to pinned host memory the GPU reads
+directly: their draft steps attend to one KV token and the lookup skips them.
 """
 
 import numpy as np
 import torch
 
+import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
+from vllm.v1.worker.gpu.buffer_utils import UvaBufferPool
 from vllm.v1.worker.gpu.spec_decode.gemma4.config import (
     MTP_DRAFT_STEPS,
     PROMPT_LOOKUP_MAX,
@@ -195,7 +203,7 @@ def prompt_lookup(
     Args:
         token_ids: [max_num_reqs, max_model_len] int32, every request's tokens.
         total_len: [max_num_reqs] int32, the number of tokens in each row.
-        idx_mapping: [num_reqs] int32, batch index to request row; negative
+        idx_mapping: [num_reqs] int64, batch index to request row; negative
             rows are skipped.
         draft: [num_reqs, K] int64, MTP's draft in its first `mtp_steps`
             columns.
@@ -297,6 +305,30 @@ class Gemma4PromptLookupSpeculator(Gemma4Speculator):
         self.full_batch_drafts = (
             torch.zeros_like(self.draft_tokens) if self.skip_prefill_draft else None
         )
+        # Whether a Q-only drafter marks the rows of a mixed batch whose drafts
+        # nobody reads instead of drafting them; switched at runtime in dev mode.
+        self.draft_row_skip = envs.VLLM_GEMMA4_DRAFT_ROW_SKIP
+        # Per-step request-state rows with -1 for those rows, read by the GPU
+        # from pinned host memory. `propose()` runs after `AsyncOutput` records
+        # `copy_event`, so step `t`'s draft kernels are only guaranteed retired
+        # by `copy_event(t + 1)` — one extra slot beyond `max_concurrent_batches`
+        # prevents host rewrites from racing live GPU readers.
+        self.row_idx_mapping_pool = (
+            UvaBufferPool(
+                self.max_num_reqs,
+                torch.int64,
+                max_concurrency=vllm_config.max_concurrent_batches + 1,
+            )
+            if (
+                self.skip_prefill_draft
+                and self.draft_watermarker is None
+                and getattr(self, "q_only_draft", False)
+            )
+            else None
+        )
+        # Rows skipped or masked on the last proposal when draft_row_skip is on
+        # (None when off, dummy/profile, or unsupported); read by flight_recorder.
+        self.last_draft_skipped_rows: int | None = None
         self.steps = 0
         logger.info(
             "Gemma4 MTP with prompt lookup: MTP drafts %d of %d slots, lookup "
@@ -375,6 +407,7 @@ class Gemma4PromptLookupSpeculator(Gemma4Speculator):
                 is_profile=is_profile,
                 num_speculative_tokens=num_speculative_tokens,
             )
+        self.last_draft_skipped_rows = None
         if num_speculative_tokens is None:
             num_speculative_tokens = self.num_slots
         mtp_steps = min(num_speculative_tokens, self.num_speculative_steps)
@@ -393,6 +426,7 @@ class Gemma4PromptLookupSpeculator(Gemma4Speculator):
 
         active_rows = None
         draft = None
+        row_idx_mapping = None
         prefill_only_np = getattr(self, "prefill_only_np", None)
         explicit_prefill = (
             prefill_only_np is not None
@@ -428,7 +462,26 @@ class Gemma4PromptLookupSpeculator(Gemma4Speculator):
                 )
                 if prefill_only_np is not None:
                     skip_draft |= prefill_only_np[indices]
+                row_pool = getattr(self, "row_idx_mapping_pool", None)
+                mark_rows = (
+                    getattr(self, "draft_row_skip", False)
+                    and getattr(self, "q_only_draft", False)
+                    and row_pool is not None
+                )
+                if mark_rows and getattr(input_batch, "has_prefill", False):
+                    # A non-final prefill chunk samples nothing and the
+                    # scheduler drops its draft. The CPU's computed-token count
+                    # is an upper bound, so a row the GPU samples is never
+                    # marked.
+                    num_reqs = input_batch.num_reqs
+                    skip_draft |= (
+                        input_batch.num_computed_tokens_np[:num_reqs]
+                        + input_batch.num_scheduled_tokens[:num_reqs]
+                        < input_batch.prefill_len_np[:num_reqs]
+                    )
                 if np.all(skip_draft):
+                    if mark_rows:
+                        self.last_draft_skipped_rows = int(input_batch.num_reqs)
                     out = self.lookup_drafts[: input_batch.num_reqs]
                     out.zero_()
                     self.draft_tokens[: input_batch.num_reqs].zero_()
@@ -467,37 +520,53 @@ class Gemma4PromptLookupSpeculator(Gemma4Speculator):
                     self.lookup_extended.index_fill_(
                         0, self.prefill_req_indices[: len(prefill_indices)], 0
                     )
+                elif mark_rows:
+                    if np.any(skip_draft):
+                        self.last_draft_skipped_rows = int(skip_draft.sum())
+                        row_idx_mapping = row_pool.copy_to_whole_uva(
+                            np.where(skip_draft, -1, indices)
+                        )
+                    else:
+                        self.last_draft_skipped_rows = 0
         if draft is None:
             # A Q-only drafter decodes one token per request from its last
             # accepted token, so warm-up rows need no draft prefill; the
             # scheduler drops their drafts.
             if explicit_prefill and not getattr(self, "q_only_draft", False):
                 raise RuntimeError("prefill_only requests cannot enter draft proposal")
-            draft = super().propose(
-                input_batch,
-                attn_metadata,
-                slot_mappings,
-                last_hidden_states,
-                aux_hidden_states,
-                num_sampled,
-                num_rejected,
-                last_sampled,
-                next_prefill_tokens,
-                temperature,
-                seeds,
-                dp_sync_state=dp_sync_state,
-                dummy_run=dummy_run,
-                skip_attn_for_dummy_run=skip_attn_for_dummy_run,
-                mm_inputs=mm_inputs,
-                is_profile=is_profile,
-                num_speculative_tokens=mtp_steps,
-            )
+            self.q_only_row_idx_mapping = row_idx_mapping
+            try:
+                draft = super().propose(
+                    input_batch,
+                    attn_metadata,
+                    slot_mappings,
+                    last_hidden_states,
+                    aux_hidden_states,
+                    num_sampled,
+                    num_rejected,
+                    last_sampled,
+                    next_prefill_tokens,
+                    temperature,
+                    seeds,
+                    dp_sync_state=dp_sync_state,
+                    dummy_run=dummy_run,
+                    skip_attn_for_dummy_run=skip_attn_for_dummy_run,
+                    mm_inputs=mm_inputs,
+                    is_profile=is_profile,
+                    num_speculative_tokens=mtp_steps,
+                )
+            finally:
+                self.q_only_row_idx_mapping = None
         if dummy_run or is_profile or mtp_steps == 0 or self.token_ids is None:
             return draft
         assert self.total_len is not None
         num_reqs = draft.shape[0]
         out = self.lookup_drafts[:num_reqs]
         idx_mapping = input_batch.idx_mapping[:num_reqs]
+        if row_idx_mapping is not None:
+            # Marked rows keep MTP's tokens and leave the lookup's flags and
+            # statistics alone: no later step verifies their drafts.
+            idx_mapping = row_idx_mapping
         if active_rows is not None:
             rows = self.compact_row_indices[:num_reqs]
             idx_mapping = self.idx_mapping[:num_reqs]

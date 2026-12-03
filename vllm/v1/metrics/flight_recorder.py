@@ -120,6 +120,10 @@ STEP_COLUMNS = (
     # Rows the last layer's tail ran on when last-layer skip is active (0 on a
     # zero-output step, R on a skipped step), or None when the whole layer ran.
     "last_layer_rows",
+    # Unread rows skipped or masked by the Gemma 4 Q-only drafter when
+    # draft-row skip is active (0 on decode-only steps, k on skipped/marked
+    # steps), or None when draft-row skip is off or unsupported.
+    "draft_skipped_rows",
     # GPU time per phase from CUDA events (µs). The gap runs from the end of
     # the previous timed step to the start of this one.
     "gpu_prep_us",
@@ -290,7 +294,12 @@ class FlightRecorder:
         template[_S["cg_mode"]] = ""
         template[_S["sample_path"]] = ""
         template[_S["gpu"]] = GPU_NONE
-        for name in (*_GPU_TIME_COLUMNS, "kv_usage", "last_layer_rows"):
+        for name in (
+            *_GPU_TIME_COLUMNS,
+            "kv_usage",
+            "last_layer_rows",
+            "draft_skipped_rows",
+        ):
             template[_S[name]] = None
         self._row_template = template
 
@@ -913,13 +922,14 @@ class FlightRecorder:
             self._cur[0][_S["sample_path"]] = sample_path
             self._gpu_spent(start)
 
-    def gpu_end(self) -> None:
+    def gpu_end(self, draft_skipped_rows: int | None = None) -> None:
         """End the step's timing, after its drafts were proposed."""
         if self._cur is None:
             return
         start = perf_counter_ns()
         row, events = self._cur
         self._cur = None
+        row[_S["draft_skipped_rows"]] = draft_skipped_rows
         self._cuda.record(events[4], self._stream)
         self._gpu_pending.append((row, events))
         self._count("gpu_step")

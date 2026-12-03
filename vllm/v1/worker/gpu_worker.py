@@ -1880,6 +1880,39 @@ class Worker(WorkerBase):
             helper.enabled = enabled
         return self.get_last_layer_skip()
 
+    def get_draft_row_skip(self) -> dict[str, Any]:
+        """Whether the Q-only Gemma 4 drafter marks the rows whose drafts
+        nobody reads instead of drafting them (`VLLM_GEMMA4_DRAFT_ROW_SKIP`),
+        in dev mode only.
+
+        `applies_from_recorder_step` is the flight recorder's `step` from which
+        a switch made now applies.
+        """
+        if not envs.VLLM_SERVER_DEV_MODE:
+            raise RuntimeError("get_draft_row_skip requires VLLM_SERVER_DEV_MODE=1")
+        speculator = getattr(self.model_runner, "speculator", None)
+        recorder = flight_recorder.get()
+        return {
+            "enabled": bool(getattr(speculator, "draft_row_skip", False)),
+            "supported": getattr(speculator, "row_idx_mapping_pool", None) is not None
+            and bool(getattr(speculator, "q_only_draft", False)),
+            "applies_from_recorder_step": (
+                recorder.next_step if recorder is not None else None
+            ),
+        }
+
+    def set_draft_row_skip(self, enabled: bool) -> dict[str, Any]:
+        """Switch marking the Q-only Gemma 4 drafter's unread rows
+        (`VLLM_GEMMA4_DRAFT_ROW_SKIP`), in dev mode only."""
+        if not envs.VLLM_SERVER_DEV_MODE:
+            raise RuntimeError("set_draft_row_skip requires VLLM_SERVER_DEV_MODE=1")
+        if not isinstance(enabled, bool):
+            raise ValueError(f"enabled must be a bool, got {type(enabled).__name__}")
+        speculator = getattr(self.model_runner, "speculator", None)
+        if hasattr(speculator, "draft_row_skip"):
+            speculator.draft_row_skip = enabled
+        return self.get_draft_row_skip()
+
     def flight_profile_python(
         self, seconds: float, rate: int = 50
     ) -> dict[str, Any] | None:

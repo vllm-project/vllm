@@ -42,6 +42,10 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         self._q_only_inputs: (
             tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None
         ) = None
+        # [>= num_reqs] request-state rows a Q-only draft step 0 reads instead of
+        # the batch's; a negative row's draft is never read, so it attends to
+        # one KV token from a zero hidden state. Set by subclasses per propose.
+        self.q_only_row_idx_mapping: torch.Tensor | None = None
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         self.prefill_cudagraph_manager = SpeculatorCudaGraphManager(
@@ -101,7 +105,11 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
                 input_batch.positions,
                 input_batch.seq_lens,
                 input_batch.query_start_loc,
-                input_batch.idx_mapping,
+                (
+                    input_batch.idx_mapping
+                    if self.q_only_row_idx_mapping is None
+                    else self.q_only_row_idx_mapping
+                ),
                 num_sampled,
                 num_rejected,
                 last_sampled,
@@ -809,7 +817,11 @@ def _prepare_q_only_decode_inputs_kernel(
 ):
     """Inputs of a Q-only draft step 0: per request, the next token, the target
     hidden state and position of its last accepted token, and the sequence
-    length without rejected tokens. From vLLM PR #60689."""
+    length without rejected tokens. From vLLM PR #60689.
+
+    A request whose `idx_mapping` entry is negative drafts tokens nobody reads:
+    it gets token 0 at position 0 with a zero hidden state and a one-token
+    sequence, so every draft step's attention reads one KV token for it."""
     req_idx = tl.program_id(0)
     num_reqs = tl.num_programs(0) - 1
 
@@ -827,11 +839,28 @@ def _prepare_q_only_decode_inputs_kernel(
             tl.store(draft_seq_lens_ptr + block, 0, mask=block < max_num_reqs)
         return
 
+    dst_row_ptr = (
+        draft_hidden_states_ptr + req_idx.to(tl.int64) * draft_hidden_states_stride
+    )
+    req_state_idx = tl.load(idx_mapping_ptr + req_idx)
+    if req_state_idx < 0:
+        tl.store(draft_input_ids_ptr + req_idx, 0)
+        tl.store(draft_positions_ptr + req_idx, 0)
+        tl.store(sample_src_positions_ptr + req_idx, 1)
+        tl.store(draft_seq_lens_ptr + req_idx, 1)
+        for i in range(0, hidden_size, BLOCK_SIZE):
+            block = i + tl.arange(0, BLOCK_SIZE)
+            tl.store(
+                dst_row_ptr + block,
+                tl.zeros((BLOCK_SIZE,), tl.float32),
+                mask=block < hidden_size,
+            )
+        return
+
     query_end = tl.load(query_start_loc_ptr + req_idx + 1)
     num_rejected = tl.load(num_rejected_ptr + req_idx)
     last_token_index = (query_end - num_rejected - 1).to(tl.int64)
 
-    req_state_idx = tl.load(idx_mapping_ptr + req_idx)
     num_sampled = tl.load(num_sampled_ptr + req_idx)
     if num_sampled > 0:
         next_token = tl.load(last_sampled_ptr + req_state_idx).to(tl.int32)
@@ -848,9 +877,6 @@ def _prepare_q_only_decode_inputs_kernel(
 
     src_row_ptr = (
         target_hidden_states_ptr + last_token_index * target_hidden_states_stride
-    )
-    dst_row_ptr = (
-        draft_hidden_states_ptr + req_idx.to(tl.int64) * draft_hidden_states_stride
     )
     for i in range(0, hidden_size, BLOCK_SIZE):
         block = i + tl.arange(0, BLOCK_SIZE)

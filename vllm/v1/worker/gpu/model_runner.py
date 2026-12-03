@@ -2680,7 +2680,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.kv_connector.finalize_step()
         model_runner_output.ec_connector_output = ec_connector_output
         if self.flight is not None:
-            self.flight.gpu_end()
+            self.flight.gpu_end(
+                draft_skipped_rows=getattr(
+                    self.speculator, "last_draft_skipped_rows", None
+                )
+            )
 
         return async_output
 
