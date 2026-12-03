@@ -17,6 +17,8 @@ from tests.models.nemotron_shortcut.utils import (
 from tests.models.utils import check_logprobs_close
 from tests.utils import multi_gpu_marks
 from vllm import SamplingParams
+from vllm.config import set_current_vllm_config
+from vllm.model_executor.model_loader.reload import finish_reload, start_reload
 
 pytestmark = multi_gpu_marks(num_gpus=2)
 
@@ -28,17 +30,23 @@ rng = random.Random(0)
 PROMPTS = [[rng.randrange(VOCAB - 1) for _ in range(n)] for n in (300, K - 8, 3000)]
 
 
-def refit_weight_buckets(model: torch.nn.Module) -> None:
-    """A validated sparse model accepts later buckets without indexer weights."""
-    parameters = dict(model.named_parameters())
-    indexer = next(name for name in parameters if ".indexer." in name)
-    # A replicated norm's local tensor also has the full checkpoint shape at TP2.
-    norm = next(name for name in parameters if name.endswith(".input_layernorm.weight"))
-    for name in (indexer, norm):
-        value = parameters[name].detach().clone()
-        assert name in model.load_weights([(name, value)])
-        torch.testing.assert_close(parameters[name], value, atol=0, rtol=0)
-    assert model.load_weights([]) == set()
+def refit_weight_buckets(worker) -> None:
+    """After a dummy start the indexer can arrive in any refit bucket."""
+    with set_current_vllm_config(worker.vllm_config):
+        model = worker.get_model()
+        parameters = dict(model.named_parameters())
+        indexer = next(name for name in parameters if ".indexer." in name)
+        # A replicated norm's local tensor also has the full checkpoint shape at TP2.
+        norm = next(
+            name for name in parameters if name.endswith(".input_layernorm.weight")
+        )
+        start_reload(model)
+        for name in (norm, indexer):
+            value = parameters[name].detach().clone()
+            assert name in model.load_weights([(name, value)])
+            torch.testing.assert_close(parameters[name], value, atol=0, rtol=0)
+        assert model.load_weights([]) == set()
+        finish_reload(model, worker.model_config, worker.device)
 
 
 def run(path, index_topk, **kwargs) -> tuple[list, dict]:
@@ -62,7 +70,7 @@ def run(path, index_topk, **kwargs) -> tuple[list, dict]:
     ) as vllm:
         vllm.llm.apply_model(realistic_weights)
         if index_topk is not None:
-            vllm.llm.apply_model(refit_weight_buckets)
+            vllm.llm.collective_rpc(refit_weight_buckets)
         params = SamplingParams(
             temperature=0, max_tokens=256, logprobs=5, prompt_logprobs=0
         )
@@ -78,12 +86,12 @@ def prompt_logprobs(output) -> torch.Tensor:
 
 def test_sdsa_engine(tmp_path, monkeypatch) -> None:
     """Up to K keys SDSA keeps every key, so it scores the prompts as full
-    attention does, within 0.05 (the kernels differ; measured at most 0.03).
+    attention does, within 0.05 (the kernels differ).
     Past K it attends to K keys, so the long prompt's scores move away, by 0.03
-    on average (measured 0.06). MTP drafts do not change greedy decoding, so
-    SDSA with drafts picks full attention's tokens on the short prompts, and
-    some drafts are accepted."""
+    on average. Matching MTP settings isolate sparse attention; some drafts
+    are accepted."""
     monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+    monkeypatch.setenv("VLLM_RELOAD_MODE", "direct")
     # apply_model sends realistic_weights to the workers by pickle.
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
     # No MoE layers: router near-ties would flip experts between the two runs.
@@ -107,7 +115,7 @@ def test_sdsa_engine(tmp_path, monkeypatch) -> None:
 
     mtp = {"method": "mtp", "num_speculative_tokens": 2}
     sdsa, metrics = run(tmp_path, K, speculative_config=mtp)
-    full, _ = run(tmp_path, None)
+    full, _ = run(tmp_path, None, speculative_config=mtp)
 
     for sdsa_prompt, full_prompt in zip(sdsa, full):
         difference = prompt_logprobs(sdsa_prompt) - prompt_logprobs(full_prompt)

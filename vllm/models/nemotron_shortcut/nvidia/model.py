@@ -45,6 +45,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
+from vllm.model_executor.model_loader.reload import weight_update_active
 from vllm.model_executor.models.interfaces import IsHybrid, SupportsPP
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
@@ -576,7 +577,7 @@ class ShortcutMoEGDPLayer(ShortcutMoELayer):
 
 def check_sdsa_indexer_loaded(model: nn.Module, loaded: set[str]) -> None:
     """Refuse to serve SDSA layers whose indexer the checkpoint did not provide."""
-    if getattr(model, "_sdsa_indexer_validated", False):
+    if weight_update_active():
         return
     has_sparse = any(
         isinstance(m, NemotronShortcutSparseAttention) for m in model.modules()
@@ -587,9 +588,6 @@ def check_sdsa_indexer_loaded(model: nn.Module, loaded: set[str]) -> None:
             "SDSA indexer weights. Without index_topk the model runs full "
             'attention: --hf-overrides \'{"text_config": {"index_topk": null}}\'.'
         )
-
-    if has_sparse:
-        model._sdsa_indexer_validated = True
 
 
 def skip_indexer_weights(
