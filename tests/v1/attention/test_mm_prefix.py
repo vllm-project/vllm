@@ -219,7 +219,7 @@ def _dense_reference(
     Gemma4's `mm_prefix_clamp_sliding_window`. Only the past bound applies, so
     future keys inside a range still pass.
 
-    ``per_req_causal`` marks requests that drop the causal bound (DiffusionGemma
+    `per_req_causal` marks requests that drop the causal bound (DiffusionGemma
     denoise rows); their window becomes symmetric.
     """
     out = torch.empty_like(q, dtype=torch.float32)
