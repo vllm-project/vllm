@@ -218,6 +218,10 @@ _TOOL_PARSERS_TO_REGISTER = {
         "qwen3_engine_tool_parser",
         "Qwen3EngineToolParser",
     ),
+    "qwen4": (
+        "qwen4_engine_tool_parser",
+        "Qwen4EngineToolParser",
+    ),
     "ripple": (
         "ripple_engine_tool_parser",
         "RippleEngineToolParser",

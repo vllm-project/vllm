@@ -620,6 +620,52 @@ mod tests {
     }
 
     #[test]
+    fn qwen4_reasoning_keeps_special_tokens() {
+        // Qwen4 marks `<think>` / `</think>` special; skipping them would hide
+        // the end of reasoning from the parser.
+        let mut request = ChatRequest::for_test();
+        new_processor_with_template(
+            &mut request,
+            "Qwen/Qwen4-MoE",
+            Arc::new(
+                TestTokenizer::new()
+                    .with_special_token("<think>", 256)
+                    .with_special_token("</think>", 257),
+            ),
+            &Err(HfTemplateError::Missing),
+            &ParserSelection::Explicit("qwen4".to_string()),
+            &ParserSelection::Explicit("qwen4".to_string()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(request.decode_options.skip_special_tokens, Some(false));
+    }
+
+    #[test]
+    fn auto_selects_qwen4_parsers() {
+        let auto = ParserSelection::Auto;
+        assert_eq!(auto.resolve_tool_name("Qwen/Qwen4-MoE"), Some("qwen4"));
+        assert_eq!(auto.resolve_reasoning_name("Qwen/Qwen4-MoE"), Some("qwen4"));
+
+        let mut request = ChatRequest::for_test();
+        new_processor_with_template(
+            &mut request,
+            "Qwen/Qwen4-MoE",
+            Arc::new(
+                TestTokenizer::new()
+                    .with_special_token("<think>", 256)
+                    .with_special_token("</think>", 257),
+            ),
+            &Err(HfTemplateError::Missing),
+            &auto,
+            &auto,
+            None,
+        )
+        .unwrap();
+        assert_eq!(request.decode_options.skip_special_tokens, Some(false));
+    }
+
+    #[test]
     fn mistral_reasoning_keeps_special_tokens() {
         let mut request = ChatRequest::for_test();
         new_processor_with_template(

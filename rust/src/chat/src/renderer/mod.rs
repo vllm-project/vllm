@@ -21,6 +21,7 @@ pub mod hf;
 mod inkling;
 mod kimi_k3;
 mod prompt_writer;
+mod qwen4;
 mod selection;
 #[cfg(test)]
 mod test_utils;
@@ -32,6 +33,7 @@ pub use glm5_next::Glm5NextChatRenderer;
 pub use harmony::HarmonyChatRenderer;
 pub use inkling::InklingChatRenderer;
 pub use kimi_k3::{KimiK3ChatRenderer, KimiK3Variant};
+pub use qwen4::Qwen4ChatRenderer;
 pub use selection::RendererSelection;
 
 /// Location of one multimodal content part in the source chat request.

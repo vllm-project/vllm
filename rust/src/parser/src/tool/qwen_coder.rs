@@ -134,6 +134,9 @@ pub struct Qwen3CoderToolParser {
     tool_parameters: ToolSchemas,
     config: QwenCoderConfig,
     markers: QwenCoderMarkers,
+    /// The tokenizer marks a tool-call wrapper special, so decoding must keep
+    /// special tokens or the wrapper never reaches the parser.
+    preserve_special_tokens: bool,
 }
 
 impl Qwen3CoderToolParser {
@@ -155,6 +158,10 @@ impl Qwen3CoderToolParser {
             emitted_tool_count: 0,
             tool_parameters: ToolSchemas::from_tools(tools),
             markers: QwenCoderMarkers::new(&config, tokenizer),
+            preserve_special_tokens: [config.tool_call_start, config.tool_call_end]
+                .into_iter()
+                .filter_map(|marker| tokenizer.token_to_id(marker))
+                .any(|id| tokenizer.is_special_id(id)),
             config,
         }
     }
@@ -202,6 +209,10 @@ impl ToolParser for Qwen3CoderToolParser {
         Self: Sized + 'static,
     {
         Ok(Box::new(Self::new(tools, tokenizer.as_ref())))
+    }
+
+    fn preserve_special_tokens(&self) -> bool {
+        self.preserve_special_tokens
     }
 
     fn structural_tag_builder(&self) -> Option<&dyn StructuralTagBuilder> {
@@ -372,6 +383,19 @@ mod tests {
     };
     use crate::tool::tests::assert_tool_framing_preserves_body_whitespace_with;
     use crate::tool::{Result, ToolParserOutput};
+
+    #[test]
+    fn preserves_special_tokens_only_for_special_wrappers() {
+        let create = |tokenizer: TestTokenizer| {
+            Qwen3CoderToolParser::create(&test_tools(), std::sync::Arc::new(tokenizer)).unwrap()
+        };
+        let special = TestTokenizer::new()
+            .with_special_token(TOOL_CALL_START, 300)
+            .with_special_token(TOOL_CALL_END, 301);
+        assert!(create(special).preserve_special_tokens());
+        assert!(!create(tokenizer()).preserve_special_tokens());
+        assert!(!create(TestTokenizer::new()).preserve_special_tokens());
+    }
 
     /// The Qwen3 tokenizers have the tool-call wrappers as added tokens.
     fn tokenizer() -> TestTokenizer {

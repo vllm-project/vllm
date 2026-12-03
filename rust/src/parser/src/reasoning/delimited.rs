@@ -86,6 +86,8 @@ impl DelimitedReasoningParserBuilder {
         };
         let (start, framed_start) = delimiter(self.start_token, start_token_id, self.before_start);
         let (end, framed_end) = delimiter(self.end_token, end_token_id, self.before_end);
+        let preserve_special_tokens = self.tokenizer.is_special_id(start_token_id)
+            || self.tokenizer.is_special_id(end_token_id);
 
         Ok(DelimitedReasoningParser {
             tokenizer: self.tokenizer,
@@ -97,6 +99,7 @@ impl DelimitedReasoningParserBuilder {
             end_token_id,
             after_start: self.after_start,
             after_end: self.after_end,
+            preserve_special_tokens,
             current_in_reasoning: false,
             prompt_closed_reasoning: false,
             buffer: DecodedText::default(),
@@ -131,6 +134,9 @@ pub(crate) struct DelimitedReasoningParser {
     end_token_id: u32,
     after_start: &'static str,
     after_end: &'static str,
+    /// The tokenizer marks a delimiter special, so decoding must keep special
+    /// tokens or the delimiter never reaches the parser.
+    preserve_special_tokens: bool,
 
     // Mutable state.
     current_in_reasoning: bool,
@@ -141,6 +147,11 @@ pub(crate) struct DelimitedReasoningParser {
 }
 
 impl DelimitedReasoningParser {
+    /// Whether decoding must keep special tokens for the delimiters to arrive.
+    pub(crate) fn preserve_special_tokens(&self) -> bool {
+        self.preserve_special_tokens
+    }
+
     /// Initialize the starting state and remaining framing from prompt tokens.
     pub(crate) fn initialize(&mut self, prompt_token_ids: &[u32]) -> Result<()> {
         self.buffer = DecodedText::default();
