@@ -36,7 +36,8 @@ KVBlockValidationMode = Literal["off", "log", "enforce"]
 _MODES: tuple[KVBlockValidationMode, ...] = ("off", "log", "enforce")
 
 ENTRY_SIZE = 64
-_HEADER = struct.Struct("<II")  # state, hash length
+_HEADER = struct.Struct("<II8s")  # state, hash length, weight version digest
+_VERSION = slice(8, 16)
 _MAX_HASH_LEN = ENTRY_SIZE - _HEADER.size
 _STATE_VALID = 1
 _NON_CRYPTO_HASH_ALGOS = ("xxhash", "xxhash_cbor")
@@ -106,8 +107,26 @@ def get_block_hash_identity(vllm_config: "VllmConfig") -> str:
     return hashlib.sha256(f"{algo}:{seed}".encode()).hexdigest()
 
 
-def make_entries(block_hashes: Sequence[bytes]) -> np.ndarray:
-    """Metadata entries, `[len(block_hashes), ENTRY_SIZE]`, for valid blocks."""
+def get_weight_version_digest(weight_version: str) -> bytes:
+    """The 8 B tag naming the weights a block's KV was computed with."""
+    return hashlib.sha256(weight_version.encode()).digest()[:8]
+
+
+DEFAULT_WEIGHT_VERSION_DIGEST = get_weight_version_digest("default")
+
+
+def make_entries(
+    block_hashes: Sequence[bytes],
+    weight_version: bytes = DEFAULT_WEIGHT_VERSION_DIGEST,
+) -> np.ndarray:
+    """Metadata entries, `[len(block_hashes), ENTRY_SIZE]`, for valid blocks.
+
+    Args:
+        block_hashes: The prefix-caching hash of each block.
+        weight_version: `get_weight_version_digest` of the weights the blocks
+            were computed with.
+
+    """
     entries = np.zeros((len(block_hashes), ENTRY_SIZE), dtype=np.uint8)
     if not block_hashes:
         return entries
@@ -117,14 +136,15 @@ def make_entries(block_hashes: Sequence[bytes]) -> np.ndarray:
         joined = np.frombuffer(b"".join(block_hashes), dtype=np.uint8)
         hashes = joined.reshape(len(block_hashes), -1)[:, :hash_len]
         entries[:, : _HEADER.size] = np.frombuffer(
-            _HEADER.pack(_STATE_VALID, hash_len), dtype=np.uint8
+            _HEADER.pack(_STATE_VALID, hash_len, weight_version), dtype=np.uint8
         )
         entries[:, _HEADER.size : _HEADER.size + hash_len] = hashes
         return entries
     for row, block_hash in zip(entries, block_hashes):
         block_hash = block_hash[:_MAX_HASH_LEN]
         row[: _HEADER.size] = np.frombuffer(
-            _HEADER.pack(_STATE_VALID, len(block_hash)), dtype=np.uint8
+            _HEADER.pack(_STATE_VALID, len(block_hash), weight_version),
+            dtype=np.uint8,
         )
         row[_HEADER.size : _HEADER.size + len(block_hash)] = np.frombuffer(
             block_hash, dtype=np.uint8
@@ -240,6 +260,9 @@ class KVBlockMetaPool:
     def num_blocks(self) -> int:
         return self.entries.shape[0]
 
+    def invalidate_all(self) -> None:
+        self.entries.zero_()
+
     def invalidate(self, block_ids: Sequence[int]) -> None:
         if not block_ids:
             return
@@ -296,6 +319,8 @@ class KVBlockValidator:
         self.num_blocks = num_blocks
         self.remote_mem_type = remote_mem_type
         self.pool = pool
+        # This engine's current weights, which received blocks must match.
+        self.weight_version = DEFAULT_WEIGHT_VERSION_DIGEST
         self._staging: list[_Staging] = []
         self._remote_handles: dict[tuple[str, int], int] = {}
         self._pending: dict[str, list[_MetaRead]] = {}
@@ -366,7 +391,7 @@ class KVBlockValidator:
                 source=source,
                 local_block_ids=local_block_ids,
                 remote_block_ids=remote_block_ids,
-                expected=make_entries(expected_hashes),
+                expected=make_entries(expected_hashes, self.weight_version),
             )
         )
 
@@ -414,6 +439,14 @@ class KVBlockValidator:
             if bad.size:
                 mismatched += bad.size
                 first = int(bad[0])
+                if not received[first].any():
+                    reason = "invalid"
+                elif (
+                    received[first, _VERSION] != read.expected[first, _VERSION]
+                ).any():
+                    reason = "computed with other weights"
+                else:
+                    reason = "other content"
                 logger.warning(
                     "KV block validation failed for request %s: %d of %d "
                     "blocks from engine %s rank %d hold unexpected content "
@@ -425,7 +458,7 @@ class KVBlockValidator:
                     read.remote_rank,
                     read.local_block_ids[first],
                     read.remote_block_ids[first],
-                    "invalid" if not received[first].any() else "other content",
+                    reason,
                 )
         if not mismatched and self.pool is not None:
             # The local blocks now hold the expected content.

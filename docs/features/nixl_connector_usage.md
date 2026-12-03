@@ -467,6 +467,14 @@ must use the same `prefix_caching_hash_algo` and `PYTHONHASHSEED` (required
 with a non-cryptographic hash); the decoder skips, with a warning, a prefiller
 that hashes differently or does not publish entries.
 
+Block hashes name the tokens, not the model weights, so each entry also carries
+the prefiller's weight version (set by `finish_weight_update` or
+`set_weight_version`). A decoder rejects blocks computed with a version other
+than its own, for example during an unsynchronized weight update. Engines that
+never set a version all use `"default"`, which always matches. A prefix cache
+reset that includes the connector (such as `pause_generation(clear_cache=True)`)
+also invalidates every entry on the prefiller.
+
 Validation currently requires pull mode, prefix caching, and a single KV cache
 group, and does not support `kv_buffer_device="cpu"`, bidirectional transfer,
 or context or pipeline parallelism. The partial last block of a prompt is not

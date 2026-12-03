@@ -196,7 +196,8 @@ A fixed-size 64 B entry. The first implementation uses:
 |------------|------|---------------------------------------------------------|
 | `state`    | 4 B  | `INVALID` = 0 (an all-zero entry), `VALID` = 1          |
 | `hash_len` | 4 B  | Length of the stored hash                               |
-| `hash`     | 56 B | Block hash, zero-padded (truncated if longer)           |
+| `weights`  | 8 B  | Digest of the producer's weight version                 |
+| `hash`     | 48 B | Block hash, zero-padded (truncated if longer)           |
 
 Proposed later additions (in the hash padding or a wider entry): `group_id`,
 `num_tokens` for partial blocks, and a data checksum.
@@ -371,6 +372,44 @@ _TODO: pick one; option 2 is preferred because D can verify it on its own._
 - Mamba / state-space groups: _TODO: define what the "content" of a state
   block is (it is not a token-prefix block)._
 
+### Weight updates
+
+Block hashes cover the tokens and request extras (LoRA, multimodal inputs,
+`cache_salt`), not the model weights. So the hash alone proves that a block
+holds the KV of the right tokens, not that it was computed with the decoder's
+weights.
+
+How vLLM handles a weight update:
+
+- `update_weights` does not touch the KV cache. Clearing it is the caller's
+  job, via `pause_generation(clear_cache=True)` (the default) or
+  `reset_prefix_cache`.
+- A reset does not clear block contents. It drops the hash-to-block index, and
+  it refuses while any block is in use, including a producer's blocks held for
+  a pending pull. So a correct pause-and-reset never releases old-weight KV to
+  a decoder.
+
+Two gaps remain, handled as follows:
+
+1. **Stale entries after a reset.** Free blocks keep their old, valid entries,
+   so a read that names a wrong block ID could still match.
+   `NixlConnector.reset_cache()` marks the pool for invalidation, and the
+   producer's worker clears every entry before the next forward pass.
+2. **Weight-version skew between P and D, or updates without a reset.** Each
+   engine updates on its own schedule, so a decoder on version N+1 can pull
+   blocks a producer computed on version N, with matching hashes. Each entry
+   therefore carries an 8 B digest of the producer's `weight_version`. A new
+   `KVConnectorBase_V1.set_weight_version` hook, called by
+   `EngineCore.set_weight_version`, delivers the version to the connector
+   scheduler. The scheduler sends it with each step's metadata, and it is
+   written with every publish. The decoder builds its expected entries with
+   its own version, so a mismatch fails validation per block, with no new
+   handshake. Engines that never set a version all use `"default"`.
+
+Open question: should cross-version KV always fail under `enforce`?
+Asynchronous RL setups may tolerate bounded off-policy lag, which would call
+for a separate knob.
+
 ### Handshake and compatibility
 
 `NixlAgentMetadata` / `NixlHandshakePayload` (`metadata.py`) gain:
@@ -484,6 +523,9 @@ The first PR implements the pull path for the common deployment:
 - `NIXL_CONNECTOR_VERSION` 18 adds `kv_meta_base_addr`, `kv_meta_num_entries`
   and `kv_meta_hash_identity` (a digest of the hash algorithm and seed) to
   `NixlAgentMetadata`.
+- [Weight updates](#weight-updates): entries carry an 8 B weight-version
+  digest after the state and hash length, leaving up to 48 B for the hash, and
+  `reset_cache()` invalidates the producer's pool.
 
 Not covered yet, rejected at startup: push mode, more than one KV cache group
 (HMA), Mamba, `kv_buffer_device="cpu"`, bidirectional transfer, DCP/PCP and PP.

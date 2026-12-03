@@ -24,6 +24,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.kv_validation import (
     ENTRY_SIZE,
     KVBlockMetaPool,
     KVBlockValidator,
+    get_weight_version_digest,
     make_entries,
 )
 from vllm.forward_context import ForwardContext
@@ -140,6 +141,47 @@ def test_producer_invalidates_new_blocks_and_publishes_filled_ones():
     assert shared[4] in meta.kv_meta_publish_ids
 
 
+@patch(
+    "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
+    CopyingFakeNixlWrapper,
+)
+def test_prefix_cache_reset_invalidates_every_producer_entry(dist_init):
+    """Free blocks keep their entries; a reset (e.g. after a weight update)
+    must stop them from validating, and new publishes carry the new weights."""
+    vllm_config = create_vllm_config(
+        block_size=BLOCK_SIZE,
+        kv_connector_extra_config={"kv_block_validation": "enforce"},
+        kv_role="kv_producer",
+    )
+    kv_cache_config = make_kv_cache_config(block_size=BLOCK_SIZE, num_blocks=NUM_BLOCKS)
+    scheduler = create_scheduler(vllm_config)
+    worker = FakeNixlConnectorWorker(
+        vllm_config, "engine", hand_shake_latency=0, kv_cache_config=kv_cache_config
+    )
+    worker._setup_kv_validation(torch.device("cpu"))
+    pool = worker._kv_meta_pool
+    assert pool is not None
+    pool.write([3, 4], make_entries(_HASHES[:2]))
+
+    assert scheduler.connector is not None
+    scheduler.connector.set_weight_version("v2")
+    assert scheduler.reset_prefix_cache(reset_connector=True)
+    request = create_request(num_tokens=BLOCK_SIZE * 2, max_tokens=4)
+    scheduler.add_request(request)
+    _, meta = _producer_meta(scheduler)
+    worker.apply_kv_meta_before_forward(meta)
+    assert not pool.entries.any()
+
+    worker.apply_kv_meta_after_forward(meta)
+    blocks = scheduler.kv_cache_manager.get_block_ids(request.request_id)[0]
+    expected = make_entries(request.block_hashes[:2], get_weight_version_digest("v2"))
+    assert torch.equal(pool.entries[blocks[:2]], torch.from_numpy(expected))
+
+    # The reset is applied once.
+    _, meta = _producer_meta(scheduler)
+    assert not meta.kv_meta_invalidate_all
+
+
 @pytest.fixture
 def entries_pair():
     """A producer pool and a consumer validator connected by a copying fake."""
@@ -185,6 +227,18 @@ def test_validator_rejects_stale_or_reused_blocks(entries_pair, reused):
 
     assert _validate(validator, [5, 6], _HASHES[:2]) == 1
     assert not consumer.entries[[1, 2]].any()
+
+
+def test_validator_rejects_blocks_computed_with_other_weights(entries_pair):
+    """Same tokens, same hashes, but the producer computed the KV before the
+    consumer's weight update."""
+    _, producer, _, validator = entries_pair
+    producer.write([5, 6], make_entries(_HASHES[:2], get_weight_version_digest("v1")))
+
+    validator.weight_version = get_weight_version_digest("v2")
+    assert _validate(validator, [5, 6], _HASHES[:2]) == 2
+    validator.weight_version = get_weight_version_digest("v1")
+    assert _validate(validator, [5, 6], _HASHES[:2]) == 0
 
 
 def test_validator_skips_peers_hashing_differently():
@@ -263,8 +317,9 @@ def _make_connector(mode: str):
     return connector, worker, producer
 
 
-def _recv(connector):
+def _recv(connector, weight_version: str = "default"):
     meta = NixlConnectorMetadata()
+    meta.kv_weight_version = get_weight_version_digest(weight_version)
     meta.add_new_req_to_recv(
         request_id="req",
         local_block_ids=([10, 11],),
@@ -289,28 +344,36 @@ def _recv(connector):
 
 
 @pytest.mark.parametrize(
-    "mode,stale,failed",
-    [("enforce", False, False), ("enforce", True, True), ("log", True, False)],
+    "mode,stale,decoder_weights,mismatch,failed",
+    [
+        ("enforce", False, "default", False, False),
+        ("enforce", True, "default", True, True),
+        ("log", True, "default", True, False),
+        ("enforce", False, "v2", True, True),
+    ],
 )
 @patch(
     "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
     CopyingFakeNixlWrapper,
 )
-def test_pull_validates_before_reporting_the_recv(dist_init, mode, stale, failed):
+def test_pull_validates_before_reporting_the_recv(
+    dist_init, mode, stale, decoder_weights, mismatch, failed
+):
     """The producer is notified only after the metadata read; an "enforce"
-    mismatch becomes a failed recv, following kv_load_failure_policy."""
+    mismatch, including KV computed with other weights, becomes a failed recv,
+    following kv_load_failure_policy."""
     connector, worker, producer = _make_connector(mode)
     producer.write([20, 21], make_entries(_HASHES[:2]))
     if stale:
         producer.invalidate([21])
 
-    result = _recv(connector)
+    result = _recv(connector, decoder_weights)
 
     assert "req" in result.finished_recving
     assert ("req" in result.failed_recving) is failed
     assert worker.nixl_wrapper.notifs == [b"prefill-req:1"]
     assert worker.xfer_stats.data["num_kv_block_validation_failures"] == (
-        [1] if stale else []
+        [1] if mismatch else []
     )
     # Metadata reads are not KV transfers.
     assert worker.xfer_stats.num_successful_transfers == 1

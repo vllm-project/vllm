@@ -22,8 +22,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorMetadata,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.kv_validation import (
+    DEFAULT_WEIGHT_VERSION_DIGEST,
     KVBlockMetaTracker,
     get_kv_block_validation_mode,
+    get_weight_version_digest,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     GET_META_MSG,
@@ -64,6 +66,8 @@ class NixlBaseConnectorScheduler:
     # kv_block_validation bookkeeping; None when validation is off.
     _kv_meta_tracker: KVBlockMetaTracker | None = None
     _kv_validation: bool = False
+    _kv_weight_version: bytes = DEFAULT_WEIGHT_VERSION_DIGEST
+    _kv_meta_reset_pending: bool = False
 
     def __init__(
         self,
@@ -206,6 +210,8 @@ class NixlBaseConnectorScheduler:
         )
         if self._kv_validation and vllm_config.kv_transfer_config.is_kv_producer:
             self._kv_meta_tracker = KVBlockMetaTracker(self.block_size)
+        self._kv_weight_version = DEFAULT_WEIGHT_VERSION_DIGEST
+        self._kv_meta_reset_pending = False
 
         if self.is_bidirectional_kv_xfer_enabled and self.kv_recompute_threshold > 0:
             logger.info(
@@ -221,6 +227,16 @@ class NixlBaseConnectorScheduler:
         if self._nixl_handshake_listener_t is not None:
             self._nixl_handshake_listener_t.join()
             self._nixl_handshake_listener_t = None
+
+    def reset_kv_block_metadata(self) -> bool | None:
+        """After a prefix cache reset, no block's metadata entry is trusted."""
+        if self._kv_meta_tracker is None:
+            return None
+        self._kv_meta_reset_pending = True
+        return True
+
+    def set_weight_version(self, weight_version: str) -> None:
+        self._kv_weight_version = get_weight_version_digest(weight_version)
 
     def on_new_request(self, request: "Request") -> None:
         """Track a request that may need heartbeats."""
@@ -553,6 +569,9 @@ class NixlBaseConnectorScheduler:
                 self._kv_meta_tracker.collect(scheduler_output)
             )
             meta.kv_meta_invalidate.extend(invalidate)
+            meta.kv_meta_invalidate_all = self._kv_meta_reset_pending
+            self._kv_meta_reset_pending = False
+        meta.kv_weight_version = self._kv_weight_version
 
         meta.reqs_to_send = self._reqs_need_send
         # Clock reference for reqs_to_send: deadlines above are in this

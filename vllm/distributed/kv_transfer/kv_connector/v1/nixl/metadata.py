@@ -11,6 +11,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorHandshakeMetadata,
     KVConnectorMetadata,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.kv_validation import (
+    DEFAULT_WEIGHT_VERSION_DIGEST,
+)
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
@@ -316,6 +319,10 @@ class NixlConnectorMetadata(KVConnectorMetadata):
         self.kv_meta_invalidate: list[int] = []
         self.kv_meta_publish_ids: list[int] = []
         self.kv_meta_publish_hashes: list[bytes] = []
+        # Invalidate every entry first: the prefix cache was reset.
+        self.kv_meta_invalidate_all: bool = False
+        # Digest of the engine's current weight version.
+        self.kv_weight_version: bytes = DEFAULT_WEIGHT_VERSION_DIGEST
 
     def _add_new_req(
         self,

@@ -2242,7 +2242,11 @@ class NixlBaseConnectorWorker:
 
     def apply_kv_meta_before_forward(self, metadata: NixlConnectorMetadata) -> None:
         """Invalidate the entries of blocks this step's forward pass rewrites."""
+        if self._kv_validator is not None:
+            self._kv_validator.weight_version = metadata.kv_weight_version
         if self._kv_meta_pool is not None:
+            if metadata.kv_meta_invalidate_all:
+                self._kv_meta_pool.invalidate_all()
             self._kv_meta_pool.invalidate(metadata.kv_meta_invalidate)
 
     def apply_kv_meta_after_forward(self, metadata: NixlConnectorMetadata) -> None:
@@ -2250,7 +2254,9 @@ class NixlBaseConnectorWorker:
         if self._kv_meta_pool is not None and metadata.kv_meta_publish_ids:
             self._kv_meta_pool.write(
                 metadata.kv_meta_publish_ids,
-                make_entries(metadata.kv_meta_publish_hashes),
+                make_entries(
+                    metadata.kv_meta_publish_hashes, metadata.kv_weight_version
+                ),
             )
             # wait_for_save can run twice for one metadata (deferred finalize).
             metadata.kv_meta_publish_ids = []

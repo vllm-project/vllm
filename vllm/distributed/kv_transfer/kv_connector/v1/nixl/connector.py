@@ -348,6 +348,15 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
         if self.connector_worker.use_host_buffer and self.connector_worker.copy_blocks:
             self.connector_worker.save_kv_to_host(self._connector_metadata)
 
+    def reset_cache(self) -> bool | None:
+        if self.connector_scheduler is None:
+            return None
+        return self.connector_scheduler.reset_kv_block_metadata()
+
+    def set_weight_version(self, weight_version: str) -> None:
+        if self.connector_scheduler is not None:
+            self.connector_scheduler.set_weight_version(weight_version)
+
     def has_pending_push_work(self) -> bool:
         if self.connector_scheduler is not None:
             return self.connector_scheduler.has_pending_push_work()
