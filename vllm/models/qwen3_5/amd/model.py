@@ -270,7 +270,6 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
         # At TP1 the split-K reduce of o_proj / out_proj moves into the next norm.
         self.reduce_split_k = (
             on_gfx950()
-            and rocm_aiter_ops.is_enabled()
             and rocm_aiter_ops.is_fused_reduce_add_rmsnorm_supported()
             and get_tensor_model_parallel_world_size() == 1
             and not self.use_attn_reduce_scatter_for_moe
