@@ -128,7 +128,7 @@ class CUDAHiSparseBackend(HiSparseBackend):
         ops.swap_blocks_batch(src, dst, sizes)
 
 
-class ROCmHiSparseBackend(CUDAHiSparseBackend):
+class ROCmHiSparseBackend(CUDAHiSparseBackend):  # unref: ignore[unused-class]
     """The CUDA backend through HIP, with one private host pool per rank.
 
     Local TP ranks do not share one host pool: on ROCm 10 (HIP 7.15) a wait
