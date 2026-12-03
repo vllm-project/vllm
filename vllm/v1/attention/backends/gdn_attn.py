@@ -578,12 +578,28 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 non_spec_token_indx = index[:num_non_spec_tokens]
                 spec_token_indx = index[num_non_spec_tokens:]
 
+                # Gather the device tensors by precomputed row indices rather
+                # than indexing them with a host bool mask. Mask-indexing a
+                # device tensor copies the mask H2D and runs nonzero, which
+                # syncs; the row indices come from the host masks with no
+                # device work, and index_select has a statically known size.
+                spec_rows = async_tensor_h2d(
+                    spec_sequence_masks_cpu.nonzero(as_tuple=True)[0],
+                    query_start_loc.device,
+                    torch.int64,
+                )
+                non_spec_rows = async_tensor_h2d(
+                    non_spec_sequence_masks_cpu.nonzero(as_tuple=True)[0],
+                    query_start_loc.device,
+                    torch.int64,
+                )
+
                 spec_state_indices_tensor = block_table_tensor[
-                    spec_sequence_masks_cpu, : self.num_spec + 1
-                ]
-                non_spec_state_indices_tensor = block_table_tensor[
-                    non_spec_sequence_masks_cpu, 0
-                ]
+                    :, : self.num_spec + 1
+                ].index_select(0, spec_rows)
+                non_spec_state_indices_tensor = block_table_tensor[:, 0].index_select(
+                    0, non_spec_rows
+                )
 
                 spec_query_start_loc = torch.zeros(
                     num_spec_decodes + 1,
@@ -591,7 +607,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                     device=query_start_loc.device,
                 )
                 torch.cumsum(
-                    query_lens[spec_sequence_masks_cpu],
+                    query_lens.index_select(0, spec_rows),
                     dim=0,
                     out=spec_query_start_loc[1:],
                 )
@@ -601,7 +617,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                     device=query_start_loc.device,
                 )
                 torch.cumsum(
-                    query_lens[non_spec_sequence_masks_cpu],
+                    query_lens.index_select(0, non_spec_rows),
                     dim=0,
                     out=non_spec_query_start_loc[1:],
                 )
@@ -619,7 +635,8 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             if num_prefills == 0 and num_decodes == 0:
                 num_accepted_tokens = num_accepted_tokens[:num_spec_decodes]
             else:
-                num_accepted_tokens = num_accepted_tokens[spec_sequence_masks_cpu]
+                # spec_rows was built on this same branch above.
+                num_accepted_tokens = num_accepted_tokens.index_select(0, spec_rows)
 
         chunk_indices: torch.Tensor | None = None
         chunk_offsets: torch.Tensor | None = None
