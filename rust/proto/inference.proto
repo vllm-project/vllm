@@ -237,6 +237,9 @@ message PromptInfo {
   repeated float logprobs = 3;  // If requested
   repeated uint32 ranks = 4;  // If logprobs were requested
   repeated CandidateTokenInfo candidate_tokens = 5;
+  // Prompt tokens served from the prefix cache, so a client that ends the
+  // stream before FinishInfo (e.g. on a stop-string match) can still report them.
+  optional uint32 num_cached_tokens = 6;
 }
 
 // Finish info, returned in the final response

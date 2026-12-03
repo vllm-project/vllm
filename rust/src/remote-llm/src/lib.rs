@@ -218,6 +218,10 @@ async fn generate_outputs_from_proto(
     if first.outputs.is_some() || prompt.token_ids.len() != prompt.num_prompt_tokens as usize {
         return Err(remote_error("invalid prompt frame"));
     }
+    // Reported on the first output, like the engine's prefill stats, so a
+    // consumer that stops reading early (e.g. on a stop-string match) still
+    // gets it. Workers without the prompt-frame count report it at the end.
+    let mut prompt_cached_tokens = prompt.num_cached_tokens;
     let mut prompt = Some(Box::new(GeneratePromptInfo {
         prompt_token_ids: prompt.token_ids.into(),
         prompt_logprobs: None,
@@ -255,8 +259,10 @@ async fn generate_outputs_from_proto(
             logprobs: None,
             finish_reason,
             prompt_cache_usage: PromptCacheUsage {
-                cached_token_count: terminal.and_then(|f| f.num_cached_tokens).unwrap_or_default()
-                    as usize,
+                cached_token_count: prompt_cached_tokens
+                    .take()
+                    .max(terminal.and_then(|f| f.num_cached_tokens))
+                    .unwrap_or_default() as usize,
                 ..Default::default()
             },
             kv_transfer_params: None,
@@ -398,6 +404,35 @@ mod tests {
         assert!(first.prompt_info.is_some());
         let last = output.try_next().await.unwrap().unwrap();
         assert!(last.prompt_info.is_none());
+    }
+
+    /// The prompt frame's count rides on the first output only, so it is
+    /// there before any terminal frame.
+    #[tokio::test]
+    async fn first_output_carries_prompt_frame_cached_tokens() {
+        let prompt = Ok(pb::GenerateResponse {
+            prompt_info: Some(pb::PromptInfo {
+                num_cached_tokens: Some(3),
+                ..Default::default()
+            }),
+            outputs: None,
+        });
+        let delta = |token| {
+            Ok(pb::GenerateResponse {
+                outputs: Some(pb::SequenceOutput {
+                    token_ids: vec![token],
+                    num_tokens: 1,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+        };
+        let frames = futures::stream::iter([prompt, delta(31), delta(32)]);
+        let mut output = generate_outputs_from_proto("test".into(), frames).boxed();
+        let first = output.try_next().await.unwrap().unwrap();
+        assert_eq!(first.prompt_cache_usage.cached_token_count, 3);
+        let second = output.try_next().await.unwrap().unwrap();
+        assert_eq!(second.prompt_cache_usage.cached_token_count, 0);
     }
 
     #[tokio::test]

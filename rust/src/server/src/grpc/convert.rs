@@ -361,6 +361,7 @@ pub(super) fn structured_output_to_proto(params: &StructuredOutputsParams) -> pb
 pub fn to_prompt_info(
     prompt_token_ids: &[u32],
     prompt_logprobs: Option<&DecodedPromptLogprobs>,
+    cached_token_count: usize,
     opts: &ResponseOpts,
 ) -> pb::PromptInfo {
     let token_ids = if opts.prompt_token_ids {
@@ -380,6 +381,7 @@ pub fn to_prompt_info(
         logprobs,
         ranks,
         candidate_tokens,
+        num_cached_tokens: Some(cached_token_count as u32),
     }
 }
 
