@@ -97,7 +97,7 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
         return None
 
     def _configure_decode_metadata_update(self) -> None:
-        if self.num_speculative_steps == 1:
+        if self.num_speculative_steps == 1 and self.advance_draft_positions:
             self.supports_decode_metadata_update = False
             return
         super()._configure_decode_metadata_update()
@@ -123,26 +123,27 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
         self.idx_mapping.fill_(-1)
         self.current_draft_step.zero_()
 
-        assert self.prefill_cudagraph_manager is not None
-        if self.prefill_cudagraph_manager.use_breakable_cg:
-            self.prefill_cudagraph_manager.init_breakable_cg_runner(self.model)
+        if self.advance_draft_positions:
+            assert self.prefill_cudagraph_manager is not None
+            if self.prefill_cudagraph_manager.use_breakable_cg:
+                self.prefill_cudagraph_manager.init_breakable_cg_runner(self.model)
 
-        input_buffers, attn_groups = self._prefill_capture_inputs()
-        self.on_prefill_begin(self.max_num_reqs)
-        self.prefill_cudagraph_manager.capture(
-            self._prefill,
-            self.model_state,
-            input_buffers,
-            self.block_tables,
-            attn_groups,
-            self.kv_cache_config,
-            progress_bar_desc="Capturing prefill CUDA graphs",
-            slot_mappings_buffer=self._prefill_capture_slot_mappings(),
-        )
-        self.on_prefill_end(self.max_num_reqs)
+            input_buffers, attn_groups = self._prefill_capture_inputs()
+            self.on_prefill_begin(self.max_num_reqs)
+            self.prefill_cudagraph_manager.capture(
+                self._prefill,
+                self.model_state,
+                input_buffers,
+                self.block_tables,
+                attn_groups,
+                self.kv_cache_config,
+                progress_bar_desc="Capturing prefill CUDA graphs",
+                slot_mappings_buffer=self._prefill_capture_slot_mappings(),
+            )
+            self.on_prefill_end(self.max_num_reqs)
 
-        if self.num_speculative_steps == 1:
-            return
+            if self.num_speculative_steps == 1:
+                return
 
         assert self.decode_cudagraph_manager is not None
         self.on_multi_step_decode_begin(self.max_num_reqs)
@@ -161,6 +162,7 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
             progress_bar_desc="Capturing decode CUDA graphs",
             specialize_spec_tokens=self.supports_decode_metadata_update
             and self.speculative_config.uses_dynamic_speculative_decoding(),
+            include_single_step=not self.advance_draft_positions,
         )
         self.on_multi_step_decode_end(self.max_num_reqs)
 
@@ -239,8 +241,9 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
 
         attn_metadata = None
         slot_mappings_by_layer = None
-        for step in range(1, num_speculative_steps):
-            if not skip_attn and (self.advance_draft_positions or step == 1):
+        first_step = 1 if self.advance_draft_positions else 0
+        for step in range(first_step, num_speculative_steps):
+            if not skip_attn and (self.advance_draft_positions or step == first_step):
                 slot_mappings = self.block_tables.compute_slot_mappings(
                     idx_mapping,
                     query_start_loc,
@@ -290,6 +293,7 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
 
         attn_metadata = None
         slot_mappings_by_layer = None
+        first_step = 1 if self.advance_draft_positions else 0
         if not skip_attn:
             slot_mappings = self.block_tables.compute_slot_mappings(
                 self.idx_mapping[:num_reqs],
@@ -305,7 +309,7 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
                 num_reqs=num_reqs,
                 num_query_per_req=1,
                 seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
-                step=1,
+                step=first_step,
             )
 
         self._fused_multi_step_decode(
@@ -332,9 +336,10 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
         positions = self.input_buffers.positions[:num_reqs]
         query_start_loc = self.input_buffers.query_start_loc[: num_reqs + 1]
 
-        for step in range(1, num_speculative_steps):
+        first_step = 1 if self.advance_draft_positions else 0
+        for step in range(first_step, num_speculative_steps):
             if attn_metadata is not None and (
-                self.advance_draft_positions or step == 1
+                self.advance_draft_positions or step == first_step
             ):
                 self.block_tables.compute_slot_mappings(
                     idx_mapping,
