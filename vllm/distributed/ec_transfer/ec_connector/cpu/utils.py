@@ -4,12 +4,8 @@
 
 import msgspec
 
-from vllm.logger import init_logger
-
 # (host, port) pair identifying a remote peer's ZMQ side-channel endpoint.
 PeerAddr = tuple[str, int]
-
-logger = init_logger(__name__)
 
 
 # Msgpack (de)serialization for the list-of-(addr, size, device_id)
@@ -26,6 +22,23 @@ def serialize_mem_descriptor(descs: _MemDescList) -> bytes:
 
 def deserialize_mem_descriptor(payload: bytes) -> _MemDescList:
     return _mem_desc_decoder.decode(payload)
+
+
+# (base_ptr, num_blocks, block_size_bytes, device_id) of a contiguous region of
+# equal blocks. `build_block_descs(*layout)` expands it to the per-block list,
+# so a peer can rebuild that list from 4 ints instead of receiving 14 bytes per
+# block (about 235 MB for a 64 GiB region).
+RegionLayout = tuple[int, int, int, int]
+
+_layout_decoder = msgspec.msgpack.Decoder(RegionLayout)
+
+
+def serialize_region_layout(layout: RegionLayout) -> bytes:
+    return _mem_desc_encoder.encode(layout)
+
+
+def deserialize_region_layout(payload: bytes) -> RegionLayout:
+    return _layout_decoder.decode(payload)
 
 
 def build_block_descs(
