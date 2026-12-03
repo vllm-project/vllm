@@ -597,6 +597,15 @@ def _post_update_kernel(
     draft_tokens_ptr,
     draft_tokens_out_ptr,
     num_draft_tokens,
+    uva_sampled_tokens_ptr,
+    uva_sampled_tokens_stride,
+    uva_num_sampled_ptr,
+    cu_num_logits_ptr,
+    num_bonus_tokens,
+    uva_num_drafted_ptr,
+    uva_num_verified_ptr,
+    num_draft_state_cols,
+    DRAFT_BLOCK_SIZE: tl.constexpr,
 ):
     req_id = tl.program_id(0)
     req_state_idx = tl.load(idx_mapping_ptr + req_id)
@@ -613,6 +622,8 @@ def _post_update_kernel(
 
     total_len = tl.load(total_len_ptr + req_state_idx)
     num_sampled = tl.load(num_sampled_ptr + req_id)
+    if uva_num_sampled_ptr is not None:
+        tl.store(uva_num_sampled_ptr + req_id, num_sampled.to(tl.int32))
     if num_sampled > 0:
         token_id = tl.load(
             sampled_tokens_ptr + req_id * sampled_tokens_stride + num_sampled - 1
@@ -626,6 +637,11 @@ def _post_update_kernel(
             all_token_ids_ptr + req_state_idx * all_token_ids_stride + total_len + i,
             token_id,
         )
+        if uva_sampled_tokens_ptr is not None:
+            tl.store(
+                uva_sampled_tokens_ptr + req_id * uva_sampled_tokens_stride + i,
+                token_id.to(tl.int32),
+            )
 
         if output_bin_counts_ptr is not None:
             token_ptr = (
@@ -635,6 +651,27 @@ def _post_update_kernel(
             )
             count = tl.load(token_ptr)
             tl.store(token_ptr, count + 1)
+
+    if uva_num_drafted_ptr is not None:
+        if num_draft_state_cols > 0:
+            draft_offs = tl.arange(0, DRAFT_BLOCK_SIZE)
+            draft_mask = draft_offs < num_draft_state_cols
+            draft_toks = tl.load(
+                draft_tokens_out_ptr
+                + req_state_idx * num_draft_state_cols
+                + draft_offs,
+                mask=draft_mask,
+                other=-1,
+            )
+            num_drafted = tl.sum((draft_toks != -1).to(tl.int32), axis=0)
+        else:
+            num_drafted = tl.zeros((), dtype=tl.int32)
+        logits_start = tl.load(cu_num_logits_ptr + req_id)
+        logits_end = tl.load(cu_num_logits_ptr + req_id + 1)
+        num_in_forward = (logits_end - logits_start).to(tl.int32) - num_bonus_tokens
+        num_verified = tl.minimum(num_in_forward, num_drafted)
+        tl.store(uva_num_drafted_ptr + req_id, num_drafted)
+        tl.store(uva_num_verified_ptr + req_id, num_verified)
 
     if query_start_loc_ptr is None:
         query_len = 0
@@ -675,6 +712,13 @@ def post_update(
     draft_tokens: torch.Tensor | None = None,
     # [max_num_reqs, num_speculative_steps], contiguous; required with draft_tokens
     draft_tokens_out: torch.Tensor | None = None,
+    # Optional UVA-mapped host outputs for fused writeback on main_stream.
+    uva_sampled_tokens: torch.Tensor | None = None,
+    uva_num_sampled: torch.Tensor | None = None,
+    cu_num_logits: torch.Tensor | None = None,
+    num_bonus_tokens: int = 1,
+    uva_num_drafted: torch.Tensor | None = None,
+    uva_num_verified: torch.Tensor | None = None,
 ) -> None:
     num_reqs = idx_mapping.shape[0]
     if draft_tokens is not None:
@@ -682,6 +726,25 @@ def post_update(
         assert draft_tokens_out is not None
         assert draft_tokens.shape[1] == draft_tokens_out.shape[1]
         assert draft_tokens.is_contiguous() and draft_tokens_out.is_contiguous()
+    if uva_sampled_tokens is not None:
+        assert uva_num_sampled is not None
+        assert uva_sampled_tokens.is_contiguous()
+        assert uva_sampled_tokens.shape[0] >= num_reqs
+        assert uva_sampled_tokens.shape[1] >= sampled_tokens.shape[1]
+        assert uva_num_sampled.shape[0] >= num_reqs
+    num_draft_state_cols = 0
+    draft_block_size = 16
+    if uva_num_drafted is not None:
+        assert uva_num_verified is not None
+        assert cu_num_logits is not None
+        assert draft_tokens is None
+        assert draft_tokens_out is not None and draft_tokens_out.is_contiguous()
+        assert uva_num_drafted.shape[0] >= num_reqs
+        assert uva_num_verified.shape[0] >= num_reqs
+        num_draft_state_cols = draft_tokens_out.shape[1]
+        draft_block_size = max(16, triton.next_power_of_2(max(1, num_draft_state_cols)))
+    if num_reqs == 0:
+        return
     _post_update_kernel[(num_reqs,)](
         idx_mapping,
         num_computed_tokens,
@@ -699,6 +762,15 @@ def post_update(
         draft_tokens,
         draft_tokens_out,
         draft_tokens.shape[1] if draft_tokens is not None else 0,
+        uva_sampled_tokens,
+        uva_sampled_tokens.stride(0) if uva_sampled_tokens is not None else 0,
+        uva_num_sampled,
+        cu_num_logits,
+        num_bonus_tokens,
+        uva_num_drafted,
+        uva_num_verified,
+        num_draft_state_cols,
+        DRAFT_BLOCK_SIZE=draft_block_size,
         num_warps=1,
     )
 
