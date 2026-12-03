@@ -737,6 +737,9 @@ def make_nixl_push_scheduler(
         if push_registration_timeout is not None
         else decoder_kv_blocks_ttl
     )
+    sched._push_block_hold = max(
+        sched._kv_lease_duration, sched._push_registration_timeout
+    )
 
     # Heartbeat fields touched by base request_finished /
     # update_connector_output.

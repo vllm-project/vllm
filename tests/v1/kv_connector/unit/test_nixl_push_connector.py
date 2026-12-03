@@ -203,6 +203,20 @@ class TestPushScheduler:
         assert request.request_id in sched._newly_finished_push_blocks
         assert request.request_id in sched._reqs_need_send  # lease armed
 
+    def test_p_side_holds_blocks_for_the_registration_window(self):
+        """A busy decode registers long after the prefill finishes, so the P
+        hold covers the registration window, not just the transfer lease."""
+        sched = make_nixl_push_scheduler(
+            decoder_kv_blocks_ttl=30.0, push_registration_timeout=600.0
+        )
+        _stub_sw_clipping(sched)
+
+        request = _make_request(request_id="req-p-hold", is_d_side=False)
+        sched.request_finished(request, ([7, 8, 9],))
+
+        remaining = sched._reqs_need_send[request.request_id] - time.perf_counter()
+        assert 590.0 < remaining <= 600.0
+
     def test_build_connector_meta_drains_both_sides(self):
         """meta.push_registrations and meta.push_finished_blocks are filled
         from the staging dicts and the staging dicts are cleared."""
