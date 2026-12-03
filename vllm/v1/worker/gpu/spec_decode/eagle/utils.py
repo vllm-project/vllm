@@ -16,6 +16,7 @@ from vllm.model_executor.model_loader import get_model
 from vllm.model_executor.model_loader.reload.direct import reloads_directly
 from vllm.model_executor.model_loader.utils import get_draft_load_config
 from vllm.model_executor.models.utils import PPMissingLayer
+from vllm.utils.mem_utils import device_memory_info
 
 
 def _should_share(eagle: nn.Module, flag: str, draft, target) -> bool:
@@ -38,7 +39,7 @@ def _should_share(eagle: nn.Module, flag: str, draft, target) -> bool:
     # torch.equal on GPU allocates a bool mask the size of the input.
     # Use the faster GPU path when there is plenty of headroom;
     # otherwise compare on CPU.
-    if w.is_cuda and torch.accelerator.get_memory_info(w.device)[0] < w.numel() * 2:
+    if w.is_cuda and device_memory_info(w.device)[0] < w.numel() * 2:
         return torch.equal(w.cpu(), target_w.cpu())
     return torch.equal(w, target_w)
 
