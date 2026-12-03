@@ -4,12 +4,8 @@
 
 import msgspec
 
-from vllm.logger import init_logger
-
 # (host, port) pair identifying a remote peer's ZMQ side-channel endpoint.
 PeerAddr = tuple[str, int]
-
-logger = init_logger(__name__)
 
 
 # Msgpack (de)serialization for the list-of-(addr, size, device_id)
