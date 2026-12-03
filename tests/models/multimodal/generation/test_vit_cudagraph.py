@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
 from dataclasses import dataclass, field
 from functools import partial
 
@@ -101,6 +102,34 @@ def minicpmv_25_chat_template(content: str) -> str:
 def minicpmv_chat_template(content: str) -> str:
     """ChatML template used by MiniCPM-V 2.6 / 4.0 / 4.5."""
     return f"<|im_start|>user\n{content}<|im_end|>\n<|im_start|>assistant\n"
+
+
+def lfm3_vl_chat_template(content: str) -> str:
+    """ChatML template used by LFM3-VL."""
+    return (
+        f"<|startoftext|><|im_start|>user\n{content}<|im_end|>\n"
+        "<|im_start|>assistant\n<think></think>"
+    )
+
+
+def _lfm3_vl_dummy_hf_overrides(hf_config):
+    """Shrink LFM3-VL for dummy tests while keeping conv and attention layers."""
+    # `dummy_hf_overrides` sets num_hidden_layers=1 and slices vision
+    # layer_types[:1] (`["conv"]`), so restore both conv and full_attention.
+    hf_config = dummy_hf_overrides(
+        hf_config,
+        model_arch="Lfm3VlForConditionalGeneration",
+        num_hidden_layers=3,
+    )
+    if hasattr(hf_config, "vision_config"):
+        hf_config.vision_config.update(
+            {
+                "num_layers": 2,
+                "num_hidden_layers": 2,
+                "layer_types": ["conv", "full_attention"],
+            }
+        )
+    return hf_config
 
 
 MODEL_CONFIGS: dict[str, VitCudagraphTestConfig] = {
@@ -422,6 +451,22 @@ MODEL_CONFIGS: dict[str, VitCudagraphTestConfig] = {
         },
         skip=True,  # TODO: Re-enable this once OOM issues are resolved on CI.
     ),
+    "deepseek_ocr2": VitCudagraphTestConfig(
+        model=os.environ.get("DEEPSEEK_OCR2_TEST_MODEL", "deepseek-ai/DeepSeek-OCR-2"),
+        modalities=["image"],
+        image_prompt="<image>\nFree OCR.",
+        marks=[pytest.mark.core_model],
+        max_model_len=2048,
+        compilation_config_overrides={
+            "encoder_cudagraph_token_budgets": [288],
+            "mode": 0,
+            "cudagraph_mode": 0,
+        },
+        vllm_runner_kwargs={
+            "load_format": "dummy",
+            "gpu_memory_utilization": 0.7,
+        },
+    ),
     "deepseek_vl2": VitCudagraphTestConfig(
         model="deepseek-ai/deepseek-vl2-tiny",
         modalities=["image"],
@@ -429,6 +474,19 @@ MODEL_CONFIGS: dict[str, VitCudagraphTestConfig] = {
         vllm_runner_kwargs={
             "hf_overrides": {"architectures": ["DeepseekVLV2ForCausalLM"]},
         },
+        marks=[pytest.mark.core_model],
+    ),
+    "dots_ocr": VitCudagraphTestConfig(
+        model="rednote-hilab/dots.ocr",
+        modalities=["image"],
+        image_prompt=(
+            "<|user|><|img|><|imgpad|><|endofimg|>"
+            "What is in this image?<|endofuser|><|assistant|>"
+        ),
+        compilation_config_overrides={
+            "encoder_cudagraph_token_budgets": [4096],
+        },
+        vllm_runner_kwargs={"trust_remote_code": True},
         marks=[pytest.mark.core_model],
     ),
     "gemma4": VitCudagraphTestConfig(
@@ -499,6 +557,27 @@ MODEL_CONFIGS: dict[str, VitCudagraphTestConfig] = {
             "encoder_cudagraph_max_frames_per_batch": 4,
         },
         vllm_runner_kwargs={"trust_remote_code": True},
+        marks=[pytest.mark.core_model],
+    ),
+    "lfm3_vl": VitCudagraphTestConfig(
+        model="LiquidAI/LFM3-VL-2B",
+        image_prompt=lfm3_vl_chat_template(
+            "<|vision_start|><|image|><|vision_end|>What is in this image?"
+        ),
+        video_prompt=lfm3_vl_chat_template(
+            "<|vision_start|><|video|><|vision_end|>"
+            "Describe this video in one sentence."
+        ),
+        needs_video_metadata=True,
+        compilation_config_overrides={
+            "encoder_cudagraph_token_budgets": [1152, 2048],
+        },
+        vllm_runner_kwargs={
+            "load_format": "dummy",
+            "hf_overrides": _lfm3_vl_dummy_hf_overrides,
+            "enable_chunked_prefill": True,
+            "gpu_memory_utilization": 0.80,
+        },
         marks=[pytest.mark.core_model],
     ),
 }
@@ -684,6 +763,92 @@ def _check_eonly_encoder_outputs(worker, batches):
     return {"max_abs_error": max_error, "stats": stats}
 
 
+def _check_deepseek_ocr2_encoder_outputs(worker, batches):
+    import torch
+
+    from vllm.v1.worker.mm_encoder_model_runner import MMEncoderModelRunner
+
+    runner = worker.model_runner
+    assert isinstance(runner, MMEncoderModelRunner)
+    manager = runner.model_state.encoder_runner.cudagraph_manager
+    assert manager is not None and manager.is_captured()
+    assert manager.path_token_budgets == {
+        "global": [256],
+        "local": [0, 144, 288],
+    }
+
+    hits = [manager.get_cumulative_stats()["graph_hits"]]
+    with torch.inference_mode():
+        for batch in batches:
+            kwargs = {
+                key: value.to(
+                    device=runner.device,
+                    dtype=runner.dtype
+                    if key in ("pixel_values", "images_crop")
+                    else value.dtype,
+                )
+                for key, value in batch.items()
+            }
+            actual = manager.execute(kwargs)
+            reference = runner.model.embed_multimodal(**kwargs)
+            assert len(actual) == len(reference) == 1
+            assert actual[0].shape == reference[0].shape
+            torch.testing.assert_close(actual[0], reference[0], rtol=0.016, atol=0.016)
+            hits.append(manager.get_cumulative_stats()["graph_hits"])
+
+    assert [b - a for a, b in zip(hits[:-1], hits[1:])] == [1, 2, 1, 2]
+
+
+@pytest.mark.core_model
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA graphs")
+def test_deepseek_ocr2_encoder_cudagraph_paths(vllm_runner, monkeypatch):
+    """Match eager embeddings for untiled, tiled, and local-fallback images."""
+    from PIL import Image
+    from transformers import AutoTokenizer
+
+    from vllm.transformers_utils.processors.deepseek_ocr import DeepseekOCRProcessor
+
+    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    model_name = os.environ.get(
+        "DEEPSEEK_OCR2_TEST_MODEL", "deepseek-ai/DeepSeek-OCR-2"
+    )
+    tokenizer = AutoTokenizer.from_pretrained(model_name, trust_remote_code=False)
+    processor = DeepseekOCRProcessor(
+        tokenizer=tokenizer, image_size=768, base_size=1024, strategy="v2"
+    )
+    sizes = [(600, 600), (1200, 600), (1200, 1200), (1200, 600)]
+    batches = []
+    for i, size in enumerate(sizes):
+        image = Image.new("RGB", size, color=(20 + i * 40, 80, 160))
+        processed = processor(prompt="<image>\nFree OCR.", images=[image])
+        batches.append(
+            {
+                key: processed[key]
+                for key in ("pixel_values", "images_crop", "images_spatial_crop")
+            }
+        )
+    batches[1]["images_crop"].zero_()
+
+    with vllm_runner(
+        model_name,
+        mm_encoder_only=True,
+        dtype="bfloat16",
+        max_model_len=4096,
+        max_num_seqs=1,
+        limit_mm_per_prompt={"image": 1},
+        compilation_config={
+            "cudagraph_mode": "NONE",
+            "cudagraph_mm_encoder": True,
+            "encoder_cudagraph_token_budgets": [288],
+            "encoder_cudagraph_max_vision_items_per_batch": 1,
+        },
+    ) as model:
+        model.llm.collective_rpc(
+            partial(_check_deepseek_ocr2_encoder_outputs, batches=batches)
+        )
+
+
 @pytest.mark.parametrize(
     "model_id",
     params_with_marks(
@@ -861,3 +1026,205 @@ def test_kimi_k3_vit_cudagraph_replay_and_threshold(
         )
     for token_budgets in results:
         assert token_budgets[-1] == 512
+
+
+def _check_dots_ocr_replay_and_threshold(worker, grids, hits, misses):
+    """Run one image batch through the real manager; compare with eager.
+
+    Args:
+        grids: grid_thw of each image in the batch.
+        hits: expected graph hits for the batch.
+        misses: expected eager fallbacks for the batch.
+
+    """
+    import torch
+
+    from vllm.utils.torch_utils import set_random_seed
+
+    runner = worker.model_runner
+    manager = (
+        runner.model_state.encoder_runner.cudagraph_manager
+        if hasattr(runner, "model_state")
+        else runner.encoder_cudagraph_manager
+    )
+    assert manager is not None and manager.is_captured()
+    model = runner.model
+    vision_config = runner.model_config.hf_config.vision_config
+    patch_dim = (
+        vision_config.num_channels
+        * vision_config.temporal_patch_size
+        * vision_config.patch_size**2
+    )
+    set_random_seed(0)
+    with torch.inference_mode():
+        num_patches = sum(t * h * w for t, h, w in grids)
+        kwargs = {
+            "pixel_values": torch.randn(
+                num_patches, patch_dim, device=runner.device, dtype=torch.bfloat16
+            ),
+            "image_grid_thw": grids,
+        }
+        before = manager.get_cumulative_stats()
+        actual = torch.cat(manager.execute(kwargs))
+        after = manager.get_cumulative_stats()
+        assert after["graph_hits"] - before["graph_hits"] == hits
+        assert after["graph_misses"] - before["graph_misses"] == misses
+        expected = model.encoder_eager_forward(kwargs)
+        assert actual.shape == expected.shape
+        assert torch.isfinite(actual).all() and expected.abs().max() > 0
+        # Two bf16 ulps at the output scale: replay runs padded GEMMs.
+        bound = 2 * expected.abs().max().item() * 2**-7
+        diff = (actual.float() - expected.float()).abs().max().item()
+        assert diff <= bound, f"max abs diff {diff} > {bound}"
+    return manager.token_budgets
+
+
+@pytest.mark.core_model
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA graphs")
+@pytest.mark.parametrize(
+    ("grids", "hits", "misses"),
+    [
+        pytest.param([[1, 16, 16]], 1, 0, id="fills_smallest_budget_64"),
+        pytest.param([[1, 28, 28]], 1, 0, id="padded_budget_196"),
+        pytest.param([[1, 64, 64]], 1, 0, id="fills_largest_budget_1024"),
+        pytest.param([[1, 66, 64]], 0, 1, id="above_largest_budget_1056"),
+        pytest.param([[1, 28, 28]] * 2, 2, 0, id="two_images_share_replay"),
+        pytest.param(
+            [[1, 28, 28], [1, 66, 64]], 0, 2, id="batch_over_budget_all_eager"
+        ),
+    ],
+)
+def test_dots_ocr_vit_cudagraph_replay_and_threshold(
+    grids, hits, misses, vllm_runner, monkeypatch
+):
+    """Replay matches eager, and `encoder_cudagraph_max_token_budget` sets the
+    largest captured budget: a batch within it replays once, a larger batch
+    runs eagerly."""
+    # collective_rpc below sends a `partial` function, which needs pickle
+    # fallback since msgpack can't serialize it.
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    config = MODEL_CONFIGS["dots_ocr"]
+    with vllm_runner(
+        config.model,
+        dtype=config.dtype,
+        max_model_len=config.max_model_len,
+        max_num_seqs=config.max_num_seqs,
+        limit_mm_per_prompt={"image": 1},
+        compilation_config={
+            "cudagraph_mm_encoder": True,
+            "encoder_cudagraph_max_token_budget": 1024,
+            "encoder_cudagraph_max_vision_items_per_batch": 2,
+        },
+        # 1 text + 1 vision layer with random weights, as for kimi_k3.
+        load_format="dummy",
+        hf_overrides=partial(dummy_hf_overrides, model_arch="DotsOCRForCausalLM"),
+        **config.vllm_runner_kwargs,
+    ) as vllm_model:
+        results = vllm_model.llm.collective_rpc(
+            partial(
+                _check_dots_ocr_replay_and_threshold,
+                grids=grids,
+                hits=hits,
+                misses=misses,
+            )
+        )
+    for token_budgets in results:
+        assert token_budgets[-1] == 1024
+
+
+@pytest.mark.core_model
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="Skip if not cuda or rocm"
+)
+def test_lfm3_vl_conv2d_gather_isolates_frames_and_tail_padding(dist_init):
+    """Verify `conv_indices` gather kernels match eager and ignore NaN tails."""
+    import torch
+
+    from vllm.model_executor.models.lfm3_vl import (
+        Lfm3VlVisionConv2d,
+        Lfm3VlVisionModel,
+        _native_conv2d_gather,
+        _triton_conv2d_gather,
+    )
+    from vllm.transformers_utils.configs.lfm3_vl import Lfm3VlVisionConfig
+    from vllm.triton_utils import HAS_TRITON
+    from vllm.utils.torch_utils import set_default_torch_dtype
+
+    with torch.inference_mode():
+        torch.manual_seed(0)
+        device = torch.device(current_platform.device_type, 0)
+        cfg = Lfm3VlVisionConfig(
+            hidden_size=64,
+            intermediate_size=128,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            layer_types=["conv", "full_attention"],
+        )
+        with set_default_torch_dtype(torch.bfloat16):
+            vision = Lfm3VlVisionModel(cfg).to(device).eval()
+        conv = vision.layers[0].conv
+        assert isinstance(conv, Lfm3VlVisionConv2d)
+        for param in conv.parameters():
+            param.normal_(std=0.05)
+
+        grid_thw = [[1, 16, 32], [2, 8, 8]]
+        frame_shapes = [(h, w) for t, h, w in grid_thw for _ in range(t)]
+        n_valid = sum(h * w for h, w in frame_shapes)
+        n_buf = n_valid + 128
+
+        x = torch.randn(n_valid, cfg.hidden_size, device=device, dtype=torch.bfloat16)
+        eager = conv(x, frame_shapes=frame_shapes)
+
+        conv_indices = vision._build_conv_indices(grid_thw, device=device)
+        padded_idx = torch.zeros(
+            n_buf, cfg.conv_kernel_size**2, device=device, dtype=torch.int64
+        )
+        padded_idx[:n_valid].copy_(conv_indices)
+
+        padded_x = torch.full(
+            (n_buf, cfg.hidden_size),
+            float("nan"),
+            device=device,
+            dtype=torch.bfloat16,
+        )
+        padded_x[:n_valid].copy_(x)
+
+        # Exercise both Triton and PyTorch fallback paths directly under NaN tails.
+        bcx, _ = conv.in_proj(x)
+        b_gate, c_gate, x_in = bcx.chunk(3, dim=-1)
+        padded_gated = torch.full(
+            (n_buf, b_gate.shape[1]),
+            float("nan"),
+            device=device,
+            dtype=torch.bfloat16,
+        )
+        padded_gated[:n_valid].copy_(b_gate * x_in)
+
+        native_conv = _native_conv2d_gather(
+            padded_gated, conv.spatial_conv.weight, padded_idx
+        )
+        native_out, _ = conv.out_proj(c_gate * native_conv[:n_valid])
+        assert torch.isfinite(native_out).all()
+        torch.testing.assert_close(native_out, eager, rtol=1e-3, atol=1e-3)
+
+        if HAS_TRITON:
+            triton_conv = _triton_conv2d_gather(
+                padded_gated, conv.spatial_conv.weight, padded_idx
+            )
+            triton_out, _ = conv.out_proj(c_gate * triton_conv[:n_valid])
+            assert torch.isfinite(triton_out).all()
+            torch.testing.assert_close(triton_out, eager, rtol=1e-3, atol=1e-3)
+
+        graph_out = conv(padded_x, conv_indices=padded_idx)[:n_valid]
+        assert torch.isfinite(graph_out).all()
+        torch.testing.assert_close(graph_out, eager, rtol=1e-3, atol=1e-3)
+
+        swapped_grid = [[1, 32, 16], [2, 8, 8]]
+        padded_idx[:n_valid].copy_(
+            vision._build_conv_indices(swapped_grid, device=device)
+        )
+        swapped_eager = conv(x, frame_shapes=[(32, 16), (8, 8), (8, 8)])
+        swapped_out = conv(padded_x, conv_indices=padded_idx)[:n_valid]
+        torch.testing.assert_close(swapped_out, swapped_eager, rtol=1e-3, atol=1e-3)
+        assert not torch.allclose(swapped_out, eager, rtol=1e-2, atol=1e-2)
