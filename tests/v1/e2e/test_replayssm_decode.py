@@ -522,6 +522,8 @@ def test_triton_replayssm_prefix_hit_inside_block_matches_baseline(
             max_model_len=4096,
             enable_prefix_caching=True,
             prefix_match_unit=unit,
+            # Wider than the checkpoint grid, so a hit on it falls inside a block.
+            block_size=512,
             gdn_prefill_backend="triton",
             **MODEL_KWARGS.get(model_name, {}),
         ) as runner:
@@ -590,8 +592,9 @@ def _stress_mamba_block_size(worker) -> int:
 def _generate_with_preemption(llm, block_size: int):
     """Preempt active requests, then complete decode across three cache blocks."""
     engine = llm.llm_engine
-    # Cross at least three block boundaries during decode, with a margin.
-    max_tokens = 4 * block_size + 64
+    # Cross at least three block boundaries during decode, with a margin, and
+    # outlast the short request.
+    max_tokens = max(4 * block_size, 256) + 64
     requests = {
         "short": ("The capital of France is", 256),
         "long": (
