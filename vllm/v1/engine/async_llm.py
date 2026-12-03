@@ -1573,7 +1573,7 @@ class AsyncLLM(EngineClient):
     ) -> list[Any]:
         """Finish the weight update and set its version if provided; return each
         worker's result."""
-        results = await self.collective_rpc("finish_weight_update")
+        results = await self.engine_core.finish_weight_update_async()
         if weight_version is not None:
             await self.update_weight_version(weight_version)
         return results

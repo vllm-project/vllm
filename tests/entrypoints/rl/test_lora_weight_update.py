@@ -224,9 +224,11 @@ def test_lora_update_matches_disk_adapter(tmp_path, make_sender, backend):
         _complete(url, "ref0")
         _assert_close(_complete(url, "policy"), reference)
 
-        # A failed update keeps serving the previous revision.
-        bad_name = "base_model.model.model.layers.0.self_attn.bad.lora_A.weight"
-        bad = {bad_name: torch.zeros(8, 16, dtype=torch.bfloat16)}
+        # A failed update, here a too-wide lora_A, keeps the previous revision.
+        bad = _random_adapter(2)
+        name = next(iter(bad))
+        bad[name] = torch.zeros(8, 2 * bad[name].shape[1], dtype=torch.bfloat16)
+        bad_send = make_sender(url, bad)
         with pytest.raises(requests.HTTPError):
-            make_sender(url, bad)(bad)
+            bad_send(bad)
         _assert_close(_complete(url, "policy"), reference)

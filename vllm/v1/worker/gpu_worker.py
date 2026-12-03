@@ -1953,8 +1953,10 @@ class Worker(WorkerBase):
             self._end_weight_update(refresh=True)
             if lora_sink is not None:
                 spec = lora_sink.lora_adapter
-                keys = ("lora_name", "lora_int_id", "lora_path", "is_3d_lora_weight")
-                return {key: spec.get(key, False) for key in keys}
+                keys = ("lora_name", "lora_int_id", "lora_path")
+                return {key: spec[key] for key in keys} | {
+                    "is_3d_lora_weight": spec.get("is_3d_lora_weight", False)
+                }
             self._incomplete_weight_updates.discard(self._weight_update_is_draft)
 
         # Weight transfer bypasses GPUModelRunner.reload_weights().

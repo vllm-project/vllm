@@ -39,14 +39,16 @@ def _lora_summary(spec: dict[str, Any]) -> dict[str, Any]:
     return {key: spec[key] for key in ("lora_name", "lora_int_id", "lora_path")}
 
 
-def _loaded_lora(results: list[Any]) -> dict[str, Any] | None:
+def _loaded_lora(results: list[Any] | None) -> dict[str, Any] | None:
     """The LoRA adapter every worker loaded, or None for a base update."""
+    if not results:
+        return None
     if any(result != results[0] for result in results):
         raise HTTPException(
             status_code=HTTPStatus.INTERNAL_SERVER_ERROR.value,
             detail="Workers finished different LoRA updates; serving none of them.",
         )
-    return results[0] if results else None
+    return results[0]
 
 
 router = APIRouter()
@@ -269,7 +271,7 @@ async def finish_weight_update(
     """Finish the weight update; with a baseline, also compare the weights."""
     client = engine_client(raw_request)
     with weight_operation_metrics().record("finish"):
-        results = await client.finish_weight_update(weight_version)
+        results = await client.finish_weight_update()
     content: dict[str, Any] = {"message": "Weight update finished"}
     # Served only once every worker loaded it; until then the old path stays.
     if (spec := _loaded_lora(results)) is not None:
@@ -277,6 +279,8 @@ async def finish_weight_update(
             spec
         )
         content["lora_adapter"] = _lora_summary(spec)
+    if weight_version is not None:
+        await client.update_weight_version(weight_version)
     if baseline is not None:
         content |= _compare(await _weight_checksums(client), baseline)
     return JSONResponse(content=content)
