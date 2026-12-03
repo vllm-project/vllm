@@ -131,6 +131,25 @@ def _build_vllm_dp_server_args(
     child_args.data_parallel_supervisor_port = None
     child_args.api_server_count = 1
     child_args.device_ids = _build_device_ids(args, local_rank)
+    # A child sees its GPU(s) as local index 0, so the per-device NUMA lists
+    # must be sliced to the child's entry or every child binds to the first
+    # node.
+    numa_nodes = getattr(args, "numa_bind_nodes", None)
+    if numa_nodes:
+        if local_rank >= len(numa_nodes):
+            raise ValueError(
+                f"--numa-bind-nodes has {len(numa_nodes)} entries, but DP rank "
+                f"{local_rank} needs entry {local_rank}"
+            )
+        child_args.numa_bind_nodes = [numa_nodes[local_rank]]
+    numa_cpus = getattr(args, "numa_bind_cpus", None)
+    if numa_cpus:
+        if local_rank >= len(numa_cpus):
+            raise ValueError(
+                f"--numa-bind-cpus has {len(numa_cpus)} entries, but DP rank "
+                f"{local_rank} needs entry {local_rank}"
+            )
+        child_args.numa_bind_cpus = [numa_cpus[local_rank]]
     return child_args
 
 
