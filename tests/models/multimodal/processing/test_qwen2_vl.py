@@ -937,6 +937,27 @@ def test_pruning_keeps_video_profiling_within_unpruned_admission(
     assert dummy_tokens <= unpruned_tokens["video"] / (1 - 0.5)
 
 
+def test_unresized_dummy_video_covers_raw_video() -> None:
+    ctx = build_model_context(
+        "Qwen/Qwen2-VL-2B-Instruct",
+        mm_processor_kwargs={
+            "images_kwargs": {"max_pixels": 802816},
+            "videos_kwargs": {"max_pixels": 100352, "do_resize": False},
+        },
+        model_config_kwargs={"max_model_len": 8192},
+        limit_mm_per_prompt={"image": 0, "video": 1},
+    )
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    max_tokens = processor.info.get_mm_max_tokens_per_item(
+        seq_len=8192, mm_counts={"video": 1}
+    )
+    dummy_tokens = _count_video_tokens(processor.get_dummy_mm_inputs({"video": 1}))
+    video_tokens = _count_video_tokens(_process_video(processor, 4, 896, 896))
+
+    assert max_tokens is not None
+    assert video_tokens <= dummy_tokens <= max_tokens["video"] <= 8192
+
+
 def test_size_hints_keep_scoped_budget() -> None:
     ctx = build_model_context(
         "Qwen/Qwen2-VL-2B-Instruct",

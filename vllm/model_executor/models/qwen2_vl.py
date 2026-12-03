@@ -1134,7 +1134,7 @@ class Qwen2VLProcessingInfo(BaseProcessingInfo):
 
     def _get_video_size_with_most_features(self) -> ImageSize:
         video_options = self.ctx.get_mm_config().limit_per_prompt.get("video")
-        if (
+        if not self._get_video_do_resize() or (
             video_options
             and (video_options.width or video_options.height)
             and dict(self._get_video_default_size())
@@ -1235,15 +1235,19 @@ class Qwen2VLProcessingInfo(BaseProcessingInfo):
         unit = vision_config.patch_size * vision_config.spatial_merge_size
         temporal_patch_size = vision_config.temporal_patch_size
         image_processor = self.get_image_processor()
+        do_resize = self._get_video_do_resize()
 
         def num_tokens(size: ImageSize, num_frames: int) -> int:
-            return self.get_num_video_tokens(
+            _, tokens = self._get_vision_info(
                 image_width=size.width,
                 image_height=size.height,
                 num_frames=num_frames,
+                do_resize=do_resize,
                 image_processor=image_processor,
                 mm_kwargs={},
+                modality="video",
             )
+            return tokens
 
         mm_config = self.ctx.get_mm_config()
         video_options = mm_config.limit_per_prompt.get("video")
@@ -1282,7 +1286,7 @@ class Qwen2VLProcessingInfo(BaseProcessingInfo):
             return image_size, num_frames
 
         max_size = self._get_video_size_with_most_features()
-        _, max_size_frames = frames_on_canvas(max_size)
+        _, max_size_frames = frames_on_canvas(max_size, do_resize=do_resize)
         video_tokens = seq_len // max(mm_counts.get("video", 0), 1)
         if self._keeps_full_size_pruned_video():
             return max_size, max_size_frames
@@ -1371,6 +1375,7 @@ class Qwen2VLProcessingInfo(BaseProcessingInfo):
             image_width=size.width,
             image_height=size.height,
             num_frames=num_frames,
+            do_resize=self._get_video_do_resize(),
             image_processor=self.get_image_processor(),
             mm_kwargs={},
             modality="video",
@@ -1391,15 +1396,19 @@ class Qwen2VLProcessingInfo(BaseProcessingInfo):
         mm_counts: Mapping[str, int],
     ) -> int:
         image_processor = self.get_image_processor()
+        do_resize = self._get_video_do_resize()
 
         def num_tokens(size: ImageSize, num_frames: int) -> int:
-            return self.get_num_video_tokens(
+            _, tokens = self._get_vision_info(
                 image_width=size.width,
                 image_height=size.height,
                 num_frames=num_frames,
+                do_resize=do_resize,
                 image_processor=image_processor,
                 mm_kwargs={},
+                modality="video",
             )
+            return tokens
 
         max_size, max_frames = self.get_video_size_and_frames_with_most_features(
             seq_len, mm_counts, use_hints=False
