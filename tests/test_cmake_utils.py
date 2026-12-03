@@ -101,6 +101,33 @@ def test_rubin_family_fallback(
     _check_loose_intersection(tmp_path, src_archs, tgt_archs, expected)
 
 
+@pytest.mark.parametrize(
+    ("compiler_version", "has_rubin_guard", "expected"),
+    [("13.4", True, "ON"), ("13.3", True, "OFF"), ("13.5", False, "OFF")],
+)
+def test_cutlass_sm107f_requires_toolkit_and_header_support(
+    tmp_path: Path, compiler_version: str, has_rubin_guard: bool, expected: str
+):
+    config = tmp_path / "include" / "cutlass" / "arch" / "config.h"
+    config.parent.mkdir(parents=True)
+    arch = "SM107" if has_rubin_guard else "SM100"
+    config.write_text(f"      #define CUTLASS_ARCH_MMA_{arch}F_ENABLED 1\n")
+    repo_root = Path(__file__).parents[1]
+    script = tmp_path / "test_cutlass_sm107f.cmake"
+    script.write_text(
+        f"""
+cmake_minimum_required(VERSION 3.26)
+include("{repo_root / "cmake" / "utils.cmake"}")
+set(CMAKE_CUDA_COMPILER_VERSION "{compiler_version}")
+cutlass_supports_sm107f(actual "{tmp_path / "include"}")
+if(NOT "${{actual}}" STREQUAL "{expected}")
+  message(FATAL_ERROR "Expected '{expected}', got '${{actual}}'")
+endif()
+"""
+    )
+    subprocess.run([_get_cmake_bin(), "-P", script], check=True)
+
+
 def test_extract_archs_prefers_sass_target_over_corrupted_virtual_arch(
     tmp_path: Path,
 ):

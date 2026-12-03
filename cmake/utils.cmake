@@ -549,6 +549,21 @@ function(cuda_archs_loose_intersection OUT_CUDA_ARCHS SRC_CUDA_ARCHS TGT_CUDA_AR
 endfunction()
 
 
+function(cutlass_supports_sm107f OUT_SUPPORTED INCLUDE_DIR)
+  # Local CUTLASS checkouts may predate the native Rubin guards.
+  set(_config "${INCLUDE_DIR}/cutlass/arch/config.h")
+  set(_supported OFF)
+  if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.4 AND EXISTS "${_config}")
+    file(STRINGS "${_config}" _guard
+      REGEX "^[ \t]*#[ \t]*define[ \t]+CUTLASS_ARCH_MMA_SM107F_ENABLED[ \t]")
+    if(_guard)
+      set(_supported ON)
+    endif()
+  endif()
+  set(${OUT_SUPPORTED} ${_supported} PARENT_SCOPE)
+endfunction()
+
+
 function(cuda_archs_sm90plus OUT_CUDA_ARCHS TGT_CUDA_ARCHS)
   if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 13.0)
     cuda_archs_loose_intersection(_archs "9.0a;10.0f;10.7f;11.0f;12.0f" "${TGT_CUDA_ARCHS}")

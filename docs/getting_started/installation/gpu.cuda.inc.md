@@ -229,6 +229,10 @@ cd vllm
 VLLM_CUTLASS_SRC_DIR=/path/to/cutlass uv pip install -e . --torch-backend=auto
 ```
 
+The bundled FlashMLA build uses the same CUTLASS headers as vLLM's CUDA
+extensions. A local FlashMLA checkout specified with `FLASH_MLA_SRC_DIR` uses
+its own CUTLASS submodule.
+
 ##### Troubleshooting
 
 To avoid your system being overloaded, you can limit the number of compilation jobs
