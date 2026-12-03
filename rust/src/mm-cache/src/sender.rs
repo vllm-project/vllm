@@ -12,6 +12,8 @@ use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+use base64::Engine as _;
+use base64::prelude::BASE64_URL_SAFE_NO_PAD;
 use parking_lot::Mutex;
 use tracing::{debug, warn};
 
@@ -37,9 +39,12 @@ pub struct MmCacheConfig {
 }
 
 impl MmCacheConfig {
-    /// Unique per-process name, e.g. "vllm-mm-shm-{uuid}".
+    /// Unique per-process name in Python's format: `vllm_mm_` and the
+    /// unpadded base64url UUID. Its 30 characters fit macOS, which limits shm
+    /// names to 31 bytes including the leading slash.
     pub fn unique_shm_name() -> String {
-        format!("vllm-mm-shm-{}", uuid::Uuid::new_v4())
+        let uuid = uuid::Uuid::new_v4();
+        format!("vllm_mm_{}", BASE64_URL_SAFE_NO_PAD.encode(uuid.as_bytes()))
     }
 }
 
@@ -247,6 +252,14 @@ fn address_as_item(address: usize, monotonic_id: u32, signature: [u8; 32]) -> Mm
 mod tests {
     use super::*;
     use vllm_engine_core_client::protocol::tensor::WireTensor;
+
+    #[test]
+    fn unique_shm_name_fits_macos() {
+        let name = MmCacheConfig::unique_shm_name();
+        assert_eq!(name.len(), 30, "{name}");
+        assert!(name.starts_with("vllm_mm_"), "{name}");
+        assert_ne!(name, MmCacheConfig::unique_shm_name());
+    }
 
     fn create_cache<Entry: MmCacheEntry>(
         data_buffer_size: usize,
