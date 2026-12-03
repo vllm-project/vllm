@@ -313,7 +313,10 @@ class SpeechToTextBaseServing(GenerateBaseServing):
             prompt = self.model_cls.get_generation_prompt(stt_params)
 
             parsed_prompt: DictPrompt
-            if request.response_format == "verbose_json":
+            if (
+                request.response_format == "verbose_json"
+                and self.model_cls.supports_segment_timestamp
+            ):
                 parsed_prompt = parse_enc_dec_prompt(prompt)
                 parsed_prompt = self._preprocess_verbose_prompt(parsed_prompt)
             else:
@@ -464,12 +467,22 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                 "`text`, `json`, `verbose_json` or `diarized_json`"
             )
 
-        if (
-            request.response_format == "verbose_json"
-            and not self.model_cls.supports_segment_timestamp
+        extract_language: Callable[[str], str | None] | None = getattr(
+            self.model_cls, "extract_output_language", None
+        )
+        if request.response_format == "verbose_json" and not (
+            self.model_cls.supports_segment_timestamp or callable(extract_language)
         ):
             return self.create_error_response(
                 f"Currently do not support verbose_json for {request.model}"
+            )
+
+        if (
+            getattr(request, "timestamp_granularities", None)
+            and not self.model_cls.supports_segment_timestamp
+        ):
+            return self.create_error_response(
+                f"Currently do not support timestamp_granularities for {request.model}"
             )
 
         if (
@@ -538,7 +551,10 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                 self.default_sampling_params,
             )
 
-        if request.response_format == "verbose_json":
+        if (
+            request.response_format == "verbose_json"
+            and self.model_cls.supports_segment_timestamp
+        ):
             sampling_params.logprobs = 1
 
         engine_request_ids = [
@@ -613,6 +629,7 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                 [] for _ in list_result_generator
             ]
             chunk_text_parts: list[list[str]] = [[] for _ in list_result_generator]
+            chunk_languages: list[str | None] = [None] * len(list_result_generator)
             segments_types: dict[str, type[SpeechToTextSegment]] = {
                 "transcribe": TranscriptionSegment,
                 "translate": TranslationSegment,
@@ -627,7 +644,10 @@ class SpeechToTextBaseServing(GenerateBaseServing):
             result_generator = merge_async_iterators(*list_result_generator)
             async for idx, op in result_generator:
                 start_time = chunk_start_offsets[idx]
-                if request.response_format == "verbose_json":
+                if (
+                    request.response_format == "verbose_json"
+                    and self.model_cls.supports_segment_timestamp
+                ):
                     assert op.outputs[0].logprobs
                     segments: list[SpeechToTextSegment] = self._get_verbose_segments(
                         tokens=tuple(op.outputs[0].token_ids),
@@ -643,6 +663,8 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                     chunk_text_parts[idx].append(op.outputs[0].text)
                 else:
                     raw_text = op.outputs[0].text
+                    if callable(extract_language):
+                        chunk_languages[idx] = extract_language(raw_text)
                     chunk_text_parts[idx].append(
                         self.model_cls.post_process_output(raw_text, self.model_config)
                     )
@@ -651,6 +673,14 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                 for segment_parts in chunk_segment_parts
                 for segment in segment_parts
             ]
+            detected_language = request.language or next(
+                (lang for lang in chunk_languages if lang is not None),
+                None,
+            )
+            if request.language is None and detected_language is not None:
+                separator = asr_inter_chunk_separator(
+                    detected_language, self.model_cls.no_space_languages
+                )
             text_parts = [text for text_part in chunk_text_parts for text in text_part]
             text = separator.join(text_parts)
             if self.task_type == "transcribe":
@@ -698,9 +728,13 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                         V,
                         TranscriptionResponseVerbose(
                             text=text,
-                            language=request.language,
+                            language=detected_language or "",
                             duration=duration_s,
-                            segments=total_segments,
+                            segments=(
+                                total_segments
+                                if self.model_cls.supports_segment_timestamp
+                                else None
+                            ),
                         ),
                     )
             else:
@@ -712,9 +746,13 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                         V,
                         TranslationResponseVerbose(
                             text=text,
-                            language=request.language,
+                            language=detected_language or "",
                             duration=duration_s,
-                            segments=total_segments,
+                            segments=(
+                                total_segments
+                                if self.model_cls.supports_segment_timestamp
+                                else None
+                            ),
                         ),
                     )
             return final_response

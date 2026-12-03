@@ -29,6 +29,7 @@ from vllm.entrypoints.speech_to_text.base.serving import (
 from vllm.entrypoints.speech_to_text.transcription.protocol import (
     TranscriptionRequest,
     TranscriptionResponse,
+    TranscriptionResponseVerbose,
 )
 from vllm.entrypoints.speech_to_text.transcription.serving import (
     OpenAIServingTranscription,
@@ -128,6 +129,23 @@ def test_joined_chunks_english_has_space_between():
 def test_joined_chunks_chinese_has_no_space_between():
     sep = asr_inter_chunk_separator("zh", SupportsTranscription.no_space_languages)
     assert sep.join(["你好", "世界"]) == "你好世界"
+
+
+@pytest.mark.parametrize(
+    ("raw_text", "expected_lang"),
+    [
+        ("language Spanish<asr_text>Hola mundo", "es"),
+        (" language English<asr_text>Hello world", "en"),
+        ("language Cantonese<asr_text>你好", "yue"),
+        ("language Filipino<asr_text>Kamusta", "fil"),
+        ("language None<asr_text>", None),
+        ("plain text without tag", None),
+    ],
+)
+def test_qwen3_asr_extract_output_language(raw_text, expected_lang):
+    assert Qwen3ASRForConditionalGeneration.extract_output_language(raw_text) == (
+        expected_lang
+    )
 
 
 # --- Integration: serving (no model) -----------------------------------------
@@ -395,3 +413,108 @@ async def test_create_transcription_non_streaming_joins_chunks_by_language():
         assert not isinstance(out_zh, ErrorResponse)
         assert isinstance(out_zh, TranscriptionResponse)
         assert out_zh.text == "你好世界"
+
+
+async def _run_qwen3_asr_transcription(
+    chunk_texts: list[str],
+    request: TranscriptionRequest,
+    *,
+    duration_s: float = 5.0,
+):
+    async def make_gen(text: str) -> AsyncGenerator[RequestOutput, None]:
+        yield _request_output(text)
+
+    engine_client = MagicMock()
+    engine_client.model_config = MagicMock()
+    engine_client.model_config.get_diff_sampling_param.return_value = {
+        "max_tokens": 256,
+        "temperature": 0.0,
+    }
+    engine_client.model_config.max_model_len = 8192
+    engine_client.errored = False
+    engine_client.generate.side_effect = [make_gen(text) for text in chunk_texts]
+
+    models = MagicMock(spec=OpenAIServingModels)
+    models.lora_requests = {}
+    models.is_base_model.return_value = True
+
+    offsets = [idx * 30.0 for idx in range(len(chunk_texts))]
+    preprocess_mock = AsyncMock(
+        return_value=([MagicMock() for _ in chunk_texts], duration_s, offsets)
+    )
+
+    with (
+        patch(
+            "vllm.model_executor.model_loader.get_model_cls",
+            return_value=Qwen3ASRForConditionalGeneration,
+        ),
+        patch.object(
+            Qwen3ASRForConditionalGeneration,
+            "get_speech_to_text_config",
+            return_value=SpeechToTextConfig(sample_rate=16000.0, max_audio_clip_s=30.0),
+        ),
+        patch.object(
+            SpeechToTextBaseServing, "_preprocess_speech_to_text", preprocess_mock
+        ),
+    ):
+        serving = OpenAIServingTranscription(engine_client, models, request_logger=None)
+        return await serving.create_transcription(
+            b"\x00\x00", request, raw_request=None
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("chunk_texts", "language", "duration_s", "expected_lang", "expected_text"),
+    [
+        (["language Spanish<asr_text>Hola mundo"], None, 5.0, "es", "Hola mundo"),
+        (["language None<asr_text>"], None, 5.0, "", ""),
+        (["Bonjour le monde"], "fr", 5.0, "fr", "Bonjour le monde"),
+        (
+            ["language Chinese<asr_text>你好", "language Chinese<asr_text>世界"],
+            None,
+            35.0,
+            "zh",
+            "你好世界",
+        ),
+    ],
+)
+async def test_qwen3_asr_verbose_json(
+    chunk_texts, language, duration_s, expected_lang, expected_text
+):
+    request = TranscriptionRequest.model_construct(
+        file=MagicMock(),
+        model="qwen3-asr",
+        language=language,
+        stream=False,
+        response_format="verbose_json",
+    )
+    out = await _run_qwen3_asr_transcription(
+        chunk_texts,
+        request,
+        duration_s=duration_s,
+    )
+    assert not isinstance(out, ErrorResponse)
+    assert isinstance(out, TranscriptionResponseVerbose)
+    assert out.language == expected_lang
+    assert out.text == expected_text
+    assert out.duration == duration_s
+    assert out.segments is None
+
+
+@pytest.mark.asyncio
+async def test_qwen3_asr_rejects_timestamp_granularities():
+    request = TranscriptionRequest.model_construct(
+        file=MagicMock(),
+        model="qwen3-asr",
+        language=None,
+        stream=False,
+        response_format="verbose_json",
+        timestamp_granularities=["segment"],
+    )
+    out = await _run_qwen3_asr_transcription(
+        ["language English<asr_text>Hello"],
+        request,
+    )
+    assert isinstance(out, ErrorResponse)
+    assert "timestamp_granularities" in out.error.message

@@ -110,6 +110,7 @@ For `verbose_json` response format:
     }
     ```
 Currently “verbose_json” response format doesn’t support no_speech_prob.
+Models that detect language in their output without segment timestamps (such as `Qwen/Qwen3-ASR-*`) return `language` and `duration` with `segments: null`, and reject `timestamp_granularities`.
 
 For models with hotword support, `hotwords` takes a comma-separated list of terms
 (names, jargon) to bias recognition toward. Currently, this is supported by
