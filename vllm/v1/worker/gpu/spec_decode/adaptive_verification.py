@@ -26,6 +26,9 @@ from vllm.v1.worker.gpu.attn_utils import (
 
 logger = init_logger(__name__)
 _PROFILE_REPLAYS = 5
+# Profile each size at the configured context and at this fraction of it, so
+# the fit can separate the KV-read cost from the rest of the forward.
+_PROFILE_SHORT_CONTEXT_FRACTION = 8
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -162,6 +165,41 @@ def assign_draft_token_budget(
     )
 
 
+def fit_verify_cost_model(
+    samples: Iterable[StepTimingSample],
+) -> tuple[list[tuple[int, float]], float]:
+    """Fit `forward_ms ~ dense_ms[num_target_tokens] + kv_ms * num_kv_tokens`.
+
+    Attention reads every request's KV, so a step's cost depends on the batch's
+    total KV as well as its token count. Fitting both keeps the per-token slope
+    from absorbing the KV that more profiled requests bring along, which a
+    larger draft budget does not.
+
+    Returns:
+        The `(num_target_tokens, dense_ms)` curve and `kv_ms` per KV token.
+
+    """
+    by_size: defaultdict[int, defaultdict[int, list[float]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
+    for s in samples:
+        by_size[s.num_target_tokens][s.num_kv_tokens].append(s.forward_ms)
+    slopes = []
+    for by_kv in by_size.values():
+        if len(by_kv) < 2:
+            continue
+        lo, hi = min(by_kv), max(by_kv)
+        slopes.append(
+            (float(np.median(by_kv[hi])) - float(np.median(by_kv[lo]))) / (hi - lo)
+        )
+    kv_ms = max(float(np.median(slopes)), 0.0) if slopes else 0.0
+    dense_curve = []
+    for size, by_kv in sorted(by_size.items()):
+        dense_ms = [ms - kv_ms * kv for kv, mss in by_kv.items() for ms in mss]
+        dense_curve.append((size, float(np.median(dense_ms))))
+    return dense_curve, kv_ms
+
+
 def build_cost_tables_from_curves(
     draft_curve: list[tuple[int, float]],
     verify_curve: list[tuple[int, float]],
@@ -248,6 +286,8 @@ class AdaptiveVerificationManager:
         self._max_total_logits = max_total_logits
         self.query_start_loc = query_start_loc
         self.cost_tables: tuple[np.ndarray, np.ndarray] | None = None
+        # Verify cost per KV token read, on top of the verify cost table.
+        self.kv_cost_ms_per_token = 0.0
         # Largest cudagraph-captured token count; above it nothing pads.
         self._cudagraph_limit = 0
         self._batch_budget: tuple[np.ndarray, np.ndarray, int] | None = None
@@ -329,12 +369,21 @@ class AdaptiveVerificationManager:
                 size = min(size * 2, max_num_tokens)
                 tail_sizes.add(size)
             tail_sizes -= set(capture_sizes)
+        # The fewest requests that carry num_tokens, as when a decode batch
+        # verifies every draft: more requests would fold their KV reads into
+        # the per-token cost. Two context lengths separate the two costs.
+        long_context = envs.VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN
+        contexts = (long_context // _PROFILE_SHORT_CONTEXT_FRACTION, long_context)
+        query_len = 1 + self.num_speculative_steps
         for num_tokens in capture_sizes + sorted(tail_sizes):
-            for _ in range(_PROFILE_REPLAYS):
-                yield {
-                    "num_tokens": num_tokens,
-                    "context_len": envs.VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN,
-                }
+            num_reqs = min(-(-num_tokens // query_len), self.req_states.max_num_reqs)
+            for context_len in contexts:
+                for _ in range(_PROFILE_REPLAYS):
+                    yield {
+                        "num_tokens": num_tokens,
+                        "num_reqs": num_reqs,
+                        "context_len": context_len,
+                    }
 
     def set_initial_cost_curves(self, samples: list[StepTimingSample]) -> None:
         def median_curve(
@@ -352,18 +401,19 @@ class AdaptiveVerificationManager:
         draft_curve = median_curve(
             (s.num_reqs, s.drafter_ms) for s in samples if s.full_cudagraph
         )
-        verify_curve = median_curve(
-            (s.num_target_tokens, s.forward_ms) for s in samples
-        )
-        self.set_cost_curves(draft_curve, verify_curve)
+        verify_curve, kv_cost_ms_per_token = fit_verify_cost_model(samples)
+        self.set_cost_curves(draft_curve, verify_curve, kv_cost_ms_per_token)
 
     def set_cost_curves(
         self,
         draft_curve: list[tuple[int, float]],
         verify_curve: list[tuple[int, float]],
+        kv_cost_ms_per_token: float = 0.0,
     ) -> None:
-        draft_curve, verify_curve = get_tp_group().broadcast_object(
-            (draft_curve, verify_curve), src=0
+        draft_curve, verify_curve, kv_cost_ms_per_token = (
+            get_tp_group().broadcast_object(
+                (draft_curve, verify_curve, kv_cost_ms_per_token), src=0
+            )
         )
         if not draft_curve or not verify_curve:
             raise RuntimeError(
@@ -378,7 +428,12 @@ class AdaptiveVerificationManager:
             self.req_states.max_num_batched_tokens,
             self._cudagraph_limit,
         )
-        logger.debug("DSpark cost tables: %s", self.cost_tables)
+        self.kv_cost_ms_per_token = kv_cost_ms_per_token
+        logger.debug(
+            "DSpark cost tables: %s, verify cost per KV token: %.3g ms",
+            self.cost_tables,
+            kv_cost_ms_per_token,
+        )
 
     def record_confidences(
         self, confidence_probs: torch.Tensor, input_batch: "InputBatch"
@@ -432,15 +487,18 @@ class AdaptiveVerificationManager:
         )
         scores = scores[:max_draft_budget]
         draft_cost_ms, verify_cost_ms = self.cost_tables
-        num_sampling_requests = np.count_nonzero(
+        num_kv_tokens = (
             self.req_states.num_computed_tokens_np[slots] + num_non_draft_tokens
-            >= self.req_states.prefill_len.np[slots]
+        )
+        num_sampling_requests = np.count_nonzero(
+            num_kv_tokens >= self.req_states.prefill_len.np[slots]
         )
         num_tokens_to_estimated_accepted_tokens = np.concatenate(
             ([num_sampling_requests], num_sampling_requests + np.cumsum(scores))
         )
         costs = (
             draft_cost_ms[num_reqs]
+            + self.kv_cost_ms_per_token * float(num_kv_tokens.sum())
             + verify_cost_ms[
                 num_non_draft_tokens_total : num_non_draft_tokens_total
                 + max_draft_budget
