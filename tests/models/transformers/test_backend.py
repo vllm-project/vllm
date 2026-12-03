@@ -1572,7 +1572,7 @@ def test_split_into_vllm_fused_qkv(lora, dist_init, default_vllm_config):
 
 def test_joining_into_a_quantized_module_is_rejected():
     """Converting into a quantized module by joining its sources (Molmo2's `wte`
-    embeddings) is rejected, unless it quantizes online after loading."""
+    embeddings) is rejected, unless it quantizes online, after or as it loads."""
     model = nn.Module()
     model.embed_tokens = nn.Embedding(3, 2)
     concat = WeightConverter(
@@ -1587,6 +1587,9 @@ def test_joining_into_a_quantized_module_is_rejected():
     model.embed_tokens.quant_method = SimpleNamespace(uses_meta_device=False)
     with pytest.raises(ValueError, match="quantized tensors is not supported"):
         list(convert(wte))
+    model.embed_tokens.quantizes_on_load = True  # direct reload's checkpoint method
+    assert [name for name, _ in convert(wte)] == ["model.embed_tokens.weight"]
+    model.embed_tokens.quantizes_on_load = False
     model.embed_tokens.quant_method.uses_meta_device = True
     assert [name for name, _ in convert(wte)] == ["model.embed_tokens.weight"]
 

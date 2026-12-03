@@ -303,6 +303,9 @@ def record_checkpoint_layout(model: torch.nn.Module) -> None:
             f"direct reload does not support {reason}, and layerwise reload "
             "cannot run the loaders that quantize other layers" + _LAYERWISE_HINT
         )
+    if unreloadable := model.__dict__.get("_unreloadable"):
+        logger.warning("%s", unreloadable)  # it serves, but cannot update
+        return
     if reason:
         _log_layerwise(reason)
         return

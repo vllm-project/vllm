@@ -69,7 +69,8 @@ arrives, and an update that delivers only one of them fails at finish.
   online, and its first weight update fails; a load around a quantizing loader
   fails at startup, since the model would serve unquantized values. Start
   either with `VLLM_RELOAD_MODE=layerwise`. `VLLM_RELOAD_MODE=direct` decides
-  per layer and raises for an online layer without a supported scheme.
+  per layer (the listed classes keep the online methods) and refuses online
+  layers.
 - Layers using Humming kernels.
 - Pre-processed weights (weight cache), with a log even under
   `VLLM_RELOAD_MODE=direct`.
