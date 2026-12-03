@@ -191,10 +191,6 @@ def test_sleep_mode_refuses_unsupported_kv_connector(
         )
 
 
-_NIXL = {"kv_connector": "NixlConnector", "kv_role": "kv_both"}
-_OFFLOAD = {"kv_connector": "OffloadingConnector", "kv_role": "kv_both"}
-
-
 @pytest.mark.parametrize(
     "kv_connector,extra_config,prepare_on_startup,supported",
     [
@@ -202,15 +198,18 @@ _OFFLOAD = {"kv_connector": "OffloadingConnector", "kv_role": "kv_both"}
         # UCX state from an agent created before capture breaks the restore.
         ("NixlConnector", None, False, False),
         ("MooncakeConnector", None, True, False),
-        ("MultiConnector", {"connectors": [_NIXL]}, True, True),
-        ("MultiConnector", {"connectors": [_NIXL, _OFFLOAD]}, True, False),
+        (
+            "MultiConnector",
+            {"connectors": [{"kv_connector": "NixlConnector", "kv_role": "kv_both"}]},
+            True,
+            False,
+        ),
     ],
 )
 def test_kv_connectors_opt_in_to_process_checkpoints(
     kv_connector, extra_config, prepare_on_startup, supported
 ):
-    """The engine prepares only with connectors whose checkpoint restores; a
-    MultiConnector needs every child to."""
+    """The engine prepares only with connectors whose checkpoint restores."""
     config = _build_config(
         kv_connector=kv_connector,
         kv_connector_extra_config=extra_config,

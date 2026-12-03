@@ -372,6 +372,7 @@ def test_multi_example_connector_consistency():
                 {
                     "kv_connector": "TestExampleConnector",
                     "kv_role": "kv_both",
+                    "engine_id": "storage1-engine",
                     "kv_connector_extra_config": {
                         "shared_storage_path": str(storage_1_path),
                         "name": "storage1",
@@ -591,6 +592,31 @@ def get_connector_events() -> dict[str, list[str]]:
             print(f"[ERROR] Could not read connector events for {name}: {e}")
 
     return connector_events
+
+
+@pytest.mark.cpu_test
+def test_multi_connector_child_engine_ids():
+    connectors = [
+        {
+            "kv_connector": "ExampleConnector",
+            "kv_role": "kv_both",
+            "engine_id": "child-engine",
+        },
+        {"kv_connector": "ExampleConnector", "kv_role": "kv_both"},
+    ]
+    config = create_vllm_config(
+        kv_connector="MultiConnector",
+        kv_connector_extra_config={"connectors": connectors},
+    )
+    child_configs = MultiConnector._get_connector_classes_and_configs(config)
+
+    assert config.kv_transfer_config is not None
+    expected_ids = ("child-engine", config.kv_transfer_config.engine_id)
+    for (_, child), expected_id in zip(child_configs, expected_ids, strict=True):
+        assert child.kv_transfer_config is not None
+        assert child.kv_transfer_config.engine_id == expected_id
+    assert connectors[0]["engine_id"] == "child-engine"
+    assert "engine_id" not in connectors[1]
 
 
 def test_engine_id_conflict():
@@ -1205,39 +1231,6 @@ def test_multi_connector_children_use_configured_lookahead_hashes(
                 leaf._vllm_config.num_hash_lookahead_tokens == expected
                 for leaf in child.sub_connectors
             )
-
-
-@pytest.mark.cpu_test
-def test_checkpoint_restore_refreshes_each_connector_engine_id(mc):
-    """Each connector restores under the engine's new id, in its own copy of
-    the KV transfer config."""
-    seen = []
-    for ktc, connector in zip(mc._ktc_kv_transfer_config, mc._connectors):
-        connector.checkpoint_restore.side_effect = lambda ktc=ktc: seen.append(
-            ktc.engine_id
-        )
-    mc._vllm_config.kv_transfer_config.engine_id = "restored"
-    mc.checkpoint_restore()
-
-    assert seen == ["restored"] * 2
-
-
-def test_connectors_cannot_set_engine_id():
-    """Connectors share the engine's id."""
-    vllm_config = create_vllm_config(
-        kv_connector="MultiConnector",
-        kv_connector_extra_config={
-            "connectors": [
-                {
-                    "kv_connector": "NixlConnector",
-                    "kv_role": "kv_both",
-                    "engine_id": "a",
-                }
-            ]
-        },
-    )
-    with pytest.raises(ValueError, match="cannot set engine_id"):
-        MultiConnector._get_connector_classes_and_configs(vllm_config)
 
 
 def test_multi_connector_worker_metadata(mc):
