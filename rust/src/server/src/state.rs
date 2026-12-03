@@ -5,6 +5,7 @@ use std::any::Any;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
+use anyhow::ensure;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::runtime::Runtime;
@@ -14,7 +15,7 @@ use vllm_chat::ChatLlm;
 use vllm_engine_core_client::EngineCoreClient;
 use vllm_engine_core_client::protocol::multimodal::MmModality;
 use vllm_engine_core_client::runtime::BackgroundShutdownRuntime;
-use vllm_llm::{EngineCoreLlm, Llm};
+use vllm_llm::{EngineCoreLlm, Llm, LoraSelection};
 
 use crate::config::{AccessLogConfig, ApiServerOptions, CorsConfig, LoraModulePath};
 use crate::lora::{
@@ -57,6 +58,8 @@ pub struct AppState {
     server_load: AtomicU64,
     /// Dynamic LoRA adapter registry.
     lora_manager: LoraManager,
+    /// Public model ID prefix for adapters resolved by the generation backend.
+    remote_lora_model_prefix: Option<String>,
     /// Backend model path reported as `root` for base-model cards.
     model_path: Option<String>,
     /// Lazily initialized runtime for heavyweight request paths.
@@ -96,6 +99,7 @@ impl AppState {
             api_key_hashes: Vec::new(),
             server_load: AtomicU64::new(0),
             lora_manager: LoraManager::new(),
+            remote_lora_model_prefix: None,
             model_path: None,
             request_runtime: OnceLock::new(),
             profiler: None,
@@ -108,6 +112,30 @@ impl AppState {
     pub fn with_api_server_options(mut self, options: ApiServerOptions) -> Self {
         self.api_server_options = options;
         self
+    }
+
+    pub(crate) fn with_remote_lora_model_prefix(
+        mut self,
+        prefix: Option<String>,
+    ) -> anyhow::Result<Self> {
+        if let Some(prefix) = prefix.as_deref() {
+            ensure!(
+                !prefix.trim().is_empty(),
+                "--remote-lora-model-prefix must not be empty"
+            );
+            ensure!(
+                self.llm().supports_lora_by_name(),
+                "--remote-lora-model-prefix requires a backend that resolves LoRA by name"
+            );
+            if let Some(name) = self.served_model_names.iter().find(|name| name.starts_with(prefix))
+            {
+                anyhow::bail!(
+                    "base model name `{name}` starts with the remote LoRA prefix `{prefix}`"
+                );
+            }
+        }
+        self.remote_lora_model_prefix = prefix;
+        Ok(self)
     }
 
     /// Serve `/v1/decisions` with these reads.
@@ -253,9 +281,23 @@ impl AppState {
         model_name: Option<&str>,
         media_modalities: impl IntoIterator<Item = MmModality>,
     ) -> LoraModelResolution {
-        self.lora_manager
-            .resolve_model(self.base_model_names(), model_name, media_modalities)
-            .await
+        let model_names = self.base_model_names();
+        if let Some(name) = model_name
+            && let Some(prefix) = self.remote_lora_model_prefix.as_deref()
+            && let Some(adapter) = name.strip_prefix(prefix)
+        {
+            if adapter.is_empty() {
+                return LoraModelResolution {
+                    model_names: model_names.with_accept_any(false),
+                    lora_request: None,
+                };
+            }
+            return LoraModelResolution {
+                model_names: model_names.with_remote_adapter(name.to_owned()),
+                lora_request: Some(LoraSelection::ByName(adapter.to_owned())),
+            };
+        }
+        self.lora_manager.resolve_model(model_names, model_name, media_modalities).await
     }
 
     /// Load one dynamic LoRA adapter and register it as a public model name.

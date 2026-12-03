@@ -147,6 +147,10 @@ impl Llm for GrpcLlm {
         &self.info
     }
 
+    fn supports_lora_by_name(&self) -> bool {
+        true
+    }
+
     fn subscribe_health(&self) -> watch::Receiver<bool> {
         self.health.subscribe()
     }
@@ -188,10 +192,15 @@ impl Llm for GrpcLlm {
             // The worker checks the rank against its engines.
             grpc_request.metadata_mut().insert(DATA_PARALLEL_RANK_METADATA_KEY, rank.into());
         }
+        // The Inference worker resolves `lora_name` before starting the stream.
+        let not_found_param = (!grpc_request.get_ref().lora_name.is_empty()).then_some("model");
         let mut client = InferenceClient::new(self.channel.clone())
             .max_decoding_message_size(MAX_RESPONSE_MESSAGE_BYTES);
-        let response = client.generate_stream(grpc_request).await.map_err(status_to_llm_error)?;
-        let frames = response.into_inner().map_err(status_to_llm_error);
+        let response = client
+            .generate_stream(grpc_request)
+            .await
+            .map_err(|status| status_to_llm_error(status, not_found_param))?;
+        let frames = response.into_inner().map_err(|status| status_to_llm_error(status, None));
         Ok(vec![
             generate_outputs_from_proto(external_request_id, frames).boxed(),
         ])
@@ -212,11 +221,6 @@ fn reject_unsupported_fields(request: &GenerateRequest) -> Result<()> {
     if request.mm_features.is_some() {
         return Err(Error::Unsupported {
             field: "multimodal inputs",
-        });
-    }
-    if request.lora_request.is_some() {
-        return Err(Error::Unsupported {
-            field: "lora_request",
         });
     }
     if request.kv_hints.is_some() {
@@ -392,12 +396,16 @@ fn tokenizer_from_model_info(
     }
 }
 
-fn status_to_llm_error(status: Status) -> Error {
+fn status_to_llm_error(status: Status, not_found_param: Option<&'static str>) -> Error {
     let message = status.to_report_string();
     match status.code() {
         Code::InvalidArgument | Code::OutOfRange | Code::FailedPrecondition => {
             Error::RemoteInvalidRequest { message }
         }
+        Code::NotFound => Error::RemoteNotFound {
+            message: status.message().to_owned(),
+            param: not_found_param,
+        },
         Code::Unavailable | Code::ResourceExhausted => Error::Unavailable { message },
         _ => remote_error(message),
     }
@@ -650,7 +658,7 @@ mod tests {
     #[tokio::test]
     async fn terminal_frame_requires_successful_rpc_status() {
         let frames = futures::stream::iter(terminal_frames(1).into_iter().chain([Err(
-            status_to_llm_error(Status::unavailable("worker stopped")),
+            status_to_llm_error(Status::unavailable("worker stopped"), None),
         )]));
         let mut decoded = generate_outputs_from_proto("test".into(), frames).boxed();
         let error = decoded
