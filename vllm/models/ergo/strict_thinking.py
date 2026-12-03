@@ -101,7 +101,8 @@ def mask_strict_thinking(
     logits[:, end_id] = logits[:, end_id].masked_fill(empty, float("-inf"))
 
 
-class ErgoStrictThinkingLogitsProcessor(LogitsProcessor):
+# Loaded by its import path from ErgoForCausalLMConfig.
+class ErgoStrictThinkingLogitsProcessor(LogitsProcessor):  # unref: ignore[unused-class]
     """Reasoning is open when the prompt ends with `<ctrl1>` and closes at the
     first `<ctrl2>`."""
 
