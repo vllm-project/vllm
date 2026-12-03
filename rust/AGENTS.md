@@ -65,7 +65,7 @@ Upper stages may call the owner's check early to short-circuit before expensive 
 - A parser recognizes its protocol and emits ordered events, keeping only the state parsing needs. Response aggregation, assigning tool-call IDs, output policy, and the request lifecycle belong to the callers in `vllm-chat` and `vllm-server`; a parser reports a tool-call ID only when the model generated it.
 - Non-streaming output consumes the final state of the streaming parser, so both modes have one source for content and IDs.
 - A model whose behavior differs gets its own parser type: a thin wrapper that delegates generic parsing and overrides one extension point. Register one type under several names only when the behavior is identical. Model names stay out of generic code paths and error messages.
-- Derive the initial state from the real rendered prompt, such as a reasoning block the chat template already opened. Where the parser receives decoded tokens, match special markers by token identity rather than by spelling alone (search for `Marker::special`), and preserve whitespace and chunk boundaries.
+- Derive the initial state from the real rendered prompt, such as a reasoning block the chat template already opened. Where the parser receives decoded tokens, match structural markers by token identity rather than by spelling alone (search for `Marker::token`), and preserve whitespace and chunk boundaries.
 - Set the supported input shapes by what official chat templates and real generation produce. Handcrafted malformed inputs are fine for robustness tests but are not regressions without a real trigger.
 - When writing parsers with `winnow`:
     - Prefer a declarative parser shape over imperative step-by-step parsing, as long as it's more readable and maintainable.
