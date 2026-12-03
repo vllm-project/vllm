@@ -9,7 +9,6 @@ import torch
 
 from vllm.config import VllmConfig
 from vllm.config.cache import CacheDType
-from vllm.logger import init_logger
 from vllm.model_executor.layers.attention.mla_attention import (
     get_mla_dims,
 )
@@ -36,7 +35,6 @@ from vllm.v1.kv_cache_interface import AttentionSpec, is_quantized_kv_cache
 
 if TYPE_CHECKING:
     from vllm.model_executor.models.deepseek_v2 import Indexer
-logger = init_logger(__name__)
 
 
 class XPUMLASparseBackend(AttentionBackend):
@@ -219,6 +217,12 @@ class XPUMLASparseImpl(MLAAttentionImpl[XPUMLASparseMetadata], SharedTopkIndices
         self.kv_lora_rank: int = mla_args["kv_lora_rank"]
         self.softmax_scale = scale
         self.init_topk_indices_buffer(indexer, topk_indices_buffer)
+
+    def record_logical_topk_ready(self) -> None:
+        # Called unconditionally by MLAAttention.forward for sparse layers. This
+        # impl shares the top-k buffer via SharedTopkIndicesBuffer but does not
+        # participate in sparse-MLA index groups (same as ROCm).
+        pass
 
     def _forward_bf16_kv(
         self,
