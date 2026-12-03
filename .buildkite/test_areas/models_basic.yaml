@@ -278,6 +278,21 @@ steps:
       - pytest -v -s tests/models/inkling/rocm
       - pytest -v -s tests/models/inkling/test_mm_towers.py tests/models/inkling/test_moe_weight_layout.py tests/models/inkling/test_qkvr_prep.py
 
+- label: ":nvidia: (B200) Inkling 2 Sharded Sampling"
+  key: inkling2-sharded-sampling
+  timeout_in_minutes: 20
+  device: b200-k8s
+  num_devices: 2
+  working_dir: "/vllm-workspace/"
+  source_file_dependencies:
+  - vllm/models/inkling2/
+  - vllm/v1/worker/gpu/
+  - tests/models/inkling2/test_inkling2_sharded_sampling.py
+  - tests/models/inkling2/test_model.py
+  - tests/v1/e2e/general/test_sharded_sampling.py
+  commands:
+  - pytest -v -s tests/models/inkling2/test_inkling2_sharded_sampling.py
+
 - label: ":nvidia: (DGX Spark) Inkling 2 SM12"
   key: inkling2-sm12-tests
   automatic_shard: true
