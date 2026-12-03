@@ -45,6 +45,7 @@ ExpertPlacementStrategy = Literal["linear", "round_robin"]
 DistributedExecutorBackend = Literal["ray", "mp", "uni", "external_launcher"]
 DataParallelBackend = Literal["ray", "mp"]
 EPLBPolicyOption = Literal["default"]
+EPLBReplicaLocality = Literal["none", "rank", "node"]
 DCPCommBackend = Literal["ag_rs", "a2a"]
 DBOSchedule = Literal["dispatch-combine-overlap", "all-reduce-overlap"]
 EPLBCommunicatorBackend = Literal[
@@ -251,6 +252,15 @@ class EPLBConfig:
     """Rearrange experts from the recorded load every `step_interval` steps.
     False keeps the initial placement for the whole run (a static placement):
     no load is recorded and no expert moves."""
+
+    replica_locality: EPLBReplicaLocality = "none"
+    """How the router picks among the redundant replicas of an expert:
+    - "none": hash each token over all replicas (default)
+    - "rank": prefer replicas on the token's own GPU when there is one
+    - "node": prefer replicas on the token's own node when there is one, so
+      dispatch uses NVLink instead of the inter-node network
+    Only affects all2all backends that dispatch tokens to experts; it is
+    ignored with "allgather_reducescatter", "naive" and elastic EP."""
 
     enable_migration_batching: bool = False
     """Schedule expert migrations in batches where each rank communicates with
