@@ -2885,6 +2885,7 @@ fn kv_event_source_filters_and_exposes_zmq_publisher() {
         hwm: 100_000,
         max_queue_size: 100_000,
         topic: "kv".to_string(),
+        enable_kv_event_metadata: false,
     });
 
     assert!(kv_event_source(&ready).is_none());
@@ -2903,6 +2904,11 @@ fn kv_event_source_filters_and_exposes_zmq_publisher() {
     assert_eq!(source.buffer_steps, 10_000);
     assert_eq!(source.hwm, 100_000);
     assert_eq!(source.max_queue_size, 100_000);
+    assert!(!source.enable_kv_event_metadata);
+
+    ready.kv_events_config.as_mut().unwrap().enable_kv_event_metadata = true;
+    let source = kv_event_source(&ready).expect("configured ZMQ event source");
+    assert!(source.enable_kv_event_metadata);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

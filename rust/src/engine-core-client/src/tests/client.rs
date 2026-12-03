@@ -4401,6 +4401,10 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
     legacy_ready.as_object_mut().unwrap().remove("is_kv_consumer");
     legacy_ready.as_object_mut().unwrap().remove("max_mm_embeds_per_request");
     legacy_ready.as_object_mut().unwrap().remove("device_type");
+    legacy_ready["kv_events_config"]
+        .as_object_mut()
+        .unwrap()
+        .remove("enable_kv_event_metadata");
     let legacy_ready: EngineCoreReadyResponse =
         rmp_serde::from_slice(&rmp_serde::to_vec_named(&legacy_ready).unwrap()).unwrap();
     assert!(legacy_ready.effective_attention_block_size.is_none());
@@ -4410,6 +4414,7 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
     assert!(legacy_ready.max_mm_embeds_per_request.is_none());
     assert!(legacy_ready.device_type.is_none());
     assert_eq!(legacy_ready.kv_cache_device(), "GPU");
+    assert!(!legacy_ready.kv_events_config.unwrap().enable_kv_event_metadata);
     assert!(ready_response.supports_lora);
     assert_eq!(ready_response.max_loras, 8);
     assert_eq!(
@@ -4459,6 +4464,7 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
     );
     let kv_events_config = ready_response.kv_events_config.expect("KV events config should decode");
     assert!(kv_events_config.enable_kv_cache_events);
+    assert!(kv_events_config.enable_kv_event_metadata);
     assert_eq!(kv_events_config.publisher, "zmq");
     assert_eq!(kv_events_config.endpoint, "tcp://127.0.0.1:5557");
     assert_eq!(

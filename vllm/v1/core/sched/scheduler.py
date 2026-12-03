@@ -8,6 +8,8 @@ from dataclasses import replace
 from math import lcm
 from typing import Any
 
+from msgspec.structs import replace as replace_event
+
 from vllm.compilation.cuda_graph import CUDAGraphStat
 from vllm.config import KVEventsConfig, VllmConfig
 from vllm.distributed.aux_output_connector.connector import (
@@ -22,7 +24,11 @@ from vllm.distributed.ec_transfer.ec_connector.factory import ECConnectorFactory
 from vllm.distributed.ec_transfer.ec_connector.metrics import ECConnectorStats
 from vllm.distributed.ec_transfer.ec_connector.utils import PlaceholderMetadataResolver
 from vllm.distributed.ec_transfer.ec_events import ECCacheEvent, ECEventBatch
-from vllm.distributed.kv_events import EventPublisherFactory, KVEventBatch
+from vllm.distributed.kv_events import (
+    EventPublisherFactory,
+    KVEventBatch,
+    KVEventSource,
+)
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.utils import MROPE_POSITION_DELTA_KEY
 from vllm.distributed.kv_transfer.kv_connector.v1 import (
@@ -166,6 +172,12 @@ class Scheduler(SchedulerInterface):
             self.kv_events_config is not None
             and self.kv_events_config.enable_kv_cache_events
         )
+        self.enable_kv_event_metadata = (
+            self.enable_kv_cache_events
+            and self.kv_events_config is not None
+            and self.kv_events_config.enable_kv_event_metadata
+        )
+        self._kv_event_source = KVEventSource(source_id="cache_manager")
         # Pooling and diffusion models do not append a sampled token after
         # prefill, so they should not reserve one context slot while scheduling.
         self.num_sampled_tokens_per_step = (
@@ -2808,10 +2820,18 @@ class Scheduler(SchedulerInterface):
 
         # collect KV cache events from KV cache manager
         events = self.kv_cache_manager.take_events()
+        if events and self.enable_kv_event_metadata:
+            events = [
+                replace_event(event, source=self._kv_event_source) for event in events
+            ]
 
         # collect KV cache events from connector
         if self.connector is not None:
-            connector_events = self.connector.take_events()
+            connector_events = (
+                self.connector.take_events_with_metadata()
+                if self.enable_kv_event_metadata
+                else self.connector.take_events()
+            )
             if connector_events:
                 if events is None:
                     events = list(connector_events)
@@ -2821,6 +2841,8 @@ class Scheduler(SchedulerInterface):
         # publish collected KV cache events
         if events:
             batch = KVEventBatch(ts=time.time(), events=events)
+            if not self.enable_kv_event_metadata:
+                batch.omit_metadata()
             self.kv_event_publisher.publish(batch)
 
         # Updates dropped at turn end follow the turn's final output.
@@ -3665,9 +3687,14 @@ class Scheduler(SchedulerInterface):
         return self.ec_connector
 
     def get_kv_event_publisher_config(self) -> KVEventsConfig | None:
-        config = self.kv_event_publisher.get_publisher_config()
-        assert config is None or isinstance(config, KVEventsConfig)
-        return config
+        publisher_config = self.kv_event_publisher.get_publisher_config()
+        assert publisher_config is None or isinstance(publisher_config, KVEventsConfig)
+        if publisher_config is None or self.kv_events_config is None:
+            return publisher_config
+        return replace(
+            publisher_config,
+            enable_kv_event_metadata=self.kv_events_config.enable_kv_event_metadata,
+        )
 
     def _connector_finished(
         self, request: Request

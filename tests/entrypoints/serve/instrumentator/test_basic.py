@@ -98,6 +98,34 @@ async def test_check_health(server: RemoteOpenAIServer):
     assert response.status_code == HTTPStatus.OK
 
 
+@pytest.mark.parametrize("metadata", [None, False, True])
+def test_kv_event_sources_only_advertises_enabled_metadata(metadata):
+    config = {"enable_kv_cache_events": True, "endpoint": "tcp://*:0"}
+    if metadata is not None:
+        config["enable_kv_event_metadata"] = metadata
+    args = [
+        "--enforce-eager",
+        "--dtype",
+        "half",
+        "--max-model-len",
+        "128",
+        "--kv-events-config",
+        json.dumps(config),
+    ]
+    model = "vllm-project/tiny-random-LlamaForCausalLM"
+    with RemoteOpenAIServer(model, args) as server:
+        response = requests.get(server.url_for("kv_event_sources"))
+        response.raise_for_status()
+        source = response.json()["0"]
+
+    assert source["enable_kv_cache_events"] is True
+    assert source["replay_endpoint"] is None
+    if metadata:
+        assert source["enable_kv_event_metadata"] is True
+    else:
+        assert "enable_kv_event_metadata" not in source
+
+
 @pytest.mark.parametrize(
     "server_args",
     [
