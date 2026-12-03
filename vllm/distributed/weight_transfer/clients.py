@@ -121,11 +121,12 @@ class HTTPVLLMWeightSyncClient:
         chunk: dict[str, torch.Tensor] = {}
         size = 0
         for name, tensor in tensors.items():
-            if chunk and size + tensor.nbytes > budget:
+            entry = tensor.nbytes + len(name) + 128  # with its safetensors header
+            if chunk and size + entry > budget:
                 self.update_weights(encode_lora_tensors(chunk))
                 chunk, size = {}, 0
             chunk[name] = tensor
-            size += tensor.nbytes + len(name) + 128  # safetensors header entry
+            size += entry
         if chunk:
             self.update_weights(encode_lora_tensors(chunk))
 
