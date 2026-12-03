@@ -1106,7 +1106,12 @@ class Scheduler(SchedulerInterface):
                     # Requests holding KV blocks are always drained first, and are
                     # the only ones admitted under PAUSED_NEW (e.g. async KV loads).
                     request_queue = self.kv_holding_waiting
-                    if not request_queue and self._pause_state == PauseState.UNPAUSED:
+                    # A request preempted in this step is not readmitted in it.
+                    if (
+                        not request_queue
+                        and not preempted_reqs
+                        and self._pause_state == PauseState.UNPAUSED
+                    ):
                         request_queue = self._next_waiting_queue(take_async_kv)
                 elif (
                     take_async_kv
@@ -1540,15 +1545,12 @@ class Scheduler(SchedulerInterface):
                     # manager
                     if request.has_encoder_inputs:
                         self.encoder_cache_manager.free(request)
-                    # With nothing running, no block is freed unless a waiting
-                    # request holding blocks is preempted to make room.
-                    if (
-                        not self.running
-                        and request_queue is self.kv_holding_waiting
-                        and (victim := self._waiting_preemption_victim(request))
+                    if request_queue is self.kv_holding_waiting and (
+                        victim := self._waiting_preemption_victim(request)
                     ):
                         self.kv_holding_waiting.remove_request(victim)
                         self._preempt_request(victim, scheduled_timestamp)
+                        preempted_reqs.append(victim)
                         continue
                     break
 
@@ -1900,6 +1902,8 @@ class Scheduler(SchedulerInterface):
         self._pending_encoder_input_ids.pop(request.request_id, None)
         self._inflight_prefills.discard(request)
         self._unreserve_parked(request)
+        self._set_kv_fetch_stage(request, None)
+        self.deferred_waiting.discard(request)
         request.status = RequestStatus.PREEMPTED
         request.num_computed_tokens = 0
         if request.spec_token_ids:
@@ -2922,8 +2926,16 @@ class Scheduler(SchedulerInterface):
         )
 
     def _waiting_preemption_victim(self, request: Request) -> Request | None:
-        """The last ready request in kv_holding_waiting, other than `request`,
-        that holds KV blocks; an in-flight KV load is not preemptible."""
+        """When no block will be freed otherwise (nothing is running or being
+        freed), the last ready request in kv_holding_waiting other than
+        `request` that holds KV blocks. Finished KV loads are promoted on the
+        way; one still in flight is not preemptible."""
+        if (
+            self.running
+            or self.deferred_frees
+            or (self.connector is not None and self.connector.has_pending_block_frees())
+        ):
+            return None
         for victim in reversed(list(self.kv_holding_waiting)):
             if (
                 victim is not request

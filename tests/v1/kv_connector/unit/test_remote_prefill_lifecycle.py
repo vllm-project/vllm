@@ -1240,65 +1240,49 @@ def test_deferred_lookup_does_not_block_parked_load():
         assert scheduler_output.num_scheduled_tokens[req_a.request_id] > 0
 
 
-def test_loaded_requests_are_preempted_when_nothing_runs():
-    """Loaded requests waiting with their blocks are preempted when the head
-    cannot be allocated and nothing is running to free blocks.
+def test_loaded_request_is_preempted_when_nothing_runs():
+    """A loaded request waiting with its blocks is preempted when the head of
+    kv_holding_waiting cannot be allocated and nothing else will free blocks.
 
-    The sliding-window reservation of a parked load is undercounted, so a
-    second load is admitted into blocks the first one needs. Once both loads
-    land, neither can be allocated; preempting the second one, whose loaded
-    blocks stay prefix-cached, lets every request finish.
+    Both loads fit their reservations, but blocks held outside them (a
+    connector pin, an estimate miss) leave the head short once they land.
     """
-    BLOCK_SIZE = 16
-    vllm_config = create_vllm_config(
-        block_size=BLOCK_SIZE, max_num_batched_tokens=BLOCK_SIZE * 16
-    )
-    scheduler = create_scheduler(
-        vllm_config,
-        num_blocks=160,
-        kv_cache_config=make_kv_cache_config(
-            BLOCK_SIZE, swa_enabled=True, sw_size=BLOCK_SIZE * 2, num_blocks=160
-        ),
-    )
-    reqs = [
+    vllm_config = create_vllm_config()
+    BLOCK_SIZE = vllm_config.cache_config.block_size
+    scheduler = create_scheduler(vllm_config, num_blocks=16)  # usable = 15
+    req_a, req_b = (
         create_request(
             request_id=i,
             block_size=BLOCK_SIZE,
-            num_tokens=BLOCK_SIZE * 80,
+            num_tokens=BLOCK_SIZE * 4,
             do_remote_prefill=True,
-            max_tokens=1,
+            num_remote_blocks=1,
         )
-        for i in (1, 2, 3)
-    ]
-    for req in reqs:
-        scheduler.add_request(req)
+        for i in (1, 2)
+    )
+    scheduler.add_request(req_a)
+    scheduler.add_request(req_b)
 
-    # Each load lands one step after it starts.
-    loading: set[str] = set()
     with patch.object(
         scheduler.connector,
         "get_num_new_matched_tokens",
-        return_value=(BLOCK_SIZE * 64, True),
+        return_value=(BLOCK_SIZE, True),
     ):
-        for _ in range(30):
-            scheduler_output = scheduler.schedule()
-            req_ids = list(scheduler_output.num_scheduled_tokens)
-            model_runner_output = create_model_runner_output(
-                [scheduler.requests[req_id] for req_id in req_ids],
-                finished_recving=loading,
-            )
-            # A prefill samples a token only on its last chunk.
-            for i, req_id in enumerate(req_ids):
-                req = scheduler.requests[req_id]
-                if req.num_computed_tokens < req.num_tokens:
-                    model_runner_output.sampled_token_ids[i] = []
-            scheduler.update_from_output(scheduler_output, model_runner_output)
-            loading = {
-                req.request_id
-                for req in reqs
-                if req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
-                and req.request_id not in scheduler.finished_recving_kv_req_ids
-            }
+        scheduler.schedule()
+        assert req_a.status == req_b.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+        # Leave 2 free blocks: req_a needs 3 more, and req_b holds 1.
+        scheduler.kv_cache_manager.block_pool.get_new_blocks(11)
+        scheduler.update_from_output(
+            scheduler.schedule(),
+            create_model_runner_output(
+                [], finished_recving={req_a.request_id, req_b.request_id}
+            ),
+        )
+        scheduler_output = scheduler.schedule()
 
-    assert all(req.is_finished() for req in reqs)
-    assert any(req.num_preemptions for req in reqs)
+    assert scheduler_output.preempted_req_ids == {req_b.request_id}
+    assert [req.req_id for req in scheduler_output.scheduled_new_reqs] == [
+        req_a.request_id
+    ]
+    assert req_b.status == RequestStatus.PREEMPTED
+    assert not any(scheduler.kv_cache_manager.get_block_ids(req_b.request_id))
