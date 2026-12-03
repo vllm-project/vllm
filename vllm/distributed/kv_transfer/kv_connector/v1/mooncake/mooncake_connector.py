@@ -86,6 +86,7 @@ from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
+    DFlashSlidingWindowManager,
     FullAttentionManager,
     MambaManager,
     SlidingWindowManager,
@@ -129,7 +130,7 @@ except ImportError:
     TransferEngine = None
 
 if TYPE_CHECKING:
-    from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+    from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
 
@@ -671,6 +672,12 @@ class MooncakeXferMetadata(
     # 0 means the peer sends the layout on every pull.
     layout_id: int = 0
     requires_draft_context_kv: bool = False
+    # Request -> transfer group -> (one-based offset from prompt end, D block).
+    # Sparse groups have empty entries in req_blocks so older producers can
+    # never write the wrong pages by interpreting these as a dense suffix.
+    sparse_draft_blocks: dict[ReqId, dict[int, list[tuple[int, int]]]] = msgspec.field(
+        default_factory=dict
+    )
 
 
 class MooncakeXferResponseStatus(IntEnum):
@@ -696,6 +703,7 @@ class MooncakeXferResponse(
     # The pull's layout_id once P holds that layout. D omits the layout only
     # after seeing it, so a P that predates this field always gets it.
     layout_id: int = 0
+    sparse_draft_ack: bool = False
 
 
 class MooncakeLeaseHeartbeat(
@@ -744,6 +752,7 @@ class PullReqMeta:
     # A failure is sticky; still settle later peer results before releasing
     # destination blocks to prevent write-after-free from delayed peer writes.
     failed: bool = False
+    sparse_draft_blocks: dict[int, list[tuple[int, int]]] | None = None
 
 
 @dataclass(slots=True)
@@ -774,6 +783,7 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
         local_block_ids: list[list[int]],
         kv_transfer_params: dict[str, Any],
         load_remote_cache: bool = True,
+        sparse_draft_blocks: dict[int, list[tuple[int, int]]] | None = None,
     ):
         transfer_id = kv_transfer_params["transfer_id"]
         if load_remote_cache:
@@ -784,6 +794,7 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
                 remote_engine_id=remote_engine_id,
                 remote_bootstrap_addr=kv_transfer_params["remote_bootstrap_addr"],
                 transfer_id=transfer_id,
+                sparse_draft_blocks=sparse_draft_blocks,
             )
         else:
             self.reqs_to_send[request_id] = (transfer_id, local_block_ids)
@@ -887,8 +898,8 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
         self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int
     ):
         assert self.connector_scheduler is not None
-        return self.connector_scheduler.update_state_after_alloc(
-            request, blocks, num_external_tokens
+        self.connector_scheduler.update_state_after_alloc(
+            request, blocks, num_external_tokens, self._kv_cache_manager
         )
 
     def build_connector_meta(
@@ -1061,11 +1072,20 @@ class MooncakeConnectorScheduler:
         self._bounded_replay = any(
             g.prefix_replay_tokens > 0 for g in kv_cache_config.kv_cache_groups
         )
+        self._reuse_draft_pages = (
+            self.is_kv_consumer
+            and self._is_hma_required
+            and vllm_config.kv_transfer_config.kv_connector == "MooncakeConnector"
+            and vllm_config.kv_transfer_config.get_from_extra_config(
+                "reuse_draft_window_pages", False
+            )
+        )
 
         # Requests that need to start recv/send.
         # New requests are added by update_state_after_alloc in
         # the scheduler. Used to make metadata passed to Worker.
         self._reqs_need_recv: dict[ReqId, tuple[Request, list[list[int]]]] = {}
+        self._sparse_draft_blocks: dict[ReqId, dict[int, list[tuple[int, int]]]] = {}
         self._reqs_need_send: dict[ReqId, tuple[Request, list[list[int]]]] = {}
         # Reqs to remove from processed set because they're not to send after
         # remote prefill or aborted.
@@ -1223,7 +1243,11 @@ class MooncakeConnectorScheduler:
         return 0, False
 
     def update_state_after_alloc(
-        self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int
+        self,
+        request: "Request",
+        blocks: "KVCacheBlocks",
+        num_external_tokens: int,
+        kv_cache_manager: "KVCacheManager | None" = None,
     ):
         params = request.kv_transfer_params
         logger.debug(
@@ -1243,6 +1267,15 @@ class MooncakeConnectorScheduler:
                 p in params
                 for p in ("remote_engine_id", "remote_bootstrap_addr", "transfer_id")
             ):
+                sparse_draft_blocks: dict[int, list[tuple[int, int]]] = {}
+                if (
+                    self._reuse_draft_pages
+                    and num_external_tokens > 0
+                    and kv_cache_manager is not None
+                ):
+                    sparse_draft_blocks = self._reuse_local_draft_pages(
+                        request, blocks, kv_cache_manager
+                    )
                 # If remote_blocks and num_external_tokens = 0, we have
                 # a full prefix cache hit on the D worker. We need to call
                 # send_notif in _read_blocks to free the memory on the P.
@@ -1252,8 +1285,12 @@ class MooncakeConnectorScheduler:
                     else ()
                 )
                 local_block_ids = self.get_sw_clipped_blocks(unhashed_block_ids)
+                for group_index, missing in sparse_draft_blocks.items():
+                    local_block_ids[group_index] = [block_id for _, block_id in missing]
                 # Get unhashed blocks to pull from remote.
                 self._reqs_need_recv[request.request_id] = (request, local_block_ids)
+                if sparse_draft_blocks:
+                    self._sparse_draft_blocks[request.request_id] = sparse_draft_blocks
                 if not any(local_block_ids):
                     # This pull only releases P's blocks and never reaches
                     # finished_recving, so stop renewing the lease now.
@@ -1275,6 +1312,36 @@ class MooncakeConnectorScheduler:
                 # Add an empty list to worker to create event.
                 self._reqs_need_send[request.request_id] = (request, [])
 
+    def _reuse_local_draft_pages(
+        self,
+        request: "Request",
+        blocks: "KVCacheBlocks",
+        kv_cache_manager: "KVCacheManager",
+    ) -> dict[int, list[tuple[int, int]]]:
+        """Keep locally cached pages and request the holes by logical position."""
+        if request.num_in_flight_tokens:
+            return {}
+        end = self._get_remote_prefill_token_count(request.num_prompt_tokens)
+        sparse_draft_blocks = {}
+        for i, group_id in enumerate(self.kv_cache_config.transfer_group_ids):
+            group = self.kv_cache_config.kv_cache_groups[group_id]
+            if not issubclass(group.manager_cls, DFlashSlidingWindowManager):
+                continue
+            slots = blocks.blocks[group_id]
+            if len(slots) != cdiv(end, group.block_size):
+                continue
+            window = self.blocks_per_sw[i]
+            if kv_cache_manager.reuse_cached_draft_pages(request, group_id, window):
+                first = max(len(slots) - window, 0)
+                missing = [
+                    (len(slots) - index, block.block_id)
+                    for index, block in enumerate(slots[first:], first)
+                    if not block.is_null and block.block_hash is None
+                ]
+                if missing:
+                    sparse_draft_blocks[i] = missing
+        return sparse_draft_blocks
+
     def build_connector_meta(
         self,
         scheduler_output: SchedulerOutput,
@@ -1289,6 +1356,7 @@ class MooncakeConnectorScheduler:
                     request_id=req_id,
                     local_block_ids=block_ids,
                     kv_transfer_params=req.kv_transfer_params,
+                    sparse_draft_blocks=self._sparse_draft_blocks.pop(req_id, None),
                 )
             self._reqs_need_recv.clear()
 
@@ -2036,6 +2104,7 @@ class MooncakeConnectorWorker:
                 err_reqs=err_reqs or None,
                 err_msg=err_msg,
                 layout_id=meta.layout_id,
+                sparse_draft_ack=bool(meta.sparse_draft_blocks),
             )
             await sock.send_multipart((identity, self._encoder.encode(response)))
 
@@ -2109,7 +2178,8 @@ class MooncakeConnectorWorker:
             try:
                 remote_block_ids = agent_meta.req_blocks[d_req_id][1]
                 # Full D hits still acknowledge every rank to release P's pages.
-                if not any(remote_block_ids):
+                sparse_groups = agent_meta.sparse_draft_blocks.get(d_req_id)
+                if not any(remote_block_ids) and not sparse_groups:
                     continue
                 region_runs = self._get_request_block_runs(
                     d_req_id, send_meta, agent_meta, local_regions, remote_regions
@@ -2234,6 +2304,12 @@ class MooncakeConnectorWorker:
         local_block_ids_by_group = send_meta.local_block_ids
         remote_block_ids_by_group = remote_block_ids_per_group
         groups_match = _groups_match(local_regions, remote_regions)
+        sparse_groups = agent_meta.sparse_draft_blocks.get(d_req_id, {})
+        if sparse_groups and (
+            not groups_match
+            or any(i not in range(len(local_block_ids_by_group)) for i in sparse_groups)
+        ):
+            raise ValueError("Invalid sparse Draft group")
         if groups_match:
             if len(send_meta.local_block_ids) != len(remote_block_ids_per_group):
                 raise ValueError("KV group count mismatch")
@@ -2247,6 +2323,29 @@ class MooncakeConnectorWorker:
             for group_index, (local_group, remote_group) in enumerate(
                 zip(send_meta.local_block_ids, remote_block_ids_per_group)
             ):
+                if group_index in sparse_groups:
+                    missing = sparse_groups[group_index]
+                    offsets = [offset for offset, _ in missing]
+                    if (
+                        remote_group
+                        or not issubclass(
+                            group_specs[group_index].manager_cls,
+                            DFlashSlidingWindowManager,
+                        )
+                        or any(
+                            not 1 <= offset <= len(local_group)
+                            or local_group[-offset] == NULL_BLOCK_ID
+                            or dst <= NULL_BLOCK_ID
+                            for offset, dst in missing
+                        )
+                        or len(set(offsets)) != len(offsets)
+                    ):
+                        raise ValueError("Invalid sparse Draft page selection")
+                    local_block_ids_by_group.append(
+                        [local_group[-offset] for offset in offsets]
+                    )
+                    remote_block_ids_by_group.append([dst for _, dst in missing])
+                    continue
                 is_mamba_group = issubclass(
                     group_specs[group_index].manager_cls, MambaManager
                 )
@@ -2984,6 +3083,15 @@ class MooncakeConnectorWorker:
         ok_reqs: list[ReqId] = response.ok_reqs or []
 
         for req_id in ok_reqs:
+            if (
+                not response.sparse_draft_ack
+                and (pull := pull_metas.get(req_id)) is not None
+                and pull.sparse_draft_blocks
+            ):
+                self._handle_failed_recv(
+                    pull_metas, [req_id], "prefill worker does not support sparse Draft"
+                )
+                continue
             pull_meta = pull_metas.pop(req_id, None)
             if pull_meta is not None:
                 self._complete_pull_task(pull_meta)
@@ -3418,6 +3526,7 @@ class MooncakeConnectorWorker:
         )
         # Filter the wire request only; all ranks retain their completion state.
         req_blocks = {}
+        sparse_draft_blocks = {}
         for req_id, pull_meta in pull_metas.items():
             block_ids = pull_meta.local_block_ids
             if skip_host:
@@ -3427,6 +3536,12 @@ class MooncakeConnectorWorker:
                         self.kv_cache_config.transfer_groups,
                         block_ids,
                     )
+                ]
+            if pull_meta.sparse_draft_blocks:
+                sparse_draft_blocks[req_id] = pull_meta.sparse_draft_blocks
+                block_ids = [
+                    [] if i in pull_meta.sparse_draft_blocks else ids
+                    for i, ids in enumerate(block_ids)
                 ]
             req_blocks[req_id] = (pull_meta.transfer_id, block_ids)
         if not include_layout:
@@ -3438,6 +3553,7 @@ class MooncakeConnectorWorker:
                 remote_pp_size=self.pp_size,
                 layout_id=self._kv_layout_id,
                 req_blocks=req_blocks,
+                sparse_draft_blocks=sparse_draft_blocks,
                 kv_caches_base_addr=[],
                 block_lens=[],
                 kv_block_lens=[],
@@ -3450,6 +3566,7 @@ class MooncakeConnectorWorker:
             remote_pp_size=self.pp_size,
             layout_id=self._kv_layout_id,
             req_blocks=req_blocks,
+            sparse_draft_blocks=sparse_draft_blocks,
             kv_caches_base_addr=self.kv_caches_base_addr,
             block_lens=self.block_len_per_layer,
             kv_block_lens=self.kv_block_len_per_layer,
