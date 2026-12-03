@@ -482,6 +482,7 @@ def _make_vllm_config(
             rank=rank,
             data_parallel_index=0,
             decode_context_parallel_size=decode_context_parallel_size,
+            max_dcp_size=decode_context_parallel_size,
             prefill_context_parallel_size=1,
             cp_kv_cache_interleave_size=1,
         ),
@@ -5052,7 +5053,9 @@ def test_mooncake_lookup_reuses_resolved_hash_checkpoint(
             prefix_match_unit=prefix_match_unit,
         ),
         parallel_config=SimpleNamespace(
-            decode_context_parallel_size=dcp_world_size, world_size=dcp_world_size
+            decode_context_parallel_size=dcp_world_size,
+            max_dcp_size=dcp_world_size,
+            world_size=dcp_world_size,
         ),
     )
     with patch(
@@ -5123,7 +5126,9 @@ def test_scheduler_follows_core_hit_alignment(alignment, expected):
         cache_config=SimpleNamespace(
             block_size=32, enable_prefix_caching=True, prefix_match_unit=8
         ),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=1, world_size=1),
+        parallel_config=SimpleNamespace(
+            decode_context_parallel_size=1, max_dcp_size=1, world_size=1
+        ),
     )
     with patch(
         "vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store."
