@@ -2925,24 +2925,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 
 [[package]]
-name = "oss-harmony"
-version = "0.0.11"
-source = "git+https://github.com/oss-harmony/harmony?tag=v0.0.11#76e849426cc092f84509e31a17027755f67d662a"
-dependencies = [
- "anyhow",
- "base64 0.22.1",
- "bstr",
- "fancy-regex 0.13.0",
- "rustc-hash 1.1.0",
- "serde",
- "serde_json",
- "serde_with",
- "sha2",
- "thiserror 2.0.18",
- "zstd",
-]
-
-[[package]]
 name = "parking"
 version = "2.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5686,7 +5668,6 @@ dependencies = [
  "minijinja",
  "minijinja-contrib",
  "ndarray",
- "oss-harmony",
  "paste",
  "reqwest 0.13.4",
  "rmp-serde",
@@ -5854,6 +5835,7 @@ dependencies = [
 name = "vllm-mm-cache"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "parking_lot",
  "rmp-serde",
  "rmpv",
