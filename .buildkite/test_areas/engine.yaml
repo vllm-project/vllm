@@ -472,7 +472,7 @@ steps:
   device: mi355_1
   num_devices: 1
   timeout_in_minutes: 30
-  working_dir: /vllm-workspace/tests
+  working_dir: "/vllm-workspace/"
   depends_on:
   - image-build-amd
   source_file_dependencies:
@@ -489,5 +489,5 @@ steps:
   - tests/v1/kv_connector/unit/test_hisparse_connector.py
   - tests/v1/kv_connector/unit/test_hisparse_stats.py
   commands:
-  - pytest -v -s v1/kv_connector/unit/test_hisparse_connector.py v1/kv_connector/unit/test_hisparse_stats.py
-  - pytest -v -s v1/e2e/general/test_hisparse.py
+  - pytest -v -s tests/v1/kv_connector/unit/test_hisparse_connector.py tests/v1/kv_connector/unit/test_hisparse_stats.py
+  - pytest -v -s tests/v1/e2e/general/test_hisparse.py
