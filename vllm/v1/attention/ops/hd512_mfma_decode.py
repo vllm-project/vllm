@@ -1,33 +1,27 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Hand-written HIP + MFMA (v_mfma_f32_16x16x16_bf16) split-KV decode
-attention for head_size 512, GQA 8Q/2KV, bf16 KV, block_size 16 on gfx942
-(MI300X/MI325X).
+"""HIP split-KV MFMA decode attention for gfx942.
 
-The stock Triton unified-attention decode is element-rate limited on this
-geometry (~4.1 TB/s isolated for the c256 fleet distribution); this kernel
-restructures the decode loop around a cooperative K->LDS stage (coalesced
-1KB rows, XOR-swizzled 8B fragments) plus QK split-D (each warp dots only
-its own 8 PV d-chunks, S^T partials reduced through a small LDS window) and
-MFMA QK/PV. Isolated: ~13.3-13.6 ms vs stock ~13.1-13.25 ms at n=340 /
-54.36 GB attended (parity within harness noise) and 2.20 ms vs 2.53 ms
-(+15%) on the n=32 drain cohort of real c256 traces.
-
-Correctness (worst max-abs-diff vs the stock kernel on real trace length
-sets, fp32 accum both sides): <= 9.8e-4, within stock fp32-accum noise.
-
-Enabled with VLLM_GEMMA4_HD512_DECODE=1; routed to from
-TritonAttentionImpl.forward only for head_size 512 full-attention layers on
-pure-decode batches. See vllm.v1.attention.backends.triton_attn.
-
-Cache layout is read from the tensor strides: works on the default
-(LBNHC) physical layout [B, N, H, 2*head_size] (K at content offset 0, V
-at +head_size) and any layout with a stride-1 content dimension.
+The kernel covers head_size 512, GQA 8Q/2KV, bf16 KV, and block_size 16.
+It uses cooperative K-to-LDS staging and fp32 partials across 64 KV segments.
+The cache may use any layout with a stride-1 content dimension, K at content
+offset 0, and V at offset 512.
 """
 
 import torch
 
+from vllm.platforms import current_platform
+
 _KERNEL = None
+
+
+def hd512_mfma_decode_available() -> bool:
+    if not current_platform.is_rocm():
+        return False
+    from vllm.platforms.rocm import on_gfx942
+
+    return on_gfx942()
+
 
 _SRC = r"""
 #include <hip/hip_runtime.h>
@@ -310,21 +304,24 @@ def hd512_get_kernel():
 
         from torch.utils.cpp_extension import load_inline
 
-        # The container presets PYTORCH_ROCM_ARCH to a 9-arch list including
-        # RDNA targets, on which the CDNA-only MFMA builtin breaks the build;
-        # compile for the local device only.
-        os.environ["PYTORCH_ROCM_ARCH"] = torch.cuda.get_device_properties(
-            0
-        ).gcnArchName
-        _KERNEL = load_inline(
-            name="vllm_hd512_mfma_decode",
-            cpp_sources=_CPP,
-            cuda_sources=_SRC,
-            functions=["launch_hd512"],
-            with_cuda=True,
-            extra_cuda_cflags=["-O3"],
-            verbose=False,
-        )
+        # This CDNA builtin cannot be compiled for RDNA targets in a preset arch list.
+        previous_arch = os.environ.get("PYTORCH_ROCM_ARCH")
+        os.environ["PYTORCH_ROCM_ARCH"] = "gfx942"
+        try:
+            _KERNEL = load_inline(
+                name="vllm_hd512_mfma_decode",
+                cpp_sources=_CPP,
+                cuda_sources=_SRC,
+                functions=["launch_hd512"],
+                with_cuda=True,
+                extra_cuda_cflags=["-O3"],
+                verbose=False,
+            )
+        finally:
+            if previous_arch is None:
+                os.environ.pop("PYTORCH_ROCM_ARCH")
+            else:
+                os.environ["PYTORCH_ROCM_ARCH"] = previous_arch
     return _KERNEL
 
 
@@ -366,7 +363,7 @@ def hd512_decode_attention(
     assert kv_cache.dtype == torch.bfloat16 and strides[3] == 1, (
         "hd512_mfma_decode requires a bf16 cache with a stride-1 content dim"
     )
-    stream = torch.cuda.current_stream().cuda_stream
+    stream = torch.accelerator.current_stream().native_handle
     hd512_get_kernel().launch_hd512(
         q,
         kv_cache,

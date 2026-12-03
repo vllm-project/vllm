@@ -38,6 +38,7 @@ from vllm.v1.attention.backends.utils import (
 from vllm.v1.attention.ops.hd512_mfma_decode import (
     hd512_decode_attention,
     hd512_get_kernel,
+    hd512_mfma_decode_available,
     hd512_partial_scratch_shape,
 )
 from vllm.v1.attention.ops.triton_prefill_attention import context_attention_fwd
@@ -97,8 +98,7 @@ class TritonAttentionMetadata:
     rswa_prefix_lens: torch.Tensor | None = None
     rswa_window: int | None = None
 
-    # gfx942 hd512 split-KV MFMA decode kernel (VLLM_GEMMA4_HD512_DECODE):
-    # persistent scratch, sized for max(cudagraph capture, scheduler) batch.
+    # Persistent split-KV partials, sized for the largest decode batch.
     hd512_part_o: torch.Tensor | None = None
     hd512_part_ml: torch.Tensor | None = None
     hd512_capacity: int = 0
@@ -231,15 +231,13 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
                 device=device,
             )
 
-        # gfx942 hd512 MFMA decode kernel scratch (VLLM_GEMMA4_HD512_DECODE):
-        # one shared set for all layers of this KV cache group, persistent
-        # across CUDA graph captures and replays.
+        # Reuse scratch across layers and CUDA graph capture/replay.
         self.hd512_part_o: torch.Tensor | None = None
         self.hd512_part_ml: torch.Tensor | None = None
         self.hd512_capacity = 0
         if (
-            envs.VLLM_GEMMA4_HD512_DECODE
-            and current_platform.is_rocm()
+            envs.VLLM_ROCM_USE_HD512_MFMA_DECODE
+            and hd512_mfma_decode_available()
             and kv_cache_spec.head_size == 512
             and kv_cache_spec.dtype == torch.bfloat16
             and kv_cache_spec.num_kv_heads == 2
@@ -258,8 +256,7 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
                 part_ml_elems, dtype=torch.float32, device=device
             )
             self.hd512_capacity = max_reqs
-            # Compile the HIP kernels up front (~2-4 min on first build;
-            # cached afterwards) so it happens outside graph capture.
+            # Compile outside graph capture; load_inline caches subsequent loads.
             hd512_get_kernel()
 
     def build_for_cudagraph_capture(
@@ -638,12 +635,10 @@ class TritonAttentionImpl(AttentionImpl):
                 )
         self._set_kv_ptr_range = current_platform.is_rocm()
 
-        # gfx942 hd512 split-KV MFMA decode kernel (VLLM_GEMMA4_HD512_DECODE).
-        # The kernel hardcodes GQA 8Q/2KV, head_size 512, bf16 full-causal
-        # cache reads; anything else keeps the stock Triton unified path.
+        # Other geometries and attention variants keep the unified kernel.
         self._hd512_mfma_decode = (
-            envs.VLLM_GEMMA4_HD512_DECODE
-            and current_platform.is_rocm()
+            envs.VLLM_ROCM_USE_HD512_MFMA_DECODE
+            and hd512_mfma_decode_available()
             and head_size == 512
             and num_heads == 8
             and num_kv_heads == 2
@@ -698,10 +693,7 @@ class TritonAttentionImpl(AttentionImpl):
 
         num_actual_tokens = attn_metadata.num_actual_tokens
 
-        # gfx942 hd512 MFMA split-KV decode (VLLM_GEMMA4_HD512_DECODE):
-        # pure-decode batches only (one query token per request, so
-        # query/token i is request i). Anything else falls through to the
-        # stock unified path.
+        # One query token per request; mixed batches use unified attention.
         if (
             self._hd512_mfma_decode
             and attn_metadata.max_query_len == 1
