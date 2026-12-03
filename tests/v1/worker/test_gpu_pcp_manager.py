@@ -20,6 +20,15 @@ from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers, set_dummy_c
 from vllm.v1.worker.gpu.pcp_manager import PCPManager
 from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
+from vllm.v1.worker.gpu.spec_decode.multi_module_mtp import (
+    speculator as multi_module_mtp_module,
+)
+from vllm.v1.worker.gpu.spec_decode.multi_module_mtp.config import (
+    MultiModuleMTPSpeculatorConfig,
+)
+from vllm.v1.worker.gpu.spec_decode.multi_module_mtp.speculator import (
+    MultiModuleMTPSpeculator,
+)
 
 
 def _copy_to_cpu(value, device=None, dtype=None, out=None):
@@ -848,3 +857,529 @@ def test_parallel_config_manages_decode_sharding(
     )
 
     assert parallel_config.pcp_shard_decode_requests is expected
+
+
+@pytest.mark.parametrize("dcp_size", [1, 2])
+def test_validate_config_accepts_multi_module_mtp(dcp_size: int):
+    config = _make_config(CUDAGraphMode.NONE)
+    config.parallel_config.prefill_context_parallel_size = 2
+    config.parallel_config.decode_context_parallel_size = dcp_size
+    if dcp_size > 1:
+        config.model_config.hf_text_config.index_topk = 1
+    config.speculative_config = fake_speculative_config(
+        MultiModuleMTPSpeculatorConfig,
+        num_speculative_tokens=3,
+    )
+    PCPManager.validate_config(config, supports_mm_inputs=False)
+
+
+def test_prepare_multi_module_draft_partitions_mixed_batch_and_pads_slots(monkeypatch):
+    """Multi-module draft partitioning updates decode seq_lens/positions after
+    rejection re-prefill, preserves prefill chunk seq_lens, and keeps
+    trailing PAD_SLOT_ID entries intact."""
+    monkeypatch.setattr(pcp_manager_module, "async_tensor_h2d", _copy_to_cpu)
+    device = torch.device("cpu")
+
+    # Global batch: req 0 = decode (4 tokens, pos 10..13, seq_len=14),
+    # req 1 = prefill (8 tokens, pos 0..7, seq_len=8).
+    # Under PCP=2, DCP=1 (shard_decode_requests=True):
+    #   rank 0 owns decode req 0 [0:4] + prefill chunks [4:6] & [10:12] -> 8 toks
+    #   rank 1 owns prefill chunks [6:10] -> 4 toks (padded to 8)
+    buffers = InputBuffers(4, 16, device)
+    base = InputBatch.make_dummy(2, 12, buffers)
+    query_start_loc_np = np.array([0, 4, 12], dtype=np.int32)
+    buffers.query_start_loc[:3] = torch.from_numpy(query_start_loc_np)
+    buffers.positions[:12] = torch.tensor(
+        [10, 11, 12, 13, 0, 1, 2, 3, 4, 5, 6, 7], dtype=torch.int32
+    )
+    buffers.seq_lens[:2] = torch.tensor([14, 8], dtype=torch.int32)
+    global_batch = replace(
+        base,
+        req_ids=["dec_0", "pre_1"],
+        num_reqs=2,
+        num_reqs_after_padding=2,
+        idx_mapping=torch.tensor([0, 1], dtype=torch.int32),
+        idx_mapping_np=np.array([0, 1], dtype=np.int32),
+        num_scheduled_tokens=np.array([4, 8], dtype=np.int32),
+        num_tokens=12,
+        num_tokens_after_padding=12,
+        query_start_loc=buffers.query_start_loc[:3],
+        query_start_loc_np=query_start_loc_np,
+        seq_lens=buffers.seq_lens[:2],
+        seq_lens_cpu_upper_bound=torch.tensor([14, 8], dtype=torch.int32),
+        num_computed_tokens_np=np.array([10, 0], dtype=np.int32),
+        prefill_len_np=np.array([10, 8], dtype=np.int32),
+        num_computed_prefill_tokens_np=np.array([10, 0], dtype=np.int32),
+        is_prefilling_np=np.array([False, True], dtype=np.bool_),
+        has_prefill=True,
+        decode_graph_eligible=False,
+        input_ids=torch.arange(100, 112, dtype=torch.int32),
+        positions=buffers.positions[:12],
+    )
+
+    # Draft inputs after rejection re-prefill on req 0 (2 cached tokens + 1
+    # target token + 1 trailing padded slot):
+    #   req 0 draft_positions=[8, 9, 10, 99], draft_seq_len=12, last slot PAD.
+    draft_input_ids = torch.arange(200, 212, dtype=torch.int32)
+    draft_positions = torch.tensor(
+        [8, 9, 10, 99, 0, 1, 2, 3, 4, 5, 6, 7], dtype=torch.int64
+    )
+    draft_seq_lens = torch.tensor([12, 8], dtype=torch.int32)
+    global_slot_mappings = torch.tensor(
+        [[10, 11, 12, PAD_SLOT_ID, 20, 21, 22, 23, 24, 25, 26, 27]],
+        dtype=torch.int64,
+    )
+
+    def _make_bt():
+        table = torch.zeros((4, 4), dtype=torch.int32)
+
+        def gather_block_tables(idx_mapping, num_reqs_padded, out=None, out_ptrs=None):
+            assert out is not None
+            return tuple(t[:num_reqs_padded] for t in out)
+
+        return SimpleNamespace(
+            input_block_tables=(table,),
+            num_kv_cache_groups=1,
+            block_sizes=(2,),
+            cp_interleave=1,
+            gather_block_tables=gather_block_tables,
+        )
+
+    for rank in (0, 1):
+        bt = _make_bt()
+        manager = PCPManager(
+            pcp_world_size=2,
+            pcp_rank=rank,
+            device=device,
+            shard_decode_requests=True,
+            max_num_reqs=4,
+            max_num_tokens=16,
+            block_tables=bt,
+        )
+        manager.partition_batch(
+            global_batch,
+            BatchExecutionDescriptor(
+                cg_mode=CUDAGraphMode.NONE, num_tokens=8, num_reqs=None
+            ),
+        )
+        local_batch, local_bt, gathered_slots = manager.prepare_multi_module_draft(
+            global_batch,
+            draft_input_ids,
+            draft_positions,
+            draft_seq_lens,
+            global_slot_mappings=global_slot_mappings,
+        )
+        assert local_batch is not None
+        assert local_bt is not None
+        assert gathered_slots is not None
+        if rank == 0:
+            # Local segments: decode [0:4], prefill chunk 0 [4:6], chunk 3 [10:12]
+            assert local_batch.input_ids[:8].tolist() == [
+                200,
+                201,
+                202,
+                203,
+                204,
+                205,
+                210,
+                211,
+            ]
+            assert local_batch.positions[:8].tolist() == [8, 9, 10, 99, 0, 1, 6, 7]
+            # Decode seq_len shrunk to 12; prefill chunk seq_lens stay 2 and 8.
+            assert local_batch.seq_lens[:3].tolist() == [12, 2, 8]
+        else:
+            # Local segments: prefill chunk 1 [6:8], chunk 2 [8:10], padded to 8
+            assert local_batch.input_ids[:8].tolist() == [
+                206,
+                207,
+                208,
+                209,
+                0,
+                0,
+                0,
+                0,
+            ]
+            assert local_batch.positions[:8].tolist() == [2, 3, 4, 5, 0, 0, 0, 0]
+            assert local_batch.seq_lens[:2].tolist() == [4, 6]
+
+        # Gathered slot mappings must keep PAD_SLOT_ID on req 0's trailing slot
+        # (index 3) and on rank 1's padded rows (indices 12..15).
+        assert gathered_slots.shape == (1, 16)
+        assert gathered_slots[0].tolist() == [
+            10,
+            11,
+            12,
+            PAD_SLOT_ID,
+            20,
+            21,
+            26,
+            27,
+            22,
+            23,
+            24,
+            25,
+            PAD_SLOT_ID,
+            PAD_SLOT_ID,
+            PAD_SLOT_ID,
+            PAD_SLOT_ID,
+        ]
+
+        # Step-to-step input_id refresh updates local input_ids and keeps pad zero.
+        shifted_ids = draft_input_ids + 1000
+        manager.refresh_draft_input_ids(shifted_ids)
+        if rank == 0:
+            assert local_batch.input_ids[:8].tolist() == [
+                1200,
+                1201,
+                1202,
+                1203,
+                1204,
+                1205,
+                1210,
+                1211,
+            ]
+        else:
+            assert local_batch.input_ids[:8].tolist() == [
+                1206,
+                1207,
+                1208,
+                1209,
+                0,
+                0,
+                0,
+                0,
+            ]
+
+        manager.clear_draft_prefill()
+        assert manager.draft_prefill_batch is None
+        assert not manager.is_active_global_batch(replace(global_batch))
+
+
+def test_prepare_multi_module_draft_empty_rank_zeroes_padding(monkeypatch):
+    """Under sharded decode with fewer requests than PCP ranks, idle ranks
+    must zero-fill padded draft input_ids, positions, and hidden states."""
+    monkeypatch.setattr(pcp_manager_module, "async_tensor_h2d", _copy_to_cpu)
+    device = torch.device("cpu")
+    global_batch = _make_global_decode_batch([16], InputBuffers(4, 8, device), device)
+
+    bt = SimpleNamespace(
+        input_block_tables=(torch.zeros((4, 2), dtype=torch.int32),),
+        num_kv_cache_groups=1,
+        block_sizes=(2,),
+        cp_interleave=1,
+        gather_block_tables=lambda idx, n, out=None, out_ptrs=None: tuple(
+            t[:n] for t in out
+        ),
+    )
+    manager = PCPManager(
+        pcp_world_size=2,
+        pcp_rank=1,
+        device=device,
+        shard_decode_requests=True,
+        max_num_reqs=4,
+        max_num_tokens=8,
+        block_tables=bt,
+    )
+    manager.partition_batch(
+        global_batch,
+        BatchExecutionDescriptor(
+            cg_mode=CUDAGraphMode.NONE, num_tokens=1, num_reqs=None
+        ),
+    )
+    local_batch, _, gathered_slots = manager.prepare_multi_module_draft(
+        global_batch,
+        torch.tensor([42], dtype=torch.int32),
+        torch.tensor([16], dtype=torch.int64),
+        torch.tensor([17], dtype=torch.int32),
+        global_slot_mappings=torch.tensor([[77]], dtype=torch.int64),
+    )
+    assert local_batch.num_tokens == 0
+    assert local_batch.input_ids[:1].tolist() == [0]
+    assert local_batch.positions[:1].tolist() == [0]
+    assert local_batch.seq_lens[:1].tolist() == [0]
+    # Rank 0 writes slot 77; idle rank 1 slot is masked to PAD_SLOT_ID.
+    assert gathered_slots.tolist() == [[77, PAD_SLOT_ID]]
+    local_hidden = manager.gather_draft_tensor(torch.full((1, 4), 7.0))
+    assert torch.equal(local_hidden, torch.zeros((1, 4)))
+
+
+def test_multi_module_mtp_init_cudagraph_manager_uses_eager_under_pcp(monkeypatch):
+    recorded_modes: list[CUDAGraphMode] = []
+
+    class _DummyCGManager:
+        def __init__(self, vllm_config, device, cudagraph_mode, decode_query_lens):
+            recorded_modes.append(cudagraph_mode)
+
+    monkeypatch.setattr(
+        multi_module_mtp_module, "SpeculatorCudaGraphManager", _DummyCGManager
+    )
+    speculator = object.__new__(MultiModuleMTPSpeculator)
+    speculator.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=2),
+        compilation_config=SimpleNamespace(),
+        uniform_decode_query_len=4,
+        get_decode_cudagraph_query_lens=lambda n: [n],
+    )
+    speculator.device = torch.device("cpu")
+    speculator.num_speculative_steps = 3
+
+    speculator.init_cudagraph_manager(CUDAGraphMode.FULL_DECODE_ONLY)
+    assert recorded_modes == [CUDAGraphMode.NONE]
+
+
+def test_multi_module_mtp_pcp_propose_keeps_hidden_states_local_across_steps(
+    monkeypatch,
+):
+    """MultiModuleMTPSpeculator.propose under PCP restores target hidden states
+    once, caches global inputs before partitioning, keeps feedback hidden states
+    PCP-local across steps, and refreshes local input_ids after shifting."""
+    monkeypatch.setattr(pcp_manager_module, "async_tensor_h2d", _copy_to_cpu)
+    device = torch.device("cpu")
+    hidden_size, num_steps = 4, 2
+
+    buffers = InputBuffers(2, 8, device)
+    qsl_np = np.array([0, 4], dtype=np.int32)
+    buffers.query_start_loc[:2] = torch.from_numpy(qsl_np)
+    buffers.positions[:4] = torch.arange(4, dtype=torch.int32)
+    buffers.seq_lens[:1] = torch.tensor([4], dtype=torch.int32)
+    global_batch = replace(
+        InputBatch.make_dummy(1, 4, buffers),
+        req_ids=["req_0"],
+        idx_mapping=torch.tensor([0], dtype=torch.int32),
+        idx_mapping_np=np.array([0], dtype=np.int32),
+        num_scheduled_tokens=np.array([4], dtype=np.int32),
+        query_start_loc=buffers.query_start_loc[:2],
+        query_start_loc_np=qsl_np,
+        seq_lens=buffers.seq_lens[:1],
+        seq_lens_cpu_upper_bound=torch.tensor([4], dtype=torch.int32),
+        num_computed_tokens_np=np.array([0], dtype=np.int32),
+        prefill_len_np=np.array([4], dtype=np.int32),
+        num_computed_prefill_tokens_np=np.array([0], dtype=np.int32),
+        is_prefilling_np=np.array([True], dtype=np.bool_),
+        has_prefill=True,
+        decode_graph_eligible=False,
+        input_ids=torch.tensor([10, 11, 12, 13], dtype=torch.int32),
+        positions=buffers.positions[:4],
+    )
+
+    bt = SimpleNamespace(
+        input_block_tables=(torch.zeros((2, 4), dtype=torch.int32),),
+        num_kv_cache_groups=1,
+        block_sizes=(2,),
+        cp_interleave=1,
+        gather_block_tables=lambda idx, n, out=None, out_ptrs=None: tuple(
+            t[:n] for t in out
+        ),
+        compute_slot_mappings=lambda idx, qsl, pos, n: torch.tensor(
+            [[100, 101, 102, 103]], dtype=torch.int64
+        ),
+    )
+    manager = PCPManager(
+        pcp_world_size=2,
+        pcp_rank=0,
+        device=device,
+        shard_decode_requests=True,
+        max_num_reqs=2,
+        max_num_tokens=8,
+        block_tables=bt,
+    )
+    manager.partition_batch(
+        global_batch,
+        BatchExecutionDescriptor(
+            cg_mode=CUDAGraphMode.NONE, num_tokens=2, num_reqs=None
+        ),
+    )
+
+    restore_calls = 0
+
+    def fake_restore(local_h: torch.Tensor) -> torch.Tensor:
+        nonlocal restore_calls
+        restore_calls += 1
+        gathered = torch.cat([local_h, local_h + 100.0], dim=0)
+        return gathered[manager._hidden_restore_idx]
+
+    monkeypatch.setattr(manager, "restore_hidden_states", fake_restore)
+
+    speculator = object.__new__(MultiModuleMTPSpeculator)
+    speculator.__dict__.update(
+        vllm_config=SimpleNamespace(
+            parallel_config=SimpleNamespace(prefill_context_parallel_size=2),
+            model_config=SimpleNamespace(max_model_len=32),
+        ),
+        device=device,
+        max_num_reqs=2,
+        max_num_tokens=8,
+        hidden_size=hidden_size,
+        num_speculative_steps=num_steps,
+        dp_size=1,
+        dp_rank=0,
+        pcp_manager=manager,
+        cudagraph_manager=None,
+        block_tables=bt,
+        attn_groups=[],
+        kv_cache_config=SimpleNamespace(),
+        input_buffers=InputBuffers(2, 8, device),
+        idx_mapping=torch.zeros(2, dtype=torch.int64),
+        temperature=torch.zeros(2),
+        seeds=torch.zeros(2, dtype=torch.int64),
+        draft_tokens=torch.zeros((2, num_steps), dtype=torch.int64),
+        draft_logits=None,
+        hidden_states=torch.zeros((8, hidden_size)),
+        inputs_embeds=None,
+        current_draft_step=torch.tensor(0, dtype=torch.int64),
+        last_token_indices=torch.zeros(2, dtype=torch.int64),
+        draft_input_id_overrides=torch.full((2, num_steps - 1), -1, dtype=torch.int64),
+        num_cached_tokens=torch.zeros(2, dtype=torch.int32),
+        cached_draft_input_ids=torch.zeros((2, num_steps - 1), dtype=torch.int64),
+        cached_draft_input_embeds=None,
+        cached_target_hidden_states=torch.zeros((2, num_steps - 1, hidden_size)),
+        _copy_request_inputs=lambda *a, **kw: None,
+        _prepare_eplb_forward=lambda n: None,
+        model_state=SimpleNamespace(prepare_attn=lambda *a, **kw: {"mock": True}),
+    )
+
+    def fake_prepare_inputs(target_h, *args):
+        assert target_h.shape == (4, hidden_size)
+        speculator.input_buffers.input_ids[:4] = torch.tensor([11, 12, 13, 99])
+        speculator.input_buffers.positions[:4] = torch.arange(4, dtype=torch.int32)
+        speculator.input_buffers.seq_lens[:1] = torch.tensor([4], dtype=torch.int32)
+        speculator.last_token_indices[0] = 3
+        speculator.hidden_states[:4] = target_h
+
+    speculator._prepare_inputs = fake_prepare_inputs
+
+    cache_calls = 0
+
+    def fake_cache_inputs(*args, **kwargs):
+        nonlocal cache_calls
+        cache_calls += 1
+        assert speculator.hidden_states[:4].shape == (4, hidden_size)
+
+    monkeypatch.setattr(multi_module_mtp_module, "cache_inputs", fake_cache_inputs)
+    monkeypatch.setattr(
+        multi_module_mtp_module, "pad_trailing_draft_slots", lambda *a, **kw: None
+    )
+    monkeypatch.setattr(
+        multi_module_mtp_module,
+        "build_slot_mappings_by_layer",
+        lambda slots, cfg: {"layer0": slots},
+    )
+    monkeypatch.setattr(
+        multi_module_mtp_module,
+        "dispatch_cg_and_sync_dp",
+        lambda cg, nr, nt, *a, **kw: (
+            BatchExecutionDescriptor(
+                cg_mode=CUDAGraphMode.NONE, num_tokens=nt, num_reqs=nr
+            ),
+            None,
+        ),
+    )
+
+    def fake_update_draft_inputs(draft_tokens, _emb, bufs, *_rest):
+        bufs.input_ids[:3] = bufs.input_ids[1:4].clone()
+        bufs.input_ids[3] = draft_tokens[0]
+
+    monkeypatch.setattr(
+        multi_module_mtp_module, "update_draft_inputs", fake_update_draft_inputs
+    )
+
+    seen_steps: list[tuple[int, list[int], torch.Tensor]] = []
+
+    def fake_run_model(num_tokens, *args, spec_module_idx=0, **kwargs):
+        assert num_tokens == 2 and manager.draft_prefill_batch is not None
+        seen_steps.append(
+            (
+                spec_module_idx,
+                manager.draft_prefill_batch.input_ids[:num_tokens].tolist(),
+                speculator.hidden_states[:num_tokens].clone(),
+            )
+        )
+        return (
+            torch.full((num_tokens, hidden_size), float(spec_module_idx + 1)),
+            torch.full((num_tokens, hidden_size), float(spec_module_idx + 50)),
+        )
+
+    speculator._run_model = fake_run_model
+    speculator.sample_draft = lambda h, *a, spec_step_idx=0, **kw: torch.tensor(
+        [500 + spec_step_idx], dtype=torch.int64
+    )
+
+    drafts = speculator.propose(
+        global_batch,
+        attn_metadata={},
+        slot_mappings={},
+        last_hidden_states=torch.tensor([[1.0] * 4, [2.0] * 4]),
+        aux_hidden_states=None,
+        num_sampled=torch.tensor([1], dtype=torch.int32),
+        num_rejected=torch.tensor([0], dtype=torch.int32),
+        last_sampled=torch.tensor([99, 0], dtype=torch.int64),
+        next_prefill_tokens=torch.zeros((num_steps, 2), dtype=torch.int32),
+        temperature=torch.zeros(2),
+        seeds=torch.zeros(2, dtype=torch.int64),
+    )
+
+    assert drafts.tolist() == [[500, 501]]
+    assert restore_calls == 1 + num_steps
+    assert cache_calls == 1
+    assert manager.draft_prefill_batch is None
+    assert seen_steps[0][:2] == (0, [11, 99])
+    assert seen_steps[1][:2] == (1, [12, 500])
+    assert torch.equal(seen_steps[1][2], torch.full((2, hidden_size), 50.0))
+
+
+def test_default_model_state_prepare_attn_slices_padded_is_prefilling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Eager draft prepare_attn on a FULL-graph-padded PCP local batch must
+    slice is_prefilling_np to unpadded num_reqs."""
+    from vllm.v1.worker.gpu.model_states import default as default_state_mod
+
+    monkeypatch.setattr(pcp_manager_module, "async_tensor_h2d", _copy_to_cpu)
+    device = torch.device("cpu")
+    global_batch = _make_global_decode_batch([16], InputBuffers(4, 8, device), device)
+
+    manager = PCPManager(
+        pcp_world_size=2,
+        pcp_rank=0,
+        device=device,
+        shard_decode_requests=False,
+        max_num_reqs=4,
+        max_num_tokens=8,
+        dcp_world_size=2,
+        dcp_rank=0,
+    )
+    # Target ran FULL cudagraph padded from 1 local req to 2 reqs.
+    local_batch = manager.partition_batch(
+        global_batch,
+        BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=2, num_reqs=2),
+    )
+    assert local_batch.num_reqs == 1
+    assert local_batch.num_reqs_after_padding == 2
+    assert local_batch.is_prefilling_np.shape == (2,)
+
+    captured: dict[str, object] = {}
+
+    def fake_build_attn_metadata(**kwargs):
+        captured.update(kwargs)
+        return {}
+
+    monkeypatch.setattr(
+        default_state_mod, "build_attn_metadata", fake_build_attn_metadata
+    )
+
+    state = object.__new__(default_state_mod.DefaultModelState)
+    state.mm_prefix_ranges = None
+
+    # Draft runs eagerly (CUDAGraphMode.NONE) on the FULL-padded local_batch.
+    state.prepare_attn(
+        local_batch,
+        CUDAGraphMode.NONE,
+        block_tables=(),
+        slot_mappings=torch.zeros((1, 4), dtype=torch.int64),
+        attn_groups=[],
+        kv_cache_config=SimpleNamespace(kv_cache_groups=[]),
+    )
+
+    assert captured["num_reqs"] == 1
+    assert captured["is_prefilling"].shape == (1,)
+    assert captured["is_prefilling"].tolist() == [False]

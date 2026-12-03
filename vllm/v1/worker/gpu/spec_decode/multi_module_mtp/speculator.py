@@ -105,8 +105,12 @@ class MultiModuleMTPSpeculator(DraftModelSpeculator):
         )
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
+        if self.vllm_config.parallel_config.prefill_context_parallel_size > 1:
+            # Multi-module MTP under PCP restores per-step hidden states across
+            # PCP ranks using dynamic per-batch gather indices, so run eagerly.
+            cudagraph_mode = CUDAGraphMode.NONE
         # Compiled piecewise graphs do not specialize the Python module index.
-        if (
+        elif (
             cudagraph_mode.has_piecewise_cudagraphs()
             and not is_breakable_cudagraph_enabled(self.vllm_config.compilation_config)
         ):
@@ -198,6 +202,17 @@ class MultiModuleMTPSpeculator(DraftModelSpeculator):
             input_batch.query_start_loc[: num_reqs + 1]
         )
 
+        use_pcp_partition = (
+            self.pcp_manager is not None
+            and not dummy_run
+            and self.pcp_manager.is_active_global_batch(input_batch)
+        )
+        if use_pcp_partition:
+            assert self.pcp_manager is not None
+            last_hidden_states = self.pcp_manager.restore_hidden_states(
+                last_hidden_states
+            )
+
         self._prepare_inputs(
             last_hidden_states,
             input_batch,
@@ -210,11 +225,22 @@ class MultiModuleMTPSpeculator(DraftModelSpeculator):
             mm_inputs,
         )
 
-        # When all requests are decoding (no true prefills), each has
-        # num_speculative_steps + 1 tokens, enabling FULL graph replay.
+        # Compute uniform_token_count from the global batch to match the
+        # target's dp_sync_state when DP > 1.
         uniform_token_count = get_uniform_decode_token_count(
             num_reqs, num_tokens, max_query_len, input_batch.decode_graph_eligible
         )
+
+        if use_pcp_partition:
+            return self._propose_pcp(
+                input_batch=input_batch,
+                num_reqs=num_reqs,
+                num_tokens=num_tokens,
+                uniform_token_count=uniform_token_count,
+                dp_sync_state=dp_sync_state,
+                is_profile=is_profile,
+            )
+
         batch_desc, batch_sync = dispatch_cg_and_sync_dp(
             self.cudagraph_manager,
             num_reqs,
@@ -233,21 +259,14 @@ class MultiModuleMTPSpeculator(DraftModelSpeculator):
         # Rebuild the slot mappings and attention metadata.
         skip_attn = dummy_run and skip_attn_for_dummy_run
         if not skip_attn:
-            # Build the slot mappings and attention metadata.
-            slot_mappings_tensor = self.block_tables.compute_slot_mappings(
-                self.idx_mapping[:num_reqs],
-                self.input_buffers.query_start_loc,
-                self.input_buffers.positions,
-                batch_desc.num_tokens,
-            )
-            # Apply padding values to slots not corresponding to real draft
-            # tokens to prevent stale value writes.
-            pad_trailing_draft_slots(
-                slot_mappings_tensor,
-                self.input_buffers.query_start_loc,
-                self.last_token_indices[:num_reqs],
-                num_reqs,
-            )
+            if self.pcp_manager is not None:
+                slot_mappings_tensor = self.pcp_manager.get_dummy_slot_mappings(
+                    batch_desc.num_tokens
+                )
+            else:
+                slot_mappings_tensor = self._compute_draft_slot_mappings(
+                    num_reqs, batch_desc.num_tokens
+                )
             slot_mappings = build_slot_mappings_by_layer(
                 slot_mappings_tensor, self.kv_cache_config
             )
@@ -257,6 +276,7 @@ class MultiModuleMTPSpeculator(DraftModelSpeculator):
                 query_start_loc_np=input_batch.query_start_loc_np,
                 seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
                 step=0,
+                slot_mappings=slot_mappings_tensor,
             )
             assert draft_attn_metadata is not None
             attn_metadata = draft_attn_metadata
@@ -275,6 +295,112 @@ class MultiModuleMTPSpeculator(DraftModelSpeculator):
                 num_tokens_across_dp=num_tokens_across_dp,
                 cudagraph_runtime_mode=batch_desc.cg_mode,
             )
+        return self.draft_tokens[:num_reqs]
+
+    def _cache_inputs(self, num_reqs: int) -> None:
+        cache_inputs(
+            self.input_buffers,
+            self.inputs_embeds,
+            self.hidden_states,
+            self.cached_draft_input_ids,
+            self.cached_draft_input_embeds,
+            self.cached_target_hidden_states,
+            self.num_cached_tokens,
+            self.last_token_indices[:num_reqs],
+            self.idx_mapping[:num_reqs],
+            num_reqs,
+            self.num_speculative_steps,
+            use_input_embeds=self.inputs_embeds is not None,
+        )
+
+    def _compute_draft_slot_mappings(
+        self, num_reqs: int, num_tokens: int
+    ) -> torch.Tensor:
+        slot_mappings = self.block_tables.compute_slot_mappings(
+            self.idx_mapping[:num_reqs],
+            self.input_buffers.query_start_loc,
+            self.input_buffers.positions,
+            num_tokens,
+        )
+        # Apply padding values to slots not corresponding to real draft
+        # tokens to prevent stale value writes.
+        pad_trailing_draft_slots(
+            slot_mappings,
+            self.input_buffers.query_start_loc,
+            self.last_token_indices[:num_reqs],
+            num_reqs,
+        )
+        return slot_mappings
+
+    def _propose_pcp(
+        self,
+        input_batch: InputBatch,
+        num_reqs: int,
+        num_tokens: int,
+        uniform_token_count: int | None,
+        dp_sync_state: DPSyncState | None,
+        is_profile: bool,
+    ) -> torch.Tensor:
+        assert self.pcp_manager is not None
+        # Snapshot trailing global tokens before partitioning hidden_states
+        # so every PCP rank keeps an identical re-prefill cache even when
+        # decode ownership rotates across steps.
+        self._cache_inputs(num_reqs)
+
+        global_slot_mappings = self._compute_draft_slot_mappings(num_reqs, num_tokens)
+        draft_local_batch, local_block_tables, gathered_slot_mappings = (
+            self.pcp_manager.prepare_multi_module_draft(
+                input_batch,
+                self.input_buffers.input_ids,
+                self.input_buffers.positions,
+                self.input_buffers.seq_lens[:num_reqs],
+                global_slot_mappings=global_slot_mappings,
+            )
+        )
+        try:
+            batch_desc, batch_sync = dispatch_cg_and_sync_dp(
+                self.cudagraph_manager,
+                draft_local_batch.num_reqs,
+                draft_local_batch.num_tokens_after_padding,
+                uniform_token_count=uniform_token_count,
+                dp_size=self.dp_size,
+                dp_rank=self.dp_rank,
+                need_eager=is_profile,
+                dp_sync_state=dp_sync_state,
+                parallel_config=self.vllm_config.parallel_config,
+            )
+            num_tokens_across_dp = (
+                batch_sync.num_tokens_across_dp if batch_sync is not None else None
+            )
+            slot_mappings = build_slot_mappings_by_layer(
+                gathered_slot_mappings, self.kv_cache_config
+            )
+            attn_metadata = self.model_state.prepare_attn(
+                draft_local_batch,
+                batch_desc.cg_mode,
+                local_block_tables,
+                gathered_slot_mappings,
+                self.attn_groups,
+                self.kv_cache_config,
+            )
+            local_hidden_states = self.pcp_manager.gather_draft_tensor(
+                self.hidden_states
+            )
+            self.hidden_states[: local_hidden_states.shape[0]].copy_(
+                local_hidden_states
+            )
+            self._prepare_eplb_forward(draft_local_batch.num_tokens)
+            self._generate_drafts(
+                num_reqs,
+                batch_desc.num_tokens,
+                attn_metadata,
+                slot_mappings,
+                num_tokens_across_dp=num_tokens_across_dp,
+                cudagraph_runtime_mode=batch_desc.cg_mode,
+                skip_cache_inputs=True,
+            )
+        finally:
+            self.pcp_manager.clear_draft_prefill()
         return self.draft_tokens[:num_reqs]
 
     # Each MTP module may carry its own LM head, selected by spec_step_idx.
@@ -298,6 +424,20 @@ class MultiModuleMTPSpeculator(DraftModelSpeculator):
         spec_module_idx: int,
         cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        input_buffers: InputBatch | InputBuffers = self.input_buffers
+        is_padding = None
+        inputs_embeds = (
+            self.inputs_embeds[:num_tokens] if self.inputs_embeds is not None else None
+        )
+        if self.pcp_manager is not None:
+            input_buffers, is_padding = self.pcp_manager.get_draft_input_buffers(
+                self.input_buffers, num_tokens
+            )
+            if (
+                self.inputs_embeds is not None
+                and self.pcp_manager.draft_prefill_batch is not None
+            ):
+                inputs_embeds = self.pcp_manager.gather_draft_tensor(self.inputs_embeds)
         batch_descriptor = BatchDescriptor(num_tokens=num_tokens)
         with set_forward_context(
             attn_metadata,
@@ -307,16 +447,13 @@ class MultiModuleMTPSpeculator(DraftModelSpeculator):
             num_tokens_across_dp=num_tokens_across_dp,
             slot_mapping=slot_mappings,
             batch_descriptor=batch_descriptor,
+            is_padding=is_padding,
         ):
             model_inputs = dict(
-                input_ids=self.input_buffers.input_ids[:num_tokens],
-                positions=self.input_buffers.positions[:num_tokens],
+                input_ids=input_buffers.input_ids[:num_tokens],
+                positions=input_buffers.positions[:num_tokens],
                 hidden_states=self.hidden_states[:num_tokens],
-                inputs_embeds=(
-                    self.inputs_embeds[:num_tokens]
-                    if self.inputs_embeds is not None
-                    else None
-                ),
+                inputs_embeds=inputs_embeds,
                 spec_step_idx=spec_module_idx,
             )
             if cudagraph_runtime_mode == CUDAGraphMode.PIECEWISE:
@@ -414,6 +551,7 @@ class MultiModuleMTPSpeculator(DraftModelSpeculator):
         slot_mappings: dict[str, torch.Tensor] | None,
         num_tokens_across_dp: torch.Tensor | None,
         cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
+        skip_cache_inputs: bool = False,
     ) -> None:
         last_token_indices = self.last_token_indices[:num_reqs]
         positions = self.input_buffers.positions[last_token_indices]
@@ -426,21 +564,14 @@ class MultiModuleMTPSpeculator(DraftModelSpeculator):
         # Cache the trailing token's ids, hidden states (and embeddings for
         # MM models), which are needed if the trailing tokens are re-prefilled
         # during the next decode step.
-        cache_inputs(
-            self.input_buffers,
-            self.inputs_embeds,
-            self.hidden_states,
-            self.cached_draft_input_ids,
-            self.cached_draft_input_embeds,
-            self.cached_target_hidden_states,
-            self.num_cached_tokens,
-            last_token_indices,
-            idx_mapping,
-            num_reqs,
-            self.num_speculative_steps,
-            use_input_embeds=self.inputs_embeds is not None,
-        )
+        if not skip_cache_inputs:
+            self._cache_inputs(num_reqs)
 
+        pcp_draft_batch = (
+            self.pcp_manager.draft_prefill_batch
+            if self.pcp_manager is not None
+            else None
+        )
         for step in range(self.num_speculative_steps):
             # Update the current draft step.
             self.current_draft_step.fill_(step)
@@ -454,6 +585,12 @@ class MultiModuleMTPSpeculator(DraftModelSpeculator):
                 spec_module_idx=step,
                 cudagraph_runtime_mode=cudagraph_runtime_mode,
             )
+
+            if pcp_draft_batch is not None:
+                assert self.pcp_manager is not None
+                last_hidden_states = self.pcp_manager.restore_hidden_states(
+                    last_hidden_states
+                )
 
             # Sample draft tokens for the current step.
             sample_hidden_states = last_hidden_states[last_token_indices]
@@ -471,6 +608,11 @@ class MultiModuleMTPSpeculator(DraftModelSpeculator):
             self.draft_tokens[:num_reqs, step] = draft_tokens
             if step < self.num_speculative_steps - 1:
                 self.hidden_states[:num_tokens] = hidden_states
+                if (
+                    pcp_draft_batch is not None
+                    and num_tokens > pcp_draft_batch.num_tokens
+                ):
+                    self.hidden_states[pcp_draft_batch.num_tokens : num_tokens].zero_()
                 # Mid-prefill requests append the known future prefill token
                 # instead of the sampled draft.
                 overrides = self.draft_input_id_overrides[:num_reqs, step]
@@ -491,6 +633,11 @@ class MultiModuleMTPSpeculator(DraftModelSpeculator):
                     idx_mapping,
                     num_reqs,
                 )
+                if pcp_draft_batch is not None:
+                    assert self.pcp_manager is not None
+                    self.pcp_manager.refresh_draft_input_ids(
+                        self.input_buffers.input_ids
+                    )
                 # Advance the draft sampling key.
                 sample_src_positions += 1
 
