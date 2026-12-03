@@ -42,6 +42,7 @@ from vllm.v1.attention.backends.utils import (
     dcp_global_to_local_index,
     get_dcp_local_seq_lens,
 )
+from vllm.v1.attention.ops import rocm_sp_shardq as sp_shardq
 from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
     rocm_sparse_attn_decode_bf16,
     rocm_sparse_attn_prefill,
@@ -1518,7 +1519,7 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
         w, me = self.dcp_world_size, self.dcp_rank
         il, bs = md.cp_kv_cache_interleave_size, md.block_size
         n_req, d0 = md.num_prefills, md.num_decodes
-        t = q.shape[0]
+        t = sp_shardq.prefill_rows(q.shape[0])
         dev = q.device
         rows_u8, stride_rows = flat_kv_row_view(kv_c_and_k_pe_cache, bs)
         rows_u8 = rows_u8.view(torch.uint8)
@@ -1559,6 +1560,9 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
                 md.topk_tokens,
                 512,
             )
+        if sp_shardq.attend(self, gathered, idx, md, kv_scale, kv_scale_is_one):
+            # SP ShardQ attended its own rows and wrote their o_proj output.
+            return q.new_empty((0, q.shape[1], self.kv_lora_rank))
         indptr = torch.arange(t + 1, dtype=torch.int32, device=dev) * md.topk_tokens
 
         out = torch.empty(

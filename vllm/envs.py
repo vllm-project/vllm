@@ -232,6 +232,7 @@ if TYPE_CHECKING:
     VLLM_K3_LATENT_NORM_UP_PROJ: bool = True
     VLLM_K3_SP_PREFILL: bool = False
     VLLM_K3_SP_PREFILL_MIN_TOKENS: int = 4096
+    VLLM_K3_SP_SHARDQ: bool = False
     VLLM_K3_FUSED_INDEXER_PREP: bool = True
     VLLM_K3_INDEXER_SAMPLED_TOPK: bool = True
     VLLM_K31_BEAT_MARKOV: bool = True
@@ -1825,6 +1826,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_K3_SP_PREFILL_MIN_TOKENS": lambda: int(
         os.getenv("VLLM_K3_SP_PREFILL_MIN_TOKENS", "4096")
     ),
+    # With VLLM_K3_SP_PREFILL: each rank attends only its own prefill rows of a
+    # sparse MLA layer, with all heads (vllm/v1/attention/ops/rocm_sp_shardq.py).
+    "VLLM_K3_SP_SHARDQ": lambda: bool(int(os.getenv("VLLM_K3_SP_SHARDQ", "0"))),
     # Kimi-K3.1 MXFP4 indexer on ROCm: fold the key LayerNorm and the top-k
     # -1 fill into the key quantize/store launch, and the FP32 head weight
     # scaling and tile start clamp into the query quantize launch.

@@ -293,6 +293,7 @@ from vllm.v1.attention.backends.utils import (
     get_num_attention_heads_from_layers,
     split_decodes_and_prefills,
 )
+from vllm.v1.attention.ops import rocm_sp_shardq as sp_shardq
 from vllm.v1.attention.ops.dcp import MLADCPManager
 from vllm.v1.attention.ops.merge_attn_states import merge_attn_states
 from vllm.v1.attention.ops.pcp import (
@@ -1005,6 +1006,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             return output.fill_(0)
 
         fp8_attention = is_quantized_kv_cache(self.kv_cache_dtype)
+        q = sp_shardq.enter(self, q, attn_metadata, q_dcp_replicated, quant_key)
 
         num_actual_toks = attn_metadata.num_actual_tokens
         if self.use_pcp and self.impl.dcp_world_size > 1 and quant_key is not None:
@@ -1117,7 +1119,19 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 mqa_pe_padded.copy_(mqa_q_pe)
                 mqa_q_pe = mqa_pe_padded
 
-            if self.is_aiter_triton_fp4_bmm_enabled:
+            # SP ShardQ builds its prefill rows' queries: only decode rows here.
+            sp_shardq_take = sp_shardq.taking()
+            sp_shardq_empty = False
+            if sp_shardq_take:
+                sp_nd = sp_shardq.num_decode()
+                mqa_q_nope = mqa_q_nope[:, :sp_nd]
+                mqa_q_pe = mqa_q_pe[:sp_nd]
+                sp_shardq_empty = sp_nd == 0
+            if sp_shardq_empty:
+                mqa_ql_nope = mqa_q_pe.new_empty(
+                    (0, mqa_q_pe.shape[1], self.kv_lora_rank)
+                )
+            elif self.is_aiter_triton_fp4_bmm_enabled:
                 mqa_ql_nope = rocm_aiter_ops.batched_gemm_a16wfp4(
                     mqa_q_nope,
                     self.W_K,
@@ -1188,7 +1202,11 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                     mqa_ql_nope = mqa_q_nope.new_empty((B, N, L))
                     torch.bmm(mqa_q_nope, W_UK_T, out=mqa_ql_nope.transpose(0, 1))
 
-            if fp8_attention and self.impl.supports_quant_query_input:
+            if (
+                fp8_attention
+                and self.impl.supports_quant_query_input
+                and not sp_shardq_empty
+            ):
                 assert mqa_ql_nope.shape[0] == mqa_q_pe.shape[0]
                 assert mqa_ql_nope.shape[1] == mqa_q_pe.shape[1]
                 mqa_q = self._decode_concat_quant_fp8_op(
@@ -1238,7 +1256,8 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                     self._k_scale,
                     self._k_scale_float == 1.0,
                 )
-                self._v_up_proj(prefill_out, out=output[nd:num_mqa_tokens])
+                if not sp_shardq_take:
+                    self._v_up_proj(prefill_out, out=output[nd:num_mqa_tokens])
                 kvgather_rows = num_mqa_tokens - nd
                 mqa_output_slice = output[:nd]
             if num_mqa_tokens > kvgather_rows:
@@ -1380,6 +1399,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
 
         if self.use_pcp and output_padded.shape[0] > num_actual_toks:
             output_padded[num_actual_toks:].zero_()
+        sp_shardq.leave(self, output)
         return output_padded
 
     def _dcp_decode_rows(

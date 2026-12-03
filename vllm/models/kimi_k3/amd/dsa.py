@@ -51,6 +51,7 @@ from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.attention.backends.mla import indexer as v32_indexer
 from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerMetadata
 from vllm.v1.attention.backends.mla.sparse_utils import flat_kv_row_view
+from vllm.v1.attention.ops import rocm_sp_shardq as sp_shardq
 from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
     indexer_k_quant_and_cache_triton,
     rocm_aiter_sparse_attn_indexer,
@@ -1107,13 +1108,21 @@ class KimiK3DSAMultiStreamMLAWrapper(MultiHeadLatentAttentionWrapper):
         k_pe = k_pe.unsqueeze(1)
         gate = torch.ops.vllm.kimi_dsa_ms_indexer(hidden_states, q_c, token, name)
         self.mla_attn.impl.record_logical_topk_ready()  # type: ignore[attr-defined]
-        q = self.q_b_proj(q_c)[0].view(-1, self.num_heads, self.qk_head_dim)
+        # SP ShardQ: the attention op then builds the query and the o_proj rows.
+        q = None
+        if not skip_o_proj and self.ms_state.stage != 1:
+            q = sp_shardq.capture(self, hidden_states, q_c, gate)
+        shardq = q is not None
+        if q is None:
+            q = self.q_b_proj(q_c)[0].view(-1, self.num_heads, self.qk_head_dim)
         attn_out = self.mla_attn(
             q,
             kv_c_normed,
             k_pe,
             output_shape=(hidden_states.shape[0], self.num_heads * self.v_head_dim),
         )
+        if shardq:
+            return self.o_proj(attn_out)[0]
         attn_out = torch.ops.vllm.kimi_dsa_ms_join(
             attn_out, gate, hidden_states, q_c, name
         )
