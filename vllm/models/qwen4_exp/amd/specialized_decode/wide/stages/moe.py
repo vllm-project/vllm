@@ -893,7 +893,11 @@ def small_work(s: Shape) -> dict[str, int]:
         panel=x4,
         acts=0,
         contrib=acts,
-        words=max(x4 + staged + WAVES * TILE * 4, x4 + TILE * 64, acts + A * TILE),
+        words=max(
+            x4 + staged + ROUTER_GROUPS * WAVES * TILE * 4,
+            x4 + TILE * 64,
+            acts + A * TILE,
+        ),
     )
 
 
@@ -995,6 +999,10 @@ def mlp(g, s: Shape, gemm, ml, x, w: Weights, b: Bufs, xch, end_phase, pre=None)
 
 ROUTER_ROWS = -(-E_ALL // BLOCKS)  # gate rows a CTA: c, c + BLOCKS, ..
 ROUTER_STEPS = HIDDEN // (WAVES * 32)  # a wave's K quarter in 32-wide MFMA steps
+# lane groups of the MFMA tile holding them (4 rows a group): 1 on 256 CTAs
+# (3 rows), 2 on 128 (5)
+ROUTER_GROUPS = -(-ROUTER_ROWS // 4)
+assert ROUTER_ROWS <= TILE
 
 
 def prefetch(g, s: Shape, w: Weights):
@@ -1070,16 +1078,32 @@ def router_gemv(g, lds, wl, x, part, rows: int):
         a = w_on.select(a, zeros(4, fx.Int32))
         b = x_on.select(b, zeros(4, fx.Int32))
         acc = mfma_bf16(a.bitcast(fx.BFloat16), b.bitcast(fx.BFloat16), acc)
-    # lanes 0..15 hold rows 0..3 of token ``lane``
-    if grp == 0:
-        lds_st(lds.red + (wave * TILE + r) * 4, acc.bitcast(fx.Int32))
+    # lanes 16 j .. 16 j + 15 hold rows 4 j .. 4 j + 3 of token ``lane % 16``;
+    # group j's wave sums at ``red[j][wave][token]``
+    if const_expr(ROUTER_GROUPS == 1):
+        if grp == 0:
+            lds_st(lds.red + (wave * TILE + r) * 4, acc.bitcast(fx.Int32))
+    else:
+        if grp < ROUTER_GROUPS:
+            lds_st(
+                lds.red + ((grp * WAVES + wave) * TILE + r) * 4, acc.bitcast(fx.Int32)
+            )
     fx.barrier()
+
+    def wave_sums(w):
+        out = []
+        for j in range_constexpr(ROUTER_GROUPS):
+            first = (j * WAVES + w) * TILE
+            at = lds.red + ((first + r) if first else r) * 4
+            out.append(lds_ld(at, 4).bitcast(fx.Float32))
+        return out
+
     if (wave == 0) & (grp == 0) & (r < rows):
-        sums = lds_ld(lds.red + r * 4, 4).bitcast(fx.Float32)
-        tot = [sums[e] for e in range(ROUTER_ROWS)]
+        sums = wave_sums(0)
+        tot = [sums[e // 4][e % 4] for e in range(ROUTER_ROWS)]
         for w in range_constexpr(1, WAVES):
-            more = lds_ld(lds.red + (w * TILE + r) * 4, 4).bitcast(fx.Float32)
-            tot = [tot[e] + more[e] for e in range(ROUTER_ROWS)]
+            more = wave_sums(w)
+            tot = [tot[e] + more[e // 4][e % 4] for e in range(ROUTER_ROWS)]
         for e in range_constexpr(ROUTER_ROWS):
             if g.bid + BLOCKS * e < E_ALL:
                 st(
@@ -1413,27 +1437,50 @@ def small_down(g, s, lds, w, b, sc, xch):
     with the routing weights to `y`; the line group's last owner pushes its
     lines. The first units' down weights depend only on the schedule: they
     are issued with the activation rows' loads (`stage_acts`)."""
-    A, rows = s.assignments, s.rows
+    A = s.assignments
     assert A <= THREADS, "a thread an assignment"
     tile = g.bid
     if tile < OWNERS:
-        pending = stage_acts(g, s, lds, sc, lambda: down_issue(g, s, lds, w))
+        pending = stage_acts(g, s, lds, sc, lambda: down_issue(g, s, lds, w, tile))
         fx.barrier()
-        down_units(g, s, lds, w, pending)
-        fx.barrier()
-        if g.tid < rows * TILE:
-            r, c = g.tid // TILE, g.tid % TILE
-            y = fx.Float32(0.0)
-            for j in range_constexpr(SLOTS):
-                wj = lds_ld(lds.wts + r * SLOTS + j).bitcast(fx.Float32)
-                cj = lds_ld(lds.contrib + (r * SLOTS + j) * TILE + c).bitcast(
-                    fx.Float32
-                )
-                y = y + wj * cj
-            st(sc.y, r * HIDDEN + tile * TILE + c, y, CM_DEV)
-        grp = tile // LINE_OWNERS
-        if fold_arrive(g, grp, LINE_OWNERS):
-            push_group(g, xch, sc.y, grp, rows)
+        _own_tile(g, s, lds, w, sc, tile, pending)
+        if const_expr(OWNERS <= BLOCKS):
+            _own_arrive(g, xch, sc, tile, s.rows)
+    if const_expr(OWNERS > BLOCKS):
+        # on fewer CTAs than owners a CTA owns tiles `bid, bid + BLOCKS, ..`,
+        # on the activation rows it staged for its first; every tile's sums
+        # are stored before its first arrival (arriving between tiles broke
+        # the later tiles' sums)
+        for tile in range(g.bid + BLOCKS, OWNERS, BLOCKS):
+            fx.barrier()  # the previous tile's sums read `contrib`
+            _own_tile(g, s, lds, w, sc, tile, down_issue(g, s, lds, w, tile))
+        for tile in range(g.bid, OWNERS, BLOCKS):
+            _own_arrive(g, xch, sc, tile, s.rows)
+
+
+@traced
+def _own_arrive(g, xch, sc, tile, rows: int):
+    """Owner `tile`'s arrival at its line group; the last pushes its lines."""
+    grp = tile // LINE_OWNERS
+    if fold_arrive(g, grp, LINE_OWNERS):
+        push_group(g, xch, sc.y, grp, rows)
+
+
+@traced
+def _own_tile(g, s, lds, w, sc, tile, pending):
+    """Output tile `tile`'s down projection of every unit, its weighted slot
+    sums to `y`."""
+    rows = s.rows
+    down_units(g, s, lds, w, tile, pending)
+    fx.barrier()
+    if g.tid < rows * TILE:
+        r, c = g.tid // TILE, g.tid % TILE
+        y = fx.Float32(0.0)
+        for j in range_constexpr(SLOTS):
+            wj = lds_ld(lds.wts + r * SLOTS + j).bitcast(fx.Float32)
+            cj = lds_ld(lds.contrib + (r * SLOTS + j) * TILE + c).bitcast(fx.Float32)
+            y = y + wj * cj
+        st(sc.y, r * HIDDEN + tile * TILE + c, y, CM_DEV)
 
 
 @traced
@@ -1481,10 +1528,10 @@ def _down_unit(g, s, lds, i):
     return live, expert, lds_ld(lds.index + s.token_base + start + token), count
 
 
-def _down_weights(g, s, lds, w, i):
-    """Unit `i`'s down weights of output tile `bid` (every K step; K past
+def _down_weights(g, s, lds, w, tile, i):
+    """Unit `i`'s down weights of output tile `tile` (every K step; K past
     `ri` is padding) and their scale words."""
-    tile, lane = g.bid, g.lane
+    lane = g.lane
     live, expert, _, _ = _down_unit(g, s, lds, i)
     db = w.w2 + fx.Int64(expert) * fx.Int64(s.w2_bytes)
     ds = w.w2s + fx.Int64(expert) * fx.Int64(s.w2_scale_bytes)
@@ -1531,27 +1578,28 @@ def _wave_units(s) -> int:
     return -(-(s.rows * TOPK + 1) // WAVES)
 
 
-def down_issue(g, s, lds, w):
+def down_issue(g, s, lds, w, tile):
     """The down weights of the wave's first `DOWN_AHEAD` units of output
-    tile `bid`, for `down_units`."""
+    tile `tile`, for `down_units`."""
     return [
-        _down_weights(g, s, lds, w, i) for i in range(min(DOWN_AHEAD, _wave_units(s)))
+        _down_weights(g, s, lds, w, tile, i)
+        for i in range(min(DOWN_AHEAD, _wave_units(s)))
     ]
 
 
 @traced
-def down_units(g, s, lds, w, pending):
-    """Wave `w`: units `w, w + 4, ..` of output tile `bid`, each a K
+def down_units(g, s, lds, w, tile, pending):
+    """Wave `w`: units `w, w + 4, ..` of output tile `tile`, each a K
     chain over its tokens' activation rows in LDS, `DOWN_AHEAD` units'
     operands loaded ahead (`pending`: the first units' weights, issued by
     `down_issue`); a token's 16 results to `lds.contrib[(row, slot)]`."""
     lane = g.lane
     group = lane // TILE
-    odd = g.bid % 2
+    odd = tile % 2
     units = _wave_units(s)
 
     def issue(i):
-        return _down_weights(g, s, lds, w, i), _down_acts(g, s, lds, i)
+        return _down_weights(g, s, lds, w, tile, i), _down_acts(g, s, lds, i)
 
     ring = [(p, _down_acts(g, s, lds, i)) for i, p in enumerate(pending)]
     for i in range_constexpr(units):

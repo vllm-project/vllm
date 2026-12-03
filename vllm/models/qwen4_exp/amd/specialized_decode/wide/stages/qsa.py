@@ -59,7 +59,12 @@ def partial_words(sh, rows: int) -> int:
     return qkv_plan(sh).partial_words(rows) + ix_plan().partial_words(rows)
 
 
-assert all(qkv_plan(shard(tp)).units + ix_plan().units <= BLOCKS for tp in TPS)
+# the ix units follow the qkv units on the grid (`proj`): on 256 CTAs a CTA
+# runs one of the two, on fewer the CTAs past the qkv units' last round take
+# them
+assert BLOCKS < 256 or all(
+    qkv_plan(shard(tp)).units + ix_plan().units <= BLOCKS for tp in TPS
+)
 assert all(qkv_plan(shard(tp)).groups <= FOLD_IX[tp] for tp in TPS)
 
 

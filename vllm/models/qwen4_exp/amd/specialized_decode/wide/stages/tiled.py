@@ -53,7 +53,6 @@ from vllm.models.qwen4_exp.amd.specialized_decode.wide.common.ops import (
     zeros,
 )
 from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import (
-    BLOCKS,
     THREADS,
     WAVES,
 )
@@ -627,9 +626,9 @@ def unit_preload(gemm, weights, plan, bid):
     """Past `RESIDENT_MAX`, the weight loads of `run`'s first chunks
     (`Gemm.preload`) of CTA `bid`'s unit of `plan`, for
     `gemm_units(pending=...)`: issued in an earlier phase (weights do not
-    depend on it), so they land while the grid waits. `plan` has at most one
-    unit a CTA; a CTA without one issues no request."""
-    assert plan.units <= BLOCKS, (plan.units, BLOCKS)
+    depend on it), so they land while the grid waits. They are the CTA's first
+    unit's (`gemm_units` runs its others without); a CTA without one issues no
+    request."""
     live = bid < i32(plan.units)
     _, split, _, rows = unit_rows(plan, live.select(bid, i32(0)), gemm.tid)
     return gemm.preload(weights, rows, split * i32(plan.per), plan.per, live)

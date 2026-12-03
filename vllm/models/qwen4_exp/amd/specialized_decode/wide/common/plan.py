@@ -41,7 +41,9 @@ def source_digest() -> str:
 
 def key_tuple(key) -> tuple:
     """`key`'s (field name, value) pairs, every value a scalar, then the
-    kernel sources' digest."""
+    grid (`layout.BLOCKS`) and the kernel sources' digest."""
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide import layout
+
     out = []
     for f in fields(key):
         value = getattr(key, f.name)
@@ -51,6 +53,7 @@ def key_tuple(key) -> tuple:
                 "be a scalar to reach the JIT cache key"
             )
         out.append((f.name, value))
+    out.append(("blocks", layout.BLOCKS))
     out.append(("sources", source_digest()))
     return tuple(out)
 

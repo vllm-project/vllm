@@ -179,11 +179,15 @@ def proj(g, gemm, w, b, rows: int, fold0: int, pending=None, tag=None):
 
     epilogue, after = tiled.fold(g, gemm, plan, b.part, fold0, finish)
     bplan = ba_plan(b)
-    if plan.units > BLOCKS or plan.per * plan.splits != BA_SPLITS:
-        raise ValueError("the [b | a] chunks ride on one projection unit a CTA")
+    if plan.per * plan.splits != BA_SPLITS:
+        raise ValueError("the [b | a] chunks ride on the projection units")
     if plan.per * bplan.groups > plan.groups:
         raise ValueError("a [b | a] row block's chunks need a projection group each")
     loads, ba_loads = (None, None) if pending is None else pending
+    if const_expr(plan.units > BLOCKS):
+        # `pending` holds the CTA's first unit's chunk only: every unit
+        # issues its own
+        ba_loads = None
     bw = ba_weights(w)
     if tag is None:
         ba_epi = tiled.partial_epilogue(gemm, bplan, b.ba)
@@ -276,8 +280,9 @@ def _proj_streamed(g, gemm, w, b, rows: int, fold0: int, pending, plan, source):
         epilogue(unit, split, first_row, lane, acc)
         stage(first_row, lane)
 
-    # the staged loads are the CTA's one unit's (its one weight tile)
-    assert late or (plan.units == BLOCKS and plan.mtiles == 1), plan.units
+    # the staged loads are the current unit's (its one weight tile), read by
+    # its own fold
+    assert late or plan.mtiles == 1, plan.mtiles
     tiled.gemm_units(
         g.bid,
         BLOCKS,
