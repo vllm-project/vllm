@@ -460,6 +460,11 @@ async def test_render_responses_carries_reasoning_parser_kwargs(
         BaseRenderer.resolve_chat_params.__get__(online.renderer),
     )
     monkeypatch.setattr(
+        online.renderer,
+        "resolve_responses_chat_params",
+        BaseRenderer.resolve_responses_chat_params.__get__(online.renderer),
+    )
+    monkeypatch.setattr(
         online,
         "effective_chat_template_kwargs",
         (OnlineRenderer.effective_chat_template_kwargs.__get__(online)),

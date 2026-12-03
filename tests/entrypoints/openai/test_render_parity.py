@@ -232,6 +232,9 @@ def online_renderer(model_config: MockModelConfig, request) -> OnlineRenderer:
     renderer.tokenizer = MagicMock()
     renderer.chat_template_config = ChatTemplateConfig()
     renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(renderer)
+    renderer.resolve_responses_chat_params = (
+        BaseRenderer.resolve_responses_chat_params.__get__(renderer)
+    )
     renderer.mm_request_policy = MultiModalRequestPolicy(trust_request_mm_kwargs=True)
 
     return OnlineRenderer(

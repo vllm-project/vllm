@@ -78,6 +78,31 @@ def test_chat_render_reserves_hf_tokenizer_output_options(local_chat_model, key,
         assert key in error["message"]
 
 
+def test_responses_render_preserves_explicit_custom_values(local_chat_model):
+    template = (
+        "{{ 'rendered' if reasoning_strength == 'auto' and custom_value is none "
+        "and enable_thinking is undefined else 'missing' }}"
+    )
+    with RemoteLaunchRenderServer(
+        local_chat_model, ["--tokenizer-mode", "hf", "--chat-template", template]
+    ) as server:
+        response = httpx.post(
+            server.url_for("v1/responses/render"),
+            json={
+                "input": "Hello",
+                "chat_template_kwargs": {
+                    "reasoning_strength": "auto",
+                    "custom_value": None,
+                    "enable_thinking": None,
+                },
+            },
+            timeout=10,
+        )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["token_ids"] == [3]
+
+
 @pytest.mark.parametrize(
     ("model", "budget", "cache_gb", "device_normalize"),
     [

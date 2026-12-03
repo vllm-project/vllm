@@ -209,9 +209,12 @@ class OnlineRenderer:
     def effective_chat_template_kwargs(
         self, request: ChatCompletionRequest | ResponsesRequest
     ) -> dict[str, Any]:
-        return self.renderer.resolve_chat_params(
-            request.build_chat_params()
-        ).chat_template_kwargs
+        resolve = (
+            self.renderer.resolve_responses_chat_params
+            if isinstance(request, ResponsesRequest)
+            else self.renderer.resolve_chat_params
+        )
+        return resolve(request.build_chat_params()).chat_template_kwargs
 
     async def render_chat(
         self,
@@ -811,7 +814,12 @@ class OnlineRenderer:
         )
         if tok_params is None:
             tok_params = request.build_tok_params(self.model_config)
-        chat_params = renderer.resolve_chat_params(
+        resolve = (
+            renderer.resolve_responses_chat_params
+            if isinstance(request, ResponsesRequest)
+            else renderer.resolve_chat_params
+        )
+        chat_params = resolve(
             request.build_chat_params(),
             template_kwargs={
                 "tools": tool_dicts,

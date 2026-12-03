@@ -86,6 +86,15 @@ from vllm.v1.metrics.stats import RequestStateStats
 pytestmark = pytest.mark.skip_global_cleanup
 
 
+def _mock_responses_renderer(**kwargs) -> MagicMock:
+    renderer = MagicMock(chat_template_config=None, **kwargs)
+    renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(renderer)
+    renderer.resolve_responses_chat_params = (
+        BaseRenderer.resolve_responses_chat_params.__get__(renderer)
+    )
+    return renderer
+
+
 def _new_online_renderer() -> OnlineRenderer:
     renderer = OnlineRenderer.__new__(OnlineRenderer)
     renderer.exclude_tools_when_tool_choice_none = False
@@ -356,10 +365,7 @@ def test_response_created_event_uses_public_json_schema_alias() -> None:
 async def test_online_renderer_renders_non_harmony_responses_with_explicit_history(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    base_renderer = MagicMock(chat_template_config=None, is_mistral_tokenizer=False)
-    base_renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(
-        base_renderer
-    )
+    base_renderer = _mock_responses_renderer(is_mistral_tokenizer=False)
     base_renderer.chat_template_config = ChatTemplateConfig(
         chat_template="server-template",
         chat_template_content_format="string",
@@ -968,10 +974,7 @@ class TestInitializeToolSessions:
         engine_client.model_config = model_config
 
         engine_client.input_processor = MagicMock()
-        engine_client.renderer = MagicMock(chat_template_config=None)
-        engine_client.renderer.resolve_chat_params = (
-            BaseRenderer.resolve_chat_params.__get__(engine_client.renderer)
-        )
+        engine_client.renderer = _mock_responses_renderer()
 
         models = MagicMock()
 
@@ -1350,10 +1353,7 @@ class TestValidateGeneratorInput:
         engine_client.model_config = model_config
 
         engine_client.input_processor = MagicMock()
-        engine_client.renderer = MagicMock(chat_template_config=None)
-        engine_client.renderer.resolve_chat_params = (
-            BaseRenderer.resolve_chat_params.__get__(engine_client.renderer)
-        )
+        engine_client.renderer = _mock_responses_renderer()
 
         models = MagicMock()
 
@@ -1411,10 +1411,7 @@ def _make_qwen3_serving() -> tuple[OpenAIServingResponses, _Qwen3FakeTokenizer]:
     model_config.get_diff_sampling_param.return_value = {}
     engine_client.model_config = model_config
     engine_client.input_processor = MagicMock()
-    engine_client.renderer = MagicMock(chat_template_config=None)
-    engine_client.renderer.resolve_chat_params = (
-        BaseRenderer.resolve_chat_params.__get__(engine_client.renderer)
-    )
+    engine_client.renderer = _mock_responses_renderer()
 
     tokenizer = _Qwen3FakeTokenizer()
     engine_client.renderer.get_tokenizer.return_value = tokenizer
@@ -1804,10 +1801,7 @@ def _make_serving_instance(
     model_config.get_diff_sampling_param.return_value = {}
     engine_client.model_config = model_config
     engine_client.input_processor = MagicMock()
-    engine_client.renderer = MagicMock(chat_template_config=None)
-    engine_client.renderer.resolve_chat_params = (
-        BaseRenderer.resolve_chat_params.__get__(engine_client.renderer)
-    )
+    engine_client.renderer = _mock_responses_renderer()
 
     return OpenAIServingResponses(
         engine_client=engine_client,
