@@ -46,6 +46,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp8Dynamic,
     kMxfp8Static,
 )
+from vllm.model_executor.utils import refill_derived
 from vllm.models.nemotron_shortcut.nvidia.moe.config import activation_clamp
 from vllm.platforms import current_platform
 from vllm.utils.flashinfer import flashinfer_cutlass_fused_moe, has_flashinfer_cutedsl
@@ -239,7 +240,7 @@ class NemotronShortcutCuteDslMxfp8Experts(mk.FusedMoEExpertsModular):
         # Checkpoint scales are row-major [E, rows, K // 32]; the kernel wants
         # the swizzled MMA layout. The originals stay on the layer.
         num_experts, intermediate, hidden = layer.w13_weight.shape
-        self._w1_sf = convert_row_major_sf_to_mma_layout(
+        w1_sf = convert_row_major_sf_to_mma_layout(
             layer.w13_weight_scale.data,
             m=intermediate,
             k=hidden,
@@ -247,17 +248,20 @@ class NemotronShortcutCuteDslMxfp8Experts(mk.FusedMoEExpertsModular):
             sf_vec_size=MXFP8_BLOCK_SIZE,
         )
         _, out_dim, intermediate = layer.w2_weight.shape
-        self._w2_sf = convert_row_major_sf_to_mma_layout(
+        w2_sf = convert_row_major_sf_to_mma_layout(
             layer.w2_weight_scale.data,
             m=out_dim,
             k=intermediate,
             num_groups=num_experts,
             sf_vec_size=MXFP8_BLOCK_SIZE,
         )
-        # MXFP8 has no global scales; the kernel takes a per-expert alpha of 1.
-        self._alpha = torch.ones(
-            num_experts, dtype=torch.float32, device=layer.w13_weight.device
-        )
+        refill_derived(self, "_w1_sf", w1_sf)
+        refill_derived(self, "_w2_sf", w2_sf)
+        # MXFP8 has no global scales. The kernel reads ones at a captured address.
+        if self._alpha is None:
+            self._alpha = torch.ones(
+                num_experts, dtype=torch.float32, device=layer.w13_weight.device
+            )
 
     @property
     def expects_unquantized_inputs(self) -> bool:
