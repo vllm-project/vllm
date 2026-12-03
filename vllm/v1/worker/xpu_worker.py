@@ -183,6 +183,12 @@ class XPUWorker(Worker):
         os.environ["LOCAL_WORLD_SIZE"] = ENV_LOCAL_WORLD_SIZE
         os.environ["LOCAL_RANK"] = str(self.local_rank)
 
+        # Use oneCCL persistent temporary buffers by default to avoid oneCCL's
+        # IPC handle cache pinning freed PyTorch tensors in VRAM.
+        os.environ.setdefault("CCL_SYCL_ALLREDUCE_TMP_BUF", "1")
+        os.environ.setdefault("CCL_SYCL_ALLGATHERV_TMP_BUF", "1")
+        os.environ.setdefault("CCL_SYCL_REDUCE_SCATTER_TMP_BUF", "1")
+
         init_worker_distributed_environment(
             self.vllm_config,
             self.rank,
