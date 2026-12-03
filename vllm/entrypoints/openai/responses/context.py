@@ -181,6 +181,32 @@ def _create_json_parse_error_messages(
     ]
 
 
+def _python_tool_code(arguments: str) -> str:
+    """Return the `code` argument of a code interpreter tool call.
+
+    The arguments are produced by the model, so a malformed one is a client
+    error: it is reported as one instead of failing the request with an
+    unhandled `KeyError`.
+    """
+    try:
+        args = json.loads(arguments)
+    except json.JSONDecodeError as e:
+        raise ValueError(
+            f"Error parsing code_interpreter tool arguments as JSON: {e}. "
+            "Please ensure the tool call arguments are valid JSON and try again."
+        ) from e
+    if not isinstance(args, dict):
+        raise ValueError(
+            "The code_interpreter tool call arguments must be a JSON object."
+        )
+    code = args.get("code")
+    if not isinstance(code, str):
+        raise ValueError(
+            "The code_interpreter tool call arguments must contain a 'code' string."
+        )
+    return code
+
+
 class SimpleContext(ConversationContext):
     """This is a context that cannot handle MCP tool calls."""
 
@@ -463,12 +489,15 @@ class ParsableContext(ConversationContext):
         tool_session: Union["ClientSession", Tool],
         last_msg: ResponseFunctionToolCall,
     ) -> list[ResponseInputOutputItem]:
+        # The arguments are validated before dispatching: the local code
+        # interpreter reads the same `code` argument, so a malformed one must
+        # not reach it either.
+        code = _python_tool_code(last_msg.arguments)
         self.called_tools.add("python")
         if isinstance(tool_session, Tool):
             return await tool_session.get_result_parsable_context(self)
-        args = json.loads(last_msg.arguments)
         param = {
-            "code": args["code"],
+            "code": code,
         }
         result = await tool_session.call_tool("python", param)
         result_str = result.content[0].text
