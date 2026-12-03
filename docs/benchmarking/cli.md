@@ -293,6 +293,14 @@ Enabling per-request metrics adds server CPU overhead, especially at high
 concurrency. Treat these as diagnostic runs rather than headline performance
 measurements.
 
+For OpenAI-compatible chat and text completions, start vLLM with
+`--per-request-spec-decode-metrics summary` and use `--save-result --save-detailed`
+to record `spec_decode_request_counts`. Each entry contains the available
+verification step count and the numbers of drafted, verified, and accepted draft
+tokens for that request. A reported zero is preserved. Failed requests and
+requests without counts have a `null` entry. The field is omitted if no request
+reports counts. See [Per-Request Acceptance Metrics](../features/speculative_decoding/acceptance_metrics.md).
+
 #### Results Visualization
 
 The `--plot-timeline` and `--plot-dataset-stats` can be used to generate respectively the requests completion timeline and dataset prompt and output tokens statistics, which can be useful for debugging purpose or for deeper analysis.
