@@ -24,11 +24,14 @@ from vllm.config import (
 )
 from vllm.config.kv_events import KVEventsConfig
 from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorRole
+from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
+    MultiKVConnectorMetadata,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.simple_cpu_offload_connector import (
     SimpleCPUOffloadConnector,
 )
 from vllm.utils.hashing import sha256
-from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.block_pool import BlockPool, ReusedBlock
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.kv_cache_utils import (
     KVCacheBlock,
@@ -533,6 +536,7 @@ def make_scheduler_output(
     *,
     new_reqs: dict[str, tuple[list[int], ...]] | None = None,
     cached_req_new_blocks: dict[str, tuple[list[int], ...] | None] | None = None,
+    reused_cached_blocks: tuple[ReusedBlock, ...] = (),
 ) -> SchedulerOutput:
     """Build a minimal SchedulerOutput with num_scheduled_tokens.
 
@@ -584,6 +588,12 @@ def make_scheduler_output(
         preempted_req_ids=set(),
         finished_req_ids=set(),
         free_encoder_mm_hashes=[],
+        kv_connector_block_state=KVConnectorBlockState(
+            req_ids=set(),
+            resolve_block_ids=lambda _: (),
+            boundary_state_offloads={},
+            reused_cached_blocks=reused_cached_blocks,
+        ),
     )
 
 
@@ -1386,6 +1396,55 @@ def test_lazy_walk_does_not_offload_past_eviction_window() -> None:
 # ---------------------------------------------------------------------------
 # Test 2g: Lazy stores the blocks the walk missed when they are reused
 # ---------------------------------------------------------------------------
+@pytest.mark.cpu_test
+def test_lazy_multiconnector_can_store_reused_blocks_when_first_is_full() -> None:
+    """Each connector can save reused blocks, regardless of another's capacity."""
+    config = _make_vllm_config()
+    config.scheduler_config.async_scheduling = False
+    config.kv_transfer_config = KVTransferConfig(
+        kv_connector="MultiConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "connectors": [
+                {
+                    "kv_connector": "SimpleCPUOffloadConnector",
+                    "kv_role": "kv_both",
+                    "kv_connector_extra_config": {
+                        "lazy_offload": True,
+                        "num_cpu_blocks": capacity,
+                    },
+                }
+                for capacity in (1, 4)  # The null block consumes the first pool.
+            ]
+        },
+    )
+    engine = create_scheduler(
+        config,
+        num_blocks=4,
+        kv_cache_config=_make_kv_cache_config(4),
+        hash_block_size=BLOCK_SIZE,
+    )
+    cache = engine.kv_cache_manager
+    previous = make_request(num_blocks=1)
+    blocks = cache.allocate_slots(previous, num_new_tokens=previous.num_tokens)
+    assert blocks is not None
+    cached_block_id = blocks.get_block_ids()[0][0]
+    cache.cache_blocks(previous, previous.num_tokens)
+    cache.free(previous)
+
+    request = make_request(num_blocks=2)
+    engine.add_request(request)
+    step = engine.schedule()
+    metadata = step.kv_connector_metadata
+    assert isinstance(metadata, MultiKVConnectorMetadata)
+    first, second = metadata.metadata
+    assert isinstance(first, SimpleCPUOffloadMetadata)
+    assert isinstance(second, SimpleCPUOffloadMetadata)
+    assert not first.reused_store_gpu_blocks
+    assert second.reused_store_gpu_blocks == [cached_block_id]
+    assert second.reused_store_event >= 0
+
+
 def test_lazy_stores_reused_blocks_the_walk_missed() -> None:
     """Lazy: cached blocks reused before the walk reaches them are stored
     under the hashes they held, and stay with their new owners."""
@@ -1402,7 +1461,11 @@ def test_lazy_stores_reused_blocks_the_walk_missed() -> None:
     assert gpu_pool.get_num_free_blocks() - target >= target
     fillers = gpu_pool.get_new_blocks(gpu_pool.get_num_free_blocks())
 
-    meta = sched.build_connector_meta(make_scheduler_output({}))
+    meta = sched.build_connector_meta(
+        make_scheduler_output(
+            {}, reused_cached_blocks=tuple(gpu_pool.take_reused_cached_blocks())
+        )
+    )
     assert not meta.store_gpu_blocks
     assert meta.reused_store_event >= 0
     assert sorted(meta.reused_store_gpu_blocks) == sorted(b.block_id for b in blocks)
@@ -1433,7 +1496,11 @@ def test_lazy_reused_blocks_take_cpu_capacity_first(num_cpu_blocks: int) -> None
     # Reuse A's blocks; B's stay at the head of the free queue.
     fillers = gpu_pool.get_new_blocks(gpu_pool.get_num_free_blocks() - 2)
 
-    meta = sched.build_connector_meta(make_scheduler_output({}))
+    meta = sched.build_connector_meta(
+        make_scheduler_output(
+            {}, reused_cached_blocks=tuple(gpu_pool.take_reused_cached_blocks())
+        )
+    )
     assert sorted(meta.reused_store_gpu_blocks) == sorted(b.block_id for b in blocks_a)
     if num_cpu_blocks > 3:
         assert sorted(meta.store_gpu_blocks) == sorted(b.block_id for b in blocks_b)
@@ -3764,7 +3831,9 @@ def test_boundary_handoff_keeps_block_meta_index_parallel() -> None:
         },
     )
 
-    gpu_ids, cpu_ids, req_ids, block_meta = sched._prepare_eager_store_specs(output)
+    transfer, req_ids = sched._prepare_eager_store_specs(output)
+    gpu_ids, cpu_ids = transfer.gpu_block_ids, transfer.cpu_block_ids
+    block_meta = transfer.block_meta
     assert mamba_blocks[1].block_id in gpu_ids
     assert set(gpu_ids) == {
         *(block.block_id for block in attn_blocks),

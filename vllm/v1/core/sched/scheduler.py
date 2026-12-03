@@ -1754,6 +1754,9 @@ class Scheduler(SchedulerInterface):
         # they cannot be reconstructed from a connector's append-only block
         # table. Drained every step so stale offers cannot accumulate.
         boundary_state_offloads = self.kv_cache_manager.take_boundary_state_offloads()
+        reused_cached_blocks = tuple(
+            self.kv_cache_manager.block_pool.take_reused_cached_blocks()
+        )
 
         kv_connector_block_state = None
         if self.connector is not None:
@@ -1768,6 +1771,7 @@ class Scheduler(SchedulerInterface):
                 req_ids=block_state_req_ids,
                 resolve_block_ids=self.kv_cache_manager.get_block_ids,
                 boundary_state_offloads=boundary_state_offloads,
+                reused_cached_blocks=reused_cached_blocks,
             )
 
         kv_cache_block_copies, cow_retained_blocks = (

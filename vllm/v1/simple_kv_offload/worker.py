@@ -88,9 +88,8 @@ class SimpleCPUOffloadWorker:
         self._store_compute_done: torch.Event | None = None
         # Lazy mode: stores of reused blocks, issued on the main thread and
         # polled individually, since the copy thread may still be issuing
-        # earlier stores; and the latest one, which loads wait for.
+        # earlier stores.
         self._reused_store_events: dict[int, torch.Event] = {}
-        self._reused_store_done: torch.Event | None = None
 
         # Pending event index sets, populated in bind_connector_metadata
         self._pending_load_event_indices: set[int] = set()
@@ -329,22 +328,6 @@ class SimpleCPUOffloadWorker:
         if metadata.store_event >= 0:
             self._pending_store_event_indices.add(metadata.store_event)
 
-    def _store_reused_blocks(self, metadata: SimpleCPUOffloadMetadata) -> None:
-        """Lazy mode: save the old content of blocks this step reuses.
-
-        The copy follows earlier steps' writes, and every later write on the
-        compute stream (zeroing, copy-on-write copies, the forward) and every
-        later load waits for it.
-        """
-        backend = self._backend
-        assert isinstance(backend, DmaCopyBackend)
-        done = backend.store_now(
-            metadata.reused_store_gpu_blocks, metadata.reused_store_cpu_blocks
-        )
-        torch.cuda.current_stream().wait_event(done)
-        self._reused_store_events[metadata.reused_store_event] = done
-        self._reused_store_done = done
-
     def clear_connector_metadata(self) -> None:
         self._connector_metadata = None
 
@@ -364,7 +347,6 @@ class SimpleCPUOffloadWorker:
                 is_store=False,
                 event_idx=metadata.load_event,
                 events_list=self._load_events,
-                wait_event=self._reused_store_done,
             )
 
     def wait_for_save(self) -> None:
@@ -447,7 +429,13 @@ class SimpleCPUOffloadWorker:
         if kv_connector_metadata.need_flush:
             self._flush_and_sync_all()
         if kv_connector_metadata.reused_store_gpu_blocks:
-            self._store_reused_blocks(kv_connector_metadata)
+            backend = self._backend
+            assert isinstance(backend, DmaCopyBackend)
+            done = backend.store_before_reuse(
+                kv_connector_metadata.reused_store_gpu_blocks,
+                kv_connector_metadata.reused_store_cpu_blocks,
+            )
+            self._reused_store_events[kv_connector_metadata.reused_store_event] = done
 
     def _flush_and_sync_all(self) -> None:
         """Synchronize all in-flight transfer events."""
