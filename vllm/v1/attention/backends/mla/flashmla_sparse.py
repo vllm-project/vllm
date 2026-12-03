@@ -531,7 +531,11 @@ class FlashMLASparseMetadataBuilder(
         if num_decodes > 0:
             query_start_loc_cpu = common_attn_metadata.query_start_loc_cpu
             decode_query_len = (query_start_loc_cpu[1] - query_start_loc_cpu[0]).item()
-            assert decode_query_len > 0
+            if decode_query_len == 0:
+                # A DBO microbatch entirely inside the DP padding of a FULL
+                # graph: all of its rows are padded decode rows.
+                decode_query_len = 1
+                num_decode_tokens, num_prefill_tokens = num_tokens, 0
             active_num_decodes = num_decode_tokens // decode_query_len
             assert active_num_decodes * decode_query_len == num_decode_tokens
 

@@ -7,7 +7,7 @@ from __future__ import annotations
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, TypeAlias
+from typing import TYPE_CHECKING, Any, Generic, TypeAlias, TypeVar
 
 import numpy as np
 import psutil
@@ -29,6 +29,7 @@ from vllm.v1.kv_offload.cpu.shared_offload_region import (
     REGION_SEGMENTS,
     SharedOffloadRegion,
 )
+from vllm.v1.worker.ubatching import dbo_current_ubatch_context, dbo_ubatch_rows
 
 logger = init_logger(__name__)
 
@@ -40,6 +41,35 @@ HiSparseTopKResult: TypeAlias = torch.Tensor | tuple[torch.Tensor, torch.Tensor]
 # trtllm-gen sparse MLA reads up to ~250 rows from the start of its KV cache
 # whatever the cache's size: https://github.com/flashinfer-ai/flashinfer/issues/6484
 _MIN_STAGED_PREFILL_KV_ROWS = 256
+
+_T = TypeVar("_T")
+
+
+class _PerUBatch(Generic[_T]):
+    """Per-forward state: one value per DBO microbatch, one for the step thread.
+
+    Microbatches interleave layer by layer, and the step thread prepares and
+    finishes the whole step around them.
+    """
+
+    def __init__(self, default: _T) -> None:
+        self.default = default
+
+    def __set_name__(self, owner: type, name: str) -> None:
+        self.key = f"_per_ubatch_{name}"
+
+    @staticmethod
+    def _slot() -> int | None:
+        ubatch = dbo_current_ubatch_context()
+        return None if ubatch is None else ubatch.id
+
+    def __get__(self, obj: Any, owner: type | None = None) -> _T:
+        if obj is None:
+            return self  # type: ignore[return-value]
+        return obj.__dict__.get(self.key, {}).get(self._slot(), self.default)
+
+    def __set__(self, obj: Any, value: _T) -> None:
+        obj.__dict__.setdefault(self.key, {})[self._slot()] = value
 
 
 def is_hisparse_decode_batch(attn_metadata: Any | None) -> bool:
@@ -662,6 +692,9 @@ class HiSparseRuntime:
     hot_block_table: torch.Tensor
     _host_cache: torch.Tensor
     registered_host_pool: torch.Tensor
+    _layer_ready_event = _PerUBatch[torch.Event | None](None)
+    _swap_staged = _PerUBatch(False)
+    _swap_step = _PerUBatch(0)
 
     def __init__(
         self,
@@ -723,7 +756,7 @@ class HiSparseRuntime:
         self.host_pool: HiSparseHostPool | None = None
         self.request_state_indices: torch.Tensor | None = None
         self.resident_source_index = -1
-        self._layer_ready_event: torch.Event | None = None
+        self._layer_ready_event = None
         self._swap_staged = False
         self._swap_step = 0
         for name in (
@@ -875,6 +908,9 @@ class HiSparseRuntime:
 
     def _step_rows(self, num_tokens: int) -> slice:
         start = self._swap_step * num_tokens
+        ubatch = dbo_current_ubatch_context()
+        if ubatch is not None:
+            start += ubatch.token_offset
         stop = start + num_tokens
         if stop > self.max_swap_rows:
             raise ValueError(
@@ -926,23 +962,24 @@ class HiSparseRuntime:
         swap_counts = shared.swap_counts[shared_rows]
 
         # Rows past num_valid_rows and rows without request state come out as
-        # -1 so the attention kernel masks them.
+        # -1 so the attention kernel masks them. A microbatch numbers its
+        # requests from zero, so it reads the request tables from its first.
         self.cache_ops.hisparse_resolve_residency(
             host_cache,
             hot.cache,
-            self.hot_block_table,
+            dbo_ubatch_rows(self.hot_block_table, per_request=True),
             topk_indices,
             device_topk_rows,
             group.device_global_indices,
             group.lru_slots,
-            request_state_indices,
+            dbo_ubatch_rows(request_state_indices, per_request=True),
             self.region_stride,
             self.max_union_rows,
             group.swap_stats,
             physical_topk_indices,
             hot.attention_block_stride,
             req_id_per_token[:num_tokens].contiguous(),
-            block_table,
+            dbo_ubatch_rows(block_table, per_request=True),
             block_size,
             valid_topk_counts,
             swap_host_physical_rows,
@@ -1152,6 +1189,14 @@ def update_hisparse_residency(
 class HiSparseCacheHandle:
     """Attention-facing handle for resident KV and sparse offload state."""
 
+    dummy_batch = _PerUBatch(False)
+    decode_batch = _PerUBatch(False)
+    prefetch_decode_group = _PerUBatch(False)
+    num_actual_tokens = _PerUBatch(0)
+    num_decode_tokens = _PerUBatch(0)
+    req_id_per_token = _PerUBatch[torch.Tensor | None](None)
+    host_mirror_required = _PerUBatch(False)
+
     def __init__(self, runtime: HiSparseRuntime) -> None:
         self.runtime = runtime
         # Speculator layers write their rows after the target forward.
@@ -1171,7 +1216,7 @@ class HiSparseCacheHandle:
         self.all_context_pages_resident = True
         self.num_actual_tokens = 0
         self.num_decode_tokens = 0
-        self.req_id_per_token: torch.Tensor | None = None
+        self.req_id_per_token = None
         self.host_mirror_required = False
         self.mirror_slot_mapping: torch.Tensor | None = None
         self.submit_layer_mirror: Callable[[], None] | None = None
@@ -1215,7 +1260,7 @@ class HiSparseCacheHandle:
         num_rows = min(num_input_rows, num_slot_rows, self.num_actual_tokens)
         if self.decode_batch:
             num_rows = min(num_rows, self.runtime.max_num_reqs)
-        return self.view.cache, self.slot_mapping[:num_rows], num_rows
+        return self.view.cache, dbo_ubatch_rows(self.slot_mapping)[:num_rows], num_rows
 
     def finish_kv_update(self) -> None:
         if self.dummy_batch:

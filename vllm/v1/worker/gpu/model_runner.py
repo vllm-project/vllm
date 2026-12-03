@@ -2176,6 +2176,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         self.step_timing.forward_start()
 
+        # A microbatched step has one metadata dict per microbatch.
+        connector_attn_metadata = (
+            attn_metadata
+            if ubatch_state is None
+            else [ctx.attn_metadata for ctx in ubatch_state.forward_contexts]
+        )
+
         # Run model.
         if batch_desc.cg_mode == CUDAGraphMode.FULL:
             # Use explicit cudagraph replay for FULL mode.
@@ -2183,7 +2190,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # because they are already copied to the CUDA graph input buffers.
             assert self.cudagraph_manager is not None
             self.kv_connector.pre_forward(
-                scheduler_output, input_batch, attn_metadata=attn_metadata
+                scheduler_output, input_batch, attn_metadata=connector_attn_metadata
             )
             model_output = self.cudagraph_manager.run_fullgraph(batch_desc)
         else:
@@ -2207,7 +2214,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 is_padding=input_batch.is_padding,
             ):
                 self.kv_connector.pre_forward(
-                    scheduler_output, input_batch, attn_metadata=attn_metadata
+                    scheduler_output, input_batch, attn_metadata=connector_attn_metadata
                 )
                 if ubatch_state is not None:
                     assert self.ubatch_runner is not None
