@@ -4,24 +4,27 @@
 from collections.abc import Sequence
 from concurrent.futures import Executor
 from functools import cached_property
-from typing import cast
+from typing import Any, cast
 
-from vllm import (
-    PoolingParams,
-    PoolingRequestOutput,
-)
+from vllm import PoolingParams, PoolingRequestOutput
 from vllm.config import VllmConfig
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
 from vllm.renderers import BaseRenderer, ChatParams
 from vllm.renderers.chat_utils import ChatTemplateConfig
+from vllm.renderers.chat_utils.chat_template import has_request_chat_template
 from vllm.renderers.chat_utils.item_tracker import (
     MediaRequestBudgets,
     use_media_request_budgets,
 )
 from vllm.renderers.hf import resolve_chat_template
-from vllm.renderers.inputs.preprocess import parse_model_prompt, prompt_to_seq
+from vllm.renderers.inputs.preprocess import (
+    DictPrompt,
+    EncoderDecoderDictPrompt,
+    parse_model_prompt,
+    prompt_to_seq,
+)
 from vllm.utils.async_utils import make_async
 
 from ..types import (
@@ -310,6 +313,18 @@ class PoolingIOProcessor:
             return copied  # type: ignore[return-value]
 
         return dict(prompt)  # type: ignore[return-value]
+
+    @cached_property
+    def has_chat_template(self) -> bool:
+        return (
+            resolve_chat_template(
+                self.renderer.tokenizer,
+                chat_template=self.chat_template_config.chat_template,
+                tools=self.chat_template_config.tool_dicts,
+                model_config=self.model_config,
+            )
+            is not None
+        )
 
     def _validate_chat_template(
         self,
