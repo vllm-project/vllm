@@ -414,6 +414,7 @@ steps:
     - tests/v1
     - tests/watermarking
     - examples/disaggregated/mooncake_connector/mooncake_connector_proxy.py
+    - examples/disaggregated/disaggregated_serving/disagg_proxy_multiturn.py
     - rust/src/engine-core-client/src/tests/prompt_block_hash_vectors.json
   device: cpu-small
   working_dir: "/vllm-workspace/"

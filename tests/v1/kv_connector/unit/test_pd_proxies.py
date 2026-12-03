@@ -13,6 +13,7 @@ import pytest
 pytestmark = pytest.mark.cpu_test
 
 ROOT = Path(__file__).parents[4]
+EXAMPLES = ROOT / "examples/disaggregated/disaggregated_serving"
 BODY = {"model": "m", "messages": [{"role": "user", "content": "hi"}]}
 P_KV = {"remote_block_ids": [1]}
 IDS = [7, 8, 9]
@@ -67,4 +68,25 @@ async def test_toy_proxy(prompt_token_ids):
     assert seen["decode"] == {
         **BODY,
         "kv_transfer_params": _with_ids(P_KV, prompt_token_ids),
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prompt_token_ids", [IDS, None], ids=["ids", "no-ids"])
+async def test_multiturn_proxy(prompt_token_ids):
+    proxy = runpy.run_path(str(EXAMPLES / "disagg_proxy_multiturn.py"))
+    p, d, seen = _servers(prompt_token_ids)
+    state = proxy["app"].state
+    state.prefill_clients = [proxy["ServiceClient"](p, "prefill", 8100, 0)]
+    state.decode_clients = [proxy["ServiceClient"](d, "decode", 8200, 0)]
+    state.prefill_iter = state.decode_iter = itertools.repeat(0)
+
+    await _post(proxy["app"])
+
+    assert seen["prefill"]["return_token_ids"] is True
+    p_kv = {**P_KV, "remote_host": "prefill"}
+    assert seen["decode"] == {
+        **BODY,
+        "kv_transfer_params": _with_ids(p_kv, prompt_token_ids),
+        "stream": True,
     }
