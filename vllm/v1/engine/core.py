@@ -788,6 +788,7 @@ class EngineCore:
         batch_queue = self.batch_queue
         assert batch_queue is not None
 
+
         # Try to schedule a new batch if the batch queue is not full, but
         # the scheduler may return an empty batch if all requests are scheduled.
         # Note that this is not blocking.
@@ -855,9 +856,15 @@ class EngineCore:
             # is non-empty.
             return None, False
 
-        if self._wait_for_new_request(batch_queue):
-            # Schedule the newly arrived request into the free slot.
-            return None, model_executed
+        # A completed batch-queue entry must be consumed in this step: its
+        # verdicts (e.g. an async load's finished_recving connector output) reach
+        # scheduler.update_from_output exactly once here. Do not park the step
+        # waiting for a new client request while the queue already holds a ready
+        # output (campaign ordering); fall through to the pop below.
+        if not (batch_queue and batch_queue[-1][0].done()):
+            if self._wait_for_new_request(batch_queue):
+                # Schedule the newly arrived request into the free slot.
+                return None, model_executed
 
         # Block until the next result is available.
         future, scheduler_output, exec_model_fut = batch_queue.pop()
@@ -907,6 +914,9 @@ class EngineCore:
             future = self.model_executor.sample_tokens(grammar_output, non_block=True)
             batch_queue.appendleft((future, deferred_scheduler_output, exec_future))
 
+        # The step's processed update owns this call's outputs (campaign
+        # contract): the batch-queue caller consumes them, and the engine's
+        # output path must not discard them.
         return engine_core_outputs, model_executed
 
     def _process_aborts_queue(self):

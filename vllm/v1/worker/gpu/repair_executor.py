@@ -22,6 +22,15 @@ authorization uses; the fence detects the unit mismatch and refuses every
 such repair loudly (the request falls back to recompute). Supporting those
 layouts needs the manager unit plumbed into the work descriptor.
 
+A FULL-DEPTH repair may instead ride an ordinary forward: when the
+scheduler admits the repair work beside ordinary requests (its
+REPAIR_MIXED_FORWARD switch), the model runner dispatches the step as an
+ordinary batch, authorizes the work before any write
+(prepare_mixed_repair: the same preflight and TP consensus, then inert
+rows on a refusal), runs the ONE full-depth forward for the whole batch,
+and settles the verdict after the device writes completed
+(MixedRepairStep.settle).
+
 The decoder layer stack is resolved through find_repair_fence_layer across
 the model-zoo container names instead of assuming `model.model.layers`, so
 the capability verdict and the repair-time replay always target the same
@@ -38,6 +47,7 @@ import os
 import time
 import typing
 from collections import Counter
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -561,6 +571,8 @@ def _execute_preflight(
     work_row: int,
     *,
     view_binding: "RepairViewBinding | None" = None,
+    attn_metadata: dict[str, Any] | None = None,
+    slot_mapping: dict[str, torch.Tensor] | None = None,
 ) -> _RepairPreflight:
     """The rank-local pre-execution checks, WITHOUT side effects.
 
@@ -575,6 +587,12 @@ def _execute_preflight(
     rank reaches the consensus collective on every path. This function
     must not write anything (no re-zero, no embed): an aborted
     preflight leaves the caches exactly as they were.
+
+    The attention metadata and the per-layer slot mappings default to
+    the live forward context (the repair-only replay reads them there);
+    a caller that fences before entering its context (the mixed step,
+    which must decide before a graph replay) supplies the very objects
+    its forward will consume.
     """
     plan_id = work.plan_id
     epoch = work.epoch
@@ -621,7 +639,8 @@ def _execute_preflight(
             f"({len(layers)} layers)"
         )
 
-        attn_metadata = get_forward_context().attn_metadata
+        if attn_metadata is None:
+            attn_metadata = get_forward_context().attn_metadata
         assert isinstance(attn_metadata, dict) and attn_metadata
         meta = next(iter(attn_metadata.values()))
         geometry = _repair_geometry_from_binding(
@@ -657,9 +676,10 @@ def _execute_preflight(
         # the same object the fence validated, and every replayed layer's
         # name must be present (a missing name would raise inside the
         # layer's lookup, mid-execution).
-        slot_mappings = get_forward_context().slot_mapping
+        if slot_mapping is None:
+            slot_mapping = get_forward_context().slot_mapping
         layer_slot_mappings = (
-            slot_mappings if isinstance(slot_mappings, dict) and slot_mappings else None
+            slot_mapping if isinstance(slot_mapping, dict) and slot_mapping else None
         )
         for layer in layers[: work.layer_end]:
             attn = getattr(layer, "self_attn", None)
@@ -2091,3 +2111,391 @@ def _rezero_repair_span(
         int(slots.numel()),
         max_abs_after,
     )
+
+
+# ---- The mixed full-forward step ----
+
+# The preflight reason code of a work that is not a full-depth repair:
+# only a full-depth work may ride an ordinary forward (a layer-limited
+# work keeps the exclusive repair-only step).
+_REPAIR_PF_MIXED_DEPTH = 7
+
+
+def _synchronize_device() -> None:
+    """Wait for every write enqueued on the accelerator (a no-op on a
+    host without one)."""
+    if torch.accelerator.is_available():
+        torch.accelerator.synchronize()
+
+
+def _model_depth(model: Any) -> int:
+    """The number of decoder layers the model's own forward runs."""
+    layers, _inner = _resolve_model_layer_stack(model)
+    return len(layers) if layers is not None else 0
+
+
+def _mixed_work_window(
+    scheduler_output: "SchedulerOutput",
+    batch_req_ids: list[str],
+    query_start_loc: Sequence[int],
+    req_id: str,
+) -> tuple[int, int, int] | None:
+    """The work's (batch row, first row, end row) in the step's batch, or
+    None when this rank's batch does not carry the request."""
+    try:
+        row = batch_req_ids.index(req_id)
+    except ValueError:
+        return None
+    lo = int(query_start_loc[row])
+    return row, lo, lo + scheduler_output.num_scheduled_tokens.get(req_id, 0)
+
+
+class MixedRepairStep:
+    """One rank's share of a repair work that rides an ordinary forward.
+
+    A mixed step (repair work beside ordinary requests) keeps the
+    collective sequence identical on every TP rank: the pre-execution
+    preflight and its consensus run BEFORE any write
+    (prepare_mixed_repair), the ONE ordinary full-depth forward runs for
+    the whole batch, and the verdict consensus runs AFTER the forward's
+    device writes completed (settle). A rank that is not authorized --
+    its own preflight refused, or any peer's -- still runs the forward
+    with the work's rows made inert (their KV writes go to the null
+    block), so the healthy requests keep their results and no rank is
+    stranded in a collective.
+    """
+
+    def __init__(
+        self,
+        work: RepairWork,
+        row: int,
+        lo: int,
+        hi: int,
+        *,
+        depth: int,
+        preflight: _RepairPreflight,
+        preflight_agree: bool = False,
+        collective: bool = True,
+        step_error: str | None = None,
+    ) -> None:
+        self.work = work
+        self.row = row
+        self.lo = lo
+        self.hi = hi
+        self.depth = depth
+        self.preflight = preflight
+        self.preflight_agree = preflight_agree
+        # False for a step shape refused from the broadcast scheduler
+        # output alone (identical on every rank): no collective is paired.
+        self.collective = collective
+        self.step_error = step_error
+        self.inert = False
+
+    @property
+    def authorized(self) -> bool:
+        """Whether the forward may write the work's span on this rank."""
+        return self.collective and self.preflight.authorized and self.preflight_agree
+
+    def make_inert(
+        self,
+        slot_mapping: torch.Tensor,
+        positions: torch.Tensor,
+        block_size: int | None,
+    ) -> None:
+        """Redirect the work's KV writes to the null block: the forward
+        keeps computing the rows (the batch shape is unchanged) but
+        nothing lands in the request's blocks. The block size comes from
+        the validated geometry or the runner's binding; without either,
+        every row targets the null block's first row."""
+        if self.hi <= self.lo:
+            return
+        window = positions[self.lo : self.hi]
+        slots = window % block_size if block_size else torch.zeros_like(window)
+        slot_mapping[self.lo : self.hi] = slots.to(slot_mapping.dtype)
+        self.inert = True
+
+    def settle(self) -> RepairResultReport:
+        """The verdict, formed once the forward's device writes are
+        complete and consented across the TP ranks."""
+        if not self.collective:
+            return self._report(
+                executed_layers=0, ranks_agree=False, error_detail=self.step_error
+            )
+        _synchronize_device()
+        executed_layers = self.depth if self.authorized else 0
+        # The refusal's diagnostic record (the step shape's, else the
+        # preflight's) rides the verdict.
+        error_detail = (
+            self.step_error
+            if self.step_error is not None
+            else self.preflight.error_detail
+        )
+        ranks_agree = False
+        try:
+            ranks_agree = _ranks_repair_agree(
+                not self.authorized,
+                executed_layers,
+                self.preflight.pre_write_ok,
+                self.preflight.auth_present and self.preflight.auth_slots_ok,
+                self.preflight.auth_table_ok,
+                self.preflight.pre_write_ownership,
+                self.preflight.pre_write_coverage,
+                self.work.layer_end,
+                True,
+                plan_id=self.work.plan_id,
+                epoch=self.work.epoch,
+                span=self.work.repair_span,
+            )
+        except Exception as exc:
+            # The collective itself failed: consensus is unachievable,
+            # which by fail-closure is a failed verdict.
+            if error_detail is None:
+                error_detail = _format_repair_exception(exc)
+            logger.exception(
+                "Mixed repair TP consensus failed req=%s -> abort",
+                self.work.request_id,
+            )
+        result = self._report(executed_layers, ranks_agree, error_detail)
+        logger.info(
+            "Mixed repair req=%s plan_id=%d epoch=%d span=%s depth=%d "
+            "authorized=%s inert=%s aborted=%s structural_check=%s "
+            "error_detail=%s",
+            self.work.request_id,
+            self.work.plan_id,
+            self.work.epoch,
+            self.work.repair_span,
+            self.depth,
+            self.authorized,
+            self.inert,
+            result.aborted,
+            result.structural_check,
+            error_detail,
+        )
+        return result
+
+    def _report(
+        self, executed_layers: int, ranks_agree: bool, error_detail: str | None = None
+    ) -> RepairResultReport:
+        """The verdict, with the repair-only path's commit-check fields.
+
+        backend_ok is True by construction: the ordinary forward is not
+        wrapped in a containment envelope, so a failure inside it leaves
+        the step (and this verdict) unreached, exactly as on any ordinary
+        step.
+        """
+        work, pf = self.work, self.preflight
+        aborted = executed_layers < work.layer_end or error_detail is not None
+        commit_check = {
+            "transfer_complete": not aborted,
+            "pre_write_geometry": pf.pre_write_ok,
+            "authorized_ownership": pf.auth_present and pf.auth_slots_ok,
+            "authorized_distinct": pf.auth_distinct_ok,
+            "authorized_table": pf.auth_table_ok,
+            "slot_ownership": pf.pre_write_ownership,
+            "write_coverage": pf.pre_write_coverage,
+            "layer_coverage": executed_layers == work.layer_end,
+            "backend_ok": True,
+            "ranks_agree": ranks_agree,
+            "identity_ok": work.plan_id >= 0 and work.epoch >= 0,
+            "preflight_agree": self.preflight_agree,
+            "capability_ok": pf.capability == 0,
+        }
+        return RepairResultReport(
+            request_id=work.request_id,
+            plan_id=work.plan_id,
+            epoch=work.epoch,
+            structural_check=all(commit_check.values()),
+            executed_layers=executed_layers,
+            span=work.repair_span,
+            aborted=aborted,
+            commit_check=commit_check,
+            error_detail=error_detail,
+        )
+
+
+def _inert_block_size(
+    preflight: _RepairPreflight, view_binding: "RepairViewBinding | None"
+) -> int | None:
+    """The block size the inert redirect may trust: the validated
+    geometry's, else the runner's binding's."""
+    if preflight.geometry is not None:
+        return preflight.geometry.block_size
+    if view_binding is not None:
+        return view_binding.block_size
+    return None
+
+
+def prepare_mixed_repair(
+    model: Any,
+    scheduler_output: "SchedulerOutput",
+    batch_req_ids: list[str],
+    query_start_loc: Sequence[int],
+    positions: torch.Tensor,
+    input_ids: torch.Tensor,
+    *,
+    attn_metadata: dict[str, Any],
+    slot_mapping: dict[str, torch.Tensor],
+    slot_mapping_buffer: torch.Tensor,
+    view_binding: "RepairViewBinding | None",
+) -> list[MixedRepairStep]:
+    """Authorize the repair work of a mixed step BEFORE any write.
+
+    Runs the repair-only path's rank-local preflight (positions, slot
+    ownership, write coverage, layer bound, cache geometry) over the
+    work's rows of the ordinary batch and the pre-execution TP consensus
+    on its summary. Every rank then holds the same decision: an
+    authorized work is executed by the caller's ordinary full-depth
+    forward; a refused one has its rows made inert in the slot mapping
+    buffer the forward will write through, and settle reports it aborted
+    (the scheduler's recompute fallback). Only a full-depth work is
+    eligible: a layer-limited one cannot ride an ordinary forward.
+
+    Args:
+        model: The model the caller's forward runs.
+        scheduler_output: The mixed step (repair work beside ordinary
+            requests).
+        batch_req_ids: The batch's request ids, in batch order.
+        query_start_loc: The batch's row starts, one past the last row.
+        positions: The batch's positions.
+        input_ids: The batch's input ids.
+        attn_metadata: The attention metadata the forward will consume,
+            by layer name.
+        slot_mapping: The per-layer slot mappings the forward's KV
+            writes read, by layer name.
+        slot_mapping_buffer: The buffer those mappings view; the inert
+            redirect is written here, in place.
+        view_binding: The runner's repair view binding.
+
+    Returns:
+        One step per repair work, for the caller to settle after the
+        forward.
+
+    """
+    works = scheduler_output.repair_works
+    assert works is not None
+    depth = _model_depth(model)
+    if len(works) != 1:
+        # A non-conforming step shape, decided from the broadcast
+        # scheduler output alone -- identically on every rank, so no
+        # collective pairs it. Every work is refused and made inert; the
+        # healthy requests keep their ordinary forward.
+        step_error = (
+            "hole repair: a mixed step carries exactly one repair work "
+            "(the scheduler admits one repair per step), got "
+            f"{len(works)}"
+        )
+        logger.error("Mixed repair step refused: %s", step_error)
+        steps = []
+        for req_id, work in works.items():
+            window = _mixed_work_window(
+                scheduler_output, batch_req_ids, query_start_loc, req_id
+            )
+            row, lo, hi = window if window is not None else (-1, 0, 0)
+            step = MixedRepairStep(
+                work,
+                row,
+                lo,
+                hi,
+                depth=depth,
+                preflight=_repair_preflight(
+                    _REPAIR_PF_STEP_INVALID,
+                    work.plan_id,
+                    work.epoch,
+                    work.repair_span,
+                    work.layer_end,
+                    _auth_fingerprint(tuple(work.expected_write_block_ids)),
+                    error_detail=step_error,
+                ),
+                collective=False,
+                step_error=step_error,
+            )
+            step.make_inert(
+                slot_mapping_buffer,
+                positions,
+                _inert_block_size(step.preflight, view_binding),
+            )
+            steps.append(step)
+        return steps
+
+    ((req_id, work),) = works.items()
+    window = _mixed_work_window(
+        scheduler_output, batch_req_ids, query_start_loc, req_id
+    )
+    if window is None:
+        # The request is missing from this rank's batch: a placeholder
+        # identity still enters the consensus, diverges from the peers'
+        # real one, and refuses the work on every rank.
+        row = lo = hi = 0
+        preflight = _repair_preflight(
+            _REPAIR_PF_WORK_LOOKUP,
+            -1,
+            -1,
+            (-1, -1),
+            0,
+            _AUTH_FINGERPRINT_REFUSED,
+            error_detail=(
+                f"hole repair: the repair request {req_id} is not in this rank's batch"
+            ),
+        )
+    else:
+        row, lo, hi = window
+        if work.layer_end != depth:
+            preflight = _repair_preflight(
+                _REPAIR_PF_MIXED_DEPTH,
+                work.plan_id,
+                work.epoch,
+                work.repair_span,
+                work.layer_end,
+                _auth_fingerprint(tuple(work.expected_write_block_ids)),
+                error_detail=(
+                    "hole repair: the mixed step requires a full-depth work "
+                    f"(layer_end {work.layer_end}, model depth {depth})"
+                ),
+            )
+        else:
+            preflight = _execute_preflight(
+                model,
+                scheduler_output,
+                input_ids,
+                positions,
+                req_id,
+                work,
+                lo,
+                hi,
+                row,
+                view_binding=view_binding,
+                attn_metadata=attn_metadata,
+                slot_mapping=slot_mapping,
+            )
+    try:
+        preflight_agree = _ranks_repair_preflight_agree(preflight)
+    except Exception as exc:
+        preflight_agree = False
+        if preflight.error_detail is None:
+            preflight.error_detail = _format_repair_exception(exc)
+        logger.exception(
+            "Mixed repair preflight consensus failed req=%s -> refused", req_id
+        )
+    step = MixedRepairStep(
+        work,
+        row,
+        lo,
+        hi,
+        depth=depth,
+        preflight=preflight,
+        preflight_agree=preflight_agree,
+    )
+    if not step.authorized:
+        logger.error(
+            "Mixed repair preflight refused req=%s plan_id=%d reason=%s "
+            "peer_reasons=%s -- inert rows, no write into the request's "
+            "blocks",
+            req_id,
+            work.plan_id,
+            preflight.reason,
+            preflight.peer_reasons,
+        )
+        step.make_inert(
+            slot_mapping_buffer, positions, _inert_block_size(preflight, view_binding)
+        )
+    return [step]

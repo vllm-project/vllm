@@ -89,15 +89,16 @@ from vllm.v1.core.sched.output import (
     repair_only_step,
 )
 from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
     KVCacheConfig,
     MambaSpec,
-    get_block_table_width,
 )
 from vllm.v1.outputs import (
     DraftTokenIds,
     ECConnectorOutput,
     KVConnectorOutput,
     ModelRunnerOutput,
+    RepairResultReport,
 )
 from vllm.v1.watermarking import create_watermarker
 from vllm.v1.watermarking.gpu_sampler import GPUWatermarkSampler
@@ -167,9 +168,12 @@ from vllm.v1.worker.gpu.model_states import init_model_state
 from vllm.v1.worker.gpu.pool.pooling_runner import PoolingRunner
 from vllm.v1.worker.gpu.pp_utils import PPHandler
 from vllm.v1.worker.gpu.repair_executor import (
+    MixedRepairStep,
     RepairViewBinding,
+    _model_depth,
     core_logical_repair_binding,
     execute_repair_only,
+    prepare_mixed_repair,
     repair_capability,
 )
 from vllm.v1.worker.gpu.sample.batch_shard import (
@@ -219,6 +223,38 @@ from vllm.v1.worker.utils import (
 from vllm.v1.worker.workspace import lock_workspace, use_workspace_lane
 
 logger = init_logger(__name__)
+
+
+def standalone_full_depth_repair_eligible(
+    scheduler_output: SchedulerOutput,
+    kv_cache_config: KVCacheConfig | None,
+    depth: int,
+) -> bool:
+    """Whether a repair-only step may ride the ordinary native full-depth forward.
+
+    An isolated full-depth repair batch (repair work alone in the step) is an
+    ordinary native batch when its geometry allows it: every work must be
+    full-depth, the model must have a single full-attention KV cache group
+    (hybrid/mamba/sliding-window stay on the published layer-replay path), and
+    the step must carry no encoder inputs. A layer-limited work cannot ride an
+    ordinary full-depth forward, so it keeps the exclusive eager replay.
+    """
+    works = scheduler_output.repair_works
+    if not works or depth <= 0:
+        return False
+    if scheduler_output.scheduled_encoder_inputs:
+        return False
+    if kv_cache_config is None:
+        return False
+    groups = kv_cache_config.kv_cache_groups
+    if len(groups) != 1:
+        return False
+    # Base layout: one spec entry per layer in the single group; every entry
+    # must be a full-attention spec.
+    specs = list(groups[0].kv_cache_specs.values())
+    if not specs or not all(isinstance(spec, AttentionSpec) for spec in specs):
+        return False
+    return all(work.layer_end == depth for work in works.values())
 
 
 class GPUModelRunner(LoRAModelRunnerMixin):
@@ -2001,6 +2037,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # the step dispatches like any other. The engine reads the same
         # predicate to decide whether the step is sampled.
         repair_only = repair_only_step(scheduler_output)
+        # An isolated full-depth repair batch is an ordinary native batch: the
+        # dispatcher and the FULL graph path are used exactly as for any other
+        # step. Layer-limited, hybrid and encoder-input repairs keep the
+        # published exclusive eager replay below.
+        standalone_full_forward = repair_only and (
+            standalone_full_depth_repair_eligible(
+                scheduler_output, self.kv_cache_config, _model_depth(self.model)
+            )
+        )
 
         skip_compiled = False
         if self.is_encoder_decoder and scheduler_output.scheduled_encoder_inputs:
@@ -2008,9 +2053,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # when encoder inputs are scheduled, because this step updates
             # cross-attention cache with dynamic encoder outputs.
             skip_compiled = True
-        if scheduler_output.repair_works is not None:
-            # Repair-only steps execute through the repair executor's
-            # native layer replay (eager by construction). Without this
+        if repair_only and not standalone_full_forward:
+            # The guarded repair-only path executes through the repair
+            # executor's native layer replay (eager by construction). Without this
             # guard a repair step whose token count matches a captured
             # piecewise graph would be dispatched PIECEWISE: the ordinary
             # compiled forward would run over the repair batch -- the
@@ -2185,6 +2230,31 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 for_capture=dummy_run and batch_desc.cg_mode == CUDAGraphMode.FULL,
             )
 
+        # A mixed repair step authorizes its work before any write: the
+        # preflight and its TP consensus run here, outside any graph replay; a
+        # refusal makes the work's rows inert for the forward below (their KV
+        # writes go to the null block).
+        mixed_repairs: list[MixedRepairStep] | None = None
+        repair_results: list[RepairResultReport] | None = None
+        if scheduler_output.repair_works is not None and (
+            not repair_only or standalone_full_forward
+        ):
+            assert not dummy_run
+            assert attn_metadata is not None and slot_mappings_by_layer is not None
+            assert slot_mappings is not None
+            mixed_repairs = prepare_mixed_repair(
+                self.model,
+                scheduler_output,
+                list(input_batch.req_ids),
+                input_batch.query_start_loc_np,
+                input_batch.positions,
+                input_batch.input_ids,
+                attn_metadata=attn_metadata,
+                slot_mapping=slot_mappings_by_layer,
+                slot_mapping_buffer=slot_mappings[0],
+                view_binding=self._repair_view_binding(),
+            )
+
         input_ids = input_batch.input_ids
         inputs_embeds = None
         ec_connector_output = None
@@ -2310,9 +2380,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     model_output = self.cudagraph_manager.run_pw_graph(
                         self.model, model_inputs
                     )
-                elif scheduler_output.repair_works is not None:
-                    # Repair-only step, exclusive by construction: every
-                    # scheduled request is a repair work (eager mode only).
+                elif repair_only and not standalone_full_forward:
+                    # Guarded repair-only step, exclusive by construction: a
+                    # layer-limited work cannot ride an ordinary full-depth
+                    # forward (eager mode only).
                     # The replay's output is discarded; the verdicts ride
                     # the step's connector output.
                     # The write geometry comes from this runner's view
@@ -2333,10 +2404,19 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         self.kv_connector.finish_forward()
 
-        if scheduler_output.repair_works is not None:
+        repair_rows: tuple[int, ...] = ()
+        if mixed_repairs is not None:
+            # The device writes of the full-depth forward are complete before
+            # any verdict is formed and consented across TP.
+            repair_results = [step.settle() for step in mixed_repairs]
+            repair_rows = tuple(step.row for step in mixed_repairs)
+
+        if repair_only:
             # No logits, no sampling, no output publication for the repair
             # step: the connector output (with the repair verdicts) is the
-            # step's whole product. The scheduled requests are named so
+            # step's whole product. A standalone full-depth repair has already
+            # settled its verdicts above; a layer-limited repair ran the eager
+            # replay inside the forward branch. The scheduled requests are named so
             # update_from_output can settle their in-flight accounting
             # without consuming any tokens.
             if repair_results is None:
@@ -2399,6 +2479,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_spec_tokens_to_schedule=(
                 0 if skip_drafts else scheduler_output.num_spec_tokens_to_schedule
             ),
+            repair_results=repair_results,
+            repair_rows=repair_rows,
         )
 
         if not self.is_last_pp_rank:
@@ -2433,6 +2515,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         ec_connector_output = self.execute_model_state.ec_connector_output
         cudagraph_stats = self.execute_model_state.cudagraph_stats
         num_spec_tokens = self.execute_model_state.num_spec_tokens_to_schedule
+        repair_results = self.execute_model_state.repair_results
+        repair_rows = self.execute_model_state.repair_rows
         self.execute_model_state = None
 
         if not self.is_last_pp_rank:
@@ -2470,6 +2554,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         sampler_output, num_sampled, num_rejected = self.sample(
             hidden_states, input_batch, grammar_output
         )
+        for row in repair_rows:
+            # A repaired request's rows never yield a token: their KV was the
+            # step's product and the scheduler resumes the request from the
+            # verdict.
+            num_sampled[row] = 0
 
         if self.pp_handler is not None:
             # Broadcast to non-last PP ranks (handles spec decode multi-token).
@@ -2531,6 +2620,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         model_runner_output.kv_connector_output = self.kv_connector.post_forward(
             finished_req_ids, defer_finalize=defer_kv_finalize
         )
+        if repair_results:
+            # The mixed repair step's verdicts ride the ordinary output.
+            _attach_repair_results(model_runner_output, repair_results)
 
         mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None
         # The encoder runner exists only on the first PP rank, so later ranks
@@ -2787,6 +2879,18 @@ class ExecuteModelState(NamedTuple):
     ec_connector_output: ECConnectorOutput | None
     cudagraph_stats: CUDAGraphStat | None
     num_spec_tokens_to_schedule: int
+    # A mixed repair step's verdicts and the batch rows of its repaired
+    # requests; empty on every other step.
+    repair_results: list[RepairResultReport] | None = None
+    repair_rows: tuple[int, ...] = ()
+
+
+def _attach_repair_results(
+    output: ModelRunnerOutput, repair_results: list[RepairResultReport]
+) -> None:
+    if output.kv_connector_output is None:
+        output.kv_connector_output = KVConnectorOutput()
+    output.kv_connector_output.repair_results = repair_results
 
 
 class BatchReqState(NamedTuple):

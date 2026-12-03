@@ -4,7 +4,7 @@ import itertools
 import math
 import time
 from collections import defaultdict, deque
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass, field, replace
 from math import lcm
 from typing import Any, Literal, NamedTuple
@@ -209,6 +209,16 @@ class Scheduler(SchedulerInterface):
     # Read on the ordinary update path; written only under the evidence
     # state (bare instances never park a claim).
     _parked_async_claims: dict[str, _ParkedClaim] = {}
+
+    # Step-scoped state of the repair reservation (set by schedule()): the
+    # pending mixed-eligible plan whose span the rows scheduled ahead of its
+    # owner leave in the step budget, and whether this step's loops have
+    # reached that owner. Class-level defaults keep bare instances inert.
+    _mixed_repair_reservation: RecoveryPlan | None = None
+    _mixed_repair_reservation_passed: bool = False
+    # Healthy decode rows keep priority until the repair has been deferred
+    # this many steps; afterwards they leave the span's room to the repair.
+    REPAIR_MIXED_FUND_FIRST_AFTER_DEFERRALS = 4
     _async_loads_held = False
 
     # Mixed full-forward repair, opt-in and off by default. When a harness
@@ -248,7 +258,11 @@ class Scheduler(SchedulerInterface):
         if not (self.REPAIR_MIXED_FORWARD and self.repair_kv_load_failures):
             return False
         request = self.requests.get(plan.request_id)
-        if request is None or request.status != RequestStatus.RUNNING:
+        if request is None or request.status not in (
+            RequestStatus.RUNNING,
+            RequestStatus.WAITING,
+            RequestStatus.WAITING_FOR_REMOTE_KVS,
+        ):
             return False
         if request.has_encoder_inputs:
             return False
@@ -259,13 +273,75 @@ class Scheduler(SchedulerInterface):
             # The repaired rows must be an intermediate chunk: a final
             # chunk would sample a token for a request whose output the
             # step must not produce.
-            or plan.region_span[1] >= request.num_tokens
+            or plan.repair_span[1] >= request.num_tokens
         ):
             return False
         groups = self.kv_cache_config.kv_cache_groups
-        return len(groups) == 1 and isinstance(
-            groups[0].kv_cache_spec, AttentionSpec
+        if len(groups) != 1:
+            return False
+        # Base KVCacheGroup carries a per-layer spec dict (no single
+        # kv_cache_spec attribute): the mixed path needs the single
+        # full-attention group, i.e. every layer spec is an AttentionSpec.
+        specs = list(groups[0].kv_cache_specs.values())
+        return bool(specs) and all(
+            isinstance(spec, AttentionSpec) for spec in specs
         )
+
+    def _pending_mixed_repair_reservation(self) -> RecoveryPlan | None:
+        """The DETECTED, mixed-eligible plan that holds this step's repair
+        reservation: the oldest whose owner is RUNNING, else the oldest whose
+        owner waits for its admission. None without one."""
+        if not (self.REPAIR_MIXED_FORWARD and self.repair_kv_load_failures):
+            return None
+        waiting = None
+        for plan in self.recovery_plans.values():
+            if plan.state != "DETECTED" or not self._repair_rides_mixed_step(plan):
+                continue
+            if self.requests[plan.request_id].status == RequestStatus.RUNNING:
+                return plan
+            if waiting is None:
+                waiting = plan
+        return waiting
+
+    def _row_repair_reserve(self, request: Request, room: int) -> int:
+        """The step budget a row leaves to the repair reservation.
+
+        The rows scheduled AHEAD of a mixed repair's owner leave the span's
+        worth of budget to it, so the owner is funded when the loops reach
+        it. Prefill rows always do; healthy decode rows keep priority and do
+        so only once the repair has been deferred
+        REPAIR_MIXED_FUND_FIRST_AFTER_DEFERRALS steps."""
+        plan = self._mixed_repair_reservation
+        if plan is None or self._mixed_repair_reservation_passed:
+            return 0
+        if request.request_id == plan.request_id or plan.state != "DETECTED":
+            return 0
+        decode_row = request.num_computed_tokens >= request.num_prompt_tokens
+        funded_first = (
+            plan.num_deferrals >= self.REPAIR_MIXED_FUND_FIRST_AFTER_DEFERRALS
+        )
+        if decode_row and not funded_first:
+            return 0
+        need = plan.n_eff
+        try:
+            index = self.running.index(request)
+        except ValueError:
+            index = None
+        if index is not None and not funded_first:
+            for other in self.running[index + 1 :]:
+                if other.request_id == plan.request_id:
+                    break
+                if (
+                    other.request_id not in self.recovery_plans
+                    and other.num_computed_tokens >= other.num_prompt_tokens
+                ):
+                    need += max(
+                        0,
+                        other.num_tokens_with_spec
+                        + other.num_output_placeholders
+                        - other.num_computed_tokens,
+                    )
+        return need if room >= need else 0
 
     # Experiment-only gate: a test-harness subclass may opt in to validating the
     # async-scheduling repair combination while the engine-side batch-queue shape
@@ -1134,6 +1210,13 @@ class Scheduler(SchedulerInterface):
             # queued ahead of any later step, and a missing result is
             # synthesized as a failed verdict at that step's update.
             return None
+        if self._repair_rides_mixed_step(plan):
+            # A mixed-eligible plan rides the ordinary full-depth forward: it
+            # costs the step exactly its span (exact accounting), not the
+            # exclusive step's equivalent-token heuristic.
+            return self._mixed_repair_plan_budget(
+                plan, num_new_tokens, input_budget, draft_slots
+            )
         # Static never-admissible gate. The running arm reserves the
         # plan's full equivalent-token charge before the span cap (the
         # v1 constraint: budget - E >= n_eff, i.e. E + n_eff must fit
@@ -1178,6 +1261,38 @@ class Scheduler(SchedulerInterface):
             # bounded identically, and they never reach this branch.
             return None
         return num_new_tokens, surcharge
+
+    def _mixed_repair_plan_budget(
+        self,
+        plan: RecoveryPlan,
+        num_new_tokens: int,
+        input_budget: int,
+        draft_slots: int,
+    ) -> tuple[int, int] | None:
+        """Budget admission of a mixed-eligible plan: exact accounting.
+
+        The plan's repair rides the ordinary full-depth forward of the step,
+        so it costs the step exactly what it computes: its span, charged once
+        to the step's input budget and, as a scheduled token count, to the
+        scheduled-tokens budget. The repair-only step's equivalent-token
+        charge is not paid here; it stays with the exclusive step.
+        """
+        max_input = self.scheduler_config.max_num_batched_tokens
+        if plan.n_eff + draft_slots > max_input or plan.n_eff > (
+            self.max_num_scheduled_tokens
+        ):
+            self._dissolve_recovery_plan(
+                plan,
+                f"the repair span of {plan.n_eff} tokens can never fit a "
+                f"step budget (max_num_batched_tokens={max_input}, "
+                f"max_num_scheduled_tokens={self.max_num_scheduled_tokens}) "
+                "-- raise the step budget for this configuration",
+            )
+            return 0, 0
+        span = min(num_new_tokens, plan.n_eff, input_budget - draft_slots)
+        if span < plan.n_eff:
+            return None
+        return span, 0
 
     def _tick_recovery_plan_deferrals(
         self, num_scheduled_tokens: dict[str, int]
@@ -1248,12 +1363,23 @@ class Scheduler(SchedulerInterface):
         num_scheduled_tokens: dict[str, int] = {}
         repair_charges: dict[str, int] = {}
         repair_admitted = False
-        # Hole repair: pending plans are the first and only admission of
-        # their step (the layer-limited repair execution cannot share a
-        # forward with ordinary work).
+        # Hole repair: a pending plan that cannot ride an ordinary step is the
+        # first and only admission of its step (the layer-limited repair
+        # execution cannot share a forward with ordinary work). A mixed-eligible
+        # plan (see _repair_rides_mixed_step) is admitted by the ordinary loops
+        # below and freezes nothing.
         repair_pending = any(
-            plan.state == "DETECTED" for plan in self.recovery_plans.values()
+            plan.state == "DETECTED" and not self._repair_rides_mixed_step(plan)
+            for plan in self.recovery_plans.values()
         )
+        # Set by an exclusive admission: the step is then the repair's alone.
+        # A mixed admission leaves the step shared with ordinary work.
+        repair_exclusive = False
+        # The repair reservation of this step: the rows scheduled ahead of the
+        # owner of the oldest pending mixed-eligible plan leave that plan's
+        # span in the budget (_row_repair_reserve).
+        self._mixed_repair_reservation = self._pending_mixed_repair_reservation()
+        self._mixed_repair_reservation_passed = False
         token_budget = self.max_num_scheduled_tokens
         spec = self.vllm_config.speculative_config
         draft_slots = spec.max_num_new_slots_for_drafting if spec is not None else 0
@@ -1312,9 +1438,12 @@ class Scheduler(SchedulerInterface):
             request = self.running[req_index]
             if input_budget <= draft_slots:
                 break
-            if repair_admitted:
-                # A repair step is exclusive: the layer-limited repair
-                # execution cannot share a forward with ordinary work.
+            if repair_admitted and (
+                repair_exclusive or request.request_id in self.recovery_plans
+            ):
+                # One repair per step, and an exclusive repair step is the
+                # repair's alone: the layer-limited execution cannot share a
+                # forward with ordinary work. A mixed step keeps serving rows.
                 num_new_tokens = 0
                 req_index += 1
                 continue
@@ -1373,13 +1502,23 @@ class Scheduler(SchedulerInterface):
             # cap, or the later surcharge debit would not fit the budget.
             _repair_reserve = (
                 _pending_plan.est_equivalent_tokens
-                if (_pending_plan is not None and _pending_plan.state == "DETECTED")
+                if (
+                    _pending_plan is not None
+                    and _pending_plan.state == "DETECTED"
+                    and not self._repair_rides_mixed_step(_pending_plan)
+                )
                 else 0
+            )
+            _mixed_reserve = self._row_repair_reserve(
+                request, input_budget - draft_slots - _repair_reserve
             )
             num_new_tokens = min(
                 num_new_tokens,
-                token_budget,
-                input_budget - draft_slots - _repair_reserve,
+                max(token_budget - _mixed_reserve, 0),
+                max(
+                    input_budget - draft_slots - _repair_reserve - _mixed_reserve,
+                    0,
+                ),
             )
 
             # Make sure the input position does not exceed the max model len.
@@ -1467,7 +1606,10 @@ class Scheduler(SchedulerInterface):
                         request,
                         num_new_tokens,
                         num_lookahead_tokens=self.num_lookahead_tokens,
-                        delay_cache_blocks=delay_repair_txn,
+                        delay_cache_blocks=(
+                            delay_repair_txn
+                            or request.request_id in self._delayed_sync_claim_pubs
+                        ),
                     )
 
                     if new_blocks is not None:
@@ -1579,6 +1721,12 @@ class Scheduler(SchedulerInterface):
                 recovery_plan.state = "ADMITTED"
                 recovery_plan.admitted_step = self.current_step
                 repair_admitted = True
+                repair_exclusive = not self._repair_rides_mixed_step(recovery_plan)
+                if (
+                    self._mixed_repair_reservation is not None
+                    and request.request_id == self._mixed_repair_reservation.request_id
+                ):
+                    self._mixed_repair_reservation_passed = True
             req_index += 1
             drafts_needed = drafts_needed or not self._drafts_unused(
                 request, request.num_computed_tokens, num_new_tokens
@@ -1687,8 +1835,20 @@ class Scheduler(SchedulerInterface):
                 request = request_queue.peek_request()
                 request_id = request.request_id
 
-                if repair_admitted:
-                    # One repair per step.
+                if (
+                    self._mixed_repair_reservation is not None
+                    and request_id == self._mixed_repair_reservation.request_id
+                ):
+                    # The loops reached the reservation's owner (see the
+                    # running loop).
+                    self._mixed_repair_reservation_passed = True
+
+                if repair_admitted and (
+                    repair_exclusive or request.request_id in self.recovery_plans
+                ):
+                    # One repair per step; an exclusive repair step admits
+                    # nothing else, while a mixed repair step keeps serving
+                    # the ordinary rows behind it.
                     skip_request(request_queue)
                     continue
                 if repair_pending and request.request_id not in self.recovery_plans:
@@ -1975,6 +2135,16 @@ class Scheduler(SchedulerInterface):
                     break
                 else:
                     request_token_budget = min(token_budget, input_budget - draft_slots)
+                    _mixed_reserve = self._row_repair_reserve(
+                        request, request_token_budget
+                    )
+                    request_token_budget = max(request_token_budget - _mixed_reserve, 0)
+                    if request_token_budget <= 0:
+                        # This prefill is queued ahead of a pending repair and
+                        # would take the room the repair reservation keeps for
+                        # it: it waits a step.
+                        skip_request(request_queue)
+                        continue
                     if did_prefix_cache_lookup:
                         # Fresh admission: local and/or sync external hit.
                         num_replay_tokens = self._mark_prefix_replay(
@@ -2343,6 +2513,13 @@ class Scheduler(SchedulerInterface):
                     recovery_plan.state = "ADMITTED"
                     recovery_plan.admitted_step = self.current_step
                     repair_admitted = True
+                    repair_exclusive = not self._repair_rides_mixed_step(recovery_plan)
+                    if (
+                        self._mixed_repair_reservation is not None
+                        and request.request_id
+                        == self._mixed_repair_reservation.request_id
+                    ):
+                        self._mixed_repair_reservation_passed = True
                 request.status = RequestStatus.RUNNING
                 request.num_computed_tokens = num_computed_tokens
                 self._set_kv_fetch_stage(request, None)
@@ -3407,13 +3584,17 @@ class Scheduler(SchedulerInterface):
         # published the claim unverified.)
         if self.repair_kv_load_failures:
             failed_kv_load_req_ids.update(
-                self._check_delivery_completeness(failed_kv_load_req_ids)
+                self._check_delivery_completeness(
+                    failed_kv_load_req_ids, num_scheduled_tokens
+                )
             )
         if self._evidence_state_initialized:
             # Delayed publication: the delivery verdict for this step's
             # external claims is now known (the failure channels above
             # consumed their reports); publish the verified ones.
-            self._publish_delayed_sync_claims(failed_kv_load_req_ids)
+            self._publish_delayed_sync_claims(
+                failed_kv_load_req_ids, num_scheduled_tokens
+            )
             # Transactional publication: every repair-step admission
             # recorded in _delayed_repair_txn_pubs has its verdict in this
             # update (the missing-result fail-safe guarantees a
@@ -3423,6 +3604,17 @@ class Scheduler(SchedulerInterface):
             # unpublished: the abort path evicts the span, and the
             # fallback recompute republishes through the ordinary path.
             for req_id in list(self._delayed_repair_txn_pubs):
+                # A record is kept while its plan is still ADMITTED: with async
+                # scheduling the output of an earlier step can be processed
+                # between the admission and the verdict, and it must neither
+                # publish nor retire the record. The verdict update consumes the
+                # plan, which retires the record.
+                if repair_dispositions.get(req_id) not in ("committed", "aborted"):
+                    plan = self.recovery_plans.get(req_id)
+                    if plan is not None and plan.state == "ADMITTED":
+                        continue
+                elif req_id in self.recovery_plans:
+                    continue
                 self._delayed_repair_txn_pubs.discard(req_id)
                 if repair_dispositions.get(req_id) != "committed":
                     continue
@@ -4819,7 +5011,9 @@ class Scheduler(SchedulerInterface):
         request.replay_start = num_hit_tokens - num_replay_tokens
         return num_replay_tokens
 
-    def _publish_delayed_sync_claims(self, failed_req_ids: set[str]) -> None:
+    def _publish_delayed_sync_claims(
+        self, failed_req_ids: set[str], step_req_ids: Collection[str]
+    ) -> None:
         """Publish the sync external-claim blocks whose delivery this
         step verified.
 
@@ -4832,10 +5026,13 @@ class Scheduler(SchedulerInterface):
         """
         if not self._delayed_sync_claim_pubs:
             return
-        pending, self._delayed_sync_claim_pubs = (
-            self._delayed_sync_claim_pubs,
-            set(),
-        )
+        # Only the claims the step being updated scheduled are due: with async
+        # scheduling the output of an earlier step is processed right after a
+        # claim's admission, and it is not that claim's delivery verdict.
+        pending = {
+            req_id for req_id in self._delayed_sync_claim_pubs if req_id in step_req_ids
+        }
+        self._delayed_sync_claim_pubs -= pending
         for req_id in pending:
             if req_id in failed_req_ids:
                 continue
@@ -5808,7 +6005,9 @@ class Scheduler(SchedulerInterface):
             )
         return None
 
-    def _check_delivery_completeness(self, skip_req_ids: set[str]) -> set[str]:
+    def _check_delivery_completeness(
+        self, skip_req_ids: set[str], step_req_ids: Collection[str]
+    ) -> set[str]:
         """The publication gate for deliveries with NO failure reports
         : the report path checks
          completeness before authorizing a recovery, but an all-healthy
@@ -5836,7 +6035,10 @@ class Scheduler(SchedulerInterface):
             return set()
         newly_failed: set[str] = set()
         for req_id in list(self._delayed_sync_claim_pubs):
-            if req_id in skip_req_ids:
+            if req_id in skip_req_ids or req_id not in step_req_ids:
+                # Not judged here: named by a failure channel already, or
+                # admitted by a later step whose output is not processed yet
+                # (async scheduling interleaves an earlier step's output).
                 continue
             request = self.requests.get(req_id)
             if request is None or request.is_finished():
