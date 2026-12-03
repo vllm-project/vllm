@@ -664,3 +664,29 @@ def test_sm12x_linear_large_batch_fallback():
     weight = torch.randn(129, 256, device=DEVICE).bfloat16()
     expected = torch.nn.functional.linear(x, weight)
     torch.testing.assert_close(linear(x, weight), expected, atol=0, rtol=0)
+
+
+def test_fp32_to_e4m3_sw_matches_pytorch():
+    from vllm.models.inkling2.nvidia.ops.sconv import _fp32_to_e4m3_sw
+    from vllm.triton_utils import tl, triton
+
+    @triton.jit
+    def encode(src, dst, n, BLOCK: tl.constexpr):
+        offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        mask = offs < n
+        tl.store(
+            dst + offs, _fp32_to_e4m3_sw(tl.load(src + offs, mask=mask)), mask=mask
+        )
+
+    codes = torch.arange(256, dtype=torch.uint8).view(torch.float8_e4m3fn).float()
+    codes = codes[~codes.isnan()]
+    mids = (codes[:-1] + codes[1:]) / 2  # ties round to even
+    gen = torch.Generator().manual_seed(0)
+    scale = torch.empty(4096).uniform_(-12, 9, generator=gen).exp2()
+    x = torch.cat([codes, mids, torch.randn(4096, generator=gen) * scale])
+    x = torch.cat([x, x.nextafter(x + 1), x.nextafter(x - 1)]).to(DEVICE)
+    out = torch.empty(x.numel(), device=DEVICE, dtype=torch.uint8)
+    encode[(triton.cdiv(x.numel(), 1024),)](x, out, x.numel(), BLOCK=1024)
+    # Saturating, unlike torch's out-of-range -> NaN.
+    expected = x.clamp(-448, 448).to(torch.float8_e4m3fn).view(torch.uint8)
+    assert torch.equal(out, expected)
