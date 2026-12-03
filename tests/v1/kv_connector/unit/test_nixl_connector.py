@@ -5478,16 +5478,36 @@ def test_pp_rejects_receiving_roles(
         )
 
 
+def _mamba_group(block_size: int):
+    return make_kv_cache_group(
+        ["mamba0"],
+        MambaSpec(
+            block_size=block_size,
+            shapes=((16, 3), (2, 4, 4)),
+            dtypes=(torch.float16, torch.float32),
+            mamba_type=MambaAttentionBackendEnum.MAMBA2,
+        ),
+    )
+
+
 @pytest.mark.cpu_test
-@pytest.mark.parametrize("connector_cls", [NixlConnector, NixlPushConnector])
+@pytest.mark.parametrize(
+    "connector_cls, ssm_only, match",
+    [
+        (NixlConnector, False, "NixlConnector.*Mamba/SSM"),
+        (NixlPushConnector, True, "NixlPushConnector.*attention layer"),
+        (NixlPushConnector, False, None),
+    ],
+)
 @patch(
     "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
     FakeNixlWrapper,
 )
-def test_pp_rejects_mamba_with_shared_error(
-    default_vllm_config, dist_init, connector_cls, monkeypatch
+def test_pp_mamba_is_push_only_and_needs_attention(
+    default_vllm_config, dist_init, connector_cls, ssm_only, match, monkeypatch
 ):
-    """Both transfer modes explain the shared Mamba PP restriction."""
+    """Under PP, Mamba/SSM hybrids are push-only, and a push stage must hold an
+    attention layer besides its SSM layers."""
     monkeypatch.setenv("VLLM_SSM_CONV_STATE_LAYOUT", "DS")
     block_size = maybe_update_block_size(16)
     config = create_vllm_config(kv_role="kv_producer", block_size=block_size)
@@ -5497,25 +5517,16 @@ def test_pp_rejects_mamba_with_shared_error(
         num_blocks=cache.num_blocks,
         kv_cache_tensors=cache.kv_cache_tensors,
         kv_cache_groups=[
-            *cache.kv_cache_groups,
-            make_kv_cache_group(
-                ["mamba0"],
-                MambaSpec(
-                    block_size=block_size,
-                    shapes=((16, 3), (2, 4, 4)),
-                    dtypes=(torch.float16, torch.float32),
-                    mamba_type=MambaAttentionBackendEnum.MAMBA2,
-                ),
-            ),
+            *([] if ssm_only else cache.kv_cache_groups),
+            _mamba_group(block_size),
         ],
     )
 
-    with pytest.raises(NotImplementedError, match="NIXL connectors.*Mamba/SSM"):
-        connector_cls(
-            config,
-            KVConnectorRole.WORKER,
-            cache,
-        )
+    if match is None:
+        connector_cls(config, KVConnectorRole.WORKER, cache)
+        return
+    with pytest.raises(NotImplementedError, match=match):
+        connector_cls(config, KVConnectorRole.WORKER, cache)
 
 
 class _BackendRecordingNixlWrapper(FakeNixlWrapper):
