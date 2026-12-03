@@ -609,6 +609,8 @@ class VllmConfig:
             factors["reload"] = {
                 "mode": envs.VLLM_RELOAD_MODE,
                 "transfer": None if transfer is None else transfer.backend,
+                # the weight cache keeps the online methods
+                "load_format": self.load_config.load_format,
             }
         if include_version:
             from vllm import __version__

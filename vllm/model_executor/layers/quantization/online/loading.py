@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import gc
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -144,6 +145,10 @@ def keeps_online_methods() -> bool:
     return _keep_online_methods.get()
 
 
+def building_model() -> bool:
+    return _building.get()
+
+
 class OnlineFallback(Exception):
     """A layer cannot quantize on load: the model keeps the online methods."""
 
@@ -203,7 +208,10 @@ def build_quantized_on_load(build: Callable[[], torch.nn.Module], vllm_config: A
         _building.reset(token)
     if reason is None:
         return model
+    # free the first build (reference cycles) before allocating the second
     model = None
+    gc.collect()
+    torch.accelerator.empty_cache()
     # the first build registered its layers
     compilation.static_forward_context.clear()
     compilation.static_forward_context.update(layers)
@@ -280,7 +288,7 @@ def checkpoint_method(layer: torch.nn.Module, spec: Any, default: Any) -> Any:
     def create_weights_quantized_on_load(layer, *args, **kwargs):
         try:
             create_weights(layer, *args, **kwargs)
-        except ValueError as e:  # e.g. block FP8 shards, which the online method pads
+        except Exception as e:  # e.g. block FP8 shards, which the online method pads
             if not _building.get():
                 raise
             raise OnlineFallback(str(e)) from e

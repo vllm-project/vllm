@@ -56,6 +56,7 @@ from vllm.model_executor.layers.quantization.online.lm_head import (
     OnlineLMHeadMethodBase,
 )
 from vllm.model_executor.layers.quantization.online.loading import (
+    building_model,
     checkpoint_method,
     keeps_online_methods,
     tries_checkpoint_methods,
@@ -530,7 +531,8 @@ class OnlineQuantizationConfig(QuantizationConfig):
                     )
                 return method
             if (
-                config is not None
+                building_model()  # whose build falls back to online methods
+                and config is not None
                 and config.quant_config is self
                 and tries_checkpoint_methods(config)
             ):
@@ -538,7 +540,7 @@ class OnlineQuantizationConfig(QuantizationConfig):
                 # without one, the model is built again online (layerwise)
                 try:
                     method = checkpoint_method(layer, quant_spec, default)
-                except ValueError:  # e.g. block FP8 MoE shards it cannot pad
+                except Exception:  # e.g. block FP8 MoE shards, or no backend
                     method = None
                 if method is not None:
                     return method
