@@ -2085,6 +2085,238 @@ def test_rocm_mxfp4_moe_oracle(
     check_accuracy(ref, out, atol=0.1, rtol=config["rtol"], percent=config["percent"])
 
 
+_UNSET_SWIGLU = (None, None, None)
+
+
+def _minimax_aiter_triton_mxfp4_bf16_layer(
+    monkeypatch: pytest.MonkeyPatch,
+    activation_name: str,
+    quant_swiglu: tuple[float | None, float | None, float | None],
+    model_swiglu: tuple[float | None, float | None, float | None],
+    expected_swiglu: tuple[float, float, float | None],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """A MiniMax layer on `AITER_TRITON_MXFP4_BF16`, and the same layer in fp32
+    from the dequantized weights, routed by vLLM's top-k.
+
+    MiniMax-M2 and MiniMax-M3 route with an ungrouped sigmoid router and a
+    correction bias (`RoutingMethodType.MiniMax2`), and MiniMax-M3 stores
+    gate/up packed ([all gates; all ups], `SWIGLUOAI_UNINTERLEAVE`). Each
+    `*_swiglu` is (alpha, beta, clamp limit): what the quantization method
+    forwards, what the model declares, and what the layer must use.
+    """
+    import vllm.distributed.parallel_state as ps
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor.layers.fused_moe import FusedMoEConfig
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.config import (
+        FusedMoEParallelConfig,
+        RoutingMethodType,
+        get_routing_method_type,
+    )
+    from vllm.model_executor.layers.fused_moe.experts.aiter_mxfp4_w4a16_moe import (
+        AiterW4A16ExpertsMonolithic,
+    )
+    from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
+        Mxfp4MoeBackend,
+        convert_weight_to_mxfp4_moe_kernel_format,
+        make_mxfp4_moe_kernel,
+        make_mxfp4_moe_quant_config,
+    )
+    from vllm.model_executor.layers.fused_moe.router.grouped_topk_router import (
+        grouped_topk,
+    )
+    from vllm.v1.worker.workspace import init_workspace_manager
+
+    init_workspace_manager(torch.accelerator.current_device_index())
+    monkeypatch.setattr(ps, "_TP", types.SimpleNamespace(world_size=1))
+    monkeypatch.setattr(rocm_aiter_ops, "_AITER_ENABLED", True)
+
+    num_experts, topk, num_tokens = 32, 4, 37
+    # w13 is [E, 768, 512] and w2 is [E, 512, 384]: non-square on purpose.
+    hidden_size, intermediate_size = 512, 384
+    activation = MoEActivation[activation_name]
+    backend = Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16
+    routing_method = get_routing_method_type("sigmoid", topk, True, None, True)
+    assert routing_method == RoutingMethodType.MiniMax2
+    torch.manual_seed(0)
+    device, dtype = "cuda", torch.bfloat16
+
+    def quantize(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        packed, scale = dynamic_mxfp4_quant(w.view(-1, w.shape[-1]))
+        shape = (*w.shape[:-1], -1)
+        return (
+            packed.view(torch.uint8).view(shape),
+            scale.view(torch.uint8).view(shape),
+        )
+
+    w13 = torch.randn(
+        num_experts, 2 * intermediate_size, hidden_size, dtype=dtype, device=device
+    )
+    w13 *= 0.05
+    # The up half is three times the gate half, so a gate/up mix-up shows.
+    w13[:, intermediate_size:] *= 3.0
+    w2 = torch.randn(
+        num_experts, hidden_size, intermediate_size, dtype=dtype, device=device
+    )
+    w2 *= 0.05
+    w13_q, w13_s = quantize(w13)
+    w2_q, w2_s = quantize(w2)
+    # The conversion rewrites the weights in place; dequantize them first.
+    w13_dq = mxfp4_dequantize(w13_q, w13_s)
+    w2_dq = mxfp4_dequantize(w2_q, w2_s)
+
+    x = torch.randn(num_tokens, hidden_size, dtype=dtype, device=device)
+    router_logits = 2.0 * torch.randn(num_tokens, num_experts, device=device)
+    routing_kwargs: dict = dict(
+        e_score_correction_bias=0.5 * torch.randn(num_experts, device=device),
+        routed_scaling_factor=2.0,
+    )
+    topk_weights, topk_ids = grouped_topk(
+        x,
+        router_logits,
+        topk,
+        True,
+        num_expert_group=1,
+        topk_group=1,
+        scoring_func="sigmoid",
+        **routing_kwargs,
+    )
+    ids = topk_ids.long()
+    alpha, beta, limit = expected_swiglu
+    gate_up = torch.einsum("bsnk,bk->bsn", w13_dq[ids], x.float())
+    act = swiglu(gate_up, alpha=alpha, beta=beta, limit=limit)
+    ref = torch.einsum("bshn,bsn,bs->bh", w2_dq[ids], act, topk_weights.float())
+
+    w13_conv, w2_conv, w13_scale, w2_scale, _, _ = (
+        convert_weight_to_mxfp4_moe_kernel_format(
+            mxfp4_backend=backend,
+            layer=types.SimpleNamespace(activation=activation),
+            w13_weight=w13_q,
+            w2_weight=w2_q,
+            w13_weight_scale=w13_s,
+            w2_weight_scale=w2_s,
+            activation=activation,
+        )
+    )
+    quant_config = make_mxfp4_moe_quant_config(
+        mxfp4_backend=backend,
+        w1_scale=w13_scale,
+        w2_scale=w2_scale,
+        gemm1_alpha=quant_swiglu[0],
+        gemm1_beta=quant_swiglu[1],
+        swiglu_limit=quant_swiglu[2],
+    )
+    assert quant_config is not None
+    moe_config = FusedMoEConfig(
+        num_experts=num_experts,
+        experts_per_token=topk,
+        hidden_dim=hidden_size,
+        intermediate_size=intermediate_size,
+        num_local_experts=num_experts,
+        num_logical_experts=num_experts,
+        moe_parallel_config=FusedMoEParallelConfig.make_no_parallel(),
+        activation=activation,
+        in_dtype=dtype,
+        device=torch.device("cuda"),
+        routing_method=routing_method,
+        router_logits_dtype=torch.float32,
+        swiglu_alpha=model_swiglu[0],
+        swiglu_beta=model_swiglu[1],
+        swiglu_limit=model_swiglu[2],
+    )
+    with set_current_vllm_config(VllmConfig()):
+        kernel = make_mxfp4_moe_kernel(
+            moe_quant_config=quant_config,
+            moe_config=moe_config,
+            experts_cls=AiterW4A16ExpertsMonolithic,
+            mxfp4_backend=backend,
+        )
+        out = kernel.apply_monolithic(
+            hidden_states=x,
+            w1=w13_conv,
+            w2=w2_conv,
+            router_logits=router_logits,
+            activation=activation,
+            global_num_experts=num_experts,
+            expert_map=None,
+            apply_router_weight_on_input=False,
+            routing_sink=None,
+            **routing_kwargs,
+        )
+    assert isinstance(out, torch.Tensor)
+    return out.float(), ref
+
+
+@pytest.mark.parametrize(
+    "activation_name,quant_swiglu,model_swiglu,expected_swiglu",
+    [
+        pytest.param(
+            "SWIGLUOAI_UNINTERLEAVE",
+            (1.702, 1.0, 7.0),
+            _UNSET_SWIGLU,
+            (1.702, 1.0, 7.0),
+            id="minimax_m3",
+        ),
+        # A quantization method that forwards only the clamp limit.
+        pytest.param(
+            "SWIGLUOAI_UNINTERLEAVE",
+            (None, None, 7.0),
+            (1.702, 1.0, None),
+            (1.702, 1.0, 7.0),
+            id="swiglu_from_model_config",
+        ),
+        pytest.param(
+            "SWIGLUOAI_UNINTERLEAVE",
+            (1.702, None, 7.0),
+            _UNSET_SWIGLU,
+            (1.702, 0.0, 7.0),
+            id="swiglu_without_residual",
+        ),
+        pytest.param(
+            "SILU", _UNSET_SWIGLU, _UNSET_SWIGLU, (1.0, 0.0, None), id="minimax_m2"
+        ),
+    ],
+)
+@pytest.mark.skipif(
+    not is_aiter_found_and_supported(),
+    reason="Requires ROCm with a supported AITER install",
+)
+@torch.inference_mode()
+def test_aiter_triton_mxfp4_bf16_minimax(
+    activation_name: str,
+    quant_swiglu: tuple[float | None, float | None, float | None],
+    model_swiglu: tuple[float | None, float | None, float | None],
+    expected_swiglu: tuple[float, float, float | None],
+    monkeypatch: pytest.MonkeyPatch,
+):
+    out, ref = _minimax_aiter_triton_mxfp4_bf16_layer(
+        monkeypatch, activation_name, quant_swiglu, model_swiglu, expected_swiglu
+    )
+    # bf16 kernel against fp32 reference: 0.0029 over 20 seeds per case. A
+    # wrong alpha, residual, clamp, gate/up layout, router, correction bias or
+    # scaling factor gives 0.086 or more; 0.015 is the log midpoint.
+    relative_error = (out - ref).norm() / ref.norm()
+    assert relative_error < 0.015, f"relative L2 error {relative_error:.4f}"
+
+
+@pytest.mark.skipif(
+    not is_aiter_found_and_supported(),
+    reason="Requires ROCm with a supported AITER install",
+)
+@torch.inference_mode()
+def test_aiter_triton_mxfp4_bf16_swigluoai_uninterleave_requires_clamp_limit(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    with pytest.raises(AssertionError, match="requires gemm1_clamp_limit"):
+        _minimax_aiter_triton_mxfp4_bf16_layer(
+            monkeypatch,
+            "SWIGLUOAI_UNINTERLEAVE",
+            (1.702, 1.0, None),
+            _UNSET_SWIGLU,
+            (1.702, 1.0, None),
+        )
+
+
 @pytest.mark.parametrize("intermediate_size_unpadded", [640, 704])
 @pytest.mark.parametrize(
     ("backend_name", "activation_name"),
@@ -2384,7 +2616,7 @@ def test_rocm_mxfp8_moe_oracle(
     w13_dq = mxfp8_dequantize(w13_q.clone(), w13_s).to(torch.bfloat16)
     w2_dq = mxfp8_dequantize(w2_q.clone(), w2_s).to(torch.bfloat16)
     w13, w2, w13_scale, w2_scale = convert_to_fp8_moe_kernel_format(
-        backend, torch.nn.Module(), w13_q, w2_q, w13_s, w2_s, None, None
+        experts_cls, torch.nn.Module(), w13_q, w2_q, w13_s, w2_s, None, None
     )
     quant_config = make_fp8_moe_quant_config(
         fp8_backend=backend,
