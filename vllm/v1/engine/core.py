@@ -241,9 +241,12 @@ class EngineCore:
             self.step if self.batch_queue is None else self.step_with_batch_queue
         )
         self.async_scheduling = vllm_config.scheduler_config.async_scheduling
-        # Without DP there is no DP state sync to drive the scheduler's DP
-        # state (e.g. the prefill hold); `post_step` feeds it its own instead.
-        self.sync_local_dp_state = vllm_config.parallel_config.data_parallel_size == 1
+        # Without DP there is no DP state sync to drive the prefill hold;
+        # `post_step` feeds it this engine's own state instead.
+        self.sync_local_dp_state = (
+            vllm_config.parallel_config.data_parallel_size == 1
+            and vllm_config.scheduler_config.enable_prefill_hold
+        )
 
         self.aborts_queue = queue.Queue[list[str]]()
 
