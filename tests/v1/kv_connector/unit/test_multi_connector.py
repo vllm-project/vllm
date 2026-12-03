@@ -5,7 +5,7 @@ import shutil
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unittest.mock import MagicMock
 
 import pytest
@@ -77,6 +77,7 @@ class MockConnector(KVConnectorBase_V1):
         mock.supports_divergent_local_hybrid_hits = (
             cls._supports_divergent_local_hybrid_hits
         )
+        mock.supports_transfer_polling = False
         # Override just build_kv_connector_stats
         mock.build_kv_connector_stats = cls.build_kv_connector_stats
         mock.get_kv_connector_stats.return_value = None
@@ -121,6 +122,7 @@ class MockHMAConnector(KVConnectorBase_V1, SupportsHMA):
         mock.supports_divergent_local_hybrid_hits = (
             cls._supports_divergent_local_hybrid_hits
         )
+        mock.supports_transfer_polling = False
         mock.get_kv_connector_stats.return_value = None
         return mock
 
@@ -370,6 +372,7 @@ def test_multi_example_connector_consistency():
                 {
                     "kv_connector": "TestExampleConnector",
                     "kv_role": "kv_both",
+                    "engine_id": "storage1-engine",
                     "kv_connector_extra_config": {
                         "shared_storage_path": str(storage_1_path),
                         "name": "storage1",
@@ -589,6 +592,31 @@ def get_connector_events() -> dict[str, list[str]]:
             print(f"[ERROR] Could not read connector events for {name}: {e}")
 
     return connector_events
+
+
+@pytest.mark.cpu_test
+def test_multi_connector_child_engine_ids():
+    connectors = [
+        {
+            "kv_connector": "ExampleConnector",
+            "kv_role": "kv_both",
+            "engine_id": "child-engine",
+        },
+        {"kv_connector": "ExampleConnector", "kv_role": "kv_both"},
+    ]
+    config = create_vllm_config(
+        kv_connector="MultiConnector",
+        kv_connector_extra_config={"connectors": connectors},
+    )
+    child_configs = MultiConnector._get_connector_classes_and_configs(config)
+
+    assert config.kv_transfer_config is not None
+    expected_ids = ("child-engine", config.kv_transfer_config.engine_id)
+    for (_, child), expected_id in zip(child_configs, expected_ids, strict=True):
+        assert child.kv_transfer_config is not None
+        assert child.kv_transfer_config.engine_id == expected_id
+    assert connectors[0]["engine_id"] == "child-engine"
+    assert "engine_id" not in connectors[1]
 
 
 def test_engine_id_conflict():
@@ -1470,6 +1498,16 @@ def test_divergent_local_hybrid_hit_capability_is_conservative():
 
     mixed = _make_multi_connector(["MockDivergentHMAConnector", "MockHMAConnector"])
     assert mixed.supports_divergent_local_hybrid_hits is False
+
+
+def test_transfer_polling_needs_every_child():
+    multi = _make_multi_connector(["MockConnector", "MockConnector"])
+    assert multi.supports_transfer_polling is False
+    first, second = cast(list[MagicMock], multi._connectors)
+    first.supports_transfer_polling = True
+    assert multi.supports_transfer_polling is False
+    second.supports_transfer_polling = True
+    assert multi.supports_transfer_polling is True
 
 
 @pytest.mark.cpu_test
