@@ -49,7 +49,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.worker import (
     KVCacheStoreSendingThread,
 )
 from vllm.distributed.utils import get_pp_indices
-from vllm.platforms import current_platform
 from vllm.v1.core.kv_cache_planning import (
     _project_kv_cache_groups_to_worker,
     get_kv_cache_config_from_groups,
@@ -511,22 +510,11 @@ def _plan_kv_caches(groups, layout: KVCacheLayout, num_blocks: int, model: str):
 
 @pytest.mark.parametrize("layout", list(KVCacheLayout), ids=lambda x: x.name)
 @pytest.mark.parametrize("model", list(_MODELS))
-def test_store_values_round_trip_every_layout(request, model, layout):
+def test_store_values_round_trip_every_layout(model, layout):
     """Through the planner's real layout, each group's value for a block holds
     every byte of its layers' views of that block, reads and writes only that
     block, and restores it exactly. Without padding the value is the group's
     whole block, as before; with Mamba padding it is exactly the states."""
-    if (
-        current_platform.is_rocm()
-        and model == "mla"
-        and layout.name in ("BLHNC", "BLNHC")
-    ):
-        request.applymarker(
-            pytest.mark.xfail(
-                strict=True,
-                reason="MLA value spans a third of the block on ROCm; no fix yet",
-            )
-        )
     num_blocks, block = 4, 2
     groups = [make_kv_cache_group(names, spec) for names, spec in _MODELS[model]]
     cfg, kv_caches = _plan_kv_caches(groups, layout, num_blocks, model)
