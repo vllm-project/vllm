@@ -24,6 +24,7 @@ from vllm.distributed import (
     tensor_model_parallel_all_gather,
 )
 from vllm.logprobs import Logprob, LogprobsOnePosition
+from vllm.platforms import current_platform
 
 MODEL = "meta-llama/Llama-3.2-1B-Instruct"
 GPT_OSS_MODEL = "trl-internal-testing/tiny-GptOssForCausalLM"
@@ -339,6 +340,7 @@ def test_sharded_sampling_outputs_match(
     _assert_outputs_match(ref_outputs, shard_outputs, expected_params)
 
 
+@pytest.mark.skipif(current_platform.is_rocm(), reason="Inkling2 has no ROCm backend")
 @multi_gpu_test(num_gpus=2)
 def test_inkling2_sharded_sampling_outputs_match(
     monkeypatch: pytest.MonkeyPatch, tmp_path
