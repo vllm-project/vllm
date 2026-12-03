@@ -55,6 +55,9 @@ endif()
 if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.9)
     # The pinned CUTLASS enables SM100 MMA for __CUDA_ARCH__ == 1000.
     # The SM100 family target also covers Rubin.
+    # TODO: Restore 10.7f (CUDA 13.4+) after FlashMLA's CUTLASS submodule
+    # includes the SM107 guards from CUTLASS 4.8 and its native kernels pass
+    # the FlashMLA tests on Rubin.
     list(APPEND SUPPORT_ARCHS "10.0f")
 elseif(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.8)
     list(APPEND SUPPORT_ARCHS "10.0a")

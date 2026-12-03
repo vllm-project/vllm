@@ -550,6 +550,9 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     SET(CUTLASS_ENABLE_HEADERS_ONLY ON CACHE BOOL "Enable only the header library")
 
     # Set CUTLASS_REVISION. Used for FetchContent. Also fixes some bogus messages when building.
+    # TODO: After upgrading to CUTLASS 4.8 or later and validating native SM107
+    # on Rubin, restore 10.7f in the SM100 scaled GEMM, grouped GEMM, FP4, and
+    # MLA target lists below.
     set(CUTLASS_REVISION "v4.7.1")
 
     # Use the specified CUTLASS source directory for compilation if VLLM_CUTLASS_SRC_DIR is provided
