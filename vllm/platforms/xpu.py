@@ -792,7 +792,9 @@ class ZesXPUPlatform(XPUPlatformBase):
         return [(e.handle, e.subdevice_id) for e in visible_entries]
 
     @classmethod
-    def _resolve_zes_device(cls, device_id: int) -> tuple[Any, int | None]:
+    def _resolve_zes_device(cls, device_id: int | None) -> tuple[Any, int | None]:
+        if device_id is None:
+            device_id = torch.xpu.current_device() if torch.xpu.is_initialized() else 0
         if platform_interface._assigned_physical_gpu_ids is not None:
             physical_id = cls.device_id_to_physical_device_id(device_id)
             entry = pyzes_utils.get_physical_devices()[physical_id]
