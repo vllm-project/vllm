@@ -24,11 +24,13 @@ import torch
 from tests.v1.kv_offload.conftest import make_offloading_config
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     OffloadingConnectorStats,
+    _ConnectorMetricName,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
     _parse_tier_filter,
 )
 from vllm.v1.kv_offload.base import (
+    CompletedTransfer,
     Locality,
     LookupResult,
     Medium,
@@ -39,6 +41,7 @@ from vllm.v1.kv_offload.base import (
     OffloadPolicy,
     ReqContext,
     ScheduleEndContext,
+    StepEndContext,
     StoreTrigger,
     TierFilter,
     TierMatcher,
@@ -46,7 +49,11 @@ from vllm.v1.kv_offload.base import (
 )
 from vllm.v1.kv_offload.config import OffloadAccessMode
 from vllm.v1.kv_offload.cpu import shared_offload_region as region_module
-from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec, CPUOffloadingInfo
+from vllm.v1.kv_offload.cpu.common import (
+    CPULoadStoreSpec,
+    CPUOffloadingInfo,
+    CPUOffloadingMetrics,
+)
 from vllm.v1.kv_offload.tiering import spec as tiering_spec_module
 from vllm.v1.kv_offload.tiering.backpressure import EMABackpressureDetector
 from vllm.v1.kv_offload.tiering.base import (
@@ -422,6 +429,45 @@ class TestTieringOffloadingManager:
         ):
             self.manager._process_finished_jobs()
         completed.assert_called_once_with(to_keys([1]), _CTX, True)
+
+    def test_on_step_end_reports_tier_events_and_stats(
+        self, manager_setup, monkeypatch
+    ):
+        event = OffloadingEvent(to_keys([1]), Medium.CPU, removed=False)
+        stats = OffloadingConnectorStats()
+        stats.increase_counter(_ConnectorMetricName.ALLOCATION_FAILURE)
+        monkeypatch.setattr(self.primary_tier, "take_events", lambda: [event])
+        monkeypatch.setattr(self.primary_tier, "get_stats", lambda: stats)
+
+        result = self.manager.on_step_end(StepEndContext())
+
+        assert result.events == [event]
+        assert result.stats is not None
+        assert result.stats.reduce()[_ConnectorMetricName.ALLOCATION_FAILURE] == 1
+
+    def test_on_step_end_completes_loads_and_failed_stores(self, manager_setup):
+        loaded, failed = to_keys([0]), to_keys([1])
+        self.primary_tier.prepare_store(loaded, _CTX, trigger=StoreTrigger.ON_COMPUTE)
+        self.primary_tier.complete_store(loaded, _CTX, trigger=StoreTrigger.ON_COMPUTE)
+        self._start_request()
+        self.manager.prepare_load(loaded, _CTX)
+        self.manager.prepare_store(failed, _CTX, trigger=StoreTrigger.ON_COMPUTE)
+
+        self.manager.on_step_end(
+            StepEndContext(
+                [
+                    CompletedTransfer(loaded, _CTX, trigger=None),
+                    CompletedTransfer(
+                        failed, _CTX, trigger=StoreTrigger.ON_COMPUTE, success=False
+                    ),
+                ]
+            )
+        )
+
+        stats = self.primary_tier.get_stats()
+        assert stats is not None
+        assert stats.reduce()[CPUOffloadingMetrics.CPU_CACHE_USAGE_PERC] == 0
+        assert count_hits(self.primary_tier, failed) == 0
 
     def test_take_events_aggregates_tier_owned_events(self, manager_setup, monkeypatch):
         primary_event = OffloadingEvent(to_keys([1]), Medium.CPU, removed=False)
