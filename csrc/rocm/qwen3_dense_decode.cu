@@ -187,11 +187,13 @@ int64_t qwen3_dense_create(const torch::Tensor& matrix_ptrs,
 }
 
 int64_t qwen3_dense_bind(int64_t handle, const torch::Tensor& key_ptrs,
-                         const torch::Tensor& value_ptrs, int64_t block_size) {
+                         const torch::Tensor& value_ptrs, int64_t block_size,
+                         int64_t num_blocks) {
   DenseState state = lookup_qwen3_dense(handle);
   check_vector_descriptor(key_ptrs, "key_ptrs", state->n_layers);
   check_vector_descriptor(value_ptrs, "value_ptrs", state->n_layers);
   TORCH_CHECK(block_size > 0, "block_size must be positive");
+  TORCH_CHECK(num_blocks > 0, "num_blocks must be positive");
 
   auto key_ptrs_acc = key_ptrs.accessor<int64_t, 1>();
   auto value_ptrs_acc = value_ptrs.accessor<int64_t, 1>();
@@ -201,17 +203,23 @@ int64_t qwen3_dense_bind(int64_t handle, const torch::Tensor& key_ptrs,
     key_ptr_values[i] = reinterpret_cast<void*>(key_ptrs_acc[i]);
     value_ptr_values[i] = reinterpret_cast<void*>(value_ptrs_acc[i]);
   }
-  return mk_vllm_dense_bind(state.get(), key_ptr_values.data(),
-                            value_ptr_values.data(),
-                            static_cast<int>(block_size));
+  return mk_vllm_dense_bind(
+      state.get(), key_ptr_values.data(), value_ptr_values.data(),
+      static_cast<int>(block_size), static_cast<int>(num_blocks));
 }
 
 int64_t qwen3_dense_launch(int64_t handle, const torch::Tensor& input_ids,
                            const torch::Tensor& positions,
                            const torch::Tensor& block_table,
+                           const torch::Tensor& slot_mapping,
+                           const torch::Tensor& seq_lens,
                            torch::Tensor& out_hidden) {
   DenseState state = lookup_qwen3_dense(handle);
+  TORCH_CHECK(out_hidden.is_cuda(), "out_hidden must be a CUDA/ROCm tensor");
+  TORCH_CHECK(out_hidden.get_device() == state->device,
+              "out_hidden must be on the bound device ", state->device);
   c10::cuda::OptionalCUDAGuard guard(out_hidden.device());
+  const torch::Device device = out_hidden.device();
 
   TORCH_CHECK(input_ids.is_cuda(), "input_ids must be a CUDA/ROCm tensor");
   TORCH_CHECK(input_ids.scalar_type() == torch::kInt32,
@@ -222,15 +230,39 @@ int64_t qwen3_dense_launch(int64_t handle, const torch::Tensor& input_ids,
   TORCH_CHECK(block_table.is_cuda(), "block_table must be a CUDA/ROCm tensor");
   TORCH_CHECK(block_table.scalar_type() == torch::kInt32,
               "block_table must use int32");
-  TORCH_CHECK(out_hidden.is_cuda(), "out_hidden must be a CUDA/ROCm tensor");
+  TORCH_CHECK(slot_mapping.is_cuda(),
+              "slot_mapping must be a CUDA/ROCm tensor");
+  TORCH_CHECK(slot_mapping.scalar_type() == torch::kInt64,
+              "slot_mapping must use int64");
+  TORCH_CHECK(seq_lens.is_cuda(), "seq_lens must be a CUDA/ROCm tensor");
+  TORCH_CHECK(seq_lens.scalar_type() == torch::kInt32,
+              "seq_lens must use int32");
   TORCH_CHECK(out_hidden.scalar_type() == torch::kBFloat16,
               "out_hidden must use BF16");
+  TORCH_CHECK(input_ids.numel() == 1, "input_ids must contain one token");
+  TORCH_CHECK(positions.numel() == 1, "positions must contain one entry");
+  TORCH_CHECK(block_table.dim() == 2 && block_table.size(0) == 1,
+              "block_table must have shape [1, num_blocks]");
+  TORCH_CHECK(slot_mapping.dim() == 1 && slot_mapping.numel() == 1,
+              "slot_mapping must have shape [1]");
+  TORCH_CHECK(seq_lens.dim() == 1 && seq_lens.numel() == 1,
+              "seq_lens must have shape [1]");
+  TORCH_CHECK(out_hidden.dim() == 2 && out_hidden.size(0) == 1 &&
+                  out_hidden.size(1) == mk_dense_impl::kHidden,
+              "out_hidden must have shape [1, hidden_size]");
+  check_same_device(input_ids, device, "input_ids");
+  check_same_device(positions, device, "positions");
+  check_same_device(block_table, device, "block_table");
+  check_same_device(slot_mapping, device, "slot_mapping");
+  check_same_device(seq_lens, device, "seq_lens");
 
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
   return mk_vllm_dense_launch(
       state.get(), input_ids.data_ptr<int32_t>(),
       reinterpret_cast<const long long*>(positions.data_ptr<int64_t>()),
-      block_table.data_ptr<int32_t>(), out_hidden.data_ptr(), stream);
+      block_table.data_ptr<int32_t>(), static_cast<int>(block_table.size(1)),
+      reinterpret_cast<const long long*>(slot_mapping.data_ptr<int64_t>()),
+      seq_lens.data_ptr<int32_t>(), out_hidden.data_ptr(), stream);
 }
 
 int64_t qwen3_dense_status(int64_t handle) {

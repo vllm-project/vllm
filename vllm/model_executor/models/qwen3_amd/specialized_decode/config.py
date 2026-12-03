@@ -115,6 +115,8 @@ def specialized_decode_config(vllm_config: VllmConfig) -> DecodeConfig | None:
 
     if getattr(config, "qk_norm", True) is not decode_config.qk_norm:
         reasons.append("requires qk_norm=True")
+    if getattr(config, "attention_bias", False):
+        reasons.append("requires bias-free attention projections")
     if getattr(config, "hidden_act", None) != "silu":
         reasons.append("requires SiLU activation")
     if getattr(config, "is_causal", True) is not True:

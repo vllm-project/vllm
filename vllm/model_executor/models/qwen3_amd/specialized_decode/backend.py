@@ -127,6 +127,7 @@ def bind(
     key_ptrs: Sequence[int],
     value_ptrs: Sequence[int],
     block_size: int,
+    num_blocks: int,
 ) -> int:
     ops = _require_ops()
     key_ptrs_tensor = torch.tensor(list(key_ptrs), dtype=torch.int64)
@@ -137,6 +138,7 @@ def bind(
             key_ptrs_tensor,
             value_ptrs_tensor,
             block_size,
+            num_blocks,
         )
     )
 
@@ -146,6 +148,8 @@ def launch(
     input_ids: torch.Tensor,
     positions: torch.Tensor,
     block_table: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    seq_lens: torch.Tensor,
     out_hidden: torch.Tensor,
 ) -> int:
     ops = _require_ops()
@@ -155,6 +159,8 @@ def launch(
             input_ids,
             positions,
             block_table,
+            slot_mapping,
+            seq_lens,
             out_hidden,
         )
     )

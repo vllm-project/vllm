@@ -21,6 +21,16 @@ class KVCacheBinding:
     num_blocks: int
 
 
+def _qualified_rocm_attention(attn) -> bool:
+    backend = getattr(attn, "attn_backend", None)
+    if backend is None or backend.get_name() != "ROCM_ATTN":
+        return False
+    if getattr(attn, "kv_sharing_target_layer_name", None) is not None:
+        return False
+    impl = getattr(attn, "impl", None)
+    return impl is not None and not getattr(impl, "_use_interleaved_v_cache", False)
+
+
 def _gather_one_layer_binding(
     kv: torch.Tensor,
     num_kv_heads: int,
@@ -71,7 +81,10 @@ def gather_kv_bindings(
     num_blocks: set[int] = set()
     devices: set[torch.device] = set()
     for layer in model.layers:
-        kv = layer.self_attn.attn.kv_cache
+        attn = layer.self_attn.attn
+        if not _qualified_rocm_attention(attn):
+            return None
+        kv = attn.kv_cache
         layer_binding = _gather_one_layer_binding(kv, num_kv_heads, head_dim)
         if layer_binding is None:
             return None

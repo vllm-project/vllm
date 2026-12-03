@@ -106,11 +106,14 @@ int64_t qwen3_dense_create(const torch::Tensor& matrix_ptrs,
                            const torch::Tensor& rope_cache, int64_t max_pos);
 
 int64_t qwen3_dense_bind(int64_t handle, const torch::Tensor& key_ptrs,
-                         const torch::Tensor& value_ptrs, int64_t block_size);
+                         const torch::Tensor& value_ptrs, int64_t block_size,
+                         int64_t num_blocks);
 
 int64_t qwen3_dense_launch(int64_t handle, const torch::Tensor& input_ids,
                            const torch::Tensor& positions,
                            const torch::Tensor& block_table,
+                           const torch::Tensor& slot_mapping,
+                           const torch::Tensor& seq_lens,
                            torch::Tensor& out_hidden);
 
 int64_t qwen3_dense_status(int64_t handle);

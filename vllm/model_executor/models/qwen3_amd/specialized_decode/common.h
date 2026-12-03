@@ -102,17 +102,18 @@ __device__ __forceinline__ unsigned load_dev_scalar(const unsigned* p) {
   return v;
 }
 
-// Grid barrier on a monotonic arrival counter count[0]. Each block drains its
-// stores, then thread 0 adds one and spins with a scalar device-scope load
-// (kmcnt, not loadcnt), so vector loads still in flight do not hold the
-// barrier. Afterwards every wave invalidates L0 so it sees the other blocks'
-// stores.
+// Grid barrier on a per-launch arrival counter count[0]. The host resets
+// count[0] to zero on the ordered execution stream before every launch, while
+// count[1] stays sticky for the handle lifetime as the native failure flag.
+// Each block drains its stores, then thread 0 adds one and spins with a scalar
+// device-scope load (kmcnt, not loadcnt), so vector loads still in flight do
+// not hold the barrier. Afterwards every wave invalidates L0 so it sees the
+// other blocks' stores.
 //
-// The counter wraps after 2^32 arrivals (about 470,000 tokens), so arrival and
-// target are compared by their signed difference. Watchdog: a block that waits
-// longer than kBarrierTimeout (only possible if the grid is not all resident)
-// sets count[1], and from then on every barrier of every block falls through;
-// the step's output is garbage and the host, which reads count[1] through
+// Watchdog: a block that waits longer than kBarrierTimeout (only possible if
+// the grid is not all resident, or if the barrier protocol breaks) sets
+// count[1], and from then on every barrier of every block falls through; the
+// step's output is garbage and the host, which reads count[1] through
 // mk_status, reports an error instead of hanging.
 constexpr unsigned long long kBarrierTimeout =
     100000000ull;  // 1 s of wall clock (100 MHz)
@@ -150,6 +151,17 @@ __device__ __forceinline__ void mk_status(unsigned* status, unsigned* count) {
   if (status && blockIdx.x == 0 && threadIdx.x == 0)
     __hip_atomic_store(status, load_dev_scalar(count + 1), __ATOMIC_RELAXED,
                        __HIP_MEMORY_SCOPE_SYSTEM);
+}
+
+// Sets the sticky native failure flag on both the device-side barrier state and
+// the host-visible status mirror.
+__device__ __forceinline__ void mk_fail(unsigned* status, unsigned* count) {
+  if (blockIdx.x == 0 && threadIdx.x == 0) {
+    if (count) __hip_atomic_store(count + 1, 1u, __ATOMIC_RELAXED, AGENT);
+    if (status)
+      __hip_atomic_store(status, 1u, __ATOMIC_RELAXED,
+                         __HIP_MEMORY_SCOPE_SYSTEM);
+  }
 }
 
 constexpr int kMaxStamps = 512;

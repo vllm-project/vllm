@@ -103,6 +103,8 @@ struct Args {
   int n_layers;
   int max_pos;               // rows of cos_sin
   int block_shift;           // log2 of vLLM's KV block size
+  int block_table_cols;      // entries in block_table[0]
+  int num_blocks;            // allocated KV blocks per layer
   const Layer* layers;
   const uint16_t* emb;       // BF16 [vocab][hidden], row-major (vLLM's embed_tokens)
   const float* out_norm;     // fp32 copy of the final RMSNorm weight
@@ -110,6 +112,8 @@ struct Args {
   const int* input_ids;      // vLLM's input_ids[0]
   const long long* positions;  // vLLM's positions[0]
   const int* block_table;    // vLLM's block_table[0][:]
+  const long long* slot_mapping;  // vLLM's slot_mapping[0]
+  const int* seq_lens;       // vLLM's seq_lens[0]
   uint16_t* out_hidden;      // BF16 [hidden]: the final RMSNorm of x
   float* x;
   float* q;
@@ -353,14 +357,15 @@ __device__ __forceinline__ float rope_neox(const AttnSmem& s, const float* row, 
 // Thread t holds query elements (head t / 128, dim t % 128) and (head t / 128 + 2, same dim).
 // Scores: 16 lanes x 8 dims per token, 16 tokens per pass. P.V: one dim per thread, 8 tokens
 // per thread, the two halves of the block take the 16 tokens of a pass.
-__device__ void attention(const Args& a, Smem& sm, int layer, int pos, int nchunk, int chunk) {
+__device__ void attention(const Args& a, Smem& sm, int layer, int pos, int context_len, int current_slot,
+                          int nchunk, int chunk) {
   AttnSmem& s = sm.u.at;
   const int t = threadIdx.x, lane = t & 31, wv = t >> 5;
   const int h0 = t >> 7, i = t & 127;
   const int sub = t >> 4, part = t & 15;
   constexpr int kTPH = kBlock / kQPK, kWPH = kWaves / kQPK;  // softmax: threads and waves per head
   const int hs = t / kTPH, j0 = t % kTPH;
-  const int ntok = pos + 1;
+  const int ntok = context_len;
   const float scale = 1.f / sqrtf((float)kDim);
 
   if (t < kRot) {  // vLLM's own (llama3-scaled) table, so rotations match its prefill exactly
@@ -407,7 +412,7 @@ __device__ void attention(const Args& a, Smem& sm, int layer, int pos, int nchun
       lds_sync();
       if (h0 == 0) s.tmp[0][i] = kr;
       lds_sync();
-      const int cell = kv_cell(a, pos);
+      const int cell = current_slot;
       if (h0 == 0) kc[k_off(a, cell, g, i)] = f32_to_bf16(rope_neox(s, s.tmp[0], kr, i));
       else vc[v_off(a, cell, g, i)] = f32_to_bf16(a.v[g * kDim + i]);
     }
@@ -552,8 +557,8 @@ __host__ __device__ inline void attn_chunks(int ntok, int& nchunk, int& chunk) {
 }
 
 // ------------------------------------------------------------------ kernel
-__device__ __forceinline__ void decode_step(const Args& a, Smem& sm, int pos, int token, unsigned& my_gen,
-                                            unsigned long long* stamps, float* trace) {
+__device__ __forceinline__ void decode_step(const Args& a, Smem& sm, int pos, int context_len, int current_slot,
+                                            int token, unsigned& my_gen, unsigned long long* stamps, float* trace) {
   const int t = threadIdx.x, lane = t & 31, wv = t >> 5;
   const int b0 = blockIdx.x;
   constexpr int KCH = kHidden / 8 / kWaves;  // chunks per wave for K = hidden
@@ -567,7 +572,7 @@ __device__ __forceinline__ void decode_step(const Args& a, Smem& sm, int pos, in
   stamp(stamps, ns);
 
   int nchunk, chunk;
-  attn_chunks(pos + 1, nchunk, chunk);
+  attn_chunks(context_len, nchunk, chunk);
 
   for (int layer = 0; layer < a.n_layers; layer++) {
     mk_keepalive(a.keepalive, layer);
@@ -607,7 +612,7 @@ __device__ __forceinline__ void decode_step(const Args& a, Smem& sm, int pos, in
     grid_barrier(a.bar_count, my_gen);
     stamp(stamps, ns);
 
-    attention(a, sm, layer, pos, nchunk, chunk);
+    attention(a, sm, layer, pos, context_len, current_slot, nchunk, chunk);
     grid_barrier(a.bar_count, my_gen);
     stamp(stamps, ns);
 
@@ -711,20 +716,56 @@ __device__ __forceinline__ void decode_step(const Args& a, Smem& sm, int pos, in
   stamp(stamps, ns);
 }
 
-// The barrier counter only grows, by gridDim.x per barrier, so at a launch boundary it is a whole
-// number of generations. A block that reads it late sees fewer than gridDim.x extra arrivals (the
-// first barrier cannot complete without it), so the division still gives this launch's base.
-__device__ __forceinline__ unsigned launch_generation(unsigned* count) {
-  __shared__ unsigned gen;
-  if (threadIdx.x == 0) gen = load_dev_scalar(count) / gridDim.x;
+__device__ __forceinline__ bool load_step_metadata(const Args& a, int& pos, int& context_len, int& current_slot) {
+  __shared__ int s_pos;
+  __shared__ int s_context_len;
+  __shared__ int s_current_slot;
+  __shared__ int s_ok;
+  if (threadIdx.x == 0) {
+    const long long pos64 = a.positions[0];
+    const long long slot64 = a.slot_mapping[0];
+    const int seq_len = a.seq_lens[0];
+    const int pos_i = (int)pos64;
+    const int slot_i = (int)slot64;
+    const int block_size = 1 << a.block_shift;
+    const int block_count = (seq_len + block_size - 1) >> a.block_shift;
+    bool ok = seq_len > 0 && pos_i >= 0 && pos_i + 1 == seq_len && pos_i < a.max_pos &&
+              seq_len <= kMaxChunk * kMaxSplits && a.block_table_cols >= block_count && slot_i >= 0 &&
+              slot_i < a.num_blocks * block_size;
+    int expected_slot = -1;
+    if (ok) {
+      for (int block = 0; block < block_count; ++block) {
+        const int phys = a.block_table[block];
+        if (phys < 0 || phys >= a.num_blocks) {
+          ok = false;
+          break;
+        }
+        if (block == (pos_i >> a.block_shift))
+          expected_slot = (phys << a.block_shift) | (pos_i & (block_size - 1));
+      }
+    }
+    if (ok && slot_i != expected_slot) ok = false;
+    s_pos = pos_i;
+    s_context_len = seq_len;
+    s_current_slot = slot_i;
+    s_ok = ok ? 1 : 0;
+    if (!ok) mk_fail(a.status, a.bar_count);
+  }
   __syncthreads();
-  return gen;
+  pos = s_pos;
+  context_len = s_context_len;
+  current_slot = s_current_slot;
+  return s_ok != 0;
 }
 
 __global__ void __launch_bounds__(kBlock) decode(Args a) {
   __shared__ Smem sm;
-  unsigned my_gen = launch_generation(a.bar_count);
-  decode_step(a, sm, (int)a.positions[0], a.input_ids[0], my_gen, a.stamps, a.trace);
+  int pos = 0;
+  int context_len = 0;
+  int current_slot = 0;
+  if (!load_step_metadata(a, pos, context_len, current_slot)) return;
+  unsigned my_gen = 0;
+  decode_step(a, sm, pos, context_len, current_slot, a.input_ids[0], my_gen, a.stamps, a.trace);
   mk_status(a.status, a.bar_count);
 }
 
@@ -765,7 +806,7 @@ void mk_vllm_dense_shape(int* hidden, int* ffn, int* heads, int* kv_heads, int* 
 }
 
 struct mk_vllm_dense {
-  int grid = 0, n_layers = 0;
+  int grid = 0, n_layers = 0, device = -1;
   Args a{};
   Layer* d_layers = nullptr;
   float *x = nullptr, *q = nullptr, *k = nullptr, *v = nullptr, *ffn = nullptr;
@@ -804,16 +845,24 @@ mk_vllm_dense* mk_vllm_dense_create(int n_layers, const mk_vllm_dense_layer* lay
     (void)hipFree(d_grid);
     MK_TRY(e, "layout query (is the library built for this GPU?)");
   }
-  // The grid barrier needs every block resident at once.
-  int per_mp = 0, mps = 0;
+  // The cooperative launch needs every block resident at once.
+  int device = 0, per_mp = 0, mps = 0, cooperative = 0;
+  MK_TRY(hipGetDevice(&device), "current device");
   MK_TRY(hipOccupancyMaxActiveBlocksPerMultiprocessor(&per_mp, decode, kBlock, 0), "occupancy");
-  MK_TRY(hipDeviceGetAttribute(&mps, hipDeviceAttributeMultiprocessorCount, 0), "multiprocessor count");
+  MK_TRY(hipDeviceGetAttribute(&mps, hipDeviceAttributeMultiprocessorCount, device), "multiprocessor count");
+  MK_TRY(hipDeviceGetAttribute(&cooperative, hipDeviceAttributeCooperativeLaunch, device), "cooperative launch");
+  if (!cooperative) {
+    snprintf(err, err_len, "device %d does not support cooperative launch", device);
+    mk_vllm_dense_free(mk);
+    return nullptr;
+  }
   if (per_mp * mps < mk->grid) {
     snprintf(err, err_len, "%d blocks must be resident, the GPU admits %d per multiprocessor x %d", mk->grid,
              per_mp, mps);
     mk_vllm_dense_free(mk);
     return nullptr;
   }
+  mk->device = device;
   mk->n_layers = n_layers;
   std::vector<Layer> hl(n_layers);
   for (int l = 0; l < n_layers; l++) {
@@ -882,30 +931,38 @@ mk_vllm_dense* mk_vllm_dense_create(int n_layers, const mk_vllm_dense_layer* lay
 
 // The per-layer halves of vLLM's kv_cache tensors ([2, blocks, block_size, kv heads, dim] BF16).
 // Returns 0, or nonzero if block_size is not a power of two of at least 16.
-int mk_vllm_dense_bind(mk_vllm_dense* mk, void* const* k_cache, void* const* v_cache, int block_size) {
+int mk_vllm_dense_bind(mk_vllm_dense* mk, void* const* k_cache, void* const* v_cache, int block_size,
+                       int num_blocks) {
   int shift = 0;
   while ((1 << shift) < block_size) shift++;
-  if ((1 << shift) != block_size || block_size < 16) return 1;
+  if ((1 << shift) != block_size || block_size < 16 || num_blocks <= 0) return 1;
   mk->a.block_shift = shift;
+  mk->a.num_blocks = num_blocks;
   if (hipMemcpy(mk->kcache, k_cache, mk->n_layers * sizeof(void*), hipMemcpyHostToDevice) != hipSuccess) return 2;
   if (hipMemcpy(mk->vcache, v_cache, mk->n_layers * sizeof(void*), hipMemcpyHostToDevice) != hipSuccess) return 2;
   return 0;
 }
 
-// Enqueues one decode step on `stream`: reads input_ids[0], positions[0] and block_table[0][:]
-// on the device and writes the final hidden state (BF16 [hidden]) to out_hidden.
-int mk_vllm_dense_launch(mk_vllm_dense* mk, const int* input_ids, const long long* positions,
-                         const int* block_table, void* out_hidden, hipStream_t stream) {
+// Enqueues one decode step on `stream`: reads input_ids[0], positions[0], block_table[0][:],
+// slot_mapping[0] and seq_lens[0] on the device and writes the final hidden state (BF16 [hidden])
+// to out_hidden.
+int mk_vllm_dense_launch(mk_vllm_dense* mk, const int* input_ids, const long long* positions, const int* block_table,
+                         int block_table_cols, const long long* slot_mapping, const int* seq_lens, void* out_hidden,
+                         hipStream_t stream) {
+  if (mk->status && *mk->status) return 1;
+  if (hipMemsetAsync(mk->bar_count, 0, sizeof(*mk->bar_count), stream) != hipSuccess) return 1;
   Args a = mk->a;
   a.input_ids = input_ids;
   a.positions = positions;
   a.block_table = block_table;
+  a.block_table_cols = block_table_cols;
+  a.slot_mapping = slot_mapping;
+  a.seq_lens = seq_lens;
   a.out_hidden = (uint16_t*)out_hidden;
-  hipLaunchKernelGGL(decode, mk->grid, kBlock, 0, stream, a);
-  return hipGetLastError() == hipSuccess ? 0 : 1;
+  return mk_launch(decode, mk->grid, kBlock, stream, a) == hipSuccess ? 0 : 1;
 }
 
-// The grid barrier's watchdog flag (nonzero: a step timed out and its output is garbage).
+// The sticky native failure flag (nonzero: a step failed and its output is garbage).
 int mk_vllm_dense_status(mk_vllm_dense* mk) { return mk->status ? (int)*mk->status : 0; }
 
 int mk_vllm_dense_max_ctx() { return kMaxChunk * kMaxSplits; }

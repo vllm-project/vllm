@@ -15,6 +15,11 @@ def _head_dim(config) -> int:
     )
 
 
+def _require_bias_free(name: str, module) -> None:
+    if getattr(module, "bias", None) is not None:
+        raise ValueError(f"{name} bias is not supported")
+
+
 @dataclass(frozen=True, slots=True)
 class LayerBinding:
     q: torch.Tensor
@@ -66,6 +71,10 @@ def build_layer_bindings(owner, qk_norm: bool, keep: list[torch.Tensor]):
 
     layers: list[LayerBinding] = []
     for layer in model.layers:
+        _require_bias_free("qkv_proj", layer.self_attn.qkv_proj)
+        _require_bias_free("o_proj", layer.self_attn.o_proj)
+        _require_bias_free("gate_up_proj", layer.mlp.gate_up_proj)
+        _require_bias_free("down_proj", layer.mlp.down_proj)
         qkv = _row_major_bf16(
             "qkv_proj.weight",
             layer.self_attn.qkv_proj.weight,

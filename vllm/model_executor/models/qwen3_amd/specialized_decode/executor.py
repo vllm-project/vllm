@@ -32,8 +32,8 @@ class Qwen3DenseSpecializedDecode:
         self._check_lib_shape()
         self._handle = None
         self._keep: list[torch.Tensor] = []
-        self._kv_ptr = None
         self._kv_binding = None
+        self._kv_signature = None
         self._out = None
         self._off_reason = None
         self._warned = False
@@ -101,7 +101,36 @@ class Qwen3DenseSpecializedDecode:
         )
         return True
 
-    def _bind(self, kv0: torch.Tensor) -> bool:
+    @staticmethod
+    def _binding_signature(binding) -> tuple:
+        return (
+            binding.key_ptrs,
+            binding.value_ptrs,
+            binding.block_size,
+            binding.num_blocks,
+        )
+
+    def _bind(self, bindings) -> bool:
+        assert self._handle is not None
+        rc = backend.bind(
+            self._handle,
+            bindings.key_ptrs,
+            bindings.value_ptrs,
+            bindings.block_size,
+            bindings.num_blocks,
+        )
+        if rc:
+            self._off_reason = f"bind_failed:{rc}"
+            return False
+        self._kv_binding = bindings
+        self._kv_signature = self._binding_signature(bindings)
+        return True
+
+    def _setup(self) -> bool:
+        kv0 = self.owner.model.layers[0].self_attn.attn.kv_cache
+        if not isinstance(kv0, torch.Tensor) or kv0.numel() == 0:
+            self._off_reason = "kv_cache_unallocated"
+            return False
         bindings = gather_kv_bindings(
             self.owner.model,
             self.owner.config.num_key_value_heads,
@@ -110,26 +139,13 @@ class Qwen3DenseSpecializedDecode:
         if bindings is None:
             self._off_reason = "kv_cache_layout"
             return False
-        assert self._handle is not None
-        rc = backend.bind(
-            self._handle,
-            bindings.key_ptrs,
-            bindings.value_ptrs,
-            bindings.block_size,
-        )
-        if rc:
-            self._off_reason = f"bind_failed:{rc}"
-            return False
-        self._kv_ptr = kv0.data_ptr()
-        self._kv_binding = bindings
-        return True
-
-    def _setup(self) -> bool:
-        kv0 = self.owner.model.layers[0].self_attn.attn.kv_cache
-        if not isinstance(kv0, torch.Tensor) or kv0.numel() == 0:
-            self._off_reason = "kv_cache_unallocated"
-            return False
-        if self._handle is not None and self._kv_ptr == kv0.data_ptr():
+        signature = self._binding_signature(bindings)
+        if self._kv_signature is not None:
+            if signature != self._kv_signature:
+                raise RuntimeError(
+                    "Qwen3 RDNA dense specialized decode does not support "
+                    "KV cache rebinding"
+                )
             return True
         if current_platform.is_current_stream_capturing():
             self._off_reason = "graph_capture_before_bind"
@@ -139,7 +155,7 @@ class Qwen3DenseSpecializedDecode:
                 "Qwen3 RDNA dense specialized decode initialization failed: "
                 f"{self._off_reason}"
             )
-        if not self._bind(kv0):
+        if not self._bind(bindings):
             raise RuntimeError(
                 "Qwen3 RDNA dense specialized decode initialization failed: "
                 f"{self._off_reason}"
@@ -175,6 +191,8 @@ class Qwen3DenseSpecializedDecode:
             input_ids,
             positions,
             decision.block_table,
+            decision.slot_mapping,
+            decision.seq_lens,
             self._out,
         )
         if rc:
@@ -189,9 +207,10 @@ class Qwen3DenseSpecializedDecode:
         return self._out
 
     def _check_status(self) -> None:
-        if self._handle is not None and backend.status(self._handle):
+        if self._handle is not None and (status := backend.status(self._handle)):
             raise RuntimeError(
-                "Qwen3 RDNA dense specialized decode grid barrier timed out"
+                "Qwen3 RDNA dense specialized decode reported native failure "
+                f"(status={status})"
             )
 
     def take_output_check(self):
@@ -205,6 +224,7 @@ class Qwen3DenseSpecializedDecode:
             backend.free(self._handle)
             self._handle = None
         self._kv_binding = None
+        self._kv_signature = None
 
     def __del__(self):
         with contextlib.suppress(Exception):

@@ -45,6 +45,7 @@ def _make_vllm_config(
     is_sleep: bool = False,
     qk_norm: bool = True,
     hidden_act: str = "silu",
+    attention_bias: bool = False,
     tp: int = 1,
     enforce_eager: bool = True,
     async_scheduling: bool = False,
@@ -60,6 +61,7 @@ def _make_vllm_config(
         num_attention_heads=16,
         num_key_value_heads=8,
         head_dim=128,
+        attention_bias=attention_bias,
         is_causal=True,
         use_sliding_window=False,
     )
@@ -143,6 +145,14 @@ def test_specialized_decode_config_rejects_non_eager_mode(monkeypatch):
     monkeypatch.setattr("vllm.platforms.rocm.on_gfx1151", lambda: True)
     cfg = _make_vllm_config(enforce_eager=False)
     with pytest.raises(ValueError, match="currently supports eager-only execution"):
+        specialized_decode_config(cfg)
+
+
+def test_specialized_decode_config_rejects_attention_bias(monkeypatch):
+    monkeypatch.setattr("vllm.platforms.current_platform.is_rocm", lambda: True)
+    monkeypatch.setattr("vllm.platforms.rocm.on_gfx1151", lambda: True)
+    cfg = _make_vllm_config(attention_bias=True)
+    with pytest.raises(ValueError, match="requires bias-free attention projections"):
         specialized_decode_config(cfg)
 
 
@@ -484,11 +494,20 @@ def test_row_major_bf16_rejects_wrong_shape():
         _row_major_bf16("weight", tensor, (4, 8), keep)
 
 
-def _make_kv_model(*kvs):
+def _make_kv_model(*kvs, interleaved_v_cache: bool = False, backend_name: str = "ROCM_ATTN"):
     return SimpleNamespace(
         layers=[
             SimpleNamespace(
-                self_attn=SimpleNamespace(attn=SimpleNamespace(kv_cache=kv))
+                self_attn=SimpleNamespace(
+                    attn=SimpleNamespace(
+                        kv_cache=kv,
+                        attn_backend=SimpleNamespace(get_name=lambda: backend_name),
+                        kv_sharing_target_layer_name=None,
+                        impl=SimpleNamespace(
+                            _use_interleaved_v_cache=interleaved_v_cache
+                        ),
+                    )
+                )
             )
             for kv in kvs
         ]
@@ -519,6 +538,18 @@ def test_gather_kv_bindings_rejects_invalid_layout():
     assert gather_kv_bindings(_make_kv_model(kv), 8, 128) is None
 
 
+def test_gather_kv_bindings_rejects_interleaved_v_cache():
+    kv = torch.zeros((2, 3, 16, 1024), dtype=torch.bfloat16).transpose(0, 1)
+    assert (
+        gather_kv_bindings(
+            _make_kv_model(kv, interleaved_v_cache=True),
+            8,
+            128,
+        )
+        is None
+    )
+
+
 def test_build_layer_bindings_preserves_padded_row_stride():
     def padded(rows, cols, extra_cols):
         storage = torch.zeros((rows, cols + extra_cols), dtype=torch.bfloat16)
@@ -530,14 +561,14 @@ def test_build_layer_bindings_preserves_padded_row_stride():
     down_proj = padded(2048, 6144, 16)
     layer = SimpleNamespace(
         self_attn=SimpleNamespace(
-            qkv_proj=SimpleNamespace(weight=qkv),
-            o_proj=SimpleNamespace(weight=o_proj),
+            qkv_proj=SimpleNamespace(weight=qkv, bias=None),
+            o_proj=SimpleNamespace(weight=o_proj, bias=None),
             q_norm=SimpleNamespace(weight=torch.ones((128,), dtype=torch.bfloat16)),
             k_norm=SimpleNamespace(weight=torch.ones((128,), dtype=torch.bfloat16)),
         ),
         mlp=SimpleNamespace(
-            gate_up_proj=SimpleNamespace(weight=gate_up),
-            down_proj=SimpleNamespace(weight=down_proj),
+            gate_up_proj=SimpleNamespace(weight=gate_up, bias=None),
+            down_proj=SimpleNamespace(weight=down_proj, bias=None),
         ),
         input_layernorm=SimpleNamespace(
             weight=torch.ones((2048,), dtype=torch.bfloat16)
@@ -587,6 +618,48 @@ def test_build_layer_bindings_preserves_padded_row_stride():
     assert bindings[0].up.stride(0) // 8 == gate_stride_vec
     assert bindings[0].down.data_ptr() == down_proj.data_ptr()
     assert bindings[0].down.stride(0) // 8 == down_stride_vec
+
+
+def test_build_layer_bindings_rejects_projection_bias():
+    layer = SimpleNamespace(
+        self_attn=SimpleNamespace(
+            qkv_proj=SimpleNamespace(
+                weight=torch.zeros((4096, 2048), dtype=torch.bfloat16),
+                bias=torch.zeros((4096,), dtype=torch.bfloat16),
+            ),
+            o_proj=SimpleNamespace(
+                weight=torch.zeros((2048, 2048), dtype=torch.bfloat16), bias=None
+            ),
+            q_norm=SimpleNamespace(weight=torch.ones((128,), dtype=torch.bfloat16)),
+            k_norm=SimpleNamespace(weight=torch.ones((128,), dtype=torch.bfloat16)),
+        ),
+        mlp=SimpleNamespace(
+            gate_up_proj=SimpleNamespace(
+                weight=torch.zeros((12288, 2048), dtype=torch.bfloat16), bias=None
+            ),
+            down_proj=SimpleNamespace(
+                weight=torch.zeros((2048, 6144), dtype=torch.bfloat16), bias=None
+            ),
+        ),
+        input_layernorm=SimpleNamespace(
+            weight=torch.ones((2048,), dtype=torch.bfloat16)
+        ),
+        post_attention_layernorm=SimpleNamespace(
+            weight=torch.ones((2048,), dtype=torch.bfloat16)
+        ),
+    )
+    owner = SimpleNamespace(
+        model=SimpleNamespace(layers=[layer]),
+        config=SimpleNamespace(
+            hidden_size=2048,
+            intermediate_size=6144,
+            num_attention_heads=16,
+            num_key_value_heads=8,
+            head_dim=128,
+        ),
+    )
+    with pytest.raises(ValueError, match="qkv_proj bias is not supported"):
+        build_layer_bindings(owner, True, [])
 
 
 def _executor_stub(off_reason: str):
