@@ -589,8 +589,9 @@ def test_flex_attention_request_count_changes_reuse_compiled_graph(direct_build)
     not torch.cuda.is_available(),
     reason="CUDA not available",
 )
+@pytest.mark.parametrize("num_tokens", [1, 32])
 @torch.inference_mode()
-def test_flex_attention_strided_query_reuses_compiled_graph():
+def test_flex_attention_strided_query_reuses_compiled_graph(num_tokens):
     """A strided query view must reuse the graph compiled for a contiguous query."""
     from torch._dynamo.utils import counters
 
@@ -609,7 +610,6 @@ def test_flex_attention_strided_query_reuses_compiled_graph():
     spec = create_standard_kv_cache_spec(config)
     with registered_attention_layers(config, ["layer"]):
         builder = FlexAttentionMetadataBuilder(spec, ["layer"], config, device)
-    num_tokens = 32
     common = create_common_attn_metadata(
         BatchSpec(seq_lens=[num_tokens], query_lens=[num_tokens]),
         spec.block_size,
@@ -636,17 +636,14 @@ def test_flex_attention_strided_query_reuses_compiled_graph():
         40, spec.block_size, spec.num_kv_heads, 2 * spec.head_size, device=device
     ).transpose(1, 2)
     layer = torch.nn.Identity()
-    hidden = num_heads * spec.head_size
-    query = torch.randn(num_tokens, hidden, device=device)
-    # Same values, but each row sits inside a wider buffer, as when q/k/v share one.
-    kv_width = 2 * spec.num_kv_heads * spec.head_size
-    wide = torch.randn(num_tokens, hidden + kv_width, device=device)
-    wide[:, :hidden] = query
-    strided = wide[:, :hidden]
-    assert not strided.is_contiguous()
+    query = torch.randn(num_tokens, num_heads, spec.head_size, device=device)
+    # Same values as a slice of a fused qkv buffer; a single row keeps the
+    # buffer's stride, as it does under the compiled model.
+    wide = torch.randn(num_tokens, 3 * num_heads, spec.head_size, device=device)
+    wide[:, :num_heads] = query
+    strided = wide[:, :num_heads]
 
     def attend(q):
-        q = q.view(num_tokens, num_heads, spec.head_size)
         output = torch.empty_like(q)
         return impl.forward(layer, q, None, None, kv_cache, metadata, output)
 
