@@ -21,7 +21,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
     NixlConnectorMetadata,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.kv_validation import (
-    ENTRY_SIZE,
     KVBlockMetaPool,
     KVBlockValidator,
     get_weight_version_digest,
@@ -45,26 +44,43 @@ _HASHES = [bytes([i]) * 32 for i in range(8)]
 
 
 class CopyingFakeNixlWrapper(FakeNixlWrapper):
-    """Fake NIXL that really copies metadata entries between host buffers.
+    """Fake NIXL that really copies between host buffers it may touch.
 
-    KV data transfers stay no-ops: their descriptors address fake caches.
+    Those are the buffers registered with it (the consumer's staging areas)
+    and the ones a test allows (producer pools). KV data transfers stay
+    no-ops: their descriptors address fake caches.
     """
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.entry_dlists: dict[int, np.ndarray] = {}
-        self.copies: dict[int, list[tuple[int, int]]] = {}
+        self.copyable: list[tuple[int, int]] = []
+        self.dlists: dict[int, np.ndarray] = {}
+        self.copies: dict[int, list[tuple[int, int, int]]] = {}
+        self.descriptors_posted = 0
         self.notifs: list[bytes] = []
+
+    def allow(self, tensor: torch.Tensor) -> None:
+        start = tensor.data_ptr()
+        self.copyable.append((start, start + tensor.numel() * tensor.element_size()))
+
+    def get_reg_descs(self, caches_data, memory_type: str) -> list:
+        return list(caches_data)
+
+    def register_memory(self, descs, backends) -> None:
+        for base, size, *_ in descs:
+            self.copyable.append((base, base + size))
+
+    def _is_copyable(self, descs: np.ndarray) -> bool:
+        return all(
+            any(lo <= addr and addr + size <= hi for lo, hi in self.copyable)
+            for addr, size, _ in descs
+        )
 
     def prep_xfer_dlist(self, agent_name, descs, mem_type=None) -> int:
         handle = super().prep_xfer_dlist(agent_name, descs, mem_type)
         descs = np.asarray(descs)
-        if (
-            descs.ndim == 2
-            and descs.shape[1] == 3
-            and (descs[:, 1] == ENTRY_SIZE).all()
-        ):
-            self.entry_dlists[handle] = descs
+        if descs.ndim == 2 and descs.shape[1] == 3 and self._is_copyable(descs):
+            self.dlists[handle] = descs
         return handle
 
     def make_prepped_xfer(
@@ -73,19 +89,21 @@ class CopyingFakeNixlWrapper(FakeNixlWrapper):
         handle = super().make_prepped_xfer(
             xfer_type, local, local_ids, remote, remote_ids, notif_msg
         )
-        if local in self.entry_dlists and remote in self.entry_dlists:
-            self.copies[handle] = [
-                (
-                    int(self.entry_dlists[local][i, 0]),
-                    int(self.entry_dlists[remote][j, 0]),
-                )
-                for i, j in zip(local_ids, remote_ids)
-            ]
+        if local in self.dlists and remote in self.dlists:
+            pairs = []
+            for i, j in zip(local_ids, remote_ids):
+                dst, size, _ = self.dlists[local][i]
+                src, remote_size, _ = self.dlists[remote][j]
+                assert size == remote_size
+                pairs.append((int(dst), int(src), int(size)))
+            self.copies[handle] = pairs
         return handle
 
     def transfer(self, handle: int) -> str:
-        for dst, src in self.copies.pop(handle, []):
-            ctypes.memmove(dst, src, ENTRY_SIZE)
+        pairs = self.copies.pop(handle, [])
+        self.descriptors_posted += len(pairs)
+        for dst, src, size in pairs:
+            ctypes.memmove(dst, src, size)
         return "PROC"
 
     def send_notif(self, agent_name: str, notif_msg: bytes) -> None:
@@ -191,6 +209,7 @@ def entries_pair():
     validator = KVBlockValidator(
         nixl, [], "enforce", "id", NUM_BLOCKS, "DRAM", pool=consumer
     )
+    nixl.allow(producer.entries)
     validator.add_remote(
         _REMOTE, 0, "remote", producer.entries.data_ptr(), NUM_BLOCKS, 0, "id"
     )
@@ -239,6 +258,50 @@ def test_validator_rejects_blocks_computed_with_other_weights(entries_pair):
     assert _validate(validator, [5, 6], _HASHES[:2]) == 2
     validator.weight_version = get_weight_version_digest("v1")
     assert _validate(validator, [5, 6], _HASHES[:2]) == 0
+
+
+@pytest.mark.parametrize(
+    "clusters,descriptors",
+    [
+        # Long prompts on a fragmented cache: nearby blocks in a few clusters.
+        ([(100, 40), (180, 30), (700, 50)], 2),
+        # Blocks too far apart to span: one descriptor each.
+        ([(i * 100, 1) for i in range(8)], 8),
+    ],
+)
+def test_validator_reads_nearby_blocks_as_spans(clusters, descriptors):
+    """Nearby remote entries are read as whole spans, whatever the local
+    blocks; entries between them do not affect the result, and a stale block
+    inside a span is still caught."""
+    num_blocks = 1024
+    nixl = CopyingFakeNixlWrapper("agent")
+    producer = KVBlockMetaPool(num_blocks, torch.device("cpu"))
+    validator = KVBlockValidator(nixl, [], "enforce", "id", num_blocks, "DRAM")
+    nixl.allow(producer.entries)
+    validator.add_remote(
+        _REMOTE, 0, "remote", producer.entries.data_ptr(), num_blocks, 0, "id"
+    )
+    # Every other remote block of each cluster in no particular order, read
+    # into scattered local blocks.
+    rng = np.random.default_rng(0)
+    remote_ids = [start + 2 * i for start, n in clusters for i in range(n // 2 + 1)]
+    remote_ids = [int(i) for i in rng.permutation(remote_ids)]
+    local_ids = list(rng.permutation(num_blocks)[: len(remote_ids)])
+    hashes = [i.to_bytes(32, "little") for i in range(len(remote_ids))]
+    producer.write(remote_ids, make_entries(hashes))
+    stale = len(remote_ids) // 2
+    producer.invalidate([remote_ids[stale]])
+
+    # More rounds than the span arena holds at once: each frees its slice.
+    for _ in range(16):
+        nixl.descriptors_posted = 0
+        validator.add_read(
+            "req", _REMOTE, 0, 0, [int(i) for i in local_ids], remote_ids, hashes
+        )
+        for handle in validator.post("req"):
+            validator.nixl_wrapper.transfer(handle)
+        assert nixl.descriptors_posted == descriptors
+        assert validator.finish("req") == 1
 
 
 def test_validator_skips_peers_hashing_differently():
@@ -305,6 +368,7 @@ def _make_connector(mode: str):
     # The fake handshake carries no metadata pool: attach the producer's.
     producer = KVBlockMetaPool(NUM_BLOCKS, torch.device("cpu"))
     assert worker._kv_validator is not None
+    worker.nixl_wrapper.allow(producer.entries)
     worker._kv_validator.add_remote(
         _REMOTE,
         0,

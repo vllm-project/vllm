@@ -277,6 +277,83 @@ class KVBlockMetaPool:
         self.entries.index_copy_(0, index, source)
 
 
+# Remote entries at most this many entries apart are read as one span. Each
+# descriptor costs about 1 us to post, about as much as reading a 4 KiB gap.
+_MAX_SPAN_GAP = 64
+# The span arena of each source rank holds this many times the local blocks.
+_SPAN_ARENA_FACTOR = 2
+
+
+def coalesce_spans(
+    block_ids: Sequence[int] | np.ndarray, max_gap: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """Cover `block_ids` with spans, merging gaps of up to `max_gap` entries.
+
+    Returns:
+        The first block id and the number of blocks of each span.
+
+    """
+    ids = np.asarray(block_ids, dtype=np.int64)
+    if not (np.diff(ids) > 0).all():
+        ids = np.unique(ids)
+    breaks = np.flatnonzero(np.diff(ids) > max_gap + 1) + 1
+    starts = ids[np.r_[0, breaks]]
+    ends = ids[np.r_[breaks - 1, len(ids) - 1]]
+    return starts, ends - starts + 1
+
+
+class _SpanArena:
+    """Host entries that in-flight span reads are allocated from (first fit)."""
+
+    def __init__(self, num_entries: int):
+        self.buffer = torch.zeros((num_entries, ENTRY_SIZE), dtype=torch.uint8)
+        self._free: list[tuple[int, int]] = [(0, num_entries)]
+
+    def alloc(self, count: int) -> int | None:
+        for i, (offset, size) in enumerate(self._free):
+            if size >= count:
+                if size == count:
+                    del self._free[i]
+                else:
+                    self._free[i] = (offset + count, size - count)
+                return offset
+        return None
+
+    def free(self, offset: int, count: int) -> None:
+        # numpy, not torch: a torch fill fans out to the intra-op thread pool.
+        self.buffer.numpy()[offset : offset + count] = 0
+        self._free.append((offset, count))
+        self._free.sort()
+        merged: list[tuple[int, int]] = []
+        for start, size in self._free:
+            if merged and merged[-1][0] + merged[-1][1] == start:
+                merged[-1] = (merged[-1][0], merged[-1][1] + size)
+            else:
+                merged.append((start, size))
+        self._free = merged
+
+
+@dataclass
+class _Remote:
+    agent_name: str
+    base_addr: int
+    device_id: int
+    xfer_handle: int
+
+
+@dataclass
+class _Span:
+    """A read of whole spans of remote entries into a slice of the arena."""
+
+    offset: int
+    count: int
+    # Arena entry of each read block.
+    index: np.ndarray
+    num_spans: int
+    local_dlist: int
+    remote_dlist: int
+
+
 @dataclass
 class _MetaRead:
     engine_id: str
@@ -285,6 +362,7 @@ class _MetaRead:
     local_block_ids: list[int]
     remote_block_ids: list[int]
     expected: np.ndarray
+    span: _Span | None = None
 
 
 @dataclass
@@ -292,6 +370,8 @@ class _Staging:
     buffer: torch.Tensor
     reg_descs: Any
     xfer_handle: int
+    arena: _SpanArena
+    arena_reg_descs: Any
 
 
 class KVBlockValidator:
@@ -322,7 +402,7 @@ class KVBlockValidator:
         # This engine's current weights, which received blocks must match.
         self.weight_version = DEFAULT_WEIGHT_VERSION_DIGEST
         self._staging: list[_Staging] = []
-        self._remote_handles: dict[tuple[str, int], int] = {}
+        self._remotes: dict[tuple[str, int], _Remote] = {}
         self._pending: dict[str, list[_MetaRead]] = {}
         self._posted: dict[str, list[_MetaRead]] = {}
 
@@ -355,10 +435,13 @@ class KVBlockValidator:
         descs[:, 0] = base_addr + np.arange(num_entries, dtype=np.int64) * ENTRY_SIZE
         descs[:, 1] = ENTRY_SIZE
         descs[:, 2] = device_id
-        self._remote_handles[(engine_id, remote_rank)] = (
-            self.nixl_wrapper.prep_xfer_dlist(
+        self._remotes[(engine_id, remote_rank)] = _Remote(
+            agent_name=agent_name,
+            base_addr=base_addr,
+            device_id=device_id,
+            xfer_handle=self.nixl_wrapper.prep_xfer_dlist(
                 agent_name, descs, mem_type=self.remote_mem_type
-            )
+            ),
         )
         logger.info_once(
             "Validating KV blocks read from engine %s (kv_block_validation=%s).",
@@ -367,11 +450,11 @@ class KVBlockValidator:
         )
 
     def remove_remote(self, engine_id: str) -> None:
-        for key in [key for key in self._remote_handles if key[0] == engine_id]:
-            self.nixl_wrapper.release_dlist_handle(self._remote_handles.pop(key))
+        for key in [key for key in self._remotes if key[0] == engine_id]:
+            self.nixl_wrapper.release_dlist_handle(self._remotes.pop(key).xfer_handle)
 
     def supports(self, engine_id: str, remote_rank: int) -> bool:
-        return (engine_id, remote_rank) in self._remote_handles
+        return (engine_id, remote_rank) in self._remotes
 
     def add_read(
         self,
@@ -402,8 +485,10 @@ class KVBlockValidator:
         return req_id in self._posted
 
     def drop(self, req_id: str) -> None:
+        """Forget `req_id`; its posted transfers must already be released."""
         self._pending.pop(req_id, None)
-        self._posted.pop(req_id, None)
+        for read in self._posted.pop(req_id, []):
+            self._release_span(read)
 
     def post(self, req_id: str) -> list[int]:
         """Read the remote entries of `req_id`'s blocks; returns the handles."""
@@ -411,30 +496,112 @@ class KVBlockValidator:
         handles: list[int] = []
         try:
             for read in reads:
-                handle = self.nixl_wrapper.make_prepped_xfer(
-                    "READ",
-                    self._staging[read.source].xfer_handle,
-                    read.local_block_ids,
-                    self._remote_handles[(read.engine_id, read.remote_rank)],
-                    read.remote_block_ids,
-                )
+                remote = self._remotes[(read.engine_id, read.remote_rank)]
+                read.span = self._prepare_span(read, remote)
+                if read.span is not None:
+                    span = read.span
+                    ids = np.arange(span.num_spans, dtype=np.int64)
+                    handle = self.nixl_wrapper.make_prepped_xfer(
+                        "READ", span.local_dlist, ids, span.remote_dlist, ids
+                    )
+                else:
+                    handle = self.nixl_wrapper.make_prepped_xfer(
+                        "READ",
+                        self._staging[read.source].xfer_handle,
+                        read.local_block_ids,
+                        remote.xfer_handle,
+                        read.remote_block_ids,
+                    )
                 handles.append(handle)
                 self.nixl_wrapper.transfer(handle)
         except Exception:
             for handle in handles:
                 self.nixl_wrapper.release_xfer_handle(handle)
+            for read in reads:
+                self._release_span(read)
             raise
         self._posted[req_id] = reads
         return handles
+
+    def _prepare_span(self, read: _MetaRead, remote: _Remote) -> _Span | None:
+        """Plan a read of whole spans of remote entries, if it saves descriptors.
+
+        Scattered blocks cost one descriptor each; nearby blocks are read as
+        one span (with the entries between them) into the source's arena.
+        Returns None to read entry by entry: when spans would not halve the
+        descriptor count, or the arena is full.
+        """
+        staging = self._staging[read.source]
+        remote_ids = np.fromiter(read.remote_block_ids, dtype=np.int64)
+        num_ids = len(remote_ids)
+        for max_gap in (_MAX_SPAN_GAP, 0):
+            starts, counts = coalesce_spans(remote_ids, max_gap)
+            if 2 * len(starts) > num_ids:
+                return None
+            offset = staging.arena.alloc(int(counts.sum()))
+            if offset is not None:
+                break
+        else:
+            return None
+        total = int(counts.sum())
+        arena_starts = offset + np.concatenate(([0], np.cumsum(counts)[:-1]))
+        span_of = np.searchsorted(starts, remote_ids, side="right") - 1
+        index = arena_starts[span_of] + remote_ids - starts[span_of]
+        local_descs = np.stack(
+            (
+                staging.arena.buffer.data_ptr() + arena_starts * ENTRY_SIZE,
+                counts * ENTRY_SIZE,
+                np.zeros_like(counts),
+            ),
+            axis=1,
+        )
+        remote_descs = np.stack(
+            (
+                remote.base_addr + starts * ENTRY_SIZE,
+                counts * ENTRY_SIZE,
+                np.full_like(counts, remote.device_id),
+            ),
+            axis=1,
+        )
+        try:
+            local_dlist = self.nixl_wrapper.prep_xfer_dlist(
+                "NIXL_INIT_AGENT", local_descs, mem_type="DRAM"
+            )
+        except Exception:
+            staging.arena.free(offset, total)
+            raise
+        try:
+            remote_dlist = self.nixl_wrapper.prep_xfer_dlist(
+                remote.agent_name, remote_descs, mem_type=self.remote_mem_type
+            )
+        except Exception:
+            self.nixl_wrapper.release_dlist_handle(local_dlist)
+            staging.arena.free(offset, total)
+            raise
+        return _Span(offset, total, index, len(starts), local_dlist, remote_dlist)
+
+    def _release_span(self, read: _MetaRead) -> None:
+        span = read.span
+        if span is None:
+            return
+        read.span = None
+        self.nixl_wrapper.release_dlist_handle(span.local_dlist)
+        self.nixl_wrapper.release_dlist_handle(span.remote_dlist)
+        self._staging[read.source].arena.free(span.offset, span.count)
 
     def finish(self, req_id: str) -> int:
         """Check `req_id`'s entries; returns the number of mismatched blocks."""
         reads = self._posted.pop(req_id)
         mismatched = 0
         for read in reads:
-            staging = self._staging[read.source].buffer.numpy()
-            received = staging[read.local_block_ids]
-            staging[read.local_block_ids] = 0
+            if read.span is not None:
+                arena = self._staging[read.source].arena.buffer.numpy()
+                received = arena[read.span.index]
+                self._release_span(read)
+            else:
+                staging = self._staging[read.source].buffer.numpy()
+                received = staging[read.local_block_ids]
+                staging[read.local_block_ids] = 0
             bad = np.flatnonzero((received != read.expected).any(axis=1))
             if bad.size:
                 mismatched += bad.size
@@ -482,14 +649,25 @@ class KVBlockValidator:
             xfer_handle = self.nixl_wrapper.prep_xfer_dlist(
                 "NIXL_INIT_AGENT", descs, mem_type="DRAM"
             )
-            self._staging.append(_Staging(buffer, reg_descs, xfer_handle))
+            arena = _SpanArena(_SPAN_ARENA_FACTOR * num_blocks)
+            arena_reg_descs = self.nixl_wrapper.get_reg_descs(
+                [(arena.buffer.data_ptr(), arena.buffer.numel(), 0, "")], "DRAM"
+            )
+            self.nixl_wrapper.register_memory(arena_reg_descs, backends=self.backends)
+            self._staging.append(
+                _Staging(buffer, reg_descs, xfer_handle, arena, arena_reg_descs)
+            )
 
     def shutdown(self) -> None:
-        for key in list(self._remote_handles):
-            self.nixl_wrapper.release_dlist_handle(self._remote_handles.pop(key))
+        for reads in self._posted.values():
+            for read in reads:
+                self._release_span(read)
+        for key in list(self._remotes):
+            self.nixl_wrapper.release_dlist_handle(self._remotes.pop(key).xfer_handle)
         for staging in self._staging:
             self.nixl_wrapper.release_dlist_handle(staging.xfer_handle)
             self.nixl_wrapper.deregister_memory(staging.reg_descs)
+            self.nixl_wrapper.deregister_memory(staging.arena_reg_descs)
         self._staging.clear()
         self._pending.clear()
         self._posted.clear()
