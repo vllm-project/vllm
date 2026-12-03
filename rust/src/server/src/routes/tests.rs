@@ -13953,7 +13953,7 @@ async fn weight_transfer_routes_support_lora_and_multi_lora_revisions() {
                 let args: serde_json::Value =
                     rmpv::ext::from_value(array[3].clone()).expect("decode args");
                 // Workers report the adapter they loaded from finish_weight_update.
-                let rpc = args[0].as_str().unwrap_or_default();
+                let rpc = args[0].as_str().unwrap_or_default().to_string();
                 if rpc == "start_weight_update" {
                     let spec = &args[3]["lora_adapter"];
                     loaded = json!({
