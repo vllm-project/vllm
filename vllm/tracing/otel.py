@@ -9,6 +9,7 @@ import traceback
 from collections.abc import Mapping
 from contextlib import contextmanager
 from typing import Any
+from urllib.parse import urlparse
 
 from vllm.logger import init_logger
 from vllm.tracing.utils import TRACE_HEADERS, LoadingSpanAttributes
@@ -100,7 +101,7 @@ def get_span_exporter(endpoint):
         # setting, so existing "host:port" deployments do not silently switch
         # to TLS.
         insecure = None
-        if "://" not in endpoint and not any(
+        if urlparse(endpoint).scheme not in ("http", "https", "grpcs") and not any(
             k in os.environ
             for k in (
                 "OTEL_EXPORTER_OTLP_TRACES_INSECURE",

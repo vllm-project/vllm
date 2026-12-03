@@ -55,3 +55,34 @@ def test_invalid_protocol(monkeypatch):
     monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", "carrier-pigeon")
     with pytest.raises(ValueError):
         get_span_exporter("localhost:4317")
+
+
+_INSECURE_VARS = ("OTEL_EXPORTER_OTLP_TRACES_INSECURE", "OTEL_EXPORTER_OTLP_INSECURE")
+
+
+@pytest.mark.parametrize(
+    "endpoint,expected_insecure",
+    [
+        ("grpc://localhost:4317", True),  # old default kept (plaintext collector)
+        ("dns:///localhost:4317", True),  # old default kept
+        ("10.0.0.1:4317", True),  # scheme-less IP, old default kept
+        ("grpcs://localhost:4317", False),  # explicit TLS scheme -> TLS
+    ],
+)
+def test_non_http_schemes_without_env(monkeypatch, endpoint, expected_insecure):
+    from vllm.tracing.otel import get_span_exporter
+
+    monkeypatch.delenv("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", raising=False)
+    for v in _INSECURE_VARS:
+        monkeypatch.delenv(v, raising=False)
+    assert get_span_exporter(endpoint)._insecure is expected_insecure
+
+
+@pytest.mark.parametrize("endpoint", ["grpc://localhost:4317", "dns:///localhost:4317"])
+def test_non_http_schemes_explicit_insecure_false(monkeypatch, endpoint):
+    from vllm.tracing.otel import get_span_exporter
+
+    monkeypatch.delenv("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", raising=False)
+    monkeypatch.delenv("OTEL_EXPORTER_OTLP_INSECURE", raising=False)
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_INSECURE", "false")
+    assert get_span_exporter(endpoint)._insecure is False
