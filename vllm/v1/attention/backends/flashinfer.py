@@ -438,6 +438,9 @@ class TrtllmDCPContextWrapper:
     _logits_soft_cap = 0.0
     _causal = False
 
+    def __init__(self, backend: str = "trtllm-gen"):
+        self._backend = backend
+
     @staticmethod
     def fits_workspace(qo_indptr_cpu: torch.Tensor, num_qo_heads: int) -> bool:
         # Mirrors the LSE softmax-stats carve-out in FlashInfer's trtllm-gen
@@ -504,6 +507,7 @@ class TrtllmDCPContextWrapper:
                 return_lse=True,
                 lse=lse,
                 out=out,
+                backend=self._backend,
             )
         if self._has_empty_ctx:
             mask_dcp_empty_shards_(lse, self._seq_lens, self._cum_seq_lens_q)
@@ -517,6 +521,7 @@ class BatchDCPPrefillWrapper:
         workspace_buffer: torch.Tensor | None = None,
         dcp_a2a: bool = False,
         use_trtllm_context: bool = False,
+        paged_backend: str = "trtllm-gen",
     ):
         if dcp_a2a:
             self._dcp_combine = partial(dcp_a2a_lse_reduce, is_lse_base_on_e=False)
@@ -525,7 +530,9 @@ class BatchDCPPrefillWrapper:
         self._native_context = BatchPrefillWithPagedKVCacheWrapper(
             workspace_buffer, kv_layout
         )
-        self._trtllm_context = TrtllmDCPContextWrapper() if use_trtllm_context else None
+        self._trtllm_context = (
+            TrtllmDCPContextWrapper(paged_backend) if use_trtllm_context else None
+        )
         # The context-pass wrapper planned for this step.
         self._context: BatchPrefillWithPagedKVCacheWrapper | TrtllmDCPContextWrapper
         self._new_tokens = BatchPrefillWithRaggedKVCacheWrapper(workspace_buffer)
@@ -876,6 +883,14 @@ class FlashInferBackend(AttentionBackend):
         return get_flashinfer_kv_cache_layouts()
 
     forward_includes_kv_cache_update: bool = False
+
+
+class CakeBackend(FlashInferBackend):
+    """`--attention-backend CAKE`: resolved to FLASHINFER by `AttentionConfig`."""
+
+    @staticmethod
+    def get_name() -> str:
+        return "CAKE"
 
 
 @dataclass(slots=True)
@@ -1637,6 +1652,7 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                     workspace_buffer=self._get_workspace_buffer(),
                     dcp_a2a=self.dcp_a2a,
                     use_trtllm_context=self.use_trtllm_dcp_prefill,
+                    paged_backend=self.attention_config.flashinfer_paged_backend,
                 )
             else:
                 if self.has_sinks and (
@@ -2432,6 +2448,21 @@ class FlashInferImpl(AttentionImpl):
         self.bmm2_scale: float | None = None
         self.o_sf_scale: float | None = None
 
+        # FlashInfer backend of the paged TRTLLM decode and prefill calls.
+        self._paged_backend = (
+            vllm_config.attention_config.flashinfer_paged_backend
+            if vllm_config is not None
+            else "trtllm-gen"
+        )
+        if (
+            self._paged_backend == "cake"
+            and not current_platform.is_device_capability_family(100)
+        ):
+            raise ValueError(
+                "--attention-backend CAKE needs an SM100-family GPU; FlashInfer's "
+                "Cake FMHA kernels replace only its trtllm-gen calls."
+            )
+
         # Allocated eagerly to stay out of CUDA-graph capture; DCP all-gathers
         # the decode query over heads.
         self._multi_ctas_kv_counter_buffer: torch.Tensor | None = None
@@ -2989,6 +3020,7 @@ class FlashInferImpl(AttentionImpl):
                     o_sf_scale=self.o_sf_scale,
                     kv_cache_sf=prefill_kv_block_scales,
                     multi_ctas_kv_counter_buffer=self._multi_ctas_kv_counter_buffer,
+                    backend=self._paged_backend,
                 )
                 run_context(
                     variable_window_token_starts=variable_window_starts,
@@ -3224,7 +3256,7 @@ class FlashInferImpl(AttentionImpl):
                     o_sf_scale=self.o_sf_scale,
                     out=out,
                     kv_layout=get_flashinfer_layout_string(kv_cache_layout),
-                    backend=attn_metadata.decode.kernel.value,
+                    backend=self._paged_backend,
                     q_len_per_req=q_len_per_req,
                     max_q_len=max_q_len,
                     cum_seq_lens_q=q_cu_seq_lens,
