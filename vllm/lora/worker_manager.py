@@ -370,11 +370,14 @@ class LRUCacheWorkerLoRAManager(WorkerLoRAManager):
                     manager.activate_adapter(lora.id)
                 except BaseException:
                     # Bad shapes only fail here: keep serving the old revision.
-                    manager.remove_adapter(lora.id)
-                    if old is not None:
-                        manager.add_adapter(old)
-                        if old_pinned:
-                            manager._pin_lora_in_cpu_cache(lora.id)
+                    try:
+                        manager.remove_adapter(lora.id)
+                        if old is not None:
+                            manager.add_adapter(old)
+                            if old_pinned:
+                                manager._pin_lora_in_cpu_cache(lora.id)
+                    except Exception:
+                        logger.exception("Failed to restore LoRA adapter %d", lora.id)
                     raise
             else:
                 # If the lora is already loaded, just touch it to
