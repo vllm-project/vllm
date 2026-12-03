@@ -352,19 +352,30 @@ class LRUCacheWorkerLoRAManager(WorkerLoRAManager):
 
                 # Remove the existing adapter if it exists
                 # Use case for LoRA inplace
-                self._adapter_manager.remove_adapter(lora.id)
-
-                # Loading succeeded, now check if we will exceed cache capacity and
-                # evict if the oldest adapter if so
-                if len(self._adapter_manager) + 1 > self._adapter_manager.capacity:
-                    assert isinstance(self._adapter_manager, LRUCacheLoRAModelManager)
-                    self._adapter_manager.remove_oldest_adapter()
-                # Then add the new adapter to the cache
-                loaded = self._adapter_manager.add_adapter(lora)
-                if isinstance(lora_request, _TensorLoRARequest):
-                    # Tensor adapters have no path to reload from if evicted.
-                    assert isinstance(self._adapter_manager, LRUCacheLoRAModelManager)
-                    self._adapter_manager._pin_lora_in_cpu_cache(lora.id)
+                manager = self._adapter_manager
+                assert isinstance(manager, LRUCacheLoRAModelManager)
+                old = manager.get_adapter(lora.id)
+                old_pinned = lora.id in manager._registered_adapters.pinned_items
+                manager.remove_adapter(lora.id)
+                try:
+                    # Loading succeeded, now check if we will exceed cache capacity
+                    # and evict if the oldest adapter if so
+                    if len(manager) + 1 > manager.capacity:
+                        manager.remove_oldest_adapter()
+                    # Then add the new adapter to the cache
+                    loaded = manager.add_adapter(lora)
+                    if isinstance(lora_request, _TensorLoRARequest):
+                        # Tensor adapters have no path to reload from if evicted.
+                        manager._pin_lora_in_cpu_cache(lora.id)
+                    manager.activate_adapter(lora.id)
+                except BaseException:
+                    # Bad shapes only fail here: keep serving the old revision.
+                    manager.remove_adapter(lora.id)
+                    if old is not None:
+                        manager.add_adapter(old)
+                        if old_pinned:
+                            manager._pin_lora_in_cpu_cache(lora.id)
+                    raise
             else:
                 # If the lora is already loaded, just touch it to
                 # update its position in the caches
@@ -372,5 +383,5 @@ class LRUCacheWorkerLoRAManager(WorkerLoRAManager):
                     self._adapter_manager.get_adapter(lora_request.lora_int_id)
                     is not None
                 )
-            self._adapter_manager.activate_adapter(lora_request.lora_int_id)
+                self._adapter_manager.activate_adapter(lora_request.lora_int_id)
         return loaded
