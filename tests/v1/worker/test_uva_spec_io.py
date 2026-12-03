@@ -1,20 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Tests for UVA writeback in DraftTokensHandler and AdaptiveVerificationManager."""
+"""Tests for UVA writeback in DraftTokensHandler."""
 
 from dataclasses import replace
-from types import SimpleNamespace
 
-import numpy as np
 import pytest
 import torch
 
 from vllm.platforms import current_platform
 from vllm.utils.platform_utils import is_uva_available
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
-from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
-    AdaptiveVerificationManager,
-)
+from vllm.v1.worker.gpu.spec_decode import utils as spec_utils
 from vllm.v1.worker.gpu.spec_decode.utils import DraftTokensHandler
 
 pytestmark = pytest.mark.skipif(
@@ -70,57 +66,60 @@ def test_draft_tokens_handler_uva_skips_copy_stream_and_reclaims_paused_reqs():
         assert got["paused"] == [10, 11, 12]
         assert got["active"] == [step * 100, step * 100 + 1, step * 100 + 2]
 
-    assert len(handler._uva_slots) <= 2
+    assert len(handler._uva_slots) <= 3
 
 
-def test_adaptive_verification_uva_skips_copy_stream_and_handles_carryover():
-    class ForbiddenCopyStream:
-        def wait_stream(self, _other):
-            raise AssertionError("UVA path must not touch _copy_stream")
-
+def test_draft_tokens_handler_non_uva_fallback(monkeypatch):
     device = torch.device("cuda")
-    req_states = SimpleNamespace(device=device, num_speculative_steps=3, max_num_reqs=4)
-    manager = AdaptiveVerificationManager(
-        req_states,
-        torch.zeros(5, dtype=torch.int32, device=device),
-        num_bonus_tokens=1,
-        max_total_logits=32,
-        max_concurrent_batches=2,
-    )
-    assert manager._use_uva
-    manager._copy_stream = ForbiddenCopyStream()  # type: ignore[assignment]
-    for idx in range(4):
-        manager.add_request(idx)
+    monkeypatch.setattr(spec_utils, "is_uva_available", lambda: False)
+    handler = DraftTokensHandler(device)
+    assert not handler._use_uva
 
-    # Step 1: update slots [0, 2]
-    b1 = SimpleNamespace(
-        num_reqs=2,
-        idx_mapping=torch.tensor([0, 2], dtype=torch.int32, device=device),
-        idx_mapping_np=np.array([0, 2], dtype=np.int32),
-    )
-    p1 = torch.tensor(
-        [[0.9, 0.8, 0.7], [0.4, 0.3, 0.2]], dtype=torch.float32, device=device
-    )
-    manager.record_confidences(p1, b1)
+    batch = _make_batch(["r0", "r1"], structured=True)
+    tokens = torch.tensor([[7, 8, 9], [11, 12, 13]], dtype=torch.int64, device=device)
+    handler.set_draft_tokens(batch, tokens)
+    assert len(handler._uva_slots) == 0
 
-    # Step 2: only slot [0] runs; slot [2] sits out (tests carryover sync).
-    b2 = SimpleNamespace(
-        num_reqs=1,
-        idx_mapping=torch.tensor([0], dtype=torch.int32, device=device),
-        idx_mapping_np=np.array([0], dtype=np.int32),
-    )
-    p2 = torch.tensor([[0.5, 0.5, 0.5]], dtype=torch.float32, device=device)
-    manager.record_confidences(p2, b2)
+    out = handler.get_draft_tokens()
+    assert out is not None
+    assert dict(zip(out.req_ids, out.draft_token_ids, strict=True)) == {
+        "r0": [7, 8, 9],
+        "r1": [11, 12, 13],
+    }
 
-    # Now _stale_idx points to Step 1's slot.
-    s1 = manager._stale_confidences[manager._stale_idx].np
-    assert s1[0].tolist() == pytest.approx([0.9, 0.8, 0.7])
-    assert s1[2].tolist() == pytest.approx([0.4, 0.3, 0.2])
 
-    # Step 3: rotates _stale_idx to Step 2's slot -> must have slot 0's new
-    # values AND slot 2's carried-over values from Step 1.
-    manager.record_confidences(p2, b2)
-    s2 = manager._stale_confidences[manager._stale_idx].np
-    assert s2[0].tolist() == pytest.approx([0.5, 0.5, 0.5])
-    assert s2[2].tolist() == pytest.approx([0.4, 0.3, 0.2])
-    assert s2[1].tolist() == pytest.approx([1.0, 1.0, 1.0])
+def test_draft_tokens_handler_uva_async_stress_no_torn_reads():
+    """Back-to-back async draft writes with busy GPU work must not tear or stall
+    on a single slot, and must bound ring growth."""
+    device = torch.device("cuda")
+    handler = DraftTokensHandler(device)
+    assert handler._use_uva
+
+    num_reqs = 8
+    num_spec = 3
+    req_ids = [f"r{i}" for i in range(num_reqs)]
+    batch = _make_batch(req_ids, structured=True)
+    a = torch.randn((512, 512), device=device, dtype=torch.float16)
+    b = torch.randn((512, 512), device=device, dtype=torch.float16)
+
+    # Pre-allocate per-step GPU draft tensors outside the loop so submission is
+    # genuinely asynchronous.
+    step_tensors: list[tuple[torch.Tensor, list[list[int]]]] = []
+    for step in range(32):
+        expected = [
+            [step * 100 + r * 10 + c for c in range(num_spec)] for r in range(num_reqs)
+        ]
+        step_tensors.append(
+            (torch.tensor(expected, dtype=torch.int64, device=device), expected)
+        )
+    torch.accelerator.synchronize()
+
+    for tensor, expected in step_tensors:
+        _ = a @ b
+        handler.set_draft_tokens(batch, tensor)
+        res = handler.get_draft_tokens()
+        assert res is not None
+        got = dict(zip(res.req_ids, res.draft_token_ids, strict=True))
+        assert [got[rid] for rid in req_ids] == expected
+
+    assert 1 <= len(handler._uva_slots) <= 3

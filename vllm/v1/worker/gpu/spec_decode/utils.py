@@ -110,6 +110,7 @@ class DraftTokensHandler:
 
     def _acquire_uva_slot(self, num_reqs: int, num_cols: int) -> _UvaDraftSlot:
         num_slots = len(self._uva_slots)
+        # Pass 1: reuse a free slot whose previous GPU write has already retired.
         for offset in range(num_slots):
             idx = (self._uva_next_idx + offset) % num_slots
             slot = self._uva_slots[idx]
@@ -117,14 +118,13 @@ class DraftTokensHandler:
                 not slot.live_reqs
                 and slot.max_reqs >= num_reqs
                 and slot.max_cols >= num_cols
+                and slot.event.query()
             ):
-                if not slot.event.query():
-                    slot.event.synchronize()
                 self._uva_next_idx = (idx + 1) % num_slots
                 return slot
 
-        # Reclaim a completed slot whose remaining live requests were paused
-        # across steps (e.g., under PP) by snapshotting their tiny host rows.
+        # Pass 2: reclaim a completed slot whose remaining live requests were
+        # paused across steps (e.g., under PP) by snapshotting their tiny rows.
         for offset in range(num_slots):
             idx = (self._uva_next_idx + offset) % num_slots
             slot = self._uva_slots[idx]
@@ -144,6 +144,21 @@ class DraftTokensHandler:
                 slot.live_reqs.clear()
                 self._uva_next_idx = (idx + 1) % num_slots
                 return slot
+
+        # Allow lazy ring growth up to 3 slots so pipelined async decode steps
+        # do not stall waiting on a single slot's in-flight GPU write.
+        if num_slots >= 3:
+            for offset in range(num_slots):
+                idx = (self._uva_next_idx + offset) % num_slots
+                slot = self._uva_slots[idx]
+                if (
+                    not slot.live_reqs
+                    and slot.max_reqs >= num_reqs
+                    and slot.max_cols >= num_cols
+                ):
+                    slot.event.synchronize()
+                    self._uva_next_idx = (idx + 1) % num_slots
+                    return slot
 
         cap_reqs = max(num_reqs, *(s.max_reqs for s in self._uva_slots), 0)
         cap_cols = max(num_cols, *(s.max_cols for s in self._uva_slots), 0)
