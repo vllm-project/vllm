@@ -23,6 +23,11 @@ those refusals; `VLLM_RELOAD_MODE=layerwise` turns it off.
 No layer is buffered and no tensor changes address, so captured CUDA graphs
 stay valid. Each update must send every weight.
 
+LoRA engines reload directly from the base model's checkpoint names. Models
+whose `load_weights` looks parameters up by name itself (e.g. DeepSeek-V2,
+gpt-oss, Llama 4) load LoRA-wrapped layers only under PEFT names
+(`...base_layer.weight`).
+
 ## Online Quantization
 
 With `VLLM_RELOAD_MODE=direct`, the
@@ -63,6 +68,3 @@ arrives, and an update that delivers only one of them fails at finish.
 
 The NCCL weight transfer load plan (`use_load_plan`) requires direct reload and
 refuses online quantization.
-
-LoRA engines reload directly, except that MoE experts do not load from plain
-checkpoint names yet: such an update is not refused but fails at finish.

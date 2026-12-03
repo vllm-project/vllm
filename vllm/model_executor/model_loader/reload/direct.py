@@ -201,7 +201,7 @@ def _check_update_complete(model: torch.nn.Module, model_config: ModelConfig) ->
     # sleep matches preserve patterns against live (LoRA-wrapped) names
     live = (params.get(n, (n, n)) for n in map(_unwrapped, required))
     missing = sorted(
-        name
+        _unwrapped(name)
         for name, p in live
         if p not in delivered and not any(fnmatchcase(name, g) for g in preserved)
     )
@@ -273,7 +273,7 @@ def record_checkpoint_layout(model: torch.nn.Module) -> None:
             t._ckpt = (model._ckpt_owner, _layout(t), attrs, storage)
     # every name, aliases included: post-load processing may replace either
     model._ckpt_param_names = frozenset(
-        name
+        _unwrapped(name)
         for name, p in model.named_parameters(remove_duplicate=False)
         if hasattr(p, "_ckpt")
     )
