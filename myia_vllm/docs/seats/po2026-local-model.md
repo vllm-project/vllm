@@ -1,6 +1,8 @@
 # po-2026 — local model service (Mellum 2.1 12B A2.5B Thinking AWQ)
 
-**Serving since 2026-12-03 11:59:50Z** on `127.0.0.1:5027`, loopback only, no API key.
+**Serving since 2026-12-03 11:59:50Z**; **published to the LAN the same day ~18:08Z**:
+`http://192.168.0.51:5027/v1`, all interfaces, **bearer auth required** (measured 401
+without a key, 200 with, on loopback and on the seat's own LAN address).
 Replaces Inkling-2-Mini Q2_K_XL, which could not hold a conversation (served with
 `-c 8192`) and is preserved stopped as the rollback.
 
@@ -11,6 +13,8 @@ Replaces Inkling-2-Mini Q2_K_XL, which could not hold a conversation (served wit
 | Model | `cyankiwi/Mellum2.1-12B-A2.5B-Thinking-AWQ-INT4` |
 | Snapshot | `27089ca421c27c0b6289c1317c10ec974a8254d7` (bind-mounted read-only) |
 | Served ids | `po2026-mellum-awq`, `mellum-12b` |
+| Endpoint | `http://192.168.0.51:5027/v1` (bearer; `127.0.0.1:5027` identical) |
+| API key | `C:\Production\vllm-po2026\mellum.env` — never committed, fingerprint `5cfe0252a9c1`, DM distribution only |
 | Launcher | [`../../scripts/deploy/start-mellum-po2026.ps1`](../../scripts/deploy/start-mellum-po2026.ps1) |
 | GPU | RTX 3080 Ti Laptop, 16 384 MiB, compute capability **8.6** |
 
@@ -29,7 +33,12 @@ Replaces Inkling-2-Mini Q2_K_XL, which could not hold a conversation (served wit
 ```
 
 Measured at boot: **276 171 KV tokens**, `Maximum concurrency for 131,072 tokens per
-request: 2.11x`. Boot 11:55:13Z → health 200 at 11:59:50Z = **4 min 37 s**.
+request: 2.11x`. Boot 11:55:13Z → health 200 at 11:59:50Z = **4 min 37 s**; the second
+recreate (published, 17:59:52Z) was healthy a little over 8 min later, so a cold boot
+can take twice that — the launcher's readiness default is 600 s. KV is unchanged.
+The Docker healthcheck (`curl /health` every 30 s) became active at the published
+recreate: it proves API-server liveness only; the vigilance cycle's real generation
+stays authoritative.
 
 ## What was verified, and how
 
@@ -37,6 +46,7 @@ Verification is a real generation, never a `/health` 200 alone.
 
 | Probe | Result |
 |---|---|
+| Bearer auth on the published port | **401** without key, **200** with key, loopback and `192.168.0.51` (2026-12-03) |
 | Generation, `temperature=0` | `42`, `finish_reason=stop`, 2.99 s, 166 completion tokens (thinking on) |
 | Tool call | `get_weather(city="Paris")`, `finish_reason=tool_calls`, 0.84 s |
 | **Continuation after the tool result** | `The current weather in Paris is **11°C** with **overcast** conditions…`, `stop`, 1.31 s |
@@ -136,15 +146,24 @@ docker stop po2026-mellum-awq
 docker start po2026-inkling-q2-eval      # 127.0.0.1:5026, served id po2026-inkling-q2
 ```
 
-## Not done yet (and what blocks it)
+Back to loopback-only (still Mellum): re-run the launcher without
+`-BindAddress 0.0.0.0` — it refuses a published binding without a key, and accepts
+one only with `-EnvFile` carrying `VLLM_API_KEY`.
 
-- **Authentication.** No API key: the port is bound to `127.0.0.1`, so nothing off
-  this host can reach it. Publishing it for the Claudish hub needs a key and an
-  announced window; the launcher's header says so.
-- **Fleet routing.** po-2025:claudish owns the hub config; it needs the model id,
-  endpoint and key form from us, and we need its routing decision.
-- **Real adoption.** Until the hub routes it, only this seat can call it. No external
-  request has been served yet.
+## Published, but not yet used by the fleet
+
+- **Authentication is done** (window announced on `global` before the recreate). Known
+  structural fact, same as the embeddings container: the key sits in the container's
+  env, so `docker inspect` prints it; rotation policy stays "on public leak only"
+  (user decision 2026-09-06).
+- **Third-party reachability is not yet confirmed**: this seat's own probes pass on
+  `192.168.0.51:5027`, but no other seat has probed the port yet (Windows firewall /
+  Docker port proxy). A one-line 401/200 check from po-2025 or po-2028 closes it.
+- **Fleet routing.** The hub config belongs to po-2025:claudish; the ready-to-paste
+  entry and the key are with them. The sk-agent fleet template lives in
+  jsboige/jsboige-mcp-servers (`sk_agent_config.template.json`; po-2028's
+  jsboige-mcp-servers#2067 is the pattern for a direct model entry).
+- **Real adoption.** No request from another seat has been served yet.
 
 ## Evidence
 

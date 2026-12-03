@@ -30,7 +30,10 @@
 
     KV dtype stays fp16: this GPU is SM 8.6 (Ampere), and fp8 KV needs SM 8.9+.
     Measured KV at gpu-util 0.80: 276,171 tokens, i.e. 2.11 concurrent full-context
-    requests at 131,072 (boot 4 min 37 s on 2026-12-03).
+    requests at 131,072. Boot times measured on 2026-12-03: 4 min 37 s on the first
+    recreate and just over 8 min on the second (published) recreate - hence the
+    600 s readiness default (the first 480 s default reported ready=False on an
+    engine that was only slow to boot, not failing).
 
     THINKING IS NOT OPTIONAL FOR QUALITY. On po-2025's 120-item mechanical corpus,
     same corpus and seed: thinking off scores 82/120, thinking on scores 120/120
@@ -80,7 +83,7 @@ param(
     [string]$KvDtype = 'auto',
     [double]$GpuUtil = 0.80,
     [string]$Image = 'vllm/vllm-openai:v0.23.0',
-    [int]$ReadyTimeoutSeconds = 480,
+    [int]$ReadyTimeoutSeconds = 600,
     [string[]]$LegacyContainerNames = @('po2026-mellum-awq-eval'),
     [switch]$RemoveExisting
 )
@@ -200,6 +203,11 @@ $state = docker inspect $ContainerName --format 'status={{.State.Status}} policy
 Write-Output "ready=$ready at $(& $UtcNow)  $state"
 
 # Read the capacity actually allocated, from the engine's own boot log.
+# Native stderr (warnings such as "[transformers] Unrecognized keys ...") must not
+# terminate the script under $ErrorActionPreference='Stop': under PS 5.1 a stderr
+# line piped through 2>&1 becomes an ErrorRecord and would throw here, on a boot
+# that actually succeeded (measured 2026-12-03, exit 1 with a healthy engine).
+$ErrorActionPreference = 'Continue'
 docker logs --tail 800 $ContainerName 2>&1 |
     Select-String -Pattern 'KV cache size|Maximum concurrency|Available KV cache memory|error|Error|Traceback' |
     ForEach-Object { $_.Line }
