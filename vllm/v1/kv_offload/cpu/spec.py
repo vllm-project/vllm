@@ -29,6 +29,8 @@ from vllm.v1.kv_offload.cpu.shared_offload_region import (
 
 logger = init_logger(__name__)
 
+_CHUNK_AGE_BUCKETS = (1, 5, 15, 30, 60, 120, 300, 600, 1800, 3600, 14400, 86400)
+
 
 def _all_workers_barrier() -> None:
     """Block until every worker rank has reached this point (gloo cpu group).
@@ -78,12 +80,61 @@ class CPUOffloadingSpec(OffloadingSpec):
                     "completed (0.0 = idle, 1.0 = saturated)."
                 ),
             ),
+            CPUOffloadingMetrics.CPU_CACHE_RETAINED_PERC: OffloadingGaugeMetadata(
+                documentation=(
+                    "Fraction of the CPU KV-cache pool whose chunks carry a "
+                    "live retention lease (0.0 = nothing retained, 1.0 = the "
+                    "whole pool is). Subtract it from "
+                    "vllm:kv_offload_cpu_cache_resident_perc to get the share "
+                    "a hinted store can still claim. Unlike "
+                    "CPU_CACHE_USAGE_PERC, it counts resident chunks rather "
+                    "than chunks pinned by active transfers."
+                ),
+            ),
+            CPUOffloadingMetrics.CPU_CACHE_RESIDENT_PERC: OffloadingGaugeMetadata(
+                documentation=(
+                    "Fraction of the CPU KV-cache pool that holds KV at all: "
+                    "allocated chunks minus the free ones, whether they are "
+                    "leased or idle (0.0 = empty, 1.0 = the pool is full). A "
+                    "full pool with a falling "
+                    "vllm:kv_offload_cpu_cache_retained_perc means leased KV "
+                    "is being evicted to make room."
+                ),
+            ),
             CPUOffloadingMetrics.CPU_ALLOCATION_SIZE: OffloadingHistogramMetadata(
                 documentation=(
                     "Histogram of the number of CPU chunks requested by each "
                     "KV offload prepare_store call."
                 ),
                 buckets=(1, 4, 16, 64, 256, 1024, 4096, 16384, 65536, 262144),
+            ),
+            CPUOffloadingMetrics.CPU_CHUNK_IDLE_BEFORE_EVICT: (
+                OffloadingHistogramMetadata(
+                    documentation=(
+                        "Seconds from the last demand of a CPU chunk to its "
+                        "capacity eviction. Not observed for unused chunks."
+                    ),
+                    buckets=_CHUNK_AGE_BUCKETS,
+                )
+            ),
+            CPUOffloadingMetrics.CPU_CHUNK_LIFETIME: OffloadingHistogramMetadata(
+                documentation="Seconds from CPU chunk readiness to capacity eviction.",
+                buckets=_CHUNK_AGE_BUCKETS,
+            ),
+            CPUOffloadingMetrics.CPU_CHUNK_EVICTIONS: OffloadingCounterMetadata(
+                documentation=(
+                    "Capacity evictions by whether a GPU load or a peer ever "
+                    "demanded the chunk."
+                ),
+                labelnames=("ever_used",),
+            ),
+            CPUOffloadingMetrics.CPU_CHUNK_TIME_TO_FIRST_DEMAND: (
+                OffloadingHistogramMetadata(
+                    documentation=(
+                        "Seconds from CPU chunk readiness to its first demand."
+                    ),
+                    buckets=(0.1, 0.5, 1, 5, 15, 60, 300, 1800, 3600, 14400),
+                )
             ),
         }
         store_threshold = int(extra_config.get("store_threshold", 0))
@@ -104,9 +155,11 @@ class CPUOffloadingSpec(OffloadingSpec):
         # Pre-fault and pin the region in the background; the engine serves
         # without offloading until every worker is ready.
         self.async_init = bool(self.extra_config.get("async_init", False))
-        if self.async_init and not current_platform.is_cuda():
+        if self.async_init and not (
+            current_platform.is_cuda() or current_platform.is_xpu()
+        ):
             # Pinning would race graph capture without a capture-mode guard.
-            logger.warning("async_init needs CUDA; setting the CPU tier up now")
+            logger.warning("async_init needs CUDA or XPU; setting the CPU tier up now")
             self.async_init = False
         # Pause between background pin calls, as a multiple of each call's time.
         self.async_init_pin_pace = float(
@@ -133,7 +186,7 @@ class CPUOffloadingSpec(OffloadingSpec):
             if self.replicated_layout:
                 region_copies = world_size // config.parallel.local_world_size
             region_budget = int(cpu_bytes_to_use) // region_copies
-            num_copies = 1 if self.replicated_layout else world_size
+            num_copies = self._num_kv_copies()
             kv_bytes_per_block = config.worker_kv_bytes_per_block * num_copies
             kv_bytes_per_chunk = kv_bytes_per_block * self.blocks_per_chunk
 
@@ -213,6 +266,9 @@ class CPUOffloadingSpec(OffloadingSpec):
                 info=self.cpu_info,
             )
         return self._manager
+
+    def _num_kv_copies(self) -> int:
+        return 1 if self.replicated_layout else self.config.parallel.world_size
 
     def _uses_shared_region(self) -> bool:
         """Whether the worker CPU buffer is the shared mmap region (vs a private

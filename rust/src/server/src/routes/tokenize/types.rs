@@ -7,7 +7,7 @@ use itertools::Itertools as _;
 use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::Value;
 use serde_with::DefaultOnNull;
-use vllm_chat::{ChatOptions, ChatRequest, ResolvedToolContext, SamplingParams};
+use vllm_chat::{ChatDocument, ChatOptions, ChatRequest, ResolvedToolContext, SamplingParams};
 use vllm_text::output::TextDecodeOptions;
 use vllm_text::{Prompt, TextRequest};
 
@@ -29,7 +29,7 @@ pub enum TokenizeRequest {
 impl<'de> Deserialize<'de> for TokenizeRequest {
     /// Select the variant by `messages` rather than `#[serde(untagged)]`, which
     /// would tokenize `prompt` instead when a body carrying both has a malformed
-    /// chat part.
+    /// chat part, and would replace the chat error with a generic one.
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let value = Value::deserialize(deserializer)?;
         let request = if value.get("messages").is_some_and(Value::is_array) {
@@ -102,7 +102,7 @@ pub struct TokenizeChatRequest {
     pub reasoning_effort: Option<ReasoningEffort>,
     /// Documents for RAG (retrieval-augmented generation).
     #[serde(default)]
-    pub documents: Option<Vec<Value>>,
+    pub documents: Option<Vec<ChatDocument>>,
     /// Output format to include in model-specific chat rendering.
     pub response_format: Option<Box<ResponseFormat>>,
     #[serde(default)]
@@ -134,7 +134,7 @@ impl TokenizeChatRequest {
 
         let tool_context =
             ResolvedToolContext::new(&messages, convert_tools(self.tools)?, None, true).map_err(
-                |error| crate::error::chat_submit_error("failed to resolve request tools", error),
+                |error| crate::error::chat_request_error("failed to resolve request tools", error),
             )?;
 
         Ok(ChatRequest {
@@ -352,7 +352,29 @@ mod tests {
             chat_request.chat_options.reasoning_effort,
             Some(EffortValue::from("none"))
         );
-        assert_eq!(chat_request.documents, documents.as_array().cloned());
+        assert_eq!(
+            chat_request.documents,
+            Some(vec![
+                [
+                    ("title".to_string(), "Math".to_string()),
+                    ("text".to_string(), "2+2 equals 4.".to_string()),
+                ]
+                .into()
+            ])
+        );
+    }
+
+    /// Like Python's `list[dict[str, str]]`, a document is an object of strings.
+    #[test]
+    fn tokenize_request_rejects_documents_that_are_not_string_maps() {
+        for documents in [json!([{"title": 42}]), json!(["Math"])] {
+            let error = serde_json::from_value::<TokenizeRequest>(json!({
+                "messages": [{"role": "user", "content": "hi"}],
+                "documents": documents,
+            }))
+            .unwrap_err();
+            assert!(error.to_string().starts_with("invalid type"), "{error}");
+        }
     }
 
     #[test]

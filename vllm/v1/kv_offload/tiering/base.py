@@ -54,6 +54,8 @@ class TieringOffloadingMetrics:
     """Metric names for TieringOffloadingManager."""
 
     LOOKUP_SYNC_DELAY = "vllm:kv_offload_tiering_lookup_sync_delay_seconds"
+    LOOKUP_SYNC_TIME = "vllm:kv_offload_tiering_lookup_sync_time_seconds"
+    LOOKUP_KEYS_QUERIED = "vllm:kv_offload_tiering_lookup_keys_queried"
     LOOKUP_ASYNC_DELAY = "vllm:kv_offload_tiering_lookup_async_delay_seconds"
     READ_BYTES = "vllm:kv_offload_tiering_read_bytes"
     READ_TIME = "vllm:kv_offload_tiering_read_time"
@@ -149,6 +151,14 @@ class ParentManager(ABC):
 
     @abstractmethod
     def on_request_finished(self, req_context: ReqContext) -> None: ...
+
+    @abstractmethod
+    def on_demand(self, keys: Collection[OffloadKey], at: float) -> None:
+        """A consumer demanded these keys at local monotonic time `at`.
+
+        Call it while the keys are pinned: when the demand arrives, or from
+        report_demand().
+        """
 
 
 class SecondaryTierManager(ABC):
@@ -356,6 +366,14 @@ class SecondaryTierManager(ABC):
         Args:
             req_context: per-request context.
 
+        """
+        return
+
+    def report_demand(self, parent: ParentManager) -> None:
+        """Report demand seen outside serve_external_requests() to the parent.
+
+        Called after get_finished_jobs() and before the primary pins of the
+        finished jobs are released, so a demanded chunk is still cached.
         """
         return
 

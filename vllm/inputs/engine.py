@@ -23,6 +23,9 @@ class _InputOptions(TypedDict):
     arrival_time: NotRequired[float]
     """The time when the input was received (before rendering)."""
 
+    media_io_kwargs: NotRequired[dict[str, dict[str, object]] | None]
+    """Optional per-modality media loading and decoding arguments."""
+
     cache_salt: NotRequired[str]
     """Optional cache salt to be used for prefix caching."""
 
@@ -158,6 +161,9 @@ class MultiModalInput(_InputOptions):
     If true, skip the multimodal processor cache for this request.
     """
 
+    mm_metadata_only: NotRequired[dict[str, set[int]]]
+    """Per-modality item indices that carry layout metadata but no encoder input."""
+
 
 def mm_input(
     prompt_token_ids: list[int],
@@ -262,6 +268,9 @@ class EncoderDecoderInput(TypedDict):
 
     arrival_time: NotRequired[float]
     """The time when the input was received (before rendering)."""
+
+    media_io_kwargs: NotRequired[dict[str, dict[str, object]] | None]
+    """Optional per-modality media loading and decoding arguments."""
 
 
 SingletonInput: TypeAlias = DecoderOnlyEngineInput | MultiModalEncDecInput
