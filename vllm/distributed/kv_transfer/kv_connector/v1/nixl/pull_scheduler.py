@@ -51,6 +51,14 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
         remote_id = params.get("remote_request_id", "")
         return self._shared_prefills.get(remote_id, [request])[0]
 
+    def may_load_async(self, request: "Request") -> bool:
+        params = request.kv_transfer_params
+        return bool(
+            params
+            and params.get("do_remote_prefill")
+            and self._reader(request, params) is request
+        )
+
     def _leave_shared_prefill(self, request: "Request", params: dict[str, Any]) -> bool:
         """True if another request reads, or may still read, the remote prefill."""
         group = self._shared_prefills.get(params.get("remote_request_id", ""), [])
@@ -92,9 +100,9 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
         if params is not None and params.get("do_remote_prefill"):
             if (reader := self._reader(request, params)) is not request:
                 # Wait for the reader's blocks to be cached, then reuse them.
-                if reader.status in (
-                    RequestStatus.WAITING,
-                    RequestStatus.WAITING_FOR_REMOTE_KVS,
+                if self.vllm_config.cache_config.enable_prefix_caching and (
+                    reader.status
+                    in (RequestStatus.WAITING, RequestStatus.WAITING_FOR_REMOTE_KVS)
                 ):
                     return None, False
                 return 0, False
@@ -179,6 +187,7 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
                 # P frees the remote prefill after the reader's single read, so
                 # this one must neither read it nor notify P.
                 assert num_external_tokens == 0
+                self._stop_heartbeat(request.request_id)
             elif params.get("remote_block_ids"):
                 if all(
                     p in params

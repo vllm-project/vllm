@@ -8,6 +8,7 @@ import pytest
 
 from tests.v1.core.utils import uniform_spec
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
+    NixlConnector,
     NixlConnectorMetadata,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import ReqMeta
@@ -1357,3 +1358,68 @@ def test_parallel_samples_recompute_after_reader_aborts():
     assert not _reqs_to_recv(scheduler_output)
     assert scheduler.running == [follower]
     assert scheduler_output.num_scheduled_tokens[follower.request_id] == num_tokens
+
+
+def test_parallel_samples_load_async_only_reader():
+    """Only the request reading a shared remote prefill takes an async load slot."""
+    scheduler, block_size = _remote_scheduler(
+        max_num_seqs=16, max_num_inflight_kv_loads=4
+    )
+    leader, *followers = children = _parallel_samples(3, block_size * 2, block_size)
+    for child in children:
+        scheduler.add_request(child)
+    assert list(scheduler.async_kv_waiting) == [leader]
+    assert list(scheduler.waiting) == followers
+
+
+def test_parallel_samples_without_prefix_caching_compute_locally():
+    """Without prefix caching there are no blocks to reuse, so the requests that
+    don't read the shared remote prefill compute the prompt right away."""
+    vllm_config = create_vllm_config()
+    vllm_config.cache_config.enable_prefix_caching = False
+    scheduler = create_scheduler(vllm_config)
+    block_size = vllm_config.cache_config.block_size
+    num_tokens = block_size * 2
+    leader, follower = _parallel_samples(2, num_tokens, block_size)
+    scheduler.add_request(leader)
+    scheduler.add_request(follower)
+    scheduler_output = scheduler.schedule()
+    assert _reqs_to_recv(scheduler_output).keys() == {leader.request_id}
+    assert scheduler.running == [follower]
+    assert scheduler_output.num_scheduled_tokens == {follower.request_id: num_tokens}
+
+
+def test_parallel_samples_share_heartbeat():
+    """Requests sharing a remote prefill heartbeat it until none needs it: the
+    reader has read it and the others are aborted or scheduled."""
+    vllm_config = create_vllm_config()
+    scheduler = create_scheduler(vllm_config)
+    assert isinstance(scheduler.connector, NixlConnector)
+    connector_scheduler = scheduler.connector.connector_scheduler
+    assert connector_scheduler is not None
+    block_size = vllm_config.cache_config.block_size
+    leader, *followers = children = _parallel_samples(3, block_size * 2, block_size)
+    for child in children:
+        scheduler.add_request(child)
+    assert leader.kv_transfer_params is not None
+    remote_id = leader.kv_transfer_params["remote_request_id"]
+
+    def heartbeat_req_ids() -> set[str]:
+        return {
+            req_id
+            for info in connector_scheduler._heartbeat_by_engine.values()
+            for req_id in info.req_ids
+        }
+
+    scheduler.finish_requests(followers[0].request_id, RequestStatus.FINISHED_ABORTED)
+    scheduler_output = scheduler.schedule()
+    assert heartbeat_req_ids() == {remote_id}
+
+    scheduler.update_from_output(
+        scheduler_output,
+        create_model_runner_output([], finished_recving={leader.request_id}),
+    )
+    assert heartbeat_req_ids() == {remote_id}
+    scheduler.schedule()
+    assert scheduler.running == [leader, followers[1]]
+    assert not heartbeat_req_ids()

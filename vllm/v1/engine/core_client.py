@@ -1891,6 +1891,8 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
             # scores actually differ.
             self.eng_start_index = (self.eng_start_index + 1) % num_engines
 
+        # Lets the frontend pin parallel sampling children to the same engine.
+        request.data_parallel_rank = eng_index
         chosen_engine = self.core_engines[eng_index]
         # Record which engine is chosen for this request, to handle aborts.
         self.reqs_in_flight[request.request_id] = chosen_engine

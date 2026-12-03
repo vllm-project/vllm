@@ -271,6 +271,8 @@ def test_dplb_non_late_interaction_still_uses_lb():
 
     assert chosen_engine == client.core_engines[1]
     assert client.lb_engines[1][0] == 1
+    # Parallel sampling children follow the first one's engine.
+    assert request.data_parallel_rank == 1
 
 
 def test_dplb_in_flight_request_stays_on_same_engine():
