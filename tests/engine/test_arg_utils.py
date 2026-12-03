@@ -723,7 +723,6 @@ def test_multi_node_world_size_includes_pcp():
 def test_encoder_only_pooling_rejects_explicit_prefix_caching():
     engine_args = EngineArgs(
         model="BAAI/bge-small-en-v1.5",
-        runner="pooling",
         enable_prefix_caching=True,
     )
     with pytest.raises(ValueError, match="not supported for pooling models"):
