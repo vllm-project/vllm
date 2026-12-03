@@ -9,6 +9,10 @@ import torch
 from tests.v1.kv_connector.unit.offloading_connector.test_config import (
     _make_vllm_config,
 )
+from tests.v1.kv_connector.unit.offloading_connector.utils import (
+    make_kv_cache_group,
+    make_kv_cache_group_from_specs,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     OffloadingConnectorMetadata,
     TransferJob,
@@ -19,21 +23,22 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
+from vllm.v1.core.single_type_kv_cache_manager import (
+    ChunkedLocalAttentionManager,
+    CircularBufferManager,
+)
 from vllm.v1.kv_cache_interface import (
-    ChunkedLocalAttentionSpec,
-    CircularBufferSpec,
-    FullAttentionSpec,
+    AttentionSpec,
     KVCacheConfig,
-    KVCacheGroupSpec,
     KVCacheLayout,
     KVCacheTensor,
     MambaSpec,
     MLAAttentionSpec,
-    UniformTypeKVCacheSpecs,
 )
 from vllm.v1.kv_offload.base import (
     CanonicalKVCacheRef,
     CanonicalKVCaches,
+    CanonicalKVCacheTensor,
     GPULoadStoreSpec,
     LoadStoreSpec,
     OffloadingManager,
@@ -109,6 +114,7 @@ def _make_worker(
     replicated_layout: bool = False,
     rank: int = 0,
     canonical_layout: bool = False,
+    config_replicated_layout: bool = True,
 ):
     """Create an OffloadingConnectorWorker with mocked dependencies."""
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
@@ -117,9 +123,12 @@ def _make_worker(
 
     spec = MagicMock(spec=OffloadingSpec)
     spec.replicated_layout = replicated_layout
+    spec.async_init = False
     spec.config = MagicMock()
+    spec.config.replicated_layout = replicated_layout and config_replicated_layout
     spec.config.canonical_layout = canonical_layout
     spec.config.parallel.rank = rank
+    spec.config.parallel.local_world_size = 4
     spec.get_worker.return_value = MagicMock()
 
     worker = OffloadingConnectorWorker(
@@ -128,6 +137,15 @@ def _make_worker(
         kv_cache_config=kv_cache_config,
     )
     worker.worker = MagicMock()
+
+    page_size = 128
+    tensor = torch.zeros(NUM_BLOCKS, page_size, dtype=torch.int8, device=DEVICE_TYPE)
+    worker._kv_caches = CanonicalKVCaches(
+        tensors=[CanonicalKVCacheTensor(tensor=tensor, page_size_bytes=page_size)],
+        group_data_refs=[
+            [CanonicalKVCacheRef(tensor_idx=0, page_size_bytes=page_size)]
+        ],
+    )
 
     return worker, spec
 
@@ -175,6 +193,7 @@ def _offloading_config(rank: int = 0) -> OffloadingConfig:
         parallel=OffloadingParallelConfig(
             rank=rank,
             world_size=2,
+            local_world_size=2,
             tp_size=2,
             pp_size=1,
             pcp_size=1,
@@ -200,11 +219,15 @@ class BareExternalOffloadingSpec(OffloadingSpec):
 # ---------------------------------------------------------------------------
 
 
-def test_prepare_store_kv_non_writer_marks_completed_without_submit():
+@pytest.mark.parametrize(("rank", "config_replicated"), [(1, True), (4, False)])
+def test_prepare_store_kv_non_writer_marks_completed_without_submit(
+    rank, config_replicated
+):
     worker, _ = _make_worker(
         KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[]),
         replicated_layout=True,
-        rank=1,
+        config_replicated_layout=config_replicated,
+        rank=rank,
     )
 
     worker.prepare_store_kv(_store_metadata(7))
@@ -218,7 +241,9 @@ def test_prepare_store_kv_non_writer_marks_completed_without_submit():
     assert meta.completed_jobs == {7: 1}
 
 
-@pytest.mark.parametrize("rank,canonical_layout", [(0, False), (0, True), (1, True)])
+@pytest.mark.parametrize(
+    "rank,canonical_layout", [(0, False), (4, False), (0, True), (1, True)]
+)
 def test_prepare_store_kv_writer_submits_store(rank, canonical_layout):
     worker, _ = _make_worker(
         KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[]),
@@ -411,9 +436,6 @@ def test_register_kv_caches(backend):
     run of the shared allocation starting at offset 0, so layer i of every group
     aliases the same bytes.
 
-    Uses the real GPUModelRunner.initialize_kv_cache_tensors to produce
-    the raw per-layer kv_caches registered by the connector.
-
     Verifies that the canonicalized CanonicalKVCaches has the correct
     block tensors, tensor_idx references, and page sizes across all groups.
     """
@@ -438,7 +460,7 @@ def test_register_kv_caches(backend):
     backend_cls = AttentionBackendEnum[backend].get_class()
     indexer_backend_cls = cast(type[AttentionBackend], DeepseekV32IndexerBackend)
 
-    attn_spec = FullAttentionSpec(
+    attn_spec = AttentionSpec(
         block_size=BLOCK_SIZE,
         num_kv_heads=NUM_KV_HEADS,
         head_size=HEAD_SIZE,
@@ -511,14 +533,10 @@ def test_register_kv_caches(backend):
     ]
 
     kv_cache_groups = [
-        KVCacheGroupSpec(layer_names=attn_layer_names, kv_cache_spec=attn_spec),
-        KVCacheGroupSpec(layer_names=mla_layer_names, kv_cache_spec=mla_spec),
-        KVCacheGroupSpec(
-            layer_names=unaligned_mamba_layer_names, kv_cache_spec=unaligned_mamba_spec
-        ),
-        KVCacheGroupSpec(
-            layer_names=aligned_mamba_layer_names, kv_cache_spec=aligned_mamba_spec
-        ),
+        make_kv_cache_group(attn_layer_names, attn_spec),
+        make_kv_cache_group(mla_layer_names, mla_spec),
+        make_kv_cache_group(unaligned_mamba_layer_names, unaligned_mamba_spec),
+        make_kv_cache_group(aligned_mamba_layer_names, aligned_mamba_spec),
     ]
 
     attn_groups = [
@@ -645,10 +663,8 @@ def test_register_chunked_local_canonical_cpu(tp_size, padding):
     )
     page = 2 * BLOCK_SIZE * kwargs["num_kv_heads"] * HEAD_SIZE * get_dtype_size(DTYPE)
     specs = [
-        ChunkedLocalAttentionSpec(
-            **kwargs, attention_chunk_size=128, page_size_padded=page + padding
-        ),
-        FullAttentionSpec(**kwargs, page_size_padded=page + padding),
+        AttentionSpec(**kwargs, page_size_padded=page + padding),
+        AttentionSpec(**kwargs, page_size_padded=page + padding),
     ]
     layer_bytes = NUM_BLOCKS * (page + padding)
     kv_config = KVCacheConfig(
@@ -664,7 +680,14 @@ def test_register_chunked_local_canonical_cpu(tp_size, padding):
             for i, name in enumerate(("local", "full"))
         ],
         kv_cache_groups=[
-            KVCacheGroupSpec([name], spec)
+            make_kv_cache_group(
+                [name],
+                ChunkedLocalAttentionManager.layer_config(
+                    spec, attention_chunk_size=128
+                )
+                if name == "local"
+                else spec,
+            )
             for name, spec in zip(("local", "full"), specs)
         ],
     )
@@ -699,7 +722,7 @@ def test_register_chunked_local_canonical_cpu(tp_size, padding):
 
 
 def test_register_packed_kv_caches_skips_scratch_group():
-    attn_spec = FullAttentionSpec(
+    attn_spec = AttentionSpec(
         block_size=BLOCK_SIZE,
         num_kv_heads=NUM_KV_HEADS,
         head_size=HEAD_SIZE,
@@ -718,12 +741,11 @@ def test_register_packed_kv_caches_skips_scratch_group():
             )
         ],
         kv_cache_groups=[
-            KVCacheGroupSpec(layers, attn_spec),
-            KVCacheGroupSpec(
+            make_kv_cache_group(layers, attn_spec),
+            make_kv_cache_group(
                 ["scratch"],
-                CircularBufferSpec(
-                    block_size=4, num_kv_heads=1, head_size=1, dtype=DTYPE
-                ),
+                AttentionSpec(block_size=4, num_kv_heads=1, head_size=1, dtype=DTYPE),
+                CircularBufferManager,
             ),
         ],
     )
@@ -739,13 +761,98 @@ def test_register_packed_kv_caches_skips_scratch_group():
     assert canonical.group_data_refs == [[CanonicalKVCacheRef(0, 2 * page)]]
 
 
+def test_register_split_padded_pages_raises():
+    """Offloading reads each page's payload from its start, which a padded page
+    split into kernel blocks does not keep: its padding sits after every
+    kernel block."""
+    from vllm.v1.worker.utils import allocate_kv_cache
+
+    unpadded = AttentionSpec(
+        block_size=4 * BLOCK_SIZE,
+        num_kv_heads=NUM_KV_HEADS,
+        head_size=HEAD_SIZE,
+        dtype=DTYPE,
+    ).page_size_bytes
+    spec = AttentionSpec(
+        block_size=4 * BLOCK_SIZE,
+        num_kv_heads=NUM_KV_HEADS,
+        head_size=HEAD_SIZE,
+        dtype=DTYPE,
+        page_size_padded=unpadded + 4 * 64,
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=NUM_BLOCKS,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=spec.page_size_bytes * NUM_BLOCKS,
+                layers=["layer0"],
+                layer_stride=spec.page_size_bytes * NUM_BLOCKS,
+                block_stride=spec.page_size_bytes,
+            )
+        ],
+        kv_cache_groups=[make_kv_cache_group(["layer0"], spec)],
+    )
+    kv_caches = allocate_kv_cache(
+        kv_cache_config,
+        torch.device(f"{DEVICE_TYPE}:0"),
+        KVCacheLayout.LBNHC,
+        [BLOCK_SIZE],
+    )
+    worker, _ = _make_worker(kv_cache_config)
+    with pytest.raises(NotImplementedError, match="split into kernel blocks"):
+        worker.register_kv_caches(kv_caches)
+
+
+@pytest.mark.parametrize("layout", list(KVCacheLayout))
+def test_register_kv_caches_covers_whole_page(layout):
+    """Row b of the registered tensors holds every byte of block b of every
+    layer and nothing else, whichever dim order the layout uses."""
+    from vllm.v1.kv_cache_interface import compute_layout_strides
+    from vllm.v1.worker.utils import allocate_kv_cache
+
+    spec = AttentionSpec(
+        block_size=BLOCK_SIZE,
+        num_kv_heads=NUM_KV_HEADS,
+        head_size=HEAD_SIZE,
+        dtype=DTYPE,
+    )
+    layers = ["layer0", "layer1"]
+    layer_stride, block_stride, *_ = compute_layout_strides(
+        spec, NUM_BLOCKS, len(layers), layout
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=NUM_BLOCKS,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=len(layers) * spec.page_size_bytes * NUM_BLOCKS,
+                layers=layers,
+                layer_stride=layer_stride,
+                block_stride=block_stride,
+            )
+        ],
+        kv_cache_groups=[make_kv_cache_group(layers, spec)],
+    )
+    kv_caches = allocate_kv_cache(
+        kv_cache_config, torch.device(f"{DEVICE_TYPE}:0"), layout, [BLOCK_SIZE]
+    )
+    worker, offloading_spec = _make_worker(kv_cache_config)
+    worker.register_kv_caches(kv_caches)
+
+    canonical = offloading_spec.get_worker.call_args[0][0]
+    for canonical_tensor in canonical.tensors:
+        canonical_tensor.tensor[3] = 1
+    for cache in kv_caches.values():
+        assert (cache[3] != 0).all()
+        assert not cache[:3].any() and not cache[4:].any()
+
+
 @pytest.mark.parametrize("backend", ATTN_BACKENDS)
 def test_register_kv_caches_uniform_type(backend):
-    """Test register_kv_caches with UniformTypeKVCacheSpecs.
+    """Test register_kv_caches with a group whose layer layouts differ.
 
     Two attention layers use the same backend but different num_kv_heads,
     giving them different per-layer page sizes. Each has its own
-    KVCacheTensor and are wrapped in a UniformTypeKVCacheSpecs group.
+    KVCacheTensor and they share one KV cache group.
     Verifies that each layer gets the correct tensor_idx and
     page_size_bytes in its block data ref.
     """
@@ -755,24 +862,19 @@ def test_register_kv_caches_uniform_type(backend):
 
     layer_a = "model.layers.0.self_attn"
     layer_b = "model.layers.1.self_attn"
-    spec_a = FullAttentionSpec(
+    spec_a = AttentionSpec(
         block_size=BLOCK_SIZE,
         num_kv_heads=NUM_KV_HEADS,
         head_size=HEAD_SIZE,
         dtype=DTYPE,
     )
-    spec_b = FullAttentionSpec(
+    spec_b = AttentionSpec(
         block_size=BLOCK_SIZE,
         num_kv_heads=NUM_KV_HEADS * 2,
         head_size=HEAD_SIZE,
         dtype=DTYPE,
     )
     assert spec_a.page_size_bytes != spec_b.page_size_bytes
-
-    uniform_spec = UniformTypeKVCacheSpecs(
-        block_size=BLOCK_SIZE,
-        kv_cache_specs={layer_a: spec_a, layer_b: spec_b},
-    )
 
     # The group packs its two layers densely, one run each as their pages differ:
     # layer_a occupies the first page of every block, layer_b the rest.
@@ -795,10 +897,7 @@ def test_register_kv_caches_uniform_type(backend):
             ),
         ],
         kv_cache_groups=[
-            KVCacheGroupSpec(
-                layer_names=[layer_a, layer_b],
-                kv_cache_spec=uniform_spec,
-            )
+            make_kv_cache_group_from_specs({layer_a: spec_a, layer_b: spec_b})
         ],
     )
 
