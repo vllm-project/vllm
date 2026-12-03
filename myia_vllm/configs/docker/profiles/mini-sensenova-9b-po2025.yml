@@ -22,16 +22,26 @@
 # bascule. Ce sont des alias historiques, à retirer quand les presets auront
 # été repointés (`sensenova-9b`).
 #
-# THINKING DÉSACTIVÉ PAR DÉFAUT — pour la MÊME raison que sur FrogNano, mais le
-# piège est plus dur ici : SenseNova raisonne 52 000 à 99 000 caractères par
-# passe de banc (13 000 à 25 000 tokens). À `max_tokens` 2048 — le budget par
-# défaut des presets `mini-*` — le raisonnement consomme TOUT et `content`
-# revient VIDE : la délégation échoue en silence. Le tier mini sert du travail
-# mécanique (condensation, cartographie, extraction) où le raisonnement est un
-# coût pur. Un consommateur qui veut le mode mesuré l'active PAR REQUÊTE :
-#   "chat_template_kwargs": {"enable_thinking": true}   # champ de PREMIER NIVEAU
-# …avec un plafond d'au moins 8 000 tokens. Mesure du mode thinking-off à
-# publier (bras séparé, jamais poolé avec le bras thinking).
+# THINKING ACTIVÉ PAR DÉFAUT (03/12, 2e mesure — corrige le réglage de 06:20Z) :
+# c'est le défaut du template vendeur (`chat_template.jinja:149` ne code que la
+# branche `false`) ET le seul mode où SenseNova bat FrogNano. Mesuré sur CE
+# moteur, 91 items à oracle exécutable, règle v2 figée avant lecture :
+#   thinking OFF, max_tokens 2048 (le défaut de 06:20Z) : 72 / 74
+#     -> moyenne 73,0, -3,0 items contre FrogNano (76,0), français 0,50 contre
+#        0,76 : AUCUN AVANTAGE. Le mode servi ne rapportait rien à la flotte.
+#   thinking ON,  max_tokens 2048 (budget des presets mini-*) : 84 / 83 / 85 / 82
+#     -> moyenne 83,5, +7,5 items, signe poolé +49/-23, p = 0,0029 : ÉTABLI
+#        (4 passes, effectif engagé avant lancer), devant sur les 5 sections.
+#   thinking ON,  max_tokens 16384 (bras d'adoption) : 85 / 87 / 85 / 80,
+#        p = 0,00064 — le budget 2048 ne coûte presque rien en qualité.
+# Coût du raisonnement (mesuré, 364 items) : médiane 178 tokens par item,
+# latence médiane 5,4 s contre 2,4 s sans thinking ; 1,6 % des items (6/364)
+# partent en raisonnement long et sont coupés à 2048 (`finish_reason=length`,
+# `content` vide, le raisonnement est dans `reasoning`). Un plafond client de
+# 4096 supprime l'essentiel de ces coupes (demandé à roo-extensions pour les
+# presets `mini-*`). Un consommateur qui veut la réponse sans délibération
+# l'obtient PAR REQUÊTE :
+#   "chat_template_kwargs": {"enable_thinking": false}  # champ de PREMIER NIVEAU
 #
 # ÉCHANTILLONNAGE PAR DÉFAUT : les valeurs du bras mesuré `sense` (vendor
 # generation_config). Un client peut les remplacer à chaque requête.
@@ -42,10 +52,10 @@
 # et se rebuild à l'identique : l'image n'est PAS un artefact local
 # irréproducible (leçon Genesis).
 #
-# MESURÉ À L'ESSAI (conteneur d'évaluation, 30/11 → 03/12) : 43,6 tok/s
-# mono-flux, 273,9 tok/s agrégés à N=8, TTFT médian 1,07 s, VRAM max
-# 14 457 MiB, GPU max 78 °C, KV 150 440 tokens à gpu-util 0,85, 0 erreur,
-# 0 troncature, 0 fuite de balise de raisonnement.
+# MESURÉ EN PRODUCTION (ce moteur, :5003, 03/12 — bras thinking ON à 2048) :
+# 43,9 tok/s mono-flux, 282 tok/s agrégés à N=8, TTFT médian 0,87 s, VRAM max
+# 14 819 MiB, GPU max 78 °C, 0 erreur, 0 fuite de balise de raisonnement.
+# KV 150 175 tokens à gpu-util 0,85.
 # ----------------------------------------------------------------------------
 services:
   mini_sensenova_9b:
@@ -89,7 +99,7 @@ services:
       --enable-auto-tool-choice
       --tool-call-parser qwen3_coder
       --override-generation-config '{"temperature":1.0,"top_p":0.95,"top_k":20,"min_p":0.0}'
-      --default-chat-template-kwargs '{"enable_thinking": false}'
+      --default-chat-template-kwargs '{"enable_thinking": true}'
 
     deploy:
       resources:
