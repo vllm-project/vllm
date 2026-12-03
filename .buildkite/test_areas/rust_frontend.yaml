@@ -7,7 +7,7 @@ steps:
   automatic_shard: true
   timeout_in_minutes: 50
   device: h200_18gb
-  working_dir: "/vllm-workspace/tests"
+  working_dir: "/vllm-workspace/"
   source_file_dependencies:
   - rust/
   - vllm/benchmarks/
@@ -42,34 +42,34 @@ steps:
   commands:
   - export VLLM_USE_RUST_FRONTEND=1
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
-  - pytest -v -s entrypoints/anthropic/test_messages.py
-  - pytest -v -s benchmarks/test_serve_cli.py
+  - pytest -v -s tests/entrypoints/anthropic/test_messages.py
+  - pytest -v -s tests/benchmarks/test_serve_cli.py
   # The Rust frontend re-renders messages instead of reusing kv_transfer_params["prompt_token_ids"].
-  - pytest -v -s entrypoints/openai/chat_completion/test_chat_completion.py -k "not test_kv_transfer_prompt_token_ids_round_trip and not test_kv_transfer_prompt_token_ids_streaming"
-  - pytest -v -s entrypoints/openai/chat_completion/test_include_reasoning.py
-  - pytest -v -s entrypoints/openai/chat_completion/test_chat_logit_bias_validation.py
-  - pytest -v -s entrypoints/openai/chat_completion/test_chat_echo.py
-  - pytest -v -s entrypoints/openai/chat_completion/test_logprob_token_ids.py
+  - pytest -v -s tests/entrypoints/openai/chat_completion/test_chat_completion.py -k "not test_kv_transfer_prompt_token_ids_round_trip and not test_kv_transfer_prompt_token_ids_streaming"
+  - pytest -v -s tests/entrypoints/openai/chat_completion/test_include_reasoning.py
+  - pytest -v -s tests/entrypoints/openai/chat_completion/test_chat_logit_bias_validation.py
+  - pytest -v -s tests/entrypoints/openai/chat_completion/test_chat_echo.py
+  - pytest -v -s tests/entrypoints/openai/chat_completion/test_logprob_token_ids.py
   # The Qwen3.5-35B FP8 MTP case needs two GPUs.
-  - pytest -v -s entrypoints/openai/chat_completion/test_thinking_token_budget.py -k "not qwen35"
-  - pytest -v -s entrypoints/openai/chat_completion/test_root_path.py
-  - pytest -v -s entrypoints/openai/chat_completion/test_enable_force_include_usage.py
+  - pytest -v -s tests/entrypoints/openai/chat_completion/test_thinking_token_budget.py -k "not qwen35"
+  - pytest -v -s tests/entrypoints/openai/chat_completion/test_root_path.py
+  - pytest -v -s tests/entrypoints/openai/chat_completion/test_enable_force_include_usage.py
   # test_batch_completions also sends beam search, which the Rust frontend rejects.
-  - pytest -v -s entrypoints/openai/completion/test_completion.py -k "not test_batch_completions"
-  - pytest -v -s entrypoints/openai/completion/test_tensorizer_entrypoint.py --timeout=900 --timeout-method=thread
-  - pytest -v -s entrypoints/openai/completion/test_token_in_token_out.py
-  - pytest -v -s entrypoints/openai/test_chunked_prompt.py
+  - pytest -v -s tests/entrypoints/openai/completion/test_completion.py -k "not test_batch_completions"
+  - pytest -v -s tests/entrypoints/openai/completion/test_tensorizer_entrypoint.py --timeout=900 --timeout-method=thread
+  - pytest -v -s tests/entrypoints/openai/completion/test_token_in_token_out.py
+  - pytest -v -s tests/entrypoints/openai/test_chunked_prompt.py
 
   # - pytest -v -s entrypoints/openai/completion/test_prompt_validation.py -k "not prompt_embeds"
   # test_shutdown_on_engine_failure launches the Python API server directly, not the Rust frontend.
-  - pytest -v -s entrypoints/launchers/test_shutdown.py -k "not engine_failure"
-  - pytest -v -s entrypoints/openai/test_return_token_ids.py
-  - pytest -v -s entrypoints/openai/test_return_tokens_as_ids.py
-  - pytest -v -s entrypoints/serve/instrumentator/test_uds.py
-  - pytest -v -s v1/sample/test_logprobs_e2e.py -k "test_prompt_logprobs_e2e_server"
-  - pytest -v -s entrypoints/generate/generative_scoring/test_generative_scoring_e2e.py
-  - pytest -v -s entrypoints/openai/decisions/test_decisions_e2e.py
-  - pytest -v -s entrypoints/generate/structured_decisions/test_structured_decisions_e2e.py
+  - pytest -v -s tests/entrypoints/launchers/test_shutdown.py -k "not engine_failure"
+  - pytest -v -s tests/entrypoints/openai/test_return_token_ids.py
+  - pytest -v -s tests/entrypoints/openai/test_return_tokens_as_ids.py
+  - pytest -v -s tests/entrypoints/serve/instrumentator/test_uds.py
+  - pytest -v -s tests/v1/sample/test_logprobs_e2e.py -k "test_prompt_logprobs_e2e_server"
+  - pytest -v -s tests/entrypoints/generate/generative_scoring/test_generative_scoring_e2e.py
+  - pytest -v -s tests/entrypoints/openai/decisions/test_decisions_e2e.py
+  - pytest -v -s tests/entrypoints/generate/structured_decisions/test_structured_decisions_e2e.py
   mirror:
     amd:
       label: ":amd: (MI355 DPX) Rust Frontend OpenAI Coverage"
@@ -115,7 +115,7 @@ steps:
   automatic_shard: true
   timeout_in_minutes: 45
   device: h200_18gb
-  working_dir: "/vllm-workspace/tests"
+  working_dir: "/vllm-workspace/"
   source_file_dependencies:
   - rust/
   - vllm/entrypoints/openai/
@@ -140,28 +140,28 @@ steps:
   commands:
   - export VLLM_USE_RUST_FRONTEND=1
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
-  - PYTHONPATH=/vllm-workspace pytest -v -s entrypoints/serve/dev/rpc/test_collective_rpc.py
-  - pytest -v -s entrypoints/serve/instrumentator/test_basic.py
-  - pytest -v -s entrypoints/scale_out/token_in_token_out/test_serving_tokens.py
+  - PYTHONPATH=/vllm-workspace pytest -v -s tests/entrypoints/serve/dev/rpc/test_collective_rpc.py
+  - pytest -v -s tests/entrypoints/serve/instrumentator/test_basic.py
+  - pytest -v -s tests/entrypoints/scale_out/token_in_token_out/test_serving_tokens.py
   # run_batch drives the Python batch runner, not a server. The multimodal model (SmolVLM,
   # Idefics3) has no Rust processor, so the Rust frontend refuses to start it.
-  - pytest -v -s entrypoints/serve/instrumentator/test_metrics.py -k "not run_batch and not multimodal"
+  - pytest -v -s tests/entrypoints/serve/instrumentator/test_metrics.py -k "not run_batch and not multimodal"
   # The Rust frontend does not implement /tokenizer_info.
-  - pytest -v -s entrypoints/serve/tokenize/test_tokenization.py -k "not tokenizer_info"
-  - pytest -v -s entrypoints/serve/tokenize/test_tokenize_matches_chat.py
+  - pytest -v -s tests/entrypoints/serve/tokenize/test_tokenization.py -k "not tokenizer_info"
+  - pytest -v -s tests/entrypoints/serve/tokenize/test_tokenize_matches_chat.py
   # The Rust frontend loads runtime LoRA paths only under VLLM_RUNTIME_LORA_ALLOWED_PATH_PREFIXES and
   # rejects beam search.
-  - VLLM_RUNTIME_LORA_ALLOWED_PATH_PREFIXES=/ pytest -v -s entrypoints/serve/lora/test_lora_adapters.py -k "not test_beam_search_with_lora_adapters"
+  - VLLM_RUNTIME_LORA_ALLOWED_PATH_PREFIXES=/ pytest -v -s tests/entrypoints/serve/lora/test_lora_adapters.py -k "not test_beam_search_with_lora_adapters"
   # test_v2_endpoint_accepts_valid_api_token calls /v2/embed; the Rust frontend serves no pooling routes.
-  - pytest -v -s entrypoints/serve/middleware/test_optional_middleware.py -k "not test_v2_endpoint_accepts_valid_api_token"
+  - pytest -v -s tests/entrypoints/serve/middleware/test_optional_middleware.py -k "not test_v2_endpoint_accepts_valid_api_token"
   # The Rust frontend ignores --api-server-count and runs one server, so this only checks the flag is accepted.
-  - pytest -v -s entrypoints/launchers/api_server/test_multi_api_servers.py
-  - pytest -v -s entrypoints/rl/return_routed_experts/test_openai_api.py
-  - pytest -v -s entrypoints/rl/return_routed_experts/test_scale_out_api.py
+  - pytest -v -s tests/entrypoints/launchers/api_server/test_multi_api_servers.py
+  - pytest -v -s tests/entrypoints/rl/return_routed_experts/test_openai_api.py
+  - pytest -v -s tests/entrypoints/rl/return_routed_experts/test_scale_out_api.py
   # The other tests in this file drive the Python sleep routes in-process.
-  - pytest -v -s entrypoints/rl/state_transitions/test_sleep.py::test_sleep_mode
-  - pytest -v -s entrypoints/rl/state_transitions/test_pause_resume.py
-  - pytest -v -s entrypoints/rl/state_transitions/test_weight_checker.py
+  - pytest -v -s tests/entrypoints/rl/state_transitions/test_sleep.py::test_sleep_mode
+  - pytest -v -s tests/entrypoints/rl/state_transitions/test_pause_resume.py
+  - pytest -v -s tests/entrypoints/rl/state_transitions/test_weight_checker.py
   mirror:
     amd:
       automatic_shard: true
@@ -199,7 +199,7 @@ steps:
   automatic_shard: true
   timeout_in_minutes: 20
   device: h200_18gb
-  working_dir: "/vllm-workspace/tests"
+  working_dir: "/vllm-workspace/"
   source_file_dependencies:
   - rust/
   - vllm/entrypoints/openai/
@@ -209,8 +209,8 @@ steps:
   commands:
   - export VLLM_USE_RUST_FRONTEND=1
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
-  - pytest -s entrypoints/openai/correctness/test_lmeval.py::test_lm_eval_accuracy_v1_engine
-  - pytest -v -s v1/core/prefix_cache/test_hybrid_prefix_cache_hit_rate.py
+  - pytest -s tests/entrypoints/openai/correctness/test_lmeval.py::test_lm_eval_accuracy_v1_engine
+  - pytest -v -s tests/v1/core/prefix_cache/test_hybrid_prefix_cache_hit_rate.py
   mirror:
     amd:
       automatic_shard: true
@@ -233,7 +233,7 @@ steps:
   automatic_shard: true
   timeout_in_minutes: 30
   device: h200_35gb
-  working_dir: "/vllm-workspace/tests"
+  working_dir: "/vllm-workspace/"
   source_file_dependencies:
   - rust/
   - vllm/entrypoints/openai/
@@ -243,7 +243,7 @@ steps:
   - export VLLM_USE_RUST_FRONTEND=1
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   # test_invocations calls the SageMaker /invocations route, which the Rust frontend does not serve.
-  - pytest -v -s entrypoints/openai/chat_completion/test_chat.py -k "not test_invocations"
+  - pytest -v -s tests/entrypoints/openai/chat_completion/test_chat.py -k "not test_invocations"
   mirror:
     amd:
       automatic_shard: true
@@ -265,7 +265,7 @@ steps:
   automatic_shard: true
   device: h200_35gb
   timeout_in_minutes: 35
-  working_dir: "/vllm-workspace/tests"
+  working_dir: "/vllm-workspace/"
   source_file_dependencies:
   - rust/
   - vllm/entrypoints/openai/
@@ -281,12 +281,12 @@ steps:
   # The Rust frontend has no `mistral` tokenizer mode or renderer.
   - >-
     pytest -v -s
-    tool_use
-    --ignore=tool_use/mistral
+    tests/tool_use
+    --ignore=tests/tool_use/mistral
     --models=llama3.2
-  - pytest -v -s entrypoints/openai/chat_completion/test_completion_with_function_calling.py
-  - pytest -v -s entrypoints/tool_parsers/test_granite4_tool_parser.py
-  - pytest -v -s entrypoints/tool_parsers/test_hermes_tool_parser.py
+  - pytest -v -s tests/entrypoints/openai/chat_completion/test_completion_with_function_calling.py
+  - pytest -v -s tests/entrypoints/tool_parsers/test_granite4_tool_parser.py
+  - pytest -v -s tests/entrypoints/tool_parsers/test_hermes_tool_parser.py
   mirror:
     amd:
       automatic_shard: true
@@ -312,7 +312,7 @@ steps:
   automatic_shard: true
   device: h200_35gb
   timeout_in_minutes: 35
-  working_dir: "/vllm-workspace/tests"
+  working_dir: "/vllm-workspace/"
   source_file_dependencies:
   - rust/
   - vllm/entrypoints/openai/
@@ -326,11 +326,11 @@ steps:
   # enable_response_messages with a 400; the tool-server and gpt-oss Harmony tests
   # (test_parsable_context.py, test_harmony.py, test_mcp_tools.py) need flags and models
   # it does not support.
-  - pytest -v -s entrypoints/openai/responses/test_basic.py -k "not test_logprobs"
-  - pytest -v -s entrypoints/openai/responses/test_function_call.py
-  - pytest -v -s entrypoints/openai/responses/test_namespace_tool_separator.py
-  - pytest -v -s entrypoints/openai/responses/test_structured_output.py
-  - pytest -v -s entrypoints/openai/responses/test_simple.py -k "not enable_response_messages and not streaming_logprobs"
+  - pytest -v -s tests/entrypoints/openai/responses/test_basic.py -k "not test_logprobs"
+  - pytest -v -s tests/entrypoints/openai/responses/test_function_call.py
+  - pytest -v -s tests/entrypoints/openai/responses/test_namespace_tool_separator.py
+  - pytest -v -s tests/entrypoints/openai/responses/test_structured_output.py
+  - pytest -v -s tests/entrypoints/openai/responses/test_simple.py -k "not enable_response_messages and not streaming_logprobs"
   mirror:
     amd:
       automatic_shard: true
@@ -355,7 +355,7 @@ steps:
   timeout_in_minutes: 25
   device: l4
   num_devices: 4
-  working_dir: "/vllm-workspace/tests"
+  working_dir: "/vllm-workspace/"
   source_file_dependencies:
   - rust/
   - vllm/distributed/
@@ -373,12 +373,12 @@ steps:
   - export VLLM_USE_RUST_FRONTEND=1
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - export NCCL_CUMEM_HOST_ENABLE=0
-  - TP_SIZE=1 DP_SIZE=4 pytest -v -s v1/distributed/test_dense_dp_world_size.py
+  - TP_SIZE=1 DP_SIZE=4 pytest -v -s tests/v1/distributed/test_dense_dp_world_size.py
   # The Rust frontend ignores --api-server-count, so the api-server-count=4 cases run against one
   # multithreaded server, and their /server_info check of the API process count and rank does not apply.
-  - TP_SIZE=1 DP_SIZE=4 pytest -v -s v1/distributed/test_internal_lb_dp.py -k "not (server_info and 4)"
-  - TP_SIZE=1 DP_SIZE=2 pytest -v -s v1/distributed/test_external_lb_dp.py -k "not (server_info and 4)"
-  - TP_SIZE=1 DP_SIZE=4 pytest -v -s v1/distributed/test_hybrid_lb_dp.py -k "not (server_info and 4)"
+  - TP_SIZE=1 DP_SIZE=4 pytest -v -s tests/v1/distributed/test_internal_lb_dp.py -k "not (server_info and 4)"
+  - TP_SIZE=1 DP_SIZE=2 pytest -v -s tests/v1/distributed/test_external_lb_dp.py -k "not (server_info and 4)"
+  - TP_SIZE=1 DP_SIZE=4 pytest -v -s tests/v1/distributed/test_hybrid_lb_dp.py -k "not (server_info and 4)"
   mirror:
     amd:
       # Run on PRs even when the L4 step is optional (nightly only).

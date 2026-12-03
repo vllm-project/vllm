@@ -156,6 +156,10 @@ pub struct EngineCoreOutput {
     /// engine has a `watermark_config`.
     #[serde(default)]
     pub watermarking: Option<bool>,
+    /// Object listing `(key, start, end)` of the request's auxiliary outputs,
+    /// set on its final output when `AuxOutputConfig.object_key_prefix` is set.
+    #[serde(default)]
+    pub aux_objects: Option<Vec<(String, u64, u64)>>,
 }
 
 /// A request-level error that does not mark the engine as unhealthy.
@@ -665,6 +669,7 @@ mod tests {
                             prompt_token_id_logprobs: None,
                             error: None,
                             watermarking: None,
+                            aux_objects: None,
                         },
                     ],
                     scheduler_stats: None,

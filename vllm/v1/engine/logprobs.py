@@ -6,7 +6,6 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from vllm.logger import init_logger
 from vllm.logprobs import (
     FlatLogprobs,
     PromptLogprobs,
@@ -21,8 +20,6 @@ from vllm.tokenizers.detokenizer_utils import (
 )
 from vllm.v1.engine import EngineCoreOutput, EngineCoreRequest
 from vllm.v1.outputs import LogprobsLists, LogprobsTensors
-
-logger = init_logger(__name__)
 
 NONES = itertools.repeat(None)
 
