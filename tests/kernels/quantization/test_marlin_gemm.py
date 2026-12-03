@@ -408,6 +408,56 @@ def test_marlin_gemm(
         *[(m, 4096, 18560, "minimal_workspace") for m in (8, 49, 96, 128, 1025)],
         *[(m, 4096, 18560, "below_profile_workspace") for m in (49, 96, 513)],
         *[
+            (m, 4096, 10368, "contiguous")
+            for m in (
+                1,
+                7,
+                8,
+                9,
+                15,
+                16,
+                17,
+                24,
+                31,
+                32,
+                33,
+                47,
+                48,
+                49,
+                51,
+                52,
+                53,
+                56,
+                63,
+                64,
+                65,
+                96,
+                97,
+                128,
+                129,
+                160,
+                161,
+                193,
+                224,
+                225,
+                1024,
+                1025,
+                1057,
+                4095,
+                4096,
+                4097,
+                8192,
+                8193,
+            )
+        ],
+        *[(m, 4096, 10368, "strided") for m in (8, 65, 4097)],
+        *[(m, 4096, 10368, "minimal_workspace") for m in (8, 97, 1025)],
+        *[(m, 4096, 10368, "below_profile_workspace") for m in (65, 129, 4097)],
+        *[
+            (97, 4096, 10368, layout)
+            for layout in ("bias", "atomic", "bf16_reduce", "undersized_workspace")
+        ],
+        *[
             (m, 8192, 4096, "contiguous")
             for m in (
                 1,

@@ -308,7 +308,51 @@ void marlin_mm(const void* A, const void* B, void* C, void* C_tmp, void* b_bias,
 
   const bool bolt_input = prob_n == 18560 && prob_k == 4096;
   const bool bolt_output = prob_n == 4096 && prob_k == 8192;
+  // Input projection with a separately projected gate.
+  const bool remaining_input =
+      major_capability == 12 && minor_capability == 1 &&
+      prob_n == 10368 && prob_k == 4096;
   #ifdef VLLM_MARLIN_GROUPED_NVFP4
+  const int remaining_n_tiles = prob_n / 128;
+  // Require 80% row fill when N tiles exceed a two-CTA-per-SM wave.
+  if (use_sm12x_nvfp4_profile && remaining_input && prob_m > 0 && prob_m <= 64 &&
+      workspace_size >= 2 * sms && max_shared_mem >= 43520 &&
+      (prob_m <= 32 || remaining_n_tiles <= 2 * sms || 5 * prob_m >= 4 * 64)) {
+    MarlinFuncPtr kernel = nullptr;
+    int tile_m;
+    int shared_mem;
+    if (prob_m <= 16 || (prob_m > 32 && prob_m <= 48)) {
+      int m_blocks = prob_m <= 16 ? 1 : 3;
+      bool small = prob_m <= 8;
+      tile_m = small ? 8 : 16 * m_blocks;
+      shared_mem = small ? 22528 : 18432 + 8192 * m_blocks;
+      kernel = get_marlin_kernel(
+          a_type, b_type, c_type, s_type, m_blocks, 8, 4, small, has_zp,
+          group_blocks, 128, is_zp_float, stages);
+    } else if (prob_m <= 32 || remaining_n_tiles > 2 * sms) {
+      tile_m = 32;
+      shared_mem = 34816;
+      kernel = get_grouped_nvfp4_marlin_kernel(GroupedNvfp4Kernel::M32Partial);
+    } else {
+      tile_m = 64;
+      shared_mem = 43520;
+      kernel = get_grouped_nvfp4_marlin_kernel(GroupedNvfp4Kernel::M64WholeG16);
+    }
+    if (kernel != nullptr && kernel != MarlinDefault) {
+      int blocks = prob_m <= 16
+                       ? remaining_n_tiles
+                       : min(2 * sms, div_ceil(prob_m, tile_m) * remaining_n_tiles);
+      cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                           max_shared_mem);
+      // clang-format off
+      kernel<<<blocks, 128, shared_mem, stream>>>(
+          A_ptr, B_ptr, C_ptr, C_tmp_ptr, bias_ptr, b_s_ptr, g_s_ptr, zp_ptr,
+          prob_m, prob_n, prob_k, lda, locks, has_bias, use_atomic_add,
+          use_fp32_reduce, shared_mem);
+      // clang-format on
+      return;
+    }
+  }
   if (use_sm12x_nvfp4_profile && bolt_output &&
       prob_m >= (minor_capability == 1 ? 97 : 113) && prob_m <= 127 &&
       workspace_size >= sms && max_shared_mem >= 101376) {
@@ -327,15 +371,17 @@ void marlin_mm(const void* A, const void* B, void* C, void* C_tmp, void* b_bias,
     return;
   }
   #endif
-  const bool small_input_profile = use_sm12x_nvfp4_profile && bolt_input &&
-                                   prob_m <= 8192 && max_shared_mem >= 22528;
+  const bool small_input_profile =
+      use_sm12x_nvfp4_profile && (bolt_input || remaining_input) &&
+      prob_m <= 8192 && max_shared_mem >= 22528;
   bool use_input_profile = false;
   bool use_output_profile = false;
   bool use_grouped_output = false;
   #ifdef VLLM_MARLIN_GROUPED_NVFP4
   const bool grouped_capacity =
       use_sm12x_nvfp4_profile && workspace_size >= 2 * sms && prob_m <= 8192;
-  use_input_profile = grouped_capacity && bolt_input;
+  use_input_profile = grouped_capacity &&
+                      (bolt_input || (remaining_input && prob_m > 64));
   use_output_profile =
       grouped_capacity && bolt_output &&
       (minor_capability == 1 || (prob_m >= 81 && prob_m <= 96));
@@ -361,10 +407,12 @@ void marlin_mm(const void* A, const void* B, void* C, void* C_tmp, void* b_bias,
         div_ceil(2 * (prob_n / 128), 2 * sms) <= m_tile_group;
     if (use_input_profile && (minor_capability == 1 || rest_m >= 256) &&
         (rest_m > 64 || split_single_input_tile)) {
-      if (rest_m >= m_tile_group * 64) {
+      if (!remaining_input && rest_m >= m_tile_group * 64) {
         profile_rows = rest_m / (m_tile_group * 64) * (m_tile_group * 64);
       } else {
-        profile_rows = rest_m;
+        profile_rows = remaining_input && rest_m > 1024
+                           ? min(rest_m / 64 * 64, 4096)
+                           : rest_m;
         int tiles32 = div_ceil(profile_rows, 32);
         int tiles64 = div_ceil(profile_rows, 64);
         // Use narrower tiles for short inputs or padding savings.
@@ -410,7 +458,7 @@ void marlin_mm(const void* A, const void* B, void* C, void* C_tmp, void* b_bias,
                                    : GroupedNvfp4Kernel::M32Whole;
         } else if (partial) {
           profile_kernel = GroupedNvfp4Kernel::M64Partial;
-        } else if (bolt_input && profile_rows >= 4096) {
+        } else if ((bolt_input || remaining_input) && profile_rows >= 4096) {
           profile_kernel = GroupedNvfp4Kernel::M64WholeG16;
         }
       } else {
@@ -511,12 +559,15 @@ void marlin_mm(const void* A, const void* B, void* C, void* C_tmp, void* b_bias,
       // The generic validator pads M and scale bytes beyond these NVFP4
       // kernels' actual launch allocations.
       max_shared_mem_new = grouped_m32_part ? 34816 : 43520;
-      if (grouped_m32_part && bolt_input) {
+      if ((grouped_m32_part && bolt_input) || remaining_input) {
         // Whole-K tiles per CTA avoid cross-CTA reductions at this shape.
         int mn_tiles =
             div_ceil(prob_m_split, 16 * thread_m_blocks) * (prob_n / thread_n);
         int tiles_per_cta = div_ceil(mn_tiles, blocks);
-        if (mn_tiles % tiles_per_cta == 0) blocks = mn_tiles / tiles_per_cta;
+        if (mn_tiles % tiles_per_cta == 0 &&
+            (grouped_m32_part || tiles_per_cta <= 2)) {
+          blocks = mn_tiles / tiles_per_cta;
+        }
       }
     } else
   #endif
