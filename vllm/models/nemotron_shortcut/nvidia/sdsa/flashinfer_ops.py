@@ -68,6 +68,15 @@ def has_nvfp4_kv_conversion() -> bool:
     )
 
 
+@functools.cache
+def has_nvfp4_row_write() -> bool:
+    """FlashInfer quantizes K/V rows into strided NVFP4 K/V pages by slot, as the
+    HiSparse row writer needs (one 288 B row per token, see nvfp4_rows.py)."""
+    return not _missing(
+        {"flashinfer.page": ("nvfp4_quantize_append_paged_kv_cache_with_slot_mapping",)}
+    )
+
+
 def check_requirements() -> None:
     """Raise one error listing every SDSA kernel that is not installed."""
     if missing := missing_requirements():
