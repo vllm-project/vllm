@@ -181,6 +181,25 @@ const DEFINITIONS: &[Definition] = &[
         kind: Kind::Gauge,
     },
     Definition {
+        name: "vllm:kv_offload_cpu_cache_retained_perc",
+        help: "Fraction of the CPU KV-cache pool whose chunks carry a live retention lease (0.0 = \
+               nothing retained, 1.0 = the whole pool is). Subtract it from \
+               vllm:kv_offload_cpu_cache_resident_perc to get the share a hinted store can still \
+               claim. Unlike CPU_CACHE_USAGE_PERC, it counts resident chunks rather than chunks \
+               pinned by active transfers",
+        labels: &[],
+        kind: Kind::Gauge,
+    },
+    Definition {
+        name: "vllm:kv_offload_cpu_cache_resident_perc",
+        help: "Fraction of the CPU KV-cache pool that holds KV at all: allocated chunks minus the \
+               free ones, whether they are leased or idle (0.0 = empty, 1.0 = the pool is full). \
+               A full pool with a falling vllm:kv_offload_cpu_cache_retained_perc means leased KV \
+               is being evicted to make room",
+        labels: &[],
+        kind: Kind::Gauge,
+    },
+    Definition {
         name: "vllm:kv_offload_cpu_allocation_size",
         help: "Histogram of the number of CPU chunks requested by each KV offload prepare_store \
                call",
@@ -619,6 +638,10 @@ mod tests {
                     BTreeMap::from([(vec![], OffloadingSample::Observations(vec![2e6, 3e6]))]),
                 ),
                 (
+                    "vllm:kv_offload_cpu_cache_resident_perc".to_string(),
+                    value(usage),
+                ),
+                (
                     "vllm:kv_offload_cpu_cache_usage_perc".to_string(),
                     value(usage),
                 ),
@@ -670,6 +693,7 @@ mod tests {
 
         expect![[r#"
             vllm:kv_offload_config_info{model_name="model",engine="0",cpu_kv_cache_size_tokens="None",cpu_num_chunks="64"} 1.0
+            vllm:kv_offload_cpu_cache_resident_perc{model_name="model",engine="0"} 0.75
             vllm:kv_offload_cpu_cache_usage_perc{model_name="model",engine="0"} 0.75
             vllm:kv_offload_cpu_chunk_evictions_total{model_name="model",engine="0",ever_used="true"} 4.0
             vllm:kv_offload_cpu_chunk_lifetime_seconds_count{model_name="model",engine="0"} 2
