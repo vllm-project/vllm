@@ -1947,8 +1947,9 @@ class ModelConfig:
         arch_config = arch_config or self.model_arch_config
         num_heads = arch_config.total_num_attention_heads
         # MLA layers hold a wider TP group's heads in their query projection only.
-        group = None if self.use_mla else "attention"
-        return num_heads // parallel_config.for_group(group).tensor_parallel_size
+        if not self.use_mla:
+            parallel_config = parallel_config.for_group("attention")
+        return num_heads // parallel_config.tensor_parallel_size
 
     def get_num_experts(self) -> int:
         return self.model_arch_config.num_experts
