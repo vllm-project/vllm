@@ -592,6 +592,31 @@ class PixtralEncoderCudaGraphMixin(SupportsEncoderCudaGraph):
         return torch.cat(tuple(embeddings))
 
 
+def _undo_hf_vision_rope(
+    name: str,
+    weight_name: str,
+    weight: torch.Tensor,
+    num_heads: int,
+) -> torch.Tensor:
+    # HF q_proj/k_proj rows are permute_for_rope (rotate-half). The vision
+    # tower applies interleaved RoPE, matching Mistral wq/wk.
+    if weight_name not in (".q_proj", ".k_proj"):
+        return weight
+    if not name.endswith(f"{weight_name}.weight") or weight.ndim != 2:
+        return weight
+    rows, cols = weight.shape
+    if num_heads <= 0 or rows % num_heads != 0:
+        return weight
+    head_dim = rows // num_heads
+    if head_dim < 2 or head_dim % 2 != 0:
+        return weight
+    return (
+        weight.view(num_heads, 2, head_dim // 2, cols)
+        .transpose(1, 2)
+        .reshape(rows, cols)
+    )
+
+
 @MULTIMODAL_REGISTRY.register_processor(
     PixtralMultiModalProcessor,
     info=PixtralProcessingInfo,
@@ -815,7 +840,9 @@ class PixtralForConditionalGeneration(
         self._require_language_model_eagle3()
         self.language_model.set_aux_hidden_state_layers(layers)
 
-    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
+    def load_weights(
+        self, weights: Iterable[tuple[str, torch.Tensor]]
+    ) -> set[str] | None:
         _vision_encoder_stacked_params = [
             # (param_name, shard_name, shard_id)
             # HF format
@@ -843,9 +870,7 @@ class PixtralForConditionalGeneration(
             return weight[0].startswith(("vision_encoder", "vision_tower"))
 
         def is_vision_lang_adapter_weights(weight: tuple[str, torch.Tensor]):
-            return weight[0].startswith(
-                ("vision_language_adapter", "multi_modal_projector")
-            )
+            return weight[0].startswith("vision_language_adapter")
 
         def is_patch_merger(weight: tuple[str, torch.Tensor]):
             return weight[0].startswith("patch_merger")
@@ -873,6 +898,80 @@ class PixtralForConditionalGeneration(
             if self.vision_language_adapter is not None
             else {}
         )
+        loaded_params: set[str] = set()
+
+        def load_mapped(
+            params: dict[str, torch.nn.Parameter],
+            trimmed_name: str,
+            weight: torch.Tensor,
+            *,
+            module_prefix: str,
+            checkpoint_name: str,
+            shard_id: str | int | None = None,
+            norm: bool = False,
+        ) -> None:
+            param_name = f"{module_prefix}.{trimmed_name}"
+            param = params.get(trimmed_name)
+            if param is None:
+                raise ValueError(
+                    "Unrecognized Pixtral checkpoint weight "
+                    f"{checkpoint_name!r} (mapped to {param_name!r})."
+                )
+            if norm:
+                with torch.no_grad():
+                    default_weight_loader(param, weight)
+            elif shard_id is None:
+                weight_loader = getattr(param, "weight_loader", default_weight_loader)
+                weight_loader(param, weight)
+            else:
+                param.weight_loader(param, weight, shard_id)
+            loaded_params.add(param_name)
+
+        def load_hf_projector(name: str, weight: torch.Tensor) -> None:
+            rest = name.removeprefix("multi_modal_projector.")
+            if rest.startswith("norm."):
+                if _is_layer_none_or_staged(self.pre_mm_projector_norm):
+                    return
+                load_mapped(
+                    pre_mm_projector_norm_dict,
+                    rest.removeprefix("norm."),
+                    weight,
+                    module_prefix="pre_mm_projector_norm",
+                    checkpoint_name=name,
+                    norm=True,
+                )
+            elif rest.startswith("patch_merger."):
+                if _is_layer_none_or_staged(self.patch_merger):
+                    return
+                load_mapped(
+                    patch_merger_dict,
+                    rest.removeprefix("patch_merger."),
+                    weight,
+                    module_prefix="patch_merger",
+                    checkpoint_name=name,
+                )
+            elif rest.startswith("linear_1."):
+                if _is_layer_none_or_staged(self.vision_language_adapter):
+                    return
+                load_mapped(
+                    vision_lang_adapter_dict,
+                    "w_in." + rest.removeprefix("linear_1."),
+                    weight,
+                    module_prefix="vision_language_adapter",
+                    checkpoint_name=name,
+                )
+            elif rest.startswith("linear_2."):
+                if _is_layer_none_or_staged(self.vision_language_adapter):
+                    return
+                load_mapped(
+                    vision_lang_adapter_dict,
+                    "w_out." + rest.removeprefix("linear_2."),
+                    weight,
+                    module_prefix="vision_language_adapter",
+                    checkpoint_name=name,
+                )
+            else:
+                raise ValueError(f"Unrecognized Pixtral checkpoint weight {name!r}.")
 
         def llm_weights_generator():
             for name, w in weights:
@@ -886,54 +985,76 @@ class PixtralForConditionalGeneration(
                         shard_id,
                     ) in _vision_encoder_stacked_params:
                         if weight_name in trimmed_name:
+                            w = _undo_hf_vision_rope(
+                                name,
+                                weight_name,
+                                w,
+                                self.vision_args.num_attention_heads,
+                            )
                             trimmed_name = trimmed_name.replace(weight_name, param_name)
-                            param = vision_encoder_dict[trimmed_name]
-                            weight_loader = param.weight_loader
-                            weight_loader(param, w, shard_id)
+                            load_mapped(
+                                vision_encoder_dict,
+                                trimmed_name,
+                                w,
+                                module_prefix="vision_encoder",
+                                checkpoint_name=name,
+                                shard_id=shard_id,
+                            )
                             break
                     else:
                         for old, new in _vision_encoder_name_remap.items():
                             if old in trimmed_name:
                                 trimmed_name = trimmed_name.replace(old, new)
                                 break
-
-                        param = vision_encoder_dict.get(trimmed_name)
-                        if param is not None:
-                            weight_loader = getattr(
-                                param, "weight_loader", default_weight_loader
-                            )
-                            weight_loader(param, w)
+                        load_mapped(
+                            vision_encoder_dict,
+                            trimmed_name,
+                            w,
+                            module_prefix="vision_encoder",
+                            checkpoint_name=name,
+                        )
+                elif name.startswith("multi_modal_projector."):
+                    load_hf_projector(name, w)
                 elif is_patch_merger((name, w)):
                     if _is_layer_none_or_staged(self.patch_merger):
                         continue
-                    trimmed_name = ".".join(name.split(".")[1:])
-                    param = patch_merger_dict[trimmed_name]
-                    weight_loader = getattr(
-                        param, "weight_loader", default_weight_loader
+                    load_mapped(
+                        patch_merger_dict,
+                        ".".join(name.split(".")[1:]),
+                        w,
+                        module_prefix="patch_merger",
+                        checkpoint_name=name,
                     )
-                    weight_loader(param, w)
                 elif is_pre_mm_projector_norm((name, w)):
                     if _is_layer_none_or_staged(self.pre_mm_projector_norm):
                         continue
-                    trimmed_name = ".".join(name.split(".")[1:])
-                    param = pre_mm_projector_norm_dict[trimmed_name]
-                    with torch.no_grad():
-                        default_weight_loader(param, w)
+                    load_mapped(
+                        pre_mm_projector_norm_dict,
+                        ".".join(name.split(".")[1:]),
+                        w,
+                        module_prefix="pre_mm_projector_norm",
+                        checkpoint_name=name,
+                        norm=True,
+                    )
                 elif is_vision_lang_adapter_weights((name, w)):
                     if _is_layer_none_or_staged(self.vision_language_adapter):
                         continue
-                    trimmed_name = ".".join(name.split(".")[1:])
-                    param = vision_lang_adapter_dict.get(trimmed_name)
-                    if param is not None:
-                        weight_loader = getattr(
-                            param, "weight_loader", default_weight_loader
-                        )
-                        weight_loader(param, w)
+                    load_mapped(
+                        vision_lang_adapter_dict,
+                        ".".join(name.split(".")[1:]),
+                        w,
+                        module_prefix="vision_language_adapter",
+                        checkpoint_name=name,
+                    )
                 else:
                     name = name.removeprefix("language_model.")
                     yield (name, w)
 
-        self.language_model.load_weights(llm_weights_generator())
+        llm_loaded = self.language_model.load_weights(llm_weights_generator())
+        if llm_loaded is None:
+            return None
+        loaded_params.update(f"language_model.{name}" for name in llm_loaded)
+        return loaded_params
 
     def get_mm_mapping(self) -> MultiModelKeys:
         return MultiModelKeys.from_string_field(
