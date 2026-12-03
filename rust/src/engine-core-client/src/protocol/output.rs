@@ -160,6 +160,8 @@ pub struct EngineCoreOutput {
     /// output when `AuxOutputConfig.object_key_prefix` is set.
     #[serde(default)]
     pub aux_objects: Option<Vec<AuxObject>>,
+    #[serde(default)]
+    pub remaining_prefill_tokens: Option<u64>,
 }
 
 /// One entry of an auxiliary-output object listing: token positions
@@ -682,6 +684,7 @@ mod tests {
                             error: None,
                             watermarking: None,
                             aux_objects: None,
+                            remaining_prefill_tokens: None,
                         },
                     ],
                     scheduler_stats: None,
