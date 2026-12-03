@@ -176,11 +176,8 @@ def test_auto_round_model(vllm_runner, model, monkeypatch):
             INCMxfp4MoEMethod,
         )
 
-        expected_dtype = None
         if check_xpu_mxfp4_moe:
             expected_backends = {Mxfp4MoeBackend.XPU}
-            if not (torch.ops._xpu_C.is_xe2_arch() or torch.ops._xpu_C.is_xe3_arch()):
-                expected_dtype = "mxfp4"
         else:
             expected_backends = {
                 Mxfp4MoeBackend.MARLIN,
@@ -201,6 +198,11 @@ def test_auto_round_model(vllm_runner, model, monkeypatch):
 
     with vllm_runner(model, **MODEL_RUNNER_KWARGS.get(model, {})) as llm:
         if check_xpu_mxfp4_moe or check_hopper_mxfp4_moe:
+            expected_dtype = None
+            if check_xpu_mxfp4_moe and not (
+                torch.ops._xpu_C.is_xe2_arch() or torch.ops._xpu_C.is_xe3_arch()
+            ):
+                expected_dtype = "mxfp4"
             llm.apply_model(check_mxfp4_activations)
         output = llm.generate_greedy(["The capital of France is"], max_tokens=8)
 
@@ -1304,6 +1306,7 @@ def test_mxfp4_moe_retains_bf16_activation_after_model_loading(
                 actual[layer.layer_name] = config.quant_dtype
         return actual
 
+    uses_mxfp4 = scope == "layer" and current_platform.has_device_capability(100)
     with vllm_runner(
         "INCModel/Qwen3-30B-A3B-12L-MXFP4-test",
         moe_backend="humming",
@@ -1317,10 +1320,12 @@ def test_mxfp4_moe_retains_bf16_activation_after_model_loading(
         for actual in llm.apply_model(activations):
             assert len(actual) > 1 and target in actual
             assert actual == {
-                name: "float4e2m1" if scope == "layer" and name != target else None
+                name: "float4e2m1" if uses_mxfp4 and name != target else None
                 for name in actual
             }
-        assert "Falling back to 'HUMMING' with BF16 activations" not in caplog_vllm.text
+        assert (
+            "Falling back to 'HUMMING' with BF16 activations" in caplog_vllm.text
+        ) == (scope == "layer" and not uses_mxfp4)
         assert (
             "Humming is using unquantized activations for MXFP4 MoE" in caplog_vllm.text
         ) == (scope == "humming_env")

@@ -550,12 +550,25 @@ def _resolve_activation_key(
     return user_override
 
 
+def _humming_lacks_mxfp4_activations(activation_key: QuantKey | None) -> bool:
+    return (
+        activation_key == kMxfp4Dynamic
+        and not envs.VLLM_HUMMING_INPUT_QUANT_CONFIG
+        and not current_platform.has_device_capability(100)
+    )
+
+
 def _resolve_humming_activation_key(
     activation_key: QuantKey | None,
     *,
     activation_override_is_set: bool,
 ) -> QuantKey | None:
     """Resolve Humming's default activation format before weight conversion."""
+    if _humming_lacks_mxfp4_activations(activation_key):
+        if activation_override_is_set or envs.VLLM_STRICT_QUANT_SCHEME:
+            raise ValueError("Humming requires SM100 or newer for MXFP4 activations.")
+        _log_bf16_fallback(Mxfp4MoeBackend.HUMMING, kMxfp4Dynamic)
+        return None
     if (
         activation_key == kMxfp8Dynamic
         and not activation_override_is_set
@@ -683,6 +696,12 @@ def _filter_by_activation(
     forbids it; without one, prefer BF16 if the list has any, else keep explicit
     non-BF16 picks (e.g. the `_afp8` aliases). An explicit BF16 override rules
     out quantized-only backends."""
+    if (
+        Mxfp4MoeBackend.HUMMING in backends
+        and _humming_lacks_mxfp4_activations(requested_activation_key)
+        and (envs.VLLM_STRICT_QUANT_SCHEME or _user_moe_activation_override_is_set())
+    ):
+        backends = [b for b in backends if b != Mxfp4MoeBackend.HUMMING]
     bf16 = [b for b in backends if _backend_activation_key(b) is None]
     if requested_activation_key is not None:
         matching = [

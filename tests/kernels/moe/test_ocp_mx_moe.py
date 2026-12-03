@@ -3443,9 +3443,15 @@ def test_packed_mxfp4_weight_only_backends_execute(
     x = torch.randn(4, 256, dtype=torch.bfloat16, device="cuda") / 10
     ids = torch.tensor([[0], [1], [0], [1]], dtype=torch.int32, device="cuda")
     weights = torch.ones(4, 1, dtype=torch.float32, device="cuda")
-    expected = torch_experts(
-        x, w13, w2, weights, ids, b_bias1=expected_bias, activation=layer.activation
-    )
+    if expected_bias is None:
+        expected = torch_experts(x, w13, w2, weights, ids, activation=layer.activation)
+    else:
+        # Triton applies bias and SwiGLU to the FP32 accumulator before rounding.
+        experts = ids[:, 0].long()
+        gate_up = torch.bmm(w13[experts].float(), x.float().unsqueeze(-1)).squeeze(-1)
+        gate_up += expected_bias[experts]
+        intermediate = swiglu(gate_up, limit=7.0, interleaved=True).to(x.dtype)
+        expected = torch.bmm(w2[experts], intermediate.unsqueeze(-1)).squeeze(-1)
     if method.is_monolithic:
         logits = torch.full((4, 2), -100.0, device="cuda")
         logits.scatter_(1, ids.long(), 0.0)

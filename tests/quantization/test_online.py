@@ -568,6 +568,11 @@ def test_online_moe_stages_quantized_weights_for_humming(
             )
 
     with set_current_vllm_config(config), torch.device(DEVICE):
+        if use_targets and not current_platform.has_device_capability(100):
+            with pytest.raises(ValueError, match="moe_backend='humming'.*activation="):
+                create("humming.loaded")
+            return
+
         runner = create("humming.loaded")
         if use_targets:
             control = create("humming_default.control")
@@ -1637,6 +1642,7 @@ def test_online_requantized_moe_reload(
     online_target: str,
     default_vllm_config,
     monkeypatch,
+    tmp_path,
 ) -> None:
     """Reload each online target in place and match a fresh checkpoint conversion.
 
@@ -1651,7 +1657,10 @@ def test_online_requantized_moe_reload(
         online_fp8.per_block_cast_to_fp8.__wrapped__,
     )
 
-    default_vllm_config.model_config = SimpleNamespace(dtype=torch.bfloat16)
+    _write_minimal_llama_config(tmp_path)
+    default_vllm_config.model_config = ModelConfig(
+        model=str(tmp_path), dtype="bfloat16", skip_tokenizer_init=True
+    )
 
     moe = SimpleNamespace(
         w13_num_shards=2,
