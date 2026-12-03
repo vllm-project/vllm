@@ -469,6 +469,7 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
             "tiny-random": "TitanML/tiny-mixtral",
         },
     ),
+    "ModernBertDecoderForCausalLM": _HfExamplesInfo("jhu-clsp/ettin-decoder-17m"),
     "NemotronForCausalLM": _HfExamplesInfo("nvidia/Minitron-8B-Base"),
     "NemotronHForCausalLM": _HfExamplesInfo("nvidia/Nemotron-H-8B-Base-8K"),
     "NemotronHPuzzleForCausalLM": _HfExamplesInfo(
@@ -628,10 +629,6 @@ _EMBEDDING_EXAMPLE_MODELS = {
         "Alibaba-NLP/gte-base-en-v1.5",
         trust_remote_code=True,
         hf_overrides={"architectures": ["GteNewModel"]},
-    ),
-    "JinaEmbeddingsV5Model": _HfExamplesInfo(
-        "jinaai/jina-embeddings-v5-text-small",
-        trust_remote_code=True,
     ),
     "Lfm2BidirectionalModel": _HfExamplesInfo(
         "LiquidAI/LFM2.5-Embedding-350M",
