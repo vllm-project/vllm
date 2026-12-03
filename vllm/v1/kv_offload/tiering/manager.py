@@ -970,6 +970,13 @@ class TieringOffloadingManager(OffloadingManager):
                 plans.append((state, common))
         return plans
 
+    def _plan_has_pending_key(self, state: RequestState) -> bool:
+        """Whether a committed key is still being written into the primary."""
+        return any(
+            self.primary_tier.lookup(key, state.req_context) is LookupResult.HIT_PENDING
+            for key in state.plan_sources
+        )
+
     def _pin_for_plans(self, keys: Collection[OffloadKey]) -> None:
         """Pin newly readable chunks for every plan that committed them."""
         for state, plan_keys in self._plans_containing(keys):
@@ -1372,19 +1379,15 @@ class TieringOffloadingManager(OffloadingManager):
         # non-empty, so nothing finalizes early and the list still drains.
         self._flush_pending_cascades()
         # A plan whose request was not scheduled this step must not hold pins
-        # while it waits for device blocks, unless its own promotion is in
-        # flight: that work is still on its behalf, and dropping the pins only
-        # invites the eviction that would repeat it.
-        # Promotions queued this step were submitted above, so `_jobs` covers
-        # every promotion in flight.
-        live = set(context.live_plan_req_ids)
-        live.update(
-            job.transfer_job.req_context.req_id
-            for job in self._jobs.values()
-            if job.transfer_job.is_promotion
-        )
+        # while it waits for device blocks. A plan still waiting for one of its
+        # chunks to land (its own promotion, or another request's promotion or
+        # store) keeps them: it waits on data, and dropping the pins only
+        # invites evictions that the next commit would have to repair.
+        live = context.live_plan_req_ids
         for req_id, req_state in self._req_state.items():
             if req_id in live or not req_state.commit_pins:
+                continue
+            if self._plan_has_pending_key(req_state):
                 continue
             self._unpin(req_state, list(req_state.commit_pins))
         self.primary_tier.on_schedule_end(context)

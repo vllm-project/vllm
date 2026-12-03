@@ -1496,6 +1496,29 @@ class TestTieringOffloadingManager:
         )
         assert state.commit_pins == set()
 
+    def test_unscheduled_plan_keeps_pins_while_another_store_lands(self, manager_setup):
+        """A plan waiting on a chunk another request is still writing keeps
+        its other pins, and gives them back once nothing it needs is pending."""
+        resident, in_flight = to_keys([44, 45])
+        self._start_request()
+        assert self.primary_tier.prepare_write([resident], _CTX) is not None
+        self.primary_tier.complete_write([resident], _CTX, success=True)
+        writer = ReqContext(req_id="writer")
+        assert self.primary_tier.prepare_write([in_flight], writer) is not None
+        assert self.manager.commit_hits([resident, in_flight], _CTX) is not None
+        state = self.manager._req_state[_CTX.req_id]
+        assert state.commit_pins == {resident}
+        not_live = ScheduleEndContext(
+            new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=set()
+        )
+
+        self.manager.on_schedule_end(not_live)
+        assert state.commit_pins == {resident}
+
+        self.primary_tier.complete_write([in_flight], writer, success=True)
+        self.manager.on_schedule_end(not_live)
+        assert state.commit_pins == set()
+
     def test_complete_store_forwards_req_context_to_submit_store(
         self, manager_setup, monkeypatch
     ):
