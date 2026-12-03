@@ -1,20 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Bounded-top-k sampling: select the top-k columns of each row once, then run
-temperature, top-p and Gumbel-max sampling over those k survivors only.
+"""Bounded top-k sampling through AITER on ROCm.
 
-The stock path masks the whole vocabulary (an iterative pivot search over the
-fp32 logits) and then runs a Gumbel argmax over every column. When every
-request has a small top_k, the work after the selection touches k values per
-row. The Gumbel noise is keyed by (seed, position, token id) exactly as in
-`gumbel_sample`, so the sampled token is the one the stock path would return
-for the same support set.
+AITER selects candidate token IDs, then one Triton kernel applies per-request
+top-k, temperature and top-p before the Gumbel-max draw.
 """
 
 import torch
 
 from vllm.triton_utils import tl, triton
-from vllm.v1.worker.gpu.sample.gumbel import gumbel_noised_argmax
+from vllm.v1.worker.gpu.sample.gumbel import (
+    apply_temperature,
+    gumbel_noised_argmax,
+)
 
 # Largest per-request top_k the bounded path serves. Selection cost grows with
 # k, and beyond this the stock full-vocab kernel is competitive.
@@ -51,35 +49,27 @@ def _bounded_topk_sample_kernel(
     )
     vals = vals.to(tl.float32)
 
-    # The selector returns the KMAX best columns in no particular order; a
-    # request with top_k < KMAX keeps only the top_k best of them (ties broken
-    # by column position).
-    cols_row = tl.broadcast_to(cols[None, :], (KBLOCK, KBLOCK))
+    temp = tl.load(temp_ptr + req).to(tl.float32)
+
+    # The selector's order is unspecified. Rank by logit and break ties by
+    # token ID, matching the full-vocabulary path.
+    ids_row = tl.broadcast_to(ids[None, :], (KBLOCK, KBLOCK))
     vals_row = tl.broadcast_to(vals[None, :], (KBLOCK, KBLOCK))
-    better = (vals_row > vals[:, None]) | (
-        (vals_row == vals[:, None]) & (cols_row < cols[:, None])
+    better = in_range[None, :] & (
+        (vals_row > vals[:, None])
+        | ((vals_row == vals[:, None]) & (ids_row < ids[:, None]))
     )
     rank = tl.sum(better.to(tl.int32), axis=1)
     live = in_range & (rank < top_k)
     vals = tl.where(live, vals, float("-inf"))
 
-    temp = tl.load(temp_ptr + req).to(tl.float32)
-    if temp != 0.0 and temp != 1.0:
-        vals = vals / temp
-
     if USE_TOP_P:
         top_p = tl.load(top_p_ptr + req)
         row_max = tl.max(vals, axis=0)
-        e = tl.exp(vals - row_max)
-        e = tl.where(live, e, 0.0)
-        probs = e / tl.sum(e, axis=0)
-        # Mass of the tokens ranked strictly above each token; a token is kept
-        # while that mass is below top_p.
-        probs_row = tl.broadcast_to(probs[None, :], (KBLOCK, KBLOCK))
-        vals_row = tl.broadcast_to(vals[None, :], (KBLOCK, KBLOCK))
-        higher = vals_row > vals[:, None]
-        above = tl.sum(tl.where(higher, probs_row, 0.0), axis=1)
-        keep = (above < top_p) | (top_p >= 1.0)
+        weight = tl.where(live, tl.exp(vals - row_max), 0.0)
+        weight_row = tl.broadcast_to(weight[None, :], (KBLOCK, KBLOCK))
+        above = tl.sum(tl.where(better, weight_row, 0.0), axis=1)
+        keep = (above < top_p * tl.sum(weight, axis=0)) | (top_p >= 1.0)
         vals = tl.where(keep, vals, float("-inf"))
         live = live & keep
 
@@ -97,8 +87,7 @@ def _bounded_topk_sample_kernel(
         APPLY_TEMPERATURE=False,
     )
     sampled = tl.sum(tl.where(cols == arg, ids, 0), axis=0)
-    # Greedy requests take the lowest token id among tied maxima, as the stock
-    # path does; the selector's column order is not stable between calls.
+    # The selector's order is not stable; greedy ties use the lowest token ID.
     best = tl.max(vals, axis=0)
     greedy = tl.min(tl.where(vals == best, ids, 0x7FFFFFFFFFFFFFFF), axis=0)
     tl.store(sampled_ptr + row, tl.where(temp == 0.0, greedy, sampled))
@@ -122,19 +111,26 @@ def bounded_topk_sample(
     seeds: torch.Tensor,  # [max_num_reqs]
     pos: torch.Tensor,  # [num_tokens]
     use_fp64: bool = False,
+    scale_logits: bool = False,
 ) -> torch.Tensor:
     from aiter.ops.topk_select import topk_select
 
     num_tokens = logits.shape[0]
     if logits.stride(-1) != 1:
         logits = logits.contiguous()
-    select_in = logits if logits.dtype == torch.float32 else logits.float()
-    _, idx = topk_select(select_in, max_top_k)
+    if scale_logits:
+        # Selection follows temperature scaling in the full-vocabulary path.
+        # Keep the input untouched for raw logprobs.
+        select_in = torch.empty_like(logits, dtype=torch.float32).copy_(logits)
+        apply_temperature(select_in, expanded_idx_mapping, temperature)
+    else:
+        select_in = logits if logits.dtype == torch.float32 else logits.float()
+    _, idx = topk_select(select_in, max_top_k, tie="low")
     sampled = torch.empty(num_tokens, dtype=torch.int64, device=logits.device)
     _bounded_topk_sample_kernel[(num_tokens,)](
         sampled,
-        logits,
-        logits.stride(0),
+        select_in,
+        select_in.stride(0),
         idx,
         idx.stride(0),
         expanded_idx_mapping,

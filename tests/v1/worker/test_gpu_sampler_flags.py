@@ -32,21 +32,26 @@ class MockReasoningConfig:
     natural_reasoning_end_token_ids = [91]
 
 
-def _make_sampler(custom_logits_processors: Sequence[LogitsProcessor] = ()) -> Sampler:
+def _make_sampler(
+    custom_logits_processors: Sequence[LogitsProcessor] = (),
+    vocab_size: int = VOCAB_SIZE,
+    logprobs_mode: str = "raw_logprobs",
+) -> Sampler:
     req_states = RequestState(
         max_num_reqs=4,
         max_model_len=64,
         max_num_batched_tokens=16,
         num_speculative_steps=1,
-        vocab_size=VOCAB_SIZE,
+        vocab_size=vocab_size,
         device=DEVICE,
     )
     return Sampler(
         vllm_config=SimpleNamespace(reasoning_config=MockReasoningConfig()),
         max_num_reqs=4,
-        vocab_size=VOCAB_SIZE,
+        vocab_size=vocab_size,
         device=DEVICE,
         req_states=req_states,
+        logprobs_mode=logprobs_mode,
         custom_logits_processors=custom_logits_processors,
     )
 
@@ -125,3 +130,68 @@ def test_logits_processing_cache_only_checks_active_requests():
 
     assert not np.any(sampler.needs_logits_processing[sampling_only])
     assert np.any(sampler.needs_logits_processing[with_processing])
+
+
+@pytest.mark.parametrize(
+    ("sampling_params", "expected"),
+    [
+        pytest.param(SamplingParams(top_k=1), 1, id="k-one"),
+        pytest.param(SamplingParams(top_k=128), 128, id="k-max"),
+        pytest.param(SamplingParams(top_k=129), None, id="k-too-large"),
+        pytest.param(SamplingParams(top_k=64, top_p=1.0), 64, id="p-one"),
+        pytest.param(SamplingParams(top_k=64, top_p=0.01), 64, id="small-p"),
+        pytest.param(SamplingParams(top_k=64, min_p=0.1), None, id="min-p"),
+        pytest.param(
+            SamplingParams(top_k=64, frequency_penalty=0.1), None, id="penalty"
+        ),
+        pytest.param(SamplingParams(top_k=64, logit_bias={1: 1.0}), None, id="bias"),
+    ],
+)
+def test_bounded_topk_dispatch_gates(sampling_params, expected):
+    if not current_platform.is_rocm():
+        pytest.skip("ROCm required")
+    sampler = _make_sampler(vocab_size=256)
+    if not sampler.use_bounded_topk:
+        pytest.skip("AITER topk_select unavailable")
+    sampler.add_request(0, sampling_params)
+
+    assert sampler._bounded_top_k(np.array([0]), return_logprobs=False) == expected
+
+
+def test_bounded_topk_mixed_batch_falls_back():
+    if not current_platform.is_rocm():
+        pytest.skip("ROCm required")
+    sampler = _make_sampler(vocab_size=256)
+    if not sampler.use_bounded_topk:
+        pytest.skip("AITER topk_select unavailable")
+    sampler.add_request(0, SamplingParams(top_k=64))
+    sampler.add_request(1, SamplingParams(top_k=129))
+
+    assert sampler._bounded_top_k(np.array([0]), return_logprobs=False) == 64
+    assert sampler._bounded_top_k(np.array([0, 1]), return_logprobs=False) is None
+
+
+def test_bounded_topk_clamps_top_k_to_small_vocabulary():
+    if not current_platform.is_rocm():
+        pytest.skip("ROCm required")
+    sampler = _make_sampler(vocab_size=64)
+    if not sampler.use_bounded_topk:
+        pytest.skip("AITER topk_select unavailable")
+    sampler.add_request(0, SamplingParams(top_k=65))
+
+    assert sampler.sampling_states.top_k.np[0] == 64
+    assert sampler._bounded_top_k(np.array([0]), return_logprobs=False) == 64
+
+
+def test_bounded_topk_logprobs_gate():
+    if not current_platform.is_rocm():
+        pytest.skip("ROCm required")
+    raw_sampler = _make_sampler(logprobs_mode="raw_logprobs")
+    processed_sampler = _make_sampler(logprobs_mode="processed_logprobs")
+    if not raw_sampler.use_bounded_topk:
+        pytest.skip("AITER topk_select unavailable")
+    raw_sampler.add_request(0, SamplingParams(top_k=64))
+    processed_sampler.add_request(0, SamplingParams(top_k=64))
+
+    assert raw_sampler._bounded_top_k(np.array([0]), return_logprobs=True) == 64
+    assert processed_sampler._bounded_top_k(np.array([0]), return_logprobs=True) is None

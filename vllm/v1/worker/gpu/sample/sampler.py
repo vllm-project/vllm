@@ -89,6 +89,7 @@ class Sampler:
             TraceReplayState(req_states) if enable_trace_replay else None
         )
         self.needs_logits_processing = np.zeros(max_num_reqs, dtype=bool)
+        self.needs_logits_processor = np.zeros(max_num_reqs, dtype=bool)
         # Whether processing may leave -inf in a request's logits (filters,
         # forcing, logits processors) rather than only scale them.
         self.may_mask_logits = np.zeros(max_num_reqs, dtype=bool)
@@ -105,7 +106,6 @@ class Sampler:
             not return_sampling_mask
             and not self.use_flashinfer
             and not self.use_xpu_sampler
-            and envs.VLLM_ROCM_BOUNDED_TOPK_SAMPLER
             and current_platform.is_rocm()
             and bounded_topk_available()
         )
@@ -113,10 +113,16 @@ class Sampler:
     def add_request(self, req_idx: int, sampling_params: SamplingParams) -> None:
         needs_processing = self.sampling_states.add_request(req_idx, sampling_params)
         may_mask = self.sampling_states.masks_logits(req_idx)
-        may_mask |= self.thinking_budget_state.add_request(req_idx, sampling_params)
+        needs_processor = self.thinking_budget_state.add_request(
+            req_idx, sampling_params
+        )
         for processor in self.logits_processors:
-            may_mask |= processor.add_request(req_idx, sampling_params)
+            processor_needed = processor.add_request(req_idx, sampling_params)
+            may_mask |= processor_needed
+            needs_processor |= processor_needed
+        may_mask |= needs_processor
         self.needs_logits_processing[req_idx] = needs_processing or may_mask
+        self.needs_logits_processor[req_idx] = needs_processor
         self.may_mask_logits[req_idx] = may_mask
 
         self.logprob_token_ids_state.add_request(req_idx, sampling_params)
@@ -294,7 +300,7 @@ class Sampler:
             return None
         if return_logprobs and self.logprobs_mode in PROCESSED_LOGPROBS_MODES:
             return None
-        if self.may_mask_logits[idx_mapping_np].any():
+        if self.needs_logits_processor[idx_mapping_np].any():
             return None
         states = self.sampling_states
         if states.min_p.np[idx_mapping_np].any():
@@ -328,6 +334,12 @@ class Sampler:
                 states.seeds.gpu,
                 pos,
                 use_fp64=self.use_fp64_gumbel,
+                scale_logits=bool(
+                    np.any(
+                        (states.temperature.np[idx_mapping_np] != 0.0)
+                        & (states.temperature.np[idx_mapping_np] != 1.0)
+                    )
+                ),
             )
             return sampled, logits
         processed_logits = self.apply_sampling_params(
