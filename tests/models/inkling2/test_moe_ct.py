@@ -347,6 +347,7 @@ requires_humming = pytest.mark.skipif(
     not (
         (
             current_platform.is_device_capability_family(100)
+            or current_platform.is_device_capability_family(120)
             or current_platform.is_device_capability(90)
         )
         and has_humming()
