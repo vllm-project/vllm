@@ -64,7 +64,8 @@ class OnHandoffStoreHandler(StoreTriggerHandler):
     ) -> None:
         block_state = scheduler_output.kv_connector_block_state
         handoffs = block_state.boundary_state_offloads if block_state else None
-        handoffs = handoffs or {}
+        if not handoffs:
+            return
         finished = set(scheduler_output.finished_req_ids or ())
         # A finished request handed off the block Core retained. That block
         # may be reused in this step, so its store is deferred-fenced.
@@ -73,23 +74,11 @@ class OnHandoffStoreHandler(StoreTriggerHandler):
             for req_id, entries in handoffs.items()
             if req_id in finished
         }
-        # Recorded in request_finished, while the request still owned the block.
-        # Freeing drops the Core offer, so this is the copy that survives.
-        for req_id in finished:
-            req_status = req_states.get(req_id)
-            if req_status is None or not req_status.finished_decode_checkpoints:
-                continue
-            finished_handoffs.setdefault(req_id, []).extend(
-                req_status.finished_decode_checkpoints
-            )
-            req_status.finished_decode_checkpoints = None
         live_handoffs = {
             req_id: entries
             for req_id, entries in handoffs.items()
             if req_id not in finished
         }
-        if not finished_handoffs and not live_handoffs:
-            return
         if live_handoffs:
             self._build_aligned_boundary_store_jobs(live_handoffs, req_states, sink)
             if self._config.supports_partial_tail:

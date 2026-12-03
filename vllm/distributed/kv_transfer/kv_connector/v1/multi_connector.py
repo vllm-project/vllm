@@ -689,14 +689,6 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             lambda c: c.request_finished(request, blocks),
         )
 
-    def register_finished_decode_checkpoint(
-        self,
-        request: "Request",
-        checkpoints: list[tuple[int, int, int]],
-    ) -> None:
-        for connector in self._connectors:
-            connector.register_finished_decode_checkpoint(request, checkpoints)
-
     def register_finished_partial_tail(
         self,
         request: "Request",

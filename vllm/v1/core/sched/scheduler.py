@@ -3681,13 +3681,6 @@ class Scheduler(SchedulerInterface):
             finished_partial_tails = (
                 self.kv_cache_manager.finalize_partial_tail_offloads(request)
             )
-        # The request still owns these blocks. pop_blocks_for_free drops any
-        # handoff offer once they return to the pool.
-        decode_checkpoints = self.kv_cache_manager.finished_decode_checkpoints(request)
-        if decode_checkpoints:
-            self.connector.register_finished_decode_checkpoint(
-                request, decode_checkpoints
-            )
 
         # Free any out-of-window prefix blocks before we hand the block table to
         # the connector, on the processed-token basis (see `allocate_slots`).

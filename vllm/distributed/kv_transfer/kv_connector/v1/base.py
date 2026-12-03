@@ -727,19 +727,6 @@ class KVConnectorBase_V1(ABC):
         """
         return False, None
 
-    def register_finished_decode_checkpoint(
-        self,
-        request: "Request",
-        checkpoints: list[tuple[int, int, int]],
-    ) -> None:
-        """Record a finishing request's decode checkpoint before its blocks are freed.
-
-        The blocks are still owned by the request. Connectors that offload the
-        checkpoint copy it on a later step; the block ids must not be read from
-        an offer that survives the return to the free pool.
-        """
-        return None
-
     def register_finished_partial_tail(
         self,
         request: "Request",

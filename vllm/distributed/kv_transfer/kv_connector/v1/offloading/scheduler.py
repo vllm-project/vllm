@@ -1456,6 +1456,11 @@ class OffloadingConnectorScheduler:
                 self._block_id_to_pending_jobs.setdefault(bid, set()).add(job_id)
                 if bid in self._current_batch_write_candidate_block_ids:
                     self._current_batch_jobs_to_flush.add(job_id)
+        else:
+            for bid in job_status.fenced_block_ids or ():
+                if bid in self._current_batch_write_candidate_block_ids:
+                    self._current_batch_jobs_to_flush.add(job_id)
+                    break
         return job_id
 
     def build_connector_meta(
@@ -1786,17 +1791,6 @@ class OffloadingConnectorScheduler:
 
         return False, None
 
-    def register_finished_decode_checkpoint(
-        self,
-        request: Request,
-        checkpoints: list[tuple[int, int, int]],
-    ) -> None:
-        """Remember a checkpoint captured before the request's blocks are freed."""
-        req_status = self._req_status.get(request.request_id)
-        if req_status is None or not checkpoints:
-            return
-        req_status.finished_decode_checkpoints = checkpoints
-
     def take_events(self) -> Iterable[KVCacheEvent]:
         """Drain pending KV cache events.
 
@@ -1851,7 +1845,6 @@ class OffloadingConnectorScheduler:
         for status in self._req_status.values():
             status.transfer_jobs.clear()
             status.partial_tail_boundary = None
-            status.finished_decode_checkpoints = None
 
         # Discard jobs and save job_counter to be able to discard worker responses
         self._stale_job_threshold = self._job_counter
