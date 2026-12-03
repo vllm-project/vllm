@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The host-staged all-reduce returns the fp32 sum of all ranks, rounded once.
+"""The host-staged all-reduce returns the fp32 sum of all ranks, rounded once,
+with the same bits on every rank and on every repeated call.
 
 The backend disables itself when a GPU has peer access to another one, so this
 runs on nodes without peer access (such as the L4 CI nodes) and is skipped
@@ -46,6 +47,7 @@ def _worker(rank: int, world: int, port: int, dtype: torch.dtype) -> None:
     )
     assert not comm.disabled
     try:
+        first: dict[int, torch.Tensor] = {}
         # Each size runs twice, so the second call reuses the slots.
         for numel in (world * 2**10, world * 2**18, world * 2**20) * 2:
             x = _input(rank, numel, dtype).to(device)
@@ -53,8 +55,13 @@ def _worker(rank: int, world: int, port: int, dtype: torch.dtype) -> None:
             expected = torch.stack(
                 [_input(j, numel, dtype).float() for j in range(world)]
             ).sum(0)
-            out = comm.all_reduce(x)
-            torch.testing.assert_close(out.cpu(), expected.to(dtype))
+            out = comm.all_reduce(x).cpu()
+            torch.testing.assert_close(out, expected.to(dtype))
+            # Every rank holds the same bits, and a repeated call gives them again.
+            outs = [torch.empty_like(out) for _ in range(world)]
+            dist.all_gather(outs, out)
+            assert all(torch.equal(o, out) for o in outs)
+            assert torch.equal(first.setdefault(numel, out), out)
         assert not comm.should_use(torch.empty(world * 8, dtype=dtype, device=device))
         assert not comm.should_use(torch.empty(world * 2**18 + 1, device=device))
     finally:
