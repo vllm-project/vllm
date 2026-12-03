@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping, Sequence
 from itertools import chain
 
 from typing_extensions import override
@@ -20,6 +20,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.base
     StoreTriggerHandler,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.candidates import (  # noqa: E501
+    StoreCandidates,
     final_swa_tail_start_chunk,
     select_store_candidates,
 )
@@ -47,6 +48,9 @@ class OnComputeStoreHandler(StoreTriggerHandler):
         super().__init__(config, events_tracker)
         # req_id -> per group, the index of the next chunk to offer.
         self._next_stored_chunk_idxs: dict[ReqId, list[int]] = {}
+        # Finished requests that still have chunks to offer, in finish order,
+        # and whether one of their chunks was already lost to a reused block.
+        self._drain_req_ids: dict[ReqId, bool] = {}
 
     @override
     def on_load_scheduled(
@@ -69,16 +73,19 @@ class OnComputeStoreHandler(StoreTriggerHandler):
     @override
     def on_request_removed(self, req_id: ReqId) -> None:
         self._next_stored_chunk_idxs.pop(req_id, None)
+        self._drain_req_ids.pop(req_id, None)
 
     @override
     def on_request_restarted(self, req_id: ReqId) -> None:
         # Offer every chunk again.
         self._next_stored_chunk_idxs.pop(req_id, None)
+        self._drain_req_ids.pop(req_id, None)
 
     @override
     def reset(self) -> None:
         # Active requests store again from chunk 0.
         self._next_stored_chunk_idxs.clear()
+        self._drain_req_ids.clear()
 
     @override
     def first_live_chunk_idx(
@@ -127,138 +134,224 @@ class OnComputeStoreHandler(StoreTriggerHandler):
         req_states: Mapping[ReqId, RequestOffloadState],
         sink: StoreJobSink,
     ) -> None:
-        blocks_per_chunk = self._config.blocks_per_chunk
-        for req_id in chain(
-            scheduler_output.num_scheduled_tokens,
-            scheduler_output.finished_req_ids or (),
-        ):
+        # Drains first: a finished request's source blocks are already free,
+        # so deferring one can lose it outright. A request that finished this
+        # step is offered here too.
+        finished = scheduler_output.finished_req_ids or ()
+        for req_id in list(chain(finished, self._drain_req_ids)):
             req_status = req_states.get(req_id)
             if req_status is None:
+                self._drain_req_ids.pop(req_id, None)
                 continue
-            req = req_status.req
-            candidates = select_store_candidates(
-                self._config,
-                scheduler_output,
-                req_status,
-                self._next_idxs(req_status),
-            )
-            num_offloadable_tokens = candidates.num_offloadable_tokens
-            new_offload_keys = candidates.keys
-            group_store_ranges = candidates.group_ranges
-
-            if not new_offload_keys:
-                self._advance_stored_idx(req_status, num_offloadable_tokens)
-                continue
-
-            next_idxs = self._next_idxs(req_status)
-            store_output = sink.prepare_store(new_offload_keys, req_status.req_context)
-            if store_output is None:
-                logger.warning("Request %s: cannot store chunks", req_id)
-                continue
-
-            if store_output.keys_to_retry:
-                # Each group's range ends at its first chunk to retry, which is
-                # offered again on the next step.
-                key_chunks = dict(zip(new_offload_keys, candidates.key_chunks))
-                for key in store_output.keys_to_retry:
-                    assert key in key_chunks, "A key to retry was not offered"
-                    config_group_idx, chunk_idx = key_chunks[key]
-                    start_chunk_idx, end_chunk_idx = group_store_ranges[
-                        config_group_idx
-                    ]
-                    group_store_ranges[config_group_idx] = (
-                        start_chunk_idx,
-                        min(end_chunk_idx, chunk_idx),
+            lost = self._drain_req_ids.get(req_id, False)
+            done, lost_now = self._offer(req_status, scheduler_output, sink, drain=True)
+            lost |= lost_now
+            if done:
+                if lost:
+                    logger.warning(
+                        "Request %s: dropping unstored chunks whose source "
+                        "blocks were reused",
+                        req_id,
                     )
-                retried_keys = set(store_output.keys_to_retry)
-                assert all(
-                    (key in retried_keys)
-                    == (chunk_idx >= group_store_ranges[config_group_idx][1])
-                    for key, (config_group_idx, chunk_idx) in key_chunks.items()
-                ), "The keys to retry are not each group's offered keys from its cut"
-                assert retried_keys.isdisjoint(store_output.keys_to_store), (
-                    "A key is both stored and retried"
-                )
-                if req.is_finished():
-                    logger.warning("Request %s: cannot store chunks", req_id)
                     sink.record_allocation_failure()
+                self._drain_req_ids.pop(req_id, None)
+            else:
+                self._drain_req_ids[req_id] = lost
 
-            if not store_output.keys_to_store:
-                for config_group_idx, (_, num_chunks) in enumerate(group_store_ranges):
-                    next_idxs[config_group_idx] = max(
-                        next_idxs[config_group_idx], num_chunks
-                    )
+        for req_id in scheduler_output.num_scheduled_tokens:
+            if req_id in finished:
                 continue
+            req_status = req_states.get(req_id)
+            if req_status is not None:
+                self._offer(req_status, scheduler_output, sink, drain=False)
 
-            ordered_keys_to_store = tuple(dict.fromkeys(store_output.keys_to_store))
-            keys_to_store = set(ordered_keys_to_store)
+    @override
+    def draining_req_ids(self) -> Collection[ReqId]:
+        return self._drain_req_ids
 
-            group_sizes: list[int] = []
-            block_indices: list[int] = []
-            src_block_ids: list[int] = []
-            fenced_block_ids: list[int] = []
-            deferred_fence_block_ids: list[int] = []
-            for group_config, group_state, store_range in zip(
-                self._config.kv_group_configs,
-                req_status.group_states,
-                group_store_ranges,
-            ):
-                is_sliding_window = (
-                    group_config.sliding_window_size_in_chunks is not None
+    def _offer(
+        self,
+        req_status: RequestOffloadState,
+        scheduler_output: SchedulerOutput,
+        sink: StoreJobSink,
+        *,
+        drain: bool,
+    ) -> tuple[bool, bool]:
+        """Offer the request's next chunks and make their store job.
+
+        Returns:
+            (nothing_left, lost): whether nothing remains to offer, and whether
+            this pass skipped a chunk past the stored progress because one of
+            its source blocks was reused. `lost` is only set for a drain.
+
+        """
+        blocks_per_chunk = self._config.blocks_per_chunk
+        req_id = req_status.req.request_id
+        req = req_status.req
+        next_idxs = self._next_idxs(req_status)
+        candidates = select_store_candidates(
+            self._config,
+            scheduler_output,
+            req_status,
+            next_idxs,
+        )
+        lost = drain and self._zeroed_pending_blocks(req_status, next_idxs, candidates)
+        num_offloadable_tokens = candidates.num_offloadable_tokens
+        new_offload_keys = candidates.keys
+        group_store_ranges = candidates.group_ranges
+
+        if not new_offload_keys:
+            self._advance_stored_idx(req_status, num_offloadable_tokens)
+            return True, lost
+
+        store_output = sink.prepare_store(new_offload_keys, req_status.req_context)
+        if store_output is None:
+            if not drain:
+                # A drain is offered again next step; only a live request's
+                # declined offer is reported.
+                logger.warning("Request %s: cannot store chunks", req_id)
+                sink.record_allocation_failure()
+            return False, lost
+
+        if store_output.keys_to_retry:
+            # Each group's range ends at its first chunk to retry, which is
+            # offered again on the next step.
+            key_chunks = dict(zip(new_offload_keys, candidates.key_chunks))
+            for key in store_output.keys_to_retry:
+                assert key in key_chunks, "A key to retry was not offered"
+                config_group_idx, chunk_idx = key_chunks[key]
+                start_chunk_idx, end_chunk_idx = group_store_ranges[config_group_idx]
+                group_store_ranges[config_group_idx] = (
+                    start_chunk_idx,
+                    min(end_chunk_idx, chunk_idx),
                 )
-                start_chunk_idx, num_chunks = store_range
-                block_ids = group_state.block_ids
-                num_group_blocks = 0
-                start_gpu_block_idx: int | None = None
-                for idx, offload_key in enumerate(
-                    group_state.offload_keys[start_chunk_idx:num_chunks]
-                ):
-                    if offload_key not in keys_to_store:
-                        continue
+            retried_keys = set(store_output.keys_to_retry)
+            assert all(
+                (key in retried_keys)
+                == (chunk_idx >= group_store_ranges[config_group_idx][1])
+                for key, (config_group_idx, chunk_idx) in key_chunks.items()
+            ), "The keys to retry are not each group's offered keys from its cut"
+            assert retried_keys.isdisjoint(store_output.keys_to_store), (
+                "A key is both stored and retried"
+            )
 
-                    chunk_idx = start_chunk_idx + idx
-
-                    self._events_tracker.record_store(
-                        req, group_config, chunk_idx, offload_key
-                    )
-
-                    gpu_block_idx = chunk_idx * blocks_per_chunk
-                    if start_gpu_block_idx is None:
-                        start_gpu_block_idx = gpu_block_idx
-                    for i in range(blocks_per_chunk):
-                        block_id = block_ids[gpu_block_idx + i]
-                        # Keep null pages inside the chunk as placeholders so
-                        # later blocks retain their logical offsets in the CPU
-                        # chunk. The null GPU block is zeroed and can be copied
-                        # safely; it must not be fenced as a live allocation.
-                        src_block_ids.append(block_id)
-                        num_group_blocks += 1
-                        if block_id == 0:
-                            continue
-                        if is_sliding_window:
-                            fenced_block_ids.append(block_id)
-                        else:
-                            deferred_fence_block_ids.append(block_id)
-
-                group_sizes.append(num_group_blocks)
-                block_indices.append(start_gpu_block_idx or 0)
-
+        if not store_output.keys_to_store:
             for config_group_idx, (_, num_chunks) in enumerate(group_store_ranges):
                 next_idxs[config_group_idx] = max(
                     next_idxs[config_group_idx], num_chunks
                 )
+            return not store_output.keys_to_retry, lost
 
-            # the non-sliding window blocks will be watched only
-            # when the request finishes
-            sink.add_job(
-                req_id,
-                ordered_keys_to_store,
-                GPULoadStoreSpec(
-                    src_block_ids,
-                    group_sizes=group_sizes,
-                    block_indices=block_indices,
-                ),
-                store_output.store_spec,
-                fenced_block_ids=fenced_block_ids or None,
-                deferred_fence_block_ids=deferred_fence_block_ids,
+        ordered_keys_to_store = tuple(dict.fromkeys(store_output.keys_to_store))
+        keys_to_store = set(ordered_keys_to_store)
+
+        group_sizes: list[int] = []
+        block_indices: list[int] = []
+        src_block_ids: list[int] = []
+        fenced_block_ids: list[int] = []
+        deferred_fence_block_ids: list[int] = []
+        for group_config, group_state, store_range in zip(
+            self._config.kv_group_configs,
+            req_status.group_states,
+            group_store_ranges,
+        ):
+            is_sliding_window = group_config.sliding_window_size_in_chunks is not None
+            start_chunk_idx, num_chunks = store_range
+            block_ids = group_state.block_ids
+            num_group_blocks = 0
+            start_gpu_block_idx: int | None = None
+            for idx, offload_key in enumerate(
+                group_state.offload_keys[start_chunk_idx:num_chunks]
+            ):
+                if offload_key not in keys_to_store:
+                    continue
+
+                chunk_idx = start_chunk_idx + idx
+
+                self._events_tracker.record_store(
+                    req, group_config, chunk_idx, offload_key
+                )
+
+                gpu_block_idx = chunk_idx * blocks_per_chunk
+                if start_gpu_block_idx is None:
+                    start_gpu_block_idx = gpu_block_idx
+                for i in range(blocks_per_chunk):
+                    block_id = block_ids[gpu_block_idx + i]
+                    # Keep null pages inside the chunk as placeholders so
+                    # later blocks retain their logical offsets in the CPU
+                    # chunk. The null GPU block is zeroed and can be copied
+                    # safely; it must not be fenced as a live allocation.
+                    src_block_ids.append(block_id)
+                    num_group_blocks += 1
+                    if block_id == 0:
+                        continue
+                    if is_sliding_window:
+                        fenced_block_ids.append(block_id)
+                    else:
+                        deferred_fence_block_ids.append(block_id)
+
+            group_sizes.append(num_group_blocks)
+            block_indices.append(start_gpu_block_idx or 0)
+
+        for config_group_idx, (_, num_chunks) in enumerate(group_store_ranges):
+            next_idxs[config_group_idx] = max(next_idxs[config_group_idx], num_chunks)
+
+        # the non-sliding window blocks will be watched only
+        # when the request finishes
+        sink.add_job(
+            req_id,
+            ordered_keys_to_store,
+            GPULoadStoreSpec(
+                src_block_ids,
+                group_sizes=group_sizes,
+                block_indices=block_indices,
+            ),
+            store_output.store_spec,
+            fenced_block_ids=fenced_block_ids or None,
+            deferred_fence_block_ids=deferred_fence_block_ids,
+        )
+        return not store_output.keys_to_retry, lost
+
+    def _zeroed_pending_blocks(
+        self,
+        req_status: RequestOffloadState,
+        start_chunk_idxs: Sequence[int],
+        candidates: StoreCandidates,
+    ) -> bool:
+        """Whether a dense group has a zeroed block in its pending range.
+
+        A dense group's storable chunks are fully allocated, so a 0 there can
+        only come from the drain zeroing a chunk whose source block was
+        reused. Reading the block table rather than the offered keys keeps
+        this independent of how the candidates are filtered.
+
+        Args:
+            req_status: the request of the pass.
+            start_chunk_idxs: for each group, the stored progress before the
+                pass.
+            candidates: the selection of the pass.
+
+        """
+        blocks_per_chunk = self._config.blocks_per_chunk
+        for config_group_idx, (group_config, group_state, (_, num_chunks)) in enumerate(
+            zip(
+                self._config.kv_group_configs,
+                req_status.group_states,
+                candidates.group_ranges,
             )
+        ):
+            if (
+                group_config.sliding_window_size_in_chunks is not None
+                or group_config.requires_cow_source
+            ):
+                continue
+            block_ids = group_state.block_ids
+            if any(
+                block_ids[j] == 0
+                for j in range(
+                    start_chunk_idxs[config_group_idx] * blocks_per_chunk,
+                    num_chunks * blocks_per_chunk,
+                )
+            ):
+                return True
+        return False

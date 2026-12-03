@@ -153,3 +153,14 @@ class StoreTriggerHandler(ABC):
             sink: the intake for the store jobs of this step.
 
         """
+
+    def draining_req_ids(self) -> Collection[ReqId]:
+        """The finished requests this handler still has chunks to offer for.
+
+        A handler offers them from its build_store_jobs() before the requests
+        it schedules. A request leaves this set when a pass offers nothing,
+        either because its remaining chunks were stored or because a source
+        block was overwritten.
+
+        """
+        return ()

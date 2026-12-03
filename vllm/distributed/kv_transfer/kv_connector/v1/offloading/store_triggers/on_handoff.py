@@ -102,6 +102,8 @@ class OnHandoffStoreHandler(StoreTriggerHandler):
                 key = req_status.register_boundary_key(group_idx, boundary)
                 store_output = sink.prepare_store([key], req_status.req_context)
                 if store_output is None:
+                    # A hand-off is not offered again.
+                    sink.record_allocation_failure()
                     continue
                 if store_output.keys_to_retry:
                     # A hand-off is not offered again.
@@ -204,6 +206,8 @@ class OnHandoffStoreHandler(StoreTriggerHandler):
 
             store_output = sink.prepare_store(keys, req_status.req_context)
             if store_output is None:
+                # A hand-off is not offered again.
+                sink.record_allocation_failure()
                 continue
             if store_output.keys_to_retry:
                 # A hand-off is not offered again.
