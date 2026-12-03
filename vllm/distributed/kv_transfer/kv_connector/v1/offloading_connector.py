@@ -48,7 +48,6 @@ from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig
-from vllm.v1.kv_offload.base import OffloadingSpec
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 from vllm.v1.kv_offload.factory import OffloadingSpecFactory
 from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
@@ -95,21 +94,21 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
     ):
         super().__init__(vllm_config, role, kv_cache_config)
 
-        spec = self._create_spec()
         self._kv_caches: dict[str, torch.Tensor] | None = None
         self.connector_scheduler: OffloadingConnectorScheduler | None = None
         self.connector_worker: OffloadingConnectorWorker | None = None
-        if not (
-            vllm_config.model_config.checkpoint_prepare_on_startup
-            and self.supports_checkpoint(vllm_config)
-        ):
-            self._initialize(spec)
+        self._init_tiers(defer=vllm_config.model_config.checkpoint_prepare_on_startup)
 
-    def _create_spec(self) -> OffloadingSpec:
-        config = build_offloading_config(self._vllm_config, self._kv_cache_config)
-        return OffloadingSpecFactory.create_spec(config)
+    def _init_tiers(self, *, defer: bool = False) -> None:
+        offloading_config = build_offloading_config(
+            self._vllm_config, self._kv_cache_config
+        )
+        self._canonical_layout = offloading_config.canonical_layout
+        spec = OffloadingSpecFactory.create_spec(offloading_config)
+        # Validate the spec before capture even when tier allocation is deferred.
+        if defer:
+            return
 
-    def _initialize(self, spec: OffloadingSpec) -> None:
         if self.role == KVConnectorRole.SCHEDULER:
             self.connector_scheduler = OffloadingConnectorScheduler(
                 spec, self._vllm_config, self._kv_cache_config
@@ -118,6 +117,8 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
             self.connector_worker = OffloadingConnectorWorker(
                 spec, self._vllm_config, self._kv_cache_config
             )
+            if self._kv_caches is not None:
+                self.connector_worker.register_kv_caches(self._kv_caches)
 
     def shutdown(self) -> None:
         if self.connector_worker is not None:
@@ -137,17 +138,12 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         )
 
     def checkpoint_prepare(self) -> None:
-        # The engine has drained and reset KV. Close secondary tiers before
-        # their shared primary mapping, just as on shutdown.
         self.shutdown()
         self.connector_scheduler = None
         self.connector_worker = None
 
     def checkpoint_restore(self) -> None:
-        self._initialize(self._create_spec())
-        if self.connector_worker is not None:
-            assert self._kv_caches is not None
-            self.connector_worker.register_kv_caches(self._kv_caches)
+        self._init_tiers()
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
         self._kv_caches = kv_caches

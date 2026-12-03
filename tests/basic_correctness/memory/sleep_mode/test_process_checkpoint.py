@@ -146,6 +146,10 @@ def _has_cpu_offload_mapping(worker: object) -> bool:
 @pytest.mark.parametrize("tier", ["cpu", "cpu-async", "p2p"])
 def test_checkpoint_startup_defers_offload_tiers(monkeypatch, tier):
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    config: dict[str, object] = {
+        "cpu_bytes_to_use": 128 * 1024**2,
+        "async_init": tier == "cpu-async",
+    }
     with socket.socket() as reservation:
         if tier == "p2p":
             pytest.importorskip("nixl")
@@ -153,12 +157,10 @@ def test_checkpoint_startup_defers_offload_tiers(monkeypatch, tier):
             reservation.bind(("127.0.0.1", 0))
             reservation.listen()
             host, port = reservation.getsockname()
-            config = {
-                "spec_name": "TieringOffloadingSpec",
-                "secondary_tiers": [{"type": "p2p", "host": host, "port": port}],
-            }
-        else:
-            config = {"async_init": tier == "cpu-async"}
+            config.update(
+                spec_name="TieringOffloadingSpec",
+                secondary_tiers=[{"type": "p2p", "host": host, "port": port}],
+            )
         llm = LLM(
             os.environ.get("VLLM_TEST_MODEL", "Qwen/Qwen3-0.6B"),
             enable_sleep_mode=True,
@@ -170,10 +172,7 @@ def test_checkpoint_startup_defers_offload_tiers(monkeypatch, tier):
             kv_transfer_config={
                 "kv_connector": "OffloadingConnector",
                 "kv_role": "kv_both",
-                "kv_connector_extra_config": {
-                    "cpu_bytes_to_use": 128 * 1024**2,
-                    **config,
-                },
+                "kv_connector_extra_config": config,
             },
         )
 

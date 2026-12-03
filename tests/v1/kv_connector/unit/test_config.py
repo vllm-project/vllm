@@ -14,8 +14,22 @@ from vllm.config import (
     VllmConfig,
 )
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
+    OffloadingConnector,
+)
 
 pytestmark = pytest.mark.cpu_test
+
+
+def test_direct_fs_offload_does_not_opt_in_to_checkpoints():
+    transfer = KVTransferConfig(
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={"spec_name": "FSOffloadingSpec"},
+    )
+    assert not OffloadingConnector.supports_checkpoint(
+        VllmConfig(kv_transfer_config=transfer)
+    )
 
 
 class _StubLMCacheMPConnector:

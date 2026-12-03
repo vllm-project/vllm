@@ -112,18 +112,13 @@ Secondary tiers are not supported yet on engines whose workers span several node
 
 ## Process checkpoints
 
-With `--enable-sleep-mode --checkpoint-prepare-on-startup` on CUDA, native CPU
-and multi-tier offloading wait until restore to allocate the host KV cache and
-start secondary tiers. The orchestrator can capture the process once
-`/checkpoint/status` reports `prepared`. Call `/checkpoint/restore` after
-capture to resume serving on the source, or after restoring a replica.
-
-Preparing an engine that has already served requests drains it and closes its
-offload resources. Restore creates an empty CPU tier. P2P opens a new listener
-at the configured address and port, which must be available on the destination.
-Single-tier CPU offloading with `async_init: true` can serve while workers pin
-host memory. Multi-tier offloading initializes synchronously. HiSparse uses a
-separate cache lifecycle and is outside this support.
+On CUDA, `--enable-sleep-mode --checkpoint-prepare-on-startup` defers native CPU
+and multi-tier allocation until restore. Preparing a running engine releases its
+offload resources. Restore creates an empty CPU tier and starts the configured
+secondary tiers. The P2P listener's address and port must be available on the
+destination. Single-tier CPU offloading supports asynchronous pinning with
+`async_init: true`. Multi-tier initialization is synchronous. HiSparse checkpointing
+is unsupported. See the [process checkpoint APIs](../serving/online_serving/README.md#process-checkpoint-apis).
 
 ## Direct Storage Setup
 

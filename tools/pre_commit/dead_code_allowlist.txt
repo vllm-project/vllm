@@ -145,6 +145,7 @@ vllm/distributed/kv_transfer/kv_connector/v1/moriio/moriio_engine.py:unused-attr
 vllm/distributed/kv_transfer/kv_connector/v1/moriio/moriio_engine.py:unused-attribute:MoRIIOWrapper.remote_memory_metadata
 vllm/distributed/kv_transfer/kv_connector/v1/moriio/moriio_engine.py:unused-method:MoRIIOWriter.is_scheduled
 vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py:unused-attribute:NixlBaseConnectorWorker._bidirectional_kv_xfer_enabled
+vllm/distributed/kv_transfer/kv_connector/v1/offloading_connector.py:unused-attribute:OffloadingConnector._canonical_layout
 vllm/distributed/parallel_state.py:unused-attribute:GroupCoordinator.use_device_communicator
 vllm/distributed/parallel_state.py:unused-method:GroupCoordinator.next_rank
 vllm/distributed/parallel_state.py:unused-method:GroupCoordinator.prev_rank
