@@ -2479,6 +2479,7 @@ class TestTrainerManagedPause:
             def update_weights(self, update_info):
                 if self.fail:
                     raise RuntimeError("boom")
+                super().update_weights(update_info)
 
         client = FailingUpdate()
         engine = self._engine(client)
