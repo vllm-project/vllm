@@ -9,7 +9,6 @@ from einops import rearrange
 from torch import nn
 from torch.nn.parameter import Parameter
 
-import vllm.envs as envs
 from vllm import _custom_ops as ops
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import VllmConfig
@@ -52,8 +51,9 @@ from vllm.model_executor.model_loader.weight_utils import (
 from vllm.model_executor.parameter import BasevLLMParameter, BlockQuantScaleParameter
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.models.kimi_k3.nvidia.kda_batch_invariant import (
+    KDA_BI_EXACT_POOL_SIDE_BYTES_PER_HEAD,
     KDABatchInvariantRunner,
-    init_kda_batch_invariant_pool,
+    use_kda_batch_invariant_pool,
     validate_kda_batch_invariant,
 )
 from vllm.models.kimi_k3.nvidia.kda_metadata import (
@@ -645,7 +645,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         assert kda_config.get("use_full_rank_gate", False), (
             "KimiK3DeltaAttention requires a full-rank gate"
         )
-        self.batch_invariant = bool(envs.VLLM_BATCH_INVARIANT)
+        self.batch_invariant = use_kda_batch_invariant_pool(config)
         self._projection_aux_stream = None if self.batch_invariant else aux_stream
         self._projection_events = (
             (torch.cuda.Event(), torch.cuda.Event())
@@ -727,6 +727,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         if self.batch_invariant:
             validate_kda_batch_invariant(
                 enable_prefix_caching=vllm_config.cache_config.enable_prefix_caching,
+                has_kv_transfer=vllm_config.kv_transfer_config is not None,
                 num_spec=self.num_spec,
                 use_recoverssm=self.use_recoverssm,
                 prefill_backend=backend,
@@ -865,11 +866,6 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         )
         set_weight_attrs(self.A_log, {"weight_loader": a_log_weight_loader(0)})
 
-        backend = (
-            additional_config.get("kda_prefill_backend", "auto")
-            if isinstance(additional_config, dict)
-            else "auto"
-        )
         self._flashkda_buffer_specs: (
             tuple[tuple[tuple[int, ...], torch.dtype], ...] | None
         ) = None
@@ -913,14 +909,34 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                 head_dim=self.head_dim,
                 local_projection_size=self.local_projection_size,
                 gate_lower_bound=self.gate_lower_bound,
-                A_log=self.A_log,
-                dt_bias=self.dt_bias,
-                conv_bias=self.conv1d.bias,
                 max_num_seqs=max_num_seqs,
+                device=bi_recurrent_state.device,
             )
             if bi_recurrent_state.is_cuda and not bi_recurrent_state.is_meta:
-                init_kda_batch_invariant_pool(bi_recurrent_state)
-                self._batch_invariant_runner.mark_pool_warm(bi_recurrent_state)
+                self._batch_invariant_runner.ensure_pool_initialized(bi_recurrent_state)
+            num_kda_layers = len(kda_config["kda_layers"])
+            pool_bytes = num_kda_layers * (
+                bi_recurrent_state.numel() * bi_recurrent_state.element_size()
+            )
+            side_bytes = (
+                num_kda_layers
+                * max_num_seqs
+                * self.local_num_heads
+                * KDA_BI_EXACT_POOL_SIDE_BYTES_PER_HEAD
+            )
+            total_bytes = pool_bytes + side_bytes
+            logger.info_once(
+                "Allocated KDA batch-invariant state across %d layers: "
+                "%.2f GiB total (%.2f GiB FP32 pool + %.2f GiB FlashInfer "
+                "side state) for %d requests (%.2f MiB per request); "
+                "lower --max-num-seqs if needed.",
+                num_kda_layers,
+                total_bytes / 2**30,
+                pool_bytes / 2**30,
+                side_bytes / 2**30,
+                max_num_seqs,
+                total_bytes / max_num_seqs / 2**20,
+            )
         elif self.kda_prefill_backend == "flashkda":
             T = vllm_config.scheduler_config.max_num_batched_tokens
             N = vllm_config.scheduler_config.max_num_seqs
@@ -1022,17 +1038,16 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
 
     def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
         super().bind_kv_cache(kv_cache)
-        runner = getattr(self, "_batch_invariant_runner", None)
         if (
-            getattr(self, "batch_invariant", False)
-            and runner is not None
-            and len(self.kv_cache) > 1
-            and self.kv_cache[1].is_cuda
-            and self.kv_cache[1].is_contiguous()
-            and not torch.cuda.is_current_stream_capturing()
+            self.batch_invariant
+            and self._batch_invariant_runner is not None
+            and self.bi_recurrent_state is not None
+            and self.bi_recurrent_state.is_cuda
+            and not self.bi_recurrent_state.is_meta
         ):
-            init_kda_batch_invariant_pool(self.kv_cache[1])
-            runner.mark_pool_warm(self.kv_cache[1])
+            self._batch_invariant_runner.ensure_pool_initialized(
+                self.bi_recurrent_state
+            )
 
     def forward(
         self,
@@ -1238,21 +1253,18 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             conv_weights = self.conv1d.weight.view(
                 self.conv1d.weight.size(0), self.conv1d.weight.size(2)
             )
-            bi_pool = (
-                self.kv_cache[1]
-                if len(self.kv_cache) > 1 and self.kv_cache[1].is_contiguous()
-                else self.bi_recurrent_state
-            )
-            assert bi_pool is not None
+            assert self.bi_recurrent_state is not None
             assert self._batch_invariant_runner is not None
             self._batch_invariant_runner.forward(
                 m=m,
                 mixed_qkv=mixed_qkv,
                 g1=g1,
                 beta=beta,
+                A_log=self.A_log,
+                dt_bias=self.dt_bias,
                 conv_state=conv_state,
                 conv_weights=conv_weights,
-                recurrent_state=bi_pool,
+                recurrent_state=self.bi_recurrent_state,
                 core_attn_out=core_attn_out,
             )
             core_attn_out.copy_(self.o_norm(core_attn_out, g2))

@@ -21,6 +21,7 @@ from vllm.v1.attention.backends.short_conv_attn import (
     PleShortConvAttentionMetadataBuilder,
     ShortConvAttentionMetadataBuilder,
 )
+from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.attn_utils import build_attn_metadata
@@ -86,6 +87,7 @@ class MambaHybridModelState(DefaultModelState):
     ) -> None:
         super().__init__(vllm_config, model, encoder_cache, device)
         self.cache_config = vllm_config.cache_config
+        self._active_req_ids: set[str] = set()
         self.num_accepted_tokens_gpu = torch.ones(
             self.max_num_reqs, dtype=torch.int32, device=self.device
         )
@@ -123,6 +125,7 @@ class MambaHybridModelState(DefaultModelState):
             )
 
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
+        self._active_req_ids.add(new_req_data.req_id)
         super().add_request(req_index, new_req_data)
         # Must reset the speculative acceptance count in this idx which could be stale.
         self.num_accepted_tokens_gpu[req_index].fill_(1)
@@ -136,6 +139,10 @@ class MambaHybridModelState(DefaultModelState):
             self._mamba_state_idx_gpu[req_index].fill_(
                 (new_req_data.num_computed_tokens - 1) // mamba_block_size
             )
+
+    def remove_request(self, req_id: str) -> None:
+        self._active_req_ids.discard(req_id)
+        super().remove_request(req_id)
 
     def initialize_kv_cache(
         self, kv_cache_config: KVCacheConfig, block_tables: BlockTables
@@ -342,6 +349,15 @@ class MambaHybridModelState(DefaultModelState):
             num_accepted_tokens=num_accepted_tokens,
             num_decode_draft_tokens_cpu=num_decode_draft_tokens_cpu,
         )
+        is_dummy_batch = for_capture or (
+            bool(input_batch.req_ids)
+            and input_batch.req_ids[0] not in self._active_req_ids
+        )
+        req_idx = (
+            np.full(input_batch.num_reqs, PAD_SLOT_ID, dtype=np.intp)
+            if is_dummy_batch
+            else input_batch.idx_mapping_np
+        )
         attn_metadata = build_attn_metadata(
             attn_groups=attn_groups,
             num_reqs=num_reqs,
@@ -360,7 +376,7 @@ class MambaHybridModelState(DefaultModelState):
             model_specific_attn_metadata=mamba_attn_metadata,
             for_cudagraph_capture=for_capture,
             rswa_prefix_lens=input_batch.prompt_lens,
-            req_idx=input_batch.idx_mapping_np,
+            req_idx=req_idx,
         )
         if self._use_replayssm_trackers:
             self._replayssm_query_start_loc = None

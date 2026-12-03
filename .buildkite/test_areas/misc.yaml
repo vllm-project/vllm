@@ -1048,6 +1048,7 @@ steps:
     - vllm/model_executor/kernels/linear
     - vllm/model_executor/determinism
     - vllm/models/kimi_k3/nvidia
+    - vllm/v1/worker/gpu/model_states/mamba_hybrid.py
     - vllm/utils/flashinfer.py
     - tests/v1/determinism/
   working_dir: "/vllm-workspace/"

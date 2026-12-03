@@ -13,8 +13,10 @@ RecoverSSM path implemented here instead of the Mamba2 ReplaySSM kernel.
 
 from dataclasses import dataclass, field
 from functools import cache
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
+import numpy as np
 import torch
 
 import vllm.envs as envs
@@ -22,7 +24,7 @@ from vllm.config import VllmConfig
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.flashinfer import has_flashinfer_batch_invariant_kda
-from vllm.utils.torch_utils import PIN_MEMORY, async_tensor_h2d
+from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import AttentionCGSupport, CommonAttentionMetadata
 from vllm.v1.attention.backends.gdn_attn import (
     GDNAttentionBackend,
@@ -41,6 +43,7 @@ from vllm.v1.attention.backends.utils import (
     split_decodes_and_prefills,
 )
 from vllm.v1.kv_cache_interface import MambaSpec
+from vllm.v1.worker.gpu.buffer_utils import UvaBufferPool
 
 if TYPE_CHECKING:
     from vllm.models.kimi_k3.nvidia.ops.recoverssm import (
@@ -173,6 +176,162 @@ class KDARecoverSSMCommitMetadata:
     align: KDARecoverSSMAlignMetadata | None
 
 
+_BI_KDA_CHUNK = 16
+
+
+@dataclass(slots=True)
+class KDABatchInvariantPrefillPlan:
+    conv_query_start_loc: torch.Tensor
+    conv_has_initial_state: torch.Tensor
+    conv_meta: object
+    has_valid_rows: bool
+    zero_output_first: bool
+    fresh_slots: torch.Tensor | None
+    boundary_steps: tuple[tuple[torch.Tensor, torch.Tensor], ...]
+    rem_token_indices: torch.Tensor | None
+    rem_cu_seqlens: torch.Tensor | None
+    rem_slots: torch.Tensor | None
+
+
+def _build_bi_prefill_plan(
+    *,
+    device: torch.device,
+    pref_lens: list[int],
+    pref_slots: list[int],
+    fresh_list: list[bool],
+    prior_list: list[int],
+    pref_ssm_indices: torch.Tensor,
+    reuse_qsl: torch.Tensor | None,
+    reuse_conv_meta: object | None,
+) -> KDABatchInvariantPrefillPlan:
+    cu_all = [0]
+    for length in pref_lens:
+        cu_all.append(cu_all[-1] + length)
+
+    if reuse_qsl is not None:
+        conv_qsl = reuse_qsl
+        conv_meta = reuse_conv_meta
+    else:
+        pref_qsl_cpu = torch.tensor(cu_all, dtype=torch.int32)
+        conv_qsl = async_tensor_h2d(pref_qsl_cpu, device=device, dtype=torch.int32)
+        nums_dict, batch_ptr, tco_ptr = compute_causal_conv1d_metadata(
+            pref_qsl_cpu, device=device
+        )
+        conv_meta = SimpleNamespace(
+            nums_dict=nums_dict,
+            batch_ptr=batch_ptr,
+            token_chunk_offset_ptr=tco_ptr,
+        )
+
+    conv_has_init = async_tensor_h2d(
+        [not f and s >= 0 for f, s in zip(fresh_list, pref_slots, strict=True)],
+        device=device,
+        dtype=torch.bool,
+    )
+    has_valid_rows = any(s >= 0 for s in pref_slots)
+    has_dummy_rows = any(s < 0 for s in pref_slots)
+    if not has_valid_rows:
+        return KDABatchInvariantPrefillPlan(
+            conv_query_start_loc=conv_qsl,
+            conv_has_initial_state=conv_has_init,
+            conv_meta=conv_meta,
+            has_valid_rows=False,
+            zero_output_first=True,
+            fresh_slots=None,
+            boundary_steps=(),
+            rem_token_indices=None,
+            rem_cu_seqlens=None,
+            rem_slots=None,
+        )
+
+    fresh_slot_list = [
+        s for s, f in zip(pref_slots, fresh_list, strict=True) if s >= 0 and f
+    ]
+    fresh_slots = (
+        async_tensor_h2d(fresh_slot_list, device=device, dtype=torch.int32)
+        if fresh_slot_list
+        else None
+    )
+    tokens_to_boundary = [
+        0
+        if (s < 0 or f or prior % _BI_KDA_CHUNK == 0)
+        else min(length, _BI_KDA_CHUNK - (prior % _BI_KDA_CHUNK))
+        for length, s, f, prior in zip(
+            pref_lens, pref_slots, fresh_list, prior_list, strict=True
+        )
+    ]
+
+    if not has_dummy_rows and not any(tokens_to_boundary):
+        return KDABatchInvariantPrefillPlan(
+            conv_query_start_loc=conv_qsl,
+            conv_has_initial_state=conv_has_init,
+            conv_meta=conv_meta,
+            has_valid_rows=True,
+            zero_output_first=False,
+            fresh_slots=fresh_slots,
+            boundary_steps=(),
+            rem_token_indices=None,
+            rem_cu_seqlens=async_tensor_h2d(cu_all, device=device, dtype=torch.int64),
+            rem_slots=pref_ssm_indices,
+        )
+
+    steps = []
+    for step_t in range(max(tokens_to_boundary)):
+        tok_rows = [
+            cu_all[i] + step_t
+            for i, n_bnd in enumerate(tokens_to_boundary)
+            if step_t < n_bnd
+        ]
+        step_slots = [
+            pref_slots[i]
+            for i, n_bnd in enumerate(tokens_to_boundary)
+            if step_t < n_bnd
+        ]
+        steps.append(
+            (
+                async_tensor_h2d(tok_rows, device=device, dtype=torch.int64),
+                async_tensor_h2d(step_slots, device=device, dtype=torch.int32),
+            )
+        )
+
+    rem_rows: list[int] = []
+    rem_cu = [0]
+    rem_slots_list: list[int] = []
+    for i, (length, n_bnd, slot) in enumerate(
+        zip(pref_lens, tokens_to_boundary, pref_slots, strict=True)
+    ):
+        rem = length - n_bnd
+        if slot >= 0 and rem > 0:
+            rem_rows.extend(range(cu_all[i] + n_bnd, cu_all[i] + length))
+            rem_cu.append(rem_cu[-1] + rem)
+            rem_slots_list.append(slot)
+
+    return KDABatchInvariantPrefillPlan(
+        conv_query_start_loc=conv_qsl,
+        conv_has_initial_state=conv_has_init,
+        conv_meta=conv_meta,
+        has_valid_rows=True,
+        zero_output_first=has_dummy_rows,
+        fresh_slots=fresh_slots,
+        boundary_steps=tuple(steps),
+        rem_token_indices=(
+            async_tensor_h2d(rem_rows, device=device, dtype=torch.int64)
+            if rem_rows
+            else None
+        ),
+        rem_cu_seqlens=(
+            async_tensor_h2d(rem_cu, device=device, dtype=torch.int64)
+            if rem_rows
+            else None
+        ),
+        rem_slots=(
+            async_tensor_h2d(rem_slots_list, device=device, dtype=torch.int32)
+            if rem_rows
+            else None
+        ),
+    )
+
+
 @dataclass
 class KimiK3KDAMetadata(GDNAttentionMetadata, RecoverSSMMetadata):
     spec_token_start: int | None = None
@@ -184,9 +343,7 @@ class KimiK3KDAMetadata(GDNAttentionMetadata, RecoverSSMMetadata):
         default=None, repr=False, compare=False
     )
     bi_ssm_state_indices: torch.Tensor | None = None
-    bi_prefill_lens_cpu: list[int] | None = None
-    bi_prefill_fresh_mask_cpu: torch.Tensor | None = None
-    bi_prefill_open_counts_cpu: list[int] | None = None
+    bi_prefill_plan: KDABatchInvariantPrefillPlan | None = None
 
     def commit_recoverssm_state(
         self, num_accepted_tokens: torch.Tensor
@@ -245,19 +402,17 @@ class KimiK3KDAMetadataBuilder(GDNAttentionMetadataBuilder):
         )
         self.use_recoverssm = vllm_config.cache_config.use_kda_recoverssm
         self.batch_invariant = bool(envs.VLLM_BATCH_INVARIANT)
-        self.bi_ssm_state_indices_cpu: torch.Tensor | None = None
+        self.bi_ssm_staging: UvaBufferPool | None = None
         self.bi_ssm_state_indices_gpu: torch.Tensor | None = None
         if self.batch_invariant:
             max_bi_reqs = max(
                 vllm_config.scheduler_config.max_num_seqs,
                 self.decode_cudagraph_max_bs,
             )
-            self.bi_ssm_state_indices_cpu = torch.empty(
-                (max_bi_reqs,),
-                dtype=torch.int32,
-                device="cpu",
-                pin_memory=PIN_MEMORY and device.type == "cuda",
-            )
+            if device.type == "cuda":
+                self.bi_ssm_staging = UvaBufferPool(
+                    max_bi_reqs, torch.int32, max_concurrency=4
+                )
             self.bi_ssm_state_indices_gpu = torch.empty(
                 (max_bi_reqs,),
                 dtype=torch.int32,
@@ -546,12 +701,13 @@ class KimiK3KDAMetadataBuilder(GDNAttentionMetadataBuilder):
             if num_spec_decodes > 0:
                 has_initial_state = has_initial_state[active_non_spec_mask_cpu]
                 assert non_spec_query_start_loc_cpu is not None
-            nums_dict, batch_ptr, token_chunk_offset_ptr = (
-                compute_causal_conv1d_metadata(
-                    non_spec_query_start_loc_cpu,
-                    device=query_start_loc.device,
+            if not (self.batch_invariant and num_decodes > 0):
+                nums_dict, batch_ptr, token_chunk_offset_ptr = (
+                    compute_causal_conv1d_metadata(
+                        non_spec_query_start_loc_cpu,
+                        device=query_start_loc.device,
+                    )
                 )
-            )
         else:
             has_initial_state = None
 
@@ -647,71 +803,91 @@ class KimiK3KDAMetadataBuilder(GDNAttentionMetadataBuilder):
         )
 
         bi_ssm_state_indices = None
-        bi_prefill_lens_cpu = None
-        bi_prefill_fresh_mask_cpu = None
-        bi_prefill_open_counts_cpu = None
+        bi_prefill_plan = None
         if self.batch_invariant and num_spec_decodes == 0:
             assert m.seq_lens_cpu_upper_bound is not None
             assert non_spec_state_indices_tensor is not None
+            if m.req_idx is None:
+                raise ValueError(
+                    "Kimi-K3 batch-invariant KDA requires "
+                    "CommonAttentionMetadata.req_idx."
+                )
             query_lens_cpu = query_start_loc_cpu.diff()
             num_active = int((query_lens_cpu[: num_decodes + num_prefills] > 0).sum())
+            if len(m.req_idx) < num_active:
+                raise ValueError(
+                    f"Expected at least {num_active} request slots in req_idx, "
+                    f"got {len(m.req_idx)}."
+                )
+            active_slots = np.asarray(m.req_idx[:num_active], dtype=np.int64)
+            max_num_seqs = self.vllm_config.scheduler_config.max_num_seqs
+            if num_active > 0 and bool(
+                np.any((active_slots >= max_num_seqs) | (active_slots < PAD_SLOT_ID))
+            ):
+                raise ValueError(
+                    "Kimi-K3 batch-invariant KDA request slot indices must lie in "
+                    f"[{PAD_SLOT_ID}, {max_num_seqs})."
+                )
+
             target_len = batch_size if num_prefills == 0 else num_active
+            slots_np = np.full(target_len, PAD_SLOT_ID, dtype=np.int32)
+            if num_active > 0:
+                slots_np[:num_active] = active_slots.astype(np.int32)
+
+            device = query_start_loc.device
             if (
-                self.bi_ssm_state_indices_cpu is not None
+                self.bi_ssm_staging is not None
                 and self.bi_ssm_state_indices_gpu is not None
                 and target_len <= self.bi_ssm_state_indices_gpu.shape[0]
             ):
                 gpu_buf = self.bi_ssm_state_indices_gpu[:target_len]
-                if m.req_idx is not None:
-                    num_bi_reqs = min(num_active, len(m.req_idx))
-                    cpu_buf = self.bi_ssm_state_indices_cpu[:target_len]
-                    if num_bi_reqs > 0:
-                        cpu_buf[:num_bi_reqs].copy_(
-                            torch.from_numpy(m.req_idx[:num_bi_reqs]).to(torch.int32)
-                        )
-                    if target_len > num_bi_reqs:
-                        cpu_buf[num_bi_reqs:target_len].fill_(PAD_SLOT_ID)
-                    gpu_buf.copy_(cpu_buf, non_blocking=True)
-                else:
-                    gpu_buf[:num_active].copy_(
-                        non_spec_state_indices_tensor[:num_active], non_blocking=True
+                if target_len > 0:
+                    self.bi_ssm_staging.copy_to_gpu(slots_np, out=gpu_buf)
+                    gpu_buf.masked_fill_(
+                        non_spec_state_indices_tensor[:target_len] == NULL_BLOCK_ID,
+                        PAD_SLOT_ID,
                     )
-                    if target_len > num_active:
-                        gpu_buf[num_active:target_len].fill_(PAD_SLOT_ID)
                 bi_ssm_state_indices = gpu_buf
-            elif m.req_idx is not None:
-                bi_ssm_state_indices = torch.full(
-                    (target_len,),
-                    PAD_SLOT_ID,
-                    dtype=torch.int32,
-                    device=query_start_loc.device,
-                )
-                num_bi_reqs = min(num_active, len(m.req_idx))
-                if num_bi_reqs > 0:
-                    bi_ssm_state_indices[:num_bi_reqs].copy_(
-                        torch.from_numpy(m.req_idx[:num_bi_reqs]).to(
-                            dtype=torch.int32, device=query_start_loc.device
-                        )
-                    )
             else:
-                bi_ssm_state_indices = non_spec_state_indices_tensor[:target_len]
+                bi_ssm_state_indices = async_tensor_h2d(
+                    slots_np, device=device, dtype=torch.int32
+                )
+                if target_len > 0:
+                    bi_ssm_state_indices.masked_fill_(
+                        non_spec_state_indices_tensor[:target_len] == NULL_BLOCK_ID,
+                        PAD_SLOT_ID,
+                    )
 
             if num_prefills > 0:
                 pref_end = num_decodes + num_prefills
                 pref_q_lens = query_lens_cpu[num_decodes:pref_end]
-                bi_prefill_lens_cpu = pref_q_lens.tolist()
-                bi_prefill_fresh_mask_cpu = no_prior_state[num_decodes:pref_end]
                 prior_lens = (
                     m.seq_lens_cpu_upper_bound[num_decodes:pref_end] - pref_q_lens
                 ).clamp(min=0)
-                bi_prefill_open_counts_cpu = [
-                    0 if fresh else int(prior) % 16
-                    for fresh, prior in zip(
-                        bi_prefill_fresh_mask_cpu.tolist(),
-                        prior_lens.tolist(),
-                        strict=True,
+                reuse_qsl = (
+                    non_spec_query_start_loc[: num_prefills + 1]
+                    if num_decodes == 0 and non_spec_query_start_loc is not None
+                    else None
+                )
+                reuse_conv_meta = (
+                    SimpleNamespace(
+                        nums_dict=nums_dict,
+                        batch_ptr=batch_ptr,
+                        token_chunk_offset_ptr=token_chunk_offset_ptr,
                     )
-                ]
+                    if reuse_qsl is not None
+                    else None
+                )
+                bi_prefill_plan = _build_bi_prefill_plan(
+                    device=device,
+                    pref_lens=pref_q_lens.tolist(),
+                    pref_slots=slots_np[num_decodes:pref_end].tolist(),
+                    fresh_list=no_prior_state[num_decodes:pref_end].tolist(),
+                    prior_list=prior_lens.tolist(),
+                    pref_ssm_indices=bi_ssm_state_indices[num_decodes:pref_end],
+                    reuse_qsl=reuse_qsl,
+                    reuse_conv_meta=reuse_conv_meta,
+                )
 
         return KimiK3KDAMetadata(
             num_prefills=num_prefills,
@@ -746,9 +922,7 @@ class KimiK3KDAMetadataBuilder(GDNAttentionMetadataBuilder):
             checkpoint=checkpoint,
             flashinfer_checkpoint_plan=flashinfer_checkpoint_plan,
             bi_ssm_state_indices=bi_ssm_state_indices,
-            bi_prefill_lens_cpu=bi_prefill_lens_cpu,
-            bi_prefill_fresh_mask_cpu=bi_prefill_fresh_mask_cpu,
-            bi_prefill_open_counts_cpu=bi_prefill_open_counts_cpu,
+            bi_prefill_plan=bi_prefill_plan,
         )
 
 

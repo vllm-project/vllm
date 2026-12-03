@@ -102,6 +102,7 @@ from vllm.models.kimi_k3.common.dsa_cache import packed_dsa_block_size
 from vllm.models.kimi_k3.nvidia.dsa import KimiK3DSAAttention
 from vllm.models.kimi_k3.nvidia.gqa_draft import GQADraftKVCacheGrouping
 from vllm.models.kimi_k3.nvidia.kda import KimiK3DeltaAttention
+from vllm.models.kimi_k3.nvidia.kda_batch_invariant import use_kda_batch_invariant_pool
 from vllm.models.kimi_k3.nvidia.latent_moe_runner import (
     LatentMoERunner,
 )
@@ -1648,14 +1649,7 @@ class KimiLinearForCausalLM(
             vllm_config.cache_config.mamba_cache_dtype,
             vllm_config.cache_config.mamba_ssm_cache_dtype,
         )
-        kda_cfg = getattr(
-            vllm_config.model_config.hf_config, "linear_attn_config", None
-        )
-        if (
-            envs.VLLM_BATCH_INVARIANT
-            and isinstance(kda_cfg, dict)
-            and kda_cfg.get("use_full_rank_gate", False)
-        ):
+        if use_kda_batch_invariant_pool(vllm_config.model_config.hf_config):
             return (dtypes[0],)
         return dtypes
 
@@ -1678,12 +1672,7 @@ class KimiLinearForCausalLM(
             conv_kernel_size=hf_config.linear_attn_config["short_conv_kernel_size"],
             num_spec=num_spec,
         )
-        kda_cfg = getattr(hf_config, "linear_attn_config", None)
-        if (
-            envs.VLLM_BATCH_INVARIANT
-            and isinstance(kda_cfg, dict)
-            and kda_cfg.get("use_full_rank_gate", False)
-        ):
+        if use_kda_batch_invariant_pool(hf_config):
             return (shapes[0],)
         return shapes
 
