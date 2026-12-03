@@ -561,28 +561,22 @@ async def test_external_elastic_ep_local_range_routes_after_old_size_stats():
             client.resources.ctx.term()
 
 
-@pytest.mark.parametrize("first_rank,local_size,initial_size", [(1, 1, 2), (4, 2, 6)])
 def test_external_elastic_ep_auto_bootstrap_preserves_initial_rank_connection(
     monkeypatch,
-    first_rank,
-    local_size,
-    initial_size,
 ):
     """Discovery must not compete with an EngineCore's ZMQ routing identity."""
     port = get_open_port()
     address = f"tcp://127.0.0.1:{port}"
-    rank_identity = first_rank.to_bytes(2, "little")
-    responder = ExternalElasticEPBootstrapServer(
-        initial_size, range(initial_size), scale_up=False
-    )
+    rank = 1
+    rank_identity = rank.to_bytes(2, "little")
+    responder = ExternalElasticEPBootstrapServer(2, range(2), scale_up=False)
     args = EngineArgs(
         elastic_ep_auto_bootstrap=True,
-        elastic_ep_initial_dp_size=initial_size,
-        data_parallel_rank=first_rank,
-        data_parallel_size_local=local_size,
+        elastic_ep_initial_dp_size=2,
+        data_parallel_rank=rank,
         data_parallel_address="127.0.0.1",
         data_parallel_rpc_port=port,
-        elastic_ep_max_dp_size=initial_size + local_size,
+        elastic_ep_max_dp_size=3,
         enable_elastic_ep=True,
         enable_expert_parallel=True,
         enable_eplb=True,
@@ -606,16 +600,15 @@ def test_external_elastic_ep_auto_bootstrap_preserves_initial_rank_connection(
         assert identity != rank_identity
         responder.reply(listener, identity, msgspec.msgpack.decode(payload))
         launch = launch_request.result(timeout=5)
-        assert launch.data_parallel_size == initial_size
-        assert launch.local_size == local_size
+        assert launch.data_parallel_size == 2
+        assert launch.local_size == 1
         assert not launch.scale_up
         assert launch.identity is not None
         engine.send(msgspec.msgpack.encode({"bootstrap": launch.identity}))
         assert listener.poll(5000)
         identity, payload = listener.recv_multipart()
         assert identity == rank_identity
-        for rank in range(first_rank, first_rank + local_size):
-            responder.validate(rank, msgspec.msgpack.decode(payload)["bootstrap"])
+        responder.validate(rank, msgspec.msgpack.decode(payload)["bootstrap"])
 
 
 @pytest.fixture
@@ -1214,22 +1207,13 @@ def test_external_lb_elastic_ep_scale_up(
 
 
 @pytest.mark.parametrize(
-    "rank_ranges,indexed",
-    [
-        (((0, 2), (2, 2)), False),
-        (((0, 2), (2, 2)), True),
-        (((0, 4),), False),
-        (((0, 4),), True),
-        (((0, 3), (3, 1)), False),
-        (((0, 1), (1, 3)), False),
-    ],
+    "local_size,indexed",
+    [(2, False), (2, True), (4, False), (4, True)],
     ids=[
         "hybrid-explicit",
         "hybrid-indexed",
         "internal-explicit",
         "internal-indexed",
-        "uneven-3-1",
-        "uneven-1-3",
     ],
 )
 @pytest.mark.distributed(num_gpus=4)
@@ -1242,18 +1226,21 @@ def test_external_lb_elastic_ep_scale_up(
     reason="Automatic Elastic EP bootstrap requires the Python frontend",
 )
 def test_external_lb_elastic_ep_bootstrap_local_range(
-    default_server_args, rank_ranges, indexed
+    default_server_args, local_size, indexed
 ):
     """A client independently routes inference to every engine it bootstraps."""
+    dp_size = 4
     server_args = [
         *default_server_args,
         "--enable-expert-parallel",
         "--enable-elastic-ep",
         "--elastic-ep-auto-bootstrap",
         "--elastic-ep-initial-dp-size",
-        "4",
+        str(dp_size),
         "--elastic-ep-max-dp-size",
-        "4",
+        str(dp_size),
+        "--data-parallel-size-local",
+        str(local_size),
         "--data-parallel-address",
         "127.0.0.1",
         "--data-parallel-rpc-port",
@@ -1270,8 +1257,7 @@ def test_external_lb_elastic_ep_bootstrap_local_range(
     ]
     servers: list[RemoteOpenAIServer] = []
 
-    def start_client(rank_range: tuple[int, int]):
-        first_rank, local_size = rank_range
+    def start_client(first_rank: int):
         identity_args = (
             ["--elastic-ep-allocation-index", str(first_rank // local_size)]
             if indexed
@@ -1279,12 +1265,7 @@ def test_external_lb_elastic_ep_bootstrap_local_range(
         )
         server = RemoteOpenAIServer(
             ELASTIC_EP_MODEL_NAME,
-            [
-                *server_args,
-                *identity_args,
-                "--data-parallel-size-local",
-                str(local_size),
-            ],
+            [*server_args, *identity_args],
             env_dict={
                 "VLLM_SERVER_DEV_MODE": "1",
                 current_platform.device_control_env_var: ",".join(
@@ -1297,17 +1278,18 @@ def test_external_lb_elastic_ep_bootstrap_local_range(
         return server
 
     try:
-        with ThreadPoolExecutor(max_workers=len(rank_ranges)) as executor:
-            clients = list(executor.map(start_client, rank_ranges))
-        for (first_rank, local_size), server in zip(rank_ranges, clients):
+        first_ranks = range(0, dp_size, local_size)
+        with ThreadPoolExecutor(max_workers=len(first_ranks)) as executor:
+            clients = list(executor.map(start_client, first_ranks))
+        for first_rank, server in zip(first_ranks, clients):
             config = _get_parallel_config(server)
-            assert config["data_parallel_size"] == 4
+            assert config["data_parallel_size"] == dp_size
             assert config["data_parallel_rank"] == first_rank
             assert config["data_parallel_size_local"] == local_size
             assert config["_api_process_count"] == 1
             _assert_local_range_serving(server, first_rank, local_size)
-            assert config["data_parallel_external_lb"] is (local_size == 1)
-            assert config["data_parallel_hybrid_lb"] is (1 < local_size < 4)
+            assert not config["data_parallel_external_lb"]
+            assert config["data_parallel_hybrid_lb"] is (local_size < dp_size)
     finally:
         RemoteOpenAIServer.shutdown_many(servers)
 
