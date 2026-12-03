@@ -852,13 +852,23 @@ def test_public_mixed_proposal_excludes_prefill_from_model_and_lookup_then_scatt
     lookup_calls = []
 
     def lookup(
-        tokens, lengths, mapping, drafts, out, extended, sampled, rejected, *args
+        tokens,
+        lengths,
+        mapping,
+        drafts,
+        out,
+        extended,
+        sampled,
+        rejected,
+        *args,
+        scratch=None,
     ):
         lookup_calls.append(mapping.tolist())
         assert mapping.tolist() == [2, 1]
         assert len(drafts) == len(out) == 2
         assert sampled.tolist() == [3, 0]
         assert rejected.tolist() == [2, 1]
+        assert scratch is proposal.lookup_scratch
         steps = min(9, budget)
         assert args[1] == steps
         out[:, :steps].copy_(drafts[:, :steps])
@@ -901,6 +911,8 @@ def test_public_mixed_proposal_excludes_prefill_from_model_and_lookup_then_scatt
     proposal.full_batch_drafts = torch.full((8, 15), 999, dtype=torch.int64)
     proposal.lookup_extended = torch.ones(8, dtype=torch.int32)
     proposal.lookup_stats = torch.zeros(6, dtype=torch.int64)
+    proposal.lookup_scratch = torch.zeros((8, 2), dtype=torch.int64)
+    proposal.lookup_scratch[:, 0] = -1
     proposal.lookup_min = 1
     proposal.lookup_max = 8
     proposal.prefill_req_indices = torch.empty(8, dtype=torch.int64)

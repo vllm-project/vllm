@@ -23,11 +23,17 @@ def make_speculator():
     path = Path(__file__).resolve().parents[3] / (
         "vllm/v1/worker/gpu/spec_decode/gemma4/prompt_lookup.py"
     )
+    tree = ast.parse(path.read_text()).body
     cls = next(
         node
-        for node in ast.parse(path.read_text()).body
+        for node in tree
         if isinstance(node, ast.ClassDef)
         and node.name == "Gemma4PromptLookupSpeculator"
+    )
+    scratch_fn = next(
+        node
+        for node in tree
+        if isinstance(node, ast.FunctionDef) and node.name == "new_lookup_scratch"
     )
 
     class Parent:
@@ -66,7 +72,7 @@ def make_speculator():
             self.draft_tokens[:count].fill_(7)
             return self.draft_tokens[:count]
 
-    lookup = Mock(side_effect=lambda *args: args[4].fill_(13))
+    lookup = Mock(side_effect=lambda *args, **kwargs: args[4].fill_(13))
     namespace = {
         "Gemma4Speculator": Parent,
         "torch": torch,
@@ -91,7 +97,10 @@ def make_speculator():
         compile(ast.Module(body=[policy], type_ignores=[]), str(helper_path), "exec"),
         namespace,
     )
-    exec(compile(ast.Module(body=[cls], type_ignores=[]), str(path), "exec"), namespace)
+    exec(
+        compile(ast.Module(body=[scratch_fn, cls], type_ignores=[]), str(path), "exec"),
+        namespace,
+    )
 
     def make(
         limits=(1, 1, 1, 1),
@@ -363,3 +372,8 @@ def test_mixed_compaction_requires_known_text_only_token_inputs(
     assert len(spec.calls) == 1 and not spec.subset_calls
     assert result.tolist() == [[13] * 15] * batch.num_reqs
     lookup.assert_called_once()
+    assert lookup.call_args.kwargs["scratch"] is spec.lookup_scratch
+    assert spec.lookup_scratch.shape == (4, 2)
+    assert spec.lookup_scratch.dtype == torch.int64
+    assert spec.lookup_scratch[:, 0].eq(-1).all()
+    assert spec.lookup_scratch[:, 1].eq(0).all()

@@ -9,7 +9,7 @@ to the request's tokens (prompt and output), finds the latest earlier
 occurrence of the longest trailing n-gram of that sequence, from
 `PROMPT_LOOKUP_MAX` tokens down to `PROMPT_LOOKUP_MIN`, and copies the tokens
 that followed it. Where no occurrence exists, the slots repeat MTP's last
-token.
+token. `LOOKUP_SPLITS` programs share each request's search.
 
 The lookup never changes MTP's tokens, so it only adds tokens on steps that
 accept MTP's whole draft. The extra slots are verified whatever they hold, so a
@@ -48,6 +48,12 @@ LOG_EVERY = 4096
 STATS = ("verified", "accepted", "extended", "extension_accepted", "lookups", "found")
 
 
+# Programs that share a request's lookup, each scanning a slice of its tokens
+# in blocks of LOOKUP_BLOCK candidates.
+LOOKUP_SPLITS = 32
+LOOKUP_BLOCK = 1024
+
+
 @triton.jit
 def _prompt_lookup_kernel(
     token_ids_ptr,
@@ -62,14 +68,17 @@ def _prompt_lookup_kernel(
     num_sampled_ptr,
     num_rejected_ptr,
     stats_ptr,
+    scratch_ptr,
     MIN_N: tl.constexpr,
     MAX_N: tl.constexpr,
     M: tl.constexpr,
     K: tl.constexpr,
     K_PAD: tl.constexpr,
     BLOCK: tl.constexpr,
+    SPLITS: tl.constexpr,
 ):
     batch = tl.program_id(0)
+    split = tl.program_id(1)
     slots = tl.arange(0, K_PAD)
     in_draft = slots < K
     mtp = tl.load(draft_ptr + batch * draft_stride + slots, mask=slots < M, other=0)
@@ -77,33 +86,28 @@ def _prompt_lookup_kernel(
     padded = tl.where(slots < M, mtp, last)
     req = tl.load(idx_mapping_ptr + batch)
     if req < 0:
-        tl.store(out_ptr + batch * out_stride + slots, padded, mask=in_draft)
+        if split == 0:
+            tl.store(out_ptr + batch * out_stride + slots, padded, mask=in_draft)
         return
-
-    # Account for the draft just verified: a step that verified all K slots
-    # sampled its accepted tokens plus one and rejected the rest.
-    num_sampled = tl.load(num_sampled_ptr + batch)
-    verified = num_sampled + tl.load(num_rejected_ptr + batch) == K + 1
-    accepted = (num_sampled - 1).to(tl.int64)
-    was_extended = tl.load(extended_ptr + req) != 0
-    one = tl.full((), 1, tl.int64)
-    tl.atomic_add(stats_ptr + 0, one, mask=verified)
-    tl.atomic_add(stats_ptr + 1, accepted, mask=verified)
-    tl.atomic_add(stats_ptr + 2, one, mask=verified & was_extended)
-    extension = tl.maximum(accepted - M, 0)
-    tl.atomic_add(stats_ptr + 3, extension, mask=verified & was_extended)
 
     # The sequence to continue is the request's tokens followed by MTP's draft.
     # Candidates are positions `end` of the request's tokens right after an
     # n-gram equal to that sequence's tail: the longest match wins, then the
-    # latest position.
+    # latest position. Each program scores the candidates of one slice; short
+    # rows leave the last programs without one.
     length = tl.load(total_len_ptr + req)
     row = token_ids_ptr + req.to(tl.int64) * token_ids_stride
+    chunk = tl.cdiv(tl.cdiv(length, SPLITS), BLOCK) * BLOCK
+    num_slices = tl.maximum(tl.cdiv(length, tl.maximum(chunk, 1)), 1)
+    if split >= num_slices:
+        return
+    lo = split * chunk
+    hi = tl.minimum(lo + chunk, length)
     best = tl.full((), -1, tl.int64)
     offsets = tl.arange(0, BLOCK)
-    for start in range(0, length, BLOCK):
+    for start in range(lo, hi, BLOCK):
         end = start + offsets
-        alive = (end >= MIN_N) & (end < length)
+        alive = (end >= MIN_N) & (end < hi)
         matched = tl.zeros((BLOCK,), tl.int64)
         for i in tl.static_range(MAX_N):
             token = tl.load(
@@ -122,6 +126,29 @@ def _prompt_lookup_kernel(
         score = tl.where(matched >= MIN_N, matched * 2147483648 + end, -1)
         best = tl.maximum(best, tl.max(score, axis=0))
 
+    # The slices merge their best candidates; the last program to finish
+    # writes the draft and returns the scratch to its initial state.
+    best_ptr = scratch_ptr + 2 * batch
+    arrivals_ptr = best_ptr + 1
+    tl.atomic_max(best_ptr, best, mask=best >= 0, sem="acq_rel", scope="gpu")
+    if tl.atomic_add(arrivals_ptr, 1, sem="acq_rel", scope="gpu") != num_slices - 1:
+        return
+    best = tl.atomic_xchg(best_ptr, -1, sem="acq_rel", scope="gpu")
+    tl.atomic_xchg(arrivals_ptr, 0, sem="acq_rel", scope="gpu")
+
+    # Account for the draft just verified: a step that verified all K slots
+    # sampled its accepted tokens plus one and rejected the rest.
+    num_sampled = tl.load(num_sampled_ptr + batch)
+    verified = num_sampled + tl.load(num_rejected_ptr + batch) == K + 1
+    accepted = (num_sampled - 1).to(tl.int64)
+    was_extended = tl.load(extended_ptr + req) != 0
+    one = tl.full((), 1, tl.int64)
+    tl.atomic_add(stats_ptr + 0, one, mask=verified)
+    tl.atomic_add(stats_ptr + 1, accepted, mask=verified)
+    tl.atomic_add(stats_ptr + 2, one, mask=verified & was_extended)
+    extension = tl.maximum(accepted - M, 0)
+    tl.atomic_add(stats_ptr + 3, extension, mask=verified & was_extended)
+
     found = best >= 0
     match_end = tl.where(found, best % 2147483648, 0)
     available = tl.where(found, tl.minimum(length - match_end, K - M), 0)
@@ -139,6 +166,14 @@ def _prompt_lookup_kernel(
     tl.atomic_add(stats_ptr + 5, found.to(tl.int64))
 
 
+def new_lookup_scratch(max_num_reqs: int, device: torch.device) -> torch.Tensor:
+    """The scratch `prompt_lookup` merges its slices in: [max_num_reqs, 2]
+    int64, each batch row's best candidate (-1) and its finished slices (0)."""
+    scratch = torch.zeros((max_num_reqs, 2), dtype=torch.int64, device=device)
+    scratch[:, 0] = -1
+    return scratch
+
+
 def prompt_lookup(
     token_ids: torch.Tensor,
     total_len: torch.Tensor,
@@ -152,6 +187,7 @@ def prompt_lookup(
     mtp_steps: int,
     min_n: int,
     max_n: int,
+    scratch: torch.Tensor | None = None,
 ) -> None:
     """Write into `out` each request's draft: MTP's first `mtp_steps` tokens,
     then the lookup's continuation.
@@ -173,12 +209,24 @@ def prompt_lookup(
         mtp_steps: the draft slots MTP filled.
         min_n: the shortest tail to look up.
         max_n: the longest tail to look up.
+        scratch: from `new_lookup_scratch` with at least `num_reqs` rows,
+            left as found. Without it, the call allocates its own.
 
     """
     num_reqs, k = draft.shape
     if num_reqs == 0:
         return
-    _prompt_lookup_kernel[(num_reqs,)](
+    if scratch is None:
+        scratch = new_lookup_scratch(num_reqs, draft.device)
+    assert (
+        scratch.ndim == 2
+        and scratch.shape[0] >= num_reqs
+        and scratch.shape[1] == 2
+        and scratch.dtype == torch.int64
+        and scratch.is_contiguous()
+        and scratch.device == draft.device
+    )
+    _prompt_lookup_kernel[(num_reqs, LOOKUP_SPLITS)](
         token_ids,
         token_ids.stride(0),
         total_len,
@@ -191,12 +239,14 @@ def prompt_lookup(
         num_sampled,
         num_rejected,
         stats,
+        scratch,
         MIN_N=min_n,
         MAX_N=max_n,
         M=mtp_steps,
         K=k,
         K_PAD=triton.next_power_of_2(k),
-        BLOCK=1024,
+        BLOCK=LOOKUP_BLOCK,
+        SPLITS=LOOKUP_SPLITS,
         num_warps=4,
     )
 
@@ -229,6 +279,7 @@ class Gemma4PromptLookupSpeculator(Gemma4Speculator):
             self.max_num_reqs, dtype=torch.int32, device=device
         )
         self.lookup_stats = torch.zeros(len(STATS), dtype=torch.int64, device=device)
+        self.lookup_scratch = new_lookup_scratch(self.max_num_reqs, device)
         self.token_ids: torch.Tensor | None = None
         self.total_len: torch.Tensor | None = None
         self.prompt_len_np: np.ndarray | None = None
@@ -465,6 +516,7 @@ class Gemma4PromptLookupSpeculator(Gemma4Speculator):
             mtp_steps,
             self.lookup_min,
             self.lookup_max,
+            scratch=self.lookup_scratch,
         )
         self.steps += 1
         if self.steps % LOG_EVERY == 0:
