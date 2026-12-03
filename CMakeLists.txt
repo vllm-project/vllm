@@ -1574,6 +1574,7 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
     "csrc/rocm/skinny_gemms.cu"
     "csrc/rocm/skinny_gemms_int4.cu"
     "csrc/rocm/attention_dispatch.cu"
+    "csrc/rocm/rccl_quant_ar.cu"
     "csrc/rocm/attention_paged_attn_h64_f16_auto.cu"
     "csrc/rocm/attention_paged_attn_h128_f16_auto.cu"
     "csrc/rocm/attention_paged_attn_h64_bf16_auto.cu"
