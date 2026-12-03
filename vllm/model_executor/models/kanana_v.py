@@ -20,7 +20,6 @@ from transformers.models.qwen2_vl.configuration_qwen2_vl import Qwen2VLVisionCon
 from vllm.config import VllmConfig
 from vllm.config.multimodal import MultiModalDummyOptions
 from vllm.inputs import MultiModalDataDict
-from vllm.logger import init_logger
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import (
     MultiModalFieldConfig,
@@ -43,8 +42,6 @@ from vllm.utils.torch_utils import async_tensor_h2d
 from .interfaces import MultiModalEmbeddings, SupportsMultiModal, SupportsPP
 from .qwen2_vl import Qwen2VisionTransformer
 from .utils import AutoWeightsLoader, init_vllm_registered_model, maybe_prefix
-
-logger = init_logger(__name__)
 
 
 class KananaVImagePixelInputs(TensorSchema):

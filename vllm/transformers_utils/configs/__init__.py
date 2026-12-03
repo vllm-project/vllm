@@ -14,6 +14,7 @@ from __future__ import annotations
 import importlib
 
 _CLASS_TO_MODULE: dict[str, str] = {
+    "Alpamayo2EdgeConfig": "vllm.transformers_utils.configs.alpamayo2_edge",
     "Alpamayo2SuperConfig": "vllm.transformers_utils.configs.alpamayo2_super",
     "BagelConfig": "vllm.transformers_utils.configs.bagel",
     "BailingMoeV3TextConfig": "vllm.transformers_utils.configs.bailing_moe_v3_vl",
@@ -41,6 +42,7 @@ _CLASS_TO_MODULE: dict[str, str] = {
     "HYV4VLVisionConfig": "vllm.transformers_utils.configs.hy_v4",
     "IsaacConfig": "vllm.transformers_utils.configs.isaac",
     "MiDashengLMConfig": "vllm.transformers_utils.configs.midashenglm",
+    "MiniCPM5MoEConfig": "vllm.transformers_utils.configs.minicpm5_moe",
     "MingV3ASRConfig": "vllm.transformers_utils.configs.ming_v3_asr",
     "MiniMaxM3MTPConfig": "vllm.transformers_utils.configs.minimax_m3",
     "Moondream3Config": "vllm.transformers_utils.configs.moondream3",
@@ -93,6 +95,7 @@ _CLASS_TO_MODULE: dict[str, str] = {
 }
 
 __all__ = [
+    "Alpamayo2EdgeConfig",
     "Alpamayo2SuperConfig",
     "BagelConfig",
     "BailingMoeV3TextConfig",
@@ -117,6 +120,7 @@ __all__ = [
     "HyperCLOVAXConfig",
     "IsaacConfig",
     "MiDashengLMConfig",
+    "MiniCPM5MoEConfig",
     "MingV3ASRConfig",
     "MiniMaxM3MTPConfig",
     "MiniMaxM3VLConfig",
