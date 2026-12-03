@@ -152,6 +152,8 @@ pub enum DecodedTextEvent {
     Start {
         /// The actual prompt token IDs for this request.
         prompt_token_ids: Arc<[u32]>,
+        /// Cache accounting from the first engine output.
+        prompt_cache_usage: PromptCacheUsage,
         /// Once-only prompt logprobs metadata, when requested.
         ///
         /// The first prompt token is carried separately because it has no left
@@ -259,6 +261,7 @@ pub async fn decoded_text_event_stream(
 
             y.yield_ok(DecodedTextEvent::Start {
                 prompt_token_ids: prompt_token_ids.clone(),
+                prompt_cache_usage,
                 prompt_logprobs: output
                     .prompt_logprobs()
                     .map(|logprobs| {
@@ -683,6 +686,7 @@ mod tests {
                 expected: vec![
                     DecodedTextEvent::Start {
                         prompt_token_ids: Arc::clone(&prompt),
+                        prompt_cache_usage: Default::default(),
                         prompt_logprobs: None,
                         prompt_token_id_logprobs: None,
                     },
@@ -728,6 +732,7 @@ mod tests {
                 expected: vec![
                     DecodedTextEvent::Start {
                         prompt_token_ids: Arc::clone(&prompt),
+                        prompt_cache_usage: Default::default(),
                         prompt_logprobs: None,
                         prompt_token_id_logprobs: None,
                     },

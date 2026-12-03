@@ -33,10 +33,12 @@ model:
 
 features:
   tool_calling:
-    description: "OpenAI harmony tool-call parser with automatic tool choice"
+    description: "OpenAI harmony tool-call and reasoning parsers with automatic tool choice"
     args:
       - "--tool-call-parser"
       - "openai"
+      - "--reasoning-parser"
+      - "openai_gptoss"
       - "--enable-auto-tool-choice"
 
   spec_decoding:
@@ -176,6 +178,7 @@ guide: |
     --max-num-batched-tokens 16384 \
     --gpu-memory-utilization 0.8 \
     --tool-call-parser openai \
+    --reasoning-parser openai_gptoss \
     --enable-auto-tool-choice
   ```
 
@@ -228,7 +231,7 @@ guide: |
   For user-defined function calling (toggle the **Tool Calling** feature above, or pass manually):
 
   ```bash
-  vllm serve openai/gpt-oss-20b --tool-call-parser openai --enable-auto-tool-choice
+  vllm serve openai/gpt-oss-20b --tool-call-parser openai --reasoning-parser openai_gptoss --enable-auto-tool-choice
   ```
 
   ## Reasoning effort
