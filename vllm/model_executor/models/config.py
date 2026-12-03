@@ -1024,12 +1024,14 @@ class ErgoForCausalLMConfig(VerifyAndUpdateConfig):
 
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
-        # The per-expert output norm hooks into TRTLLM-Gen on SM100; elsewhere
-        # the MXFP4 auto pick (Humming on SM90) has no hook, so use Marlin.
+        # The per-expert output norm hooks into TRTLLM-Gen on SM100; on other
+        # CUDA GPUs the MXFP4 auto pick (Humming on SM90) has no hook, so use
+        # Marlin.
         kernel_config = vllm_config.kernel_config
         if (
             vllm_config.model_config.quantization == "mxfp4"
             and kernel_config.moe_backend == "auto"
+            and current_platform.is_cuda()
             and not current_platform.is_device_capability_family(100)
         ):
             kernel_config.moe_backend = "marlin"
