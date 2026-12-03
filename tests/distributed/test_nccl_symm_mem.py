@@ -282,6 +282,7 @@ def _llm_etp_allreduce_worker(rank: int, port: int, checkpoint: str) -> None:
         assert tp.unique_name != etp.unique_name
         comm = etp.device_communicator
         assert isinstance(comm, CudaCommunicator)
+        cuda_comm: CudaCommunicator = comm
         assert comm.pynccl_comm is not None and not comm.pynccl_comm.disabled
         assert is_symmetric_memory_enabled() and get_nccl_mem_pool() is not None
         all_reduce = torch.ops.vllm.all_reduce.default
@@ -298,7 +299,7 @@ def _llm_etp_allreduce_worker(rank: int, port: int, checkpoint: str) -> None:
                 x = args[0]
                 assert should_nccl_symm_mem_allreduce(etp.world_size, x)
                 assert not torch.cuda.is_current_stream_capturing()
-                fi_ar = comm.fi_ar_comm
+                fi_ar = cuda_comm.fi_ar_comm
                 assert fi_ar is None or fi_ar.disabled or not fi_ar.should_use_fi_ar(x)
 
                 # With at most one nonzero shard per row, the sum is exact.
