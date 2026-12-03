@@ -5,6 +5,7 @@
 from collections.abc import Callable
 from functools import cache
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 
@@ -21,6 +22,8 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 from vllm.platforms import current_platform
+from vllm.triton_utils import tl, triton
+from vllm.triton_utils import tldevice as libdevice
 from vllm.utils.flashinfer import has_flashinfer
 
 logger = init_logger(__name__)
@@ -51,6 +54,48 @@ def _topk(scores: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
     if impl is None or not scores.is_cuda:
         return torch.topk(scores, k, dim=-1)
     return impl(scores, k, sorted=True, deterministic=True)
+
+
+@triton.jit
+def _soft_cap_kernel(x_ptr, stride, n_cols, inv_cap, cap, BLOCK: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    mask = cols < n_cols
+    ptrs = x_ptr + row * stride + cols
+    x = tl.load(ptrs, mask=mask)
+    tl.store(ptrs, libdevice.tanh(x * inv_cap) * cap, mask=mask)
+
+
+def soft_cap_(logits: torch.Tensor, cap: float) -> torch.Tensor:
+    """In-place `tanh(logits / cap) * cap`.
+
+    fp32 CUDA logits take one Triton pass instead of three. It is bitwise equal
+    to `div_(cap).tanh_().mul_(cap)`, as torch divides by a scalar as a multiply
+    by its fp32 reciprocal and `tanh_` is libdevice `tanhf`.
+    """
+    if not (
+        current_platform.is_cuda()
+        and logits.is_cuda
+        and logits.dtype == torch.float32
+        and logits.dim() == 2
+        and logits.stride(-1) == 1
+    ):
+        return logits.div_(cap).tanh_().mul_(cap)
+    if logits.numel():
+        block = 4096
+        rows, cols = logits.shape
+        _soft_cap_kernel[(rows, triton.cdiv(cols, block))](
+            logits,
+            logits.stride(0),
+            cols,
+            float(np.float32(1) / np.float32(cap)),
+            float(np.float32(cap)),
+            BLOCK=block,
+            num_warps=8,
+            enable_fp_fusion=False,
+            enable_reflect_ftz=False,
+        )
+    return logits
 
 
 # --8<-- [start:logits_processor]
@@ -115,9 +160,9 @@ class LogitsProcessor(PluggableLayer):
                 # logits-sized tensor is live.
                 if self.logits_as_input:
                     logits = logits / self.soft_cap
+                    logits.tanh_().mul_(self.soft_cap)
                 else:
-                    logits.div_(self.soft_cap)
-                logits.tanh_().mul_(self.soft_cap)
+                    soft_cap_(logits, self.soft_cap)
 
             if self.scale != 1.0:
                 logits *= self.scale
@@ -239,7 +284,7 @@ class LogitsProcessor(PluggableLayer):
         logits = self._apply_head(lm_head, hidden_states, embedding_bias)
         # In place, so that no second logits-sized tensor is live.
         if self.soft_cap is not None:
-            logits.div_(self.soft_cap).tanh_().mul_(self.soft_cap)
+            soft_cap_(logits, self.soft_cap)
         if self.scale != 1.0:
             logits *= self.scale
 
@@ -297,7 +342,7 @@ class LogitsProcessor(PluggableLayer):
         logits = self._apply_head(lm_head, hidden_states, embedding_bias)
         if return_log_probs:
             if self.soft_cap is not None:
-                logits = torch.tanh(logits / self.soft_cap) * self.soft_cap
+                soft_cap_(logits, self.soft_cap)
             if self.scale != 1.0:
                 logits = logits * self.scale
 
