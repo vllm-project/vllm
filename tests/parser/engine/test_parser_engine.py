@@ -1955,6 +1955,45 @@ class TestCoercionInstabilityRegression:
         parsed = _run_streaming_tool(engine, "f", list(payload))
         assert parsed == expected
 
+    @pytest.mark.parametrize(
+        "items_raw, expected_items",
+        [
+            ('["1","2","3"]', [1, 2, 3]),
+            ("[1,2,3]", [1, 2, 3]),
+        ],
+    )
+    def test_delimited_member_not_recoerced_as_following_field_grows(
+        self, monkeypatch, items_raw, expected_items
+    ):
+        """A comma-delimited earlier member must be coerced once, not on
+        every character streamed into a later field."""
+        tool = _make_tool(
+            "f",
+            {
+                "items": {"type": "array", "items": {"type": "integer"}},
+                "note": {"type": "string"},
+            },
+        )
+        cfg = _converter_config(lambda raw, partial: raw)
+        engine = _make_engine(cfg, tools=[tool])
+
+        orig = ParserEngine._coerce_value
+        list_calls = 0
+
+        def counting(value, schema):
+            nonlocal list_calls
+            if isinstance(value, list):
+                list_calls += 1
+            return orig(value, schema)
+
+        monkeypatch.setattr(ParserEngine, "_coerce_value", staticmethod(counting))
+
+        note = "a" * 520
+        payload = f'{{"items":{items_raw},"note":"{note}"}}'
+        parsed = _run_streaming_tool(engine, "f", list(payload))
+        assert parsed == {"items": expected_items, "note": note}
+        assert list_calls == 1
+
 
 _DROP_VOCAB: dict[str, int] = {
     **_VOCAB,

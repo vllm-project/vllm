@@ -15,6 +15,12 @@ import pytest
 
 from tests.parser.engine.conftest import make_mock_tokenizer
 from tests.parser.engine.trace_builder import _GRANITE_SCENARIOS, _build_granite
+from vllm.entrypoints.openai.chat_completion.protocol import (
+    ChatCompletionRequest,
+    ChatCompletionToolsParam,
+    FunctionDefinition,
+)
+from vllm.parser.engine.parser_engine import ParserEngine
 from vllm.parser.granite import GraniteParser, _granite_arg_converter
 
 TOOL_TOKEN = "<|tool_call|>"
@@ -224,6 +230,57 @@ class TestStreaming:
         text = f'{TOOL_TOKEN} [{{"name": "func", "arguments": {{"a": 1'
         results = _stream(parser, mock_request, text, 3)
         assert TOOL_TOKEN not in _collect_content(results)
+
+    def test_streaming_coercion_does_not_recoerce_earlier_array(
+        self, mock_tokenizer, monkeypatch
+    ):
+        req = ChatCompletionRequest(
+            model="granite",
+            messages=[{"role": "user", "content": "x"}],
+            tools=[
+                ChatCompletionToolsParam(
+                    function=FunctionDefinition(
+                        name="f",
+                        parameters={
+                            "type": "object",
+                            "properties": {
+                                "items": {
+                                    "type": "array",
+                                    "items": {"type": "integer"},
+                                },
+                                "note": {"type": "string"},
+                            },
+                        },
+                    )
+                )
+            ],
+            stream=True,
+        )
+        orig = ParserEngine._coerce_value
+        list_calls = 0
+
+        def counting(value, schema):
+            nonlocal list_calls
+            if isinstance(value, list):
+                list_calls += 1
+            return orig(value, schema)
+
+        monkeypatch.setattr(ParserEngine, "_coerce_value", staticmethod(counting))
+
+        note = "a" * 520
+        text = (
+            f'{TOOL_TOKEN} [{{"name": "f", "arguments": '
+            f'{{"items": ["1", "2", "3"], "note": "{note}"}}}}]'
+        )
+        results = _stream(GraniteParser(mock_tokenizer, tools=req.tools), req, text, 1)
+        assert list_calls == 1
+        streamed = json.loads(_collect_args(results)[0])
+        assert streamed == {"items": [1, 2, 3], "note": note}
+
+        extracted = GraniteParser(mock_tokenizer, tools=req.tools).extract_tool_calls(
+            text, req
+        )
+        assert json.loads(extracted.tool_calls[0].function.arguments) == streamed
 
 
 class TestReplay:
