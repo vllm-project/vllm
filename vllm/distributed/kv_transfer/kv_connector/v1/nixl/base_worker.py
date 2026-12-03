@@ -1073,8 +1073,8 @@ class NixlBaseConnectorWorker:
             ):
                 raise NotImplementedError(
                     "NixlConnector (pull) supports pipeline_parallel_size > 1 with "
-                    "hybrid KV cache layouts (HMA) only for attention KV without "
-                    "MLA or CSA-linear caches; use NixlPushConnector for those."
+                    "hybrid KV cache layouts (HMA) only without MLA or CSA-linear "
+                    "caches; use NixlPushConnector for those."
                 )
             # A stage of SSM layers alone has no kernel blocks, so its block
             # geometry cannot match a decoder that also holds attention.
