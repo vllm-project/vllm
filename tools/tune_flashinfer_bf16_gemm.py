@@ -41,6 +41,11 @@ recovered, and a tactic's time is the median of all its samples. The clock wait,
 the L2 flush and the launch are outside the timed interval. A sample whose clock
 cannot be confirmed stops the shape: the comparison is not finished, so no winner
 of it is saved, and the shape is tried again.
+
+Files tuned by earlier versions of this script (FlashInfer's own cold-L2 timing)
+are not upgraded in place: the points a file already holds are kept and never
+measured again. Regenerate them from scratch: remove the output file and its
+`<out>.parts/` directory before running.
 """
 
 import argparse
@@ -441,6 +446,25 @@ class SmClock:
             time.sleep(0.002)
 
 
+def _confirm_clock(clock: SmClock) -> None:
+    """Wait for the SM clock before a sample, or raise ClockNotRecovered.
+
+    An NVML read error is raised as ClockNotRecovered too (with the error as its
+    cause): as an Exception, FlashInfer would skip the tactic and cache the best
+    of the others.
+    """
+    try:
+        if clock.wait():
+            return
+        sm_mhz, reasons = clock.state()
+    except Exception as e:
+        raise ClockNotRecovered(f"cannot read the SM clock from NVML: {e!r}") from e
+    raise ClockNotRecovered(
+        f"SM clock not recovered within {CLOCK_TIMEOUT_S} s ({sm_mhz} of "
+        f"{clock.max_mhz} MHz, clocks event reasons {reasons:#x})"
+    )
+
+
 @contextlib.contextmanager
 def throttle_aware_profiling(clock: SmClock):
     """Replace the timing of FlashInfer's v1 autotuner for cold-L2 CUDA graph
@@ -512,13 +536,7 @@ def throttle_aware_profiling(clock: SmClock):
             graph.replay()
             stream.synchronize()
             for _ in range(num_samples):
-                if not clock.wait():
-                    sm_mhz, reasons = clock.state()
-                    raise ClockNotRecovered(
-                        f"SM clock not recovered within {CLOCK_TIMEOUT_S} s "
-                        f"({sm_mhz} of {clock.max_mhz} MHz, clocks event reasons "
-                        f"{reasons:#x})"
-                    )
+                _confirm_clock(clock)
                 start = torch.cuda.Event(enable_timing=True)
                 end = torch.cuda.Event(enable_timing=True)
                 # The delay kernel hides the launch; the flush is not timed.

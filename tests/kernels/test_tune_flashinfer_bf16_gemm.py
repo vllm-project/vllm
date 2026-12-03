@@ -178,3 +178,37 @@ def test_tuned_file_is_used_without_retuning(tune, tuner, tmp_path):
         assert hits and all(hits)
     finally:
         cls._profile_single_kernel, cls.search_cache = profile, search
+
+
+class FailingNvmlClock(FakeClock):
+    """Confirms the clock 3 times, then its NVML read fails."""
+
+    def wait(self) -> bool:
+        if self.waits >= 3:
+            import pynvml
+
+            raise pynvml.NVMLError(pynvml.NVML_ERROR_UNKNOWN)
+        return super().wait()
+
+
+def test_nvml_error_saves_no_winner(tune, tuner, tmp_path):
+    """An NVML error while waiting for the clock stops the comparison like an
+    unconfirmed clock (FlashInfer would otherwise skip the tactic and cache
+    another winner): ClockNotRecovered with the NVML error as its cause, and
+    no winner for that M bucket."""
+    import pynvml
+    from flashinfer import autotune
+
+    out = tmp_path / "tune.json"
+    clock = FailingNvmlClock()
+    with (
+        torch.inference_mode(),
+        tune.throttle_aware_profiling(clock),
+        autotune(tune_mode=True, cache=str(out), tuning_buckets=(1,)),
+    ):
+        with pytest.raises(tune.ClockNotRecovered) as raised:
+            _mm(1)
+        tuner.save_configs(str(out))
+    assert isinstance(raised.value.__cause__, pynvml.NVMLError)
+    assert clock.samples == 3
+    assert (N, K, 1) not in tune.measured_points(str(out))
