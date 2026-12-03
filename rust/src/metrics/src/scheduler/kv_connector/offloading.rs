@@ -73,6 +73,12 @@ const PROMOTION_LATENCY_BUCKETS: &[f64] = &[
 const CPU_ALLOCATION_SIZE_BUCKETS: &[f64] = &[
     1.0, 4.0, 16.0, 64.0, 256.0, 1024.0, 4096.0, 16384.0, 65536.0, 262144.0,
 ];
+const CPU_CHUNK_AGE_BUCKETS: &[f64] = &[
+    1.0, 5.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0, 3600.0, 14400.0, 86400.0,
+];
+const CPU_CHUNK_TIME_TO_FIRST_DEMAND_BUCKETS: &[f64] = &[
+    0.1, 0.5, 1.0, 5.0, 15.0, 60.0, 300.0, 1800.0, 3600.0, 14400.0,
+];
 
 /// Kind of one family, which fixes the shape of its samples.
 #[derive(Clone, Copy, Debug)]
@@ -175,11 +181,55 @@ const DEFINITIONS: &[Definition] = &[
         kind: Kind::Gauge,
     },
     Definition {
+        name: "vllm:kv_offload_cpu_cache_retained_perc",
+        help: "Fraction of the CPU KV-cache pool whose chunks carry a live retention lease (0.0 = \
+               nothing retained, 1.0 = the whole pool is). Subtract it from \
+               vllm:kv_offload_cpu_cache_resident_perc to get the share a hinted store can still \
+               claim. Unlike CPU_CACHE_USAGE_PERC, it counts resident chunks rather than chunks \
+               pinned by active transfers",
+        labels: &[],
+        kind: Kind::Gauge,
+    },
+    Definition {
+        name: "vllm:kv_offload_cpu_cache_resident_perc",
+        help: "Fraction of the CPU KV-cache pool that holds KV at all: allocated chunks minus the \
+               free ones, whether they are leased or idle (0.0 = empty, 1.0 = the pool is full). \
+               A full pool with a falling vllm:kv_offload_cpu_cache_retained_perc means leased KV \
+               is being evicted to make room",
+        labels: &[],
+        kind: Kind::Gauge,
+    },
+    Definition {
         name: "vllm:kv_offload_cpu_allocation_size",
         help: "Histogram of the number of CPU chunks requested by each KV offload prepare_store \
                call",
         labels: &[],
         kind: Kind::Histogram(CPU_ALLOCATION_SIZE_BUCKETS),
+    },
+    Definition {
+        name: "vllm:kv_offload_cpu_chunk_idle_before_evict_seconds",
+        help: "Seconds from the last demand of a CPU chunk to its capacity eviction. Not observed \
+               for unused chunks",
+        labels: &[],
+        kind: Kind::Histogram(CPU_CHUNK_AGE_BUCKETS),
+    },
+    Definition {
+        name: "vllm:kv_offload_cpu_chunk_lifetime_seconds",
+        help: "Seconds from CPU chunk readiness to capacity eviction",
+        labels: &[],
+        kind: Kind::Histogram(CPU_CHUNK_AGE_BUCKETS),
+    },
+    Definition {
+        name: "vllm:kv_offload_cpu_chunk_evictions",
+        help: "Capacity evictions by whether a GPU load or a peer ever demanded the chunk",
+        labels: &["ever_used"],
+        kind: Kind::Counter,
+    },
+    Definition {
+        name: "vllm:kv_offload_cpu_chunk_time_to_first_demand_seconds",
+        help: "Seconds from CPU chunk readiness to its first demand",
+        labels: &[],
+        kind: Kind::Histogram(CPU_CHUNK_TIME_TO_FIRST_DEMAND_BUCKETS),
     },
     // Declared only with `store_threshold >= 2`, which only then reports it.
     Definition {
@@ -193,9 +243,26 @@ const DEFINITIONS: &[Definition] = &[
     Definition {
         name: "vllm:kv_offload_tiering_lookup_sync_delay_seconds",
         help: "Histogram of blocking time spent in a per-chunk tier lookup that resolved as a \
-               hit or miss, labeled by tier, in seconds",
+               hit or miss, labeled by tier, in seconds. DEPRECATED in v0.36.0, hidden in \
+               v0.37.0 and removed in v0.38.0. Use \
+               vllm:kv_offload_tiering_lookup_sync_time_seconds and \
+               vllm:kv_offload_tiering_lookup_keys_queried instead",
         labels: &["tier"],
         kind: Kind::Histogram(LOOKUP_SYNC_DELAY_BUCKETS),
+    },
+    Definition {
+        name: "vllm:kv_offload_tiering_lookup_sync_time_seconds",
+        help: "Total blocking time spent in tier lookup calls, whatever their result, in \
+               seconds, labeled by tier",
+        labels: &["tier"],
+        kind: Kind::Counter,
+    },
+    Definition {
+        name: "vllm:kv_offload_tiering_lookup_keys_queried",
+        help: "Number of keys covered by the lookup calls timed in \
+               vllm:kv_offload_tiering_lookup_sync_time_seconds, labeled by tier",
+        labels: &["tier"],
+        kind: Kind::Counter,
     },
     Definition {
         name: "vllm:kv_offload_tiering_lookup_async_delay_seconds",
@@ -588,8 +655,20 @@ mod tests {
                     BTreeMap::from([(vec![], OffloadingSample::Observations(vec![2e6, 3e6]))]),
                 ),
                 (
+                    "vllm:kv_offload_cpu_cache_resident_perc".to_string(),
+                    value(usage),
+                ),
+                (
                     "vllm:kv_offload_cpu_cache_usage_perc".to_string(),
                     value(usage),
+                ),
+                (
+                    "vllm:kv_offload_cpu_chunk_evictions".to_string(),
+                    BTreeMap::from([(vec!["true".to_string()], OffloadingSample::Value(2.0))]),
+                ),
+                (
+                    "vllm:kv_offload_cpu_chunk_lifetime_seconds".to_string(),
+                    BTreeMap::from([(vec![], OffloadingSample::Observations(vec![45.0]))]),
                 ),
                 // `TieringOffloadingSpec` families, labeled by tier.
                 (
@@ -631,7 +710,11 @@ mod tests {
 
         expect![[r#"
             vllm:kv_offload_config_info{model_name="model",engine="0",cpu_kv_cache_size_tokens="None",cpu_num_chunks="64"} 1.0
+            vllm:kv_offload_cpu_cache_resident_perc{model_name="model",engine="0"} 0.75
             vllm:kv_offload_cpu_cache_usage_perc{model_name="model",engine="0"} 0.75
+            vllm:kv_offload_cpu_chunk_evictions_total{model_name="model",engine="0",ever_used="true"} 4.0
+            vllm:kv_offload_cpu_chunk_lifetime_seconds_count{model_name="model",engine="0"} 2
+            vllm:kv_offload_cpu_chunk_lifetime_seconds_sum{model_name="model",engine="0"} 90.0
             vllm:kv_offload_load_bytes_total{model_name="model",engine="0"} 8192.0
             vllm:kv_offload_size_count{model_name="model",engine="0",transfer_type="GPU_to_CPU"} 4
             vllm:kv_offload_size_sum{model_name="model",engine="0",transfer_type="GPU_to_CPU"} 10000000.0

@@ -716,6 +716,21 @@ def _qr_rel_kernel(
 
 
 @triton.jit
+def _fp32_to_e4m3_sw(x):
+    # FP32 -> E4M3FN bits for GPUs without a native cvt (SM8x): RNE,
+    # saturating at +-448 (NaN too).
+    bits = x.to(tl.uint32, bitcast=True)
+    a = tl.minimum(bits & 0x7FFFFFFF, 0x43E00000)
+    # Normal: rebias the exponent (127 -> 7) and round the mantissa to 3 bits.
+    norm = (a - (120 << 23) + 0x7FFFF + ((a >> 20) & 1)) >> 20
+    # Below 2^-6, adding 2^14 rounds to the 2^-9 subnormal step, leaving the
+    # E4M3 bits in the low bits.
+    sub = (a.to(tl.float32, bitcast=True) + 16384.0).to(tl.uint32, bitcast=True)
+    sub -= 0x46800000
+    return ((bits >> 24) & 0x80) | tl.where(a < 0x3C800000, sub, norm)
+
+
+@triton.jit
 def _kv_conv_tile(
     k_ptr,
     v_ptr,
@@ -822,7 +837,9 @@ def _kv_conv_tile(
         + head * stride_kv_h
         + d_idx[None, :]
     )
-    tl.store(dst, y.to(cache.dtype.element_ty), mask=(kv_slot >= 0)[:, None])
+    if cache.dtype.element_ty == tl.uint8:
+        y = _fp32_to_e4m3_sw(y)
+    tl.store(dst, y, mask=(kv_slot >= 0)[:, None])
 
 
 # From this many tokens, q/r run in their own launch (8 tokens per program)
@@ -890,6 +907,9 @@ def attention_prologue(
     `(H * D, W)` taps, or with `(T, H * W)` per-token deltas
     `k/v_dynamic` the `(W, H * D)` static part.
     """
+    if key_cache.dtype == torch.float8_e4m3fn and not current_platform.supports_fp8():
+        key_cache = key_cache.view(torch.uint8)
+        value_cache = value_cache.view(torch.uint8)
     num_tokens = kv_slot_mapping.shape[0]
     num_heads, head_dim = key_cache.shape[2:]
     num_q_heads, d_rel = r.shape[1:]

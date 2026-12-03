@@ -90,6 +90,7 @@ from vllm.v1.outputs import (
     ECConnectorOutput,
     ModelRunnerOutput,
 )
+from vllm.v1.sample.ops.topk_topp_sampler import maybe_reserve_topk_topp_workspace
 from vllm.v1.watermarking import create_watermarker
 from vllm.v1.watermarking.gpu_sampler import GPUWatermarkSampler
 from vllm.v1.watermarking.spec_decode import (
@@ -198,7 +199,6 @@ from vllm.v1.worker.reanchor_rotary import (
     init_reanchor_rotary_specs,
     rerotate_shifted_sessions,
 )
-from vllm.v1.worker.replayssm_utils import get_replayssm_block_copy_tensors
 from vllm.v1.worker.utils import (
     KVBlockZeroer,
     clear_layer_kv_caches,
@@ -514,11 +514,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if self.is_last_pp_rank and not self.is_pooling_model:
             # Speculative verification uses native top-k/top-p masking even
             # when target-only sampling can use FlashInfer's fused sampler.
-            # CPU has no fused sampler, so it always masks with the kernel.
-            if (
-                current_platform.is_rocm()
-                or current_platform.is_cpu()
-                or (current_platform.is_cuda() and self.speculative_config is not None)
+            if current_platform.is_rocm() or (
+                current_platform.is_cuda() and self.speculative_config is not None
             ):
                 from vllm.v1.sample.ops.topk_topp_sampler import (
                     register_top_k_top_p_warmups,
@@ -885,9 +882,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             cache for cache in kv_caches_dict.values() if cache.device == self.device
         ]
         self.model_state.initialize_kv_cache(self.kv_cache_config, self.block_tables)
-        self.replayssm_block_copy_tensors = get_replayssm_block_copy_tensors(
-            self.compilation_config.static_forward_context
-        )
 
         if is_profiling:
             self.kv_connector = NO_OP_KV_CONNECTOR
@@ -1084,6 +1078,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             return
         num_reqs = hidden_states.shape[0]
         logits = self.model.compute_logits(hidden_states)
+        maybe_reserve_topk_topp_workspace(
+            self.vllm_config, logits.device, logits.shape[-1]
+        )
         dummy_input_batch = InputBatch.make_dummy(
             num_reqs, num_reqs, self.input_buffers
         )
@@ -1416,7 +1413,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # zeroing new blocks and before the forward pass reads them.
         if scheduler_output.kv_cache_block_copies:
             copy_kv_cache_blocks_inplace(
-                [*self.kv_caches, *self.replayssm_block_copy_tensors],
+                self.kv_caches,
                 self.kv_cache_config.num_blocks,
                 scheduler_output.kv_cache_block_copies,
             )
@@ -1736,15 +1733,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self, input_batch: InputBatch, valid_state_slots: bool = False
     ) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
         block_table_provider = self.pcp_manager or self.block_tables
-        block_tables = block_table_provider.get_dummy_block_tables(input_batch.num_reqs)
+        block_tables = block_table_provider.get_dummy_block_tables(
+            input_batch.num_reqs_after_padding
+        )
         if valid_state_slots:
             state_slots = torch.arange(
                 1, input_batch.num_reqs + 1, dtype=torch.int32, device=self.device
             )
             for block_table in block_tables:
-                block_table[:, 0].copy_(state_slots)
+                block_table[: input_batch.num_reqs, 0].copy_(state_slots)
         slot_mappings = block_table_provider.get_dummy_slot_mappings(
-            input_batch.num_tokens
+            input_batch.num_tokens_after_padding
         )
         return block_tables, slot_mappings
 
@@ -2019,6 +2018,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 batch_desc.num_tokens,
                 self.input_buffers,
                 max_query_len=batch_desc.max_query_len,
+                uniform_token_count=(
+                    dp_sync_state.uniform_token_count
+                    if dp_sync_state is not None
+                    else (
+                        uniform_tok_count
+                        if batch_desc.cg_mode != CUDAGraphMode.PIECEWISE
+                        else None
+                    )
+                ),
                 # Profiling and warmup must route the dummy tokens to experts
                 # so MoE memory is measured and MoE kernels are exercised.
                 is_padding=not is_profile,
@@ -2049,7 +2057,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         input_batch,
                         self.block_tables,
                         context_len,
-                        num_blocks,
+                        self.kv_cache_config.num_blocks_per_group(num_blocks),
                         self.max_model_len,
                         input_block_tables=block_tables,
                     )
@@ -2405,6 +2413,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             pending_aux_output=pending_aux_output,
             num_drafted_tokens_per_req=num_drafted_tokens_per_req,
             num_verified_tokens_per_req=num_verified_tokens_per_req,
+            take_kv_transfer_results=self.kv_connector.transfer_results_taker(),
         )
 
         # Collect KV transfer results now; finalize saves after the drafter runs.
@@ -2589,8 +2598,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.pooling_runner = None
         if hasattr(self, "kv_caches"):
             self.kv_caches.clear()
-        if hasattr(self, "replayssm_block_copy_tensors"):
-            self.replayssm_block_copy_tensors.clear()
         if hasattr(self, "kv_caches_by_layer"):
             self.kv_caches_by_layer.clear()
         if hasattr(self, "attn_groups"):

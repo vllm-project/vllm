@@ -431,34 +431,107 @@ def test_weight_cache_backend_llm_restart(vllm_runner, tmp_path, monkeypatch, ba
             )
 
 
-@pytest.mark.distributed(num_gpus=1)
-def test_ipc_cache_tiny_qwen4_exp_private_pinned_restart(vllm_runner, enable_pickle):
-    """A memfd-backed PLE table serves the same outputs as the GPU-resident table."""
+def _check_ple_table(
+    table_path: str, dp_shared_memory: bool, model: torch.nn.Module
+) -> tuple[int, int]:
+    from vllm.models.qwen4_exp.common.ngram_embedding import (
+        Qwen4ExpPLESharedHostEmbedding,
+    )
+    from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
+
+    table = model.get_submodule(table_path)
+    if dp_shared_memory:
+        assert isinstance(table, Qwen4ExpPLESharedHostEmbedding)
+    weight = table.weight
+    assert weight.device.type == "cpu" and weight.is_pinned()
+    assert table._uva_weight.is_cuda
+    assert (
+        table._uva_weight.data_ptr()
+        == get_accelerator_view_from_cpu_tensor(weight).data_ptr()
+    )
+    ptr = weight.data_ptr()
+    for entry in Path("/proc/self/maps").read_text().splitlines():
+        start, end = (int(x, 16) for x in entry.split()[0].split("-"))
+        if start <= ptr and ptr + weight.nbytes <= end:
+            if dp_shared_memory:
+                inode = int(entry.split()[4])
+                assert inode != 0, f"Expected file-backed shared mapping: {entry}"
+                return os.getpid(), inode
+            assert "/memfd:vllm_weight_cache " in entry, (
+                f"The PLE weight does not belong to a weight-cache memfd: {entry}"
+            )
+            return os.getpid(), 0
+    raise AssertionError("Could not locate PLE weight mapping in /proc/self/maps")
+
+
+@pytest.mark.parametrize(
+    "dp_shared_memory",
+    [
+        pytest.param(
+            False,
+            id="private_pinned",
+            marks=pytest.mark.distributed(num_gpus=1),
+        ),
+        pytest.param(
+            True,
+            id="dp_shared",
+            marks=[
+                pytest.mark.distributed(num_gpus=2),
+                pytest.mark.skipif(
+                    not current_platform.is_cuda(),
+                    reason="Qwen4Exp DP-shared PLE is CUDA-only",
+                ),
+            ],
+        ),
+    ],
+)
+def test_ipc_cache_tiny_qwen4_exp_ple_restart(enable_pickle, dp_shared_memory):
+    """Offloaded PLE tables match baseline outputs across preload restarts."""
+    import asyncio
+    from functools import partial
+
+    from vllm.config import (
+        AttentionConfig,
+        CompilationConfig,
+        EngramConfig,
+        KernelConfig,
+    )
+    from vllm.engine.arg_utils import AsyncEngineArgs
+    from vllm.sampling_params import RequestOutputKind
+    from vllm.v1.engine.async_llm import AsyncLLM
+
     model = "tiny-random/qwen3.8-flash-next"
-    engram_config = {
+    table_path = "language_model.model.layers.1.ple.ple_embedding.ngram_embedding"
+    dp_size = 2 if dp_shared_memory else 1
+    engram_dict: dict[str, Any] = {
         "cpu_offload": True,
-        "dp_shared_memory": False,
+        "dp_shared_memory": dp_shared_memory,
         "use_thp": False,
         "disk_offload": False,
     }
-    attention_config = {"indexer_kv_dtype": "bf16"}
-    kwargs = dict(
+    attention_dict: dict[str, Any] = {"indexer_kv_dtype": "bf16"}
+    kernel_dict: dict[str, Any] = {
+        "moe_backend": "triton",
+        "sparse_indexer_topk_backend": "cooperative",
+    }
+    base_args = AsyncEngineArgs(
+        model=model,
+        data_parallel_size=dp_size,
+        data_parallel_backend="mp",
         dtype="bfloat16",
         kv_cache_dtype="bfloat16",
         enforce_eager=True,
         max_model_len=128,
-        max_num_seqs=1,
+        max_num_seqs=2,
         max_num_batched_tokens=128,
         enable_chunked_prefill=True,
         enable_flashinfer_autotune=False,
         kv_cache_memory_bytes=64 << 20,
         gpu_memory_utilization=0.2,
-        compilation_config={"mode": 0},
-        attention_config=attention_config,
-        kernel_config={
-            "moe_backend": "triton",
-            "sparse_indexer_topk_backend": "cooperative",
-        },
+        compilation_config=CompilationConfig(mode=0),
+        engram_config=EngramConfig(**engram_dict),
+        attention_config=AttentionConfig(**attention_dict),
+        kernel_config=KernelConfig(**kernel_dict),
     )
     sampling = SamplingParams(
         temperature=0,
@@ -466,75 +539,93 @@ def test_ipc_cache_tiny_qwen4_exp_private_pinned_restart(vllm_runner, enable_pic
         ignore_eos=True,
         detokenize=False,
         logprobs=1,
+        output_kind=RequestOutputKind.FINAL_ONLY,
     )
-    prompt = [3, 4, 5]
-    table_path = "language_model.model.layers.1.ple.ple_embedding.ngram_embedding"
-    with vllm_runner(model, engram_config={"cpu_offload": False}, **kwargs) as runner:
-        assert runner.apply_model(
-            lambda model: model.get_submodule(table_path).weight.device.type
-        ) == ["cuda"]
-        baseline = runner.generate([prompt], sampling, return_logprobs=True)
-    assert len(baseline[0][0][0][0]) == 7
+    prompts = [[3, 4, 5], [6, 7, 8]] if dp_shared_memory else [[3, 4, 5]]
 
-    def check_offloaded_table(model):
-        from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
+    async def run_engine(engine_args: AsyncEngineArgs, check_fn):
+        engine = AsyncLLM.from_engine_args(engine_args)
+        try:
+            per_engine = await engine.engine_core.call_utility_all_async(
+                "collective_rpc", "apply_model", None, (check_fn,), None
+            )
+            checked = [res for workers in per_engine for res in workers]
 
-        table = model.get_submodule(table_path)
-        weight = table.weight
-        assert weight.device.type == "cpu" and weight.is_pinned()
-        assert table._uva_weight.is_cuda
-        assert (
-            table._uva_weight.data_ptr()
-            == get_accelerator_view_from_cpu_tensor(weight).data_ptr()
+            async def generate_one(idx: int, prompt: list[int]):
+                async for out in engine.generate(
+                    prompt={"prompt_token_ids": prompt},
+                    sampling_params=sampling,
+                    request_id=f"req-{idx}",
+                ):
+                    completion = out.outputs[0]
+                    return list(completion.token_ids), completion.logprobs
+                raise AssertionError("No output produced")
+
+            outputs = await asyncio.gather(
+                *(generate_one(i, p) for i, p in enumerate(prompts))
+            )
+            return checked, outputs
+        finally:
+            engine.shutdown()
+
+    check_offloaded = partial(_check_ple_table, table_path, dp_shared_memory)
+    if dp_shared_memory:
+        baseline_checked, baseline = asyncio.run(run_engine(base_args, check_offloaded))
+        assert baseline_checked[0][1] == baseline_checked[1][1]
+    else:
+        baseline_checked, baseline = asyncio.run(
+            run_engine(
+                replace(base_args, engram_config=EngramConfig(cpu_offload=False)),
+                lambda m: m.get_submodule(table_path).weight.device.type,
+            )
         )
-        ranges = (
-            entry.split()[0].split("-")
-            for entry in Path("/proc/self/maps").read_text().splitlines()
-            if "/memfd:vllm_weight_cache " in entry
-        )
-        ptr = weight.data_ptr()
-        assert any(
-            int(start, 16) <= ptr and ptr + weight.nbytes <= int(end, 16)
-            for start, end in ranges
-        ), "The PLE weight does not belong to a weight-cache memfd"
+        assert baseline_checked == ["cuda"]
+        assert len(baseline[0][0]) == 4
 
-    with WeightCacheDaemon(
-        model,
-        tp_size=1,
-        extra_args=[
-            "--disable-flashinfer-autotune",
-            "--dtype",
-            "bfloat16",
-            "--kv-cache-dtype",
-            "bfloat16",
-            "--max-model-len",
-            "128",
-            "--max-num-seqs",
-            "1",
-            "--max-num-batched-tokens",
-            "128",
-            "--enable-chunked-prefill",
-            "--engram-config",
-            json.dumps(engram_config),
-            "--attention-config",
-            json.dumps(attention_config),
-            "--kernel-config",
-            json.dumps(kwargs["kernel_config"]),
-        ],
-    ) as daemon:
+    daemon_args = [
+        "--disable-flashinfer-autotune",
+        "--dtype",
+        "bfloat16",
+        "--kv-cache-dtype",
+        "bfloat16",
+        "--max-model-len",
+        "128",
+        "--max-num-seqs",
+        "2",
+        "--max-num-batched-tokens",
+        "128",
+        "--enable-chunked-prefill",
+        "--engram-config",
+        json.dumps(engram_dict),
+        "--attention-config",
+        json.dumps(attention_dict),
+        "--kernel-config",
+        json.dumps(kernel_dict),
+    ]
+    if dp_size > 1:
+        daemon_args.extend(["--data-parallel-size", str(dp_size)])
+
+    with WeightCacheDaemon(model, tp_size=1, extra_args=daemon_args) as daemon:
         daemon.wait_until_ready()
-        extra_config = {"socket_dir": daemon.socket_dir, "fallback": False}
-        with vllm_runner(
-            model,
+        ipc_args = replace(
+            base_args,
             load_format="ipc_cache",
-            model_loader_extra_config=extra_config,
-            engram_config=engram_config,
-            **kwargs,
-        ) as runner:
-            runner.apply_model(check_offloaded_table)
-            warm = runner.generate([prompt], sampling, return_logprobs=True)
-
-    assert warm == baseline
+            model_loader_extra_config={
+                "socket_dir": daemon.socket_dir,
+                "fallback": False,
+            },
+        )
+        warm_inodes: list[int] = []
+        for _ in range(2 if dp_shared_memory else 1):
+            checked, warm = asyncio.run(run_engine(ipc_args, check_offloaded))
+            assert warm == baseline
+            if dp_shared_memory:
+                (pid0, ino0), (pid1, ino1) = checked
+                assert pid0 != pid1
+                assert ino0 == ino1
+                warm_inodes.append(ino0)
+        if dp_shared_memory:
+            assert warm_inodes[0] == warm_inodes[1]
 
 
 @pytest.mark.distributed(num_gpus=2)
@@ -1257,108 +1348,54 @@ def run_cold_start_and_warm_restart(vllm_runner, case: ModelCase, tmp_path, capf
     assert restart_outputs == baseline_outputs
 
 
-def _parallel(**kw):
-    from types import SimpleNamespace
+def _parallel_config(*, tp=1, pp=1, dp=1, dp_local=1, dp_rank=0, nnodes=1, node_rank=0):
+    from vllm.config import ParallelConfig
 
-    base = dict(
-        tensor_parallel_size=1,
-        pipeline_parallel_size=1,
-        data_parallel_size=1,
-        data_parallel_size_local=1,
-        data_parallel_rank=0,
-        nnodes=1,
-        node_rank=0,
+    return ParallelConfig(
+        distributed_executor_backend="mp",
+        tensor_parallel_size=tp,
+        pipeline_parallel_size=pp,
+        data_parallel_size=dp,
+        data_parallel_size_local=dp_local,
+        data_parallel_rank=dp_rank,
+        nnodes=nnodes,
+        node_rank=node_rank,
     )
-    base.update(kw)
-    return SimpleNamespace(**base)
 
 
-def test_daemon_places_tp_and_dp_ranks_on_local_gpus():
-    """Each node serves a contiguous global-rank block (DP-major), so without
-    DP local GPU i is TP rank r*local+i, and single-node DP launchers offset
-    by --data-parallel-start-rank."""
+@pytest.mark.parametrize(
+    "placement,expected",
+    [
+        (dict(tp=8, nnodes=2, node_rank=1), range(4, 8)),
+        (dict(dp=16, dp_local=4, dp_rank=8), range(8, 12)),
+        (dict(tp=2, dp=4, dp_local=2, dp_rank=2), range(4, 8)),
+        (dict(tp=8, dp=2, nnodes=2), range(8)),
+        (dict(tp=8, dp=2, nnodes=2, node_rank=1), range(8, 16)),
+        (dict(tp=8, dp=2, nnodes=4, node_rank=1), range(4, 8)),
+        (dict(tp=8, dp=2, nnodes=4, node_rank=2), range(8, 12)),
+        (dict(tp=4, dp=4, nnodes=2), range(8)),
+        (dict(tp=2, pp=2), range(4)),
+    ],
+)
+def test_daemon_places_tp_and_dp_ranks_on_local_gpus(placement, expected):
     from vllm.model_executor.model_loader.weight_cache.daemon import plan_local_ranks
 
-    tp_second_node = _parallel(tensor_parallel_size=8, nnodes=2, node_rank=1)
-    assert plan_local_ranks(tp_second_node) == [(i, 0, 0, 4 + i) for i in range(4)]
-
-    dp_third_node = _parallel(
-        data_parallel_size=16, data_parallel_size_local=4, data_parallel_rank=8
-    )
-    assert plan_local_ranks(dp_third_node) == [(i, 8 + i, 0, 0) for i in range(4)]
-
-    dp_tp = _parallel(
-        tensor_parallel_size=2,
-        data_parallel_size=4,
-        data_parallel_size_local=2,
-        data_parallel_rank=2,
-    )
-    assert plan_local_ranks(dp_tp) == [
-        (0, 2, 0, 0),
-        (1, 2, 0, 1),
-        (2, 3, 0, 0),
-        (3, 3, 0, 1),
-    ]
-
-    # DP + nnodes: node-local TP replicas
-    dp_tp_node0 = _parallel(tensor_parallel_size=8, data_parallel_size=2, nnodes=2)
-    assert plan_local_ranks(dp_tp_node0) == [(i, 0, 0, i) for i in range(8)]
-    dp_tp_node1 = _parallel(
-        tensor_parallel_size=8, data_parallel_size=2, nnodes=2, node_rank=1
-    )
-    assert plan_local_ranks(dp_tp_node1) == [(i, 1, 0, i) for i in range(8)]
-
-    # DP + nnodes: TP group spans nodes (TP8 x DP2 on 4 nodes)
-    tp_span_node1 = _parallel(
-        tensor_parallel_size=8, data_parallel_size=2, nnodes=4, node_rank=1
-    )
-    assert plan_local_ranks(tp_span_node1) == [(i, 0, 0, 4 + i) for i in range(4)]
-    tp_span_node2 = _parallel(
-        tensor_parallel_size=8, data_parallel_size=2, nnodes=4, node_rank=2
-    )
-    assert plan_local_ranks(tp_span_node2) == [(i, 1, 0, i) for i in range(4)]
-
-    # DP + nnodes: several DP replicas per node (TP4 x DP4 on 2 nodes)
-    dp_multi_node0 = _parallel(tensor_parallel_size=4, data_parallel_size=4, nnodes=2)
-    assert plan_local_ranks(dp_multi_node0) == [(i, i // 4, 0, i % 4) for i in range(8)]
-
-    # PP adds one daemon placement per stage while preserving TP rank order.
-    pp_tp = _parallel(tensor_parallel_size=2, pipeline_parallel_size=2)
-    assert plan_local_ranks(pp_tp) == [
-        (0, 0, 0, 0),
-        (1, 0, 0, 1),
-        (2, 0, 1, 0),
-        (3, 0, 1, 1),
-    ]
+    assert plan_local_ranks(_parallel_config(**placement)) == expected
 
 
-def test_daemon_rejects_unmappable_parallelism():
-    from vllm.model_executor.model_loader.weight_cache.daemon import (
-        _reject_unsupported_parallelism,
-    )
+@pytest.mark.parametrize(
+    "placement,message",
+    [
+        (dict(tp=3, nnodes=2), "evenly divide"),
+        (dict(tp=2, dp=3, nnodes=4), "evenly divide"),
+        (dict(dp=16, dp_local=4, dp_rank=13), "exceeds"),
+    ],
+)
+def test_daemon_rejects_unmappable_parallelism(placement, message):
+    from vllm.model_executor.model_loader.weight_cache.daemon import plan_local_ranks
 
-    _reject_unsupported_parallelism(
-        _parallel(
-            data_parallel_size=16, data_parallel_size_local=4, data_parallel_rank=12
-        )
-    )
-    # DP combines with --nnodes when the world size divides evenly.
-    _reject_unsupported_parallelism(
-        _parallel(tensor_parallel_size=4, data_parallel_size=4, nnodes=2)
-    )
-    _reject_unsupported_parallelism(_parallel(pipeline_parallel_size=2))
-    with pytest.raises(ValueError, match="evenly divide"):
-        _reject_unsupported_parallelism(_parallel(tensor_parallel_size=3, nnodes=2))
-    with pytest.raises(ValueError, match="evenly divide"):
-        _reject_unsupported_parallelism(
-            _parallel(tensor_parallel_size=2, data_parallel_size=3, nnodes=4)
-        )
-    with pytest.raises(ValueError, match="exceeds"):
-        _reject_unsupported_parallelism(
-            _parallel(
-                data_parallel_size=16, data_parallel_size_local=4, data_parallel_rank=13
-            )
-        )
+    with pytest.raises(ValueError, match=message):
+        plan_local_ranks(_parallel_config(**placement))
 
 
 def test_daemon_keys_dense_dp_ranks_like_the_engine():
@@ -1387,38 +1424,28 @@ def test_daemon_keys_dense_dp_ranks_like_the_engine():
     assert get_engine_dp_placement(daemon_config(is_moe=True), dp_rank=3) == (4, 3)
 
 
-def test_daemon_sets_its_rank_like_engine_workers(monkeypatch):
-    """Per-rank state such as the torch.compile cache is keyed by
-    parallel_config.rank, so daemons left at rank 0 would share rank 0's
-    compiled artifact and run every rank's kernels on rank 0's device."""
-    from types import SimpleNamespace
-
-    from vllm.config import AttentionConfig
-    from vllm.model_executor.model_loader.weight_cache import daemon
-
-    monkeypatch.setattr(
-        daemon.WeightCacheKey, "from_model_config", lambda *args, **kwargs: None
+def test_daemon_sets_its_rank_like_engine_workers():
+    """Each DP replica spans two nodes. Its local DP index starts at zero on each."""
+    from vllm.config import ModelConfig, VllmConfig
+    from vllm.model_executor.model_loader.weight_cache.daemon import (
+        WeightCacheDaemon,
+        daemon_serves_model,
+        plan_local_ranks,
     )
-    for global_rank in range(4):
-        vllm_config = SimpleNamespace(
-            parallel_config=_parallel(
-                tensor_parallel_size=2,
-                pipeline_parallel_size=2,
-                enable_eplb=False,
-                enable_expert_parallel=False,
-                expert_placement_strategy="linear",
-                rank=0,
-            ),
-            model_config=SimpleNamespace(is_moe=False),
-            cache_config=None,
-            engram_config=None,
-            attention_config=AttentionConfig(),
-            kernel_config=None,
-        )
-        server = daemon.WeightCacheDaemon(
-            vllm_config, global_rank, global_rank, "tcp://127.0.0.1:0"
-        )
-        assert server.vllm_config.parallel_config.rank == global_rank
+
+    parallel = _parallel_config(pp=4, dp=2, nnodes=4, node_rank=3)
+    config = VllmConfig(
+        model_config=ModelConfig(model=QWEN_CASE.model), parallel_config=parallel
+    )
+    ranks = plan_local_ranks(parallel)
+    assert list(ranks) == [6, 7]
+    for local_rank, global_rank in enumerate(ranks):
+        server = WeightCacheDaemon(config, global_rank, local_rank, "unused")
+        worker = server.vllm_config.parallel_config
+        assert (worker.data_parallel_rank, worker.data_parallel_rank_local) == (1, 0)
+        assert worker.rank == server.cache_key.pp_rank == 2 + local_rank
+        assert server.serves_model
+    assert [rank for rank in ranks if daemon_serves_model(True, rank, parallel)] == [7]
 
 
 def test_weight_cache_key_distinguishes_dp_ranks():
@@ -1447,6 +1474,9 @@ def test_weight_cache_key_distinguishes_dp_ranks():
     assert key.mismatched_fields(replace(key, dp_rank=4)) == ["dp_rank"]
     assert key.mismatched_fields(replace(key, dp_size=8, dp_rank=3)) == ["dp_size"]
     assert key.mismatched_fields(replace(key, pp_rank=0)) == ["pp_rank"]
+    assert key.mismatched_fields(replace(key, engram_dp_shared_memory=True)) == [
+        "engram_dp_shared_memory"
+    ]
 
 
 @pytest.mark.parametrize("hf_quant_config", [None, {"quant_algo": "NVFP4"}])
@@ -2441,24 +2471,26 @@ def test_compile_cache_bundle_round_trip(tmp_path):
     from vllm.model_executor.model_loader.weight_cache.warmup_cache.common import (
         _bundle,
         _install,
-        _manifest,
     )
 
     source = tmp_path / "source"
     target = tmp_path / "target"
     (source / "nested").mkdir(parents=True)
     (source / "nested" / "kernel.cubin").write_bytes(b"compiled-kernel")
-    manifest = _manifest({"flashinfer-cubins": source})
-    bundle = _bundle({"flashinfer-cubins": source}, manifest)
+    bundle = _bundle({"flashinfer-cubins": source})
+    assert bundle is not None
 
-    _install(bundle, manifest, {"flashinfer-cubins": target})
+    _install(bundle, {"flashinfer-cubins": target})
 
     assert (target / "nested" / "kernel.cubin").read_bytes() == b"compiled-kernel"
 
 
-def test_compile_cache_manifest_deduplicates_nested_roots(tmp_path):
+def test_compile_cache_bundle_deduplicates_nested_roots(tmp_path):
+    import io
+    import tarfile
+
     from vllm.model_executor.model_loader.weight_cache.warmup_cache.common import (
-        _manifest,
+        _bundle,
     )
 
     workspace = tmp_path / "workspace"
@@ -2467,20 +2499,22 @@ def test_compile_cache_manifest_deduplicates_nested_roots(tmp_path):
     (workspace / "workspace.json").write_bytes(b"workspace")
     (cubins / "kernel.cubin").write_bytes(b"compiled-kernel")
 
-    manifest = _manifest(
+    bundle = _bundle(
         {
             "flashinfer-cubins": cubins,
             "flashinfer-workspace": workspace,
         }
     )
+    assert bundle is not None
 
-    assert [entry["path"] for entry in manifest["entries"]].count(
-        "cubins/kernel.cubin"
-    ) == 0
-    assert len(manifest["entries"]) == 2
+    with tarfile.open(fileobj=io.BytesIO(bundle), mode="r:") as archive:
+        assert archive.getnames() == [
+            "flashinfer-cubins/kernel.cubin",
+            "flashinfer-workspace/workspace.json",
+        ]
 
 
-def test_compile_cache_manifest_rejects_path_traversal():
+def test_compile_cache_rejects_path_traversal():
     from vllm.model_executor.model_loader.weight_cache.warmup_cache.common import (
         _safe_path,
     )
@@ -2498,19 +2532,7 @@ def test_compile_cache_payload_rejects_oversized_bundle():
     )
 
     payload = {
-        "manifest": {
-            "version": 1,
-            "total_size": 1,
-            "entries": [
-                {
-                    "root": "flashinfer-cubins",
-                    "path": "kernel.cubin",
-                    "size": 1,
-                    "sha256": "0" * 64,
-                    "mtime_ns": 0,
-                }
-            ],
-        },
+        "version": 1,
         "key": artifact_key("compile_cache", "0" * 64, "bundle.tar"),
         "bundle_size": BUNDLE_LIMIT + 1,
         "sha256": "0" * 64,
