@@ -105,7 +105,9 @@ def test_edge_cases():
         model=MODEL,
         prompt=LONG_PROMPT,
         n=4,
-        # n > 1 rejects greedy sampling; top_k=1 keeps the children identical.
+        # n > 1 rejects greedy sampling; top_k=1 keeps the children identical,
+        # up to numerical near-ties in later tokens.
+        max_tokens=1,
         temperature=1.0,
         extra_body={"top_k": 1, "kv_transfer_params": kv_transfer_params},
     )

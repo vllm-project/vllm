@@ -42,9 +42,14 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
     def on_new_request(self, request: "Request") -> None:
         super().on_new_request(request)
         params = request.kv_transfer_params
-        if params and params.get("do_remote_prefill"):
+        if params and params.get("do_remote_prefill") and "remote_request_id" in params:
             group = self._shared_prefills.setdefault(params["remote_request_id"], [])
             group.append(request)
+
+    def _reader(self, request: "Request", params: dict[str, Any]) -> "Request":
+        """The request reading the remote prefill this one shares."""
+        remote_id = params.get("remote_request_id", "")
+        return self._shared_prefills.get(remote_id, [request])[0]
 
     def _leave_shared_prefill(self, request: "Request", params: dict[str, Any]) -> bool:
         """True if another request reads, or may still read, the remote prefill."""
@@ -85,9 +90,7 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
         )
 
         if params is not None and params.get("do_remote_prefill"):
-            if (
-                reader := self._shared_prefills[params["remote_request_id"]][0]
-            ) is not request:
+            if (reader := self._reader(request, params)) is not request:
                 # Wait for the reader's blocks to be cached, then reuse them.
                 if reader.status in (
                     RequestStatus.WAITING,
@@ -171,7 +174,7 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
         ):
             if (
                 params.get("do_remote_prefill")
-                and self._shared_prefills[params["remote_request_id"]][0] is not request
+                and self._reader(request, params) is not request
             ):
                 # P frees the remote prefill after the reader's single read, so
                 # this one must neither read it nor notify P.
