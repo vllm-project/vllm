@@ -72,13 +72,7 @@ from .interfaces import (
     SupportsMultiModal,
     SupportsTranscription,
 )
-from .utils import (
-    AutoWeightsLoader,
-    WeightsMapper,
-    checkpoint_params_dict,
-    make_layers,
-    maybe_prefix,
-)
+from .utils import AutoWeightsLoader, WeightsMapper, make_layers, maybe_prefix
 
 logger = init_logger(__name__)
 
@@ -1819,7 +1813,7 @@ class CohereASRModel(nn.Module):
             (".second_sub_layer.kv_proj", ".second_sub_layer.key_net", "k"),
             (".second_sub_layer.kv_proj", ".second_sub_layer.value_net", "v"),
         ]
-        params_dict = checkpoint_params_dict(self)
+        params_dict = dict(self.named_parameters())
         buffers_dict = dict(self.named_buffers())
         params_dict.update(buffers_dict)
 

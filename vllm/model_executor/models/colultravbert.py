@@ -57,12 +57,7 @@ from .interfaces import (
 )
 from .interfaces_base import default_pooling_type
 from .siglip import SiglipVisionModel
-from .utils import (
-    AutoWeightsLoader,
-    WeightsMapper,
-    checkpoint_params_dict,
-    maybe_prefix,
-)
+from .utils import AutoWeightsLoader, WeightsMapper, maybe_prefix
 
 
 class UltraBertAttention(nn.Module):
@@ -244,7 +239,7 @@ class UltraBertModel(nn.Module):
             ("gate_up_proj", "gate_proj", 0),
             ("gate_up_proj", "up_proj", 1),
         ]
-        params_dict = checkpoint_params_dict(self)
+        params_dict = dict(self.named_parameters())
         loaded_params: set[str] = set()
         for name, loaded_weight in weights:
             for param_name, weight_name, shard_id in stacked_params_mapping:

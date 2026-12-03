@@ -35,7 +35,6 @@ from vllm.model_executor.models.interfaces import EagleModelMixin, SupportsEagle
 from vllm.model_executor.models.utils import (
     PPMissingLayer,
     WeightsMapper,
-    checkpoint_params_dict,
     extract_layer_index,
     is_pp_missing_parameter,
     make_empty_intermediate_tensors_factory,
@@ -372,7 +371,7 @@ def _load_weights(
     `model.lm_head`.
     """
     config = mistral_model.config
-    params = checkpoint_params_dict(model)
+    params = dict(model.named_parameters())
     expert_mapping = fused_moe_make_expert_params_mapping(
         model,
         ckpt_gate_proj_name="w1",

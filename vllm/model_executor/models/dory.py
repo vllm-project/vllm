@@ -30,7 +30,7 @@ from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.parameter import PerTensorScaleParameter
 from vllm.sequence import IntermediateTensors
 
-from .utils import checkpoint_params_dict, maybe_prefix
+from .utils import maybe_prefix
 
 EPS = 1e-6
 
@@ -338,7 +338,7 @@ class DoryForCausalLM(nn.Module):
             ("gate_up_proj", "gate_proj", 0),
             ("gate_up_proj", "up_proj", 1),
         ]
-        params = checkpoint_params_dict(self)
+        params = dict(self.named_parameters())
         loaded: set[str] = set()
         for name, w in weights:
             mapped = False

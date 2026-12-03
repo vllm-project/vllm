@@ -101,7 +101,6 @@ from .interfaces import HasInnerState, IsHybrid, SupportsPP
 from .utils import (
     PPMissingLayer,
     WeightsMapper,
-    checkpoint_params_dict,
     is_pp_missing_parameter,
     make_layers,
     maybe_prefix,
@@ -1555,7 +1554,7 @@ class BailingMoeV3ForCausalLM(nn.Module, HasInnerState, IsHybrid, SupportsPP):
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         weights = self.hf_to_vllm_mapper.apply(weights)
         weights = _maybe_remap_ling_mxfp4_weight_names(weights, self.quant_config)
-        params_dict = checkpoint_params_dict(self, remove_duplicate=False)
+        params_dict = dict(self.named_parameters(remove_duplicate=False))
         loaded_params: set[str] = set()
         stacked_mappings = [
             (".gate_up_proj", ".gate_proj", 0),

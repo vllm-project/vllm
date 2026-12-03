@@ -54,7 +54,7 @@ from .interfaces import (
     SupportsMultiModal,
     SupportsTranscription,
 )
-from .utils import WeightsMapper, checkpoint_params_dict, make_layers, maybe_prefix
+from .utils import WeightsMapper, make_layers, maybe_prefix
 
 # See https://huggingface.co/nvidia/canary-1b-v2
 CANARY_SUPPORTED_LANGS = {
@@ -620,7 +620,7 @@ class CanaryForConditionalGeneration(
             (".encoder_attn.kv_proj", ".encoder_attn.k_proj", "k"),
             (".encoder_attn.kv_proj", ".encoder_attn.v_proj", "v"),
         ]
-        params_dict = checkpoint_params_dict(self)
+        params_dict = dict(self.named_parameters())
         params_dict.update(self.named_buffers())
         loaded_params: set[str] = set()
 

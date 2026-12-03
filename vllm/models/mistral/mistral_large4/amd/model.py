@@ -31,7 +31,6 @@ from vllm.model_executor.model_loader.weight_utils import (
 from vllm.model_executor.models.interfaces import EagleModelMixin, SupportsEagle3
 from vllm.model_executor.models.utils import (
     WeightsMapper,
-    checkpoint_params_dict,
     make_empty_intermediate_tensors_factory,
     maybe_prefix,
 )
@@ -392,7 +391,7 @@ def _load_weights(
     `model.lm_head`.
     """
     config = mistral_model.config
-    params = checkpoint_params_dict(model)
+    params = dict(model.named_parameters())
     expert_mapping = fused_moe_make_expert_params_mapping(
         model,
         ckpt_gate_proj_name="w1",

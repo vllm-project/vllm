@@ -32,11 +32,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.interfaces import HasInnerState, IsHybrid
-from vllm.model_executor.models.utils import (
-    checkpoint_params_dict,
-    maybe_prefix,
-    sequence_parallel_chunk,
-)
+from vllm.model_executor.models.utils import maybe_prefix, sequence_parallel_chunk
 from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.attention.backends.short_conv_attn import ShortConvAttentionMetadata
@@ -602,7 +598,7 @@ class ZayaForCausalLM(nn.Module, HasInnerState, IsHybrid):
         return self.logits_processor(self.lm_head, hidden_states)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        params = checkpoint_params_dict(self, remove_duplicate=False)
+        params = dict(self.named_parameters(remove_duplicate=False))
         params.update(self.named_buffers())
         loaded: set[str] = set()
 

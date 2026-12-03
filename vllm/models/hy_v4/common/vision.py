@@ -27,7 +27,6 @@ from vllm.model_executor.layers.linear import (
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.layers.rotary_embedding.common import ApplyRotaryEmb
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
-from vllm.model_executor.models.utils import checkpoint_params_dict
 from vllm.model_executor.models.vision import (
     get_load_balance_assignment,
     get_vit_attn_backend,
@@ -483,7 +482,7 @@ class HYV4VisionTransformer(nn.Module):
         return hidden
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        params = checkpoint_params_dict(self)
+        params = dict(self.named_parameters())
         loaded = set()
         for name, weight in weights:
             for projection, shard in (
