@@ -809,7 +809,7 @@ class ChatCompletionRequest(OpenAIBaseModel):
                 )
 
         prompt_logprobs = self.prompt_logprobs
-        if prompt_logprobs is None and self.echo and self.logprobs:
+        if prompt_logprobs is None and self.echo and not self.stream and self.logprobs:
             prompt_logprobs = self.top_logprobs
 
         extra_args: dict[str, Any] = self.vllm_xargs if self.vllm_xargs else {}

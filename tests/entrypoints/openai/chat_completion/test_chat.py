@@ -1084,6 +1084,26 @@ def test_chat_completion_request_echo_with_logprobs_inherits_top_logprobs():
     assert sampling_params.prompt_logprobs == 3
 
 
+def test_chat_completion_request_stream_echo_does_not_set_prompt_logprobs():
+    """Streaming chat never returns prompt logprobs, so echo must not request
+    them implicitly: computing them would also disable prefix cache reuse."""
+    request = ChatCompletionRequest(
+        model="test-model",
+        messages=[{"role": "user", "content": "Hello"}],
+        echo=True,
+        logprobs=True,
+        top_logprobs=1,
+        stream=True,
+    )
+
+    sampling_params = request.to_sampling_params(
+        max_tokens=10,
+        default_sampling_params={},
+    )
+
+    assert sampling_params.prompt_logprobs is None
+
+
 def test_chat_completion_request_explicit_prompt_logprobs_zero_is_preserved():
     """An explicit prompt_logprobs=0 request must reach SamplingParams as 0,
     not be dropped, so downstream admission guards can see it."""
