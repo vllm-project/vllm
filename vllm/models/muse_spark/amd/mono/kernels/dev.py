@@ -216,6 +216,17 @@ def bf16_pair(a, b):
     )
 
 
+def e4m3x4_bf16(w):
+    """One dword of 4 e4m3 (low byte first) -> 2 bf16 pair words (exact)."""
+    out = []
+    for hi in (False, True):
+        f = fx.Vector(
+            rocdl.cvt_pk_f32_fp8(T.vec(2, T.f32), as_ir_value(fx.Int32(w)), hi)
+        )
+        out.append(bf16_pair(f[0], f[1]))
+    return out
+
+
 def bf_lo(w):
     return (w << 16).bitcast(fx.Float32)
 
