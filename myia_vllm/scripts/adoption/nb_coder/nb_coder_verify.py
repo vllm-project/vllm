@@ -53,6 +53,20 @@ def _text(x) -> str:
     return "".join(x) if isinstance(x, list) else (x or "")
 
 
+def _json_payload_text(payload) -> str:
+    """Canonical text for an `application/json` payload.
+
+    The payload is a JSON VALUE, not a string: nbformat lets a display carry a dict, a list
+    or a scalar. Serialising it is the only stable way to fingerprint it, and `sort_keys` is
+    required — two dicts holding the same data in a different insertion order would
+    otherwise read as a change the kernel never made.
+    """
+    try:
+        return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    except (TypeError, ValueError):
+        return str(payload)
+
+
 def cell_output_text(cell: dict) -> str:
     """The DISPLAYED text of a cell's outputs, concatenated.
 
@@ -75,10 +89,17 @@ def cell_output_text(cell: dict) -> str:
         # A non-text payload (image, PDF) IS part of the output's content: without a
         # fingerprint of its bytes, a silent image swap leaves every digest unchanged
         # (finding 26858 c.17 — the display_data image was invisible to the annex).
+        # `application/json` was excluded here until 03/12, and no text branch reads it
+        # (they read text/plain, text/html, text/markdown): a cell whose ONLY payload is a
+        # dict/table therefore contributed nothing, both sides hashed sha1("") and a changed
+        # value was invisible to the verifier — the `da39a3ee` false negative, measured 02/12
+        # (`is_nontext_mime` had the same hole in the serving tree). It is hashed now, in its
+        # canonical form, because a JSON value has no stable byte order of its own.
         for mime in sorted(data):
-            if mime.startswith("text/") or mime == "application/json":
+            if mime.startswith("text/"):
                 continue
-            blob = _text(data.get(mime))
+            raw = data.get(mime)
+            blob = _json_payload_text(raw) if mime == "application/json" else _text(raw)
             if blob:
                 bits.append(f"[{mime} {len(blob)}b sha1:"
                             f"{hashlib.sha1(blob.encode()).hexdigest()[:12]}]")

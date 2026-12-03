@@ -14,6 +14,7 @@ a normaliser. `test_signed_zero_is_deliberately_not_normalised` exists so nobody
 
 Skipped when `mcp` is not importable (the module imports the MCP client at load).
 """
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -173,6 +174,44 @@ def test_image_swap_changes_the_digest(tmp_path):
     assert da["sha"] != db["sha"], "a swapped image must move the fingerprint"
     c = _nb(tmp_path, [_code(png("AAAA"))], "c.ipynb")
     assert v.outputs_digest(c)[0]["sha"] == da["sha"]
+
+
+def test_a_json_only_output_is_not_the_empty_string(tmp_path):
+    """A dict/table display carries `application/json` and often no text/plain at all.
+    Until 03/12 that mime was skipped, so such a cell contributed NOTHING: both sides
+    hashed sha1("") and a changed value was invisible — the `da39a3ee` class of false
+    negative (measured 02/12 on the serving tree, where `is_nontext_mime` had the same
+    hole). The digest must move when the JSON moves, and never be the empty-string one."""
+    def only_json(value):
+        return [{"output_type": "display_data", "data": {"application/json": value}}]
+    a = _nb(tmp_path, [_code(only_json({"rows": 1, "ok": True}))], "a.ipynb")
+    b = _nb(tmp_path, [_code(only_json({"rows": 2, "ok": True}))], "b.ipynb")
+    da, db = v.outputs_digest(a)[0], v.outputs_digest(b)[0]
+    assert da["sha"] != db["sha"], "a changed JSON-only display must move the fingerprint"
+    empty = hashlib.sha1(b"").hexdigest()[:8]
+    assert da["sha"] != empty and db["sha"] != empty, \
+        "a JSON-only display must not fingerprint as the empty string"
+    assert da["bytes"] > 0
+
+
+def test_an_identical_json_output_does_not_move_the_fingerprint(tmp_path):
+    """The marker is stable: a re-execution that produces the same JSON is not a change."""
+    def only_json(value):
+        return [{"output_type": "display_data", "data": {"application/json": value}}]
+    a = _nb(tmp_path, [_code(only_json({"rows": [1, 2, 3]}))], "a.ipynb")
+    b = _nb(tmp_path, [_code(only_json({"rows": [1, 2, 3]}))], "b.ipynb")
+    assert v.outputs_digest(a)[0]["sha"] == v.outputs_digest(b)[0]["sha"]
+
+
+def test_json_key_order_is_not_a_change(tmp_path):
+    """JSON objects have no order, so the fingerprint must sort keys — otherwise two runs
+    that emit the same data in a different insertion order would read as a content change,
+    exactly the class of false positive #445 removed for stdout buffers."""
+    def only_json(value):
+        return [{"output_type": "display_data", "data": {"application/json": value}}]
+    a = _nb(tmp_path, [_code(only_json({"a": 1, "b": 2}))], "a.ipynb")
+    b = _nb(tmp_path, [_code(only_json({"b": 2, "a": 1}))], "b.ipynb")
+    assert v.outputs_digest(a)[0]["sha"] == v.outputs_digest(b)[0]["sha"]
 
 
 def test_prompt_scopes_the_verdict_to_the_deliverable():
