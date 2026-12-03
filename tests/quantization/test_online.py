@@ -449,7 +449,7 @@ def test_online_hadamard_target_wraps_resolved_method(default_vllm_config) -> No
 
 
 @pytest.mark.parametrize(
-    "case", ["fits", "no-updates", "moe-only", "tp-misfit", "layer-misfit"]
+    "case", ["fits", "no-updates", "moe-only", "width-misfit", "layer-misfit"]
 )
 @override_parallel_groups(SingleRankGroup())
 def test_auto_reload_quantizes_on_load(default_vllm_config, monkeypatch, case):
@@ -457,7 +457,8 @@ def test_auto_reload_quantizes_on_load(default_vllm_config, monkeypatch, case):
     checkpoint methods (direct reload) only if the config lets every layer of
     the model do so; a layer the config check misses stays online."""
     monkeypatch.setenv("VLLM_RELOAD_MODE", "auto")
-    intermediate = 1000 if case == "tp-misfit" else 1024  # whole 128 blocks
+    # whole 128 blocks per shard, also per entry of a per-layer list
+    intermediate = [1024, 1000] if case == "width-misfit" else 1024
     default_vllm_config.model_config = SimpleNamespace(
         dtype=torch.bfloat16,
         quantization="online",

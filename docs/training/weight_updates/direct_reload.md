@@ -60,8 +60,8 @@ arrives, and an update that delivers only one of them fails at finish.
 - Online quantization, unless the config lets every online layer quantize on
   load: schemes from the table above for `--quantization` or the
   `linear`/`moe` specs, no `targets`, activation override or `hadamard_size`,
-  and for `fp8_per_block` MLP widths that split into whole 128 blocks per TP
-  shard. Also layerwise: EPLB, online quantization composed with a
+  and for `fp8_per_block` MLP and attention widths that split into whole 128
+  blocks per TP shard. Also layerwise: EPLB, online quantization composed with a
   pre-quantized checkpoint, and model classes that load some layers around
   their weight loaders (gpt-oss, OpenAI Privacy Filter, Step3, K2 Horizon,
   Nemotron-Parse, Muse Spark, Inkling and MiMo-V2 MTP drafts, the

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import copy
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -148,13 +149,23 @@ def has_checkpoint_counterpart(weight: Any, is_moe: bool) -> bool:
 
 
 def block_dims_fit(hf_config: Any, tp_size: int) -> bool:
-    """Whether the MLP widths split into whole 128 blocks per TP shard, which
-    the block FP8 checkpoint methods need (the online ones pad)."""
-    widths = (
-        getattr(hf_config, name, None)
-        for name in ("intermediate_size", "moe_intermediate_size")
-    )
-    return all(w is None or (w // tp_size) % 128 == 0 for w in widths)
+    """Whether the MLP and attention widths split into whole 128 blocks per TP
+    shard, which the block FP8 checkpoint methods need (the online ones pad).
+    Widths it cannot read (e.g. per-layer lists of another kind) do not fit."""
+    get = partial(getattr, hf_config)
+    try:
+        heads, kv_heads = get("num_attention_heads", 0), get("num_key_value_heads", 0)
+        head_dim = get("head_dim", None) or (heads and get("hidden_size") // heads)
+        widths = [
+            get("intermediate_size", 0),
+            get("moe_intermediate_size", 0),
+            heads * head_dim,
+            kv_heads * head_dim,
+        ]
+        flat = [x for w in widths for x in (w if isinstance(w, list) else [w])]
+        return all(w // tp_size % 128 == 0 for w in flat if w)
+    except (TypeError, ValueError):
+        return False
 
 
 def _block_shapes_fit(layer: torch.nn.Module) -> bool:
@@ -173,6 +184,33 @@ def _block_shapes_fit(layer: torch.nn.Module) -> bool:
             layer.output_partition_sizes,
             [128, 128],
         )
+    except ValueError:
+        return False
+    return True
+
+
+def _moe_block_shapes_fit(moe: Any) -> bool:
+    """Whether the block FP8 checkpoint MoE method accepts these experts' shards,
+    refining or padding its blocks as it would."""
+    from vllm.model_executor.layers.fused_moe.oracle.fp8 import (
+        resolve_fp8_moe_weight_block_shape,
+    )
+    from vllm.model_executor.layers.quantization.utils.fp8_utils import (
+        validate_fp8_block_shape_moe,
+    )
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kFp8Dynamic128Sym,
+    )
+
+    trial = copy.copy(moe)  # padding the shards resizes the config
+    try:
+        _, refine = resolve_fp8_moe_weight_block_shape(
+            trial, [128, 128], kFp8Dynamic128Sym, True
+        )
+        if refine is None:
+            validate_fp8_block_shape_moe(
+                trial.intermediate_size_per_partition, [128, 128]
+            )
     except ValueError:
         return False
     return True
@@ -202,7 +240,9 @@ def checkpoint_method(layer: torch.nn.Module, spec: Any, default: Any) -> Any:
         return None
     weight, ckpt = spec.weight, modelopt.CkptCtx()
     block = weight == qu.kFp8Static128BlockSym
-    if block and not is_moe and not _block_shapes_fit(layer):
+    if block and not (
+        _moe_block_shapes_fit(moe) if is_moe else _block_shapes_fit(layer)
+    ):
         return None  # the online method pads partial blocks
     if weight in (qu.kFp8StaticTensorSym, qu.kFp8Static128BlockSym):
         cfg = fp8.Fp8Config(weight_block_size=[128, 128] if block else None)
