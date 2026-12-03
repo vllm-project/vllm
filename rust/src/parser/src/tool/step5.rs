@@ -11,8 +11,8 @@ mod structural_tag;
 const STEP5_CONFIG: QwenCoderConfig = QwenCoderConfig {
     parser_name: "Step-5",
     tool_call_start: "<tool_call>",
-    first_tool_call_start: "<tool_call>",
-    next_tool_call_start: "<tool_call>",
+    first_tool_call_framing: "",
+    next_tool_call_framing: "",
     tool_call_end: "</tool_call>",
     trim_parameter_newlines: true,
 };
@@ -24,9 +24,9 @@ pub struct Step5ToolParser {
 }
 
 impl ToolParser for Step5ToolParser {
-    fn create(tools: &[Tool], _tokenizer: DynTokenizer) -> Result<Box<dyn ToolParser>> {
+    fn create(tools: &[Tool], tokenizer: DynTokenizer) -> Result<Box<dyn ToolParser>> {
         Ok(Box::new(Self {
-            inner: Qwen3CoderToolParser::with_config(tools, STEP5_CONFIG),
+            inner: Qwen3CoderToolParser::with_config(tools, STEP5_CONFIG, tokenizer.as_ref()),
         }))
     }
 
