@@ -306,7 +306,7 @@ class Glm5NextMoE(nn.Module):
         if config.n_shared_experts is not None and not self.use_mega_moe:
             self.is_fused_shared_expert_enabled = resolve_layer_fused_shared_expert(
                 quant_config, prefix
-            ) and _fused_shared_experts_tuned(parallel_config)
+            ) and _fused_shared_experts_tuned(config, parallel_config)
         # MegaMoE owns the shared-expert weights itself.
         if (
             config.n_shared_experts is None
@@ -1566,30 +1566,22 @@ def get_spec_layer_idx_from_weight_name(
     return None
 
 
-def _fused_shared_experts_tuned(parallel_config: ParallelConfig) -> bool:
-    """AITER has fused-MoE configs tuned for the fused shared-expert shape
-    (one more expert and one more top-k slot than the routed MoE) only on
-    gfx950 at TP4 and TP8, and on 304-CU gfx942 (MI300X, MI325X) at TP2, TP4
-    and TP8, with every expert on each rank. Data, prefill context and expert
-    parallelism change that split, so any other GPU or parallel layout would
-    run untuned fallback kernels."""
-    from vllm.platforms.rocm import on_gfx942, on_gfx950
-
+def _fused_shared_experts_tuned(
+    config: Glm5NextTextConfig, parallel_config: ParallelConfig
+) -> bool:
+    """Whether AITER has tuned configs for the fused shared-expert MoE shape,
+    which assumes every expert on each rank (no DP, PCP or EP)."""
     reasons: list[str] = []
-    tuned_tp_sizes: tuple[int, ...] = ()
-    if on_gfx950():
-        tuned_tp_sizes = (4, 8)
-    elif on_gfx942():
-        num_cus = current_platform.num_compute_units()
-        if num_cus == 304:
-            tuned_tp_sizes = (2, 4, 8)
-        else:
-            reasons.append(f"the GPU is a gfx942 with {num_cus} CUs")
-    else:
-        reasons.append("the GPU is neither gfx950 nor gfx942")
-    if tuned_tp_sizes and parallel_config.tensor_parallel_size not in tuned_tp_sizes:
+    n_shared = config.n_shared_experts
+    hidden = config.hidden_size
+    inter = config.moe_intermediate_size // parallel_config.tensor_parallel_size
+    experts = config.n_routed_experts + n_shared
+    topk = config.num_experts_per_tok + n_shared
+    if not rocm_aiter_ops.is_fused_moe_shape_tuned(hidden, inter, experts, topk):
         reasons.append(
-            f"tensor_parallel_size is {parallel_config.tensor_parallel_size}"
+            "AITER has no tuned fused-MoE config on this GPU for hidden size "
+            f"{hidden}, per-rank intermediate size {inter}, {experts} experts "
+            f"and top-{topk}"
         )
     if parallel_config.data_parallel_size != 1:
         reasons.append(f"data_parallel_size is {parallel_config.data_parallel_size}")
@@ -1605,10 +1597,7 @@ def _fused_shared_experts_tuned(parallel_config: ParallelConfig) -> bool:
         return True
     logger.warning_once(
         "VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS is ignored for GLM-5.3-Flash: "
-        "%s. AITER has tuned configs for its fused shared-expert MoE only on "
-        "gfx950 at TP4 and TP8 and on 304-CU gfx942 (MI300X, MI325X) at TP2, "
-        "TP4 and TP8, without data, prefill context or expert parallelism. "
-        "Running the shared experts as a separate MLP.",
+        "%s. Running the shared experts as a separate MLP.",
         "; ".join(reasons),
     )
     return False
