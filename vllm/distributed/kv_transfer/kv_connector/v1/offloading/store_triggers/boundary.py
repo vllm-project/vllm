@@ -15,6 +15,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.base import (  # noqa: E501
     StoreJobSink,
 )
+from vllm.utils.math_utils import round_down
 from vllm.v1.kv_offload.base import GPULoadStoreSpec
 from vllm.v1.request import RequestStatus
 
@@ -24,7 +25,7 @@ def collect_finished_decode_states(
     req_status: RequestOffloadState,
     block_ids: tuple[list[int], ...],
 ) -> list[tuple[int, int, int]]:
-    """Select recurrent block states at the last eligible decode boundary."""
+    """Select recurrent block states at the last common-grid decode boundary."""
     request = req_status.req
     if (
         request.num_in_flight_tokens
@@ -41,16 +42,18 @@ def collect_finished_decode_states(
 
     confirmed_tokens = request.num_computed_tokens
     max_boundary = req_status.num_offloadable_tokens(confirmed_tokens)
+    common_boundary = round_down(confirmed_tokens, config.scheduler_block_size)
 
     states = []
     for group in config.kv_group_configs:
         if not group.requires_cow_source or group.group_idx >= len(block_ids):
             continue
-        # The last full block is the checkpoint, including a stop on that block.
-        num_full_blocks = confirmed_tokens // group.tokens_per_block
+        boundary = common_boundary
+        if boundary % group.tokens_per_block:
+            continue
+        num_full_blocks = boundary // group.tokens_per_block
         if num_full_blocks % config.blocks_per_chunk:
             continue
-        boundary = num_full_blocks * group.tokens_per_block
         if not request.num_prompt_tokens < boundary <= max_boundary:
             continue
         group_blocks = block_ids[group.group_idx]
