@@ -102,7 +102,7 @@ class NcclTransport(PPTransport):
         }
         # Device handles of the last send; the GroupCoordinator reaps its
         # metadata handle.
-        self.send_work: list["Handle"] = []
+        self.send_work: list[Handle] = []
 
     def wait_sends(self) -> None:
         for handle in self.send_work:
